@@ -5354,6 +5354,53 @@ impl<'a> Lower<'a> {
         Ok((lo, hi))
     }
 
+    /// [`Self::exchange_halves`] of two words in one meeting (two group barriers instead of
+    /// four): ((`a` lower, `a` upper), (`b` lower, `b` upper)). `None` where that exchange would
+    /// not meet through private storage of its own (small or local groups, console waves that
+    /// meet in pairs, or no LDS left for four words a console wave): the caller exchanges the
+    /// two words one after the other.
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> Option<((V, V), (V, V))> {
+        let (slot, small) = self.exchange.as_ref().map(|(s, small, _)| (*s, *small))?;
+        if small || self.local || self.pairs.is_some() || at != self.cur {
+            return None;
+        }
+        let threads = self.s.threads?.iter().product::<u32>();
+        let words = 4 * threads.div_ceil(64);
+        if self.s.lds_dwords + self.private_exchange_dwords + words > HOST_LDS_DWORDS {
+            return None;
+        }
+        self.sync_block = at;
+        let pair = self.exchange_pair(slot);
+        let ty = self.s.m.array(words, self.s.t.i32);
+        let lds = self.s.m.global(&format!("wave_exchange_{}", self.private_exchange_dwords), ty, 3);
+        self.private_exchange_dwords += words;
+        // four words a console wave: a's lower and upper, then b's
+        let base = self.s.m.i32(slot);
+        let two = self.s.m.i32(2);
+        let from_pair = self.s.m.bin(at, Bin::Sub, pair, base);
+        let quad = self.s.m.bin(at, Bin::Mul, from_pair, two);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let ia = self.s.m.bin(at, Bin::Add, quad, half);
+        let ib = self.s.m.bin(at, Bin::Add, ia, two);
+        let pa = self.s.m.element(at, lds, ia);
+        let pb = self.s.m.element(at, lds, ib);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        let at = self.order_waves(at, self.reached_by_group());
+        let mut read = |k: u32| {
+            let off = self.s.m.i32(k);
+            let i = self.s.m.bin(at, Bin::Add, quad, off);
+            let p = self.s.m.element(at, lds, i);
+            self.s.m.load(at, p)
+        };
+        let (a_lo, a_hi, b_lo, b_hi) = (read(0), read(1), read(2), read(3));
+        // the slots are written again only after every thread read them
+        let _at = self.order_waves(at, self.reached_by_group());
+        Some(((a_lo, a_hi), (b_lo, b_hi)))
+    }
+
     /// Keep lane reads and reductions at distinct static sites from overwriting one another.
     /// A lane broadcast needs one word per console wave, a pair of partial results needs two.
     fn exchange_storage(&mut self, at: usize, slot: u32, words_per_wave: u32) -> (V, V) {
@@ -10753,6 +10800,9 @@ impl<'a> Lower<'a> {
                         let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
+                        } else if let Some(both) = self.exchange_halves_two(c, has, mine) {
+                            // one meeting for both words: two group barriers, not four
+                            both
                         } else {
                             let has = self.exchange_halves(c, has)?;
                             let c = self.cur;

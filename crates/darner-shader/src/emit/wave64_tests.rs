@@ -4009,7 +4009,14 @@ fn forms_of_dumped_containers() {
         let bytes = std::fs::read(f).expect("read");
         eprintln!("FORM {}", f.file_name().unwrap_or_default().to_string_lossy());
         match super::translate(&bytes) {
-            Ok(_) => eprintln!("END ok"),
+            Ok(shader) => {
+                // `DARNER_FORMS_OUT=<folder>`: each translation saved beside its name
+                if let Some(out) = std::env::var_os("DARNER_FORMS_OUT") {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy().replace(".cdxil", ".dxil");
+                    let _ = std::fs::write(std::path::Path::new(&out).join(name), &shader.dxil);
+                }
+                eprintln!("END ok")
+            }
             Err(e) => eprintln!("END {e}"),
         }
     }
