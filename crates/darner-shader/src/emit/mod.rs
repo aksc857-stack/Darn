@@ -145,7 +145,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
-pub use lower::set_host_intel;
+pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_unknown, set_host_intel};
+mod barycentric;
+pub use barycentric::{barycentric_gs, needs_barycentric_fallback};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -577,6 +579,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.extend_from_slice(&lower::host_barycentrics_setting().to_le_bytes());
     out.push(u8::from(lower::host_intel()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
@@ -5369,6 +5372,278 @@ mod barycentric_tests {
     }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn pixel_without_barycentrics(words: &[u32], input_addr: u32) -> Result<HostShader, ShaderError> {
+        lower::with_test_host_barycentrics(false, || pixel(words, input_addr))
+    }
+
+    fn computed_weight_words() -> [u32; 6] {
+        let [e0, e1] = exp_mrt0(2);
+        [
+            0x1006_00F0, // v_mul_f32 v3, 0.5, v0
+            0xC808_0003, // v_interp_p1_f32 v2, v3, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            e0,
+            e1,
+            S_ENDPGM,
+        ]
+    }
+
+    fn computed_weight_z_words() -> [u32; 6] {
+        let mut words = computed_weight_words();
+        words[1] |= 2 << 8; // both interpolation halves read attr0.z
+        words[2] |= 2 << 8;
+        words
+    }
+
+    #[cfg(windows)]
+    pub(super) fn computed_weight_pixel_without_barycentrics() -> HostShader {
+        pixel_without_barycentrics(&computed_weight_z_words(), PERSP_CENTER).unwrap()
+    }
+
+    #[test]
+    fn corner_compaction_preserves_nonalphabetic_read_order() {
+        let [mul, p1z, p2z, ..] = computed_weight_z_words();
+        let [e0, e1] = exp_mrt0(5);
+        let words = [
+            mul,
+            p1z,
+            p2z,
+            0xC810_0003, // v_interp_p1_f32 v4, v3, attr0.x
+            0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+            v_add_f32(5, 2, 4),
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let ps = pixel_without_barycentrics(&words, PERSP_CENTER).unwrap();
+        let (_, inputs) = parts(&ps);
+        let mut rows = Vec::new();
+        for e in &inputs {
+            if let Some((source, _, columns)) = container::corner_source(&inputs, e) {
+                assert_eq!(source.cols, 4);
+                assert_eq!(e.cols, 2);
+                assert_eq!(&columns[..2], &[2, 0]);
+                rows.push(e.row);
+            }
+        }
+        assert_eq!(rows.len(), 3);
+        rows.dedup();
+        assert_eq!(rows.len(), 2);
+        validate(&ps);
+    }
+
+    #[test]
+    fn unsupported_barycentrics_use_a_triangle_geometry_stage() {
+        check_triangle_barycentric_fallback(false, false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn barycentric_fallback_pipeline_renders() {
+        check_triangle_barycentric_fallback(true, false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn barycentric_fallback_pipeline_renders_with_packed_corners() {
+        check_triangle_barycentric_fallback(true, true);
+    }
+
+    fn check_triangle_barycentric_fallback(_draw: bool, packed: bool) {
+        use super::bitcode::{Attr, Term};
+        use super::shader::Shader;
+
+        let words = if packed {
+            computed_weight_z_words()
+        } else {
+            computed_weight_words()
+        };
+        let supported =
+            lower::with_test_host_barycentrics(true, || pixel(&words, PERSP_CENTER)).unwrap();
+        assert_ne!(parts(&supported).0 & 0x2_0000, 0);
+        let ps = pixel_without_barycentrics(&words, PERSP_CENTER).unwrap();
+        assert!(needs_barycentric_fallback(&ps.dxil));
+        let (features, ps_inputs) = parts(&ps);
+        assert_eq!(
+            features & 0x2_0000,
+            0,
+            "fallback still requires barycentrics"
+        );
+        let private_inputs: Vec<_> = ps_inputs
+            .iter()
+            .filter(|e| e.name == container::INTERNAL_SEMANTIC)
+            .collect();
+        assert_eq!(private_inputs.len(), 4, "{private_inputs:?}");
+        let corners: Vec<_> = private_inputs
+            .iter()
+            .filter_map(|e| {
+                container::corner_source(&ps_inputs, e)
+                    .map(|(source, _, columns)| (e, source, columns))
+            })
+            .collect();
+        assert_eq!(corners.len(), 3);
+        assert!(corners.iter().all(|(e, source, columns)| {
+            e.row == corners[0].0.row
+                && e.cols == 1
+                && source.cols == 4
+                && columns[0] == if packed { 2 } else { 0 }
+        }));
+        let unknown =
+            lower::with_test_host_barycentrics_state(0, || pixel(&words, PERSP_CENTER)).unwrap();
+        assert_eq!(parts(&unknown).0 & 0x2_0000, 0);
+        assert_eq!(
+            parts(&unknown)
+                .1
+                .iter()
+                .filter(|e| e.name == container::INTERNAL_SEMANTIC)
+                .count(),
+            4
+        );
+
+        let mut vs = Shader::new(false);
+        vs.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+        vs.outputs = vec![element("SV_Position", 3, 0), element("TEXCOORD", 0, 1)];
+        vs.outputs[0].interp = 4;
+        vs.outputs[1].interp = 2;
+        for e in vs.inputs.iter_mut().chain(vs.outputs.iter_mut()) {
+            e.usage = 15;
+        }
+        for id in 0..vs.inputs.len() {
+            for col in 0..4 {
+                let args = [
+                    vs.m.i32(id as u32),
+                    vs.m.i32(0),
+                    vs.m.i8(col),
+                    vs.m.undef(vs.t.i32),
+                ];
+                let value = vs.op(
+                    vs.entry,
+                    "loadInput.f32",
+                    Attr::ReadNone,
+                    vs.t.f32,
+                    4,
+                    &args,
+                );
+                let args = [vs.m.i32(id as u32), vs.m.i32(0), vs.m.i8(col), value];
+                vs.op(
+                    vs.entry,
+                    "storeOutput.f32",
+                    Attr::NoUnwind,
+                    vs.t.void,
+                    5,
+                    &args,
+                );
+            }
+        }
+        vs.m.terminate(vs.entry, Term::Ret);
+        let vs = vs.finish();
+        let gs = barycentric_gs(&vs, &ps.dxil).unwrap();
+        let c = Container::parse(&gs).unwrap();
+        let gs_outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(
+            gs_outputs
+                .iter()
+                .filter(|e| e.name == container::INTERNAL_SEMANTIC)
+                .count(),
+            4
+        );
+        for input in &ps_inputs {
+            let output = gs_outputs
+                .iter()
+                .find(|e| e.name == input.name && e.index == input.index)
+                .expect("GS must supply each PS input in this fixture");
+            assert_eq!((output.row, output.col), (input.row, input.col));
+        }
+        let position = gs_outputs.iter().find(|e| e.name == "SV_Position").unwrap();
+        assert!(ps_inputs.iter().all(|e| e.row != position.row));
+        let gs = HostShader {
+            stage: HwStage::Gs,
+            dxil: gs,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
+        };
+        validate(&ps);
+        validate(&gs);
+
+        #[cfg(windows)]
+        if _draw {
+            use super::host::{Draw, Host};
+            use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_PIXEL;
+
+            let _one = super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(host) = Host::new(false) {
+                let root = host
+                    .root_signature_for(&[(&ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+                    .unwrap();
+                let pso = host
+                    .pipeline_with_gs(&root, &vs, Some(&gs.dxil), &ps.dxil)
+                    .expect("barycentric fallback pipeline");
+                // Attribute values 2, 6 and 10 at the vertices of a full-screen triangle.
+                let mut vertices = [
+                    -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 6.0, 0.0, 0.0,
+                    0.0, 3.0, 1.0, 0.5, 1.0, 10.0, 0.0, 0.0, 0.0,
+                ];
+                if packed {
+                    for vertex in vertices.chunks_exact_mut(8) {
+                        vertex.swap(4, 6);
+                    }
+                }
+                let texels = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: Vec::new(),
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &vertices,
+                            stride: 32,
+                            size: (8, 8),
+                            mesh_groups: 0,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(texels.len(), 64);
+                for (n, texel) in texels.iter().enumerate() {
+                    let i = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
+                    let j = (n % 8) as f32 / 16.0 + 0.5 / 16.0;
+                    let want = 2.0 + (0.5 * i) * 4.0 + j * 8.0;
+                    assert!(
+                        (texel[0] - want).abs() < 1e-5,
+                        "pixel {n}: {texel:?}, want {want}"
+                    );
+                }
+                eprintln!("barycentric fallback rendered");
+            } else {
+                eprintln!("no SM 6.6 hardware; GPU check skipped");
+            }
+        }
+
+        let supported = lower::with_test_host_barycentrics(true, translation_fingerprint);
+        let unsupported = lower::with_test_host_barycentrics(false, translation_fingerprint);
+        let unknown = lower::with_test_host_barycentrics_state(0, translation_fingerprint);
+        assert_ne!(
+            supported, unsupported,
+            "cache key omits barycentrics support"
+        );
+        assert_ne!(
+            supported, unknown,
+            "cache key omits unknown capability state"
+        );
+        assert_ne!(
+            unsupported, unknown,
+            "cache key conflates unknown and unsupported"
+        );
+    }
 
     /// An interpolation whose i is computed (`v_mul_f32 v3, 0.5, v0`) reads
     /// the attribute's vertices: TEXCOORD0 becomes constant, read with

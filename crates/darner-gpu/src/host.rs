@@ -2232,6 +2232,24 @@ fn create() -> anyhow::Result<Host> {
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
         darner_shader::emit::set_host_intel(crate::indirect::intel(&device));
+        // Native barycentrics (`SV_Barycentrics`, `GetAttributeAtVertex`): without them (an Intel
+        // Arc A-series card) pixel programs that read them are translated for a geometry stage
+        // that supplies the basis and each vertex's values instead. `DARNER_BARYCENTRICS=emulate`
+        // uses that stage on any card.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .ok()
+            .map(|()| o3.BarycentricsSupported.as_bool());
+        let emulate = std::env::var("DARNER_BARYCENTRICS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("emulate"));
+        match barycentrics {
+            _ if emulate => darner_shader::emit::set_host_barycentrics(false),
+            Some(supported) => darner_shader::emit::set_host_barycentrics(supported),
+            None => darner_shader::emit::set_host_barycentrics_unknown(),
+        }
+        if emulate || barycentrics != Some(true) {
+            tracing::info!(?barycentrics, emulate, "pixel programs read barycentrics from a geometry stage");
+        }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

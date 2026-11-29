@@ -2418,6 +2418,20 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
+        let mut caps = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a writable structure of the type and size the query fills.
+        let queried = unsafe {
+            host.device.CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut caps).cast(),
+                size_of_val(&caps) as u32,
+            )
+        };
+        // An Intel Arc A-series card has no double-precision shader operations.
+        if queried.is_ok() && !caps.DoublePrecisionFloatShaderOps.as_bool() {
+            eprintln!("{label}: double-precision shader operations unsupported; skipped");
+            continue;
+        }
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(p) => p,
             // WARP does not support fixed WaveSize(32) on SM 6.6.

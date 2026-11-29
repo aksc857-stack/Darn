@@ -3,6 +3,54 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
+pub(crate) const INTERNAL_SEMANTIC: &str = "DARNER_INTERNAL";
+pub(crate) const ATV_SEMANTIC_INDEX: u32 = 0x8100_0000;
+pub(crate) const BARY_SEMANTIC_INDEX: u32 = 0x8001_0000;
+
+/// The private semantic encodes the source row/start column, the vertex,
+/// and the source-relative column behind each compact output column.
+pub(super) fn corner_index(row: u32, col: u8, vertex: u8) -> u32 {
+    ATV_SEMANTIC_INDEX | (row << 12) | (u32::from(col) << 10) | u32::from(vertex)
+}
+
+pub(super) fn corner_columns(index: u32) -> [u8; 4] {
+    std::array::from_fn(|col| ((index >> (2 + 2 * col)) & 3) as u8)
+}
+
+pub(super) fn set_corner_column(index: &mut u32, compact: u8, source: u8) {
+    *index |= u32::from(source) << (2 + 2 * compact);
+}
+
+pub(super) fn corner_source<'a>(
+    inputs: &'a [SigElement],
+    hidden: &SigElement,
+) -> Option<(&'a SigElement, usize, [u8; 4])> {
+    let index = hidden.index;
+    let vertex = (index & 3) as usize;
+    if hidden.name != INTERNAL_SEMANTIC
+        || index & 0xfffe_0000 != ATV_SEMANTIC_INDEX
+        || vertex >= 3
+        || hidden.kind != 0
+        || !(1..=4).contains(&hidden.cols)
+    {
+        return None;
+    }
+    let row = (index >> 12) & 31;
+    let start = ((index >> 10) & 3) as u8;
+    let source = inputs.iter().find(|e| {
+        e.kind == 0 && e.name != INTERNAL_SEMANTIC && e.row == Some(row) && e.col == start
+    })?;
+    let columns = corner_columns(index);
+    let mut seen = 0;
+    for &col in &columns[..hidden.cols as usize] {
+        if col >= source.cols || seen & (1 << col) != 0 {
+            return None;
+        }
+        seen |= 1 << col;
+    }
+    (source.comp == hidden.comp).then_some((source, vertex, columns))
+}
+
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -59,7 +107,7 @@ impl SigElement {
         }
     }
 
-    fn mask(&self) -> u8 {
+    pub(super) fn mask(&self) -> u8 {
         ((1u8 << self.cols) - 1) << self.col
     }
 }
@@ -522,9 +570,14 @@ mod tests {
         });
         recovered[1].interp = 2;
         super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
-        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
-            .is_err());
+        assert_eq!(
+            recovered.iter().map(|e| e.interp).collect::<Vec<_>>(),
+            [1, 1, 2]
+        );
+        assert!(
+            super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+                .is_err()
+        );
     }
 
     #[test]

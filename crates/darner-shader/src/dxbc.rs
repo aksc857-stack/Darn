@@ -63,6 +63,11 @@ pub struct Container<'a> {
     pub parts: Vec<Part<'a>>,
 }
 
+/// `SFI0` bit for native barycentrics and per-vertex attribute loads.
+pub const REQUIRES_BARYCENTRICS: u64 = 0x2_0000;
+/// `SFI0` bit for 64-bit atomics on typed resources.
+pub const REQUIRES_ATOMIC_TYPED64: u64 = 0x40_0000;
+
 const HEADER_SIZE: usize = 0x20;
 const MAX_PARTS: usize = 256;
 
@@ -116,6 +121,19 @@ impl<'a> Container<'a> {
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
+    }
+
+    /// Required D3D shader features, if the container declares them.
+    pub fn feature_flags(&self) -> Option<u64> {
+        u64_at(self.part(FourCC::SFI0)?.data, 0).ok()
+    }
+
+    /// Minimum expected wave lanes in `PSV0` runtime info. Zero means no minimum.
+    pub fn min_wave_lanes(&self) -> Option<u32> {
+        let psv = self.part(FourCC::PSV0)?.data;
+        let size = u32_at(psv, 0).ok()? as usize;
+        let info = psv.get(4..)?.get(..size)?;
+        u32_at(info, 16).ok().filter(|&lanes| lanes != 0)
     }
 }
 
@@ -223,6 +241,32 @@ mod tests {
             assert!(Container::parse(&bytes[..len]).is_err());
         }
         assert!(Container::parse(&bytes).is_ok());
+    }
+
+    #[test]
+    fn shader_requirements_are_read_from_their_declared_parts() {
+        let flags = (REQUIRES_BARYCENTRICS | REQUIRES_ATOMIC_TYPED64).to_le_bytes();
+        let mut psv = [0; 28];
+        psv[..4].copy_from_slice(&24u32.to_le_bytes());
+        psv[20..24].copy_from_slice(&64u32.to_le_bytes());
+        psv[24..28].copy_from_slice(&64u32.to_le_bytes());
+        let bytes = build(&[(FourCC::SFI0, &flags), (FourCC::PSV0, &psv)]);
+        let shader = Container::parse(&bytes).unwrap();
+        assert_eq!(shader.feature_flags(), Some(0x42_0000));
+        assert_eq!(shader.min_wave_lanes(), Some(64));
+
+        psv[20..24].fill(0);
+        let bytes = build(&[(FourCC::SFI0, &flags[..7]), (FourCC::PSV0, &psv)]);
+        let shader = Container::parse(&bytes).unwrap();
+        assert_eq!(shader.feature_flags(), None);
+        assert_eq!(shader.min_wave_lanes(), None);
+
+        psv[20..24].copy_from_slice(&64u32.to_le_bytes());
+        psv[..4].copy_from_slice(&16u32.to_le_bytes());
+        let bytes = build(&[(FourCC::PSV0, &psv)]);
+        let shader = Container::parse(&bytes).unwrap();
+        assert_eq!(shader.feature_flags(), None);
+        assert_eq!(shader.min_wave_lanes(), None);
     }
 
     #[test]

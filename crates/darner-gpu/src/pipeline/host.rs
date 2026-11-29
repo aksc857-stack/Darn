@@ -757,7 +757,17 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        // A pixel program translated for a host without native barycentrics reads them, and each
+        // vertex's value of an input, from private inputs a geometry stage supplies.
+        let fallback_ps = stages
+            .get(1)
+            .and_then(|(s, _)| s.translated())
+            .is_some_and(|t| darner_shader::emit::needs_barycentric_fallback(&t.host.dxil));
         if mesh.is_some() {
+            if fallback_ps {
+                tracing::warn!(?shaders, "mesh pipeline needs barycentrics the host lacks: no geometry stage after a mesh stage");
+                return None;
+            }
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
@@ -841,8 +851,31 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
+        let barycentric_gs = if fallback_ps {
+            if g.topology.0 != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0
+                || stages.iter().skip(2).any(|(s, _)| s.translated().is_some())
+            {
+                tracing::warn!(
+                    ?shaders,
+                    topology = g.topology.0,
+                    "pixel program barycentric fallback needs a triangle vertex-to-pixel pipeline"
+                );
+                return None;
+            }
+            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = &stages[1].0.translated()?.host.dxil;
+            match darner_shader::emit::barycentric_gs(vs, ps) {
+                Ok(gs) => Some(gs),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "no barycentric geometry stage");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if barycentric_gs.is_none() && g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match darner_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -855,7 +888,7 @@ impl HostPipeline {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: barycentric_gs.as_ref().or(rect_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -884,9 +917,10 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
+        let gs_kind = if barycentric_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" };
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                gs_kind,
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -910,7 +944,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(barycentric_gs.as_ref().or(rect_gs.as_ref())));
         if made.is_err() && super::library::naming_only() {
             return None;
         }

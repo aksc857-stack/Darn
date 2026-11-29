@@ -1355,7 +1355,7 @@ impl Shader {
 /// Ensures elements sharing a signature row declare one DXIL interpolation
 /// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
 /// (`1`); otherwise, a used element's mode overrides unread siblings.
-fn reconcile_row_interp(elems: &mut [SigElement]) {
+pub(super) fn reconcile_row_interp(elems: &mut [SigElement]) {
     let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
         std::collections::HashMap::new();
     for e in elems.iter() {

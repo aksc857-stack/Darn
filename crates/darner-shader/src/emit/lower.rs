@@ -245,6 +245,31 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
     }
 }
 
+/// Pack only private flat corner values. Leave title rows and interpolated
+/// basis rows untouched so their existing linkage is unchanged.
+fn packed_corner_slot(inputs: &[SigElement], comp: u8, cols: u8) -> Option<(u32, u8)> {
+    use super::container::{ATV_SEMANTIC_INDEX, INTERNAL_SEMANTIC};
+    let mut occupied = [0u8; 32];
+    let mut blocked = [false; 32];
+    for e in inputs {
+        let Some(row) = e.row.filter(|&row| row < 32).map(|row| row as usize) else {
+            continue;
+        };
+        let corner = e.name == INTERNAL_SEMANTIC && e.index & 0xff00_0000 == ATV_SEMANTIC_INDEX;
+        if !corner || e.interp != 1 || e.comp != comp {
+            blocked[row] = true;
+        }
+        occupied[row] |= e.mask();
+    }
+    occupied.iter().enumerate().find_map(|(row, &mask)| {
+        if blocked[row] || mask == 0 {
+            return None;
+        }
+        let width = (1u8 << cols) - 1;
+        (0..=4 - cols).find(|col| mask & (width << col) == 0).map(|col| (row as u32, col))
+    })
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -484,6 +509,10 @@ struct Lower<'a> {
     interps: HashMap<Site, &'a Interp>,
     /// Inputs declared at center that are also evaluated at centroid.
     centroid_inputs: HashSet<usize>,
+    /// Pixel inputs appended for barycentric-free per-vertex fetches.
+    vertex_inputs: HashMap<(usize, u8), usize>,
+    /// Pixel inputs appended for barycentric basis vectors, keyed by DXIL mode.
+    bary_inputs: HashMap<u8, usize>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// The title's heap index and dedup key of each texture handle made from
     /// the heap, for [`Lower::mark_sampled`].
@@ -785,6 +814,54 @@ use analysis::{
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host GPU has native barycentrics (`SV_Barycentrics`, `GetAttributeAtVertex`):
+/// 0 unknown, 1 supported, 2 unsupported. Without them (an Intel Arc A-series card) a pixel
+/// program reads the barycentric basis and each vertex's value of an input from private inputs
+/// a geometry stage supplies ([`super::barycentric`]). Unknown keeps its own cache identity and
+/// uses the fallback rather than assuming support.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BARYCENTRICS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host has native barycentrics ([`HOST_BARYCENTRICS`]).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(if supported { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host could not say whether it has native barycentrics: the fallback is used.
+pub fn set_host_barycentrics_unknown() {
+    HOST_BARYCENTRICS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pixel programs may use native barycentrics.
+pub fn host_barycentrics_supported() -> bool {
+    host_barycentrics_setting() == 1
+}
+
+pub(crate) fn host_barycentrics_setting() -> u32 {
+    #[cfg(test)]
+    if let Some(setting) = TEST_BARYCENTRICS.get() {
+        return setting;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn with_test_host_barycentrics<R>(supported: bool, f: impl FnOnce() -> R) -> R {
+    with_test_host_barycentrics_state(if supported { 1 } else { 2 }, f)
+}
+
+#[cfg(test)]
+pub(super) fn with_test_host_barycentrics_state<R>(state: u32, f: impl FnOnce() -> R) -> R {
+    let previous = TEST_BARYCENTRICS.replace(Some(state));
+    let result = f();
+    TEST_BARYCENTRICS.set(previous);
+    result
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -1061,8 +1138,15 @@ pub fn sampled_marks_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 5] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(host_intel())]
+pub fn host_settings() -> [u32; 6] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        host_barycentrics_setting(),
+        u32::from(host_intel()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1869,6 +1953,8 @@ impl<'a> Lower<'a> {
                 m
             },
             centroid_inputs: HashSet::new(),
+            vertex_inputs: HashMap::new(),
+            bary_inputs: HashMap::new(),
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
             marked_slots: HashMap::new(),
@@ -2786,6 +2872,25 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        if !self.vertex_inputs.is_empty() {
+            self.place_corner_inputs().map_err(|why| unsupported(0, why))?;
+            // A row whose read inputs keep different interpolation modes once the signature's
+            // rows are reconciled cannot be emitted: refused rather than coerced.
+            let mut reconciled = self.s.inputs.clone();
+            super::shader::reconcile_row_interp(&mut reconciled);
+            let mut modes = [None; 32];
+            for e in &reconciled {
+                if let Some(mode) = e.row.and_then(|r| modes.get_mut(r as usize)) {
+                    if mode.is_some_and(|old| old != e.interp) {
+                        return Err(unsupported(
+                            0,
+                            "barycentric emulation has conflicting interpolation modes in a pixel input register",
+                        ));
+                    }
+                    *mode = Some(e.interp);
+                }
+            }
+        }
         #[cfg(test)]
         if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
             inspect(&self.s.m);
@@ -3225,6 +3330,20 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics_supported() {
+            let id = if let Some(&id) = self.bary_inputs.get(&mode) {
+                id
+            } else {
+                let semantic_index = super::container::BARY_SEMANTIC_INDEX | u32::from(mode);
+                let id = match self.basis_input(semantic_index, mode) {
+                    Ok(id) => id,
+                    Err(why) => return Val::Missing(why),
+                };
+                self.bary_inputs.insert(mode, id);
+                id
+            };
+            return self.load_any_input(id, index + 1);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -12630,12 +12749,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -12648,7 +12767,15 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if !host_barycentrics_supported() {
+            let (hidden, compact) = self.corner_input(id, col, k)?;
+            let Val::I32(value) = self.load_any_input(hidden, compact) else {
+                return Err("barycentric emulation pixel input");
+            };
+            let entry = self.s.entry;
+            return Ok(self.s.m.cast(entry, Cast::Bitcast, value, self.s.t.f32));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -12674,10 +12801,114 @@ impl<'a> Lower<'a> {
             &args,
         );
         if int {
-            self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
+            Ok(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32))
         } else {
-            v
+            Ok(v)
         }
+    }
+
+    /// The private pixel input that carries vertex `vertex`'s value of channel `col` of input
+    /// `source` without native barycentrics, and that channel's column in it: one element a
+    /// source input and vertex, holding only the channels read ([`super::container::corner_index`]
+    /// encodes which). A geometry stage fills it ([`super::barycentric`]).
+    fn corner_input(&mut self, source: usize, col: u8, vertex: u8) -> Result<(usize, u8), Why> {
+        use super::container::{INTERNAL_SEMANTIC, corner_columns, corner_index, set_corner_column};
+        let id = if let Some(&id) = self.vertex_inputs.get(&(source, vertex)) {
+            id
+        } else {
+            let e = &self.s.inputs[source];
+            let Some(row) = e.row.filter(|&row| row < 32) else {
+                return Err("barycentric emulation needs a register-backed pixel input");
+            };
+            if e.kind != 0 || e.name == INTERNAL_SEMANTIC {
+                return Err("barycentric emulation needs a generic pixel input");
+            }
+            if e.cols == 0 || u16::from(e.col) + u16::from(e.cols) > 4 {
+                return Err("barycentric emulation input has an invalid component range");
+            }
+            let input = SigElement {
+                name: INTERNAL_SEMANTIC.into(),
+                index: corner_index(row, e.col, vertex),
+                interp: 1,
+                row: None,
+                col: 0,
+                cols: 0,
+                usage: 0,
+                ..e.clone()
+            };
+            let id = self.s.inputs.len();
+            self.s.inputs.push(input);
+            self.vertex_inputs.insert((source, vertex), id);
+            id
+        };
+        if col >= self.s.inputs[source].cols {
+            return Err("barycentric emulation input has an invalid component range");
+        }
+        let input = &mut self.s.inputs[id];
+        let columns = corner_columns(input.index);
+        if let Some(at) = columns[..input.cols as usize].iter().position(|&c| c == col) {
+            return Ok((id, at as u8));
+        }
+        let compact = input.cols;
+        set_corner_column(&mut input.index, compact, col);
+        input.cols += 1;
+        Ok((id, compact))
+    }
+
+    /// Places the private corner inputs once every channel they carry is known: packed beside
+    /// other corner values of the same type where a row has room, else in a free row.
+    fn place_corner_inputs(&mut self) -> Result<(), Why> {
+        // Signature element IDs are already referenced by loadInput. Pack
+        // only their physical locations, once all source channels are known.
+        let mut ids: Vec<_> = self.vertex_inputs.values().copied().collect();
+        ids.sort_unstable_by_key(|&id| (std::cmp::Reverse(self.s.inputs[id].cols), id));
+        for id in ids {
+            let e = &self.s.inputs[id];
+            if self
+                .s
+                .inputs
+                .iter()
+                .enumerate()
+                .any(|(other, input)| other != id && input.name == e.name && input.index == e.index)
+            {
+                return Err("barycentric emulation semantic collides with a title input");
+            }
+            let (row, col) = packed_corner_slot(&self.s.inputs, e.comp, e.cols)
+                .or_else(|| self.free_pixel_input_row().map(|row| (row, 0)))
+                .ok_or("barycentric emulation exceeds the pixel input register limit")?;
+            let input = &mut self.s.inputs[id];
+            input.row = Some(row);
+            input.col = col;
+        }
+        Ok(())
+    }
+
+    fn free_pixel_input_row(&self) -> Option<u32> {
+        (0..32).find(|&row| self.s.inputs.iter().all(|e| e.row != Some(row)))
+    }
+
+    /// A private input carrying the barycentric weights of interpolation mode `interp`, in a
+    /// free row ([`super::container::BARY_SEMANTIC_INDEX`]).
+    fn basis_input(&mut self, index: u32, interp: u8) -> Result<usize, Why> {
+        use super::container::INTERNAL_SEMANTIC;
+        if self.s.inputs.iter().any(|e| e.name == INTERNAL_SEMANTIC && e.index == index) {
+            return Err("barycentric emulation semantic collides with a title input");
+        }
+        let row = self.free_pixel_input_row().ok_or("barycentric emulation exceeds the pixel input register limit")?;
+        let id = self.s.inputs.len();
+        self.s.inputs.push(SigElement {
+            name: INTERNAL_SEMANTIC.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        Ok(id)
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

@@ -4225,7 +4225,7 @@ mod host {
     }
 
     /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,
-    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`, `Space`, `LShift`, `RShift`.
     fn key_code(name: &str) -> Option<u8> {
         Some(match name.trim() {
             "Enter" => 0x0D,
@@ -4236,6 +4236,9 @@ mod host {
             "Down" => 0x28,
             "Left" => 0x25,
             "Right" => 0x27,
+            "LShift" => 0xA0,
+            "RShift" => 0xA1,
+            "Space" => 0x20,
             k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
             _ => return None,
         })
