@@ -3991,3 +3991,27 @@ fn wave64_uav_order_negative_controls_and_divergent_safety() {
         assert_eq!(out[0], expected);
     }
 }
+
+/// Diagnostic, ignored: `DARNER_FORMS_DIR=<folder of dumped .cdxil>` translates each for a
+/// 32-lane host and prints its name before what `DARNER_WAVE_WHY=1` reports, so the wave64
+/// form each program takes can be told (`FORM <file>` then the retry lines, then `END`).
+#[test]
+#[ignore]
+fn forms_of_dumped_containers() {
+    let Ok(dir) = std::env::var("DARNER_FORMS_DIR") else {
+        eprintln!("DARNER_FORMS_DIR not set");
+        return;
+    };
+    let was = super::lower::TEST_HOST_WAVE.replace(Some(32));
+    let mut files: Vec<_> = std::fs::read_dir(&dir).expect("folder").flatten().map(|e| e.path()).collect();
+    files.sort();
+    for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "cdxil")) {
+        let bytes = std::fs::read(f).expect("read");
+        eprintln!("FORM {}", f.file_name().unwrap_or_default().to_string_lossy());
+        match super::translate(&bytes) {
+            Ok(_) => eprintln!("END ok"),
+            Err(e) => eprintln!("END {e}"),
+        }
+    }
+    super::lower::TEST_HOST_WAVE.set(was);
+}
