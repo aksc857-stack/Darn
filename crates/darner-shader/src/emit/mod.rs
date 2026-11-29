@@ -145,7 +145,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
-pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_unknown, set_host_intel};
+pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_approximate, set_host_barycentrics_unknown, set_host_intel};
 mod barycentric;
 pub use barycentric::{barycentric_gs, needs_barycentric_fallback};
 pub use rect::rect_list_gs;
@@ -5448,6 +5448,66 @@ mod barycentric_tests {
     #[cfg(windows)]
     fn barycentric_fallback_pipeline_renders_with_packed_corners() {
         check_triangle_barycentric_fallback(true, true);
+    }
+
+    /// How many lanes the host's pixel waves have (`DARNER_DXC`, else the Windows SDK's dxc):
+    /// each pixel of a full-screen triangle writes `WaveGetLaneCount()` and its wave's active
+    /// lane count. An Intel Arc card may run pixel programs in waves of fewer than 32 lanes.
+    #[test]
+    #[ignore = "needs dxc and a card"]
+    #[cfg(windows)]
+    fn pixel_wave_lanes_on_the_card() {
+        use super::host::{Draw, Host};
+        let dxc = std::env::var("DARNER_DXC")
+            .unwrap_or_else(|_| "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe".into());
+        let dir = std::env::temp_dir().join("darner-pixel-wave-lanes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let compile = |name: &str, profile: &str, source: &str| -> Vec<u8> {
+            let src = dir.join(format!("{name}.hlsl"));
+            let out = dir.join(format!("{name}.dxil"));
+            std::fs::write(&src, source).unwrap();
+            let status = std::process::Command::new(&dxc)
+                .args(["-T", profile, "-E", "main", "-Fo"])
+                .arg(&out)
+                .arg(&src)
+                .status()
+                .expect("dxc runs");
+            assert!(status.success(), "dxc {name}");
+            std::fs::read(&out).unwrap()
+        };
+        let vs = compile(
+            "vs",
+            "vs_6_6",
+            "float4 main(float4 p : POSITION, float4 t : TEXCOORD) : SV_Position { return p + t * 0; }",
+        );
+        let ps = compile(
+            "ps",
+            "ps_6_6",
+            "float4 main(float4 at : SV_Position) : SV_Target { return float4(WaveGetLaneCount(), WaveActiveCountBits(true), WaveGetLaneIndex(), 1); }",
+        );
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no card");
+            return;
+        };
+        let root = host.root_signature_for(&[]).unwrap();
+        let pso = host.pipeline_with(&root, &vs, &ps).expect("pipeline");
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.5, 1.0, 0.0,
+            0.0, 0.0, 0.0,
+        ];
+        let texels = host
+            .draw(
+                &root,
+                &pso,
+                &Draw { roots: Vec::new(), textures: &[], samplers: &[], vertices: &vertices, stride: 32, size: (64, 64), mesh_groups: 0 },
+            )
+            .unwrap();
+        let mut counts = std::collections::BTreeMap::new();
+        for t in &texels {
+            *counts.entry((t[0] as u32, t[1] as u32)).or_insert(0u32) += 1;
+        }
+        eprintln!("PIXEL WAVES (lane count, active lanes) -> pixels: {counts:?}");
     }
 
     fn check_triangle_barycentric_fallback(_draw: bool, packed: bool) {

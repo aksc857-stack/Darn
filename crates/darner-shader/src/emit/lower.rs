@@ -836,6 +836,18 @@ pub fn set_host_barycentrics_unknown() {
     HOST_BARYCENTRICS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Diagnostics only (`DARNER_BARYCENTRICS=approximate`): no native barycentrics and no
+/// geometry stage either. A pixel program's barycentrics are a third each and a value at
+/// computed weights is the input interpolated as usual: wrong in detail, but the program
+/// needs no inputs a mesh stage lacks, so mesh pipelines are not refused for it.
+pub fn set_host_barycentrics_approximate() {
+    HOST_BARYCENTRICS.store(3, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn host_barycentrics_approximate() -> bool {
+    host_barycentrics_setting() == 3
+}
+
 /// Whether pixel programs may use native barycentrics.
 pub fn host_barycentrics_supported() -> bool {
     host_barycentrics_setting() == 1
@@ -3330,6 +3342,9 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if host_barycentrics_approximate() {
+            return Val::I32(self.s.m.i32(0x3EAA_AAAB));
         }
         if !host_barycentrics_supported() {
             let id = if let Some(&id) = self.bary_inputs.get(&mode) {
@@ -12714,8 +12729,11 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        let approximate = host_barycentrics_approximate() && matches!(eval, Eval::Weights { .. });
         let mode = match eval {
             Eval::Mode(mode) => mode,
+            // (approximate: interpolated as usual, perspective)
+            Eval::Weights { .. } if approximate => 2,
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -12742,6 +12760,12 @@ impl<'a> Lower<'a> {
                 return Err("one input interpolated two ways");
             }
             e.interp = mode;
+        }
+        if approximate {
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
         }
         let Eval::Weights { p0, i, j } = eval else {
             return match self.load_any_input(id, col) {

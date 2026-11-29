@@ -2241,8 +2241,12 @@ fn create() -> anyhow::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
             .ok()
             .map(|()| o3.BarycentricsSupported.as_bool());
-        let emulate = std::env::var("DARNER_BARYCENTRICS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("emulate"));
+        let asked = std::env::var("DARNER_BARYCENTRICS").unwrap_or_default();
+        let emulate = asked.trim().eq_ignore_ascii_case("emulate");
+        // diagnostics: barycentrics a third each, mesh pipelines not refused for them
+        let approximate = cfg!(feature = "diagnostics") && asked.trim().eq_ignore_ascii_case("approximate");
         match barycentrics {
+            Some(false) | None if approximate => darner_shader::emit::set_host_barycentrics_approximate(),
             _ if emulate => darner_shader::emit::set_host_barycentrics(false),
             Some(supported) => darner_shader::emit::set_host_barycentrics(supported),
             None => darner_shader::emit::set_host_barycentrics_unknown(),
