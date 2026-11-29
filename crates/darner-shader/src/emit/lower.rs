@@ -1061,11 +1061,24 @@ pub fn sampled_marks_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(host_intel())]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host is an Intel card ([`host_intel`]).
+pub fn set_host_intel(on: bool) {
+    HOST_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host is an Intel card: some forms and defaults differ there (part of
+/// [`host_settings`] and the translation fingerprint).
+pub(crate) fn host_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).

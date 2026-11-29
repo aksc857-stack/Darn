@@ -309,6 +309,11 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
 }
 
+/// Whether `device` is an Intel card's.
+pub(crate) fn intel(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x8086)
+}
+
 /// Whether `device`'s card runs indirect dispatches of more than 65,535
 /// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
 fn wide_card(device: &ID3D12Device) -> bool {
