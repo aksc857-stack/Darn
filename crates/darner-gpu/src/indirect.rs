@@ -315,9 +315,11 @@ pub(crate) fn intel(device: &ID3D12Device) -> bool {
 }
 
 /// Whether `device`'s card runs indirect dispatches of more than 65,535
-/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
+/// groups in x as asked ([`widest`]): AMD's, NVIDIA's and Intel's (an Arc A770
+/// ran every group of 67,440, 115,200 and 2^20 once each,
+/// `card_runs_wide_indirect_dispatches`, 2026-11-29).
 fn wide_card(device: &ID3D12Device) -> bool {
-    matches!(vendor(device), Some(0x1002 | 0x10de))
+    matches!(vendor(device), Some(0x1002 | 0x10de | 0x8086))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
