@@ -614,7 +614,7 @@ impl Word for f32 {
 /// stream (`DARNER_THIN_COALESCE=1`, off by default).
 fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_THIN_COALESCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::var("DARNER_THIN_COALESCE").is_some_and(|v| v == "1"))
 }
 
 /// Calls left out as repeats since the last line of the log.

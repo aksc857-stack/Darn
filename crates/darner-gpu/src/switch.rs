@@ -10,9 +10,65 @@ fn value_is_on(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| v != "0")
 }
 
-/// Whether the environment variable `name` switches something on.
+/// Whether the environment variable `name` switches something on (or, unset, its
+/// [`intel_default`] does).
 pub(crate) fn on(name: &str) -> bool {
-    value_is_on(std::env::var_os(name).as_deref())
+    match std::env::var_os(name) {
+        Some(value) => value_is_on(Some(&value)),
+        None => value_is_on(intel_default(name).map(OsStr::new)),
+    }
+}
+
+/// Whether the host card is an Intel one ([`set_intel`]).
+static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switches an Intel card gets when their variables are unset (`docs/arc-perf-frame.md`):
+/// the CPU-side work the Arc A770's frame was found bound by, untimed on that card when
+/// these were made defaults. Each is turned off as before by setting its variable (`0`).
+///
+/// - `DARNER_LAZY_COMPARE_MB`, `DARNER_LAZY_NARROW`: the constants heap (174 MB), declared
+///   written by the skinning passes, no longer makes every constant fill out of it wait for
+///   flights or be planned onto the card (47-137 ms a frame of the submitting thread in the
+///   prison cell). Accepted: a piece written for the first time is read as the title has it
+///   until the sweep finds it.
+/// - `DARNER_CARD_STEPS_JOIN`: the ~1,000 copies of some hundred bytes a frame into the
+///   buffer between, joined where their places lie within 4 KiB of one another.
+/// - `DARNER_TABLE_SAME`, `DARNER_ROOT_SAME`, `DARNER_THIN_COALESCE`: table entries and
+///   root views bound again unchanged, and state calls repeated, not gone through again.
+const INTEL_DEFAULTS: [(&str, &str); 6] = [
+    ("DARNER_LAZY_COMPARE_MB", "64"),
+    ("DARNER_LAZY_NARROW", "1"),
+    ("DARNER_CARD_STEPS_JOIN", "4096"),
+    ("DARNER_TABLE_SAME", "1"),
+    ("DARNER_ROOT_SAME", "1"),
+    ("DARNER_THIN_COALESCE", "1"),
+];
+
+/// Notes the host card's vendor (when the device is made, before any list is translated),
+/// and logs the defaults it brings.
+pub(crate) fn set_intel(intel: bool) {
+    INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+    if intel {
+        let taken: Vec<String> = INTEL_DEFAULTS
+            .iter()
+            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        tracing::info!(defaults = %taken.join(" "), "switches an Intel card gets unless set");
+    }
+}
+
+/// The value an Intel card gives `name` when it is unset ([`INTEL_DEFAULTS`]).
+fn intel_default(name: &str) -> Option<&'static str> {
+    if !INTEL.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    INTEL_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, value)| *value)
+}
+
+/// `std::env::var(name)`, or unset, its [`intel_default`].
+pub(crate) fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().or_else(|| intel_default(name).map(String::from))
 }
 
 /// A switch that is on unless its variable is `0`, read once; with

@@ -886,7 +886,8 @@ fn emit_strict(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    // A program named for the paired form (`DARNER_PAIRED_ONLY`) takes it before the plain
+    // A program named for the paired form (`DARNER_PAIRED_ONLY`, or on Intel the HBO pass,
+    // [`hbo_paired`]) takes it before the plain
     // lowering, which may translate a console wave64 program as two host waves exchanging its
     // cross-lane values through group barriers: `CS_GenerateMaterialMasks` did so with five,
     // and without their waits its dispatch took 3.5 ms on an Arc A770 instead of 20.5
@@ -894,8 +895,7 @@ fn emit_strict(
     if native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
-        && paired_only().is_some()
-        && pairs_for(c)
+        && (paired_only().is_some() && pairs_for(c) || hbo_paired(&c.digest))
     {
         let r = paired(c, native, p, io, res);
         if std::env::var_os("DARNER_WAVE_WHY").is_some() {
@@ -1515,6 +1515,23 @@ fn safe_single_wave_widen(
         }
     }
     true
+}
+
+/// `deferred_tiled:CS_DepthProcessingHBO` (`#2f03a2df10503cef`).
+const DEPTH_HBO: [u8; 16] = [0x6e, 0x87, 0xde, 0x15, 0xf8, 0x3d, 0xa7, 0xf6, 0x92, 0x2a, 0xba, 0xd0, 0xbb, 0x32, 0xf9, 0x8c];
+
+/// Whether the HBO pass (digest `digest`) takes the paired form first on an Intel card
+/// (`DARNER_HBO_PAIRED=0`: not). The most expensive single dispatch of the prison cell's
+/// frame on an A770 (about 17 ms of ~175 in a replay, 14.5 ms a frame in play), one console
+/// wave of 64 lanes to a group and no barrier on the console; its plain lowering is two host
+/// waves trading values through 26 group barriers, as a wave OR is used as data. Paired it
+/// translates and validates with 13 barriers, each reached by the group's one host wave, and
+/// 2.3 times the code (docs/arc-perf-frame.md). Not timed on the card when made the default.
+fn hbo_paired(digest: &[u8; 16]) -> bool {
+    *digest == DEPTH_HBO
+        && lower::host_intel()
+        && std::env::var_os("DARNER_HBO_PAIRED").is_none_or(|v| v != "0")
+        && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0")
 }
 
 /// `tiled_lighting:CS_ClusterLightsWorldSpace` (`#d3e5b737ea7cc150`).

@@ -35,7 +35,7 @@ use crate::shadow::{CardSpan, Shadow};
 pub(super) fn min() -> Option<u64> {
     static MIN: OnceLock<Option<u64>> = OnceLock::new();
     *MIN.get_or_init(|| {
-        let mb = std::env::var("DARNER_LAZY_COMPARE_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+        let mb = crate::switch::var("DARNER_LAZY_COMPARE_MB")?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
         tracing::info!(
             mb,
             hot = hot_life(),
@@ -68,7 +68,7 @@ fn sweep_len() -> usize {
 pub(super) fn narrow() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = min().is_some() && std::env::var_os("DARNER_LAZY_NARROW").is_some_and(|v| v == "1");
+        let on = min().is_some() && crate::switch::var("DARNER_LAZY_NARROW").is_some_and(|v| v == "1");
         if on {
             tracing::info!("flights' writes to big card copies count only where written lately (DARNER_LAZY_NARROW)");
         }
