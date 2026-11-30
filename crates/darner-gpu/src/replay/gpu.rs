@@ -354,7 +354,9 @@ pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
             Quality: d.samples[1],
         },
         Layout: D3D12_TEXTURE_LAYOUT(d.layout),
-        Flags: D3D12_RESOURCE_FLAGS(d.flags),
+        // (one adapter here: a resource made for sharing across adapters needs a shared heap,
+        // which the heaps are not made as)
+        Flags: D3D12_RESOURCE_FLAGS(d.flags & !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0),
     }
 }
 

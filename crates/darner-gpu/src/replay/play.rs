@@ -871,20 +871,110 @@ impl Player {
                 })
                 .collect()
         });
+        // A card of resource heap tier 1 (an Intel Arc A770) takes a heap only for one kind of
+        // resource: the kind of what the capture places in each, where it is one.
+        let tier1 = {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: plain query.
+            unsafe { self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32) }
+                .is_ok_and(|()| o.ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_1)
+        };
+        let mut kinds: HashMap<u32, i32> = HashMap::new();
+        if tier1 {
+            for r in &self.frame.resources {
+                let Place::Placed { heap, .. } = r.place else { continue };
+                let kind = if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0
+                } else if r.desc.flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)
+                    != 0
+                {
+                    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0
+                } else {
+                    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0
+                };
+                kinds.entry(heap).and_modify(|k| if *k != kind { *k = -1 }).or_insert(kind);
+            }
+            let mixed = kinds.values().filter(|&&k| k == -1).count();
+            tracing::info!(heaps = kinds.len(), mixed, "a card of resource heap tier 1: each heap made for one kind of resource");
+        }
         for h in &self.frame.heaps {
             if lean_heaps.as_ref().is_some_and(|k| !k.contains(&h.id)) {
                 continue;
             }
+            let deny = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+            let kind = match kinds.get(&h.id) {
+                Some(&k) if k > 0 && h.flags & deny == 0 => k,
+                // nothing placed in it: buffers
+                None if tier1 && h.flags & deny == 0 => D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0,
+                _ => 0,
+            };
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: D3D12_HEAP_FLAGS((h.flags & !DROP) | kind),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
-            unsafe { self.device.CreateHeap(&desc, &mut heap) }
-                .with_context(|| format!("heap {}", h.id))?;
+            let mut made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+            // An Intel Arc card refuses shader atomics in write-back system memory (a custom
+            // heap the live run made otherwise): without them, then as a default heap.
+            let atomics = D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS.0;
+            if let Err(e) = &made {
+                // SAFETY: plain query.
+                let removed = unsafe { self.device.GetDeviceRemovedReason() };
+                tracing::warn!(heap = h.id, error = %e, ?removed, "heap as recorded refused");
+            }
+            if made.is_err() && desc.Flags.0 & atomics != 0 {
+                let fewer = D3D12_HEAP_DESC { Flags: D3D12_HEAP_FLAGS(desc.Flags.0 & !atomics), ..desc };
+                // SAFETY: as above.
+                made = unsafe { self.device.CreateHeap(&fewer, &mut heap) };
+                if let Err(e) = &made {
+                    tracing::warn!(heap = h.id, error = %e, "heap without shader atomics refused");
+                }
+                if made.is_err() && desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM {
+                    let combined = D3D12_HEAP_DESC {
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                            ..desc.Properties
+                        },
+                        ..fewer
+                    };
+                    // SAFETY: as above.
+                    made = unsafe { self.device.CreateHeap(&combined, &mut heap) };
+                    if let Err(e) = &made {
+                        tracing::warn!(heap = h.id, error = %e, "write-combined heap refused");
+                    }
+                }
+                if made.is_err() && desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM {
+                    let default = D3D12_HEAP_DESC {
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        ..fewer
+                    };
+                    // SAFETY: as above.
+                    made = unsafe { self.device.CreateHeap(&default, &mut heap) };
+                    if let Err(e) = &made {
+                        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+                        // SAFETY: plain query.
+                        let _ = unsafe {
+                            self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32)
+                        };
+                        tracing::warn!(heap = h.id, error = %e, heap_tier = o.ResourceHeapTier.0, flags = default.Flags.0, "default heap refused");
+                    }
+                }
+                if made.is_ok() {
+                    tracing::warn!(heap = h.id, "heap made without shader atomics or in the card's memory: the host refused it as recorded");
+                }
+            }
+            made
+                .with_context(|| {
+                    let p = &desc.Properties;
+                    format!(
+                        "heap {}: {} bytes, alignment {}, flags {:#x}, type {} page {} pool {}",
+                        h.id, desc.SizeInBytes, desc.Alignment, desc.Flags.0, p.Type.0, p.CPUPageProperty.0, p.MemoryPoolPreference.0
+                    )
+                })?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
         let mut failed = 0;
@@ -2442,8 +2532,11 @@ impl Player {
                 _ => None,
             };
             let mut built = Vec::new();
-            for cmds in lists {
+            for (j, cmds) in lists.iter().enumerate() {
                 let open = self.open(&heap, &mut next)?;
+                // Named so that a breadcrumb report says which recorded list stopped.
+                // SAFETY: naming a live list.
+                let _ = unsafe { open.1.SetName(&windows::core::HSTRING::from(format!("replay submit {i} list {j}"))) };
                 let stamps = self.translate(
                     &open.1,
                     cmds,
@@ -3280,7 +3373,20 @@ impl Player {
         let _awake = if o.awake { crate::host::awake::replay(&self.device) } else { None };
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
-            stamps.push(self.once(o, &mut made)?);
+            match self.once(o, &mut made) {
+                Ok(s) => stamps.push(s),
+                Err(error) => {
+                    if let Some(queue) = &self.info {
+                        for message in debug_messages(queue) {
+                            tracing::error!("{message}");
+                        }
+                    }
+                    if o.breadcrumbs {
+                        log_replay_breadcrumbs(&self.device);
+                    }
+                    return Err(error);
+                }
+            }
         }
         self.finish(o, made, &stamps)
     }
@@ -3714,17 +3820,48 @@ fn log_replay_breadcrumbs(device: &ID3D12Device) {
         {
             tracing::error!(va = format_args!("{:#x}", fault.PageFaultVA), "replay GPU page fault");
         }
-        if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            for _ in 0..32 {
-                let Some(crumb) = node.as_ref() else { break };
-                let done = crumb.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < crumb.BreadcrumbCount && !crumb.pCommandHistory.is_null() {
-                    let op = *crumb.pCommandHistory.add(done as usize);
-                    tracing::error!(done, total = crumb.BreadcrumbCount, op = op.0, "incomplete replay command list");
+        match dred.GetAutoBreadcrumbsOutput() {
+            Ok(crumbs) => {
+                let mut node = crumbs.pHeadAutoBreadcrumbNode;
+                let (mut lists, mut unstarted, mut partial, mut shown) = (0u32, 0u32, 0u32, 0u32);
+                while let Some(crumb) = node.as_ref() {
+                    lists += 1;
+                    let done = crumb.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                    if done < crumb.BreadcrumbCount && !crumb.pCommandHistory.is_null() {
+                        if done == 0 {
+                            unstarted += 1;
+                        } else {
+                            partial += 1;
+                        }
+                        if done > 0 && shown < 8 {
+                            shown += 1;
+                            let name = (!crumb.pCommandListDebugNameW.is_null())
+                                .then(|| crumb.pCommandListDebugNameW.to_string().unwrap_or_default())
+                                .unwrap_or_default();
+                            // The stopped op and its neighbours, by D3D12 op number.
+                            let from = done.saturating_sub(4);
+                            let to = (done + 3).min(crumb.BreadcrumbCount);
+                            let around: Vec<String> = (from..to)
+                                .map(|k| {
+                                    let op = (*crumb.pCommandHistory.add(k as usize)).0;
+                                    if k == done { format!("[{k}:{op}]") } else { format!("{k}:{op}") }
+                                })
+                                .collect();
+                            tracing::error!(
+                                list = %name,
+                                done,
+                                total = crumb.BreadcrumbCount,
+                                op = (*crumb.pCommandHistory.add(done as usize)).0,
+                                around = %around.join(" "),
+                                "incomplete replay command list"
+                            );
+                        }
+                    }
+                    node = crumb.pNext;
                 }
-                node = crumb.pNext;
+                tracing::error!(lists, unstarted, partly_done = partial, "replay breadcrumbs");
             }
+            Err(e) => tracing::error!("no replay breadcrumbs: {e}"),
         }
     }
 }
