@@ -99,7 +99,7 @@ fn locations(
     }
 }
 
-pub(super) fn upload(
+pub(crate) fn upload(
     d: &ID3D12Device,
     l: &ID3D12GraphicsCommandList,
     t: &ID3D12Resource,
@@ -137,7 +137,7 @@ pub(super) fn upload(
     Ok(b)
 }
 
-pub(super) fn readback(
+pub(crate) fn readback(
     d: &ID3D12Device,
     host: &crate::host::Host,
     t: &ID3D12Resource,

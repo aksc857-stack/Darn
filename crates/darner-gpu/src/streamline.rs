@@ -33,7 +33,7 @@
 
 pub(crate) mod abi;
 pub mod plan;
-mod probe;
+pub(crate) mod probe;
 pub use probe::verified_check;
 pub use probe::fg::{framegen_check, combined_check};
 
@@ -202,6 +202,9 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// XeSS does it (`crate::xess`, where DLSS does not): the title's own
+    /// must not run.
+    Xess,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -1259,7 +1262,7 @@ pub fn enable_host_fsr4(dir: &Path) -> bool {
 }
 
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || crate::xess::available()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`DARNER_DLSS=1`
@@ -1293,7 +1296,7 @@ pub(crate) fn render_ratio() -> Option<f32> {
 }
 
 pub fn upscaling() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss)
+    PLAN.get().is_some_and(|p| p.dlss) || crate::xess::available()
 }
 
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
@@ -1547,17 +1550,22 @@ pub fn upscale(up: &Upscale) -> Taken {
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
-    if DLSS_GIVEN_UP.load(Relaxed) {
+    // (XeSS, if loaded, takes the upscalings DLSS gave up.)
+    let given_up = DLSS_GIVEN_UP.load(Relaxed);
+    if given_up && !crate::xess::available() {
         return Taken::No("the driver refused DLSS's upscalings (DLSS and frame generation are off for the run)");
     }
     let plan = PLAN.get();
-    let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
+    let dlss = !given_up && plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
-    let native_fg = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire);
-    let framegen = native_fg || fsr::noting();
-    if !dlss && !framegen {
+    // (Nothing for frame generation once DLSS is given up, as above.)
+    let native_fg = !given_up && plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire);
+    let framegen = native_fg || !given_up && fsr::noting();
+    // One upscaler per dispatch: XeSS only where DLSS does not take it.
+    let xess_loaded = !dlss && crate::xess::available();
+    if !dlss && !framegen && !xess_loaded {
         return Taken::No(if plan.is_none() {
-            "Streamline is not loaded"
+            "neither Streamline nor XeSS is loaded"
         } else {
             "Streamline has no device yet, or its features did not start"
         });
@@ -1571,6 +1579,17 @@ pub fn upscale(up: &Upscale) -> Taken {
     if dlss && let Err(why) = validate(up) {
         return Taken::No(why);
     }
+    // XeSS settles its context here, on the title's thread, so that what it
+    // refuses goes to the title's own upscaling (or the plain one) instead.
+    let xess = if xess_loaded {
+        match crate::xess::prepare(up) {
+            Ok(ticket) => Some(ticket),
+            Err(why) if !framegen => return Taken::No(why),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
     let snapshot = native_fg && dlss && fg_snapshots_enabled();
     let up = *up;
@@ -1585,7 +1604,13 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
-            let evaluated = dlss && evaluate(host, &up, id);
+            let evaluated = if dlss {
+                evaluate(host, &up, id)
+            } else if let Some(ticket) = xess {
+                crate::xess::record(host, &up, ticket, id)
+            } else {
+                false
+            };
             if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
@@ -1595,7 +1620,13 @@ pub fn upscale(up: &Upscale) -> Taken {
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    if dlss {
+        Taken::Dlss
+    } else if xess.is_some() {
+        Taken::Xess
+    } else {
+        Taken::Noted
+    }
 }
 
 /// The title's own upscaling ran for this reason.
@@ -2520,6 +2551,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
+    crate::xess::destroyed();
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
@@ -3637,7 +3669,7 @@ const UNORDERED: u32 = 0x8;
 const COPY_DEST: u32 = 0x400;
 
 /// A stand-in texture for [`check`] (its contents are whatever the memory held).
-fn texture(
+pub(crate) fn texture(
     device: &ID3D12Device,
     size: [u32; 2],
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -3685,6 +3717,7 @@ pub(crate) fn line(frames: f64) {
         &MOVIE_PLANE_MISSES,
     ]
     .map(|c| c.swap(0, Relaxed));
+    crate::xess::line(frames);
     let opened = BINK_MOVIES_OPENED.swap(0, Relaxed);
     let closed = BINK_MOVIES_CLOSED.swap(0, Relaxed);
     tracing::info!(

@@ -316,6 +316,8 @@ pub mod rig;
 pub mod settings;
 pub mod title_window;
 #[cfg(windows)]
+pub mod xess;
+#[cfg(windows)]
 pub mod upscale_fallback;
 #[cfg(windows)]
 mod sharpen;

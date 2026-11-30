@@ -1,6 +1,6 @@
 //! Original, deterministic SR fixture. No title inputs; only the check command uses it.
 use super::*;
-mod io;
+pub(crate) mod io;
 pub mod fg;
 mod combined;
 use io::{readback, upload};
@@ -260,7 +260,7 @@ fn half(bits: u16) -> f32 {
     }
 }
 
-fn inspect(bytes: &[u8], size: [u32; 2]) -> Result<String, String> {
+pub(crate) fn inspect(bytes: &[u8], size: [u32; 2]) -> Result<String, String> {
     if bytes.len() != size[0] as usize * size[1] as usize * 8 {
         return Err("readback byte count mismatch".into());
     }

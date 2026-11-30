@@ -373,7 +373,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
-        Taken::Dlss => OK,
+        Taken::Dlss | Taken::Xess => OK,
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
@@ -383,9 +383,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             // the output keeps the last frame.
             refused(why);
             if darner_gpu::upscale_fallback::upscale(&up) {
-                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
+                once!(warn, "FidelityFX: DLSS or XeSS did not take an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
             } else {
-                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+                once!(warn, "FidelityFX: DLSS or XeSS did not take an upscaling on a context made smaller than asked; none ran");
             }
             OK
         }

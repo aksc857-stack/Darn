@@ -65,6 +65,9 @@ pub use darner_gpu::rig;
 /// The F1 menu's rows, presets and settings file, for a launcher.
 #[cfg(windows)]
 pub use darner_gpu::settings;
+/// XeSS Super Resolution where DLSS does not upscale (`DARNER_XESS`).
+#[cfg(windows)]
+pub use darner_gpu::xess;
 pub use darner_gpu::save_share;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]

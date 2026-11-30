@@ -81,6 +81,8 @@ Thumbs.db
 /nvidia-sdk/
 # AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
 /amd-sdk/
+# Intel's own files (the XeSS SDK's bin, for DARNER_XESS_DIR; never part of this repository)
+/intel-sdk/
 # What the F1 menu saved
 /darner-settings.txt
 /darner-settings.*.txt

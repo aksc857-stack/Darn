@@ -518,6 +518,9 @@ enum Command {
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.upscaler_check"))]
     UpscalerCheck {
+        /// Validate XeSS-SR (`libxess.dll`) instead of DLSS, with --iterations.
+        #[arg(long, conflicts_with_all = ["validate", "present", "device", "validate_framegen"])]
+        xess: bool,
         /// Validate deterministic SR input/output and measure synchronized host latency.
         #[arg(long, conflicts_with_all = ["present", "validate_framegen"])]
         validate: bool,
@@ -537,8 +540,8 @@ enum Command {
         /// (DLSS-G makes no frames otherwise; click the window if Windows keeps it behind).
         #[arg(long, default_value_t = 20, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(0..=300))]
         focus_wait: u32,
-        /// Evaluation count for --validate (3 warm-up evaluations, then measurements).
-        #[arg(long, default_value_t = 12, requires = "validate", value_parser = clap::value_parser!(u32).range(4..=48))]
+        /// Evaluation count for --validate and --xess (3 warm-up evaluations, then measurements).
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(4..=48))]
         iterations: u32,
         /// The output size, `<width>x<height>`.
         #[arg(long, default_value = "2560x1440")]
@@ -888,12 +891,14 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
-        Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
+        Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined, xess } => {
             let size = output
                 .split_once(['x', 'X'])
                 .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
                 .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            let lines = if combined {
+            let lines = if xess {
+                darner_hle::xess::check(size, iterations).map_err(anyhow::Error::msg)?
+            } else if combined {
                 darner_hle::streamline::combined_check(size, frames, lifecycle, focus_wait).map_err(anyhow::Error::msg)?
             } else if validate_framegen {
                 darner_hle::streamline::framegen_check(size, frames, lifecycle, focus_wait).map_err(anyhow::Error::msg)?

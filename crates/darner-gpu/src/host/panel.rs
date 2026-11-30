@@ -700,6 +700,8 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         crate::console::Console::SeriesX => "panel.console.series_x",
     };
     let dlss = crate::streamline::upscaled_lately();
+    // XeSS's, where it took the upscalings DLSS did not.
+    let xess = crate::xess::upscaled_lately();
     let ray_mode = crate::hwrt::active_mode();
     let rays = (
         match ray_mode {
@@ -724,9 +726,12 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         submit: Vec::new(),
         console,
         build: env!("DARNER_BUILD").to_owned(),
-        scene: dlss.map(|(_, scene, ..)| scene),
-        output: dlss.map_or([output.0, output.1], |(_, _, out, _)| out),
-        upscaler: upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        scene: dlss.map(|(_, scene, ..)| scene).or(xess.map(|(_, scene, _)| scene)),
+        output: dlss.map(|(_, _, out, _)| out).or(xess.map(|(_, _, out)| out)).unwrap_or([output.0, output.1]),
+        upscaler: match (dlss, xess) {
+            (None, Some((quality, ..))) => metric("XESS", quality.to_uppercase(), theme::CYAN),
+            _ => upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        },
         framegen: generated(1e3 / ms.max(0.001), crate::streamline::framegen_reading()),
         hdr: crate::host::hdr_display_info().filter(|_| super::hdr_active()).map(|[_, max, _]| max.round() as u32),
         rays,

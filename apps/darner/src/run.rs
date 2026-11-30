@@ -299,7 +299,7 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 ///
 /// `wanted`: something needs that path (DLSS, either frame generation, or
 /// `DARNER_FSR_PATH=1`). With DLSS taking the upscalings
-/// (`dlss_available`) any scale goes. Without it the title's own FidelityFX
+/// (`dlss_available`, also XeSS's) any scale goes. Without it the title's own FidelityFX
 /// upscales, and its shipping FSR4 carries the Series S tables only (1280x720
 /// or 1920x1080 in, 1920x1080 out): at another size its context is not made
 /// and the title, which does not look, divides by zero at its first upscaling
@@ -422,8 +422,13 @@ pub fn run(
             }
         }
     }
+    // XeSS (`DARNER_XESS=1`) takes the upscalings where DLSS does not: it is
+    // loaded only then, and, like DLSS, puts the title on its FidelityFX path.
+    let xess_asked = darner_hle::xess::Asked::from_env();
+    let xess = !available.dlss && darner_hle::xess::init(&xess_asked);
     let pc_fsr = execute
         && !available.dlss
+        && !xess
         && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1")
         && darner_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
     let pc_fg4 = pc_fsr && asked.fsr_framegen
@@ -435,13 +440,14 @@ pub fn run(
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path,
+        available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path || xess,
         // The PC upscaler takes the title's upscalings as DLSS does, so the
         // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
         // alone, as the combine did, left the title's FidelityFX path out
         // and no PC upscaler was ever made (DARNER_PC_FSR=1 run, 2026-11-29:
         // "upscaler available", then no context created). As AwkGrep256's c2717306 had it.
-        available.dlss || pc_fsr,
+        // XeSS likewise.
+        available.dlss || pc_fsr || xess,
         asked.series_s,
         asked.mode,
     );
@@ -465,6 +471,13 @@ pub fn run(
     }
     if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
         println!("upscaling      the title's own FidelityFX at the {} scale (DARNER_FSR_PATH=1)", mode.name());
+    }
+    if xess_asked.xess {
+        println!(
+            "upscaling      XeSS {}{}",
+            if xess { "on" } else if available.dlss { "asked, DLSS takes the upscalings" } else { "asked, not available (see the log)" },
+            upscaler.filter(|_| xess).map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
+        );
     }
     if asked.any() {
         println!(
