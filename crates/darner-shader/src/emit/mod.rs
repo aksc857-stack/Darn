@@ -886,6 +886,31 @@ fn emit_strict(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A program named for the paired form (`DARNER_PAIRED_ONLY`) takes it before the plain
+    // lowering, which may translate a console wave64 program as two host waves exchanging its
+    // cross-lane values through group barriers: `CS_GenerateMaterialMasks` did so with five,
+    // and without their waits its dispatch took 3.5 ms on an Arc A770 instead of 20.5
+    // (docs/arc-a770.md). Refused, the program goes on as before.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && paired_only().is_some()
+        && pairs_for(c)
+    {
+        let r = paired(c, native, p, io, res);
+        if std::env::var_os("DARNER_WAVE_WHY").is_some() {
+            match &r {
+                Ok((_, wave)) => eprintln!("WAVE64-FIRST paired lanes: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-FIRST paired lanes: {e}"),
+            }
+        }
+        if let Ok((shader, wave)) = r
+            && wave != Some(64)
+        {
+            return Ok(shader);
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
