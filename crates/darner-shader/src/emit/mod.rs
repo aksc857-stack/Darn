@@ -136,6 +136,8 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
+#[cfg(all(test, windows))]
+mod paired_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -1014,6 +1016,17 @@ fn emit_strict(
             }
             r
         };
+        // One host wave per console wave, two console lanes per thread (`paired`), exact and
+        // with no barrier inside the program: before every form below (folding included), the
+        // approximate ones and the wave-wide one with its group barriers. Only where asked for
+        // (`DARNER_WAVE_PAIRS=1`, `DARNER_PAIRED_ONLY=<..>`).
+        if pairs_on() && pairs_for(c) {
+            let r = paired(c, native, p, io, res);
+            report("paired lanes", &r);
+            if done(&r) {
+                return r.map(|(shader, _)| shader);
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("DARNER_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1771,6 +1784,105 @@ fn fold_first_in(c: &Container, first: &[String]) -> bool {
     container_holds(c, first)
 }
 
+/// Whether console wave64 compute programs may take the paired form ([`paired`]): off by
+/// default. `DARNER_WAVE_PAIRS=1` offers it to every such program, `DARNER_PAIRED_ONLY=<..>`
+/// to the ones it names ([`pairs_for`]), and `DARNER_WAVE_PAIRS=0` to none. (The switches
+/// are Whiplash-NVIDIA's, where the form comes from; there it is limited to a curated list
+/// because `sr_tracing:CS_Tiling_Generate_Opaque` draws dark slabs in it. Not
+/// `DARNER_WAVE_PAIR`, which is the two host waves of a console wave meeting on their own.)
+fn pairs_on() -> bool {
+    match std::env::var_os("DARNER_WAVE_PAIRS") {
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => paired_only().is_some(),
+    }
+}
+
+/// `DARNER_PAIRED_ONLY=<entry>,<entry>...`: an entry of 8 to 32 hex digits is a prefix of
+/// the container's DXBC digest (`WAVE64-SHADER digest=` with `DARNER_WAVE_WHY=1`; the light
+/// clustering's is `dd607f04...`), any other a text the container holds (a program name,
+/// `CS_ClusterLightsWorldSpace`), as `DARNER_WAVE_FOLDED_ONLY`'s. `None` unset or empty.
+fn paired_only() -> Option<&'static [String]> {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("DARNER_PAIRED_ONLY")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect()
+    });
+    (!list.is_empty()).then_some(list.as_slice())
+}
+
+/// Whether `c` takes the paired form when [`pairs_on`]: every program without a
+/// `DARNER_PAIRED_ONLY` list, else the ones it names.
+fn pairs_for(c: &Container) -> bool {
+    match paired_only() {
+        None => true,
+        Some(list) => list.iter().any(|t| paired_entry_names(t, c)),
+    }
+}
+
+/// Whether one `DARNER_PAIRED_ONLY` entry names `c` ([`paired_only`]).
+fn paired_entry_names(entry: &str, c: &Container) -> bool {
+    let hex = (8..=32).contains(&entry.len()) && entry.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex {
+        let digest: String = c.digest.iter().map(|b| format!("{b:02x}")).collect();
+        return digest.starts_with(&entry.to_ascii_lowercase());
+    }
+    let t = entry.as_bytes();
+    c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+}
+
+/// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form
+/// ([`lower::with_paired_lanes`]): each console wave run by one host wave of 32 lanes, each
+/// thread two of its lanes, with every per-lane branch taken by the whole wave as the console
+/// takes it ([`structure::structure_wide`]), so that a host wave's threads go the same way and
+/// EXEC stays each lane's guard. The program's barriers are reached by whole host waves where
+/// the console's waves reach them; the only barriers added are on entry, where a group of
+/// several console waves numbers its waves (`lower::paired_wave_base_prologue`). A thread
+/// group whose console waves are not full would need the lanes past its end kept out of every
+/// effect: refused. (From Whiplash-NVIDIA, 2026-11-30: `docs/arc-perf-comparison.md`.)
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported { offset: 0, what: "paired lanes outside compute" });
+    };
+    if !cs.threads.iter().product::<u32>().is_multiple_of(64) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group that does not fill its console waves",
+        });
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    // (descriptors and addresses stay those traced on the lanes' own paths, `res`: knowing
+    // less of a lane's way, the wave-wide structure would miss some of them)
+    lower::take_needs();
+    lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
+}
+
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
 /// ([`crate::fold`]): the wave32 program the rewrite makes, through every stage as any
 /// wave32 program goes (its own retries included).
@@ -2055,7 +2167,8 @@ fn emit_program(
     let Ok((_, Some(wave))) = &first else {
         return first;
     };
-    if !loops_wave(native) || !st.host_wide.is_empty() {
+    // (the paired form's host wave is the console's: no loop to take per host wave)
+    if !loops_wave(native) || !st.host_wide.is_empty() || lower::is_paired() {
         return first;
     }
     let loops = lower::loop_branches(p, st);
