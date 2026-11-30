@@ -189,6 +189,8 @@ pub struct Report {
     pub delta_ms: Vec<f64>,
     /// Of the last loop, by submission: lists, ms.
     pub submits: Vec<(usize, f64)>,
+    /// Of the last loop, by list (its place in the frame, as `--listing` numbers it): ms.
+    pub lists: Vec<(usize, f64)>,
     /// With detailed timing: ms (median of the loops) and count by category.
     pub categories: Vec<(String, f64, u32)>,
     /// With detailed timing: ms, count and name of the costliest pipelines.
@@ -237,6 +239,13 @@ impl Report {
                 .collect::<Vec<_>>()
                 .join(", ")
         });
+        if !self.lists.is_empty() {
+            let mut costliest = self.lists.clone();
+            costliest.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let _ = writeln!(t, "  costliest lists (list: ms): {}", {
+                costliest.iter().take(15).map(|(i, ms)| format!("{i}: {ms:.2}")).collect::<Vec<_>>().join(", ")
+            });
+        }
         if !self.categories.is_empty() {
             let _ = writeln!(t, "  by kind of command, ms (commands):");
             for (name, ms, n) in &self.categories {
@@ -3443,6 +3452,7 @@ impl Player {
             .iter()
             .map(|(_, l)| (l.len(), each(l)))
             .collect();
+        report.lists = lists.iter().enumerate().map(|(i, l)| (i, ms(l.first, l.last))).collect();
         report
             .busy_ms
             .push(report.submits.iter().map(|s| s.1).sum());
