@@ -4687,6 +4687,12 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        // `DARNER_LEGACY_PLAIN=1` (a diagnostic, wrong where 0 meets an infinity or no number):
+        // every legacy product a plain one, to time what the zero checks cost at most.
+        static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PLAIN.get_or_init(|| std::env::var_os("DARNER_LEGACY_PLAIN").is_some_and(|v| v == "1")) {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
