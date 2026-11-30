@@ -286,6 +286,22 @@ pub fn lds_clamped_mesh() -> bool {
     CLAMPED_MESH.get()
 }
 
+/// `DARNER_WAVE_SIZE_FREE=<16-digit hash>,...` (a diagnostic): those programs declare no wave
+/// size, so the host compiler picks its own SIMD width. Their cross-lane operations may then
+/// read lanes of another host wave: for timing what a forced width costs, not for play.
+pub(crate) fn wave_size_free() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("DARNER_WAVE_SIZE_FREE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    !list.is_empty() && PROGRAM.with(|p| list.iter().any(|h| p.borrow().starts_with(h.as_str())))
+}
+
 /// Runs `f` (a translation) with `hash` (16 hex digits of the container's BLAKE3) as the program
 /// being translated, for the settings that name programs ([`lds_bounds_exempt`]). What was on the
 /// thread before (the outer program of a nested call, or none) is put back when `f` returns or

@@ -1657,7 +1657,7 @@ impl<'a> Lower<'a> {
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if (console_lanes || one_wave && s.lds_dwords > 0) && !analysis::wave_size_free() {
                 s.wave_size = Some(wave);
             }
         }
