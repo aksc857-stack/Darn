@@ -1026,7 +1026,7 @@ fn emit_strict(
             crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
             _ => 0,
         };
-        let scene_kernel = wide_by_default(&c.digest, threads);
+        let scene_kernel = wide_by_default(&c.digest, threads) && !cluster_lights_approximate(&c.digest);
         // The preferred build validates this one additional 64-thread water
         // lighting program with its wave-wide route. Keep it isolated for a
         // matched trial on this renderer, where the lowering has diverged.
@@ -1480,6 +1480,22 @@ fn safe_single_wave_widen(
 /// threads to a group has its per-lane branches taken wave-wide ([`widen`]) when no other form
 /// translates it, with `DARNER_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
+/// `tiled_lighting:CS_ClusterLightsWorldSpace` (`#d3e5b737ea7cc150`).
+const CLUSTER_LIGHTS: [u8; 16] = [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34];
+
+/// Whether the light clustering keeps its per-half (approximate) form, out of
+/// [`wide_by_default`]: on an Intel card unless `DARNER_CLUSTER_LIGHTS_EXACT=1`. It was made
+/// exact for the Arc's checkerboard, which turned out to be the shadow masks' LDS race
+/// (`lower::lds_wave_fence_on`). In a replay of the prison cell on an A770, the exact form took
+/// 244 of the frame's 523 ms on the card (its barriers) and the approximate one too little to
+/// list, with pictures as alike as two runs of the exact form (46.3 dB; docs/arc-a770.md).
+fn cluster_lights_approximate(digest: &[u8; 16]) -> bool {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *digest == CLUSTER_LIGHTS
+        && lower::host_intel()
+        && !*EXACT.get_or_init(|| std::env::var_os("DARNER_CLUSTER_LIGHTS_EXACT").is_some_and(|v| v == "1"))
+}
+
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
     const GROUPS_OF_64: [[u8; 16]; 18] = [
         [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
