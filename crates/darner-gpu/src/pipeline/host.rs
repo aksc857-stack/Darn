@@ -764,15 +764,35 @@ impl HostPipeline {
             .and_then(|(s, _)| s.translated())
             .is_some_and(|t| darner_shader::emit::needs_barycentric_fallback(&t.host.dxil));
         if mesh.is_some() {
-            if fallback_ps {
-                tracing::warn!(?shaders, "mesh pipeline needs barycentrics the host lacks: no geometry stage after a mesh stage");
-                return None;
-            }
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
             let mesh_shader = &stages[0].0;
+            let needs_link = mesh_shader.translated()?.mesh_requires_link;
+            // The barycentric fallback's geometry stage cannot follow a mesh stage: such a pixel
+            // program is translated again for this pipeline with approximate barycentrics (a
+            // third each), so its draws are made, shaded wrong in detail, instead of refused.
+            let approximate_ps = if fallback_ps {
+                let pixel = &stages.get(1)?.0;
+                let made = crate::shader_cache::mesh_pixel_approximate(&pixel.container, needs_link, pixel.masked);
+                match made {
+                    Ok(shader) if !darner_shader::emit::needs_barycentric_fallback(&shader.dxil) => {
+                        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            tracing::info!(?shaders, "mesh pipeline: pixel program with approximate barycentrics (no geometry stage after a mesh stage)");
+                        }
+                        Some(shader)
+                    }
+                    made => {
+                        let error = made.err().unwrap_or_else(|| "still needs the geometry stage".to_owned());
+                        tracing::warn!(%error, ?shaders, "mesh pipeline needs barycentrics the host lacks: no geometry stage after a mesh stage");
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
             // A mesh program whose outputs pass D3D12's 32 KiB is taken
             // without those this pipeline's pixel program never reads, and
             // that one with the inputs to match (`mesh_link`, #4672).
@@ -782,19 +802,29 @@ impl HostPipeline {
             let linked;
             let mut ms = code(0);
             let mut ps = code(1);
-            if mesh_shader.translated()?.mesh_requires_link {
+            if let Some(shader) = &approximate_ps {
+                ps = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.dxil.as_ptr().cast(),
+                    BytecodeLength: shader.dxil.len(),
+                };
+            }
+            if needs_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 let link = || -> Result<_, String> {
-                    let pixel = stages
-                        .get(1)
-                        .map(|(pixel, _)| {
-                            linked_shader(
-                                &pixel.container,
-                                MeshLink::Pixel { masked: pixel.masked },
-                            )
-                        })
-                        .transpose()
-                        .map_err(|error| format!("pixel: {error}"))?;
+                    let pixel = match &approximate_ps {
+                        // (already linked when the mesh shader needs it)
+                        Some(shader) => Some(shader.clone()),
+                        None => stages
+                            .get(1)
+                            .map(|(pixel, _)| {
+                                linked_shader(
+                                    &pixel.container,
+                                    MeshLink::Pixel { masked: pixel.masked },
+                                )
+                            })
+                            .transpose()
+                            .map_err(|error| format!("pixel: {error}"))?,
+                    };
                     let pixel_dxil = pixel.as_ref().map(|pixel| pixel.dxil.as_slice());
                     let mesh = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
                         .map_err(|error| format!("mesh: {error}"))?;

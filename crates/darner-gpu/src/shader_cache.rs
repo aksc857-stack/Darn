@@ -71,7 +71,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 56] = [
+const KEYED: [&str; 57] = [
+    "DARNER_LDS_WAVE_FENCE",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
@@ -337,11 +338,20 @@ pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<Host
 /// apart from its plain one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_as(container, None, true)
+    shader_variant_as(container, None, true, false)
+}
+
+/// The translation of a pixel shader container for a mesh pipeline on a host without native
+/// barycentrics (`darner_shader::emit::with_approximate_barycentrics`): linked like
+/// [`linked_shader`] when the mesh shader needs it, under its own cache key.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mesh_pixel_approximate(container: &[u8], linked: bool, masked: bool) -> Result<HostShader, String> {
+    let link = linked.then_some(MeshLink::Pixel { masked });
+    shader_variant_as(container, link, masked, true)
 }
 
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
-    shader_variant_as(container, link, false)
+    shader_variant_as(container, link, false, false)
 }
 
 fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
@@ -380,7 +390,7 @@ fn variant_key(
     key
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool, approximate: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
@@ -392,6 +402,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
+        let run = || if approximate { emit::with_approximate_barycentrics(run) } else { run() };
         emit::with_program(&hash[..16], || {
             let out = if masked { emit::with_pixel_mask(run) } else { run() };
             // (The programs still held to their header's LDS size, to find the face ones
@@ -409,7 +420,13 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let mut key = variant_key(build(), link.as_ref(), masked);
+    if approximate {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"approximate barycentrics");
+        key = *hasher.finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),

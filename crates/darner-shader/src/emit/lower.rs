@@ -103,6 +103,10 @@ pub(crate) struct Lowered {
     /// Group barriers emitted (a wait for every thread of the group).
     #[cfg(test)]
     pub group_barriers: u32,
+    /// Shared-memory fences emitted before LDS accesses of an unsplit wave
+    /// ([`lds_wave_fence_on`]).
+    #[cfg(test)]
+    pub lds_fences: u32,
     /// Per-wave meets emitted, one wait block each.
     #[cfg(test)]
     pub half_meets: u32,
@@ -717,6 +721,8 @@ struct Lower<'a> {
     #[cfg(test)]
     group_barriers: u32,
     #[cfg(test)]
+    lds_fences: u32,
+    #[cfg(test)]
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
@@ -848,17 +854,42 @@ fn host_barycentrics_approximate() -> bool {
     host_barycentrics_setting() == 3
 }
 
+/// A pixel program whose barycentric fallback needs more private inputs than a host pixel
+/// stage has: [`super::translate`] translates it again with [`with_approximate_barycentrics`].
+pub(crate) const BARY_INPUT_LIMIT: &str = "barycentric emulation exceeds the pixel input register limit";
+
 /// Whether pixel programs may use native barycentrics.
 pub fn host_barycentrics_supported() -> bool {
     host_barycentrics_setting() == 1
 }
 
 pub(crate) fn host_barycentrics_setting() -> u32 {
+    if APPROXIMATE_HERE.get() {
+        return 3;
+    }
     #[cfg(test)]
     if let Some(setting) = TEST_BARYCENTRICS.get() {
         return setting;
     }
     HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// See [`with_approximate_barycentrics`].
+    static APPROXIMATE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` (a translation) with the approximate barycentrics of
+/// [`set_host_barycentrics_approximate`], on this thread only: for a pixel program a mesh
+/// pipeline pairs with on a host without native barycentrics, where the geometry stage the
+/// fallback needs cannot follow a mesh stage. Its barycentrics are a third each (shading
+/// wrong in detail), but the draws are made instead of refused; vertex pipelines keep the
+/// exact fallback. The caller keeps such translations apart from the plain ones.
+pub fn with_approximate_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+    let was = APPROXIMATE_HERE.replace(true);
+    let r = f();
+    APPROXIMATE_HERE.set(was);
+    r
 }
 
 #[cfg(test)]
@@ -1081,6 +1112,29 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
     s.filter & !1 == 0x14 && s.address == [3, 3, 3]
 }
 
+/// A shared-memory fence (no wait for the group) before every LDS access of a compute program
+/// whose console wave is not split across host waves: on by default on an Intel card
+/// ([`host_intel`]), `DARNER_LDS_WAVE_FENCE=1` on any card, `=0` on none. A console wave runs its LDS accesses in order, so one lane's `ds_write`
+/// is seen by the other lanes' next `ds_read` without an `s_barrier`
+/// (`CS_GenerateShadowMasks_Checkerboard_NoHair` hands each 4x8 group's atlas slot to its
+/// lanes that way). In D3D12 that is a race between threads, which a host compiler may
+/// reorder: on Intel Arc the lanes then read a stale slot and whole 8x8 shadow tiles come out
+/// wrong (docs/arc-a770.md). Without the switch it follows the host, so call it after
+/// [`set_host_intel`].
+pub fn lds_wave_fence_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_WAVE_FENCE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("DARNER_LDS_WAVE_FENCE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(host_intel)
+}
+
 /// Whether LDS atomics in loops go without a meeting of the host waves ([`LdsOrder::looped`];
 /// `DARNER_LDS_LOOP_ATOMICS=0`: they meet, as before 2026-11-27).
 fn loop_atomics_on() -> bool {
@@ -1235,6 +1289,8 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's [`lds_wave_fence_on`], for its thread only.
+    pub(super) static TEST_LDS_WAVE_FENCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2074,6 +2130,8 @@ impl<'a> Lower<'a> {
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
+            #[cfg(test)]
+            lds_fences: 0,
             #[cfg(test)]
             half_meet_count: 0,
             tlas_srvs: rq.tlas_bindings.clone(),
@@ -2969,6 +3027,8 @@ impl<'a> Lower<'a> {
             has_abort: self.abort.is_some(),
             #[cfg(test)]
             group_barriers: self.group_barriers,
+            #[cfg(test)]
+            lds_fences: self.lds_fences,
             #[cfg(test)]
             half_meets: self.half_meet_count,
             #[cfg(test)]
@@ -7113,6 +7173,19 @@ impl<'a> Lower<'a> {
                     self.meet();
                     met = true;
                 }
+            }
+        } else if !self.split_lds
+            && self.s.threads.is_some()
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && lds_wave_fence_on()
+        {
+            // (see [`lds_wave_fence_on`]: the order a console wave keeps between its lanes)
+            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            #[cfg(test)]
+            {
+                self.lds_fences += 1;
             }
         }
         if lds_access {
@@ -12907,7 +12980,7 @@ impl<'a> Lower<'a> {
             }
             let (row, col) = packed_corner_slot(&self.s.inputs, e.comp, e.cols)
                 .or_else(|| self.free_pixel_input_row().map(|row| (row, 0)))
-                .ok_or("barycentric emulation exceeds the pixel input register limit")?;
+                .ok_or(BARY_INPUT_LIMIT)?;
             let input = &mut self.s.inputs[id];
             input.row = Some(row);
             input.col = col;
@@ -12926,7 +12999,7 @@ impl<'a> Lower<'a> {
         if self.s.inputs.iter().any(|e| e.name == INTERNAL_SEMANTIC && e.index == index) {
             return Err("barycentric emulation semantic collides with a title input");
         }
-        let row = self.free_pixel_input_row().ok_or("barycentric emulation exceeds the pixel input register limit")?;
+        let row = self.free_pixel_input_row().ok_or(BARY_INPUT_LIMIT)?;
         let id = self.s.inputs.len();
         self.s.inputs.push(SigElement {
             name: INTERNAL_SEMANTIC.into(),

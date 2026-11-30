@@ -2231,18 +2231,20 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1");
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
-        darner_shader::emit::set_host_intel(crate::indirect::intel(&device));
+        let intel = crate::indirect::intel(&device);
+        darner_shader::emit::set_host_intel(intel);
         // Native barycentrics (`SV_Barycentrics`, `GetAttributeAtVertex`): without them (an Intel
         // Arc A-series card) pixel programs that read them are translated for a geometry stage
         // that supplies the basis and each vertex's values instead. `DARNER_BARYCENTRICS=emulate`
-        // uses that stage on any card.
+        // uses that stage on any card, and an Intel card uses it unless `DARNER_BARYCENTRICS=native`
+        // (the A770 has no native ones; the B580's, if reported, are not relied on).
         let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
         let barycentrics = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
             .ok()
             .map(|()| o3.BarycentricsSupported.as_bool());
         let asked = std::env::var("DARNER_BARYCENTRICS").unwrap_or_default();
-        let emulate = asked.trim().eq_ignore_ascii_case("emulate");
+        let emulate = asked.trim().eq_ignore_ascii_case("emulate") || intel && asked.trim().is_empty();
         // diagnostics: barycentrics a third each, mesh pipelines not refused for them
         let approximate = cfg!(feature = "diagnostics") && asked.trim().eq_ignore_ascii_case("approximate");
         match barycentrics {
@@ -2254,6 +2256,13 @@ fn create() -> anyhow::Result<Host> {
         if emulate || barycentrics != Some(true) {
             tracing::info!(?barycentrics, emulate, "pixel programs read barycentrics from a geometry stage");
         }
+        // One lane's LDS write seen by the other lanes' next read (see the shader crate's
+        // `lds_wave_fence_on`; on an Intel card the shadow masks came out in 8x8 blocks without it).
+        tracing::info!(
+            on = darner_shader::emit::lds_wave_fence_on(),
+            intel,
+            "LDS fence before each access of an unsplit compute wave (DARNER_LDS_WAVE_FENCE)"
+        );
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

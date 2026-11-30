@@ -145,7 +145,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
-pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_approximate, set_host_barycentrics_unknown, set_host_intel};
+pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_approximate, set_host_barycentrics_unknown, set_host_intel, lds_wave_fence_on, with_approximate_barycentrics};
 mod barycentric;
 pub use barycentric::{barycentric_gs, needs_barycentric_fallback};
 pub use rect::rect_list_gs;
@@ -688,9 +688,18 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    match translate_plain(container) {
+    let plain = || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
+        }
+        other => other,
+    };
+    match plain() {
+        // The exact barycentric fallback needs more pixel inputs than the host has: the
+        // program with approximate barycentrics (a third each) instead, so its draws are made,
+        // shaded wrong in detail, rather than dropped.
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::BARY_INPUT_LIMIT => {
+            lower::with_approximate_barycentrics(plain)
         }
         other => other,
     }

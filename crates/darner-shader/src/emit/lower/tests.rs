@@ -39,6 +39,66 @@ fn the_code_table_starts_after_the_instructions() {
     assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
 }
 
+/// A native 32-lane program in a 4x8 group (one console wave, as
+/// `CS_GenerateShadowMasks_Checkerboard_NoHair`) that writes LDS and reads it back with no
+/// `s_barrier`: with the LDS wave fence on, each access gets a shared-memory fence, so a host
+/// compiler keeps the read after the other lanes' write; off, none.
+#[test]
+fn an_unsplit_wave_fences_its_lds_accesses() {
+    let words = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+        1 << 8 | 1,
+        0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+        2 << 24 | 1,
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1,
+            threads: [4, 8, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let fences = |on: bool| {
+        let wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let fence = super::TEST_LDS_WAVE_FENCE.replace(Some(on));
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_LDS_WAVE_FENCE.set(fence);
+        super::TEST_HOST_WAVE.set(wave);
+        lowered.expect("a 32-lane LDS program lowers").lds_fences
+    };
+    assert_eq!(fences(true), 2, "the write and the read each take a fence");
+    assert_eq!(fences(false), 0, "no fence with the switch off");
+}
+
 /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
 /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
 /// per wave. Without the branch marked, no meet is emitted in the divergent block.
