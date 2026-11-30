@@ -1098,7 +1098,24 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if host_intel() && intel_legacy_mul() {
+        super::rdna::LEGACY
+    } else {
+        0
+    }
+}
+
+/// Whether an Intel card takes [`super::rdna::LEGACY`]'s legacy products (a plain product where
+/// no factor can be an infinity or no number where the other is 0, one comparison where it can;
+/// a zero may have the other sign): on by default, `DARNER_INTEL_LEGACY_MUL=0` off. In a replay
+/// of the prison cell on an Arc A770 (931 of the frame's 1,102 programs translate otherwise) the
+/// frame took 278 ms on the card instead of 308, `CS_GenerateMaterialMasks` 21.1 ms instead of
+/// 26.9, and the picture was 60.6 dB from the exact one, no pixel off by more than 24 of 255.
+fn intel_legacy_mul() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_INTEL_LEGACY_MUL").is_none_or(|v| v != "0"))
 }
 
 /// The refusal of a first half of an interpolation whose result is read
