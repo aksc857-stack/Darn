@@ -929,7 +929,9 @@ fn emit_strict(
         // with no barrier inside the program: before every form below (folding included), the
         // approximate ones and the wave-wide one with its group barriers. Only where asked for
         // (`DARNER_WAVE_PAIRS=1`, `DARNER_PAIRED_ONLY=<..>`).
-        if pairs_on() && pairs_for(c) {
+        let paired_default = cluster_lights(&c.digest) == Some(ClusterLights::Paired)
+            && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0");
+        if (pairs_on() && pairs_for(c)) || paired_default {
             let r = paired(c, native, p, io, res);
             report("paired lanes", &r);
             if done(&r) {
@@ -1039,7 +1041,8 @@ fn emit_strict(
             crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
             _ => 0,
         };
-        let scene_kernel = wide_by_default(&c.digest, threads) && !cluster_lights_approximate(&c.digest);
+        let scene_kernel = wide_by_default(&c.digest, threads)
+            && cluster_lights(&c.digest).is_none_or(|how| how == ClusterLights::Exact);
         // The preferred build validates this one additional 64-thread water
         // lighting program with its wave-wide route. Keep it isolated for a
         // matched trial on this renderer, where the lowering has diverged.
@@ -1489,26 +1492,39 @@ fn safe_single_wave_widen(
     true
 }
 
+/// `tiled_lighting:CS_ClusterLightsWorldSpace` (`#d3e5b737ea7cc150`).
+const CLUSTER_LIGHTS: [u8; 16] = [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34];
+
+/// How the light clustering runs on an Intel card (`DARNER_CLUSTER_LIGHTS`): `paired` (the
+/// default), `approximate`, or `exact` (the wave-wide form of [`wide_by_default`], which every
+/// other card keeps). In a replay of the prison cell on an A770 the frame took 523 ms on the
+/// card with the wave-wide form (244 ms of it this dispatch, its group barriers), 281 ms
+/// approximate and 289 ms paired; against the wave-wide picture the paired one is 50.0 dB, the
+/// approximate one 46.3 dB, two wave-wide runs 46.2 dB. A paired form the lowering refuses
+/// falls to the approximate one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClusterLights {
+    Paired,
+    Approximate,
+    Exact,
+}
+
+fn cluster_lights(digest: &[u8; 16]) -> Option<ClusterLights> {
+    static ASKED: std::sync::OnceLock<ClusterLights> = std::sync::OnceLock::new();
+    if *digest != CLUSTER_LIGHTS || !lower::host_intel() {
+        return None;
+    }
+    Some(*ASKED.get_or_init(|| match std::env::var("DARNER_CLUSTER_LIGHTS").ok().as_deref().map(str::trim) {
+        Some("approximate") => ClusterLights::Approximate,
+        Some("exact") => ClusterLights::Exact,
+        _ => ClusterLights::Paired,
+    }))
+}
+
 /// Whether a console wave64 compute program with container digest `digest` and `threads`
 /// threads to a group has its per-lane branches taken wave-wide ([`widen`]) when no other form
 /// translates it, with `DARNER_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
-/// `tiled_lighting:CS_ClusterLightsWorldSpace` (`#d3e5b737ea7cc150`).
-const CLUSTER_LIGHTS: [u8; 16] = [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34];
-
-/// Whether the light clustering keeps its per-half (approximate) form, out of
-/// [`wide_by_default`]: on an Intel card unless `DARNER_CLUSTER_LIGHTS_EXACT=1`. It was made
-/// exact for the Arc's checkerboard, which turned out to be the shadow masks' LDS race
-/// (`lower::lds_wave_fence_on`). In a replay of the prison cell on an A770, the exact form took
-/// 244 of the frame's 523 ms on the card (its barriers) and the approximate one too little to
-/// list, with pictures as alike as two runs of the exact form (46.3 dB; docs/arc-a770.md).
-fn cluster_lights_approximate(digest: &[u8; 16]) -> bool {
-    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *digest == CLUSTER_LIGHTS
-        && lower::host_intel()
-        && !*EXACT.get_or_init(|| std::env::var_os("DARNER_CLUSTER_LIGHTS_EXACT").is_some_and(|v| v == "1"))
-}
-
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
     const GROUPS_OF_64: [[u8; 16]; 18] = [
         [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
