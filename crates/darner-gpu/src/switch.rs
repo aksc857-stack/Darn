@@ -37,9 +37,15 @@ static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// These two carried the cell runs' gain (4.3 to 5.6 fps, 2026-12-01). `DARNER_LAZY_NARROW`,
 /// `DARNER_TABLE_SAME`, `DARNER_ROOT_SAME` and `DARNER_THIN_COALESCE` were defaults too and
 /// each moved fps by less than run-to-run noise, so they are no longer (still `1` to set).
-const INTEL_DEFAULTS: [(&str, &str); 2] = [
+/// - `DARNER_LATE_WAIT=2`: the present settles the flights in the air again (stage 3 does
+///   not). At stage 3 the A770 drew skinned characters with vertices thrown across the
+///   screen, in the café and in the prison cell, in every run of 2026-12-01 but one; at 1
+///   and at 2 in none. Stage 2 cost about 8% (median 4.8 fps against 5.2), stage 1 about
+///   15%; the relay off (`DARNER_RELAY=0`), also free of them, 44%.
+const INTEL_DEFAULTS: [(&str, &str); 3] = [
     ("DARNER_LAZY_COMPARE_MB", "64"),
     ("DARNER_CARD_STEPS_JOIN", "4096"),
+    ("DARNER_LATE_WAIT", "2"),
 ];
 
 /// Notes the host card's vendor (when the device is made, before any list is translated),

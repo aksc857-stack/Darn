@@ -5885,12 +5885,13 @@ fn late_stage() -> u8 {
         if timing() {
             return 0;
         }
-        match std::env::var("DARNER_LATE_WAIT").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            Ok("3") => 3,
+        // (An Intel card takes 2 unless it is set: `crate::switch`'s `INTEL_DEFAULTS`.)
+        match crate::switch::var("DARNER_LATE_WAIT").as_deref() {
+            Some("1") => 1,
+            Some("2") => 2,
+            Some("3") => 3,
             // The relay alone: on top of stage 3.
-            Err(_) if crate::shadow::relay() => 3,
+            None if crate::shadow::relay() => 3,
             _ => 0,
         }
     })
