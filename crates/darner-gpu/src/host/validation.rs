@@ -98,6 +98,26 @@ impl Messages {
             }
         } else { None };
         if settings.strict && let Some(queue) = &queue {
+            // Cold pipeline libraries emit a warning for every missing entry
+            // before compiling it normally. The first rework game check filled
+            // the history with those warnings (ID 971, 2026-12-01). Keep only
+            // fatal severities in strict mode: never clear or overwrite errors
+            // to make room for nonfatal messages. Ordinary debug logging still
+            // retains warnings. This changes storage, not API validation.
+            let mut nonfatal = [D3D12_MESSAGE_SEVERITY_WARNING,
+                D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE];
+            let filter = D3D12_INFO_QUEUE_FILTER {
+                DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
+                    NumSeverities: nonfatal.len() as u32,
+                    pSeverityList: nonfatal.as_mut_ptr(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: D3D12 copies these filter entries during the call; the
+            // severity array and filter are valid for its whole duration.
+            unsafe { queue.AddStorageFilterEntries(&filter) }
+                .context("preserving required D3D12 error history")?;
             // SAFETY: a live debug queue; this bounds stored messages, not GPU work.
             unsafe { queue.SetMessageCountLimit(1024) }
                 .context("bounding required D3D12 validation history")?;
@@ -155,8 +175,12 @@ impl Messages {
                 // This works without ID3D12InfoQueue1, unavailable on the test
                 // machine even with the private Agility 614 debug layer.
                 let lost = queue.GetNumMessagesDiscardedByMessageCountLimit();
-                if lost != 0 && first_error.is_none() {
-                    first_error = Some(format!("D3D12 validation history overflowed ({lost} messages lost)"));
+                if lost != 0 {
+                    let overflow = format!("D3D12 validation history overflowed ({lost} messages lost)");
+                    first_error = Some(match first_error {
+                        Some(error) => format!("{error}; {overflow}"),
+                        None => overflow,
+                    });
                 }
                 read.next = count;
                 if read.first_error.is_none() { read.first_error = first_error; }
@@ -681,7 +705,7 @@ mod tests {
         // Reporting keeps a cursor rather than clearing the queue. No producer
         // can have its newly appended error erased by our reporting thread.
         // SAFETY: read-only message count on the retained queue.
-        assert!(unsafe { info.GetNumStoredMessages() } >= 2);
+        assert!(unsafe { info.GetNumStoredMessages() } >= 1);
         // SAFETY: simulate a second consumer clearing messages after reporting.
         unsafe { info.ClearStoredMessages(); }
         assert_eq!(host.log_messages().as_deref(), Some(first.as_str()));
@@ -703,12 +727,12 @@ mod tests {
     fn full_validation_history_refuses_unobserved_commands() {
         let host = software_host();
         let info: ID3D12InfoQueue = host.device.cast().unwrap();
-        // SAFETY: capacity and synthetic warnings only; no recorded GPU work.
+        // SAFETY: capacity and synthetic errors only; no recorded GPU work.
         unsafe {
             info.SetMessageCountLimit(info.GetNumStoredMessages() + 1).unwrap();
             for _ in 0..2 {
-                let _ = info.AddApplicationMessage(D3D12_MESSAGE_SEVERITY_WARNING,
-                    windows::core::s!("a warning filling the bounded history"));
+                let _ = info.AddApplicationMessage(D3D12_MESSAGE_SEVERITY_ERROR,
+                    windows::core::s!("an error filling the bounded history"));
             }
             assert!(info.GetNumMessagesDiscardedByMessageCountLimit() > 0);
         }
@@ -733,20 +757,54 @@ mod tests {
                 for _ in 0..64 {
                     // SAFETY: application messages with static descriptions;
                     // the thread owns a COM reference to the debug queue.
-                    unsafe { info.AddApplicationMessage(D3D12_MESSAGE_SEVERITY_WARNING,
-                        windows::core::s!("concurrent synthetic warning")).unwrap(); }
+                    unsafe { info.AddApplicationMessage(D3D12_MESSAGE_SEVERITY_ERROR,
+                        windows::core::s!("concurrent synthetic error")).unwrap(); }
                     std::thread::yield_now();
                 }
             });
             for _ in 0..64 {
-                assert_eq!(host.log_messages(), None);
+                let _ = host.log_messages();
                 std::thread::yield_now();
             }
             writer.join().unwrap();
         });
-        assert_eq!(host.log_messages(), None);
+        assert!(host.log_messages().is_some());
         // SAFETY: read-only queue count. A logger using ClearStoredMessages
         // loses this history, including possible concurrent fatal messages.
         assert_eq!(unsafe { info.GetNumStoredMessages() }, before + 64);
+    }
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "own software-only process: DARNER_D3D12_WARP=1 DARNER_D3D12_DEBUG=1 DARNER_D3D12_ERROR_ABORT=1"]
+    fn nonfatal_messages_cannot_exhaust_fatal_validation_history() {
+        let host = software_host();
+        let info: ID3D12InfoQueue = host.device.cast().unwrap();
+        // SAFETY: application-generated messages on the software device's
+        // info queue only; no invalid command or GPU work is submitted.
+        unsafe {
+            let before = info.GetNumStoredMessages();
+            for severity in [D3D12_MESSAGE_SEVERITY_WARNING, D3D12_MESSAGE_SEVERITY_INFO,
+                D3D12_MESSAGE_SEVERITY_MESSAGE]
+            {
+                for _ in 0..2048 {
+                    info.AddApplicationMessage(severity,
+                        windows::core::s!("synthetic nonfatal cache message")).unwrap();
+                }
+            }
+            assert_eq!(info.GetNumStoredMessages(), before);
+            assert_eq!(info.GetNumMessagesDiscardedByMessageCountLimit(), 0);
+            assert_eq!(host.log_messages(), None);
+            super::validate_submission();
+            for severity in [D3D12_MESSAGE_SEVERITY_ERROR, D3D12_MESSAGE_SEVERITY_CORRUPTION] {
+                info.AddApplicationMessage(severity,
+                    windows::core::s!("fatal message after the warning flood")).unwrap();
+            }
+            assert_eq!(info.GetNumStoredMessages(), before + 2, "both fatal severities must be retained");
+        }
+        assert!(host.log_messages().unwrap().contains("fatal message after the warning flood"));
+        fn report(message: &str) -> ! { panic!("{message}") }
+        super::super::on_failure(report);
+        assert!(std::panic::catch_unwind(super::validate_submission).is_err());
     }
 }

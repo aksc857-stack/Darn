@@ -10,6 +10,11 @@ host initialisation if either is unavailable. A known API error stops further
 host queue submissions. `DARNER_D3D12_DEBUG=1` without strict mode retains the
 ordinary diagnostic logging behaviour.
 
+Strict mode stores errors and corruption messages; nonfatal severities are
+filtered from this bounded history. A cold pipeline library can otherwise fill
+it with expected cache-miss warnings before the scene loads. Ordinary non-strict
+debug logging retains warnings. Command validation itself remains enabled.
+
 Strict mode retains the first error and reads the queue with a cursor. It never
 clears messages while other threads may be recording. The history is limited
 to 1024 messages; overflow, an unreadable message, or detected external clearing
@@ -30,13 +35,14 @@ also works with the smaller feature; detailed per-command markers still require
 ## Regression checks
 
 `host::validation::tests::requests_cannot_silently_fall_back_in_an_ordinary_build`
-is CPU-only. Three ignored tests need a separate process each, with
+is CPU-only. Four ignored tests need a separate process each, with
 `DARNER_D3D12_WARP=1`, `DARNER_D3D12_DEBUG=1` and
 `DARNER_D3D12_ERROR_ABORT=1`:
 
 - `drained_validation_errors_still_refuse_submission`
 - `full_validation_history_refuses_unobserved_commands`
 - `reporting_preserves_messages_from_another_recording_thread`
+- `nonfatal_messages_cannot_exhaust_fatal_validation_history`
 
 They use the host's real D3D12 info queue and synthetic application messages.
 They assert software selection, submit no invalid GPU commands, and cover
