@@ -621,15 +621,20 @@ impl HostList {
                             let ok = buffer_barriers(self, &mid);
                             drop_buf_barriers(&mut mid);
                             if !ok {
-                                crate::barstat::rb(&self.list, &[transition(
-                                    &between,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                )]);
+                                crate::barstat::rb(&self.list, &[
+                                    transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                                ]);
                                 wait_for_all(host, self);
                             }
                         } else {
-                            crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            // Both buffers change roles. A global ordering
+                            // barrier alone cannot make the original copy
+                            // source a destination (debug 538/527).
+                            crate::barstat::rb(&self.list, &[
+                                transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                transition(&to.buffer, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST),
+                            ]);
                             wait_for_all(host, self);
                         }
                         { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64); }
@@ -644,6 +649,26 @@ impl HostList {
             },
             (None, None) => return false,
         }
+        // Global access barriers order work but do not undo legacy promotion.
+        // Both buffers must return to COMMON: a later placed copy may write
+        // this copy's source (SDK 538/527, RTX 4080 validation 2026-11-30).
+        // Read promotions accumulate: the source may also have been a CBV,
+        // SRV or vertex buffer. GENERIC_READ covers those promotable reads;
+        // COPY_SOURCE alone fails after a descriptor-table dispatch (527).
+        let legacy_post = || {
+            let destination = transition(&to.buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            // SAFETY: an open list and the live buffers just used by the copy.
+            unsafe {
+                if let Some(from) = &own && from.buffer.as_raw() != to.buffer.as_raw() {
+                    crate::barstat::rb(&self.list, &[destination, transition(&from.buffer,
+                        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON)]);
+                } else {
+                    crate::barstat::rb(&self.list, &[destination]);
+                }
+                wait_for_all(host, self);
+            }
+        };
         if narrow {
             let mut post = Vec::with_capacity(2);
             post.push(buf_barrier(
@@ -669,12 +694,10 @@ impl HostList {
             let ok = unsafe { buffer_barriers(self, &post) };
             drop_buf_barriers(&mut post);
             if !ok {
-                // SAFETY: an open list.
-                unsafe { wait_for_all(host, self) };
+                legacy_post();
             }
         } else {
-            // SAFETY: an open list.
-            unsafe { wait_for_all(host, self) };
+            legacy_post();
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -777,11 +800,10 @@ impl HostList {
             }
             wait_for_all(host, self);
             { let _m = crate::marks::copy(&*self.list, "ours: constants snapshot"); self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64); }
-            crate::barstat::rb(&self.list, &[transition(
-                &cbv_buf,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )]);
+            crate::barstat::rb(&self.list, &[
+                transition(&cbv_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ),
+                transition(&from.buffer, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON),
+            ]);
             let gpu = cbv_buf.GetGPUVirtualAddress() + at;
             CONSTANTS.fetch_add(1, Ordering::Relaxed);
             Some((cbv_buf, gpu))
@@ -837,13 +859,19 @@ impl HostList {
                 let ok = buffer_barriers(self, &post);
                 drop_buf_barriers(&mut post);
                 if !ok {
-                    crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::barstat::rb(&self.list, &[
+                        transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&from.buffer, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
                     wait_for_all(host, self);
                 }
             } else {
                 wait_for_all(host, self);
                 { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
-                crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(&self.list, &[
+                    transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&from.buffer, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON),
+                ]);
                 wait_for_all(host, self);
             }
         }
@@ -930,6 +958,141 @@ fn placed_back_with(done: Vec<(ID3D12Resource, u64)>, reuse: bool, retire: impl 
 #[cfg(test)]
 mod tests {
     use super::{Forward, Standing};
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    fn copy_source_then_overwrite(kind: u8) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory4, IDXGIAdapter1};
+        use windows::core::{Interface, s};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        assert!(cfg!(any(feature = "diagnostics", feature = "gpu-validation")) && crate::switch::on("DARNER_D3D12_WARP"), "software required");
+        assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
+        fn report(message: &str) -> ! { panic!("{message}") }
+        super::on_failure(report);
+        let host = super::host().expect("WARP host");
+        // SAFETY: query the actual adapter before creating any workload.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let _info: ID3D12InfoQueue = host.device.cast().expect("debug layer active");
+        eprintln!("placed-copy kind={kind}, narrow barriers={}", super::narrow_place() && super::enhanced_barriers(host));
+        const PAGE: usize = 64 << 10;
+        // SAFETY: fresh owned memory, released after the synchronous submission.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for i in 0..2 {
+            crate::shadow::register(base + i * PAGE, (base + i * PAGE) as u64, PAGE as u64);
+        }
+        let first_shadow = crate::shadow::find(base as u64, 512).expect("source shadow");
+        let _b = crate::shadow::find((base + PAGE) as u64, 512).expect("other shadow");
+        let initial = [0x19u8; 512];
+        let changed = [0xa7u8; 512];
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(base, initial.as_ptr() as usize, initial.len()));
+        // Real shader accesses promote the source to CBV | NON_PIXEL_SRV;
+        // the subsequent copy adds COPY_SOURCE. Restoring from COPY_SOURCE
+        // alone loses those earlier reads (repair34, messages 527).
+        let code = super::compile(r#"
+cbuffer Constants : register(b0) { uint value; };
+ByteAddressBuffer input : register(t0);
+RWByteAddressBuffer output : register(u0);
+[RootSignature("DescriptorTable(CBV(b0)), DescriptorTable(SRV(t0)), UAV(u0)")]
+[numthreads(1,1,1)]
+void main() { output.Store(0, value + input.Load(0)); }
+"#, s!("main"), s!("cs_5_1")).unwrap();
+        let check = host.uav_buffer(256).unwrap();
+        // SAFETY: code includes its root signature; mappings and pipeline
+        // objects stay alive through the submission, and all reads fit.
+        let (_root, _pipeline, _heap) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            }).unwrap();
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            host.device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: first_shadow.buffer.GetGPUVirtualAddress(), SizeInBytes: 512,
+            }), cpu);
+            host.device.CreateShaderResourceView(&first_shadow.buffer, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 128, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default()
+                } },
+            }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize });
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootDescriptorTable(0, gpu);
+            list.list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(step) });
+            list.list.SetComputeRootUnorderedAccessView(2, check.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            (root, pipeline, heap)
+        };
+        let (before, before_gpu) = match kind {
+            0 => list.place_constant(base, 512).expect("constant snapshot"),
+            1 => {
+                let buffer = list.place_source(base, 512).expect("texture copy source");
+                // SAFETY: the list holds the live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                (buffer, gpu)
+            }
+            2 => {
+                assert!(list.place_copy(base + PAGE, base, 512));
+                list.place_constant(base + PAGE, 512).expect("other-buffer snapshot")
+            }
+            _ => unreachable!(),
+        };
+        // A CPU source, not a same-resource GPU copy: that path must permit
+        // writing the original buffer after any of the reads above.
+        assert!(super::shaders_own(changed.as_ptr() as usize, changed.len()).is_none());
+        assert!(list.place_copy(base, changed.as_ptr() as usize, changed.len()));
+        let (after, after_gpu) = list.place_constant(base, 512).expect("new constant snapshot");
+        let (out, data) = host.shared_buffer(1024).unwrap();
+        // SAFETY: all ranges lie in live buffers held through completion.
+        unsafe {
+            list.list.CopyBufferRegion(&out, 0, &before, before_gpu - before.GetGPUVirtualAddress(), 512);
+            list.list.CopyBufferRegion(&out, 512, &after, after_gpu - after.GetGPUVirtualAddress(), 512);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let message = host.log_messages();
+        // SAFETY: the mapping has 1024 bytes and execution has completed.
+        let actual = unsafe { std::slice::from_raw_parts(data, 1024) }.to_vec();
+        for i in 0..2 {
+            crate::shadow::unregister(base + i * PAGE, (base + i * PAGE) as u64);
+        }
+        // SAFETY: the submission is finished and no refresh can read this reservation again.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE); }
+        assert_eq!(message, None);
+        assert_eq!(&actual[..512], &initial);
+        assert_eq!(&actual[512..], &changed);
+    }
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "own software process: DARNER_D3D12_WARP=1, DEBUG=1, ERROR_ABORT=1, matching private SDK"]
+    fn placed_constant_copy_source_can_be_overwritten() { copy_source_then_overwrite(0); }
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "own software process: DARNER_D3D12_WARP=1, DEBUG=1, ERROR_ABORT=1, matching private SDK"]
+    fn placed_texture_copy_source_can_be_overwritten() { copy_source_then_overwrite(1); }
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "own software process: DARNER_D3D12_WARP=1, DEBUG=1, ERROR_ABORT=1, matching private SDK"]
+    fn placed_buffer_copy_source_can_be_overwritten() { copy_source_then_overwrite(2); }
 
     #[test]
     fn a_size_copy_goes_behind_its_list_only_when_each_condition_holds() {
@@ -1061,6 +1224,8 @@ mod tests {
 
     #[test]
     fn place_constant_reads_what_place_copy_wrote() {
+        fn report(message: &str) -> ! { panic!("{message}") }
+        super::on_failure(report);
         use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = super::host() else {
             return;
@@ -1082,12 +1247,18 @@ mod tests {
         let _shadow = crate::shadow::find(dst as u64, 512).expect("shadow for registered range");
         let list = host.new_list().unwrap();
         assert!(list.place_copy(dst, src, 512));
+        // The copy just recorded owns these bytes. Exercise the same-resource
+        // path with overlapping ranges: it must snapshot through "between"
+        // and change the original buffer from copy source to destination.
+        assert!(super::shaders_own(dst, 512).is_some());
+        let copied = dst + 128;
+        assert!(list.place_copy(copied, dst, 512));
         // Partial overlap or disjoint ranges must bail out cleanly.
-        assert!(list.place_constant(dst - 16, 64).is_none());
-        assert!(list.place_constant(dst + 480, 64).is_none());
+        assert!(list.place_constant(copied - 16, 64).is_none());
+        assert!(list.place_constant(copied + 480, 64).is_none());
         assert!(list.place_constant(base + 16384, 64).is_none());
-        let (buf1, gpu1) = list.place_constant(dst, 256).expect("first slice inside placed copy");
-        let (buf2, gpu2) = list.place_constant(dst + 256, 256).expect("second slice inside placed copy");
+        let (buf1, gpu1) = list.place_constant(copied, 256).expect("first slice inside placed copy");
+        let (buf2, gpu2) = list.place_constant(copied + 256, 256).expect("second slice inside placed copy");
         assert_eq!(gpu1 % 256, 0);
         assert_eq!(gpu2 % 256, 0);
         assert!(!list.deferred().copies.iter().any(|s| matches!(s, super::Step::Fill(..))));
