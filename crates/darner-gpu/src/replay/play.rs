@@ -525,12 +525,21 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         };
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
-            stamps_a.push(player.once(&plain, &mut a)?);
-            stamps_b.push(player.once(options, &mut b)?);
+        // The order turns each loop (the first of a turn runs longer: see `skip_each`).
+        for turn in 0..options.loops.max(1) {
+            if turn % 2 == 0 {
+                stamps_a.push(player.once(&plain, &mut a)?);
+                stamps_b.push(player.once(options, &mut b)?);
+            } else {
+                stamps_b.push(player.once(options, &mut b)?);
+                stamps_a.push(player.once(&plain, &mut a)?);
+            }
         }
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
         out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        // Never let go of, as the player itself (`Player::load`): releasing the first set's
+        // 1,077 pipelines one by one held a compare's report about nine minutes.
+        std::mem::forget(_pipelines);
         return Ok(out);
     }
     let what = if options.edited() {
