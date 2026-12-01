@@ -7896,13 +7896,11 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
+    // SAFETY: the caller keeps this event open for the wait.
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
-    if status != WAIT_OBJECT_0 {
-        fail(format_args!("{context}: fence wait failed: {status:?}"));
-    }
-    let completed = unsafe { fence.GetCompletedValue() };
-    if !fence_reached(completed, target) {
-        fail(format_args!("{}", fence_short(context, completed, target)));
+    // SAFETY: a live fence, queried only after the wait succeeded.
+    if let Err(message) = completion::checked(status, || unsafe { fence.GetCompletedValue() }, target, context) {
+        fail(format_args!("{message}"));
     }
 }
 
@@ -8662,6 +8660,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+mod completion;
 mod validation;
 pub(crate) use validation::{dred_any, dred_kept, log_removal_context};
 #[cfg(feature = "diagnostics")]
@@ -10621,8 +10620,10 @@ impl Host {
         };
         let wait_for_fetch = || {
             let waiting = fetch_fence_time.is_some().then(Instant::now);
-            // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            // SAFETY: this thread owns the fence/event and waits for the
+            // submitted fetch. A signalled event on device removal must not
+            // let the CPU merge stale readback bytes into title memory.
+            unsafe { wait_host_fence(&fence, sent, event, "relay fetch") };
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
@@ -10645,7 +10646,6 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     wait_for_fetch();
@@ -10661,7 +10661,6 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 wait_for_fetch();
@@ -11048,9 +11047,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_host_fence(&self.fence, *submitted, self.event, "card fetch");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11521,17 +11519,12 @@ impl Host {
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    wait_host_fence(&self.fence, *submitted, self.event, "settling submissions");
+                    stood(waiting);
+                    working(true);
                 }
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
