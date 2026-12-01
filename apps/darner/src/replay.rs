@@ -99,6 +99,11 @@ pub(crate) struct Replay {
     /// (may be given several times).
     #[arg(long = "skip-shader")]
     skip_shader: Vec<String>,
+    /// Run the frame as recorded and once without each of these (name or DXIL hash, may be
+    /// given several times), turn by turn in each loop from one load: what each program costs
+    /// the whole frame. Best with `--timing lists`.
+    #[arg(long = "skip-each")]
+    skip_each: Vec<String>,
     /// Find the commands that make identical runs differ: each list is run
     /// this often from the same memory.
     #[arg(long, num_args = 0..=1, default_missing_value = "3")]
@@ -292,6 +297,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         only,
         until,
         skip_shaders: r.skip_shader,
+        skip_each: r.skip_each,
         shaders: r.shaders,
         shaders_b: r.shaders_b,
         compare: r.compare,
@@ -429,6 +435,16 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let [(_, before), (_, after)] = &reports[..] {
         println!("{:+.2} ms", after.median_ms() - before.median_ms());
+    } else if reports.len() > 2
+        && let Some((_, base)) = reports.first()
+    {
+        println!("the frame without each, against as recorded ({:.2} ms, median):", base.median_ms());
+        let mut rows: Vec<(f64, &str)> =
+            reports[1..].iter().map(|(what, r)| (r.median_ms() - base.median_ms(), what.as_str())).collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (delta, what) in rows {
+            println!("  {delta:+8.2} ms  {what}");
+        }
     }
     Ok(())
 }

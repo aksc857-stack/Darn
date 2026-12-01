@@ -253,14 +253,106 @@ pub(super) unsafe fn stream(
     parts
 }
 
-/// A pipeline made again.
+/// Pipelines a replay made, kept on disk beside the capture (`pipelines.lib`), so that the
+/// next replay of it loads them instead of having the driver compile all of them again: on an
+/// Arc A770 making the cell frame's 1,077 pipelines took 184 s of a 192 s load, every replay.
+/// Each is named by a hash of all its stream holds (the shaders' bytes as used, so shaders of
+/// `--shaders` get entries of their own); the driver refuses a library of another adapter or
+/// driver version (then an empty one is made, and saved over it) and an entry whose
+/// description differs (then the pipeline is made). `DARNER_REPLAY_LIBRARY=0`: none.
+#[cfg(feature = "diagnostics")]
+pub(super) struct Library {
+    library: ID3D12PipelineLibrary1,
+    path: std::path::PathBuf,
+    /// What the library was made from: the driver keeps pointing into it.
+    _bytes: Vec<u8>,
+    stored: std::sync::atomic::AtomicUsize,
+    loaded: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "diagnostics")]
+// SAFETY: the driver documents a pipeline library as safe to use from several threads ("will
+// internally synchronize as necessary", `CreatePipelineLibrary`); the bytes are never written.
+unsafe impl Send for Library {}
+#[cfg(feature = "diagnostics")]
+// SAFETY: as above.
+unsafe impl Sync for Library {}
+
+#[cfg(feature = "diagnostics")]
+impl Library {
+    /// The library kept in `folder`, or a new empty one; none when switched off or the
+    /// device has none.
+    pub(super) fn open(device: &ID3D12Device2, folder: &std::path::Path) -> Option<Self> {
+        if std::env::var_os("DARNER_REPLAY_LIBRARY").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let device1: ID3D12Device1 = device.cast().ok()?;
+        let path = folder.join("pipelines.lib");
+        let make = |bytes: &[u8]| -> Option<ID3D12PipelineLibrary1> {
+            let mut library: Option<ID3D12PipelineLibrary> = None;
+            let pointer = if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() };
+            // SAFETY: the bytes are kept beside the library for as long as it lives.
+            let made = unsafe {
+                (Interface::vtable(&device1).CreatePipelineLibrary)(
+                    Interface::as_raw(&device1),
+                    pointer,
+                    bytes.len(),
+                    &ID3D12PipelineLibrary::IID,
+                    (&raw mut library).cast(),
+                )
+            };
+            made.ok().ok()?;
+            library?.cast().ok()
+        };
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let (library, bytes) = match make(&bytes) {
+            Some(library) => (library, bytes),
+            // another adapter or driver, or damaged: start again
+            None => (make(&[])?, Vec::new()),
+        };
+        Some(Self {
+            library,
+            path,
+            _bytes: bytes,
+            stored: 0.into(),
+            loaded: 0.into(),
+        })
+    }
+
+    /// Pipelines loaded from the library, and made and put into it, so far.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.loaded.load(Relaxed), self.stored.load(Relaxed))
+    }
+
+    /// Writes the library over its file if anything was put into it (a new file, then
+    /// renamed over the old one).
+    pub(super) fn save(&self) -> Result<(), String> {
+        if self.counts().1 == 0 {
+            return Ok(());
+        }
+        // SAFETY: a plain query of a live library.
+        let size = unsafe { self.library.GetSerializedSize() };
+        let mut out = vec![0u8; size];
+        // SAFETY: a buffer of the size the library asked for.
+        unsafe { self.library.Serialize(&mut out) }.map_err(|e| e.to_string())?;
+        let new = self.path.with_extension("lib.new");
+        std::fs::write(&new, &out).map_err(|e| e.to_string())?;
+        std::fs::rename(&new, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+/// A pipeline made again (or, with a library, loaded from it).
 #[cfg(feature = "diagnostics")]
 pub(super) fn make(
     device: &ID3D12Device2,
     parts: &[Part],
     root: impl Fn(u32) -> Option<ID3D12RootSignature>,
+    library: Option<&Library>,
     code: impl Fn(u32) -> Option<Vec<u8>>,
 ) -> Result<ID3D12PipelineState, String> {
+    // The library's name for it: everything the stream holds, shaders by their bytes.
+    let mut key = blake3::Hasher::new();
     // Everything the stream points at, kept until the pipeline is made.
     let mut codes: Vec<Vec<u8>> = Vec::new();
     let mut names: Vec<CString> = Vec::new();
@@ -274,6 +366,8 @@ pub(super) fn make(
             Part::Root { root: id } => {
                 let r = root(*id)
                     .ok_or_else(|| format!("root signature {id} is not in the capture"))?;
+                key.update(b"root");
+                key.update(&id.to_le_bytes());
                 bytes.extend([0u8; 8]);
                 bytes.extend((r.as_raw() as usize).to_le_bytes());
                 roots.push(r);
@@ -281,6 +375,9 @@ pub(super) fn make(
             Part::Code { kind, blob } => {
                 let c =
                     code(*blob).ok_or_else(|| format!("shader {blob} is not in the capture"))?;
+                key.update(&kind.to_le_bytes());
+                key.update(&(c.len() as u64).to_le_bytes());
+                key.update(&c);
                 bytes.extend(kind.to_le_bytes());
                 bytes.extend([0u8; 4]);
                 bytes.extend((c.as_ptr() as usize).to_le_bytes());
@@ -288,10 +385,20 @@ pub(super) fn make(
                 codes.push(c);
             }
             Part::Plain { kind, data } => {
+                key.update(&kind.to_le_bytes());
+                key.update(&data.0);
                 bytes.extend(kind.to_le_bytes());
                 bytes.extend_from_slice(&data.0);
             }
             Part::Layout { elements: all } => {
+                key.update(b"layout");
+                for (name, r) in all {
+                    key.update(name.as_bytes());
+                    key.update(&[0]);
+                    for v in r {
+                        key.update(&v.to_le_bytes());
+                    }
+                }
                 let made: Vec<D3D12_INPUT_ELEMENT_DESC> = all
                     .iter()
                     .map(|(name, r)| {
@@ -331,10 +438,28 @@ pub(super) fn make(
         SizeInBytes: words.len() * 8,
         pPipelineStateSubobjectStream: words.as_mut_ptr().cast(),
     };
+    let name: Vec<u16> = key.finalize().to_hex()[..32].encode_utf16().chain([0]).collect();
+    let name = windows::core::PCWSTR(name.as_ptr());
+    if let Some(library) = library {
+        // SAFETY: as below; a name that lives through the call.
+        let loaded: windows::core::Result<ID3D12PipelineState> = unsafe { library.library.LoadPipeline(name, &desc) };
+        if let Ok(made) = loaded {
+            library.loaded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(made);
+        }
+    }
     // SAFETY: a stream of whole subobjects; all it points at is alive.
     let made: windows::core::Result<ID3D12PipelineState> =
         unsafe { device.CreatePipelineState(&desc) };
-    made.map_err(|e| e.to_string())
+    let made = made.map_err(|e| e.to_string())?;
+    if let Some(library) = library {
+        // (The same pipeline made twice at once: the second store is refused, and harmless.)
+        // SAFETY: a live pipeline and a name that lives through the call.
+        if unsafe { library.library.StorePipeline(name, &made) }.is_ok() {
+            library.stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Ok(made)
 }
 
 #[cfg(test)]

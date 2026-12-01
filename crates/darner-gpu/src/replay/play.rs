@@ -98,6 +98,9 @@ pub struct Options {
     /// Skip what runs a pipeline whose name or shader hash has one of
     /// these in it.
     pub skip_shaders: Vec<String>,
+    /// Run the frame as recorded and, turn by turn in each loop, once without each of these
+    /// (as `skip_shaders` takes them): what each costs the whole frame, from one load.
+    pub skip_each: Vec<String>,
     /// Shaders taken from this folder where it has them: `<hash>.dxil`, by
     /// the hash the runtime names the title's shader by (ours: by their own).
     pub shaders: Option<PathBuf>,
@@ -136,6 +139,7 @@ impl Default for Options {
             only: None,
             until: None,
             skip_shaders: Vec::new(),
+            skip_each: Vec::new(),
             shaders: None,
             shaders_b: None,
             compare: false,
@@ -173,6 +177,7 @@ impl Options {
             awake: false,
             only: None,
             skip_shaders: Vec::new(),
+            skip_each: Vec::new(),
             ..self.clone()
         }
     }
@@ -466,6 +471,38 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
     let mut player = Player::load(folder, options)?;
     let mut out = Vec::new();
+    if !options.skip_each.is_empty() {
+        // One load for all of them, and turn by turn: what else the machine does falls on each.
+        let base = Options {
+            skip_each: Vec::new(),
+            ..options.clone()
+        };
+        let mut runs: Vec<(String, Options)> = vec![("as recorded".into(), base.clone())];
+        for s in &options.skip_each {
+            let mut skip_shaders = base.skip_shaders.clone();
+            skip_shaders.push(s.clone());
+            let o = Options {
+                skip_shaders,
+                image: None,
+                ..base.clone()
+            };
+            runs.push((format!("without {s}"), o));
+        }
+        let mut prepared = Vec::new();
+        for (_, o) in &runs {
+            prepared.push(player.prepare(o)?);
+        }
+        let mut stamps: Vec<Vec<_>> = runs.iter().map(|_| Vec::new()).collect();
+        for _ in 0..options.loops.max(1) {
+            for (i, (_, o)) in runs.iter().enumerate() {
+                stamps[i].push(player.once(o, &mut prepared[i])?);
+            }
+        }
+        for (((what, o), p), s) in runs.into_iter().zip(prepared).zip(stamps) {
+            out.push((what, player.finish(&o, p, &s)?));
+        }
+        return Ok(out);
+    }
     if options.compare && (options.edited() || options.shaders_b.is_some()) {
         // Turn by turn: what else the machine does falls on both.
         let image = Some(player.folder.join("replay-unchanged.png"));
@@ -1150,6 +1187,8 @@ impl Player {
         }
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
+        let library = super::pso::Library::open(&device, &self.folder);
+        let started = std::time::Instant::now();
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
         let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
@@ -1170,7 +1209,7 @@ impl Player {
                         };
                         let root = |id: u32| roots.get(&id).cloned();
                         let taken = std::cell::Cell::new(false);
-                        let mut m = super::pso::make(&device, &p.parts, root, |i| {
+                        let mut m = super::pso::make(&device, &p.parts, root, library.as_ref(), |i| {
                             let other = shaders.and_then(|dir| {
                                 let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
                                 let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
@@ -1182,7 +1221,7 @@ impl Player {
                         if taken.get() && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, &p.parts, root, recorded);
+                            m = super::pso::make(&device, &p.parts, root, library.as_ref(), recorded);
                         } else if taken.get() {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1193,6 +1232,15 @@ impl Player {
                 });
             }
         });
+        if let Some(library) = &library {
+            let (loaded, stored) = library.counts();
+            let saved = library.save().err().map_or(String::new(), |e| format!(", not saved: {e}"));
+            let n = format!(
+                "pipelines: {loaded} loaded from the replay's library, {stored} made and put in it ({:.1} s){saved}",
+                started.elapsed().as_secs_f64()
+            );
+            self.note(n);
+        }
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
