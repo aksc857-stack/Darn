@@ -12761,6 +12761,14 @@ impl<'a> Lower<'a> {
             }
             e.interp = mode;
         }
+        // Approximate: as if the three vertices held the interpolated value, the one model in
+        // which barycentrics of a third each are right. P0 is that value, P10 and P20 are 0, so
+        // a computed-weight pair (P0 + i P10, then + j P20) adds up to it once. Returning it
+        // for the second half as well doubled every such input (Arc A770, mesh pixel program
+        // 573d1857e903fab5: coloured triangles through the cell's window, 2026-12-01).
+        if approximate && matches!(eval, Eval::Weights { p0: false, .. }) {
+            return Ok(self.s.m.i32(0));
+        }
         if approximate {
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),

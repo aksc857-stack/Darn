@@ -471,6 +471,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_none_or(|v| v != "0"));
     darner_shader::emit::set_view_heap_limit(view_limit);
     darner_shader::emit::set_raw_views(raw_views);
+    // (`DARNER_BARYCENTRICS`: `emulate` as on a host without native barycentrics,
+    // `approximate` as a mesh pipeline's pixel program there; unset, native.)
+    match std::env::var("DARNER_BARYCENTRICS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "emulate" => darner_shader::emit::set_host_barycentrics(false),
+        "approximate" => darner_shader::emit::set_host_barycentrics_approximate(),
+        _ => {}
+    }
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();

@@ -5433,6 +5433,80 @@ mod barycentric_tests {
         validate(&ps);
     }
 
+    /// Approximate barycentrics (a mesh pipeline's pixel program on a host without native
+    /// ones): a computed-weight pair, P0 + i P10 and then + j P20, gives the interpolated
+    /// value once. Before 2026-12-01 its second half added the value again (8 here, not 4).
+    #[test]
+    #[cfg(windows)]
+    fn approximate_barycentrics_add_a_computed_weight_pair_up_once() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host};
+        use super::shader::Shader;
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_PIXEL;
+
+        let ps = lower::with_test_host_barycentrics_state(3, || pixel(&computed_weight_words(), PERSP_CENTER))
+            .unwrap();
+        assert!(!needs_barycentric_fallback(&ps.dxil));
+        validate(&ps);
+        // POSITION and TEXCOORD through, TEXCOORD in the pixel input's row 0.
+        let mut vs = Shader::new(false);
+        vs.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+        vs.outputs = vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
+        for (i, e) in vs.inputs.iter_mut().chain(vs.outputs.iter_mut()).enumerate() {
+            e.usage = 15;
+            e.interp = match i {
+                3 => 4,
+                2 => 2,
+                _ => e.interp,
+            };
+        }
+        for row in 0..2 {
+            for col in 0..4 {
+                let args = [vs.m.i32(row), vs.m.i32(0), vs.m.i8(col), vs.m.undef(vs.t.i32)];
+                let v = vs.op(vs.entry, "loadInput.f32", Attr::ReadNone, vs.t.f32, 4, &args);
+                let args = [vs.m.i32(1 - row), vs.m.i32(0), vs.m.i8(col), v];
+                vs.op(vs.entry, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &args);
+            }
+        }
+        vs.m.terminate(vs.entry, Term::Ret);
+        let vs = vs.finish();
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware; GPU check skipped");
+            return;
+        };
+        let root = host
+            .root_signature_for(&[(&ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+            .unwrap();
+        let pso = host.pipeline_with(&root, &vs, &ps.dxil).expect("approximate pipeline");
+        // The value 4 at each vertex: any weights give 4.
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0, 4.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 4.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.5,
+            1.0, 4.0, 0.0, 0.0, 0.0,
+        ];
+        let texels = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    roots: Vec::new(),
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &vertices,
+                    stride: 32,
+                    size: (8, 8),
+                    mesh_groups: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(texels.len(), 64);
+        for (n, texel) in texels.iter().enumerate() {
+            assert!((texel[0] - 4.0).abs() < 1e-5, "pixel {n}: {texel:?}, want 4");
+        }
+    }
+
     #[test]
     fn unsupported_barycentrics_use_a_triangle_geometry_stage() {
         check_triangle_barycentric_fallback(false, false);
