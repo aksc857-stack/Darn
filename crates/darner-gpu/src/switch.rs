@@ -26,22 +26,20 @@ static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// the CPU-side work the Arc A770's frame was found bound by, untimed on that card when
 /// these were made defaults. Each is turned off as before by setting its variable (`0`).
 ///
-/// - `DARNER_LAZY_COMPARE_MB`, `DARNER_LAZY_NARROW`: the constants heap (174 MB), declared
-///   written by the skinning passes, no longer makes every constant fill out of it wait for
-///   flights or be planned onto the card (47-137 ms a frame of the submitting thread in the
-///   prison cell). Accepted: a piece written for the first time is read as the title has it
-///   until the sweep finds it.
+/// - `DARNER_LAZY_COMPARE_MB`: the constants heap (174 MB), declared written by the
+///   skinning passes, no longer makes every constant fill out of it wait for flights or be
+///   planned onto the card (47-137 ms a frame of the submitting thread in the prison cell).
+///   Accepted: a piece written for the first time is read as the title has it until the
+///   sweep finds it.
 /// - `DARNER_CARD_STEPS_JOIN`: the ~1,000 copies of some hundred bytes a frame into the
 ///   buffer between, joined where their places lie within 4 KiB of one another.
-/// - `DARNER_TABLE_SAME`, `DARNER_ROOT_SAME`, `DARNER_THIN_COALESCE`: table entries and
-///   root views bound again unchanged, and state calls repeated, not gone through again.
-const INTEL_DEFAULTS: [(&str, &str); 6] = [
+///
+/// These two carried the cell runs' gain (4.3 to 5.6 fps, 2026-12-01). `DARNER_LAZY_NARROW`,
+/// `DARNER_TABLE_SAME`, `DARNER_ROOT_SAME` and `DARNER_THIN_COALESCE` were defaults too and
+/// each moved fps by less than run-to-run noise, so they are no longer (still `1` to set).
+const INTEL_DEFAULTS: [(&str, &str); 2] = [
     ("DARNER_LAZY_COMPARE_MB", "64"),
-    ("DARNER_LAZY_NARROW", "1"),
     ("DARNER_CARD_STEPS_JOIN", "4096"),
-    ("DARNER_TABLE_SAME", "1"),
-    ("DARNER_ROOT_SAME", "1"),
-    ("DARNER_THIN_COALESCE", "1"),
 ];
 
 /// Notes the host card's vendor (when the device is made, before any list is translated),
