@@ -101,6 +101,11 @@ pub struct Options {
     /// Run the frame as recorded and, turn by turn in each loop, once without each of these
     /// (as `skip_shaders` takes them): what each costs the whole frame, from one load.
     pub skip_each: Vec<String>,
+    /// With `skip_each` or `compare`: each run prepared this many times over, the instances in
+    /// turn, their loops pooled ([`pooled`]). A prepared run kept a speed of its own: on an Arc
+    /// A770 nine identical ones of the cell frame ran 180.3-181.2 ms, two of them 187.8-188.7,
+    /// and two identical ones of a compare were 9-17 ms apart.
+    pub replicas: u32,
     /// Shaders taken from this folder where it has them: `<hash>.dxil`, by
     /// the hash the runtime names the title's shader by (ours: by their own).
     pub shaders: Option<PathBuf>,
@@ -140,6 +145,7 @@ impl Default for Options {
             until: None,
             skip_shaders: Vec::new(),
             skip_each: Vec::new(),
+            replicas: 1,
             shaders: None,
             shaders_b: None,
             compare: false,
@@ -488,6 +494,9 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             };
             runs.push((format!("without {s}"), o));
         }
+        let copies = options.replicas.max(1) as usize;
+        let runs: Vec<(String, Options)> =
+            (0..copies).flat_map(|_| runs.iter().cloned()).collect();
         let mut prepared = Vec::new();
         for (_, o) in &runs {
             prepared.push(player.prepare(o)?);
@@ -501,10 +510,11 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
                 stamps[i].push(player.once(&runs[i].1, &mut prepared[i])?);
             }
         }
+        let mut each = Vec::new();
         for (((what, o), p), s) in runs.into_iter().zip(prepared).zip(stamps) {
-            out.push((what, player.finish(&o, p, &s)?));
+            each.push((what, player.finish(&o, p, &s)?));
         }
-        return Ok(out);
+        return Ok(pooled(each));
     }
     if options.compare && (options.edited() || options.shaders_b.is_some()) {
         // Turn by turn: what else the machine does falls on both.
@@ -513,30 +523,49 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             image,
             ..options.plain()
         };
-        let mut a = player.prepare(&plain)?;
-        // The lists of the first hold its pipelines by name alone: kept.
+        let copies = options.replicas.max(1) as usize;
+        let mut a = Vec::new();
+        for _ in 0..copies {
+            a.push(player.prepare(&plain)?);
+        }
+        // The lists of the first hold its pipelines by name alone: kept. The second's are the
+        // first's but where a shader comes from `shaders_b`: a whole second set of the cell
+        // frame's 1,077 pipelines made every instance of the second run 4-10 ms slower than
+        // the first's in a compare of two identical sets (an Arc A770, 13.7 GB of 14.8 used).
         let _pipelines = match &options.shaders_b {
             Some(folder) => {
-                let kept = std::mem::take(&mut player.pipelines);
-                player.make_pipelines(Some(folder))?;
+                let kept = player.pipelines.clone();
+                player.make_pipelines(Some(folder), true)?;
                 kept
             }
             None => HashMap::new(),
         };
-        let mut b = player.prepare(options)?;
-        let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
+        let mut b = Vec::new();
+        for _ in 0..copies {
+            b.push(player.prepare(options)?);
+        }
+        let mut stamps_a: Vec<Vec<_>> = (0..copies).map(|_| Vec::new()).collect();
+        let mut stamps_b: Vec<Vec<_>> = (0..copies).map(|_| Vec::new()).collect();
         // The order turns each loop (the first of a turn runs longer: see `skip_each`).
-        for turn in 0..options.loops.max(1) {
-            if turn % 2 == 0 {
-                stamps_a.push(player.once(&plain, &mut a)?);
-                stamps_b.push(player.once(options, &mut b)?);
-            } else {
-                stamps_b.push(player.once(options, &mut b)?);
-                stamps_a.push(player.once(&plain, &mut a)?);
+        for turn in 0..options.loops.max(1) as usize {
+            for k in 0..2 * copies {
+                let i = (turn + k) % (2 * copies);
+                let (side, n) = (i % 2, i / 2);
+                if side == 0 {
+                    stamps_a[n].push(player.once(&plain, &mut a[n])?);
+                } else {
+                    stamps_b[n].push(player.once(options, &mut b[n])?);
+                }
             }
         }
-        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        let mut each = Vec::new();
+        for (p, s) in a.into_iter().zip(stamps_a) {
+            each.push(("unchanged".to_string(), player.finish(&plain, p, &s)?));
+        }
+        for (p, s) in b.into_iter().zip(stamps_b) {
+            each.push(("with the experiments".to_string(), player.finish(options, p, &s)?));
+        }
+        out.extend(pooled(each));
         // Never let go of, as the player itself (`Player::load`): releasing the first set's
         // 1,077 pipelines one by one held a compare's report about nine minutes.
         std::mem::forget(_pipelines);
@@ -703,7 +732,7 @@ impl Player {
         let mut at = Instant::now();
         player.make_resources(options.buffers, &options.only_buffers).context("creating replay resources")?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref()).context("creating replay pipelines")?;
+        player.make_pipelines(options.shaders.as_deref(), false).context("creating replay pipelines")?;
         player.check_commands()?;
         step("pipelines", &mut at);
         player.make_descriptors().context("creating replay descriptor heaps")?;
@@ -1157,7 +1186,9 @@ impl Player {
         Ok(())
     }
 
-    fn make_pipelines(&mut self, shaders: Option<&Path>) -> Result<()> {
+    /// With `only_swapped`, only the pipelines that take a shader from `shaders` are made
+    /// (again); the others stay as they are.
+    fn make_pipelines(&mut self, shaders: Option<&Path>, only_swapped: bool) -> Result<()> {
         for (id, blob) in &self.frame.roots {
             if self.roots.contains_key(id) {
                 // (Made for another set of shaders: the root signatures are the same.)
@@ -1221,6 +1252,23 @@ impl Player {
             for _ in 0..threads {
                 scope.spawn(|| {
                     while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if only_swapped
+                            && let Some(dir) = shaders
+                        {
+                            let from_dir = p.parts.iter().any(|part| match part {
+                                wire::Part::Code { blob, .. } => {
+                                    let own = || frame.codes.get(*blob as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
+                                    title_hash(p, *blob)
+                                        .map(str::to_owned)
+                                        .or_else(own)
+                                        .is_some_and(|hash| dir.join(format!("{hash}.dxil")).exists())
+                                }
+                                _ => false,
+                            });
+                            if !from_dir {
+                                continue;
+                            }
+                        }
                         let recorded = |i: u32| {
                             let c = frame.codes.get(i as usize)?;
                             let mut bytes = vec![0; c.len as usize];
@@ -4052,4 +4100,34 @@ fn phase(what: &str, since: std::time::Instant) {
     if *ON.get_or_init(|| std::env::var_os("DARNER_REPLAY_PHASES").is_some_and(|v| v == "1")) {
         tracing::warn!(ms = since.elapsed().as_millis() as u64, "replay phase: {what}");
     }
+}
+
+/// Reports of the same run prepared more than once (`Options::replicas`) as one: the loops of
+/// all its instances pooled, in the order the runs first appear, and a note with each
+/// instance's own median.
+fn pooled(each: Vec<(String, Report)>) -> Vec<(String, Report)> {
+    let mut out: Vec<(String, Report, Vec<f64>)> = Vec::new();
+    for (what, r) in each {
+        match out.iter_mut().find(|(w, _, _)| *w == what) {
+            Some((_, kept, medians)) => {
+                medians.push(r.median_ms());
+                kept.frame_ms.extend(r.frame_ms);
+                kept.busy_ms.extend(r.busy_ms);
+                kept.delta_ms.extend(r.delta_ms);
+            }
+            None => {
+                let m = r.median_ms();
+                out.push((what, r, vec![m]));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(what, mut r, medians)| {
+            if medians.len() > 1 {
+                let each: Vec<String> = medians.iter().map(|m| format!("{m:.2}")).collect();
+                r.notes.push(format!("instances' medians, ms: {}", each.join(" ")));
+            }
+            (what, r)
+        })
+        .collect()
 }

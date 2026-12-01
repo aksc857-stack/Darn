@@ -104,6 +104,10 @@ pub(crate) struct Replay {
     /// the whole frame. Best with `--timing lists`.
     #[arg(long = "skip-each")]
     skip_each: Vec<String>,
+    /// With --skip-each or --compare: prepare each run this many times over, the instances in
+    /// turn, their loops pooled (a prepared run keeps a speed of its own).
+    #[arg(long, default_value = "1")]
+    replicas: u32,
     /// Find the commands that make identical runs differ: each list is run
     /// this often from the same memory.
     #[arg(long, num_args = 0..=1, default_missing_value = "3")]
@@ -298,6 +302,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         until,
         skip_shaders: r.skip_shader,
         skip_each: r.skip_each,
+        replicas: r.replicas,
         shaders: r.shaders,
         shaders_b: r.shaders_b,
         compare: r.compare,
