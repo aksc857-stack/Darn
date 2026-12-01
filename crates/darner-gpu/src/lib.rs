@@ -27,7 +27,7 @@ mod ambient;
 mod bench;
 #[cfg(windows)]
 mod mirror;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "frame-capture")))]
 mod capture;
 #[cfg(windows)]
 mod cardmeter;

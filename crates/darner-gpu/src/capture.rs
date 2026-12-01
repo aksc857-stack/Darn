@@ -1,7 +1,10 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `DARNER_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! size. Available with diagnostics or the smaller `frame-capture` feature.
+// The small feature only uses the presented-image path; diagnostics also
+// calls the resource dumps, black-frame probes, and draw tracing below.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeSet;
 use std::io;
@@ -119,8 +122,37 @@ pub(crate) fn listed(n: u64) -> bool {
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after) || by_time(n))
 }
 
-/// The frame F9 asked for (with a capture folder): treated as listed.
+/// The frame F9 or the capture-request file asked for: treated as listed.
 static F9_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// An optional regular file's modification time requests one image. This
+/// works on an inactive desktop without keyboard focus. The file is only
+/// inspected, never changed or removed; no polling occurs when unset.
+fn poll_file(frame: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<Option<std::time::SystemTime>> = std::sync::Mutex::new(None);
+    if folder().is_none() {
+        return;
+    }
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("DARNER_CAPTURE_TRIGGER").map(PathBuf::from)) else { return };
+    let (now, last) = (crate::host::now_ms(), LAST.load(Relaxed));
+    if now < last.saturating_add(200) || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Ok(metadata) = std::fs::metadata(path) else { return };
+    if !metadata.is_file() {
+        return;
+    }
+    let Ok(modified) = metadata.modified() else { return };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.as_ref() != Some(&modified) {
+        *seen = Some(modified);
+        F9_FRAME.store(frame + 2, Relaxed);
+        tracing::info!(frame = frame + 2, "capture request file changed (DARNER_CAPTURE_TRIGGER)");
+    }
+}
 
 /// At the present of `frame`, with a capture folder: F9 pressed (our window in front) asks for
 /// frame + 2, the first one recorded wholly after the press.
@@ -253,6 +285,7 @@ fn in_window(seconds: f64, n: u64, (from, to, every): (f64, f64, u64)) -> bool {
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     poll_f9(frame);
+    poll_file(frame);
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     if world_on()
@@ -275,6 +308,12 @@ pub(crate) fn wanted(n: u64) -> bool {
     let Some(folder) = folder() else {
         return false;
     };
+    // Sparse visual checks during a release benchmark: only the requested
+    // frames (including WORLD_ALSO), without power-of-two/menu/8-frame dumps.
+    static SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SPARSE.get_or_init(|| crate::switch::on("DARNER_CAPTURE_SPARSE")) {
+        return listed(n) || asked(folder, n);
+    }
     // Before the world, with `DARNER_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -309,17 +348,21 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size unless
+/// `DARNER_CAPTURE_FULL=1` requests every pixel for visual comparisons.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    if width == 0 || height == 0 { return; }
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let step = if *FULL.get_or_init(|| crate::switch::on("DARNER_CAPTURE_FULL")) {1} else {2};
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    // Filter byte 0 per row, then RGB at the requested sampling interval.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step as usize * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step as usize * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {

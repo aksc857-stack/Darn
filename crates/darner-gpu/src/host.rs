@@ -19886,9 +19886,9 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", feature = "frame-capture"))]
             let read_now = (crate::capture::wanted(frame) && !crate::capture::ahead()) || crate::capture::listed(frame);
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(any(feature = "diagnostics", feature = "frame-capture")))]
             let read_now = false;
             #[cfg(test)]
             let read_now = read_now || present_seen::wanted();
@@ -20053,7 +20053,7 @@ impl Host {
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks
             // must not send a read-back of a list that was sent ahead.)
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", feature = "frame-capture"))]
             let capture = read_now
                 .then(|| {
                     if composed {
@@ -20196,7 +20196,7 @@ impl Host {
             if let Some((path, buffer, footprint)) = shot {
                 crate::screenshot::save(path, &buffer, &footprint);
             }
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", feature = "frame-capture"))]
             if let Some((buffer, footprint)) = capture {
                 if slot.is_some() {
                     crate::capture::save_after(frame, buffer, footprint, flown);

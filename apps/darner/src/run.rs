@@ -10,6 +10,14 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+/// Frame-only builds need the same output preparation as diagnostics. Check
+/// the asset policy before creating anything, including a missing folder.
+#[cfg(any(feature = "diagnostics", feature = "frame-capture", test))]
+fn prepare_capture_folder(path: &Path) -> Result<()> {
+    darner_core::ensure_outside_repo(path)?;
+    std::fs::create_dir_all(path).with_context(|| format!("creating capture folder {}", path.display()))
+}
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -350,9 +358,14 @@ pub fn run(
         // RAY TRACING on the card's cores where it has them, for both launchers.
         crate::play::prefer_hardware_rt_env();
     }
+    let _benchmark = if execute { crate::benchmark::prepare()? } else { None };
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();
     let cfg = darner_core::Config::load()?;
+    #[cfg(any(feature = "diagnostics", feature = "frame-capture"))]
+    if let Some(folder) = std::env::var_os("DARNER_CAPTURE") {
+        prepare_capture_folder(Path::new(&folder))?;
+    }
     if let Some(dir) = cfg.prepare_page_files()? {
         darner_hle::modules::xmem::use_page_files(dir);
     }
@@ -977,15 +990,18 @@ pub fn run(
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
+    #[cfg(windows)]
+    // SAFETY: the image is bound, retained for the process lifetime, and has not run.
+    unsafe { darner_game::checkpoint::install(&image, build, darner_hle::modules::gameinput::benchmark_activity) }
+        .map_err(|e| anyhow::anyhow!("benchmark checkpoint: {e}"))?;
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
-    // The capture is diagnostics only: a run set up for it on a plain build
-    // would otherwise save no picture and say nothing.
-    #[cfg(not(feature = "diagnostics"))]
+    // Plain builds must say why a requested image will not be written.
+    #[cfg(not(any(feature = "diagnostics", feature = "frame-capture")))]
     if std::env::var_os("DARNER_CAPTURE").is_some() {
-        eprintln!("Darner: DARNER_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+        eprintln!("Darner: DARNER_CAPTURE is set, but this build has neither diagnostics nor frame-capture: nothing is captured");
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
@@ -1580,6 +1596,20 @@ impl LoaderLock {
 #[cfg(test)]
 mod package_tests {
     use super::check_package_files;
+
+    #[test]
+    fn capture_folder_is_created_outside_source_trees_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("captures/nested");
+        super::prepare_capture_folder(&output).unwrap();
+        assert!(output.is_dir());
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".darner-root"), "").unwrap();
+        let forbidden = source.join("captures/nested");
+        assert!(super::prepare_capture_folder(&forbidden).is_err());
+        assert!(!source.join("captures").exists(), "reject before creating output directories");
+    }
 
     #[test]
     fn a_missing_required_file_stops_the_run_unless_skipped() {

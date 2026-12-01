@@ -186,6 +186,7 @@ dependencies = [
  "memchr",
  "tempfile",
  "walkdir",
+ "windows",
  "windows-sys",
 ]
 

@@ -65,6 +65,13 @@ pub fn monitor_pads(seconds: u64) {
     }
     generic::monitor(seconds);
 }
+
+/// A short HUD-button pulse for an explicitly held benchmark checkpoint.
+/// Uses only this process's synthetic pad, never OS input or desktop focus.
+#[cfg(windows)]
+pub fn benchmark_activity() {
+    host::benchmark_activity();
+}
 // Stadia controllers read straight from HID (Bluetooth or USB).
 #[cfg(windows)]
 mod stadia;
@@ -4399,6 +4406,13 @@ mod host {
         hold: Duration,
         vk: u8,
     }
+    static LIVE_KEYS: std::sync::Mutex<Vec<LiveKey>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn benchmark_activity() {
+        LIVE_KEYS.lock().unwrap_or_else(|e|e.into_inner()).push(LiveKey {
+            from:Instant::now(),hold:Duration::from_millis(80),vk:0x28,
+        });
+    }
 
     /// One line of `DARNER_KEYS_FILE`: `<key> [<hold s> [<after s>]]`, held
     /// 0.2 s by default, starting `after` seconds after it is read (0 by
@@ -4423,8 +4437,6 @@ mod host {
     /// held now.
     fn live() -> Vec<u8> {
         use std::io::{Read, Seek, SeekFrom};
-        use std::sync::Mutex;
-        static KEYS: Mutex<Vec<LiveKey>> = Mutex::new(Vec::new());
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let Some(path) = std::env::var_os("DARNER_KEYS_FILE") else { return };
@@ -4453,7 +4465,7 @@ mod host {
                     // Whole lines only; a line still being written waits.
                     let Some(end) = rest.rfind('\n') else { continue };
                     let lines: String = rest.drain(..=end).collect();
-                    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut keys = LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner());
                     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
                         match live_line(line, read) {
                             Some(key) => keys.push(key),
@@ -4464,7 +4476,7 @@ mod host {
             });
         });
         let now = Instant::now();
-        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys = LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         keys.retain(|k| now < k.from + k.hold);
         keys.iter().filter(|k| k.from <= now).map(|k| k.vk).collect()
     }

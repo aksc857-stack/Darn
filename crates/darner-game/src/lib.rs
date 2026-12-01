@@ -5,6 +5,7 @@
 
 pub mod prompts;
 pub mod sgd5;
+pub mod checkpoint;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
