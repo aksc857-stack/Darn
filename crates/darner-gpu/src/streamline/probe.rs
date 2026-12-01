@@ -41,13 +41,7 @@ fn run(output: [u32; 2], iterations: u32) -> Result<Vec<String>, String> {
         return Err("DLSS device not ready".into());
     }
     let init_ms = began.elapsed().as_secs_f64() * 1000.0;
-    let mode = match asked.mode {
-        Mode::Dlaa => abi::DLSS_DLAA,
-        Mode::Quality => abi::DLSS_MAX_QUALITY,
-        Mode::Balanced => abi::DLSS_BALANCED,
-        Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
-        Mode::UltraPerformance => abi::DLSS_ULTRA_PERFORMANCE,
-    };
+    let mode = asked.mode.sl_mode();
     let optimal = FUNCTIONS
         .get()
         .and_then(|f| f.dlss_optimal)

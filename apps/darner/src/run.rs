@@ -2113,7 +2113,7 @@ mod tests {
     fn the_titles_own_upscaler_gets_only_sizes_it_takes() {
         use super::upscaler_mode;
         use darner_hle::streamline::Mode;
-        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance, Mode::XessQuality, Mode::XessPerformance];
         for mode in all {
             // Nothing needs the path: it is not patched in.
             for (dlss, series_s) in [(false, false), (true, false), (false, true), (true, true)] {

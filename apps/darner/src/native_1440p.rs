@@ -529,7 +529,7 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for native in [false, true] {
-            for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance, Mode::XessQuality, Mode::XessPerformance] {
                 let mut image = darner_loader::prepare(&bytes).unwrap();
                 if native {
                     prepare(&mut image, false, false).unwrap();

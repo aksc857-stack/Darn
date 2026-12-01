@@ -102,13 +102,18 @@ impl Asked {
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let framegen = on("DARNER_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
-        let mode = match var("DARNER_DLSS_MODE") {
-            Some(name) => Mode::from_name(&name).ok_or_else(|| {
+        let mode = match (var("DARNER_DLSS_MODE"), var("DARNER_XESS_MODE")) {
+            (Some(_), Some(_)) => return Err("DARNER_DLSS_MODE and DARNER_XESS_MODE both set: set one".into()),
+            // XeSS's names at XeSS's ratios (`Mode::from_xess_name`).
+            (None, Some(name)) => Mode::from_xess_name(&name).ok_or_else(|| {
+                format!("DARNER_XESS_MODE={name}: not one of nativeaa, ultraquality, quality, balanced, performance, ultraperformance")
+            })?,
+            (Some(name), None) => Mode::from_name(&name).ok_or_else(|| {
                 format!("DARNER_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
             })?,
             // Frame generation alone keeps the scene at the output's size.
-            None if (framegen || fsr_framegen) && !on("DARNER_DLSS") => Mode::Dlaa,
-            None => Mode::Quality,
+            (None, None) if (framegen || fsr_framegen) && !on("DARNER_DLSS") => Mode::Dlaa,
+            (None, None) => Mode::Quality,
         };
         let preset = match var("DARNER_DLSS_PRESET") {
             Some(name) => plan::preset(&name)

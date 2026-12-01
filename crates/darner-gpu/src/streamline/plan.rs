@@ -7,7 +7,8 @@ use super::abi;
 
 /// `DARNER_DLSS_MODE`: the render scale asked for (the title's renderer is
 /// patched to it, see the app's `native_1440p::prepare_upscaler`), named as
-/// DLSS names its modes.
+/// DLSS names its modes; or `DARNER_XESS_MODE`, named as XeSS names its own
+/// ([`Mode::from_xess_name`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dlaa,
@@ -15,6 +16,10 @@ pub enum Mode {
     Balanced,
     Performance,
     UltraPerformance,
+    /// XeSS's quality (1.7x), not DLSS's balanced (0.58).
+    XessQuality,
+    /// XeSS's performance (2.3x), which DLSS has no mode for.
+    XessPerformance,
 }
 
 impl Mode {
@@ -29,6 +34,24 @@ impl Mode {
         })
     }
 
+    /// `DARNER_XESS_MODE`: XeSS's names (`xess_quality_settings_t`) at XeSS's
+    /// ratios. Native AA, ultra quality (1.5x), balanced (2.0x) and ultra
+    /// performance (3.0x) are DLSS's dlaa, quality, performance and ultra
+    /// performance scales; quality (1.7x) and performance (2.3x) are their
+    /// own. Ultra quality plus (1.3x) is not taken: its scene is larger than
+    /// the title's own 2/3, which it has no room for ([`Mode::for_scene`]).
+    pub fn from_xess_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+            "nativeaa" | "aa" | "native" => Mode::Dlaa,
+            "ultraquality" => Mode::Quality,
+            "quality" => Mode::XessQuality,
+            "balanced" => Mode::Performance,
+            "performance" => Mode::XessPerformance,
+            "ultraperformance" => Mode::UltraPerformance,
+            _ => return None,
+        })
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::Dlaa => "dlaa",
@@ -36,10 +59,12 @@ impl Mode {
             Mode::Balanced => "balanced",
             Mode::Performance => "performance",
             Mode::UltraPerformance => "ultraperformance",
+            Mode::XessQuality => "xess-quality",
+            Mode::XessPerformance => "xess-performance",
         }
     }
 
-    /// The render size over the output size (DLSS's ratios).
+    /// The render size over the output size (DLSS's ratios, and XeSS's two of its own).
     pub fn scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
@@ -47,28 +72,32 @@ impl Mode {
             Mode::Balanced => 0.58,
             Mode::Performance => 0.5,
             Mode::UltraPerformance => 1.0 / 3.0,
+            Mode::XessQuality => 1.0 / 1.7,
+            Mode::XessPerformance => 1.0 / 2.3,
         }
     }
 
     /// The FidelityFX quality mode of the same ratio (native AA, quality,
-    /// balanced, performance, ultra performance), which the title notes.
+    /// balanced, performance, ultra performance), which the title notes. XeSS's
+    /// quality is FidelityFX's balanced (1.7x); its performance (2.3x) has none
+    /// and notes performance (2.0x), the next larger scene.
     pub fn ffx_mode(self) -> u8 {
         match self {
             Mode::Dlaa => 0,
             Mode::Quality => 1,
-            Mode::Balanced => 2,
-            Mode::Performance => 3,
+            Mode::Balanced | Mode::XessQuality => 2,
+            Mode::Performance | Mode::XessPerformance => 3,
             Mode::UltraPerformance => 4,
         }
     }
 
-    /// The `sl::DLSSMode` of the same ratio.
+    /// The `sl::DLSSMode` of the same ratio (for XeSS's own two, the nearest).
     pub fn sl_mode(self) -> u32 {
         match self {
             Mode::Dlaa => abi::DLSS_DLAA,
             Mode::Quality => abi::DLSS_MAX_QUALITY,
-            Mode::Balanced => abi::DLSS_BALANCED,
-            Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
+            Mode::Balanced | Mode::XessQuality => abi::DLSS_BALANCED,
+            Mode::Performance | Mode::XessPerformance => abi::DLSS_MAX_PERFORMANCE,
             Mode::UltraPerformance => abi::DLSS_ULTRA_PERFORMANCE,
         }
     }
@@ -540,6 +569,31 @@ mod tests {
         assert_eq!(Mode::UltraPerformance.render_size([3840, 2160]), [1280, 720]);
         assert_eq!(Mode::Quality.for_series_s_output([2560, 1440]), Mode::Performance);
         assert_eq!(Mode::UltraPerformance.for_series_s_output([2560, 1440]), Mode::UltraPerformance);
+    }
+
+    /// XeSS's names at XeSS's ratios, and none above the title's own 2/3 scene
+    /// once on Series S.
+    #[test]
+    fn xess_names_take_xess_ratios() {
+        for (name, mode, ratio) in [
+            ("native-aa", Mode::Dlaa, 1.0),
+            ("ultraquality", Mode::Quality, 1.5),
+            ("quality", Mode::XessQuality, 1.7),
+            ("Balanced", Mode::Performance, 2.0),
+            ("performance", Mode::XessPerformance, 2.3),
+            ("ultra_performance", Mode::UltraPerformance, 3.0),
+        ] {
+            assert_eq!(Mode::from_xess_name(name), Some(mode), "{name}");
+            assert!((1.0 / mode.scale() - ratio).abs() < 1e-4, "{name}");
+            let [w, h] = mode.on_console(true).render_size([1920, 1080]);
+            assert!(w <= 1280 && h <= 720, "{name}: {w}x{h}");
+        }
+        assert_eq!(Mode::from_xess_name("ultraqualityplus"), None);
+        assert_eq!(Mode::XessQuality.render_size([1920, 1080]), [1129, 635]);
+        assert_eq!(Mode::XessPerformance.render_size([1920, 1080]), [834, 469]);
+        // The FidelityFX mode noted is never of a smaller scene than the one made.
+        assert_eq!(Mode::XessQuality.ffx_mode(), Mode::Balanced.ffx_mode());
+        assert_eq!(Mode::XessPerformance.ffx_mode(), Mode::Performance.ffx_mode());
     }
 
     #[test]

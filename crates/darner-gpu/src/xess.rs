@@ -8,8 +8,9 @@
 //!   that DLSS does not take is recorded by XeSS instead, at the same place
 //!   of the title's command list, from the same colour, depth, motion
 //!   vectors and exposure into the same output. The scene is patched to
-//!   `DARNER_DLSS_MODE`'s scale, as for DLSS (the name stays: it is the
-//!   render scale, not a DLSS setting), and XeSS's quality setting follows
+//!   `DARNER_XESS_MODE`'s scale, named as XeSS names its quality settings
+//!   and at XeSS's ratios (`plan::Mode::from_xess_name`; `DARNER_DLSS_MODE`,
+//!   DLSS's names and ratios, still goes), and XeSS's quality setting follows
 //!   the sizes the title then passes, from `xessGetOptimalInputResolution`.
 //! - `DARNER_XESS_DIR`: the folder of `libxess.dll` (Intel's XeSS SDK
 //!   `bin`, default [`DEFAULT_DIR`]). Its Authenticode signature is checked
