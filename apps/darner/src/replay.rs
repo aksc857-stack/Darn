@@ -469,6 +469,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     let wave = std::env::var("DARNER_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     darner_shader::emit::set_host_max_wave(wave);
     darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_none_or(|v| v != "0"));
+    // (`DARNER_HOST_INTEL=1`: as for an Intel card, with its legacy products and skips.)
+    darner_shader::emit::set_host_intel(std::env::var_os("DARNER_HOST_INTEL").is_some_and(|v| v == "1"));
     darner_shader::emit::set_view_heap_limit(view_limit);
     darner_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
