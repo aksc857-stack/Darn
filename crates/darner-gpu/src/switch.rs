@@ -48,6 +48,11 @@ const INTEL_DEFAULTS: [(&str, &str); 3] = [
     ("DARNER_LATE_WAIT", "2"),
 ];
 
+/// Whether the host card is an Intel one (false until the device is made).
+pub(crate) fn intel() -> bool {
+    INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Notes the host card's vendor (when the device is made, before any list is translated),
 /// and logs the defaults it brings.
 pub(crate) fn set_intel(intel: bool) {

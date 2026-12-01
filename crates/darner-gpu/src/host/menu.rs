@@ -175,6 +175,21 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
 ];
 const FRAMEGEN: &str = "DARNER_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
+const XESS: &str = "DARNER_XESS";
+const XESS_MODE: &str = "DARNER_XESS_MODE";
+/// What the Intel menu leaves out ([`intel_menu`]): DLSS and its model, frame generation (it
+/// runs only with DLSS's upscaling, apps/darner/src/play.rs), MFG Unlocker (a DLSS frame
+/// generation mod), and the Series S picture and picture size, which need DLSS there (the
+/// scene is the DLSS mode's; a larger output without DLSS is left out, apps/darner/src/run.rs);
+/// XeSS's preset sets the scene instead.
+const NVIDIA_ONLY: [&str; 9] = [
+    DLSS, FRAMEGEN, "DARNER_MENU_FG_TYPE", "DARNER_MOVIE_GATE", MFG, FORCE_MFG, "DARNER_DLSS_PRESET", S_RES, S_OUT,
+];
+/// The menu of an Intel card:
+/// [`NVIDIA_ONLY`] left out and XeSS's lines shown, which other menus leave out.
+fn intel_menu() -> bool {
+    crate::switch::intel()
+}
 const CONSOLE: &str = "DARNER_MENU_CONSOLE";
 const X_RES: &str = "DARNER_MENU_RES";
 const S_RES: &str = "DARNER_MENU_S_RES";
@@ -202,7 +217,8 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | S_OUT | CONSOLE | DLSS | XESS | XESS_MODE | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS
+        | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -517,6 +533,10 @@ const ITEMS: &[Item] = &[
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "DARNER_MOVIE_GATE", label: "menu.setting.frame_generation_movie_gate", values: UNSET_ON, live: false },
+    // The Intel menu's upscaler in DLSS's place ([`intel_menu`]): XeSS, and its preset as the
+    // scene's scale (`DARNER_XESS_MODE`, streamline/plan.rs `Mode::from_xess_name`).
+    Item { var: XESS, label: "menu.setting.xess", values: UNSET_ON, live: false },
+    Item { var: XESS_MODE, label: "menu.setting.xess_preset", values: &[("ultraquality", "menu.value.xess.ultra_quality"), ("quality", "menu.value.xess.quality"), ("balanced", "menu.value.xess.balanced"), ("performance", "menu.value.xess.performance"), ("ultraperformance", "menu.value.xess.ultra_performance"), ("nativeaa", "menu.value.xess.native_aa")], live: false },
     // Someone else's mod (apps\darner\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "menu.setting.mfg_unlocker", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "menu.setting.force_mfg_rtx40", values: UNSET_ON, live: false },
@@ -713,6 +733,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.presets.help.1",
             "menu.setting.presets.help.2",
             "menu.setting.presets.help.3",
+        ],
+        XESS => [
+            "menu.setting.xess.help.1",
+            "menu.setting.xess.help.2",
+            "menu.setting.xess.help.3",
+        ],
+        XESS_MODE => [
+            "menu.setting.xess_preset.help.1",
+            "menu.setting.xess_preset.help.2",
+            "menu.setting.xess_preset.help.3",
         ],
         "DARNER_ADVISOR" => [
             "menu.setting.advisor.help.1",
@@ -2141,8 +2171,13 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
+    /// Row `row` is left out: the picture row of the console not picked, and the lines of the
+    /// other vendor's menu ([`intel_menu`]).
     fn hidden(&self, row: usize) -> bool {
+        self.hidden_in(row, intel_menu())
+    }
+
+    fn hidden_in(&self, row: usize, intel: bool) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
         let page = match self.value(PAGE) {
             "" => "picture",
@@ -2153,7 +2188,9 @@ impl Menu {
             return action < CLOSE && page != "tools";
         }
         ITEMS.get(row).is_some_and(|i| {
-            (if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+            (if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT })
+                || if intel { NVIDIA_ONLY.contains(&i.var) } else { matches!(i.var, XESS | XESS_MODE) }
+                || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
         })
     }
 
@@ -3764,6 +3801,35 @@ mod tests {
 
     fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         SETTINGS_FILE_ENV.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Intel menu leaves DLSS, frame generation and MFG Unlocker out and shows XeSS; every
+    /// other menu the other way round. The rest is the same in both.
+    #[test]
+    fn the_intel_menu_has_xess_in_dlss_place() {
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        // (each row looked at on its own page of the menu)
+        let on_its_page = |var: &str| {
+            let mut menu = settings_test_menu();
+            menu.values[row(PAGE)] = page_of(var).to_owned();
+            menu
+        };
+        let menu_for = |var: &str, intel: bool| on_its_page(var).hidden_in(row(var), intel);
+        for var in [DLSS, FRAMEGEN, "DARNER_MENU_FG_TYPE", "DARNER_MOVIE_GATE", MFG, FORCE_MFG, "DARNER_DLSS_PRESET"] {
+            assert!(menu_for(var, true), "{var} in the Intel menu");
+            assert!(!menu_for(var, false), "{var} left out of the NVIDIA menu");
+        }
+        for var in [XESS, XESS_MODE] {
+            assert!(!menu_for(var, true), "{var} left out of the Intel menu");
+            assert!(menu_for(var, false), "{var} in the NVIDIA menu");
+        }
+        for var in ["DARNER_ADVISOR", CONSOLE, ADAPTER, "DARNER_RELAY", RT] {
+            assert!(!menu_for(var, true) && !menu_for(var, false), "{var}");
+        }
+        // Every XeSS preset is one the layer takes.
+        for (value, _) in ITEMS[row(XESS_MODE)].values {
+            assert!(crate::streamline::Mode::from_xess_name(value).is_some(), "{value}");
+        }
     }
 
     /// Every setting says what it does under the list, in lines that fit the box and that
@@ -5440,7 +5506,9 @@ mod tests {
             menu.at = page;
             let rows = menu.rows();
             assert_eq!(&rows[..2], &[preset, page]);
-            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT));
+            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT
+                // (XeSS's rows are the Intel menu's: `the_intel_menu_has_xess_in_dlss_place`)
+                && !matches!(ITEMS[i].var, XESS | XESS_MODE)));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
             assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
@@ -5471,8 +5539,9 @@ mod tests {
         let pages = ITEMS[page].values.len() as u32;
         for (row, &count) in on_a_page.iter().enumerate() {
             let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
-            // (Blank, the console is Series X: the Series S sizes are left out.)
-            let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES || i.var == S_OUT) { 0 } else if everywhere { pages } else { 1 };
+            // (Blank, the console is Series X: the Series S sizes are left out; and XeSS's
+            // rows, which are the Intel menu's.)
+            let want = if ITEMS.get(row).is_some_and(|i| matches!(i.var, S_RES | S_OUT | XESS | XESS_MODE)) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");
         }
         // The page turned to is not saved: every start opens on the first.
