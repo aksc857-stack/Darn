@@ -147,6 +147,7 @@ pub(super) unsafe fn send(
             { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); slot.list.CopyBufferRegion(bounce, 0, source, 0, total); }
             slot.list.Close()?;
             let list = slot.list.cast()?;
+            crate::host::validate_submission();
             q.queue.ExecuteCommandLists(&[Some(list)]);
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.

@@ -249,6 +249,16 @@ fn main() {
     // `--cfg darner_pgo_gen`: passed by scripts\pgo.ps1 for the instrumented build only
     // (`exit_after_world` in src/host.rs says what it does).
     println!("cargo:rustc-check-cfg=cfg(darner_pgo_gen)");
+    // Explicit unit-test build only: ordinary linker exports select the local
+    // Agility runtime, as darner.exe does. No post-link executable changes.
+    println!("cargo:rerun-if-env-changed=DARNER_TEST_AGILITY");
+    if std::env::var("DARNER_TEST_AGILITY").as_deref() == Ok("1")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

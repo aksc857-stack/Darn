@@ -495,6 +495,9 @@ pub use watch::{
 #[doc(hidden)]
 pub use watch::set_range_lock;
 
+#[cfg(all(test, windows))]
+mod test_agility;
+
 #[cfg(test)]
 mod world_tests {
     #[test]

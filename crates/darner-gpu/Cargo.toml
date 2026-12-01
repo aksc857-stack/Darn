@@ -25,6 +25,8 @@ darner-shader = { workspace = true, features = ["host"] }
 blake3.workspace = true
 
 [features]
+# D3D12 command validation and software selection without per-draw tracing.
+gpu-validation = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # The A/B switches (`DARNER_AB`, crate::ab) without the rest of diagnostics.

@@ -427,6 +427,7 @@ impl ReadbackEngine {
                 self.list.CopyBufferRegion(&self.staging, 0, source, offset, BLOCK as u64);
                 self.list.Close()?;
                 let lists = [Some(self.list.cast::<ID3D12CommandList>()?)];
+                crate::host::validate_submission();
                 self.queue.ExecuteCommandLists(&lists);
                 self.value += 1;
                 self.queue.Signal(&self.fence, self.value)?;

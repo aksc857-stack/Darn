@@ -56,9 +56,9 @@ pub(crate) struct Host {
     dsv_start: usize,
     dsv_size: u32,
     next_dsv: AtomicU32,
-    /// With `DARNER_D3D12_DEBUG` set (diagnostics builds): the debug
+    /// With `DARNER_D3D12_DEBUG` set (diagnostics or gpu-validation): the debug
     /// layer's messages.
-    messages: Option<ID3D12InfoQueue>,
+    messages: validation::Messages,
     next_rtv: AtomicU32,
     presenter: Mutex<Presentation>,
     /// The adapter the device is on, for its memory budget
@@ -451,6 +451,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 });
             }
             let Some(a) = aside.as_mut() else { return Ok(()) };
+            crate::host::validate_submission();
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
             a.value += 1;
             a.queue.Signal(&a.fence, a.value)?;
@@ -845,6 +846,7 @@ fn wait_asked(asked: u64) {
 /// Lists sent to `queue` after this wait on the card for what
 /// [`resident_soon`] asked for.
 pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+    validate_submission();
     let asked = ASKED.load(Ordering::Acquire);
     if asked == 0 {
         return;
@@ -1579,118 +1581,6 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
-/// What was going on when the host device went: whether a submission was
-/// on the card, the pipeline library's state and the calls running in it,
-/// and the trail.
-pub(crate) fn removal_context() -> String {
-    use std::fmt::Write;
-    let now = now_us();
-    let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
-    // What the submitting thread was doing says nothing of the card: submissions sent before
-    // (the relay's flights) may still be on it. Players read "nothing of ours was running" as
-    // an idle card while 24 submissions were in flight (#303, TheBen on #297).
-    let started = STARTED.load(Ordering::Relaxed);
-    let finished = FINISHED.load(Ordering::Relaxed);
-    // (`STARTED` counts a submission from the start of its preparing.)
-    let doing = SUBMITTING[0].load(Ordering::Relaxed);
-    let on_card = match started.saturating_sub(finished).saturating_sub(u64::from(doing == 1)) {
-        0 => "nothing of ours was on the card".to_owned(),
-        1 => "1 submission of ours was still on the card".to_owned(),
-        n => format!("{n} submissions of ours were still on the card"),
-    };
-    let phase = match doing {
-        0 => format!("between submissions ({on_card})"),
-        1 => format!("preparing a submission ({on_card})"),
-        2 => "waiting for the card to run a submission".to_owned(),
-        _ => format!("copying back what a submission wrote ({on_card})"),
-    };
-    let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
-        SUBMITTING[1].load(Ordering::Relaxed),
-        ms(SUBMITTING[2].load(Ordering::Relaxed)),
-        crate::pipeline::library_removal_note(),
-        RETIREMENTS[0].load(Ordering::Relaxed),
-        RETIREMENTS[1].load(Ordering::Relaxed),
-        started,
-        finished,
-    );
-    let _ = write!(text, "{}", landing_waits_note(now, thread_id_of_submitter()));
-    // Command allocators alive, one per host list and per prelude: on AMD cards each was said
-    // to take about 1 MiB of the card's 2 GB aperture, filled by 1,000 to 1,600 lists at the
-    // world-load burst (NominalDegu's traces, RX 6950 XT). Whether the losses here line up.
-    let _ = write!(
-        text,
-        "; host lists alive {} ({} never used), preludes alive {}",
-        ALIVE[0].load(Ordering::Relaxed),
-        LISTS[3].load(Ordering::Relaxed),
-        PRELUDES_ALIVE.load(Ordering::Relaxed)
-    );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write!(text, "; the last {} things done, newest last:", trail.len());
-    for (at, thread, what) in trail.iter() {
-        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
-    }
-    text
-}
-
-/// Says [`removal_context`] in the log, once, with the removal reason and
-/// the device-removed data the runtime kept ([`dred_kept`]: the faulting
-/// address in every build, breadcrumbs with hardware ray tracing): called by
-/// whoever finds the host device removed. Always: a crash path.
-pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::AcqRel) {
-        // Another thread found the device gone first and is writing this.
-        // Waiting for it (a while at most, in case it waits for a lock held
-        // here): returning at once let this thread's failure end the process
-        // before the report was in the log (5 of 13 losses on an RTX 3090).
-        let since = std::time::Instant::now();
-        while !DONE.load(Ordering::Acquire) && since.elapsed() < std::time::Duration::from_secs(3) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        return;
-    }
-    say_removal_context();
-    DONE.store(true, Ordering::Release);
-}
-
-fn say_removal_context() {
-    tracing::error!("when the host device went: {}", removal_context());
-    let Some(host) = host() else { return };
-    // SAFETY: plain queries of a removed device.
-    let reason = match unsafe { host.device.GetDeviceRemovedReason() } {
-        Ok(()) => "none given (the device says it is not removed)".to_owned(),
-        Err(e) => format!("{e}"),
-    };
-    let (faults, crumbs) = dred_kept();
-    let data = host.removal_data(&[]);
-    tracing::error!(
-        "device removed: {reason}; device-removed data (faulting address kept {faults}, breadcrumbs kept {crumbs}){}",
-        if data.is_empty() { "; none: no page fault recorded" } else { &data }
-    );
-}
-
-/// What device-removed data the runtime is asked to keep, at the device's
-/// making: `(faulting address, breadcrumbs)`. The faulting address in every
-/// build (it costs next to nothing); breadcrumbs (which list stopped, at
-/// which command) with the diagnostics switches, and with hardware ray
-/// tracing (`DARNER_HW_RT=1`, whose device losses name nothing otherwise)
-/// when asked for with `DARNER_D3D12_DRED=1` or `light`, in any build: on
-/// an RTX 2080 Ti they took the card from 49 to 134 ms a frame.
-/// `DARNER_D3D12_DRED=0`: none.
-pub(crate) fn dred_kept() -> (bool, bool) {
-    static KEPT: OnceLock<(bool, bool)> = OnceLock::new();
-    *KEPT.get_or_init(|| {
-        let asked = std::env::var_os("DARNER_D3D12_DRED");
-        if asked.as_ref().is_some_and(|v| v == "0") {
-            return (false, false);
-        }
-        let rt_crumbs = asked.is_some_and(|v| v == "1" || v == "light") && crate::hwrt::requested();
-        (true, dred_on() || dred_light() || rt_crumbs)
-    })
-}
-
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
 /// detiling), then waiting for the GPU.
@@ -2222,61 +2112,13 @@ fn say_separation_switches() {
 fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG");
-        if debug {
-            let mut layer: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
-                Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
-            }
-            // GPU-based validation (`DARNER_D3D12_GBV`): out-of-range
-            // descriptor heap indices and the like become messages naming
-            // the command instead of page faults. Without state tracking
-            // (directly indexed textures are not transitioned).
-            if crate::switch::on("DARNER_D3D12_GBV")
-                && let Some(l) = &layer
-            {
-                if let Ok(d1) = l.cast::<ID3D12Debug1>() {
-                    d1.SetEnableGPUBasedValidation(true);
-                }
-                if let Ok(d2) = l.cast::<ID3D12Debug2>() {
-                    d2.SetGPUBasedValidationFlags(
-                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
-                    );
-                }
-                tracing::info!("GPU-based validation on");
-            }
-        }
-        // Diagnostics: device-removed data (the command that faulted, the
-        // faulting address), read when the device is removed.
-        let (faults, crumbs) = dred_kept();
-        if faults || crumbs {
-            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            if D3D12GetDebugInterface(&mut dred).is_ok()
-                && let Some(dred) = dred
-            {
-                if crumbs {
-                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                }
-                if faults {
-                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                }
-                tracing::info!(
-                    faults,
-                    breadcrumbs = crumbs,
-                    markers = dred_on(),
-                    "crash tracing on (device-removed data; DARNER_D3D12_DRED=0: off)"
-                );
-            } else {
-                tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
-            }
-        }
+        let validation = validation::Settings::requested()?;
+        validation.enable()?;
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_WARP") {
+        if validation.software {
             let adapter = warp_adapter().context("selecting the WARP adapter")?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
                 .context("D3D12CreateDevice(WARP, FL 12_0, ID3D12Device)")?;
@@ -2302,6 +2144,7 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
+        let messages = validation::Messages::new(&device, &validation)?;
         require_direct_heaps(&device);
         // Before anything is made with it (`DARNER_RECORD`).
         #[cfg(any(feature = "diagnostics", feature = "record"))]
@@ -2379,9 +2222,6 @@ fn create() -> anyhow::Result<Host> {
             ),
         }
         crate::pipeline::refused::read_caps(&device);
-        let messages = debug
-            .then(|| device.cast::<ID3D12InfoQueue>().ok())
-            .flatten();
         // Streamline is given the device (DLSS, `DARNER_DLSS`); for frame
         // generation (`DARNER_FRAMEGEN`) the direct queue is made through
         // its device proxy.
@@ -2425,6 +2265,7 @@ fn create() -> anyhow::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         say_separation_switches();
+        messages.check_startup()?;
         let host = Host {
             device,
             queue,
@@ -3895,39 +3736,6 @@ fn record_twin_copy(
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
-}
-
-/// Whether device-removed data is on (`DARNER_D3D12_DRED`, diagnostics
-/// builds).
-pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DRED") && !dred_faults() && !dred_light())
-}
-
-/// Breadcrumbs and the faulting address, but no markers and no texts
-/// (`DARNER_D3D12_DRED=light`): which list a removed device stopped in, at
-/// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
-pub(crate) fn dred_light() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("DARNER_D3D12_DRED").is_some_and(|v| v == "light")
-    })
-}
-
-/// Any of the three.
-pub(crate) fn dred_any() -> bool {
-    dred_on() || dred_light() || dred_faults()
-}
-
-/// Whether only the faulting address of a removed device is kept
-/// (`DARNER_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
-pub(crate) fn dred_faults() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("DARNER_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -8854,6 +8662,14 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+mod validation;
+pub(crate) use validation::{dred_any, dred_kept, log_removal_context};
+#[cfg(feature = "diagnostics")]
+use validation::{dred_on, dred_light};
+#[cfg(test)]
+use validation::removal_context;
+use validation::last_notes;
+pub(crate) use validation::validate_submission;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
@@ -11330,6 +11146,7 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            crate::host::validate_submission();
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
@@ -12761,205 +12578,11 @@ impl Host {
         None
     }
 
-    /// With `DARNER_D3D12_DRED`: the faulting address and the allocations
-    /// it lies in (by the names we give them) or the title memory copy just
-    /// below it; for each list that did not finish, the command it stopped
-    /// at and what the draws and dispatches in flight there run (or, in
-    /// lists that never started, the pipelines they bind).
-    fn removal_data(&self, runs: &[&HostList]) -> String {
-        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let mut fault_va = None;
-        // SAFETY: the outputs are the runtime's, valid while the device
-        // lives; nodes are walked as linked, histories have their counts.
-        unsafe {
-            let fault = dred.GetPageFaultAllocationOutput1();
-            if fault.as_ref().is_ok_and(|f| f.PageFaultVA == 0) {
-                // A hang (0x887A0006) is a timeout, not a bad address: no fault to name.
-                text.push_str("; no page fault (a hang or a reset, not a bad address)");
-            }
-            if let Ok(fault) = fault
-                && fault.PageFaultVA != 0
-            {
-                let va = fault.PageFaultVA;
-                fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
-                for (what, head) in [
-                    ("inside", fault.pHeadExistingAllocationNode),
-                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
-                ] {
-                    let mut names = Vec::new();
-                    let mut node = head;
-                    while let Some(n) = node.as_ref()
-                        && names.len() < 8
-                    {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
-                            n.ObjectNameW.to_string().unwrap_or_default()
-                        };
-                        names.push(format!("{name} (type {})", n.AllocationType.0));
-                        node = n.pNext;
-                    }
-                    if !names.is_empty() {
-                        text.push_str(&format!("; {what} {names:?}"));
-                    }
-                }
-                text.push_str(&crate::shadow::near(va));
-                text.push_str(&crate::descriptor::host::near_heaps(va));
-                #[cfg(feature = "diagnostics")]
-                text.push_str(&crate::book::at_loss(va));
-            }
-            // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
-            if dred_faults() {
-                return text;
-            }
-            // Breadcrumbs not asked for at the device's making: the runtime answers
-            // DXGI_ERROR_UNSUPPORTED (0x887A0004), which says nothing about the loss.
-            if !dred_kept().1 {
-                text.push_str("; breadcrumbs not kept in this run");
-                return text;
-            }
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
-                Ok(crumbs) => crumbs,
-                Err(e) => {
-                    text.push_str(&format!("; no breadcrumbs ({e})"));
-                    return text;
-                }
-            };
-            // Every list's progress (done/count), in the runtime's order.
-            let mut progress = Vec::new();
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
-                node = p.pNext;
-            }
-            text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
-            let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    let named = [
-                        (!p.pCommandListDebugNameW.is_null()).then(|| p.pCommandListDebugNameW.to_string().unwrap_or_default()),
-                        (!p.pCommandListDebugNameA.is_null()).then(|| {
-                            std::ffi::CStr::from_ptr(p.pCommandListDebugNameA.cast()).to_string_lossy().into_owned()
-                        }),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .unwrap_or_default();
-                    text.push_str(&format!(" of \"{named}\""));
-                    // Not one of the caller's: by the name.
-                    #[cfg(feature = "diagnostics")]
-                    let by_name = list_number(&named).and_then(|n| {
-                        let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                        all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
-                    });
-                    #[cfg(feature = "diagnostics")]
-                    let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
-                        let n = list_number(&named)?;
-                        LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
-                    });
-                    #[cfg(not(feature = "diagnostics"))]
-                    #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
-                    #[cfg(feature = "diagnostics")]
-                    let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
-                    let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
-                    // The k-th marker command is the k-th note.
-                    #[cfg(feature = "diagnostics")]
-                    let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
-                        let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
-                    #[cfg(not(feature = "diagnostics"))]
-                    let markers: Vec<(u32, String)> = Vec::new();
-                    #[cfg(not(feature = "diagnostics"))]
-                    let _ = fault_va;
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(indirects) = indirects {
-                        text.push_str(&indirects_around(history, done as usize, &indirects));
-                    }
-                    // (Without markers a list that stopped midway says what
-                    // it may have been at only by what it binds.)
-                    if (done == 0 || markers.is_empty())
-                        && let Some(bound) = bound
-                    {
-                        let pipelines = bound.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
-                    }
-                }
-                plain = p.pNext;
-            }
-        }
-        text
-    }
-
     /// Ticks a second of the queue's timestamps; 0 if it has none
     /// (`crate::cardmeter`).
     pub(crate) fn timestamp_frequency(&self) -> u64 {
         // SAFETY: a plain query.
         unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
-    }
-
-    /// Moves the debug layer's messages into our log; returns the first
-    /// error among them.
-    pub(crate) fn log_messages(&self) -> Option<String> {
-        let Some(queue) = &self.messages else {
-            return None;
-        };
-        let mut first_error = None;
-        // SAFETY: each message is read into a buffer of the size the queue
-        // reports, then the queue is emptied.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut size = 0;
-                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u64; size.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
-                    let m = &*message;
-                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
-                    let text = String::from_utf8_lossy(text);
-                    let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
-                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
-                        first_error = Some(text.to_owned());
-                    }
-                }
-            }
-            queue.ClearStoredMessages();
-        }
-        first_error
     }
 
     /// A host render target view of `resource`, valid until it is recorded.
@@ -18559,6 +18182,7 @@ mod present_aside {
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             c.list.Close()?;
+            crate::host::validate_submission();
             c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
         }
         Ok(())
@@ -21723,106 +21347,6 @@ impl Host {
     }
 }
 
-/// For adapters without device-removed data (the software one): the last
-/// commands each list of the failed submission noted (diagnostics, with
-/// `DARNER_D3D12_DRED`).
-fn last_notes(runs: &[&HostList]) -> String {
-    #[cfg(feature = "diagnostics")]
-    {
-        let mut text = String::new();
-        for (i, r) in runs.iter().enumerate() {
-            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-            for (n, _) in notes.iter().rev().take(6).rev() {
-                text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
-            }
-        }
-        text
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = runs;
-        String::new()
-    }
-}
-
-/// Where the faulting address `va` lies against a range `(start, bytes)` a
-/// command reads (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
-    let end = start + bytes;
-    if va < start {
-        format!(" (fault {:#x} below its source)", start - va)
-    } else if va < end {
-        format!(" (fault at source +{:#x})", va - start)
-    } else {
-        format!(" (fault {:#x} past its source's end)", va - end)
-    }
-}
-
-/// The commands that may have been running where a list stopped at
-/// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`: diagnostics builds with
-/// device-removed data on).
-/// For a list that stopped at command `done`: what the indirect executions
-/// there ran, from the one before it to the next barrier (four at most), and
-/// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
-fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
-    let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
-    let all = all.lock().unwrap_or_else(|e| e.into_inner());
-    let mut text = String::new();
-    let mut shown = 0;
-    let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
-    for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
-        if shown == 4 || (at > done && *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
-            break;
-        }
-        if !indirect(op) && !mesh(op) {
-            continue;
-        }
-        shown += 1;
-        let direct = mesh(op);
-        let nth = if direct { indirects::before(history, at, mesh) } else { indirects::before(history, at, indirect) };
-        let Some((what, words)) = all.nth(nth, direct) else {
-            continue;
-        };
-        text.push_str(&format!("; command {at} ran {what}"));
-        for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
-            text.push_str(&format!(", word {word} slot {slot}: {what}"));
-        }
-    }
-    text
-}
-
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
-        .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
-    let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th (run 41).
-    for i in from.max(done.saturating_sub(4))..to {
-        let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
-            continue;
-        }
-        shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
-    }
-    text
-}
-
 struct DefragCounter {
     gpu: ID3D12Resource,
     upload: ID3D12Resource,
@@ -21981,6 +21505,7 @@ impl Host {
             )]);
             { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16); }
             list.Close().ok()?;
+            crate::host::validate_submission();
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
