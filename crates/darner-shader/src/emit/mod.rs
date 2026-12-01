@@ -895,7 +895,7 @@ fn emit_strict(
     if native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
-        && (paired_only().is_some() && pairs_for(c) || hbo_paired(&c.digest) || masks_paired(&c.digest))
+        && (paired_only().is_some() && pairs_for(c) || hbo_paired(&c.digest) || intel_paired(&c.digest))
     {
         let r = paired(c, native, p, io, res);
         if std::env::var_os("DARNER_WAVE_WHY").is_some() {
@@ -1534,19 +1534,38 @@ fn hbo_paired(digest: &[u8; 16]) -> bool {
         && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0")
 }
 
-/// `tiled_lighting:CS_GenerateMaterialMasks` (`#f0c91b4d2578f5bf`).
-const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed, 0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2];
+/// Programs an Intel card takes in the paired form first ([`intel_paired`]), by digest: the
+/// console wave64 programs of the prison cell's frame whose plain lowering is two host waves
+/// trading values through group barriers, besides the HBO pass ([`hbo_paired`]) and the light
+/// clustering ([`cluster_lights`]), which have their own switches.
+const INTEL_PAIRED: [[u8; 16]; 6] = [
+    // `tiled_lighting:CS_GenerateMaterialMasks` (`#f0c91b4d2578f5bf`): five group barriers;
+    // the frame 180.1 ms paired against 205.6 (left out entirely it saved 21.7, more than any
+    // other program of the frame's).
+    [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed, 0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2],
+    // The five below, paired together: the frame 200.6 ms against 209.9.
+    // `terrain_virtual_texture:CS_ComputeFeedbackList` (`#058b0f6379a8e312`)
+    [0xf4, 0x29, 0x65, 0x9d, 0x67, 0xd7, 0x23, 0xfb, 0xcd, 0xc1, 0xe0, 0x20, 0x52, 0xbd, 0xb2, 0x31],
+    // `ptx_prerender:ptfx_CS_lightAtlas_Sprite` (`#2561af9577c47289`)
+    [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7, 0x62, 0x49, 0x4d, 0xc0, 0x7e, 0x8d, 0x80, 0xac],
+    // `cascadeshadows_classify:CS_WriteRasterClassificationResults` (`#b8f3f7979d6bbc50`)
+    [0x4c, 0xd0, 0x54, 0xfb, 0x6d, 0xd4, 0xc0, 0x17, 0x1b, 0x9b, 0x10, 0xf1, 0xe5, 0x12, 0x6d, 0x0e],
+    // `ptx_prerender:ptfx_CS_lightAtlas_Trail` (`#c06aa62112ffba4c`)
+    [0xcb, 0xa7, 0x9e, 0xd7, 0xe1, 0xb4, 0xe5, 0x27, 0x3f, 0xa4, 0x89, 0x5a, 0x50, 0x2c, 0xef, 0x0a],
+    // `vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized` (`#e4a9f58e3acfcf7b`)
+    [0x48, 0x9f, 0xa6, 0x03, 0x2f, 0x23, 0x5d, 0x7f, 0xa7, 0xa2, 0x4a, 0xe5, 0x63, 0x21, 0xed, 0x52],
+];
 
-/// Whether the material masks (digest `digest`) take the paired form first on an Intel card
-/// (`DARNER_MASKS_PAIRED=0`: not). One console wave of 64 lanes to a group; the plain
-/// lowering is two host waves trading values through five group barriers. In a replay of the
-/// prison cell on an A770 (2026-12-02, ten loops, A and B in turn) the frame took 180.1 ms
-/// on the card paired against 205.6 plain, the loops' pictures the same; left out entirely
-/// the program saved 21.7 ms, more than any other of the frame's (docs/arc-perf-frame.md).
-fn masks_paired(digest: &[u8; 16]) -> bool {
-    *digest == MATERIAL_MASKS
+/// Whether the program of digest `digest` takes the paired form first on an Intel card
+/// ([`INTEL_PAIRED`]; `DARNER_INTEL_PAIRS=0`: none of them). Timed in replays of the prison
+/// cell on an A770 (2026-12-02, ten loops, the two forms in turn from one load), the loops'
+/// pictures the same as the plain forms' (docs/arc-perf-frame.md). Not the whole of
+/// `DARNER_WAVE_PAIRS=1`: Whiplash-NVIDIA found `sr_tracing:CS_Tiling_Generate_Opaque` drawing
+/// dark slabs in the form, so a program goes in this list only once timed and looked at.
+fn intel_paired(digest: &[u8; 16]) -> bool {
+    INTEL_PAIRED.contains(digest)
         && lower::host_intel()
-        && std::env::var_os("DARNER_MASKS_PAIRED").is_none_or(|v| v != "0")
+        && std::env::var_os("DARNER_INTEL_PAIRS").is_none_or(|v| v != "0")
         && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0")
 }
 
