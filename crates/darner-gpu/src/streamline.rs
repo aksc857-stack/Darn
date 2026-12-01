@@ -368,7 +368,10 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// to look at, whether or not frame generation runs (`crate::host`'s pace
 /// leaves such presents alone).
 pub(crate) fn swap_chain_proxied() -> bool {
-    SWAP_CHAIN_PROXIED.load(Acquire)
+    // SR-only DLSS also owns a proxy once present_hooked upgrades the chain.
+    // Keep its per-frame SDK work out of the host's deferred-present path;
+    // the frame-generation-specific checks still use SWAP_CHAIN_PROXIED.
+    SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire)
 }
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
