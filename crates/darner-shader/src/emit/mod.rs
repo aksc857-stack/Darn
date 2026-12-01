@@ -895,7 +895,7 @@ fn emit_strict(
     if native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
-        && (paired_only().is_some() && pairs_for(c) || hbo_paired(&c.digest))
+        && (paired_only().is_some() && pairs_for(c) || hbo_paired(&c.digest) || masks_paired(&c.digest))
     {
         let r = paired(c, native, p, io, res);
         if std::env::var_os("DARNER_WAVE_WHY").is_some() {
@@ -1531,6 +1531,22 @@ fn hbo_paired(digest: &[u8; 16]) -> bool {
     *digest == DEPTH_HBO
         && lower::host_intel()
         && std::env::var_os("DARNER_HBO_PAIRED").is_none_or(|v| v != "0")
+        && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0")
+}
+
+/// `tiled_lighting:CS_GenerateMaterialMasks` (`#f0c91b4d2578f5bf`).
+const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed, 0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2];
+
+/// Whether the material masks (digest `digest`) take the paired form first on an Intel card
+/// (`DARNER_MASKS_PAIRED=0`: not). One console wave of 64 lanes to a group; the plain
+/// lowering is two host waves trading values through five group barriers. In a replay of the
+/// prison cell on an A770 (2026-12-02, ten loops, A and B in turn) the frame took 180.1 ms
+/// on the card paired against 205.6 plain, the loops' pictures the same; left out entirely
+/// the program saved 21.7 ms, more than any other of the frame's (docs/arc-perf-frame.md).
+fn masks_paired(digest: &[u8; 16]) -> bool {
+    *digest == MATERIAL_MASKS
+        && lower::host_intel()
+        && std::env::var_os("DARNER_MASKS_PAIRED").is_none_or(|v| v != "0")
         && std::env::var_os("DARNER_WAVE_PAIRS").is_none_or(|v| v != "0")
 }
 
