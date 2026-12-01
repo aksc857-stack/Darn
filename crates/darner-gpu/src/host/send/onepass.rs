@@ -38,7 +38,12 @@ const EVERY: u64 = 600;
 /// than the most of the last takes, and 4 MiB.
 fn window_size(sizes: &[u64]) -> Option<u64> {
     let most = sizes.iter().copied().max().unwrap_or(0);
-    (most > 0).then(|| most + most / 4 + (4 << 20))
+    if most == 0 { return None; }
+    let size = most.checked_add(most / 4)?.checked_add(4 << 20)?;
+    // This is speculative room, not a required snapshot. A 3.5 GiB take
+    // fits the CPU-visible limit, but its prediction does not. Skip the
+    // window so take() uses take_two, instead of rejecting that valid work.
+    made_for(size).map(|_| size)
 }
 
 /// The send memory as before for `dirty` (as [`plan_dirty_ranges`] counts).
@@ -650,5 +655,19 @@ mod tests {
             window_size(&[100 << 20, 0, 40 << 20]),
             Some((125 << 20) + (4 << 20))
         );
+    }
+
+    #[test]
+    fn oversized_predictions_leave_valid_takes_to_the_normal_path() {
+        let large = 7 << 29;
+        assert!(made_for(large).is_some(), "the actual 3.5 GiB take still fits");
+        assert_eq!(window_size(&[large]), None, "speculation must not reject a valid take");
+        for used in [u64::MAX, u64::MAX - (4 << 20), 1 << 63] {
+            assert_eq!(window_size(&[used]), None, "overflow is not a small window");
+        }
+        for used in [1u64, 100 << 20, 3 << 30] {
+            let size = window_size(&[used]).expect("ordinary prediction");
+            assert!(size > used && made_for(size).is_some());
+        }
     }
 }

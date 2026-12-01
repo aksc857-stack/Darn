@@ -514,6 +514,19 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Bound CPU-mapped VRAM staging to normal submission sizes. A startup
+/// snapshot can be several GiB; it must not displace the scene from VRAM
+/// merely because SEND_BAR is enabled. Larger snapshots keep the upload path.
+const MAPPED_MAX: u64 = 64 << 20;
+
+fn mapped_snapshot(asked: bool, size: u64) -> bool {
+    asked && size <= MAPPED_MAX
+}
+
+fn fits_snapshot(size: u64, capacity: u64, mapped: bool) -> bool {
+    capacity >= size && (!mapped || capacity <= MAPPED_MAX)
+}
+
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
 /// write-combined upload memory (`DARNER_SEND_WB=1`; off by default). Large
 /// send buffers (16–64 MiB) can evict hotter CPU working sets from L3 when
@@ -525,8 +538,8 @@ fn writeback() -> bool {
 
 /// The spare of `sizes` a submission of `size` bytes takes: the least that
 /// holds it.
-fn fit(sizes: impl Iterator<Item = u64>, size: u64) -> Option<usize> {
-    sizes.enumerate().filter(|&(_, s)| s >= size).min_by_key(|&(_, s)| s).map(|(i, _)| i)
+fn fit(sizes: impl Iterator<Item = u64>, size: u64, mapped: bool) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, s)| fits_snapshot(size, s, mapped)).min_by_key(|&(_, s)| s).map(|(i, _)| i)
 }
 
 /// The size send memory for `size` bytes is made at: by doubles up to
@@ -541,15 +554,20 @@ fn fit(sizes: impl Iterator<Item = u64>, size: u64) -> Option<usize> {
 /// but [`Own::record`], its scatter pass and the copy queue's copy of
 /// [`Own::source`] (`upq`) each address one buffer. (With [`most`] a big
 /// submission's sends go in pieces through one buffer, one after the other.)
-fn made_for(size: u64) -> u64 {
+fn made_for(size: u64) -> Option<u64> {
+    // Windows 10 / Agility 614 rejected a 4 GiB CPU-visible buffer at
+    // world load (2026-11-30, message 1342). Keep upstream's pool classes,
+    // but reject overflow and the forbidden range before touching a spare.
+    const LIMIT: u64 = (1 << 32) - (64 << 10);
     let size = size.max(LEAST);
-    if size <= STEP {
-        size.next_power_of_two()
+    let capacity = if size <= STEP {
+        size.checked_next_power_of_two()?
     } else if size <= BIG {
-        size.next_multiple_of(STEP)
+        size.checked_next_multiple_of(STEP)?
     } else {
-        size.next_multiple_of(64 << 10)
-    }
+        size.checked_next_multiple_of(64 << 10)?
+    };
+    (capacity < LIMIT).then_some(capacity)
 }
 
 /// The most send memory one buffer of a submission's sends is made at
@@ -581,7 +599,7 @@ fn most() -> Option<u64> {
         if let Some(budget) = most {
             tracing::info!(
                 budget_mib = budget >> 20,
-                made_mib = made_for(budget) >> 20,
+                made_mib = made_for(budget).unwrap_or(budget) >> 20,
                 "a submission's sends go in pieces through one buffer of at most this (DARNER_SEND_MOST_MB)"
             );
         }
@@ -804,16 +822,26 @@ fn ahead_ready(host: &Host) -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    let need = made_for(size);
+    let need = made_for(size).unwrap_or_else(|| {
+        fail(format_args!("submission snapshot of {size} bytes exceeds the CPU-visible buffer limit; refusing an unsnapshotted submission"))
+    });
+    let mapped = mapped_snapshot(on_card(), size) && host.mapped_card_memory();
     let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
+        // A large CPU fallback must not absorb a later request eligible
+        // for bounded mapped-VRAM staging; keep its original pool index.
+        fit(spare.iter().map(|m| m.size), size, mapped).map(|i| spare.swap_remove(i))
     };
     let mut memory = match taken {
         Some(memory) => memory,
         None => {
             let size = need;
-            let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            let mapped = if mapped { host.mapped_card_buffer(size, false) } else { None };
+            if mapped.is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(maximum_mib = MAPPED_MAX >> 20,
+                    "submission snapshots use CPU-mapped VRAM within the per-buffer limit (DARNER_SEND_BAR)"));
+            }
             let (buffer, data) = match mapped {
                 Some(made) => made,
                 None => {
@@ -1646,6 +1674,48 @@ mod tests {
     };
 
     #[test]
+    fn upload_capacity_does_not_round_large_snapshots_past_the_cpu_visible_limit() {
+        // SDK 614 message 1342 on Windows 10: a CPU-visible buffer must be
+        // smaller than 4 GiB - 64 KiB. Exercise the planner, not a multi-GiB
+        // allocation, so this check needs neither a GPU nor that much RAM.
+        const LIMIT: u64 = (1 << 32) - (64 << 10);
+        for wanted in [(2 << 30) + 16, 3 << 30, LIMIT - (64 << 10)] {
+            let capacity = super::made_for(wanted).expect("legal snapshot size");
+            assert!(capacity >= wanted && capacity < LIMIT, "{wanted} -> {capacity}");
+            assert!(capacity - wanted < 64 << 10, "large allocation must not double");
+        }
+        assert_eq!(super::made_for(0), Some(8 << 20));
+        assert_eq!(super::made_for((8 << 20) + 1), Some(16 << 20));
+        assert_eq!(super::made_for(2 << 30), Some(2 << 30));
+        for invalid in [LIMIT - 1, LIMIT, 1 << 32, u64::MAX] {
+            assert_eq!(super::made_for(invalid), None);
+        }
+    }
+
+    #[test]
+    fn large_snapshots_keep_their_bytes_without_using_mapped_vram() {
+        use super::{MAPPED_MAX, fits_snapshot, mapped_snapshot, made_for};
+        for size in [MAPPED_MAX + 1, 256 << 20, (2 << 30) + 16] {
+            let capacity = made_for(size).expect("valid CPU upload");
+            assert!(capacity >= size && !mapped_snapshot(true, size));
+            assert!(fits_snapshot(size, capacity, false));
+        }
+        assert!(mapped_snapshot(true, MAPPED_MAX));
+        assert!(!mapped_snapshot(false, 8 << 20));
+        // A large CPU fallback left in the pool cannot replace a small
+        // eligible VRAM allocation, but remains useful for a large request.
+        let capacities = [128 << 20, 64 << 20, 16 << 20];
+        let pick = |size, mapped| capacities.iter().copied().filter(|&c| fits_snapshot(size, c, mapped)).min();
+        assert_eq!(pick(32 << 20, true), Some(64 << 20));
+        assert_eq!(pick(96 << 20, false), Some(128 << 20));
+        assert!(!fits_snapshot(32 << 20, 128 << 20, true));
+        assert!(!fits_snapshot(32 << 20, 16 << 20, false));
+        assert_eq!(super::fit(capacities.into_iter(), 32 << 20, true), Some(1));
+        assert_eq!(super::fit(capacities.into_iter(), 96 << 20, false), Some(0));
+        assert_eq!(super::fit([128 << 20].into_iter(), 32 << 20, true), None);
+    }
+
+    #[test]
     fn parallel_copy_threshold_requires_multiple_tasks() {
         assert!(!parallel_copy_work(
             false,
@@ -1770,27 +1840,28 @@ mod tests {
         assert_eq!(class(4 * GIB), CLASSES - 1);
         assert_eq!(class(u64::MAX), CLASSES - 1);
         // Which spare `memory` takes.
-        assert_eq!(fit([64 * MIB, 16 * MIB, 32 * MIB].into_iter(), 12 * MIB), Some(1));
-        assert_eq!(fit([8 * MIB].into_iter(), 12 * MIB), None);
+        assert_eq!(fit([64 * MIB, 16 * MIB, 32 * MIB].into_iter(), 12 * MIB, false), Some(1));
+        assert_eq!(fit([8 * MIB].into_iter(), 12 * MIB, false), None);
     }
 
     #[test]
     fn send_memory_is_made_by_doubles_then_in_steps_then_at_its_own_size() {
-        assert_eq!(made_for(1), LEAST);
-        assert_eq!(made_for(30 * MIB), 32 * MIB);
-        assert_eq!(made_for(STEP), STEP);
-        assert_eq!(made_for(STEP + 1), 2 * STEP);
-        assert_eq!(made_for(100 * MIB), 128 * MIB);
-        assert_eq!(made_for(BIG), BIG);
+        assert_eq!(made_for(1), Some(LEAST));
+        assert_eq!(made_for(30 * MIB), Some(32 * MIB));
+        assert_eq!(made_for(STEP), Some(STEP));
+        assert_eq!(made_for(STEP + 1), Some(2 * STEP));
+        assert_eq!(made_for(100 * MIB), Some(128 * MIB));
+        assert_eq!(made_for(BIG), Some(BIG));
         // Past `BIG` (never kept): its own size, in 64 KiB steps; by doubles
         // these were 512 MiB and 4 GiB.
-        assert_eq!(made_for(257 * MIB), 257 * MIB);
-        assert_eq!(made_for(257 * MIB + 1), 257 * MIB + (64 << 10));
-        assert_eq!(made_for(2112 * MIB), 2112 * MIB);
-        assert!(made_for(2 * GIB + 1) < 4 * GIB);
+        assert_eq!(made_for(257 * MIB), Some(257 * MIB));
+        assert_eq!(made_for(257 * MIB + 1), Some(257 * MIB + (64 << 10)));
+        assert_eq!(made_for(2112 * MIB), Some(2112 * MIB));
+        assert!(made_for(2 * GIB + 1).unwrap() < 4 * GIB);
         // Up to `BIG`, less than a step more than asked for from the step on.
         for size in [65 * MIB, 200 * MIB + 1, BIG - 1] {
-            assert!(made_for(size) >= size && made_for(size) - size < STEP, "{size}");
+            let capacity = made_for(size).unwrap();
+            assert!(capacity >= size && capacity - size < STEP, "{size}");
         }
     }
 
@@ -1956,8 +2027,8 @@ mod tests {
                 }
                 let mut taken = Vec::new();
                 for size in sends {
-                    let need = made_for(size);
-                    let memory = match fit(spare.iter().copied(), size) {
+                    let need = made_for(size).expect("bounded synthetic submission");
+                    let memory = match fit(spare.iter().copied(), size, false) {
                         Some(i) => spare.swap_remove(i),
                         None => {
                             n += 1;
@@ -2180,7 +2251,7 @@ mod tests {
         let mut most = LEAST;
         while most <= 4 * GIB {
             let budget = budget(most);
-            assert!(made_for(budget) <= most, "most {most}: made {}", made_for(budget));
+            assert!(made_for(budget).is_some_and(|m| m <= most), "most {most}: made {:?}", made_for(budget));
             assert!(budget >= LEAST && budget > most / 2, "most {most}: budget {budget}");
             assert!(budget.is_multiple_of(16));
             most += 3 * MIB + 4097;
