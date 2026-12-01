@@ -21,6 +21,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+#[cfg(windows)]
+mod handoff;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -207,8 +209,8 @@ fn with_state_on(
 
 /// Work of ours at a place in a title list (DLSS in place of the title's
 /// FidelityFX upscaling, `crate::streamline`): it is given the host list
-/// there and says whether it recorded into it; if it did, what the title set
-/// is set again before the title's next draw or dispatch.
+/// there and reports whether its work completed. A failed pass can still
+/// change bindings, so the title's state is restored after either result.
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
@@ -245,13 +247,7 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        // The layer's own work in the title's list (the upscaler, frame
-        // generation's inputs): its uses of aliased textures are the
-        // layer's, `crate::alias_rt::Via::Layer`.
-        // (Work that reads where the title does names its own site inside.)
-        if crate::alias_rt::layer(crate::alias_rt::Site::External, || work(host)) {
-            state.replay(host);
-        }
+        handoff::run(|| work(host), || state.replay(host));
     });
 }
 
