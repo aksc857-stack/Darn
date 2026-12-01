@@ -493,9 +493,12 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             prepared.push(player.prepare(o)?);
         }
         let mut stamps: Vec<Vec<_>> = runs.iter().map(|_| Vec::new()).collect();
-        for _ in 0..options.loops.max(1) {
-            for (i, (_, o)) in runs.iter().enumerate() {
-                stamps[i].push(player.once(o, &mut prepared[i])?);
+        // The order turns each loop: the first of a turn ran about 30 ms longer (the card
+        // coming back from idle, an Arc A770), so each goes first as often as the others.
+        for turn in 0..options.loops.max(1) {
+            for k in 0..runs.len() {
+                let i = (turn as usize + k) % runs.len();
+                stamps[i].push(player.once(&runs[i].1, &mut prepared[i])?);
             }
         }
         for (((what, o), p), s) in runs.into_iter().zip(prepared).zip(stamps) {
