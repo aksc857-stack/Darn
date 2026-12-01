@@ -617,7 +617,15 @@ struct Built {
 }
 
 impl Player {
-    pub fn load(folder: &Path, options: &Options) -> Result<Player> {
+    /// A capture loaded to be replayed, never dropped: a replay ends with the process, and
+    /// letting go of its objects one by one (55,853 resources, 2,600 heaps, some 11 GB of
+    /// copies for the cell frame on an Arc A770) took about 290 s of a 306 s replay whose work
+    /// was 15 s. Windows takes it all back at the process's end at once.
+    pub fn load(folder: &Path, options: &Options) -> Result<std::mem::ManuallyDrop<Player>> {
+        Self::load_kept(folder, options).map(std::mem::ManuallyDrop::new)
+    }
+
+    fn load_kept(folder: &Path, options: &Options) -> Result<Player> {
         let folder = find(folder)?;
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
@@ -3454,28 +3462,43 @@ impl Player {
             notes: self.notes.clone(),
             ..Default::default()
         };
+        let t = std::time::Instant::now();
         self.set_merging(o.merge)?;
+        phase("merging set", t);
+        let t = std::time::Instant::now();
         let clamps = if o.skip_clamps {
             self.clamp_results(&mut report)?
         } else {
             Vec::new()
         };
+        phase("clamp results", t);
+        let t = std::time::Instant::now();
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        phase("lists edited", t);
+        let t = std::time::Instant::now();
+        let built = self.build(&submits, o)?;
+        phase("lists built", t);
+        Ok((built, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
+        let t = std::time::Instant::now();
         self.restore(o.restore).context("restoring the recorded frame")?;
+        phase("restored", t);
         self.fresh = false;
+        let t = std::time::Instant::now();
         let stamps = self.send(built, o).inspect_err(|_| {
             if o.breadcrumbs {
                 log_replay_breadcrumbs(&self.device);
             }
         }).context("executing recorded command lists")?;
+        phase("sent and run", t);
+        let t = std::time::Instant::now();
         if let Some((db, _, hash, _)) = self.picture_now().context("reading the replayed picture")? {
             report.pictures.push((db, hash));
         }
+        phase("picture read", t);
         let ms = |a: u32, b: u32| {
             stamps[b as usize].saturating_sub(stamps[a as usize]) as f64 * 1e3 / self.frequency
         };
@@ -3509,14 +3532,20 @@ impl Player {
 
     /// The report after the last run.
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+        let t = std::time::Instant::now();
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
+        phase("detail", t);
+        let t = std::time::Instant::now();
         if self.merging {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
         }
+        phase("merge notes", t);
+        let t = std::time::Instant::now();
         self.picture(o, &mut report)?;
+        phase("picture saved", t);
         if let Some(q) = &self.info {
             report.notes.extend(debug_messages(q));
         }
@@ -4001,5 +4030,14 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+    }
+}
+
+/// With `DARNER_REPLAY_PHASES=1`: how long a phase of a run took, logged (what a replay
+/// spends after loading).
+fn phase(what: &str, since: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DARNER_REPLAY_PHASES").is_some_and(|v| v == "1")) {
+        tracing::warn!(ms = since.elapsed().as_millis() as u64, "replay phase: {what}");
     }
 }
