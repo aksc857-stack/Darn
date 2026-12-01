@@ -1446,6 +1446,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("DARNER_RT_HEAP_MB", "8000");
             set("DARNER_SCENE_POOL_MB", "1600");
         }
+        // SR-only DLSS still needs the SDK's per-present bookkeeping and
+        // retirement. Restored from the local 5cbd338d fix: verify158 on the
+        // new renderer reproduced presentCommon() missing without this.
+        // This uses the existing SDK interface proxy; it does not enable FG.
+        set("DARNER_STREAMLINE_PRESENT", "1");
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {
@@ -3689,7 +3694,8 @@ mod tests {
         assert_eq!(get("DARNER_NATIVE_1440P"), Some("1"));
         assert_eq!((get("DARNER_DLSS"), get("DARNER_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("DARNER_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
+        assert_eq!(get("DARNER_STREAMLINE_PRESENT"), Some("1"));
+        // The SR present proxy does bookkeeping; frame generation stays off.
         assert!(!s.contains_key("DARNER_FRAMEGEN") && !s.contains_key("DARNER_FRAMEGEN_X"));
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN") && !s.contains_key("DARNER_TEXTURE_ROOM_PERCENT"));
         // ready, off, with a little memory held back for it, when asked
@@ -3829,6 +3835,7 @@ DARNER_MENU_ULTRA=1
         let (s, _) = settings(&options(), &[], None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("DARNER_DLSS") && !s.contains_key("DARNER_FRAMEGEN"));
+        assert!(!s.contains_key("DARNER_STREAMLINE_PRESENT"));
         assert_eq!(get("DARNER_MENU_DLSS"), Some("off"));
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN") && !s.contains_key("DARNER_FRAMEGEN_X"));
