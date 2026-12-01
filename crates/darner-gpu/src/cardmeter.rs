@@ -23,6 +23,13 @@
 //! `DARNER_GPU_TIMING` cannot give without changing the frame); `DARNER_CARD_METER=0` turns it off. Two
 //! queries and a resolve a list. The frame-rate line is followed by the
 //! per-kind totals ([`line`]).
+//!
+//! Per-binding queries changed the frame substantially in the local 4K check
+//! (profile161, 2026-12-01). `DARNER_CARD_METER_SAMPLE=N` restores the earlier
+//! local sampler: one in N bindings, chosen by a hash to avoid aliasing with
+//! repeating pass orders, with inverse-probability weighted counts and time.
+//! Whole-list/class timings stay unsampled. The default remains one; samples
+//! are estimates, and an absent sampled row is not evidence of zero cost.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -205,16 +212,16 @@ struct Meter {
     frequency: u64,
     next: u32,
     /// Pairs recorded and not read yet: place, kind, when recorded, and the
-    /// title's Present count then (read under the lock, so it grows along
-    /// the queue).
-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
+    /// inverse-probability weight, and title's Present count then (read under
+    /// the lock, so it grows along the queue).
+    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u32, u64)>,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
     /// Since the last table: by name, the lists and their microseconds.
     by_name: std::collections::HashMap<String, (u64, u64)>,
     /// The same by pipeline ([`begin_named`]): the times it was bound, the
-    /// microseconds until the next one was, and the title's draws and
+    /// weighted nanoseconds until the next one was, and the title's draws and
     /// dispatches in between ([`end_pipeline`]).
     by_pipeline: std::collections::HashMap<String, (u64, u64, u64)>,
     /// A pipeline pair's draws and dispatches, by place, until it is read.
@@ -385,6 +392,10 @@ pub(crate) fn line(frames: f64) {
 
 /// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
+    begin_weighted(list, kind, 1)
+}
+
+fn begin_weighted(list: &ID3D12GraphicsCommandList, kind: Kind, weight: u32) -> Span {
     if !on() || matches!(kind, Kind::Own(_)) && !times() {
         return Span::NONE;
     }
@@ -401,7 +412,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     }
     let pair = m.next;
     m.next = (m.next + 1) % pairs();
-    m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
+    m.pending.push_back((pair, kind, std::time::Instant::now(), weight, crate::queue::presented()));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -440,7 +451,12 @@ pub(crate) fn pipelines() -> bool {
 /// that pipeline, and what the layer records around them) is that
 /// pipeline's time in the table.
 pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
-    let span = begin(list, Kind::Pipeline);
+    let weight = pipeline_sample_period();
+    if weight > 1 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !crate::sampling::selected(NEXT.fetch_add(1, Relaxed), weight) { return Span::NONE; }
+    }
+    let span = begin_weighted(list, Kind::Pipeline, weight);
     if span.0 != u32::MAX {
         let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Some(m)) = meter.as_mut() {
@@ -460,6 +476,30 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
         }
     }
     span
+}
+
+fn pipeline_sample_period() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let n = std::env::var("DARNER_CARD_METER_SAMPLE").ok()
+            .and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 1024);
+        if n > 1 {
+            tracing::info!(one_in = n, "pipeline GPU timings use weighted samples; whole-list timing stays unsampled");
+        }
+        n
+    })
+}
+
+/// Counts, nanoseconds and commands of a resolved sample. Preserve sub-us
+/// intervals before weighting; timings are estimates, not extra executed work.
+fn add_pipeline_sample(total: &mut (u64, u64, u64), begin: u64, end: u64, frequency: u64, weight: u32, cmds: u32) {
+    let weight = u64::from(weight);
+    total.0 = total.0.saturating_add(weight);
+    total.2 = total.2.saturating_add(u64::from(cmds).saturating_mul(weight));
+    if end > begin && frequency != 0 {
+        let ns = ((end - begin) as u128 * 1_000_000_000 / frequency as u128).min(10_000_000_000) as u64;
+        total.1 = total.1.saturating_add(ns.saturating_mul(weight));
+    }
 }
 
 /// [`end`] for a pipeline's pair ([`begin_named`]), with the title's draws
@@ -588,41 +628,42 @@ fn named_pipeline(pipeline: &str, programs: &std::collections::HashMap<String, S
 fn pipeline_report(table: std::collections::HashMap<String, (u64, u64, u64)>, frames: f64) {
     let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     let mut rows: Vec<(String, (u64, u64, u64))> = table.into_iter().collect();
-    rows.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
-    let all: u64 = rows.iter().map(|&(_, (_, us, _))| us).sum();
+    rows.sort_by_key(|&(_, (_, ns, _))| std::cmp::Reverse(ns));
+    let all: u64 = rows.iter().map(|&(_, (_, ns, _))| ns).sum();
     let cmds: u64 = rows.iter().map(|&(_, (_, _, c))| c).sum();
     tracing::info!(
         "card pipelines over {frames:.0} frames (DARNER_CARD_METER_PIPELINES): {:.1} ms a frame in {:.0} bindings of {} pipelines, \
-         {:.0} draws and dispatches a frame; pairs left untimed (ring full) since the start: {}",
-        all as f64 / 1e3 / frames,
+         {:.0} draws and dispatches a frame; pairs left untimed (ring full) since the start: {}; one in {}, weighted estimates",
+        all as f64 / 1e6 / frames,
         rows.iter().map(|&(_, (n, ..))| n).sum::<u64>() as f64 / frames,
         rows.len(),
         cmds as f64 / frames,
-        DROPPED.load(Relaxed)
+        DROPPED.load(Relaxed),
+        pipeline_sample_period()
     );
     let mut by_program: std::collections::HashMap<String, (u64, u64, u64, usize)> = Default::default();
-    for (rank, (pipeline, (n, us, c))) in rows.iter().enumerate() {
+    for (rank, (pipeline, (n, ns, c))) in rows.iter().enumerate() {
         let (lead, names) = named_pipeline(pipeline, &programs);
         let e = by_program.entry(lead).or_default();
         e.0 += n;
-        e.1 += us;
+        e.1 += ns;
         e.2 += c;
         e.3 += 1;
         if rank < 60 {
             tracing::info!(
                 "  card pipeline {:6.2} ms a frame, {:7.1} bindings {:7.1} draws/dispatches a frame: {names} {pipeline}",
-                *us as f64 / 1e3 / frames,
+                *ns as f64 / 1e6 / frames,
                 *n as f64 / frames,
                 *c as f64 / frames
             );
         }
     }
     let mut by_program: Vec<_> = by_program.into_iter().collect();
-    by_program.sort_by_key(|(_, (_, us, ..))| std::cmp::Reverse(*us));
-    for (name, (n, us, c, pipelines)) in by_program.into_iter().take(40) {
+    by_program.sort_by_key(|(_, (_, ns, ..))| std::cmp::Reverse(*ns));
+    for (name, (n, ns, c, pipelines)) in by_program.into_iter().take(40) {
         tracing::info!(
             "  card program {:6.2} ms a frame, {:7.1} bindings {:7.1} draws/dispatches a frame, {pipelines} pipelines: {name}",
-            us as f64 / 1e3 / frames,
+            ns as f64 / 1e6 / frames,
             n as f64 / frames,
             c as f64 / frames
         );
@@ -770,7 +811,7 @@ pub(crate) fn collect() {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     // The windows' report, once the meter's lock is let go.
     let mut hot = None;
-    while let Some(&(pair, kind, at, _)) = m.pending.front() {
+    while let Some(&(pair, kind, at, weight, _)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -843,9 +884,7 @@ pub(crate) fn collect() {
                         e.1 += prims;
                     }
                     let e = m.by_pipeline.entry(name).or_insert((0, 0, 0));
-                    e.0 += 1;
-                    e.1 += us;
-                    e.2 += u64::from(cmds);
+                    add_pipeline_sample(e, begin, end, m.frequency, weight, cmds);
                 }
             }
         }
@@ -901,6 +940,84 @@ pub(crate) fn collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_pipeline_samples_keep_fractional_time_and_command_counts() {
+        let mut total = (0, 0, 0);
+        add_pipeline_sample(&mut total, 7, 12, 10_000_000, 8, 3);
+        assert_eq!(total, (8, 4_000, 24));
+        add_pipeline_sample(&mut total, 3, 13, 5_000_000, 1, 2);
+        assert_eq!(total, (9, 6_000, 26));
+        add_pipeline_sample(&mut total, 13, 3, 5_000_000, 4, 1);
+        add_pipeline_sample(&mut total, 3, 13, 0, 4, 1);
+        assert_eq!(total, (17, 6_000, 34));
+        let mut near_limit = (u64::MAX - 1, u64::MAX - 1, u64::MAX - 1);
+        add_pipeline_sample(&mut near_limit, 1, 11, 1, 8, 3);
+        assert_eq!(near_limit, (u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "isolated WARP/debug process: CARD_METER_PIPELINES=1, CARD_METER_SAMPLE=8, LATE_WAIT=0 (DARNER_ prefix)"]
+    fn sampled_pipeline_pairs_retain_their_weights_through_resolution() {
+        use windows::core::{Interface, s};
+        use windows::Win32::Graphics::Dxgi::*;
+        assert!(crate::switch::on("DARNER_D3D12_WARP"));
+        assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT") && pipelines());
+        assert!(!crate::host::late());
+        assert_eq!(pipeline_sample_period(), 8);
+        let host = crate::host::host().expect("software host required");
+        let _: ID3D12InfoQueue = host.device.cast().expect("validation required");
+        // SAFETY: read-only adapter query before synthetic commands.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let code = crate::host::compile(
+            "[RootSignature(\"\")] [numthreads(1,1,1)] void main() {}",s!("main"),s!("cs_5_1"),
+        ).unwrap();
+        let mut picked = Vec::new();
+        // SAFETY: synthetic code and objects remain alive until synchronous
+        // completion; every selected query pair ends on the same open list.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE {pShaderBytecode:code.as_ptr().cast(),BytecodeLength:code.len()},
+                ..Default::default()
+            }).unwrap();
+            let list = host.new_list().unwrap();
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            for _ in 0..512 {
+                let span = begin_named(&list.list, "synthetic sampled");
+                list.list.Dispatch(1,1,1);
+                end_pipeline(&list.list, span, 1);
+                if span.raw() != u32::MAX { picked.push(span.raw()); }
+            }
+            assert!(!picked.is_empty() && picked.len() < 512);
+            {
+                let meter = METER.lock().unwrap();
+                let meter = meter.as_ref().unwrap().as_ref().unwrap();
+                for pair in &picked {
+                    assert_eq!(meter.pending.iter().find(|p| p.0 == *pair).unwrap().3, 8);
+                }
+                assert_eq!(DROPPED.load(Relaxed), 0);
+            }
+            list.close();
+            assert_eq!(host.log_messages(), None);
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+        }
+        std::thread::sleep(AFTER + std::time::Duration::from_millis(100));
+        collect();
+        let meter = METER.lock().unwrap();
+        let meter = meter.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(meter.by_pipeline.get("synthetic sampled").unwrap().0, picked.len() as u64 * 8);
+        assert_eq!(meter.by_pipeline.get("synthetic sampled").unwrap().2, picked.len() as u64 * 8);
+        assert!(picked.iter().all(|pair| !meter.pending.iter().any(|p| p.0 == *pair)));
+    }
 
     #[test]
     fn a_program_is_named_as_the_title_wrapped_it() {

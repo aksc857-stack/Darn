@@ -32,6 +32,8 @@ mod capture;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
+mod sampling;
+#[cfg(windows)]
 mod clobber;
 #[cfg(windows)]
 mod chain;
