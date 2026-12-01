@@ -382,7 +382,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -1293,6 +1293,137 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "software-only: diagnostics, DARNER_D3D12_WARP=1, DARNER_D3D12_DEBUG=1 and staged WARP"]
+    fn a_bound_depth_view_can_read_updated_depth_on_the_next_pass() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory4, IDXGIAdapter1};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        assert!(cfg!(any(feature = "diagnostics", feature = "gpu-validation")) && crate::switch::on("DARNER_D3D12_WARP"), "software required");
+        assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
+        fn report(message: &str) -> ! { panic!("{message}") }
+        crate::host::on_failure(report);
+        let host = host().expect("WARP host");
+        // SAFETY: verify the adapter before allocating any test workload.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let _info: ID3D12InfoQueue = host.device.cast().expect("debug layer active");
+        let inspect = crate::host::compile(&format!("#define PLACE\n{SOURCE}"), s!("place"), s!("cs_5_1")).unwrap();
+        // SAFETY: deserialising our own compiled helper while its bytes live.
+        let depth_data_mutable = unsafe {
+            let mut raw = std::ptr::null_mut();
+            D3D12CreateVersionedRootSignatureDeserializer(inspect.as_ptr().cast(), inspect.len(),
+                &ID3D12VersionedRootSignatureDeserializer::IID, &mut raw).unwrap();
+            let root = ID3D12VersionedRootSignatureDeserializer::from_raw(raw);
+            let desc = &*root.GetUnconvertedRootSignatureDesc();
+            if desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_1 {
+                let params = std::slice::from_raw_parts(desc.Anonymous.Desc_1_1.pParameters, desc.Anonymous.Desc_1_1.NumParameters as usize);
+                let table = params[1].Anonymous.DescriptorTable;
+                (*table.pDescriptorRanges).Flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE)
+            } else {
+                desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_0
+            }
+        };
+        let pass = make(&host.device, |bytes| host.uav_buffer(bytes)).unwrap();
+        let (upload, data) = host.upload_buffer(8192).unwrap();
+        let (result, result_data) = host.shared_buffer(32).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: small synthetic textures and live mappings. The pass, heap,
+        // textures and upload all remain alive until synchronous execution ends.
+        unsafe {
+            let texture_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16,
+                DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_TYPELESS,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut depth: Option<ID3D12Resource> = None;
+            let mut unused: Option<ID3D12Resource> = None;
+            host.device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture_desc,
+                D3D12_RESOURCE_STATE_COMMON, None, &mut depth).unwrap();
+            host.device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture_desc,
+                D3D12_RESOURCE_STATE_COMMON, None, &mut unused).unwrap();
+            let (depth, unused) = (depth.unwrap(), unused.unwrap());
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            }).unwrap();
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            host.device.CreateShaderResourceView(&depth, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1, ..Default::default()
+                } },
+            }), cpu);
+            host.device.CreateUnorderedAccessView(&unused, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize });
+            data.write_bytes(0, 8192);
+            for (copy, value) in [0.5f32, 0.25].into_iter().enumerate() {
+                for y in 0..16 { for x in 0..16 {
+                    data.add(copy * 4096 + y * 256 + x * 4).cast::<f32>().write(value);
+                } }
+            }
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&depth), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                ..Default::default()
+            };
+            let mut src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT, Width: 16, Height: 16, Depth: 1, RowPitch: 256,
+                    },
+                } },
+            };
+            let mut words = [0u32; WORDS];
+            words[4] = 0.1f32.to_bits(); words[5] = 0.45f32.to_bits(); words[6] = 16; words[7] = 16;
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetComputeRootSignature(&pass.root);
+            list.list.SetPipelineState(&pass.place);
+            list.list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(step) });
+            list.list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            for copy in 0..2u64 {
+                if copy != 0 {
+                    crate::barstat::rb(&list.list, &[crate::host::transition(&depth,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                src.Anonymous.PlacedFootprint.Offset = copy * 4096;
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                crate::barstat::rb(&list.list, &[crate::host::transition(&depth,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                // Bind once: the depth bytes change between passes while the
+                // same descriptor remains valid, as for refreshed depth twins.
+                if copy == 0 { list.list.SetComputeRootDescriptorTable(1, gpu); }
+                list.list.Dispatch(8, 9, 1);
+                crate::barstat::rb(&list.list, &[crate::host::transition(&pass.cells,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&result, copy * 16, &pass.cells, (CELLS + 1) * 16, 16);
+                crate::barstat::rb(&list.list, &[crate::host::transition(&pass.cells,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            let values = std::slice::from_raw_parts(result_data.cast::<f32>(), 8);
+            assert!((values[2] - 0.2).abs() < 1e-5 && (values[6] - 0.4).abs() < 1e-5,
+                "each pass must read the new depth: {values:?}");
+        }
+        assert!(depth_data_mutable, "the root signature must permit the depth updates this helper consumes");
+    }
+
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).
