@@ -3001,21 +3001,19 @@ impl State {
             }
             self.targets_synced = true;
         }
+        self.prepare_depth(list);
+        true
+    }
+
+    fn prepare_depth(&mut self, list: &HostList) {
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
+            // A read-only DSV can be sampled through another view of the
+            // same texture. Keep the compatible read states together; the
+            // host's legal_for strips shader bits if the texture denies them.
             let state = if self.depth_state == DEPTH_READ {
-                let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
-                    DEPTH_READ | SHADER_RESOURCE
-                } else {
-                    DEPTH_READ
-                }
+                DEPTH_READ | SHADER_RESOURCE
             } else {
                 DEPTH_WRITE
             };
@@ -3035,7 +3033,6 @@ impl State {
             });
             self.last_depth_state = state;
         }
-        true
     }
 
     /// Clears the tracking of what the host list has bound (`host_roots`,
@@ -9731,6 +9728,118 @@ mod tests {
         test_release(allocator);
     }
 }
+
+#[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
+mod depth_state_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory4, IDXGIAdapter1};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+    use windows::core::s;
+
+    #[test]
+    #[ignore = "software-only: diagnostics, DARNER_D3D12_WARP=1, DARNER_D3D12_DEBUG=1 and staged WARP"]
+    fn sampled_read_only_depth_keeps_both_uses_legal() {
+        assert!(cfg!(any(feature = "diagnostics", feature = "gpu-validation")) && crate::switch::on("DARNER_D3D12_WARP"), "software required");
+        assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
+        fn report(message: &str) -> ! { panic!("{message}") }
+        crate::host::on_failure(report);
+        let host = crate::host::host().expect("WARP host");
+        // SAFETY: verify the actual adapter before any workload is created.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let _info: ID3D12InfoQueue = host.device.cast().expect("debug layer must be active");
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+        };
+        let mut depth = std::ptr::null();
+        assert_eq!(crate::resource::create_committed(std::ptr::null(), (&raw const heap).cast(), 0,
+            (&raw const desc).cast(), DEPTH_WRITE, std::ptr::null(), &crate::object::IUNKNOWN, &mut depth), crate::object::S_OK);
+        let texture = crate::resource::host_resource(depth).unwrap();
+        let dsv = host.dsv(texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH, ..Default::default()
+        }));
+        let code = crate::host::compile(r#"
+Texture2D<float> sampled_depth : register(t0);
+[RootSignature("DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))")]
+float4 main(uint id : SV_VertexID) : SV_Position {
+    float2 p = id == 0 ? float2(-1,-1) : id == 1 ? float2(-1,3) : float2(3,-1);
+    return float4(p, sampled_depth.Load(int3(id, 0, 0)), 1);
+}
+"#, s!("main"), s!("vs_5_1")).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: all D3D objects and compiled code remain alive through the
+        // synchronous software submission; the target and viewport are 16x16.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let stencil = D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilDepthFailOp: D3D12_STENCIL_OP_KEEP, StencilPassOp: D3D12_STENCIL_OP_KEEP, StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS };
+            let pipeline: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS, FrontFace: stencil, BackFace: stencil, ..Default::default() },
+                SampleMask: u32::MAX, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                DSVFormat: DXGI_FORMAT_D32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+            }).unwrap();
+            let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            }).unwrap();
+            host.device.CreateShaderResourceView(texture, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1, ..Default::default()
+                } },
+            }), views.GetCPUDescriptorHandleForHeapStart());
+            crate::list::ensure_state(&list, depth, DEPTH_WRITE);
+            let writable = host.dsv(texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }));
+            list.list.ClearDepthStencilView(writable, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+            let views_handle = views.GetGPUDescriptorHandleForHeapStart();
+            list.list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetGraphicsRootDescriptorTable(0, views_handle);
+            list.list.SetPipelineState(&pipeline);
+            list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+            list.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+            list.list.OMSetRenderTargets(0, None, false, Some(&dsv));
+            let mut state = State::default();
+            state.depth = depth as usize;
+            state.depth_state = DEPTH_READ;
+            TESTED_DEPTH.set((depth as usize, false));
+            state.prepare_depth(&list);
+            list.list.DrawInstanced(3,1,0,0);
+            // A compute/SRV use changes the real list state without changing
+            // the graphics state's cached depth mode.
+            let before_read = list.epoch();
+            crate::list::ensure_state(&list, depth, SHADER_RESOURCE);
+            let after_read = list.epoch();
+            state.prepare_depth(&list);
+            eprintln!("depth/read epochs: {before_read} -> {after_read} -> {}", list.epoch());
+            assert_eq!(after_read, before_read, "a compatible sampled read discarded the combined read state");
+            assert_eq!(list.epoch(), before_read, "rebinding read-only depth added a redundant transition");
+            list.list.DrawInstanced(3,1,0,0);
+            list.close();
+            host.execute(&[&list]);
+            crate::object::slot::<extern "system" fn(This) -> u32>(depth, 0x10)(depth);
+        }
+        assert_eq!(host.log_messages(), None, "both depth and sampled reads remain legal");
+    }
+}
+
 
 #[cfg(test)]
 mod scissor_clamp_tests {

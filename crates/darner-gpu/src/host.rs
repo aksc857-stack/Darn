@@ -34,6 +34,29 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// A read-only texture state may satisfy a narrower read without a barrier.
+/// In particular, a sampled read must not discard a concurrent DEPTH_READ.
+/// COMMON and writes still require their exact transition; only known read
+/// bits qualify. This also avoids E0 -> C0 -> E0 around read-only depth draws.
+fn read_state_covers(before: u32, wanted: u32) -> bool {
+    const READ: u32 = (D3D12_RESOURCE_STATE_DEPTH_READ.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0
+        | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE.0) as u32;
+    wanted != 0 && before & !READ == 0 && wanted & !READ == 0 && before & wanted == wanted
+}
+
+#[cfg(test)]
+#[test]
+fn read_state_reuse_keeps_depth_and_does_not_cover_writes_or_common() {
+    for wanted in [0x20, 0x40, 0x80, 0xc0, 0xe0] { assert!(read_state_covers(0xe0, wanted)); }
+    for (before, wanted) in [(0xc0,0xe0),(0xe0,0),(0,0x40),(0x80,0x40),(0x44,0x40),(0x400,0x40),(0x20040,0x40)] {
+        assert!(!read_state_covers(before, wanted), "{before:#x} -> {wanted:#x}");
+    }
+}
+
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
@@ -13384,11 +13407,13 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
+                let before = o.get().1;
+                let after = if read_state_covers(before, wanted) { before } else { wanted };
+                o.get_mut().1 = after;
+                if before != after {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != after).then_some((texture, before))
             }
         };
         drop(states);
@@ -13538,8 +13563,10 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
+                let before = o.get().1;
+                let after = if read_state_covers(before, wanted) { before } else { wanted };
+                o.get_mut().1 = after;
+                (before != after).then_some(before)
             }
         };
         drop(states);
