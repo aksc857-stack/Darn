@@ -4319,6 +4319,111 @@ mod dynamic_slots_tests {
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
 
+    #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
+    #[test]
+    #[ignore = "own software-only process: DARNER_D3D12_WARP=1, DEBUG=1, ERROR_ABORT=1, matching private SDK"]
+    fn split_list_constants_do_not_reuse_an_earlier_parts_scratch() {
+        use darner_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory4, IDXGIAdapter1};
+        use windows::core::s;
+        assert!(cfg!(any(feature = "diagnostics", feature = "gpu-validation")) && crate::switch::on("DARNER_D3D12_WARP"), "software adapter required before device creation");
+        assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
+        let host = crate::host::host().expect("WARP host");
+        // SAFETY: query the actual device's adapter before creating lists.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let mut handle = std::ptr::null();
+        assert_eq!(create(HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 }, &mut handle), S_OK);
+        let title_heap = heap(handle);
+        let constants = [0x1357_2468u32; 64];
+        let address = constants.as_ptr() as u64;
+        let desc = [address as u32, (address >> 32) as u32, 256, 0];
+        create_cbv(std::ptr::null(), &desc, title_heap.start);
+        let plan = crate::draw::TablePlan::new(&[UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, slot: 0,
+            table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 0,
+        }], &[]);
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[handle]);
+        state.set_table(true, 0, title_heap.start);
+        let first = host.new_list().unwrap();
+        let a = state.tables(&first, &plan, true)[0].1;
+        assert_eq!(state.tables(&first, &plan, true)[0].1, a, "reuse inside one part");
+        let code = crate::host::compile(r#"
+cbuffer Value : register(b0) { uint value; };
+RWByteAddressBuffer result : register(u0);
+[RootSignature("DescriptorTable(CBV(b0)), UAV(u0)")]
+[numthreads(1,1,1)] void main() { result.Store(0, value); }
+"#, s!("main"), s!("cs_5_1")).unwrap();
+        // SAFETY: compiled synthetic shader and a verified software device;
+        // the root signature and bytecode live through pipeline creation.
+        let (root, pipeline) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            (root, pipeline)
+        };
+        let (output, output_ptr) = host.shared_buffer(256).unwrap();
+        let host_heap = title_heap.host().unwrap();
+        let record_read = |list: &crate::host::HostList, offset: u32| {
+            // SAFETY: an open software list, live heap/pipeline/output, and
+            // a CBV table owned by state until both submissions finish.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pipeline);
+                list.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(offset / 32));
+                list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.list.Dispatch(1,1,1);
+            }
+        };
+        record_read(&first, a);
+        first.close();
+        let second = host.new_list().unwrap();
+        state.next_part(&second);
+        let b = state.tables(&second, &plan, true)[0].1;
+        let second_scratch = second.scratch_kept();
+        assert_eq!(state.tables(&second, &plan, true)[0].1, b, "reuse inside the later part");
+        // An internal pass on the same recording should not allocate anew.
+        state.replay(&second);
+        assert_eq!(state.tables(&second, &plan, true)[0].1, b);
+        record_read(&second, b);
+        second.close();
+        host.execute(&[&first]);
+        // SAFETY: mapped output of the completed, software-only dispatch.
+        assert_eq!(unsafe { output_ptr.cast::<u32>().read_volatile() }, constants[0]);
+        first.release_scratch();
+        assert_eq!(first.scratch_kept(), 0, "first part's scratch returned to pool");
+        let recycler = host.new_list().unwrap();
+        let (_, _, recycled_ptr) = recycler.scratch_held(256).unwrap();
+        // SAFETY: the recycled mapping has 256 writable bytes; first finished,
+        // second has not run. Deliberately overwrite the former owner's bytes.
+        unsafe {
+            for i in 0..64 { recycled_ptr.cast::<u32>().add(i).write_volatile(0xdead_beef); }
+            output_ptr.cast::<u32>().write_volatile(0);
+        }
+        host.execute(&[&second]);
+        // SAFETY: the software queue completed the second dispatch.
+        let observed = unsafe { output_ptr.cast::<u32>().read_volatile() };
+        recycler.close();
+        drop(state);
+        release(handle);
+        assert_eq!(host.log_messages(), None, "strict software validation stays clean");
+        eprintln!("split constant output={observed:#x}, wanted={:#x}, second scratch={second_scratch}, slots={a}/{b}", constants[0]);
+        assert_eq!(observed, constants[0], "later part read recycled constant bytes");
+        assert!(second_scratch >= 256, "later part must own its constant copy");
+        assert_ne!(a, b, "later part reused the descriptor backed by the earlier part's scratch");
+    }
+
+
     /// Batched dynamic-slot reclamation handles empty batches, single-heap
     /// fast path, multi-heap grouping, wrong host-heap identities, title-slot
     /// indices below `host.count()`, and mixed valid/stale/dropped heap entries.

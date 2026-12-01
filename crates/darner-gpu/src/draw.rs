@@ -2618,7 +2618,21 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
-    /// Restore guest bindings after a list cut or an internal depth pass.
+    /// A cut starts another host recording. Constant-buffer table entries
+    /// name the preceding part's scratch, which can return to the pool while
+    /// this part waits. The software regression reproduced the later dispatch
+    /// reading recycled bytes on the current renderer (2026-12-01).
+    /// Rebuild the per-recording caches, but keep dynamic/shared ownership:
+    /// the preceding parts still need those descriptors until they land.
+    pub(crate) fn next_part(&mut self, list: &HostList) {
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_views.clear();
+        self.root_tails.clear();
+        self.replay(list);
+    }
+
+    /// Restore guest bindings after an internal pass on this host recording.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
