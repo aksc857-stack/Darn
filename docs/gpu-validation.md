@@ -32,6 +32,14 @@ also works with the smaller feature; detailed per-command markers still require
 `diagnostics`. Shader instrumentation remains separately opt-in through
 `DARNER_D3D12_GBV`.
 
+GPU timing is separate from command validation. Normal builds do not insert
+per-list timestamps unless `DARNER_CARD_METER=1`, `DARNER_CARD_TIMES=1` or
+`DARNER_CARD_METER_PIPELINES=1` requests them. Diagnostic builds still enable
+them by default; explicit `DARNER_CARD_METER=0` disables them in either build.
+The benchmark CSV leaves unavailable card-meter columns empty. Optional
+`DARNER_CARD_METER_SAMPLE=N` reduces pipeline-query frequency and reports
+weighted estimates; whole-list timings remain unsampled.
+
 ## Regression checks
 
 `host::validation::tests::requests_cannot_silently_fall_back_in_an_ordinary_build`

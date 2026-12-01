@@ -1,4 +1,4 @@
-//! What the card's time goes to, by kind of list, in every run.
+//! What the card's time goes to, by kind of list, when profiling is requested.
 //!
 //! The card's clock (`crate::host`) says how long the card had work of
 //! ours, not which work. The timing run (`DARNER_GPU_TIMING`) names every
@@ -19,10 +19,11 @@
 //! line's card figures are of the frames of a moment ago: right for the
 //! usual frame, not for placing one long frame.
 //!
-//! On by default in every build, diagnostics or not (it is the card's time by kind of list that
-//! `DARNER_GPU_TIMING` cannot give without changing the frame); `DARNER_CARD_METER=0` turns it off. Two
-//! queries and a resolve a list. The frame-rate line is followed by the
-//! per-kind totals ([`line`]).
+//! Two queries and a resolve are added to every list. Normal builds leave
+//! this measurement off; diagnostic builds enable it, as do explicit requests
+//! for `DARNER_CARD_METER=1`, `DARNER_CARD_TIMES=1` or pipeline timing.
+//! `DARNER_CARD_METER=0` overrides those requests. The frame-rate line is
+//! followed by the per-kind totals ([`line`]) only while they are measured.
 //!
 //! Per-binding queries changed the frame substantially in the local 4K check
 //! (profile161, 2026-12-01). `DARNER_CARD_METER_SAMPLE=N` restores the earlier
@@ -260,8 +261,11 @@ pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("DARNER_CARD_METER") {
         Some(v) => v != "0",
-        // On in every build: two timestamps and a resolve a list.
-        None => true,
+        // Timing is independent of command validation. Ordinary play should
+        // not add measurement commands when nobody requested their results.
+        None => cfg!(feature = "diagnostics")
+            || crate::asked_for!("DARNER_CARD_TIMES")
+            || crate::asked_for!("DARNER_CARD_METER_PIPELINES"),
     })
 }
 
