@@ -4214,8 +4214,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleGroups, || {
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        });
         return;
     }
     let mut emitted_enhanced = false;

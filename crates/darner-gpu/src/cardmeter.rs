@@ -44,6 +44,10 @@
 //! lie inside list/pipeline totals and do not include the layer's other
 //! copies/clamps or barriers inside vendor code. Query boundaries themselves
 //! can perturb scheduling: this is a diagnostic estimate, not an FPS score.
+//! In particular, a timestamp waits for preceding work (D3D12 bottom-of-pipe
+//! semantics: learn.microsoft.com/windows/win32/direct3d12/timing). A short
+//! barrier-only interval therefore cannot rule out lost overlap from broad
+//! synchronization; it is not the time an optimisation could necessarily save.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
