@@ -34,11 +34,25 @@ static SAID_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Lines every this many frames.
 const EVERY: u64 = 600;
 
+/// Floor and cap for the speculative pre-opened one-pass window:
+/// - Floor (16 MiB): with `DARNER_HEAP_TWIN=1`, steady frames send <1 MiB per
+///   submission so `max(SIZES) * 1.25 + 4 MiB` drops to ~5 MiB and overflows
+///   repeatedly on 10–25 MiB camera-cut bursts (`window was too small`, throwing
+///   away the one-pass writes and re-copying in `take_two`). Keeping a 16 MiB
+///   floor reuses cached `SPARE` upload buffers with zero heap churn.
+/// - Cap (32 MiB): prevents a single 100–600 MiB load/streaming outlier in
+///   `SIZES` from forcing the next 8 submissions to allocate and immediately
+///   discard `> BIG` D3D12 upload heaps (1.6–6.2 GiB/s `CreateCommittedResource`
+///   churn). Genuine >32 MiB outliers fall back once to `take_two`.
+const WINDOW_FLOOR: u64 = 16 << 20;
+const WINDOW_CAP: u64 = 32 << 20;
+
 /// The window's size for the take as before of `used` bytes: a quarter more
-/// than the most of the last takes, and 4 MiB.
+/// than the most of the last takes, and 4 MiB, clamped to
+/// `[WINDOW_FLOOR, WINDOW_CAP]`.
 fn window_size(sizes: &[u64]) -> Option<u64> {
     let most = sizes.iter().copied().max().unwrap_or(0);
-    (most > 0).then(|| most + most / 4 + (4 << 20))
+    (most > 0).then(|| (most + most / 4 + (4 << 20)).clamp(WINDOW_FLOOR, WINDOW_CAP))
 }
 
 /// The send memory as before for `dirty` (as [`plan_dirty_ranges`] counts).
@@ -646,9 +660,14 @@ mod tests {
     #[test]
     fn the_window_is_sized_by_the_last_takes() {
         assert_eq!(window_size(&[0; 8]), None);
+        assert_eq!(window_size(&[1 << 20, 0, 512 << 10]), Some(WINDOW_FLOOR));
+        assert_eq!(
+            window_size(&[12 << 20, 0, 8 << 20]),
+            Some((15 << 20) + (4 << 20))
+        );
         assert_eq!(
             window_size(&[100 << 20, 0, 40 << 20]),
-            Some((125 << 20) + (4 << 20))
+            Some(WINDOW_CAP)
         );
     }
 }

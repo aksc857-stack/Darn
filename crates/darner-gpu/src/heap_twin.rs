@@ -376,7 +376,9 @@ pub(crate) fn note_used(at: u64, len: u64) {
     let Some(t) = of(at, len.max(1)) else { return };
     let (first, last) = chunk_span(t.start, t.used.len(), at as usize, len as usize);
     for used in &t.used[first..=last] {
-        used.store(true, SeqCst);
+        if !used.load(Relaxed) {
+            used.store(true, SeqCst);
+        }
     }
 }
 

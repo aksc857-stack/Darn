@@ -6578,30 +6578,40 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// writes each differing 32-byte AVX2 chunk into `held` during the compare
 /// pass itself, avoiding a second pass and tens of thousands of tiny
 /// `copy_from_slice` calls per frame.
+#[cfg(test)]
 fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_and_update_into(at, title, held, &mut runs);
+    runs
+}
+
+/// Zero-allocation variant of [`word_runs_and_update`] writing `(offset, len)`
+/// runs into `runs` (cleared on entry).
+fn word_runs_and_update_into(at: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_and_update_avx2(title, held) };
+        unsafe { word_runs_and_update_avx2_into(title, held, runs) };
+        return;
     }
-    let runs = dword_runs(at, title, held, 0);
-    for &(a, len) in &runs {
+    let fallback = dword_runs(at, title, held, 0);
+    for &(a, len) in &fallback {
         held[a..a + len].copy_from_slice(&title[a..a + len]);
     }
-    runs
+    runs.extend_from_slice(&fallback);
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_and_update_avx2_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => {
-            if runs.is_empty() {
+            if runs.is_empty() && runs.capacity() < 128 {
                 runs.reserve(128);
             }
             runs.push((from, len));
@@ -6646,7 +6656,6 @@ unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -10273,9 +10282,16 @@ impl Shadow {
     /// only the dwords that differ from the CPU's side. Bytes looked at, of
     /// them those found as they were, bytes to go up, and their runs.
     fn take_into(&self, from: usize, to: usize, whole: bool) -> [u64; 4] {
+        struct TakeScratch {
+            title: Vec<u8>,
+            page_runs: Vec<(usize, usize)>,
+            all_runs: Vec<(usize, usize)>,
+        }
         thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// Reused per-thread staging buffers (title page copy + dword runs).
+            static SCRATCH: std::cell::RefCell<TakeScratch> = const {
+                std::cell::RefCell::new(TakeScratch { title: Vec::new(), page_runs: Vec::new(), all_runs: Vec::new() })
+            };
         }
         if whole {
             self.watch_sent(from, to);
@@ -10283,21 +10299,30 @@ impl Shadow {
         let start = self.start as usize;
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
-        let mut all_runs: Vec<(usize, usize)> = Vec::new();
         // (`DARNER_SEND_ONEPASS`: each run written goes into the send
-        // memory too, from the page as read.)
-        let mut onepass = self.onepass_emitter();
-        if whole && let Some(em) = onepass.as_mut() {
-            em.reserve(from - start, to - start);
-        }
-        TITLE.with_borrow_mut(|title| {
+        // memory too, from the page as read. When `!whole`, capture the
+        // forget-epoch up front and open the emitter lazily on the first
+        // changed page so unchanged pages skip global `ACTIVE` atomics.)
+        let (mut onepass, op_epoch) = if whole {
+            let mut em = self.onepass_emitter();
+            if let Some(em) = em.as_mut() {
+                em.reserve(from - start, to - start);
+            }
+            (em, None)
+        } else {
+            (None, self.onepass_epoch())
+        };
+        let mut op_tried = whole || op_epoch.is_none();
+        SCRATCH.with_borrow_mut(|scratch| {
+            let TakeScratch { title, page_runs, all_runs } = scratch;
             title.resize(PAGE, 0);
+            all_runs.clear();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
+                let title_slice = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                crate::host::copy_mapped(title_slice.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -10305,20 +10330,26 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = upcheck.then(|| held.to_vec());
                 if whole {
-                    held.copy_from_slice(title);
+                    held.copy_from_slice(title_slice);
                     send_bytes += n as u64;
                     send_runs += 1;
                     if let Some(em) = onepass.as_mut() {
                         em.run(at - start, n);
                     }
                 } else {
-                    let runs = word_runs_and_update(at, title, held);
-                    if runs.is_empty() {
+                    word_runs_and_update_into(at, title_slice, held, page_runs);
+                    if page_runs.is_empty() {
                         send_unchanged += n as u64;
                     } else {
-                        send_runs += runs.len() as u64;
+                        if !op_tried {
+                            op_tried = true;
+                            if let Some(epoch) = op_epoch {
+                                onepass = self.onepass_emitter_with_epoch(epoch);
+                            }
+                        }
+                        send_runs += page_runs.len() as u64;
                         let base = at - start;
-                        for (a, len) in runs {
+                        for &(a, len) in page_runs.iter() {
                             send_bytes += len as u64;
                             all_runs.push((base + a, base + a + len));
                             if let Some(em) = onepass.as_mut() {
@@ -10333,17 +10364,25 @@ impl Shadow {
                 send_total += n as u64;
                 at += n;
             }
+            if let Some(em) = onepass.take() {
+                em.finish();
+            }
+            if whole {
+                self.changed(from - start, to - start);
+                self.card_changed(from - start, to - start);
+            } else if !all_runs.is_empty() {
+                self.changed_runs(all_runs.iter().copied());
+                self.card_changed_runs(all_runs.iter().copied());
+            }
+            if all_runs.capacity() > 4096 {
+                all_runs.clear();
+                all_runs.shrink_to(4096);
+            }
+            if page_runs.capacity() > 4096 {
+                page_runs.clear();
+                page_runs.shrink_to(4096);
+            }
         });
-        if let Some(em) = onepass {
-            em.finish();
-        }
-        if whole {
-            self.changed(from - start, to - start);
-            self.card_changed(from - start, to - start);
-        } else if !all_runs.is_empty() {
-            self.changed_runs(all_runs.iter().copied());
-            self.card_changed_runs(all_runs.into_iter());
-        }
         [send_total, send_unchanged, send_bytes, send_runs]
     }
 
@@ -10666,6 +10705,26 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+
+    /// [`onepass`]: captures the copy's write-forget epoch if a one-pass window
+    /// is open, without touching the global `ACTIVE` counter yet.
+    fn onepass_epoch(&self) -> Option<u64> {
+        let card = self.card.as_ref()?;
+        if self.mirrorless() {
+            return None;
+        }
+        onepass::slot_epoch(&card.onepass)
+    }
+
+    /// [`onepass`]: opens an emitter using an epoch captured ahead of the
+    /// refresh by [`Self::onepass_epoch`].
+    fn onepass_emitter_with_epoch(&self, epoch: u64) -> Option<onepass::Emitter<'_>> {
+        let card = self.card.as_ref()?;
+        if self.mirrorless() {
+            return None;
+        }
+        onepass::begin_with_epoch(&card.onepass, self.data.cast_const(), epoch)
     }
 
     /// [`onepass`]: what a refresh writes into this copy's CPU side goes

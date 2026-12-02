@@ -89,18 +89,38 @@ pub(crate) fn force_on() {
 /// they are still in the CPU's caches from the refresh's own write.
 const FLUSH: usize = 256 << 10;
 
-/// The window: send memory the refreshes write into, from `DATA`, `CAP`
-/// bytes, the first `TOP` given out; `MIRROR` (check) a copy of it in the
-/// PC's memory, or 0.
-static OPEN: AtomicBool = AtomicBool::new(false);
+/// Cache-line-padded wrapper (128 B = 64 B cache line + spatial prefetcher pair)
+/// to keep heavily contended atomics (`ACTIVE`, `TOP`) off the read-mostly window
+/// metadata cache line across concurrent worker threads.
+#[repr(align(128))]
+struct AlignedUsize(AtomicUsize);
+
+#[repr(align(128))]
+struct WindowMeta {
+    open: AtomicBool,
+    gen_num: AtomicU64,
+    data: AtomicUsize,
+    cap: AtomicUsize,
+    mirror: AtomicUsize,
+}
+
+/// The window: read-mostly metadata while open (`OPEN`, `GEN`, `DATA`, `CAP`,
+/// `MIRROR`), kept on its own 128-byte aligned cache line pair.
+static META: WindowMeta = WindowMeta {
+    open: AtomicBool::new(false),
+    gen_num: AtomicU64::new(0),
+    data: AtomicUsize::new(0),
+    cap: AtomicUsize::new(0),
+    mirror: AtomicUsize::new(0),
+};
 /// Emitters that may write into the window ([`close`] waits for them).
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-/// The number of the last window opened.
-static GEN: AtomicU64 = AtomicU64::new(0);
-static DATA: AtomicUsize = AtomicUsize::new(0);
-static CAP: AtomicUsize = AtomicUsize::new(0);
-static TOP: AtomicUsize = AtomicUsize::new(0);
-static MIRROR: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AlignedUsize = AlignedUsize(AtomicUsize::new(0));
+/// Bytes given out of the open window.
+static TOP: AlignedUsize = AlignedUsize(AtomicUsize::new(0));
+
+/// Write-combine line alignment for one-pass allocations in upload memory so
+/// concurrent worker threads never split a 64-byte WC write-combining line.
+const WC_ALIGN: usize = 64;
 
 /// Opens a window of `cap` bytes at `data` (and its mirror at `mirror`, or
 /// 0): the refreshes from here write into it. Its number.
@@ -109,18 +129,18 @@ static MIRROR: AtomicUsize = AtomicUsize::new(0);
 /// `data` (and `mirror`, if not 0) hold `cap` bytes, and stay until
 /// [`close`] returns.
 pub(crate) unsafe fn open(data: usize, cap: usize, mirror: usize) -> u64 {
-    debug_assert!(!OPEN.load(Ordering::SeqCst));
-    let number = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    DATA.store(data, Ordering::SeqCst);
-    CAP.store(cap, Ordering::SeqCst);
-    TOP.store(0, Ordering::SeqCst);
-    MIRROR.store(mirror, Ordering::SeqCst);
-    OPEN.store(true, Ordering::SeqCst);
+    debug_assert!(!META.open.load(Ordering::SeqCst));
+    let number = META.gen_num.fetch_add(1, Ordering::SeqCst) + 1;
+    META.data.store(data, Ordering::Relaxed);
+    META.cap.store(cap, Ordering::Relaxed);
+    TOP.0.store(0, Ordering::Relaxed);
+    META.mirror.store(mirror, Ordering::Relaxed);
+    META.open.store(true, Ordering::SeqCst);
     number
 }
 
 pub(crate) fn is_open() -> bool {
-    OPEN.load(Ordering::SeqCst)
+    META.open.load(Ordering::Acquire)
 }
 
 /// A window closed: its number and the bytes given out.
@@ -132,33 +152,35 @@ pub(crate) struct Closed {
 
 /// Closes the window, once no refresh writes into it any more.
 pub(crate) fn close() -> Option<Closed> {
-    if !OPEN.swap(false, Ordering::SeqCst) {
+    if !META.open.swap(false, Ordering::SeqCst) {
         return None;
     }
-    while ACTIVE.load(Ordering::SeqCst) != 0 {
+    while ACTIVE.0.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
     Some(Closed {
-        number: GEN.load(Ordering::SeqCst),
-        top: TOP.load(Ordering::SeqCst),
+        number: META.gen_num.load(Ordering::Relaxed),
+        top: TOP.0.load(Ordering::Acquire),
     })
 }
 
 /// `len` bytes of the window at an offset aligned to `align`.
 fn alloc(len: usize, align: usize) -> Option<usize> {
-    let cap = CAP.load(Ordering::Relaxed);
-    TOP.fetch_update(Ordering::AcqRel, Ordering::Acquire, |top| {
-        let at = top.checked_next_multiple_of(align)?;
-        (at.checked_add(len)? <= cap).then_some(at + len)
-    })
-    .ok()
-    .map(|top| top.next_multiple_of(align))
+    let cap = META.cap.load(Ordering::Relaxed);
+    TOP.0
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |top| {
+            let at = top.checked_next_multiple_of(align)?;
+            (at.checked_add(len)? <= cap).then_some(at + len)
+        })
+        .ok()
+        .map(|top| top.next_multiple_of(align))
 }
 
 /// `len` more bytes right behind `end`, if nothing was given out since.
 fn extend(end: usize, len: usize) -> bool {
-    end + len <= CAP.load(Ordering::Relaxed)
+    end + len <= META.cap.load(Ordering::Relaxed)
         && TOP
+            .0
             .compare_exchange(end, end + len, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
 }
@@ -246,7 +268,7 @@ impl Slot {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.of(GEN.load(Ordering::SeqCst));
+        inner.of(META.gen_num.load(Ordering::Acquire));
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         inner.note(epoch, from, to);
         inner.records.retain(|r| !r.overlaps(from, to));
@@ -333,38 +355,93 @@ pub(crate) struct Emitter<'a> {
     reserved: Option<(usize, usize, usize)>,
 }
 
+struct Scratch {
+    pieces: Vec<(usize, usize, usize)>,
+    pairs: Vec<[u32; 2]>,
+    told: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<Scratch>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_scratch() -> Scratch {
+    SCRATCH
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(|| Scratch { pieces: Vec::new(), pairs: Vec::new(), told: Vec::new() })
+}
+
+fn return_scratch(mut pieces: Vec<(usize, usize, usize)>, mut pairs: Vec<[u32; 2]>, mut told: Vec<(usize, usize)>) {
+    const MAX_CAP: usize = 4096;
+    pieces.clear();
+    if pieces.capacity() > MAX_CAP {
+        pieces.shrink_to(MAX_CAP);
+    }
+    pairs.clear();
+    if pairs.capacity() > MAX_CAP {
+        pairs.shrink_to(MAX_CAP);
+    }
+    told.clear();
+    if told.capacity() > MAX_CAP {
+        told.shrink_to(MAX_CAP);
+    }
+    SCRATCH.with_borrow_mut(|slot| {
+        *slot = Some(Scratch { pieces, pairs, told });
+    });
+}
+
+/// Captures the slot's write-forget epoch ahead of a refresh so the emitter can
+/// be opened lazily only if at least one byte actually changed.
+pub(crate) fn slot_epoch(slot: &Slot) -> Option<u64> {
+    if !on() || !is_open() {
+        return None;
+    }
+    Some(slot.begin())
+}
+
+/// An emitter for the copy whose slot is `slot` and whose CPU side is at
+/// `held`, if a window is open, using a pre-captured `epoch` from
+/// [`slot_epoch`].
+pub(crate) fn begin_with_epoch(slot: &Slot, held: *const u8, epoch: u64) -> Option<Emitter<'_>> {
+    if !on() {
+        return None;
+    }
+    ACTIVE.0.fetch_add(1, Ordering::SeqCst);
+    if !META.open.load(Ordering::SeqCst) {
+        ACTIVE.0.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    let scratch = take_scratch();
+    Some(Emitter {
+        slot,
+        number: META.gen_num.load(Ordering::Relaxed),
+        epoch,
+        data: META.data.load(Ordering::Relaxed),
+        mirror: META.mirror.load(Ordering::Relaxed),
+        held,
+        run: None,
+        pieces: scratch.pieces,
+        pairs: scratch.pairs,
+        pair_runs: Vec::new(),
+        told: scratch.told,
+        reserved: None,
+    })
+}
+
 /// An emitter for the copy whose slot is `slot` and whose CPU side is at
 /// `held`, if a window is open.
 pub(crate) fn begin(slot: &Slot, held: *const u8) -> Option<Emitter<'_>> {
     if !on() {
         return None;
     }
-    ACTIVE.fetch_add(1, Ordering::SeqCst);
-    if !OPEN.load(Ordering::SeqCst) {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        return None;
-    }
-    Some(Emitter {
-        slot,
-        number: GEN.load(Ordering::SeqCst),
-        epoch: slot.begin(),
-        data: DATA.load(Ordering::SeqCst),
-        mirror: MIRROR.load(Ordering::SeqCst),
-        held,
-        run: None,
-        pieces: Vec::new(),
-        pairs: Vec::new(),
-        pair_runs: Vec::new(),
-        told: Vec::new(),
-        reserved: None,
-    })
+    begin_with_epoch(slot, held, slot.begin())
 }
 
 impl Emitter<'_> {
     /// The runs told will be all of `[from, to)`: one piece of window for it.
     pub(crate) fn reserve(&mut self, from: usize, to: usize) {
         if from < to
-            && let Some(mem) = alloc(to - from, 16)
+            && let Some(mem) = alloc(to - from, WC_ALIGN)
         {
             self.reserved = Some((from, to, mem));
         }
@@ -420,7 +497,7 @@ impl Emitter<'_> {
             Some((lo, hi, mem)) if lo <= a && b <= hi => mem + (a - lo),
             _ => match self.pieces.last() {
                 Some(&(off, n, mem)) if off + n == a && extend(mem + n, len) => mem + n,
-                _ => match alloc(len, 16) {
+                _ => match alloc(len, WC_ALIGN) {
                     Some(mem) => mem,
                     None => return,
                 },
@@ -453,7 +530,7 @@ impl Emitter<'_> {
             .map(|(off, len, mem)| Record::Bytes { off, len, mem })
             .collect();
         if !self.pairs.is_empty()
-            && let Some(mem) = alloc(self.pairs.len() * 8, 16)
+            && let Some(mem) = alloc(self.pairs.len() * 8, WC_ALIGN)
         {
             // SAFETY: the window holds the pairs at `mem` (given out above).
             unsafe {
@@ -494,7 +571,12 @@ impl Emitter<'_> {
 
 impl Drop for Emitter<'_> {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        ACTIVE.0.fetch_sub(1, Ordering::SeqCst);
+        return_scratch(
+            std::mem::take(&mut self.pieces),
+            std::mem::take(&mut self.pairs),
+            std::mem::take(&mut self.told),
+        );
     }
 }
 
