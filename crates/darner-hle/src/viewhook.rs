@@ -1,8 +1,11 @@
-//! The vignette switch (`DARNER_VIGNETTE=0`, F1 "VIGNETTE") in the title's code, for one known
-//! build of the title (offsets from the preferred base `0x140000000`).
+//! The vignette and lens flare switches (`DARNER_VIGNETTE=0`, `DARNER_LENS_FLARE=0`; F1
+//! "VIGNETTE", "LENS FLARES") in the title's code, for one known build of the title (offsets from
+//! the preferred base `0x140000000`).
 //!
-//! Port of the vignette part of PR #3590 of the project's earlier GitHub repo (author
-//! NICKNAMErutschovkonikovan), with our own names for everything.
+//! Port of parts of PR #3590 of the project's earlier GitHub repo (author NICKNAMErutschovkonikovan),
+//! with our own names for everything.
+//!
+//! VIGNETTE:
 //!
 //! However a vignette comes about in the title (the level's own, or a screen effect's), it
 //! reaches the graphics card through one packing routine: `rcx` the constants being filled, `rdx`
@@ -12,11 +15,20 @@
 //! per-thread copy, read before the packer returns); the title's own values are never touched.
 //! On, or with the switch unset, nothing is changed.
 //!
+//! LENS FLARES: the title's per-frame update of its picture-adjustment presets first calls a
+//! routine that updates a fading one. A call-site redirect puts a routine of ours before that
+//! call; with the lens flares asked off it looks up the preset that turns them down to their
+//! least ([`view_fx::LENS_FLARES_MIN`], by hash) in the title's own preset table with the title's
+//! own lookup, and applies it at full strength with the title's own apply, as the title applies
+//! its presets. If this build's table has no such preset, one line is logged and the menu says
+//! MISSING; nothing is applied.
+//!
 //! Every place is checked against the bytes it was found with first, and none is read outside
 //! the image (a smaller one is not this build). When they differ the hook is not put in, the
 //! menu says NOT ACTIVE, and one line says why.
 
 use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use darner_gpu::view_fx::{self, State};
 use darner_loader::callhook::{self, Regs};
@@ -40,6 +52,23 @@ const VIGNETTE_CALLS: [usize; 2] = [0x0067_e13d, 0x0290_dad4];
 /// A vignette's size, and where its strength is.
 const VIGNETTE_LEN: usize = 0x40;
 const VIGNETTE_STRENGTH: usize = 0x30;
+
+/// The update's call of the first fading preset's routine: `call MODIFIERS_FIRST`.
+const MODIFIERS_CALL: usize = 0x0049_4dcb;
+const MODIFIERS_FIRST: usize = 0x0049_4eb0;
+/// The title's preset lookup (`rcx` the table, `edx` the hash; the preset or 0):
+/// `push rsi; test edx, edx; je`.
+const LOOKUP: usize = 0x0049_4d20;
+const LOOKUP_PROLOGUE: [u8; 5] = [0x56, 0x85, 0xD2, 0x0F, 0x84];
+/// Its apply (`rcx` the preset, xmm1 the strength, `r8d` -1: the preset's own):
+/// `push rsi; push rdi; sub rsp, 0x38`.
+const APPLY: usize = 0x052a_9890;
+const APPLY_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x38];
+/// The preset table, as the title's own code names it (`lea rcx, [rip+...]`, 7 bytes, at
+/// `TABLE_LEA`), and as far as the lookup reads it.
+const TABLE: usize = 0x0ab4_68c0;
+const TABLE_LEA: usize = 0x0049_4fa9;
+const TABLE_READ: usize = 0x98;
 
 /// A vignette's values, as the packer reads them (16-byte aligned, as the title's are).
 #[repr(C, align(16))]
@@ -97,6 +126,100 @@ unsafe fn calls(base: usize, size: usize, site: usize, target: usize) -> bool {
     inside(size, site, CALL_LEN) && inside(size, target, 1) && callhook::is_call_to(unsafe { std::slice::from_raw_parts((base + site) as *const u8, CALL_LEN) }, base + site, base + target)
 }
 
+type Lookup = unsafe extern "system" fn(*mut u8, u32) -> *mut u8;
+type Apply = unsafe extern "system" fn(*mut u8, f32, i32);
+
+static MISSING_SAID: AtomicBool = AtomicBool::new(false);
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// With the lens flares asked off: the preset for them, found in `table` by `lookup` and applied
+/// by `apply` at full strength (the title's own way). Missing: said once, nothing applied.
+///
+/// # Safety
+/// `lookup` and `apply` are the title's (or stand-ins with their convention) and `table` is what
+/// the lookup takes.
+unsafe fn turn_flares_down(lookup: Lookup, apply: Apply, table: *mut u8) {
+    if !view_fx::lens_flare_off() {
+        return;
+    }
+    // SAFETY: the caller's promise.
+    let preset = unsafe { lookup(table, view_fx::LENS_FLARES_MIN) };
+    if preset.is_null() {
+        if !MISSING_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("lens flares: this build's preset table has no preset for them; nothing applied");
+        }
+        view_fx::set_lens_flare_state(State::Missing);
+        return;
+    }
+    view_fx::set_lens_flare_state(State::Active);
+    // SAFETY: as above.
+    unsafe { apply(preset, 1.0, -1) };
+}
+
+/// Before the update's first call: the lens flares' preset, if asked.
+unsafe extern "C" fn presets_updating(_regs: *mut Regs) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !view_fx::lens_flare_off() {
+        return;
+    }
+    // SAFETY: the title's lookup and apply, whose entries `install_lens_flare` checked, called on
+    // the title's thread where it calls them itself, with its table.
+    unsafe {
+        turn_flares_down(
+            std::mem::transmute::<usize, Lookup>(base + LOOKUP),
+            std::mem::transmute::<usize, Apply>(base + APPLY),
+            (base + TABLE) as *mut u8,
+        );
+    }
+}
+
+/// Whether the image names the preset table where the title's own lookups name it
+/// (`lea rcx, [rip + ...]` at [`TABLE_LEA`], to [`TABLE`]).
+///
+/// # Safety
+/// As [`holds`].
+unsafe fn names_table(base: usize, size: usize) -> bool {
+    if !(inside(size, TABLE_LEA, 7) && inside(size, TABLE, TABLE_READ)) {
+        return false;
+    }
+    // SAFETY: inside the caller's image (checked above).
+    let lea = unsafe { std::slice::from_raw_parts((base + TABLE_LEA) as *const u8, 7) };
+    lea[..3] == [0x48, 0x8D, 0x0D] && (TABLE_LEA + 7).wrapping_add_signed(i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]) as isize) == TABLE
+}
+
+/// Puts the lens flare hook in, whatever the setting is.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_lens_flare(base: usize, size: usize) {
+    // SAFETY: the caller's image; each place is inside it before it is read.
+    let (named, entries, call) = unsafe {
+        (
+            names_table(base, size),
+            holds(base, size, LOOKUP, &LOOKUP_PROLOGUE) && holds(base, size, APPLY, &APPLY_PROLOGUE),
+            calls(base, size, MODIFIERS_CALL, MODIFIERS_FIRST),
+        )
+    };
+    if !(named && entries && call) {
+        view_fx::set_lens_flare_state(State::Refused);
+        tracing::warn!(named, entries, call, "lens flares: NOT ACTIVE, the preset table, lookup, apply or update differ (another build?)");
+        return;
+    }
+    BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `redirect_call` checks the call's target first.
+    match unsafe { callhook::redirect_call(base + MODIFIERS_CALL, base + MODIFIERS_FIRST, presets_updating) } {
+        Ok(()) => {
+            view_fx::set_lens_flare_state(State::Active);
+            tracing::info!(off = view_fx::lens_flare_off(), "lens flare hook installed (the presets' frame update)");
+        }
+        Err(e) => {
+            BASE.store(0, Ordering::Release);
+            view_fx::set_lens_flare_state(State::Refused);
+            tracing::warn!(error = %e, "lens flares: NOT ACTIVE, the call at {:#x} differs", PREFERRED + MODIFIERS_CALL);
+        }
+    }
+}
+
 /// Whether the image is this build's where the packer and its callers are.
 ///
 /// # Safety
@@ -118,18 +241,23 @@ unsafe fn vignette_shaped(base: usize, size: usize) -> bool {
 pub struct Armed {
     /// `DARNER_VIGNETTE` is present (any value: set it to 1 to arm, F1 then turns it off and on).
     pub vignette: bool,
+    /// `DARNER_LENS_FLARE` is present (the same).
+    pub lens_flare: bool,
 }
 
 impl Armed {
     /// What the process environment asks for.
     pub fn from_env() -> Armed {
-        Armed { vignette: std::env::var_os(view_fx::VIGNETTE_VAR).is_some() }
+        Armed {
+            vignette: std::env::var_os(view_fx::VIGNETTE_VAR).is_some(),
+            lens_flare: std::env::var_os(view_fx::LENS_FLARE_VAR).is_some(),
+        }
     }
 }
 
-/// Puts in the hooks the environment asks for ([`Armed::from_env`]): the vignette hook when its
-/// switch is present at all (so F1 can change it live). With none set, nothing is installed and
-/// nothing is written. `size`: the image's size in memory.
+/// Puts in the hooks the environment asks for ([`Armed::from_env`]): the vignette and lens flare
+/// hooks when their switch is present at all (so F1 can change them live). With none set, nothing
+/// is installed and nothing is written. `size`: the image's size in memory.
 ///
 /// # Safety
 /// The title image is mapped at `base`, `size` bytes of it, and bound, and no title thread runs
@@ -144,9 +272,14 @@ pub unsafe fn install(base: usize, size: usize) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_armed(base: usize, size: usize, armed: Armed) {
-    if armed.vignette {
-        // SAFETY: the caller's promise.
-        unsafe { install_vignette(base, size) };
+    // SAFETY: the caller's promise.
+    unsafe {
+        if armed.vignette {
+            install_vignette(base, size);
+        }
+        if armed.lens_flare {
+            install_lens_flare(base, size);
+        }
     }
 }
 
@@ -196,9 +329,73 @@ mod tests {
         v
     }
 
+    static ASKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    static APPLIED: std::sync::Mutex<Vec<(usize, f32, i32)>> = std::sync::Mutex::new(Vec::new());
+    static PRESET: [u8; 4] = [0; 4];
+
+    unsafe extern "system" fn lookup_has(_table: *mut u8, hash: u32) -> *mut u8 {
+        ASKED.lock().unwrap().push(hash);
+        PRESET.as_ptr().cast_mut()
+    }
+
+    unsafe extern "system" fn lookup_lacks(_table: *mut u8, hash: u32) -> *mut u8 {
+        ASKED.lock().unwrap().push(hash);
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "system" fn apply_noted(preset: *mut u8, strength: f32, from: i32) {
+        APPLIED.lock().unwrap().push((preset as usize, strength, from));
+    }
+
+    /// With the lens flares asked off, the preset is looked up by its hash and applied at full
+    /// strength; asked on, nothing is looked up; a missing preset is applied as nothing, and says so.
+    #[test]
+    fn the_lens_flare_preset_is_looked_up_and_applied_only_when_asked_off() {
+        let _alone = alone();
+        ASKED.lock().unwrap().clear();
+        APPLIED.lock().unwrap().clear();
+        view_fx::set_lens_flare_off(false);
+        // SAFETY: stand-ins with the title's convention.
+        unsafe { turn_flares_down(lookup_has, apply_noted, std::ptr::null_mut()) };
+        assert!(ASKED.lock().unwrap().is_empty() && APPLIED.lock().unwrap().is_empty());
+
+        view_fx::set_lens_flare_off(true);
+        // SAFETY: as above.
+        unsafe { turn_flares_down(lookup_has, apply_noted, std::ptr::null_mut()) };
+        assert_eq!(*ASKED.lock().unwrap(), [view_fx::LENS_FLARES_MIN]);
+        assert_eq!(*APPLIED.lock().unwrap(), [(PRESET.as_ptr() as usize, 1.0, -1)]);
+        assert_eq!(view_fx::lens_flare_state(), State::Active);
+
+        APPLIED.lock().unwrap().clear();
+        // SAFETY: as above.
+        unsafe { turn_flares_down(lookup_lacks, apply_noted, std::ptr::null_mut()) };
+        assert!(APPLIED.lock().unwrap().is_empty());
+        assert_eq!(view_fx::lens_flare_state(), State::Missing);
+        view_fx::set_lens_flare_off(false);
+        view_fx::set_lens_flare_state(State::NotInstalled);
+    }
+
+    /// The table is named by a `lea rcx, [rip+..]` that leads to it, and by nothing else.
+    #[test]
+    fn the_table_is_named_by_the_title_only_where_the_lea_leads_to_it() {
+        let size = TABLE + TABLE_READ;
+        let mut image = vec![0u8; size];
+        let rel = (TABLE as i64 - (TABLE_LEA as i64 + 7)) as i32;
+        image[TABLE_LEA..TABLE_LEA + 3].copy_from_slice(&[0x48, 0x8D, 0x0D]);
+        image[TABLE_LEA + 3..TABLE_LEA + 7].copy_from_slice(&rel.to_le_bytes());
+        let base = image.as_ptr() as usize;
+        // SAFETY: the image is that vector.
+        assert!(unsafe { names_table(base, size) });
+        image[TABLE_LEA + 3] ^= 1;
+        // SAFETY: as above.
+        assert!(!unsafe { names_table(base, size) });
+        // SAFETY: a smaller image reads nothing.
+        assert!(!unsafe { names_table(base, TABLE_LEA) });
+    }
+
     #[test]
     fn only_a_switch_that_is_present_arms_its_hook() {
-        assert_eq!(Armed::default(), Armed { vignette: false });
+        assert_eq!(Armed::default(), Armed { vignette: false, lens_flare: false });
     }
 
     #[test]
@@ -213,10 +410,11 @@ mod tests {
         let _alone = alone();
         let image = [0xCCu8; 64];
         // SAFETY: the image is those 64 bytes, and no place this build has lies in them.
-        unsafe { install_armed(image.as_ptr() as usize, image.len(), Armed { vignette: true }) };
-        assert_eq!(view_fx::vignette_state(), State::Refused);
+        unsafe { install_armed(image.as_ptr() as usize, image.len(), Armed { vignette: true, lens_flare: true }) };
+        assert_eq!((view_fx::vignette_state(), view_fx::lens_flare_state()), (State::Refused, State::Refused));
         assert!(image.iter().all(|&b| b == 0xCC));
         view_fx::set_vignette_state(State::NotInstalled);
+        view_fx::set_lens_flare_state(State::NotInstalled);
     }
 
     /// Through the real thunk, on a packer of a test's with the title's prologue that hands back
@@ -295,18 +493,18 @@ mod tests {
             unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
         };
 
-        // Nothing armed: nothing installed, no byte written, the state untouched.
+        // Nothing armed: nothing installed, no byte written, the states untouched.
         let base = image();
         // SAFETY: the image of the test's, `size` bytes; nothing runs in it.
         unsafe { install_armed(base, size, Armed::default()) };
-        assert_eq!(view_fx::vignette_state(), State::NotInstalled);
+        assert_eq!((view_fx::vignette_state(), view_fx::lens_flare_state()), (State::NotInstalled, State::NotInstalled));
         // SAFETY: committed above.
         assert_eq!(unsafe { *(base as *const u8).add(VIGNETTE_PACK) }, VIGNETTE_PACK_PROLOGUE[0]);
         free(base);
 
         let base = image();
         // SAFETY: as above.
-        unsafe { install_armed(base, size, Armed { vignette: true }) };
+        unsafe { install_armed(base, size, Armed { vignette: true, ..Armed::default() }) };
         assert_eq!(view_fx::vignette_state(), State::Active);
         // SAFETY: committed above.
         assert_eq!(unsafe { *(base as *const u8).add(VIGNETTE_PACK) }, 0xE9, "the packer now jumps to the thunk");
@@ -318,7 +516,7 @@ mod tests {
         // SAFETY: committed above, nothing runs.
         unsafe { *((base + VIGNETTE_PACK + VIGNETTE_STRENGTH_READ.0 + 5) as *mut u8) = 0x2C };
         // SAFETY: as above.
-        unsafe { install_armed(base, size, Armed { vignette: true }) };
+        unsafe { install_armed(base, size, Armed { vignette: true, ..Armed::default() }) };
         assert_eq!(view_fx::vignette_state(), State::Refused);
         // SAFETY: committed above.
         assert_eq!(unsafe { *(base as *const u8).add(VIGNETTE_PACK) }, VIGNETTE_PACK_PROLOGUE[0]);

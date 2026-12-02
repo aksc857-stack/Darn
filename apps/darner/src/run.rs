@@ -836,7 +836,8 @@ pub fn run(
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
-    // SAFETY: as above. The vignette hook (DARNER_VIGNETTE=0 takes the vignette off, live from F1).
+    // SAFETY: as above. The vignette hook (DARNER_VIGNETTE=0 takes the vignette off, live from F1)
+    // and the lens flare hook (DARNER_LENS_FLARE=0, live).
     unsafe { darner_hle::viewhook::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

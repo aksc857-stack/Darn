@@ -173,7 +173,7 @@ const PAGE: &str = "DARNER_MENU_PAGE";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" | VIGNETTE => "picture",
+        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" | VIGNETTE | LENS_FLARE => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -398,6 +398,7 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
 const SHARPEN: &str = crate::sharpen::SWITCH;
 const SHARPENER: &str = crate::sharpen::SHARPENER;
 const VIGNETTE: &str = crate::view_fx::VIGNETTE_VAR;
+const LENS_FLARE: &str = crate::view_fx::LENS_FLARE_VAR;
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 /// A part of the stats panel: shown unless turned off.
@@ -506,6 +507,10 @@ const ITEMS: &[Item] = &[
     // (view_fx, hle viewhook). Armed at the start only when the switch is set (any value);
     // unset = no hook, and the row says NOT ARMED.
     Item { var: VIGNETTE, label: "VIGNETTE", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    // The title's lens flares: OFF applies the title's own least-flares preset each frame (view_fx,
+    // hle viewhook). Armed at the start only when the switch is set (any value); unset = no hook,
+    // and the row says NOT ARMED. NOT ACTIVE or MISSING when it cannot work.
+    Item { var: LENS_FLARE, label: "LENS FLARES", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "DARNER_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -899,6 +904,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON LEAVES THE GAME ALONE. LIVE. NOT ARMED: SAVE ON OR OFF",
             "AND RESTART. NOT ACTIVE: NOT A GAME BUILD WE KNOW.",
         ],
+        LENS_FLARE => [
+            "OFF TURNS THE GAME LENS FLARES DOWN TO THEIR LEAST.",
+            "ON LEAVES THE GAME ALONE. LIVE. NOT ARMED: SAVE ON OR OFF",
+            "AND RESTART. NOT ACTIVE: UNKNOWN BUILD. MISSING: NOT FOUND.",
+        ],
         SHARPEN => [
             "SHARPENS THE PICTURE DLSS MAKES, BEFORE THE INTERFACE IS",
             "DRAWN. HIGHER IS SHARPER. ONLY WITH DLSS ON. APPLIES LIVE",
@@ -1096,11 +1106,13 @@ fn hook_note(var: &str) -> &'static str {
     use crate::view_fx::{self, State};
     let state = match var {
         VIGNETTE => view_fx::vignette_state(),
+        LENS_FLARE => view_fx::lens_flare_state(),
         _ => return "",
     };
     match state {
         State::NotInstalled => "NOT ARMED",
         State::Refused => "NOT ACTIVE",
+        State::Missing => "MISSING",
         State::Active => "",
     }
 }
@@ -2210,6 +2222,7 @@ impl Menu {
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
             VIGNETTE => crate::view_fx::set_vignette_off(crate::view_fx::asked_off(Some(value))),
+            LENS_FLARE => crate::view_fx::set_lens_flare_off(crate::view_fx::asked_off(Some(value))),
             _ => {}
         }
     }
