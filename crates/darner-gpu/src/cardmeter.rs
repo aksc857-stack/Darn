@@ -37,6 +37,13 @@
 //! time, not additional time to add to those totals. This distinguishes
 //! helper overhead from shader work after indirect grouping alone did not
 //! improve the local RTX4080 result (runs196/197,2026-12-02).
+//!
+//! DARNER_TITLE_BARRIER_TIMES=1 samples the host barrier submissions made
+//! for the title's legacy barriers, pipeline syncs and barrier groups. The
+//! existing barrier contents/order are untouched. These intervals already
+//! lie inside list/pipeline totals and do not include the layer's other
+//! copies/clamps or barriers inside vendor code. Query boundaries themselves
+//! can perturb scheduling: this is a diagnostic estimate, not an FPS score.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -76,15 +83,21 @@ pub(crate) enum Own {
     Clamp = 2,
     BatchClamp = 3,
     RootClamp = 4,
+    TitleBarrier = 5,
+    TitleSync = 6,
+    TitleGroups = 7,
 }
 
-const OWNS: usize = 5;
+const OWNS: usize = 8;
 const OWN_NAMES: [&str; OWNS] = [
     "preludes ahead of the title's lists (lists of their own)",
     "DLSS evaluation (inside the title's lists)",
     "argument clamps with barriers (sampled, inside title lists)",
     "batched argument clamps with barriers (sampled, inside title lists)",
     "root-record argument clamps with barriers (sampled, inside title lists)",
+    "title legacy barrier submissions (sampled, inside title lists)",
+    "title pipeline sync submissions (sampled, inside title lists)",
+    "title barrier group submissions (sampled, inside title lists)",
 ];
 
 fn clamp_times() -> bool { crate::asked_for!("DARNER_CLAMP_TIMES") }
@@ -100,11 +113,34 @@ fn clamp_sample_period() -> u32 {
 pub(crate) fn begin_clamp(list: &ID3D12GraphicsCommandList, kind: Own) -> Span {
     if !clamp_times() || !times() { return Span::NONE; }
     let i = kind as usize;
-    if i < Own::Clamp as usize { return Span::NONE; }
+    if !(Own::Clamp as usize..=Own::RootClamp as usize).contains(&i) { return Span::NONE; }
     static NEXT: [AtomicU64; OWNS] = [const { AtomicU64::new(0) }; OWNS];
     let weight = clamp_sample_period();
     if !crate::sampling::selected(NEXT[i].fetch_add(1,Relaxed), weight) { return Span::NONE; }
     begin_weighted(list, Kind::Own(kind), weight)
+}
+
+fn title_barrier_times() -> bool { crate::asked_for!("DARNER_TITLE_BARRIER_TIMES") }
+static TITLE_BARRIER_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn title_barrier_sample_period() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| std::env::var("DARNER_TITLE_BARRIER_SAMPLE").ok()
+        .and_then(|v| v.parse::<u32>().ok()).unwrap_or(16).clamp(1,1024))
+}
+
+/// Time exactly the caller's existing barrier command. The closure also runs
+/// once when profiling is off, unsampled or out of query space.
+pub(crate) fn record_title_barrier(list: &ID3D12GraphicsCommandList, kind: Own, record: impl FnOnce()) {
+    let span = if title_barrier_times() && times() && (kind as usize) >= Own::TitleBarrier as usize {
+        static NEXT: [AtomicU64; OWNS] = [const { AtomicU64::new(0) }; OWNS];
+        let weight = title_barrier_sample_period();
+        if crate::sampling::selected(NEXT[kind as usize].fetch_add(1,Relaxed), weight) {
+            begin_weighted(list, Kind::Own(kind), weight)
+        } else { Span::NONE }
+    } else { Span::NONE };
+    record();
+    end(list, span);
 }
 
 fn add_own_sample(total: &mut (u64,u64), begin: u64, end: u64, frequency: u64, weight: u32) {
@@ -453,7 +489,11 @@ fn begin_weighted(list: &ID3D12GraphicsCommandList, kind: Kind, weight: u32) -> 
         if matches!(kind, Kind::Pipeline) {
             DROPPED.fetch_add(1, Relaxed);
         }
-        if matches!(kind, Kind::Own(o) if o as usize >= Own::Clamp as usize) { CLAMP_DROPPED.fetch_add(1,Relaxed); }
+        match kind {
+            Kind::Own(o) if o as usize >= Own::TitleBarrier as usize => { TITLE_BARRIER_DROPPED.fetch_add(1,Relaxed); }
+            Kind::Own(o) if o as usize >= Own::Clamp as usize => { CLAMP_DROPPED.fetch_add(1,Relaxed); }
+            _ => {}
+        }
         return Span::NONE;
     }
     let pair = m.next;
@@ -816,13 +856,19 @@ fn report(t: &Times) {
         tracing::info!("  card times: title's lists, {name}: {:6.2} ms a frame in {:6.1} lists", ms(us), n as f64 / frames);
     }
     for (i, name) in OWN_NAMES.iter().enumerate() {
-        if i >= Own::Clamp as usize && !clamp_times() { continue; }
+        if i >= Own::TitleBarrier as usize {
+            if !title_barrier_times() { continue; }
+        } else if i >= Own::Clamp as usize && !clamp_times() { continue; }
         let (us, n) = t.own[i];
         tracing::info!("  card times: {name}: {:6.2} ms a frame in {:6.1}", ms(us), n as f64 / frames);
     }
     if clamp_times() {
         tracing::info!(one_in=clamp_sample_period(), untimed=CLAMP_DROPPED.load(Relaxed),
             "argument clamp timings are weighted samples inside title totals; untimed pairs since start");
+    }
+    if title_barrier_times() {
+        tracing::info!(one_in=title_barrier_sample_period(), untimed=TITLE_BARRIER_DROPPED.load(Relaxed),
+            "title barrier timings are weighted samples inside title totals; untimed pairs since start");
     }
 }
 
@@ -1022,6 +1068,7 @@ mod tests {
         assert!(!crate::host::late());
         assert_eq!(pipeline_sample_period(), 8);
         if clamp_times() { assert!(times()); assert_eq!(clamp_sample_period(),8); }
+        if title_barrier_times() { assert!(times()); assert_eq!(title_barrier_sample_period(),8); }
         let host = crate::host::host().expect("software host required");
         let _: ID3D12InfoQueue = host.device.cast().expect("validation required");
         // SAFETY: read-only adapter query before synthetic commands.
@@ -1035,6 +1082,9 @@ mod tests {
         ).unwrap();
         let mut picked = Vec::new();
         let mut own_picked = Vec::new();
+        let barrier_kinds = [Own::TitleBarrier, Own::TitleSync, Own::TitleGroups];
+        let mut barrier_picked: [Vec<u32>; 3] = Default::default();
+        let mut recorded_barriers = 0;
         // SAFETY: synthetic code and objects remain alive until synchronous
         // completion; every selected query pair ends on the same open list.
         unsafe {
@@ -1055,7 +1105,20 @@ mod tests {
                 end_pipeline(&list.list, span, 1);
                 if span.raw() != u32::MAX { picked.push(span.raw()); }
                 if own.raw() != u32::MAX { own_picked.push(own.raw()); }
+                for kind in barrier_kinds {
+                    record_title_barrier(&list.list, kind, || {
+                        list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                            },
+                            ..Default::default()
+                        }]);
+                        recorded_barriers += 1;
+                    });
+                }
             }
+            assert_eq!(recorded_barriers,512*3,"sampling must not omit or repeat commands");
             assert!(!picked.is_empty() && picked.len() < 512);
             {
                 let meter = METER.lock().unwrap();
@@ -1066,6 +1129,15 @@ mod tests {
                 assert_eq!(DROPPED.load(Relaxed), 0);
                 for pair in &own_picked { assert_eq!(meter.pending.iter().find(|p|p.0==*pair).unwrap().3,8); }
                 assert_eq!(CLAMP_DROPPED.load(Relaxed),0);
+                for (i, kind) in barrier_kinds.iter().enumerate() {
+                    for &(pair, entry, _, weight, _) in &meter.pending {
+                        if matches!(entry, Kind::Own(o) if o == *kind) {
+                            assert_eq!(weight,8);
+                            barrier_picked[i].push(pair);
+                        }
+                    }
+                }
+                assert_eq!(TITLE_BARRIER_DROPPED.load(Relaxed),0);
             }
             list.close();
             assert_eq!(host.log_messages(), None);
@@ -1085,6 +1157,14 @@ mod tests {
             assert!(own_picked.iter().all(|pair|!meter.pending.iter().any(|p|p.0==*pair)));
             eprintln!("sampled own pairs: {}, weight8 verified after software completion",own_picked.len());
         }
+        for (kind, pairs) in barrier_kinds.iter().zip(&barrier_picked) {
+            if title_barrier_times() {
+                assert!(!pairs.is_empty() && pairs.len()<512);
+                assert_eq!(meter.times.own[*kind as usize].1,pairs.len() as u64*8);
+                assert!(pairs.iter().all(|pair|!meter.pending.iter().any(|p|p.0==*pair)));
+            } else { assert!(pairs.is_empty()); }
+        }
+        eprintln!("title barrier samples: {:?}; {recorded_barriers} actual commands",barrier_picked.map(|p|p.len()));
     }
 
     #[test]

@@ -1283,8 +1283,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     slice.len(),
                 )
             };
-            // SAFETY: an open list and live resources.
-            unsafe { crate::barstat::rb(&list.list, host) };
+            crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleBarrier, || {
+                // SAFETY: an open list and live resources.
+                unsafe { crate::barstat::rb(&list.list, host) };
+            });
         };
         // With `DARNER_NARROW_BARRIERS` (`legacy`), skip read-only buffer
         // transitions and split-barrier begins, and scope write-involving
@@ -1365,8 +1367,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                             pBufferBarriers: enhanced_bufs.as_ptr(),
                         },
                     }];
-                    // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
-                    unsafe { list7.Barrier(&group) };
+                    crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleBarrier, || {
+                        // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
+                        unsafe { list7.Barrier(&group) };
+                    });
                     true
                 } else {
                     false
@@ -2894,8 +2898,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleSync, || {
+                    // SAFETY: an open list.
+                    unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                });
             }
         }
     }
@@ -4236,16 +4242,20 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 },
             });
         }
-        // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
-        unsafe { list7.Barrier(&g.groups) };
+        crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleGroups, || {
+            // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
+            unsafe { list7.Barrier(&g.groups) };
+        });
         emitted_enhanced = true;
     }
     if !emitted_enhanced && (!g.globals.is_empty() || !g.buffers.is_empty()) {
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleGroups, || {
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        });
         return;
     }
     if !g.uavs.is_empty() {
@@ -4253,8 +4263,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         let host = unsafe {
             std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
-        // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleGroups, || {
+            // SAFETY: open list and live resources.
+            unsafe { list.list.ResourceBarrier(host) };
+        });
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }
@@ -4327,8 +4339,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                crate::cardmeter::record_title_barrier(&list.list, crate::cardmeter::Own::TitleGroups, || {
+                    // SAFETY: an open list.
+                    unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                });
             }
         }
     }
