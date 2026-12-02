@@ -1228,6 +1228,8 @@ mod tests {
             "DARNER_ADAPTER",
             "DARNER_WARP",
             "DARNER_D3D12_DEBUG",
+            // Strict admission of the software-only scalar-load regression.
+            "DARNER_D3D12_ERROR_ABORT",
             "DARNER_DXIL",
             "DARNER_PC_DXC",
             "DARNER_CONSOLE_DXC",
