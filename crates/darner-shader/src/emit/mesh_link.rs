@@ -157,9 +157,15 @@ impl CornerPlan {
 
 /// The mesh variant for a pixel program translated with mesh corners
 /// ([`super::with_mesh_corner_barycentrics`]): linked to it as [`link_mesh`] links, and also
-/// writing what [`CornerPlan`] says it reads. Refused when the pixel program reads no corners
-/// or the mesh program cannot give them (its outputs or shared memory past the host's).
+/// writing what [`CornerPlan`] says it reads (as [`link_mesh`] links, when it reads none).
+/// Refused when the mesh program cannot give them (its outputs or shared memory past the
+/// host's).
 pub fn link_mesh_corners(source: &[u8], pixel: &[u8]) -> Result<HostShader, ShaderError> {
+    // (a pixel program whose private inputs all went unread, and were linked away, needs no
+    // corners: the plain link)
+    if CornerPlan::of(&pixel_inputs(pixel)?)?.is_empty() {
+        return link_mesh(source, Some(pixel));
+    }
     let linked = with_corners(pixel, |inputs| scoped_translate(source, inputs))??;
     if mesh_requires_link(&linked.dxil)? {
         return Err(ShaderError::Unsupported {
