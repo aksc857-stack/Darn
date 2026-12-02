@@ -714,6 +714,13 @@ struct Lower<'a> {
     wave_all: Vec<bool>,
     /// IR blocks every thread of the group runs ([`every_thread_blocks`]).
     group_all: Vec<bool>,
+    /// A wave64 mesh program: per IR block, whether every thread of the group runs it once
+    /// ([`Self::mesh_first_lane`]).
+    mesh_first: Option<Vec<bool>>,
+    /// Where [`Self::mesh_first_lane`]'s dwords start in the group's shared memory, one a thread.
+    mesh_first_base: u32,
+    /// The first-lane reads [`Self::mesh_first_lane`] made so far.
+    mesh_first_sites: u32,
     /// The open block after the last half meet, when one split the current block.
     sync_block: usize,
     /// Whether this lane is within the `USER_DISPATCH_THREADS_X` count when
@@ -975,6 +982,9 @@ pub(super) fn half_meets() -> bool {
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
+
+/// A mesh group's shared memory, with its outputs: 28 KiB.
+const MESH_LDS_DWORDS: u32 = 7168;
 
 /// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1282,6 +1292,26 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+}
+
+/// Whether a wave64 mesh program's first-lane reads take the group's first thread
+/// ([`Lower::mesh_first_lane`]): on by default, `DARNER_MESH_FIRST_LANE=0` off (each host
+/// wave's own first lane, as before 2026-12-02).
+fn mesh_first_lane_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_FIRST_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_MESH_FIRST_LANE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_first_lane_on`], for its thread only.
+    pub(super) static TEST_MESH_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// First-lane reads [`Lower::mesh_first_lane`] took through shared memory, on this thread.
+    pub(super) static TEST_MESH_FIRST_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1897,6 +1927,16 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // A wave64 mesh program: the IR blocks every thread of the group runs once, where its
+        // first-lane reads take the group's first thread through shared memory
+        // ([`Self::mesh_first_lane`]).
+        let mut mesh_first: Option<Vec<bool>> = if matches!(x.native.io, StageIo::Ms(_)) && x.native.wave64 && !cut_short && mesh_first_lane_on() {
+            every_thread_blocks(x.st)
+                .zip(once_per_thread(x.st))
+                .map(|(all, once)| all.iter().zip(&once).map(|(&a, &o)| a && o).collect())
+        } else {
+            None
+        };
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
@@ -1944,6 +1984,7 @@ impl<'a> Lower<'a> {
         };
         let mut no_barrier = HashSet::new();
         let (mut corner_state, mut corner_refusal) = (None, None);
+        let mut mesh_first_base = 0;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1965,6 +2006,21 @@ impl<'a> Lower<'a> {
             match corners::setup(&mut s, mesh, threads) {
                 Ok(c) => corner_state = c,
                 Err(why) => corner_refusal = Some(why),
+            }
+            // (a dword for each thread, for its console wave's first-lane reads; a mesh group
+            // has 28 KiB of shared memory with its outputs, so none where the program's own
+            // take most of it)
+            let first_reads = insts().any(|i| {
+                i.name() == "v_readfirstlane_b32"
+                    && matches!(&i.fields, Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Vector { .. })))
+            });
+            if mesh_first.is_some() && first_reads {
+                if s.lds_dwords + threads <= MESH_LDS_DWORDS {
+                    mesh_first_base = s.lds_dwords;
+                    s.lds_dwords += threads;
+                } else {
+                    mesh_first = None;
+                }
             }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
@@ -2170,6 +2226,9 @@ impl<'a> Lower<'a> {
             meet_refuse: None,
             wave_all,
             group_all,
+            mesh_first,
+            mesh_first_base,
+            mesh_first_sites: 0,
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
@@ -6119,6 +6178,49 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// `v_readfirstlane_b32` of `x` in a wave64 mesh program, where every lane is in EXEC: the
+    /// value of the group's thread 0, for every thread. Each thread puts `x` in its dword of the
+    /// group's shared memory, the group meets, and each reads thread 0's. `None` (the host
+    /// wave's own first lane, as before) where not every thread of the group comes once, or
+    /// where the group's shared memory has no room for a dword a thread.
+    ///
+    /// shortcut: the console reads lane 0 of each console wave (threads 0 and 64 of a group of
+    /// 128); this takes the group's first for both. The prison cell's capture-2, list 71 (mesh
+    /// `8f690b0f5dbbce02`, 128 threads): each thread loads the meshlet it serves, takes the first
+    /// lane's vertex and primitive counts, exports vertex and primitive n while n is below them
+    /// and turns off a primitive with a corner past the vertex count, and thread 0 requests the
+    /// group's outputs with its counts (`s_sendmsg`). Its meshlets come from culling passes
+    /// whose appends land in another order every run. With each host wave's own first lane,
+    /// rainbow triangles were drawn over the window in 3 of 10 replays; with each console wave's,
+    /// in 5 of 12 (the second wave's counts other than the group's: vertices no lane wrote);
+    /// also turning off what lies past the group's request, 4 of 12; with the group's first, in
+    /// none of 12, each picture the same as a clean run's (2026-12-02, docs/arc-a770.md). A
+    /// program that reads another value in each console wave on purpose would be wrong here.
+    fn mesh_first_lane(&mut self, x: V) -> Option<V> {
+        if !self.mesh_first.as_ref()?.get(self.cur_ir).copied().unwrap_or(false) {
+            return None;
+        }
+        let tid = self.mesh_thread();
+        let lds = self.s.lds();
+        let c = self.cur;
+        // a group barrier with a groupshared fence, whatever `DARNER_GROUP_SYNC` says
+        let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+        if self.mesh_first_sites > 0 {
+            // (the dwords are written again only after every thread read the last ones)
+            self.s.op(c, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        self.mesh_first_sites += 1;
+        let base = self.s.m.i32(self.mesh_first_base);
+        let at = self.s.m.bin(c, Bin::Add, base, tid);
+        let mine = self.s.m.element(c, lds, at);
+        self.s.m.store(c, mine, x);
+        self.s.op(c, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let theirs = self.s.m.element(c, lds, base);
+        #[cfg(test)]
+        TEST_MESH_FIRST_READS.set(TEST_MESH_FIRST_READS.get() + 1);
+        Some(self.s.m.load(c, theirs))
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10965,6 +11067,12 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
+                if guard.is_none()
+                    && matches!(v.src.first(), Some(Operand::Vector { .. }))
+                    && let Some(r) = self.mesh_first_lane(a)
+                {
+                    return int(self, r);
+                }
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {

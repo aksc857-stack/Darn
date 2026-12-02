@@ -1285,7 +1285,9 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // (the module's shared memory: none where no code reached it, whatever was set
+            // aside for it, as the validator counts it)
+            mesh: self.mesh.map(|m| (m, if self.lds.is_some() { self.lds_dwords * 4 } else { 0 })),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),

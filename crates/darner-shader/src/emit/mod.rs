@@ -5593,6 +5593,88 @@ mod barycentric_tests {
         }
     }
 
+    /// A wave64 mesh program of two console waves (128 threads) with one generic output and
+    /// `words` as its code, emitted with [`lower::mesh_first_lane_on`] on and off: each
+    /// translation, validated, with how many first-lane reads went through shared memory.
+    fn wave64_mesh(words: &[u32]) -> [(HostShader, u32); 2] {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.usage = 1;
+        let mut position = element("SV_Position", 3, 1);
+        position.usage = 0xF;
+        let osg1 = container::signature(&[texcoord, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        [true, false].map(|on| {
+            let before = lower::TEST_MESH_FIRST_LANE.replace(Some(on));
+            lower::TEST_MESH_FIRST_READS.set(0);
+            let ms = emit(&c, &native, &p, &st, &io, &res).expect("the mesh program translates");
+            lower::TEST_MESH_FIRST_LANE.set(before);
+            validate(&ms);
+            (ms, lower::TEST_MESH_FIRST_READS.get())
+        })
+    }
+
+    /// The end of [`wave64_mesh`]'s programs: a primitive (0, 1, 2) of every lane, `v8` as its
+    /// vertex's generic output, a position.
+    const MESH_EXPORTS: [u32; 13] = [
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        1 << 10 | 2 << 20, // triangle (0, 1, 2)
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_0201, // exp param0 v8, off, off, off
+        0x0000_0008,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// A wave64 mesh program reading its lane number's first lane (`v_readfirstlane_b32` of
+    /// `v_mbcnt`): every thread gets the group's first thread's, 0. The host's waves of 32 or
+    /// fewer each have their own first lane, so the read goes through shared memory and a group
+    /// barrier, which `DARNER_MESH_FIRST_LANE=0` leaves out (capture-2's rainbow triangles,
+    /// mesh `8f690b0f5dbbce02`: the first lane's meshlet counts, docs/arc-a770.md).
+    #[test]
+    fn a_wave64_mesh_reads_its_groups_first_lane() {
+        let mut words = vec![
+            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            0xD766_0001, // v_mbcnt_hi_u32_b32 v1, -1, v1
+            0x0002_02C1,
+            0x7E00_0501, // v_readfirstlane_b32 s0, v1
+            0x7E10_0C00, // v_cvt_f32_u32 v8, s0
+        ];
+        words.extend(MESH_EXPORTS);
+        let [(exact, reads), (own, own_reads)] = wave64_mesh(&words);
+        assert_eq!(reads, 1, "the first-lane read goes through shared memory");
+        assert_eq!(own_reads, 0, "with the switch off, each host wave's own first lane");
+        assert_ne!(exact.dxil, own.dxil);
+    }
+
     /// Approximate barycentrics (a mesh pipeline's pixel program on a host without native
     /// ones): a computed-weight pair, P0 + i P10 and then + j P20, gives the interpolated
     /// value once. Before 2026-12-01 its second half added the value again (8 here, not 4).
