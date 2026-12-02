@@ -5722,8 +5722,10 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        let marker = crate::host::markers::begin(&list.list, "dispatch", || Some(&p.name));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        drop(marker);
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -6521,8 +6523,11 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
+                    let marker = crate::host::markers::begin(&list.list, "mesh", ||
+                        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str()));
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
+                    drop(marker);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -7340,11 +7345,14 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let marker = crate::host::markers::begin(&list.list, "draw", ||
+                crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str()));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(marker);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -7530,11 +7538,14 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let marker = crate::host::markers::begin(&list.list, "indexed", ||
+                crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str()));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(marker);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -7873,6 +7884,7 @@ impl State {
         list.record_held(&mut run);
         *run = Some((merge::Run::of(&call, epoch), Some(merge::Held {
             signature: capture.plan.signature.clone(), buffer: buffer.clone(), roots: Some(Box::new(capture)),
+            marker: crate::host::markers::Label::new("indirect roots", &p.name),
         })));
         list.hold_indirect();
         Some(Ok(false))
@@ -8209,6 +8221,7 @@ impl State {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
                         roots: None,
+                        marker: crate::host::markers::Label::new("indirect joined", &p.name),
                     }),
                 ));
                 list.hold_indirect();
@@ -8216,6 +8229,7 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let marker = crate::host::markers::begin(&list.list, "indirect", || Some(&p.name));
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -8228,6 +8242,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                drop(marker);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

@@ -3822,7 +3822,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone(), roots: None }),
+                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone(), roots: None, marker: None }),
                     ));
                     drop(run);
                     list.hold_indirect();

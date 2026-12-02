@@ -209,11 +209,13 @@ pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) roots: Option<Box<super::roots::Snapshot>>,
+    pub(crate) marker: Option<crate::host::markers::Label>,
 }
 
 impl Held {
     /// Records the execution of `run`.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        let _marker = crate::host::markers::begin_label(list, self.marker.as_ref());
         if let Some(roots) = &self.roots { return roots.record(list, run, &self.buffer); }
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
