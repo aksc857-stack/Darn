@@ -11,6 +11,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::host::Trim;
 
+pub(crate) mod bindings;
+
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
@@ -721,6 +723,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     root_capture: Option<crate::indirect::roots::Snapshot>,
+    binding_profile: bindings::Current,
     view_rebinds: u64,
     table_rebinds: u64,
     pipeline: usize,
@@ -2230,6 +2233,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        self.binding_profile.clear();
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
@@ -2429,6 +2433,7 @@ impl State {
     unsafe fn record_root(&mut self, list: &HostList, compute: bool, param: u32, arg: crate::indirect::roots::Arg<'_>) {
         use crate::indirect::roots::Arg;
         use crate::root_args::Kind;
+        self.binding_profile.root(param, &arg);
         if let Some(capture) = self.root_capture.as_mut().filter(|c| c.compute() == compute) {
             capture.set(param, &arg);
             // (`DARNER_ROOT_ARG_SKIP`: the batch sets this argument itself, so
@@ -3102,6 +3107,7 @@ impl State {
     /// descriptors its tables hold.
     /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.binding_profile.begin(&p.name, crate::frame::current());
         if self.root_capture.is_none() { list.flush_indirect(); }
         // Dispatches come here without `prepare_for`: the same check, so a
         // dispatch first in a new recording sets its root signature, heaps
@@ -3544,7 +3550,9 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.roots", &mut mark);
+            bindings::stage(self, list, stage, &made, compute);
         }
+        self.binding_profile.finish();
         true
     }
 

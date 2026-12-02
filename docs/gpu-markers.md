@@ -29,3 +29,16 @@ bounded WARP process with strict D3D12 validation and the matching local Agility
 runtime, run `host::markers::tests::marked_direct_and_deferred_commands_preserve_results_and_list_reuse`
 once with markers off and once with them on. It checks dispatch results, a held
 indirect execution and reuse of the command list. It requires no title data.
+
+For a separate, bounded allocation-property report, set `DARNER_BIND_PROFILE=1`
+and `DARNER_BIND_PROFILE_SHADERS` to comma-separated shader hash prefixes (8 to
+16 hexadecimal characters). `DARNER_BIND_PROFILE_FRAME` delays observation
+until that frame. The default is off. Each of at most 64 pipeline names gets
+16 samples, at least 128 frames apart, with at most 96 rows per sample.
+
+This report follows the actual prepared root arguments and resources retained
+by descriptor slots. It does not make missing heaps/shadows, read GPU mappings,
+or add GPU commands. Resource-property queries occur outside ownership locks.
+Heap types describe allocation policy; they do not prove residency or the bytes
+accessed. Table rows describe retained primary slots, and dynamically selected
+bindless slots remain unobserved. An unknown row is not proof of a null binding.

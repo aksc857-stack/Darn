@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 pub(crate) mod markers;
+mod bind_resources;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.

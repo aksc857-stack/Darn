@@ -3892,6 +3892,19 @@ impl HostHeap {
         self.strides.as_ref().map(|s| &s.0)
     }
 
+    /// Observes a prepared slot without making a descriptor or reading its
+    /// mapped data. The optional binding profiler bounds calls to this path.
+    pub(crate) fn binding_profile_slot(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn binding_profile_index(&self, handle: u64) -> Option<u32> {
+        let offset = handle.checked_sub(self.gpu)?;
+        if self.step == 0 || !offset.is_multiple_of(u64::from(self.step)) { return None; }
+        let index = u32::try_from(offset / u64::from(self.step)).ok()?;
+        ((index as usize) < self.kept.len()).then_some(index)
+    }
+
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
