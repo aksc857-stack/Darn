@@ -16579,7 +16579,7 @@ impl Batch {
     fn refresh_front_spans<T: Sync>(
         &mut self,
         due: &mut [T],
-        due_bytes: impl Fn(&T) -> usize,
+        due_bytes: impl Fn(&T) -> usize + Sync,
         refresh_due: &(dyn Fn(&T) + Sync),
     ) {
         let mut profile = refresh_profile::Profile::new(refresh_profile::Kind::Front, self.front_spans.len(), due.len());
@@ -16677,7 +16677,7 @@ impl Batch {
         lap = std::time::Instant::now();
         profile.mark(1);
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("DARNER_LARGE_TEXTURE_FIRST") {
-            largest_first(due, due_bytes);
+            largest_first(due, &due_bytes);
         }
         // Start the longest dirty buffer span first so a >= 1 MiB copy fans out
         // across helpers at once rather than trailing the batch.
@@ -16694,13 +16694,13 @@ impl Batch {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
-                    profile.update(|| refresh_due(&due[job]));
+                    profile.texture(|| due_bytes(&due[job]), || refresh_due(&due[job]));
                     continue;
                 };
                 let start = ci * chunk;
                 let end = (start + chunk).min(dirty.len());
                 for &(idx, from, to) in &dirty[start..end] {
-                    profile.update(|| Self::update(&spans[idx].0, from, to));
+                    profile.buffer(&spans[idx].0, from, to, || Self::update(&spans[idx].0, from, to));
                 }
             }
         });
@@ -17047,7 +17047,7 @@ impl Batch {
                             noops += 1;
                             continue;
                         }
-                        profile.update(|| Self::update(shadow, *from, *to));
+                        profile.buffer(shadow, *from, *to, || Self::update(shadow, *from, *to));
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -17074,7 +17074,7 @@ impl Batch {
                     noops += 1;
                     continue;
                 }
-                profile.update(|| Self::update(shadow, *from, *to));
+                profile.buffer(shadow, *from, *to, || Self::update(shadow, *from, *to));
             }
             if noops > 0 {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -17082,7 +17082,7 @@ impl Batch {
             self.refreshes.clear();
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
-                profile.update(|| Self::update(&shadow, from, to));
+                profile.buffer(&shadow, from, to, || Self::update(&shadow, from, to));
             }
         }
         profile.mark(2);

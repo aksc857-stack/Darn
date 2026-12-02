@@ -2009,6 +2009,8 @@ fn card_windows_idle_ms() -> Option<u64> {
 }
 
 mod window_cache;
+mod refresh_info;
+pub(crate) use refresh_info::RefreshInfo;
 
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
