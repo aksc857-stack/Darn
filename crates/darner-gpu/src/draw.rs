@@ -3486,6 +3486,10 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        // Explicit zero and an unset root are the same null binding. Letting
+        // zero reach shadow::find made a real window over address zero and
+        // scheduled invalid title-memory refreshes (software regression).
+        let address = address.filter(|&a| a != 0);
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -3590,6 +3594,9 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        // Match root_uav: the shared cache key for None/Some(0) must always
+        // describe a null view, regardless of which spelling arrived first.
+        let address = address.filter(|&a| a != 0);
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -9840,6 +9847,86 @@ float4 main(uint id : SV_VertexID) : SV_Position {
     }
 }
 
+
+#[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
+mod null_root_tests {
+    use super::*;
+    use windows::core::s;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory4, IDXGIAdapter1};
+
+    #[test]
+    #[ignore = "own software-only process: DARNER_D3D12_WARP=1, DEBUG=1, ERROR_ABORT=1, matching private SDK"]
+    fn explicit_null_root_tables_do_not_materialise_title_memory() {
+        assert!(crate::switch::on("DARNER_D3D12_WARP")
+            && crate::switch::on("DARNER_D3D12_DEBUG")
+            && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
+        assert!(crate::pipeline::host::bounded_root_srvs());
+        eprintln!("null roots: creating software host");
+        let host = crate::host::host().expect("software host");
+        // SAFETY: read-only query of the actual device before the workload.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        eprintln!("null roots: checking fresh address space");
+        assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "fresh process has no zero-address title window");
+        // The public console heap ABI: four u32 fields, then a placement hint.
+        #[repr(C)]
+        struct Desc { words: [u32; 4], placement: [u64; 2] }
+        let desc = Desc { words: [0, 4, 1, 1], placement: [0, 0] };
+        let mut heap = std::ptr::null();
+        assert_eq!(crate::descriptor::create_heap(std::ptr::null(), (&raw const desc).cast(),
+            &crate::object::IUNKNOWN, &mut heap), crate::object::S_OK);
+        eprintln!("null roots: creating host views");
+        let views = crate::descriptor::heap(heap).host().unwrap();
+        let code = crate::host::compile(r#"
+ByteAddressBuffer source : register(t0);
+RWByteAddressBuffer target : register(u0);
+RWByteAddressBuffer result : register(u1);
+[RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1)")]
+[numthreads(1,1,1)] void main() { target.Store(0, 42); result.Store(0, source.Load(0)); }
+"#, s!("main"), s!("cs_5_1")).unwrap();
+        let (out, data) = host.shared_buffer(256).unwrap();
+        let list = host.new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[heap]);
+        // SAFETY: our synthetic code, live objects and a 256-byte mapping;
+        // all remain alive through synchronous software execution.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            list.list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            data.cast::<u32>().write_volatile(u32::MAX);
+            // Explicit zero comes first: missing and zero must share a null
+            // descriptor, not a cached real window depending on which came first.
+            for address in [Some(0), None, Some(0)] {
+                eprintln!("null roots: bind UAV {address:?}");
+                assert!(state.root_uav(&list, address, 1, true, true));
+                assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "null UAV materialised a real title-memory window");
+                eprintln!("null roots: bind SRV {address:?}");
+                assert!(state.root_srv_table(&list, address, 0, true, false));
+                assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "null binding materialised a real title-memory window");
+            }
+            eprintln!("null roots: execute synthetic read/write");
+            list.list.Dispatch(1, 1, 1);
+            list.close();
+            assert_eq!(host.log_messages(), None);
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            assert_eq!(data.cast::<u32>().read_volatile(), 0, "null reads must remain zero despite null writes");
+            drop(state);
+            crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
+        }
+    }
+}
 
 #[cfg(test)]
 mod scissor_clamp_tests {
