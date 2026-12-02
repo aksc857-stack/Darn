@@ -2729,7 +2729,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address)) if address != 0 => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -3287,7 +3287,7 @@ impl State {
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &RootViewBinding { slot, param, biased } in views {
+                for &RootViewBinding { slot, param, biased, indexed } in views {
                     if srv && slot == darner_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         // (The directory lives as long as the process and
@@ -3354,18 +3354,18 @@ impl State {
                         self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
                         continue;
                     }
-                    let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                    let tabled = srv && (indexed || crate::pipeline::host::bounded_root_srvs());
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, indexed) {
                             return false;
                         }
                         continue;
                     };
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, indexed) {
                             return false;
                         }
                         continue;
@@ -3387,7 +3387,7 @@ impl State {
                     self.root_arg(l, compute, param, kind, gpu);
                 }
             }
-            for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
+            for &RootViewBinding { slot, param, indexed, .. } in &stage.root_uavs {
                 if slot == darner_shader::emit::SLOT_PAIR_MISSES {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     // (The buffer lives as long as the process.)
@@ -3431,7 +3431,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, indexed) {
                     return false;
                 }
             }
@@ -3485,6 +3485,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        indexed: bool,
     ) -> bool {
         // Explicit zero and an unset root are the same null binding. Letting
         // zero reach shadow::find made a real window over address zero and
@@ -3516,7 +3517,7 @@ impl State {
                 s.shader_writes(list, a, len, pipeline);
             }
         };
-        if !crate::pipeline::host::bounded_root_srvs() {
+        if !indexed && !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
                 return false;
@@ -3575,8 +3576,21 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // (The slot is in the bound view heap.)
-        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
+        if indexed {
+            // SAFETY: an open list; the slot is in the bound view heap. The
+            // pipeline selects a one-word root parameter for indexed views
+            // (never a table parameter, so the root argument cache keeps none).
+            unsafe {
+                if compute {
+                    list.list.SetComputeRoot32BitConstant(param, index, 0);
+                } else {
+                    list.list.SetGraphicsRoot32BitConstant(param, index, 0);
+                }
+            }
+        } else {
+            // (The slot is in the bound view heap.)
+            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
+        }
         true
     }
 
@@ -3593,6 +3607,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        indexed: bool,
     ) -> bool {
         // Match root_uav: the shared cache key for None/Some(0) must always
         // describe a null view, regardless of which spelling arrived first.
@@ -3660,8 +3675,21 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // (The slot is in the bound view heap.)
-        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
+        if indexed {
+            // SAFETY: an open list; the slot is in the bound view heap. The
+            // pipeline selects a one-word root parameter for indexed views
+            // (never a table parameter, so the root argument cache keeps none).
+            unsafe {
+                if compute {
+                    list.list.SetComputeRoot32BitConstant(param, index, 0);
+                } else {
+                    list.list.SetGraphicsRoot32BitConstant(param, index, 0);
+                }
+            }
+        } else {
+            // (The slot is in the bound view heap.)
+            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
+        }
         true
     }
 
@@ -9913,11 +9941,14 @@ RWByteAddressBuffer result : register(u1);
             // Explicit zero comes first: missing and zero must share a null
             // descriptor, not a cached real window depending on which came first.
             for address in [Some(0), None, Some(0)] {
+                state.set_view(true, 0, address.unwrap_or(0));
+                assert_eq!(state.host_word(true, darner_shader::emit::USER_VIEW_BIAS, 0, 0, None), 0);
+                assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "null bias materialised a title-memory window");
                 eprintln!("null roots: bind UAV {address:?}");
-                assert!(state.root_uav(&list, address, 1, true, true));
+                assert!(state.root_uav(&list, address, 1, true, true, false));
                 assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "null UAV materialised a real title-memory window");
                 eprintln!("null roots: bind SRV {address:?}");
-                assert!(state.root_srv_table(&list, address, 0, true, false));
+                assert!(state.root_srv_table(&list, address, 0, true, false, false));
                 assert!(crate::shadow::peek_overlapping(0, 1).is_empty(), "null binding materialised a real title-memory window");
             }
             eprintln!("null roots: execute synthetic read/write");

@@ -64,6 +64,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,

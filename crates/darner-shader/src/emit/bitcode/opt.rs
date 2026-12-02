@@ -6566,6 +6566,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                root_buffer_indices: Vec::new(),
                 ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil,
@@ -6668,6 +6669,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                root_buffer_indices: Vec::new(),
                 ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil,
@@ -6796,6 +6798,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                root_buffer_indices: lowered.root_buffer_indices,
                 ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil: lowered.dxil,
@@ -7191,6 +7194,7 @@ mod tests {
                     .unwrap()
                 });
                 let shader = HostShader {
+                    root_buffer_indices: lowered.root_buffer_indices,
                     ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
@@ -7373,6 +7377,7 @@ mod tests {
                 });
                 assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds lowering");
                 let shader = HostShader {
+                    root_buffer_indices: lowered.root_buffer_indices,
                     ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
@@ -7673,6 +7678,7 @@ mod tests {
                 });
                 validate_dxil(&dxil);
                 let shader = HostShader {
+                    root_buffer_indices: Vec::new(),
                     ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil,
@@ -7878,6 +7884,7 @@ mod tests {
                 let insts = crate::emit::census::take(&lowered.dxil).map(|c| c.counts[0]);
                 validate_dxil(&lowered.dxil);
                 let wf_shader = HostShader {
+                    root_buffer_indices: lowered.root_buffer_indices,
                     ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,

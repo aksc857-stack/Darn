@@ -133,6 +133,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -404,6 +405,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -937,6 +939,7 @@ fn lowered_with_wave(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -1901,6 +1904,7 @@ fn run_wave32_lds_on_hardware(
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let shader = HostShader {
+        root_buffer_indices: low.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: low.dxil,
@@ -2833,6 +2837,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             "waves of {host_wave}: the program does not take the thread count of x"
         );
         let shader = HostShader {
+            root_buffer_indices: lowered.root_buffer_indices,
             ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
@@ -3013,6 +3018,7 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             "waves of {host_wave}: the program does not take the thread count of x"
         );
         let shader = HostShader {
+            root_buffer_indices: lowered.root_buffer_indices,
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
@@ -3976,6 +3982,7 @@ fn lower_uav_order_case(
     let lowered = lowered.expect("lower");
     let wave_size = lowered.wave_size;
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

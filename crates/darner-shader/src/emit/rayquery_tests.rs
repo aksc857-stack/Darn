@@ -213,6 +213,7 @@ fn ray_query_program() -> HostShader {
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at16, undef, instance, row, zero, zero, mask4, align]);
     s.m.terminate(done, Term::Ret);
     HostShader {
+        root_buffer_indices: Vec::new(),
         stage: HwStage::Cs,
         dxil: s.finish(),
         user_data: Vec::new(),

@@ -327,6 +327,23 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Prototype: a title root SRV/UAV still uses the runtime's bounded descriptor,
+/// but a one-word root constant selects its heap slot. This removes varying
+/// descriptor tables as an obstacle to indirect records. Off by default, and
+/// incompatible with the explicitly requested unbounded root-descriptor path.
+fn root_buffer_indices() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROOT_BUFFER_INDICES_HERE.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_ROOT_BUFFER_INDICES").is_some_and(|v| v == "1")
+        && std::env::var_os("DARNER_ROOT_SRV_DIRECT").is_none())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROOT_BUFFER_INDICES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -360,6 +377,7 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    pub root_buffer_indices: Vec<(super::RootBufferIndex, V)>,
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
@@ -423,6 +441,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_buffer_indices: Vec::new(),
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
@@ -520,6 +539,7 @@ impl Shader {
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
+        if slot < 64 && root_buffer_indices() { return self.root_buffer_index(slot, false); }
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -690,6 +710,7 @@ impl Shader {
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
+        if slot < 64 && root_buffer_indices() { return self.root_buffer_index(slot, true); }
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -709,6 +730,29 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    fn root_buffer_index(&mut self, slot: u8, writable: bool) -> V {
+        let binding = super::RootBufferIndex { slot, writable };
+        if let Some(&(_, h)) = self.root_buffer_indices.iter().find(|(b, _)| *b == binding) { return h; }
+        let block = self.entry;
+        let r = self.m.i32(u32::from(slot));
+        let space = self.m.i32(binding.space());
+        let cbv = self.m.i8(2);
+        let bind = self.m.aggregate(self.t.bind, &[r, r, space, cbv]);
+        let uniform = self.m.bool(false);
+        let handle = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, uniform]);
+        let handle = self.annotate(block, handle, 13, 4);
+        let zero = self.m.i32(0);
+        let value = self.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.t.cbuf_ret, 59, &[handle, zero]);
+        let index = self.m.extract(block, value, 0);
+        // The runtime supplies an owned dynamic slot, including null views.
+        // Descriptor bounds and byte biases are identical to the table path.
+        let h = self.heap_handle_at(block, index, false, false, (11 | if writable { 0x1000 } else { 0 }, 0), true);
+        // Heap-indexed raw views do not declare a raw-buffer binding range;
+        // DXIL's RAW_BUFFERS feature bit describes those declared ranges.
+        self.root_buffer_indices.push((binding, h));
         h
     }
 
@@ -887,6 +931,7 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.root_buffer_indices.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -936,6 +981,22 @@ impl Shader {
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
+            }
+            if !self.root_buffer_indices.is_empty() {
+                let ty = self.m.named_struct("RootBufferIndex", vec![self.t.i32]);
+                let pointer = self.m.ptr(ty);
+                let value = self.m.undef(pointer);
+                for (index, _) in self.root_buffer_indices.clone() {
+                    let ops = vec![
+                        Some(i32c(&mut self, cbv_list.len() as u32)),
+                        Some(self.m.md_value(value)), Some(empty),
+                        Some(i32c(&mut self, index.space())),
+                        Some(i32c(&mut self, u32::from(index.slot))),
+                        Some(i32c(&mut self, 1)), Some(i32c(&mut self, 4)), None,
+                    ];
+                    cbv_list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 2, space: index.space(), register: u32::from(index.slot), dxil_kind: 13 });
+                }
             }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));

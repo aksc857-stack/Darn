@@ -79,6 +79,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    pub root_buffer_indices: Vec<super::RootBufferIndex>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// See [`super::HostShader::tlas_srvs`].
@@ -2904,6 +2905,7 @@ impl<'a> Lower<'a> {
         // (the lifted queries' structures are root SRVs too, [`SLOT_TLAS_BASE`])
         let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let root_buffer_indices = self.s.root_buffer_indices.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -2950,6 +2952,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            root_buffer_indices,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]

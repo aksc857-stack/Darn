@@ -1303,7 +1303,7 @@ fn translated_compute_matches_pc() {
                 View::RawUav(_) => 1,
                 View::HalfUav(_) => 8,
                 View::Buffer { stride, .. } => match stride {
-                    Stride::Raw => 1,
+                    Stride::Raw | Stride::RawRange(_) => 1,
                     Stride::Typed => 16,
                     Stride::Structured(s) => s,
                     Stride::Format(f, bytes) => {

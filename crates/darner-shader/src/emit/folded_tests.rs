@@ -148,6 +148,7 @@ fn folded(native: &NativeProgram) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_ne!(lowered.wave_size, Some(64), "a folded program needs no 64-lane waves");
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -602,6 +603,7 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
     drop(one);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -669,6 +671,7 @@ fn a_barrier_inside_a_branch_on_exec_still_waits_for_the_group() {
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,

@@ -186,6 +186,7 @@ fn lower_native(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         stage: native.stage,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

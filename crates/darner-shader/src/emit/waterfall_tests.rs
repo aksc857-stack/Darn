@@ -84,6 +84,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        root_buffer_indices: lowered.root_buffer_indices,
         root_indexed_views: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -464,6 +465,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_cbvs: lowered.root_cbvs,
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
+            root_buffer_indices: lowered.root_buffer_indices,
             root_indexed_views: Vec::new(),
         };
         if let Ok(mut v) =
@@ -833,6 +835,7 @@ fn sampled_marks_batch_uniform_slots_and_mark_every_slot_on_gpu() {
             root_cbvs: lowered.root_cbvs,
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
+            root_buffer_indices: lowered.root_buffer_indices,
             root_indexed_views: Vec::new(),
         };
         (shader, atomics, wave_ops)
@@ -1074,6 +1077,7 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
             root_cbvs: lowered.root_cbvs,
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
+            root_buffer_indices: lowered.root_buffer_indices,
             root_indexed_views: Vec::new(),
         };
         (shader, lowered.early_depth, lowered.has_abort, atomics, wave_ops)

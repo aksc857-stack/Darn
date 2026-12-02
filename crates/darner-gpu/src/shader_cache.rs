@@ -20,7 +20,7 @@ use darner_shader::{HwStage, RootType};
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -110,7 +110,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 62] = [
+const KEYED: [&str; 64] = [
+    "DARNER_ROOT_BUFFER_INDICES",
+    "DARNER_ROOT_SRV_DIRECT",
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -595,7 +597,7 @@ fn entry_name(path: &std::path::Path) -> String {
     format!("<path>/{}/{}", parent.to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy())
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -631,15 +633,16 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+/// Exact VSH2 serialized size: eleven fixed words, byte payloads and records.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    44 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
         + s.root_cbvs.len()
         + s.root_srvs.len()
         + s.root_uavs.len()
+        + 2 * s.root_buffer_indices.len()
         + 20 * s.root_indexed_views.len()
         + ray_queries_len(&s.ray_queries)
 }
@@ -699,6 +702,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
+    word(&mut out, s.root_buffer_indices.len() as u32);
+    for index in &s.root_buffer_indices { out.extend([index.slot, u8::from(index.writable)]); }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
@@ -788,6 +793,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
+    let n = r.count(2)?;
+    let mut root_buffer_indices = Vec::with_capacity(n.min(128));
+    for _ in 0..n {
+        let slot = *r.take(1)?.first()?;
+        let writable = match *r.take(1)?.first()? { 0 => false, 1 => true, _ => return None };
+        if slot >= 64 { return None; }
+        if if writable { root_uavs.contains(&slot) } else { root_srvs.contains(&slot) } { return None; }
+        let index = darner_shader::emit::RootBufferIndex { slot, writable };
+        if root_buffer_indices.contains(&index) { return None; }
+        root_buffer_indices.push(index);
+    }
     let n = r.count(20)?;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -826,6 +842,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_cbvs,
         root_srvs,
         root_uavs,
+        root_buffer_indices,
         root_indexed_views,
         ray_queries,
     })
@@ -837,6 +854,10 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            root_buffer_indices: vec![
+                darner_shader::emit::RootBufferIndex { slot: 4, writable: false },
+                darner_shader::emit::RootBufferIndex { slot: 5, writable: true },
+            ],
             ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
@@ -997,7 +1018,7 @@ mod tests {
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
-            std::fs::write(e, b"VSH1 broken").unwrap();
+            std::fs::write(e, b"VSH2 broken").unwrap();
         }
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
@@ -1086,8 +1107,9 @@ mod tests {
         empty.root_cbvs.clear();
         empty.root_srvs.clear();
         empty.root_uavs.clear();
+        empty.root_buffer_indices.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -1098,9 +1120,10 @@ mod tests {
         let user = 12 + s.dxil.len();
         let samplers = user + 4 + 16 * s.user_data.len();
         let static_samplers = samplers + 4 + 16 * s.samplers.len();
-        let indexed = static_samplers + 4 + 40 * s.static_samplers.len()
+        let buffers = static_samplers + 4 + 40 * s.static_samplers.len()
             + 12 + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len();
-        for offset in [user, samplers, static_samplers, indexed] {
+        let indexed = buffers + 4 + 2 * s.root_buffer_indices.len();
+        for offset in [user, samplers, static_samplers, buffers, indexed] {
             let mut corrupt = bytes.clone();
             corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_eq!(decode(&corrupt), None, "count at {offset}");
@@ -1109,6 +1132,26 @@ mod tests {
             assert_eq!(decode(&bytes[..end]), None, "truncation at {end}");
         }
         assert_eq!(decode(&bytes), Some(s));
+    }
+
+    #[test]
+    fn indexed_root_buffer_metadata_rejects_invalid_slots_kinds_and_duplicates() {
+        let mut s = shader();
+        s.root_buffer_indices[0].slot = 64;
+        assert!(decode(&encode(&s)).is_none());
+        let mut s = shader();
+        s.root_buffer_indices.push(s.root_buffer_indices[0]);
+        assert!(decode(&encode(&s)).is_none());
+        let mut s = shader();
+        s.root_srvs.push(s.root_buffer_indices[0].slot);
+        assert!(decode(&encode(&s)).is_none(), "one buffer cannot be both a table and an index");
+        let s = shader();
+        let mut bytes = encode(&s);
+        let buffers = 12 + s.dxil.len() + 4 + 16*s.user_data.len()
+            + 4 + 16*s.samplers.len() + 4 + 40*s.static_samplers.len()
+            + 12 + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len();
+        bytes[buffers+5] = 2;
+        assert!(decode(&bytes).is_none());
     }
 
     #[test]

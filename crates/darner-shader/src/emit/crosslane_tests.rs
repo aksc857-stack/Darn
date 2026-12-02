@@ -414,6 +414,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
     .expect("lower");
 
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -1100,6 +1101,7 @@ fn build_wave64_halves_cs(op_words: &[u32]) -> HostShader {
     let lowered = lowered.expect("lower wave64 halves");
 
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -1481,6 +1483,7 @@ fn run_pixel_quad_edge(divergent_op: Option<[u32; 2]>) {
     }
     s.m.terminate(s.entry, Term::Ret);
     let vs = HostShader {
+        root_buffer_indices: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Vs,
         dxil: s.finish(),

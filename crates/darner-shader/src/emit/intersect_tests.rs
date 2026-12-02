@@ -185,6 +185,7 @@ pub(super) fn build_compute_shader(
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        root_buffer_indices: lowered.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -983,6 +984,7 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         })
         .expect("lower");
         HostShader {
+            root_buffer_indices: lowered.root_buffer_indices,
             ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,

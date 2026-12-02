@@ -463,6 +463,17 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        let mut indices: Vec<_> = stages.iter().flat_map(|(s, _)| s.root_buffer_indices.iter().copied()).collect();
+        indices.sort_unstable_by_key(|i| (i.slot, i.writable));
+        indices.dedup();
+        for index in indices {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: u32::from(index.slot), RegisterSpace: index.space(), Num32BitValues: 1,
+                } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
         // Older runtimes may not recognize OPTIONS19; that means no support.
@@ -940,6 +951,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        root_buffer_indices: Vec::new(),
         root_indexed_views: Vec::new(),
     }
 }
@@ -948,6 +960,9 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
 #[cfg(test)]
 pub enum Root {
     Constants(Vec<u32>),
+    /// Bounded raw SRV in an extra heap slot; its index is a root constant
+    /// (`Host::draw` only, for indexed-buffer shader tests).
+    IndexedBuffer(Vec<u32>),
     /// A table starting at this heap index.
     Table {
         sampler: bool,
@@ -1074,7 +1089,8 @@ impl Host {
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: d.textures.len().max(1) as u32,
+                    NumDescriptors: (d.textures.len() + d.roots.iter()
+                        .filter(|(_, r)| matches!(r, Root::IndexedBuffer(_))).count()).max(1) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -1187,8 +1203,30 @@ impl Host {
                     list.SetGraphicsRootShaderResourceView(param, buffer.GetGPUVirtualAddress());
                 }
             }
+            let mut buffer_slot = d.textures.len();
             for (param, arg) in &d.roots {
                 match arg {
+                    Root::IndexedBuffer(data) => {
+                        if data.is_empty() { return Err("empty indexed test buffer".into()); }
+                        let buffer = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc((data.len()*4) as u64),
+                            D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                        let mut mapped = std::ptr::null_mut();
+                        buffer.Map(0,None,Some(&mut mapped)).map_err(err)?;
+                        std::ptr::copy_nonoverlapping(data.as_ptr(),mapped.cast::<u32>(),data.len());
+                        buffer.Unmap(0,None);
+                        let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                        at.ptr += buffer_slot*view_size;
+                        dev.CreateShaderResourceView(&buffer,Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format:DXGI_FORMAT_R32_TYPELESS, ViewDimension:D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer:D3D12_BUFFER_SRV {
+                                NumElements:data.len() as u32,Flags:D3D12_BUFFER_SRV_FLAG_RAW,..Default::default()
+                            } },
+                        }),at);
+                        list.SetGraphicsRoot32BitConstant(*param,buffer_slot as u32,0);
+                        buffer_slot += 1;
+                        keep.push(buffer);
+                    }
                     Root::Constants(data) => {
                         let words = if data.is_empty() {
                             &[0u32][..]
@@ -1347,6 +1385,10 @@ pub enum View<'a> {
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// Raw UAV over only the first `elements` dwords of a larger seeded buffer.
+    RawUavRange { data: &'a [u32], elements: u32 },
+    NullRawSrv,
+    NullRawUav,
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1372,6 +1414,8 @@ pub enum View<'a> {
 #[derive(Clone, Copy)]
 pub enum Stride {
     Raw,
+    /// Raw view shorter than its backing data, for bounds checks.
+    RawRange(u32),
     /// RGBA32F elements.
     Typed,
     /// Structured, elements of this many bytes.
@@ -1751,14 +1795,16 @@ impl Host {
                         }
                         keep.push(up);
                     }
-                    View::TypedUav {
-                        data,
-                        format,
-                        elem_bytes,
-                    } => {
+                    View::TypedUav { .. } | View::RawUavRange { .. } => {
+                        let (data, format, elements, flags) = match *v {
+                            View::TypedUav { data, format, elem_bytes } => (data, format,
+                                (data.len() * 4 / elem_bytes as usize) as u32, D3D12_BUFFER_UAV_FLAG_NONE),
+                            View::RawUavRange { data, elements } => (data, DXGI_FORMAT_R32_TYPELESS,
+                                elements.min(data.len() as u32), D3D12_BUFFER_UAV_FLAG_RAW),
+                            _ => unreachable!(),
+                        };
                         let n = data.len() as u32;
                         let bytes = u64::from(n) * 4;
-                        let elements = (bytes / u64::from(elem_bytes)) as u32;
                         let b = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
@@ -1778,7 +1824,7 @@ impl Host {
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
-                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    Flags: flags,
                                     ..Default::default()
                                 },
                             },
@@ -1790,6 +1836,25 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
                         uavs.push((b, None, n, rb));
+                    }
+                    View::NullRawSrv => {
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                                NumElements: 1, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default()
+                            } },
+                        };
+                        dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+                    }
+                    View::NullRawUav => {
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV {
+                                NumElements: 1, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default()
+                            } },
+                        };
+                        dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
                     }
                     View::TextureUav(w, h) => {
                         let t = make(
@@ -1846,6 +1911,8 @@ impl Host {
                                 0,
                                 D3D12_BUFFER_SRV_FLAG_RAW,
                             ),
+                            Stride::RawRange(elements) => (DXGI_FORMAT_R32_TYPELESS,
+                                (elements as usize).min(data.len()), 0, D3D12_BUFFER_SRV_FLAG_RAW),
                             Stride::Typed => (
                                 DXGI_FORMAT_R32G32B32A32_FLOAT,
                                 data.len() / 4,
@@ -1898,6 +1965,7 @@ impl Host {
             }
             for (param, arg) in &d.roots {
                 match arg {
+                    Root::IndexedBuffer(_) => return Err("indexed draw buffer in a dispatch".into()),
                     Root::Constants(data) => {
                         let words = if data.is_empty() {
                             &[0u32][..]
@@ -2030,6 +2098,7 @@ mod tests {
         cs.threads = Some([1, 1, 1]);
         cs.m.terminate(cs.entry, super::super::bitcode::Term::Ret);
         let cs = HostShader {
+            root_buffer_indices: Vec::new(),
             stage: crate::native::HwStage::Cs,
             dxil: cs.finish(),
             user_data: Vec::new(),

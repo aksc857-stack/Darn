@@ -416,13 +416,15 @@ pub(crate) struct RootViewBinding {
     pub(crate) param: u32,
     /// The shader adds the byte offset of a raw SRV whose view starts early.
     pub(crate) biased: bool,
+    /// A heap descriptor index in one root word, rather than a table handle.
+    pub(crate) indexed: bool,
 }
 
 impl RootViewBinding {
     fn new(slot: u8, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, words: &[UserData]) -> Self {
         let biased = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
             && words.iter().any(|word| word.slot == slot && word.root == RootType::Other(USER_VIEW_BIAS));
-        Self { slot, param, biased }
+        Self { slot, param, biased, indexed: false }
     }
 }
 
@@ -567,6 +569,10 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            let root_srvs: Vec<_> = t.root_srvs.iter().copied()
+                .chain(t.root_buffer_indices.iter().filter(|i| !i.writable).map(|i| i.slot)).collect();
+            let root_uavs: Vec<_> = t.root_uavs.iter().copied()
+                .chain(t.root_buffer_indices.iter().filter(|i| i.writable).map(|i| i.slot)).collect();
             for (slots, kind, out) in [
                 (
                     &t.root_cbvs,
@@ -574,21 +580,33 @@ impl HostPipeline {
                     &mut stage.root_cbvs,
                 ),
                 (
-                    &t.root_srvs,
+                    &root_srvs,
                     D3D12_ROOT_PARAMETER_TYPE_SRV,
                     &mut stage.root_srvs,
                 ),
                 (
-                    &t.root_uavs,
+                    &root_uavs,
                     D3D12_ROOT_PARAMETER_TYPE_UAV,
                     &mut stage.root_uavs,
                 ),
             ] {
                 for &slot in slots {
-                    out.push(RootViewBinding::new(
+                    let mut binding = RootViewBinding::new(
                         slot, params.len() as u32, kind, &t.user_data,
-                    ));
+                    );
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    let index = darner_shader::emit::RootBufferIndex { slot, writable: uav };
+                    binding.indexed = kind != D3D12_ROOT_PARAMETER_TYPE_CBV && t.root_buffer_indices.contains(&index);
+                    out.push(binding);
+                    if binding.indexed {
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
+                                ShaderRegister: u32::from(slot), RegisterSpace: index.space(), Num32BitValues: 1,
+                            } }, ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
@@ -1957,6 +1975,7 @@ mod tests {
         let translated = std::sync::OnceLock::new();
         let _ = translated.set(Some(Translated {
             host: darner_shader::emit::HostShader {
+                root_buffer_indices: Vec::new(),
                 ray_queries: Default::default(),
                 stage: hw,
                 dxil,
@@ -1987,6 +2006,103 @@ mod tests {
             masked_twin: std::sync::OnceLock::new(),
             mirror: None,
         })
+    }
+
+    #[test]
+    #[ignore = "software-only own process: diagnostics, DARNER_D3D12_WARP=1, DARNER_D3D12_DEBUG=1"]
+    fn indexed_root_buffers_bind_biased_null_and_recycled_views() {
+        use windows::core::Interface;
+        use darner_shader::emit::{RootBufferIndex, USER_VIEW_BIAS};
+        assert!(crate::switch::on("DARNER_D3D12_WARP"), "software required");
+        let host = host().expect("software host");
+        assert!(host.adapter_name().expect("adapter identity").1, "software adapter required");
+        let _: ID3D12InfoQueue = host.device.cast().expect("debug layer required");
+        eprintln!("root-index fixture: software device ready");
+        let mut code = crate::hlsl::compile_for("synthetic-root-indices", r#"
+cbuffer Bias : register(b0) { uint inputBias; uint outputBias; };
+cbuffer InputIndex : register(b0,space3) { uint inputIndex; };
+cbuffer OutputIndex : register(b1,space4) { uint outputIndex; };
+[numthreads(1,1,1)] void main() {
+    ByteAddressBuffer source = ResourceDescriptorHeap[inputIndex];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[outputIndex];
+    result.Store(outputBias,source.Load(inputBias));
+    result.Store(outputBias+4,source.Load(inputBias+16));
+    result.Store(outputBias+16,12345);
+}
+"#, "main", "cs_6_6").unwrap();
+        darner_shader::emit::validator::Validator::load(
+            darner_shader::emit::validator::Validator::default_path().as_deref()).unwrap()
+            .validate(&mut code).expect("validate the synthetic DXIL before pipeline creation");
+        eprintln!("root-index fixture: shader validated");
+        let user = (0..2).map(|slot| UserData { index: u32::from(slot), slot,
+            root: RootType::Other(USER_VIEW_BIAS), dword: 0 }).collect();
+        let mut shader = synthetic_shader("compute",darner_shader::HwStage::Cs,
+            "synthetic-root-indices",code,user,Vec::new(),Vec::new(),Vec::new(),Vec::new(),true);
+        Arc::get_mut(&mut shader).unwrap().translated.get_mut().unwrap().as_mut().unwrap()
+            .host.root_buffer_indices = vec![RootBufferIndex { slot:0,writable:false },RootBufferIndex { slot:1,writable:true }];
+        let pipeline = HostPipeline::new(&[shader],None).expect("indexed pipeline");
+        eprintln!("root-index fixture: pipeline ready");
+        let stage = &pipeline.stages[0];
+        assert_eq!(stage.user_data.map(|v| v.1),Some(4));
+        assert!(stage.root_srvs[0].indexed && stage.root_srvs[0].biased);
+        assert!(stage.root_uavs[0].indexed);
+        // Four ordinary words plus one word per bounded view: same root cost
+        // as four words plus two one-view tables, with no raw-address escape.
+        #[repr(C)]
+        struct RawHeap { kind:u32,count:u32,flags:u32,nodes:u32,placement:[u64;2] }
+        let desc = RawHeap { kind:0,count:64,flags:1,nodes:1,placement:[0;2] };
+        let mut heap = std::ptr::null();
+        assert_eq!(crate::descriptor::create_heap(std::ptr::null(),(&raw const desc).cast(),
+            &crate::resource::PAGEABLE_IIDS[0],&mut heap),crate::object::S_OK);
+        eprintln!("root-index fixture: descriptor heap ready");
+        let address = |r| crate::object::slot::<extern "system" fn(crate::object::This)->u64>(r,0x58)(r);
+        let release = |r| crate::object::slot::<extern "system" fn(crate::object::This)->u32>(r,0x10)(r);
+        let inputs = [crate::resource::test_buffer(256),crate::resource::test_buffer(256)];
+        let values = [0x12345678u32,0x87654321];
+        let poison = 0xdeadbeef;
+        // SAFETY: test-owned title buffers, kept alive through synchronous
+        // software completion. The actual runtime creates and retires views.
+        unsafe {
+            for (i,r) in inputs.iter().enumerate() {
+                let words = std::slice::from_raw_parts_mut(address(*r) as *mut u32,64);
+                words.fill(poison);
+                words[61] = values[i];
+            }
+            let mut state = crate::draw::State::default();
+            state.set_heaps(&[heap]);
+            for (round,source) in [None,Some(0),Some(1),Some(0)].into_iter().enumerate() {
+                eprintln!("root-index fixture: round {round} begins");
+                let out = crate::resource::test_buffer(256);
+                let out_at = address(out);
+                std::slice::from_raw_parts_mut(out_at as *mut u32,64).fill(poison);
+                let list = host.new_list().unwrap();
+                if round>0 { state.next_part(&list); }
+                state.set_view(true,0,source.map_or(0,|i| address(inputs[i])+244));
+                state.set_view(true,1,out_at+244);
+                assert!(state.bind(&list,&pipeline,true));
+                if source.is_none() {
+                    assert!(crate::shadow::loose_covering(0).is_none(),"null binding allocated a memory window");
+                }
+                eprintln!("root-index fixture: round {round} bound");
+                list.list.Dispatch(1,1,1);
+                eprintln!("root-index fixture: round {round} dispatch recorded");
+                list.close();
+                eprintln!("root-index fixture: round {round} list closed");
+                assert_eq!(host.log_messages(),None);
+                eprintln!("root-index fixture: round {round} submitting");
+                host.execute(&[&list]);
+                eprintln!("root-index fixture: round {round} completed");
+                let words = std::slice::from_raw_parts(out_at as *const u32,64);
+                assert_eq!(&words[60..],&[poison,source.map_or(0,|i| values[i]),0,poison],"round {round}");
+                assert_eq!(host.log_messages(),None);
+                state.tables_done(true);
+                drop(list);
+                release(out);
+            }
+            drop(state);
+        }
+        for r in inputs { release(r); }
+        release(heap);
     }
 
     fn sample_static_sampler(filter: u32, bias: f32) -> D3D12_STATIC_SAMPLER_DESC {

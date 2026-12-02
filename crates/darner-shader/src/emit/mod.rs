@@ -85,6 +85,8 @@ mod bitcode;
 mod card_cost_tests;
 #[cfg(test)]
 mod census_tests;
+#[cfg(all(test, windows))]
+mod root_buffer_tests;
 #[cfg(test)]
 mod folded_join_tests;
 #[cfg(test)]
@@ -713,11 +715,26 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// Bounded raw-buffer descriptors selected by one root constant each.
+    /// These replace one-view tables at the same root-signature DWORD cost.
+    pub root_buffer_indices: Vec<RootBufferIndex>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
+}
+
+/// A bounded title buffer selected from the descriptor heap by one root word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootBufferIndex {
+    pub slot: u8,
+    pub writable: bool,
+}
+
+impl RootBufferIndex {
+    /// Private CBV register spaces for the index, separate from user data.
+    pub fn space(self) -> u32 { if self.writable { 4 } else { 3 } }
 }
 
 impl HostShader {
@@ -2204,6 +2221,7 @@ fn emit_program_plain(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        root_buffer_indices: l.root_buffer_indices,
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
@@ -3306,6 +3324,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_buffer_indices: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         let file = |var: &str, stage| {
@@ -3319,6 +3338,7 @@ mod tests {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                root_buffer_indices: Vec::new(),
                 root_indexed_views: Vec::new(),
             })
         };
@@ -4378,6 +4398,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                root_buffer_indices: l.root_buffer_indices,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4533,6 +4554,7 @@ mod tests {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            root_buffer_indices: l.root_buffer_indices,
             root_indexed_views: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4682,6 +4704,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                root_buffer_indices: l.root_buffer_indices,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4845,6 +4868,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                root_buffer_indices: l.root_buffer_indices,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4987,6 +5011,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                root_buffer_indices: l.root_buffer_indices,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -5432,6 +5457,7 @@ mod barycentric_tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_buffer_indices: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         validate(&vs);

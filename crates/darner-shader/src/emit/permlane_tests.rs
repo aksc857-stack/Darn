@@ -97,6 +97,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
     lower::TEST_HOST_WAVE.set(was);
     let result = result?;
     let shader = HostShader {
+        root_buffer_indices: result.root_buffer_indices,
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: result.dxil,
