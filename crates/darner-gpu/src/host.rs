@@ -16582,6 +16582,7 @@ impl Batch {
         due_bytes: impl Fn(&T) -> usize,
         refresh_due: &(dyn Fn(&T) + Sync),
     ) {
+        let mut profile = refresh_profile::Profile::new(refresh_profile::Kind::Front, self.front_spans.len(), due.len());
         self.front_dirty.clear();
         self.front = true;
         self.last_ahead = (0, 0, 0);
@@ -16652,6 +16653,7 @@ impl Batch {
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        profile.mark(0);
         if self.front_dirty.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
@@ -16673,6 +16675,7 @@ impl Batch {
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
+        profile.mark(1);
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("DARNER_LARGE_TEXTURE_FIRST") {
             largest_first(due, due_bytes);
         }
@@ -16691,17 +16694,18 @@ impl Batch {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
-                    refresh_due(&due[job]);
+                    profile.update(|| refresh_due(&due[job]));
                     continue;
                 };
                 let start = ci * chunk;
                 let end = (start + chunk).min(dirty.len());
                 for &(idx, from, to) in &dirty[start..end] {
-                    Self::update(&spans[idx].0, from, to);
+                    profile.update(|| Self::update(&spans[idx].0, from, to));
                 }
             }
         });
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        profile.mark(2);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -16944,7 +16948,7 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        let mut profile = refresh_profile::Profile::new(self.refreshes.len());
+        let mut profile = refresh_profile::Profile::new(refresh_profile::Kind::Pending, self.refreshes.len(), 0);
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
