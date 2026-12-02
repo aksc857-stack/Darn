@@ -313,16 +313,16 @@ fn a_window_held_page_by_page_round_trip_in_mode_two() {
 /// are counted as kept). A shader write declared for it ends the direct way: the mirror gets its
 /// pages and title memory, and from then on it is a copy with two sides (the card's write lands
 /// in title memory, later changes are sent). After every step the card's side is title memory.
-/// Run with `DARNER_PAGE_BUFFERS=3` (else skipped).
+/// Run with `DARNER_PAGE_BUFFERS` unset or 3 (else skipped).
 #[test]
-#[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=3: run it by name with --ignored --nocapture"]
+#[ignore = "on the card DARNER_ADAPTER names: run it by name with --ignored --nocapture"]
 fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
     use crate::pagebuf::STATS;
     let Some(host) = crate::pagebuf::test_card() else {
         return;
     };
-    if !crate::pagebuf::three() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
-        eprintln!("not DARNER_PAGE_BUFFERS=3 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+    if !crate::pagebuf::windows_direct() {
+        eprintln!("DARNER_PAGE_BUFFERS is 0, 1 or 2, or no tiled resources of tier 2, or no copies with two sides; skipped");
         return;
     }
     // SAFETY: fresh zeroed pages of the test's own, freed at the end.
@@ -438,6 +438,172 @@ fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
     eprintln!("{}", crate::pagebuf::class_line());
     drop(shadow);
     // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// A window written straight into its tiles over synthetic title memory, as `made_window` makes
+/// one: the title pages, the window and its tiles.
+fn direct_window(host: &crate::host::Host) -> (usize, Arc<Shadow>, Arc<crate::pagebuf::Paged>) {
+    // SAFETY: fresh zeroed pages of the test's own; the test frees them.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    let (buffer, paged) = crate::pagebuf::make_direct_on(&host.device, BYTES as u64).expect("a reserved buffer written straight in");
+    let (staging, mirror) = super::CardCpu::lazy(BYTES as u64).expect("a mirror only reserved");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, mirror, gpu, base as u64, BYTES as u64);
+    shadow.window = true;
+    shadow.card = Some(super::Card {
+        staging,
+        before: Default::default(),
+        before_lock: Default::default(),
+        dirty: Default::default(),
+        sent: Default::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        nomirror: Default::default(),
+        size: BYTES as u64,
+        arena: super::Arena::No,
+        system: true,
+        paged: Some(paged.clone()),
+        seen: None,
+        onepass: Default::default(),
+    });
+    shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
+    let shadow = Arc::new(shadow);
+    super::carded(&shadow);
+    (base, shadow, paged)
+}
+
+/// A window written straight in when memory runs out: no tile the CPU sees (the window becomes a
+/// copy with two sides and its bytes reach tiles on the card), no tile anywhere (a later
+/// submission feeds it), and no mirror at the first declared shader write (the window stays as it
+/// was, nothing is landed, and the next declaration leaves the direct way).
+#[test]
+#[ignore = "on the card DARNER_ADAPTER names, alone (it holds the pool back): run it by name with --ignored --nocapture"]
+fn a_window_written_straight_in_survives_failed_materialisation() {
+    use crate::pagebuf::{NO_CARD, NO_PC};
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::windows_direct() {
+        eprintln!("windows are not held tile by tile here; skipped");
+        return;
+    }
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let (upload, upload_data) = host.upload_buffer(256).expect("what the card writes");
+    // SAFETY: the mapping of 256 bytes.
+    unsafe { std::ptr::write_bytes(upload_data, 0x5a, 256) };
+    let write = |shadow: &Arc<Shadow>, commands: &crate::host::HostList, at: usize| {
+        shadow.gpu_writes(commands, shadow.start + at as u64, 256);
+        // SAFETY: an open list; the ranges lie in the buffers.
+        unsafe {
+            commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            commands.list.CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, 256);
+            commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+    };
+
+    // 1. No mirror at the first shader write, over a window partly filled.
+    let (base, shadow, paged) = direct_window(host);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    title(TILE + 64, 4).copy_from_slice(&[1, 2, 3, 4]);
+    let card = submit(host, &shadow, &readback, |_| {}, "partly filled");
+    assert_eq!(first_difference(&card, title(0, BYTES)), None, "partly filled");
+    super::NO_COMMIT.set(true);
+    submit(host, &shadow, &readback, |commands| write(&shadow, commands, TILE + 4096), "no mirror");
+    super::NO_COMMIT.set(false);
+    assert!(paged.is_direct(), "without a mirror the window stays written straight in");
+    assert!(title(TILE + 4096, 256).iter().all(|&b| b == 0), "nothing is landed without a mirror");
+    // Written by the card again, now with memory: it leaves the direct way and the write lands.
+    title(3 * TILE + 8, 2).copy_from_slice(&[8, 8]);
+    let card = submit(host, &shadow, &readback, |commands| write(&shadow, commands, 6 * TILE), "with a mirror");
+    assert!(!paged.is_direct());
+    assert_eq!(title(6 * TILE, 4), &[0x5a; 4]);
+    assert_eq!(first_difference(&card, title(0, BYTES)), None, "after the landing");
+    drop(shadow);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+
+    // 2. No tile the CPU sees for the first content, with the pool's free tiles held back too.
+    let (base, shadow, paged) = direct_window(host);
+    // SAFETY: as above.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    NO_PC.store(true, Ordering::Relaxed);
+    title(2 * TILE + 16, 4).copy_from_slice(&[4, 3, 2, 1]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles from the card instead");
+    assert!(!paged.is_direct(), "a window that cannot be fed straight in becomes a copy with two sides");
+    assert_eq!(first_difference(&card, title(0, BYTES)), None, "tiles from the card instead");
+    NO_PC.store(false, Ordering::Relaxed);
+    drop(shadow);
+    // SAFETY: as above.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+
+    // 3. No tile anywhere: the send's tiles are not mapped; a later submission feeds them.
+    let (base, shadow, _paged) = direct_window(host);
+    // SAFETY: as above.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    NO_PC.store(true, Ordering::Relaxed);
+    NO_CARD.store(true, Ordering::Relaxed);
+    title(5 * TILE, 4).copy_from_slice(&[6, 6, 6, 6]);
+    let card = submit(host, &shadow, &readback, |_| {}, "no memory at all");
+    assert!(card[5 * TILE..5 * TILE + 4].iter().all(|&b| b == 0), "a tile without memory reads zeros");
+    NO_PC.store(false, Ordering::Relaxed);
+    NO_CARD.store(false, Ordering::Relaxed);
+    let card = submit(host, &shadow, &readback, |_| {}, "memory again");
+    assert_eq!(first_difference(&card, title(0, BYTES)), None, "memory again");
+    drop(shadow);
+    // SAFETY: as above.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// A tile mapped while a list is in the air: the list, held on the queue until after the CPU has
+/// written the tile and its mapping is queued behind it, reads zeros there; a list sent after the
+/// mapping reads the bytes. The window's address does not change.
+#[test]
+#[ignore = "on the card DARNER_ADAPTER names: run it by name with --ignored --nocapture"]
+fn a_tile_mapped_behind_a_list_in_the_air_is_not_seen_by_it() {
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::windows_direct() {
+        eprintln!("windows are not held tile by tile here; skipped");
+        return;
+    }
+    let (base, shadow, paged) = direct_window(host);
+    // SAFETY: the test's pages; the card never reads them.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    // SAFETY: plain creation.
+    let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+    let before = host.read_back_buffer(BYTES as u64).expect("readback");
+    let held = host.new_list().expect("command list");
+    // SAFETY: an open list; live buffers; the queue waits for the fence the test signals below,
+    // and everything is held until the lists have run.
+    unsafe {
+        held.list.CopyBufferRegion(&before, 0, &shadow.buffer, 0, BYTES as u64);
+        held.list.Close().unwrap();
+        host.queue().Wait(&gate, 1).expect("the queue waits");
+        host.queue().ExecuteCommandLists(&[Some(windows::core::Interface::cast(&held.list).unwrap())]);
+    }
+    title(4 * TILE + 32, 4).copy_from_slice(&[7, 7, 7, 7]);
+    assert_eq!(paged.write_direct(&host.device, 0, BYTES, base), Some(1));
+    shadow.pages_map(host.queue(), &host.device, &crate::pagebuf::Plan { direct: paged.take_pending(), ..Default::default() });
+    // SAFETY: the test's fence.
+    unsafe { gate.Signal(1) }.expect("the gate opens");
+    let after = host.read_back_buffer(BYTES as u64).expect("readback");
+    let card = read_card(host, &shadow, &after, "after the mapping");
+    assert_eq!(first_difference(&card, title(0, BYTES)), None, "after the mapping");
+    // SAFETY: the list above has run (the one behind it was waited for); the mapping of `BYTES`.
+    unsafe {
+        let mut mapped = std::ptr::null_mut();
+        before.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES }), Some(&mut mapped)).unwrap();
+        let got = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES);
+        assert!(got.iter().all(|&b| b == 0), "the list in the air reads what was mapped when it ran");
+        before.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    drop(shadow);
+    // SAFETY: the test's pages.
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 

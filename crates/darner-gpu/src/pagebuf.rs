@@ -1,6 +1,6 @@
 //! A title buffer's side for shaders held on the card page by page
-//! (`DARNER_PAGE_BUFFERS=1` or `2`; off by default, and nothing here is
-//! reached when it is off).
+//! (copies of title buffers: `DARNER_PAGE_BUFFERS=1` to `4`, off by default;
+//! windows: by default where the adapter can, [`windows_direct`]).
 //!
 //! A host copy of a title buffer is whole: the card's side of a copy of
 //! 64 MB takes 64 MB, of the card's memory or, where the card has no room
@@ -65,6 +65,14 @@
 //! (where the adapter maps tiles from those; [`pc_tiles`]): a tile there is
 //! read over the bus as a second side in the PC's memory is today, but only
 //! the pages that hold something take memory.
+//!
+//! Windows are held as mode 3 holds them with the switch unset too
+//! ([`windows_direct`]): whether a window is materialized tile by tile is decided
+//! by its class (a window of title memory the card path would make one buffer in
+//! the PC's memory), the access asked for (read by shaders, until a write is
+//! declared) and what the adapter can do, not by the PC's RAM. Copies of title
+//! buffers are held page by page only as the switch says. `DARNER_PAGE_BUFFERS`
+//! set to 0, 1 or 2 keeps those modes' own windows, to compare against.
 //!
 //! Mode 3 (`DARNER_PAGE_BUFFERS=3`) keeps what mode 2 saved and drops what
 //! it cost. Mode 2 on the RTX 5070 downtown (log play-20261201-073216): the
@@ -229,6 +237,55 @@ pub(crate) fn two() -> bool {
 /// [`on`] in mode 3 or 4 (4 is 3 and more).
 pub(crate) fn three() -> bool {
     on() && mode() >= 3
+}
+
+/// Whether the switch's value leaves windows to [`windows_direct`]: unset (or empty), 3 or 4.
+/// 0, 1, 2 and anything else keep the windows of those modes.
+fn switch_allows_direct(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), None | Some("" | "3" | "4"))
+}
+
+/// Whether this adapter and host can hold a window written straight into its tiles: reserved
+/// buffers whose tiles without memory read zeros (tier 2), and copies with two sides, which such
+/// a window becomes at its first declared shader write. (That the CPU sees a heap of tiles is
+/// found at the first such heap: [`NO_CPU_HEAP`].)
+fn direct_capable(tier: i32, cards: bool, card_ready: bool) -> bool {
+    tier >= 2 && cards && card_ready
+}
+
+/// Whether windows of `size` bytes are worth and safe holding page by page: from [`floor`] on
+/// (a smaller one has few tiles to leave empty), and under 1 GiB (the compare on the card, which
+/// the window needs once shaders write it, counts in 32 bits).
+fn direct_size(size: u64) -> bool {
+    size >= floor() && size < 1 << 30
+}
+
+/// A heap in the PC's memory could not be mapped for the CPU: an adapter that cannot hold
+/// windows written straight in. No more heaps are made to find that out again.
+static NO_CPU_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether windows that would be one buffer in the PC's memory are materialized tile by tile
+/// ([`make_direct`]): the switch leaves it so ([`switch_allows_direct`]) and the adapter can
+/// ([`direct_capable`]).
+pub(crate) fn windows_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    if !switch_allows_direct(std::env::var("DARNER_PAGE_BUFFERS").ok().as_deref()) {
+        return *ON.get_or_init(|| false);
+    }
+    // (Not remembered while there is no host to ask.)
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    *ON.get_or_init(|| {
+        let tier = tier(&host.device);
+        let (cards, card_ready) = (crate::shadow::cards(), host.card_ready());
+        let on = direct_capable(tier, cards, card_ready);
+        tracing::info!(tier, cards, card_ready, on, "page buffers: windows outside the card's memory take memory tile by tile, written straight in");
+        on
+    })
 }
 
 /// [`on`] in mode 4: mode 3 and hot pages on the card (`crate::hotpages`).
@@ -486,6 +543,10 @@ fn make_heap(device: &ID3D12Device, card: bool) -> Option<ID3D12Heap> {
 #[cfg(test)]
 pub(crate) static NO_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The tests: while set, no tile is taken from the PC's memory (as a PC that is full).
+#[cfg(test)]
+pub(crate) static NO_PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the card has room for one more heap of the pool: under
 /// [`card_most`], and with it the card's use stays under the line up to
 /// which copies of title buffers are made (`crate::shadow` `copy_line`).
@@ -548,6 +609,8 @@ fn take(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: bool) 
 /// [`take`], from where `place` says. With [`Where::CardOnly`] fewer than
 /// `count` tiles may come back (`None` only for none).
 fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: bool, place: Where) -> Option<Vec<Run>> {
+    // (Asked before the pool's lock: its first answer asks the host.)
+    let seen_by_cpu = place == Where::Direct || windows_direct();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let mut runs: Vec<Run> = Vec::new();
     let mut left = count;
@@ -568,10 +631,14 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
     };
     let fresh = |pool: &mut Vec<Option<Heap>>, card: bool| -> Option<usize> {
         let heap = make_heap(device, card)?;
-        // Mode 3: a heap in the PC's memory is seen by the CPU too (the windows written straight
-        // into their tiles take theirs only from such heaps).
-        let (placed, cpu) = match (!card && (three() || place == Where::Direct)).then(|| placed_over(device, &heap)).flatten() {
-            Some((placed, cpu)) => (Some(placed), cpu as usize),
+        // A heap in the PC's memory is seen by the CPU too (the windows written straight into
+        // their tiles take theirs only from such heaps).
+        let (placed, cpu) = match (!card && seen_by_cpu).then(|| placed_over(device, &heap)) {
+            Some(Some((placed, cpu))) => (Some(placed), cpu as usize),
+            Some(None) => {
+                NO_CPU_HEAP.store(true, Ordering::Relaxed);
+                (None, 0)
+            }
             None => (None, 0),
         };
         let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, cpu, _placed: placed };
@@ -594,6 +661,10 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         }
         #[cfg(test)]
         if NO_CARD.load(Ordering::Relaxed) && matches!(stage, 0 | 1 | 4) {
+            continue;
+        }
+        #[cfg(test)]
+        if NO_PC.load(Ordering::Relaxed) && matches!(stage, 2 | 3) {
             continue;
         }
         let allowed_stage = match place {
@@ -625,7 +696,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
                 while left > 0 {
                     let allowed = match stage {
                         1 => room(),
-                        3 => pc_tiles(),
+                        3 => pc_tiles() && !(place == Where::Direct && NO_CPU_HEAP.load(Ordering::Relaxed)),
                         _ => must,
                     };
                     if !allowed {
@@ -806,6 +877,9 @@ struct State {
     /// Mode 3: tiles given memory by [`Paged::write_direct`] whose mapping is not on the queue
     /// yet ([`Paged::take_pending`], [`Plan::direct`]).
     pending: Vec<u32>,
+    /// Tiles a write straight in found bytes for and no memory: tried again at the next take
+    /// ([`Paged::retry_starved`]).
+    starved: Vec<u32>,
     /// Mode 4, a buffer written straight into: per tile, its tile on the card ([`pack`]) while
     /// the tile is hot (shaders read it there; the CPU still writes the tile in the PC's memory,
     /// `at`/`cpu`, and what it writes is sent: `hot_dirty`), else [`NOWHERE`]. Empty for other
@@ -902,6 +976,11 @@ pub(crate) struct Paged {
     direct: std::sync::atomic::AtomicBool,
     /// Mode 3: held shared by writes straight into the tiles, alone by [`Paged::end_direct`].
     gate: std::sync::RwLock<()>,
+    /// Whether `State::starved` holds anything.
+    starving: std::sync::atomic::AtomicBool,
+    /// The buffer is leaving the direct way and its CPU's side is being filled
+    /// (`crate::shadow` `Shadow::end_direct`): others that declare a write wait for it.
+    pub(crate) leaving: std::sync::atomic::AtomicBool,
     /// Mode 4: tiles hot now (`State::hot`), and whether a take has something to do for them.
     hot_count: AtomicU32,
     hot_work: std::sync::atomic::AtomicBool,
@@ -955,6 +1034,7 @@ impl Paged {
                 at: vec![NOWHERE; tiles as usize],
                 cpu: Vec::new(),
                 pending: Vec::new(),
+                starved: Vec::new(),
                 hot: Vec::new(),
                 want_in: Vec::new(),
                 want_out: Vec::new(),
@@ -965,6 +1045,8 @@ impl Paged {
             class: class as usize,
             direct: std::sync::atomic::AtomicBool::new(false),
             gate: std::sync::RwLock::new(()),
+            starving: Default::default(),
+            leaving: Default::default(),
             hot_count: AtomicU32::new(0),
             hot_work: std::sync::atomic::AtomicBool::new(false),
             wrote: (0..n).map(|_| AtomicU32::new(0)).collect(),
@@ -1146,6 +1228,11 @@ impl Paged {
         (out, plan)
     }
 
+    /// The offsets of `tiles`.
+    pub(crate) fn spans(&self, tiles: &[u32]) -> Vec<(usize, usize)> {
+        tiles.iter().map(|&tile| self.span(tile)).collect()
+    }
+
     /// Mode 2: the title frees (or decommits) offsets `[from, to)` of the
     /// copy. Of the tiles wholly inside, those with memory that the card was
     /// never declared to write are returned as offsets: the caller makes the
@@ -1207,7 +1294,7 @@ impl Paged {
     /// and moved tiles' old memory goes back to the pool once the
     /// submissions in the air have finished. `false` if no memory could be
     /// had for fresh tiles (then those are not mapped: they read zeros and
-    /// drop writes).
+    /// drop writes, and the caller marks them changed again).
     pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, plan: &Plan) -> bool {
         if !plan.direct.is_empty() {
             self.map_direct(queue, buffer, &plan.direct);
@@ -1335,8 +1422,15 @@ impl Paged {
         let Some(runs) = take(device, tiles.len() as u32, &card_room, true) else {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::error!(tiles = tiles.len(), "page buffers: no memory for tiles of a title buffer's copy; shaders read zeros there");
+                tracing::error!(tiles = tiles.len(), "page buffers: no memory for tiles of a copy; they read zeros and drop writes until a later send finds some");
             }
+            // Not mapped after all: the next take that carries them gives them memory.
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for &tile in tiles {
+                clear_bit(&mut state.mapped, tile);
+                set_bit(&mut state.forced, tile);
+            }
+            self.given.fetch_sub(tiles.len() as u32, Ordering::Relaxed);
             return false;
         };
         let mut tiles: Vec<u32> = tiles.to_vec();
@@ -1477,8 +1571,12 @@ impl Paged {
                         None => {
                             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                             if !SAID.swap(true, Ordering::Relaxed) {
-                                tracing::error!(tiles = need.len(), "page buffers: no memory for tiles of a window written straight in; shaders read zeros there");
+                                tracing::error!(tiles = need.len(), "page buffers: no memory the CPU sees for tiles of a window; tried again at the next submission");
                             }
+                            state.starved.extend_from_slice(&need);
+                            state.starved.sort_unstable();
+                            state.starved.dedup();
+                            self.starving.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -1523,6 +1621,27 @@ impl Paged {
         }
         STATS[21].fetch_add(bytes, Ordering::Relaxed);
         Some(given)
+    }
+
+    /// Whether a write straight in found no memory for some tile since the last
+    /// [`Paged::retry_starved`].
+    pub(crate) fn starved(&self) -> bool {
+        self.starving.load(Ordering::Acquire)
+    }
+
+    /// Writes the tiles that found no memory again from title memory at `title`; those that
+    /// still find none are noted again ([`Paged::starved`]).
+    pub(crate) fn retry_starved(&self, device: &ID3D12Device, title: usize) {
+        let tiles = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.starving.store(false, Ordering::Release);
+            std::mem::take(&mut state.starved)
+        };
+        for tile in tiles {
+            let (a, b) = self.span(tile);
+            // (`None`: the buffer left the direct way; its whole send carries the tile.)
+            let _ = self.write_direct(device, a, b, title);
+        }
     }
 
     /// Mode 3: the tiles [`Paged::write_direct`] gave memory whose mapping is not on the queue
@@ -2017,12 +2136,12 @@ pub(crate) fn make(size: u64, class: Class) -> Option<ID3D12Resource> {
     Some(buffer)
 }
 
-/// Mode 3: the side for shaders of a window of `size` bytes that would otherwise be one buffer in
-/// the PC's memory: a reserved buffer whose tiles the CPU writes straight into
-/// ([`Paged::write_direct`]), if the switch is on, the size is from [`floor`] on, and a tile of a
-/// heap the CPU sees can be had now. Claimed as [`make`]'s are ([`claim`]).
+/// The side for shaders of a window of `size` bytes that would otherwise be one buffer in the
+/// PC's memory: a reserved buffer whose tiles the CPU writes straight into
+/// ([`Paged::write_direct`]), if [`windows_direct`], the size suits ([`direct_size`]), and a tile
+/// of a heap the CPU sees can be had now. Claimed as [`make`]'s are ([`claim`]).
 pub(crate) fn make_direct(size: u64) -> Option<ID3D12Resource> {
-    if !three() || size < floor() {
+    if !windows_direct() || !direct_size(size) {
         return None;
     }
     let host = crate::host::host()?;
@@ -2056,9 +2175,6 @@ pub(crate) fn make_direct_on(device: &ID3D12Device, size: u64) -> Option<(ID3D12
 
 /// What [`make`] made beside `buffer`, once: for the copy that holds it.
 pub(crate) fn claim(buffer: &ID3D12Resource) -> Option<Arc<Paged>> {
-    if !on() {
-        return None;
-    }
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let at = made.iter().position(|(raw, _)| *raw == buffer.as_raw() as usize)?;
     Some(made.swap_remove(at).1)
@@ -2112,9 +2228,9 @@ pub(crate) fn line() -> String {
             s[19] >> 20
         ));
     }
-    if mode() >= 3 {
+    if mode() >= 3 || windows_direct() {
         out.push_str(&format!(
-            "; mode 3: tiles given memory by refreshes written straight in {}, {} MB written straight in, {} tiles mapped for them, \
+            "; windows written straight in: tiles given memory by refreshes {}, {} MB written straight in, {} tiles mapped for them, \
              windows that left the direct way (a shader write) {}, title memory freed under tiles that keep their memory {} MB",
             s[20],
             s[21] >> 20,
@@ -2924,6 +3040,21 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         drop(kept);
         eprintln!("{}", line());
     }
+    /// Which windows are held tile by tile is the adapter's and the switch's say alone.
+    #[test]
+    fn windows_are_direct_by_switch_and_adapter() {
+        for value in [None, Some(""), Some("3"), Some(" 4 ")] {
+            assert!(switch_allows_direct(value), "{value:?}");
+        }
+        for value in [Some("0"), Some("1"), Some("2"), Some("off")] {
+            assert!(!switch_allows_direct(value), "{value:?}");
+        }
+        assert!(direct_capable(2, true, true) && direct_capable(4, true, true));
+        assert!(!direct_capable(1, true, true), "tiles without memory must read zeros");
+        assert!(!direct_capable(3, false, true) && !direct_capable(3, true, false), "no copies with two sides to become");
+        assert!(direct_size(floor()) && !direct_size(floor() - 1) && !direct_size(1 << 30));
+    }
+
     /// Mode 3's bookkeeping, on the CPU: bytes freed under tiles with memory are counted (they keep
     /// it), the tiles waiting for their mapping come out sorted, once, and a buffer leaves the
     /// direct way once.
