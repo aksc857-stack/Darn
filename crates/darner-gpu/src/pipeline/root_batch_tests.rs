@@ -38,10 +38,10 @@ fn pipeline(name: &str, producer: bool) -> This {
     let body = if producer {
         "result.Store3(0, uint3(1,1,1));"
     } else {
-        "uint old; result.InterlockedAdd(bias + offset, value + fixedValue, old);"
+        "uint old; result.InterlockedAdd(bias + offset, value + fixedValue + tableBytes, old);"
     };
     let source = format!(r#"
-cbuffer User : register(b0) {{ uint value; uint offset; uint bias; }};
+cbuffer User : register(b0) {{ uint value; uint offset; uint bias; uint tableBytes; }};
 cbuffer Index : register(b1, space4) {{ uint outputIndex; }};
 cbuffer Fixed : register(b3, space1) {{ uint fixedValue; }};
 [numthreads(1,1,1)] void main() {{
@@ -56,6 +56,7 @@ cbuffer Fixed : register(b3, space1) {{ uint fixedValue; }};
         UserData { index: 0, slot: 2, root: RootType::Constants, dword: 0 },
         UserData { index: 1, slot: 2, root: RootType::Constants, dword: 1 },
         UserData { index: 2, slot: 1, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+        UserData { index: 3, slot: 4, root: RootType::Table, dword: 0 },
     ] };
     let mut shader = super::tests::synthetic_shader("compute", darner_shader::HwStage::Cs, name, code,
         user, if producer { vec![] } else { vec![3] }, vec![], vec![], vec![], true);
@@ -97,6 +98,9 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     let list = host.new_list().unwrap();
     let mut state = crate::draw::State::default();
     state.set_heaps(&[heap]);
+    let table_base = crate::descriptor::heap(heap).handle(0).unwrap();
+    let table_step = (crate::descriptor::heap(heap).handle(1).unwrap() - table_base) as u32;
+    state.set_table(true,4,table_base);
     state.set_pipeline(consumer);
     // Prepare both output descriptors and both constant buffers first so
     // their initial refresh boundaries are outside the grouping experiment.
@@ -113,7 +117,8 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     state.synced();
     state.set_pipeline(consumer);
     state.set_view(true, 3, address(fixed[0]));
-    for (out, value, offset) in [(0,11,0), (0,22,4), (1,33,8)] {
+    for (row,(out, value, offset)) in [(0,11,0), (0,22,4), (1,33,8)].into_iter().enumerate() {
+        state.set_table(true,4,table_base + row as u64 * u64::from(table_step));
         state.set_view(true, 1, address(outputs[out]) + 4);
         state.set_constants(true, 2, &[value, offset], 0);
         assert!(state.execute_indirect(&list, (2,12,1), address(args), None));
@@ -129,6 +134,21 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     // SAFETY: the flush restored the last complete software pipeline/bindings.
     unsafe { list.list.Dispatch(1,1,1) };
     list.title_call();
+    let second_heap=view_heap();
+    let other_output=zero_buffer();
+    state.set_table(true,4,table_base);
+    state.set_view(true,1,address(outputs[0])+4);
+    state.set_constants(true,2,&[5,16],0);
+    for _ in 0..2 { assert!(state.execute_indirect(&list,(2,12,1),address(args),None)); }
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,2);
+    state.set_heaps(&[second_heap]);
+    state.set_table(true,4,crate::descriptor::heap(second_heap).handle(0).unwrap());
+    state.set_view(true,1,address(other_output)+4);
+    state.set_constants(true,2,&[8,16],0);
+    assert!(state.execute_indirect(&list,(2,12,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"heap changes must end the pending run");
+    state.set_heaps(&[heap]);
+    state.set_table(true,4,table_base);
     state.set_view(true, 1, address(outputs[0]) + 4);
     state.set_constants(true, 2, &[4,12], 0);
     assert!(state.execute_indirect(&list, (2,12,1), address(args), None));
@@ -143,8 +163,9 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     unsafe {
         let a = std::slice::from_raw_parts(address(outputs[0]) as *const u32, 64);
         let b = std::slice::from_raw_parts(address(outputs[1]) as *const u32, 64);
-        assert_eq!(&a[..6], &[0,21,32,0,118,0]);
-        assert_eq!(&b[..5], &[0,0,0,86,0]);
+        assert_eq!(&a[..6], &[0,21,32+table_step,0,118,30]);
+        assert_eq!(&b[..5], &[0,0,0,86+4*table_step,0]);
+        assert_eq!((address(other_output) as *const u32).add(5).read(),18);
         assert!(a[6..].iter().chain(&b[5..]).all(|&v| v == 0));
     }
     // Abandon a closed native recording with a pending held run. Reset must
@@ -152,6 +173,7 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     let abandoned = host.new_list().unwrap();
     let mut discarded = crate::draw::State::default();
     discarded.set_heaps(&[heap]);discarded.set_pipeline(consumer);
+    discarded.set_table(true,4,table_base);
     discarded.set_view(true,1,address(outputs[0])+4);
     discarded.set_view(true,3,address(fixed[0]));
     discarded.set_constants(true,2,&[77,0],0);
@@ -167,7 +189,7 @@ fn gpu_arguments_and_varying_roots_survive_grouping_and_followup_dispatch() {
     drop(discarded);drop(abandoned);
     drop(state);
     drop(list);
-    for r in [args, outputs[0], outputs[1], fixed[0], fixed[1], consumer, producer, heap] { release(r); }
+    for r in [args, outputs[0], outputs[1], fixed[0], fixed[1], consumer, producer, heap,second_heap,other_output] { release(r); }
 }
 
 #[test]
@@ -200,6 +222,7 @@ fn root_capacity_falls_back_to_an_ordinary_execution_without_losing_work() {
     let mut state = crate::draw::State::default();
     state.set_heaps(&[heap]);
     state.set_pipeline(p);
+    state.set_table(true,4,crate::descriptor::heap(heap).handle(0).unwrap());
     state.set_view(true, 1, address(out) + 4);
     state.set_view(true, 3, address(cb));
     state.set_constants(true, 2, &[7,0], 0);
@@ -320,6 +343,7 @@ fn grouped_graphics_restore_roots_for_following_native_draw() {
         (address(cf) as *mut u32).write(10);
     }
     state.set_pipeline(cp);state.set_view(true,1,address(co)+4);state.set_view(true,3,address(cf));
+    state.set_table(true,4,crate::descriptor::heap(heap).handle(0).unwrap());
     state.set_constants(true,2,&[7,0],0);
     assert!(state.execute_indirect(&list,(2,12,1),address(ca),None));
     state.set_pipeline(p);

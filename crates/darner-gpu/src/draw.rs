@@ -722,6 +722,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 pub(crate) struct State {
     root_capture: Option<crate::indirect::roots::Snapshot>,
     view_rebinds: u64,
+    table_rebinds: u64,
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
@@ -2272,6 +2273,7 @@ impl State {
         self.recording = 0;
         self.rebinds = [0; 2];
         self.view_rebinds = 0;
+        self.table_rebinds = 0;
         self.root_capture = None;
     }
 
@@ -2408,6 +2410,7 @@ impl State {
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         let changed = set(self.roots(compute), slot, Root::Table(handle));
+        self.table_rebinds += u64::from(changed);
         self.rebound(OTHERS, changed);
     }
 
@@ -7776,7 +7779,9 @@ impl State {
         job: crate::indirect::batch::RootJob, plan: std::sync::Arc<crate::indirect::roots::Plan>,
     ) -> Option<Result<bool, ()>> {
         use crate::indirect::{merge, roots};
-        let others = self.rebinds[1].wrapping_sub(self.view_rebinds);
+        // Title table pointers become user-data words too. Actual fixed root
+        // bindings still have to match the captured snapshot below.
+        let others = self.rebinds[1].wrapping_sub(self.view_rebinds).wrapping_sub(self.table_rebinds);
         let call = merge::Call { calls: list.title_calls(), rebinds: self.rebinds(), kind,
             pipeline: p.pso.as_raw() as usize, single: true, alone: false, clamped,
             epoch: list.epoch(), buffer: buffer.as_raw() as usize, at, step };
@@ -7789,6 +7794,13 @@ impl State {
         {
             let mut run = list.indirect_run();
             if !run.as_ref().is_some_and(|(r, h)| h.as_ref().is_some_and(|h| boundary(r, h))) {
+                if let Some((r, Some(h))) = run.as_ref()
+                    && let Some(s) = &h.roots
+                {
+                    let why = if s.other_rebinds != others { 6 }
+                        else if !r.settled || r.epoch != call.epoch { 7 } else { 8 };
+                    roots::COUNTS[why].fetch_add(1, Ordering::Relaxed);
+                }
                 list.record_held(&mut run);
             }
         }

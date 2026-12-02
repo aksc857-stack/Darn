@@ -212,12 +212,15 @@ pub(crate) unsafe fn set_native(list: &ID3D12GraphicsCommandList, compute: bool,
     }
 }
 
-pub(crate) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) fn resource_flush() { if on() { COUNTS[9].fetch_add(1, Relaxed); } }
 pub(crate) fn line(frames: f64) {
     if !on() { return; }
     let c = COUNTS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     tracing::info!("root indirect records per frame: {:.1} grouped executions for {:.1} records, {:.1} singles; {:.1} incomplete captures, {:.1} fixed-binding splits, {:.1} allocation fallbacks (DARNER_INDIRECT_ROOTS)",
         c[0], c[1], c[2], c[3], c[4], c[5]);
+    tracing::info!("root indirect boundaries per frame: {:.1} other-state changes, {:.1} unsettled epochs, {:.1} pipeline/argument boundaries, {:.1} resource-change flushes",
+        c[6], c[7], c[8], c[9]);
 }
 
 #[cfg(test)]

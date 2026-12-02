@@ -13296,7 +13296,10 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
-        self.flush_indirect();
+        if self.holding.load(Ordering::Relaxed) {
+            crate::indirect::roots::resource_flush();
+            self.flush_indirect();
+        }
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
