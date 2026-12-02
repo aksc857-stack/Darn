@@ -342,6 +342,21 @@ impl Library {
     }
 }
 
+/// Whether a pipeline of this kind is taken from the library when it is there
+/// (`DARNER_REPLAY_LIBRARY=compute` or `=graphics`: only that kind; the other is made
+/// each run). Loaded from a library, the cell frame ran 20% slower on an Arc A770
+/// than made (about 900 against 720 ms, 2026-12-02).
+#[cfg(feature = "diagnostics")]
+fn loads_kind(compute: bool) -> bool {
+    static ONLY: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| match std::env::var("DARNER_REPLAY_LIBRARY").ok().as_deref().map(str::trim) {
+        Some("compute") => Some(true),
+        Some("graphics") => Some(false),
+        _ => None,
+    });
+    only.is_none_or(|c| c == compute)
+}
+
 /// A pipeline made again (or, with a library, loaded from it).
 #[cfg(feature = "diagnostics")]
 pub(super) fn make(
@@ -440,7 +455,10 @@ pub(super) fn make(
     };
     let name: Vec<u16> = key.finalize().to_hex()[..32].encode_utf16().chain([0]).collect();
     let name = windows::core::PCWSTR(name.as_ptr());
-    if let Some(library) = library {
+    let compute = parts.iter().any(|p| matches!(p, Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0));
+    if let Some(library) = library
+        && loads_kind(compute)
+    {
         // SAFETY: as below; a name that lives through the call.
         let loaded: windows::core::Result<ID3D12PipelineState> = unsafe { library.library.LoadPipeline(name, &desc) };
         if let Ok(made) = loaded {
