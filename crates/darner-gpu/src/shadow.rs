@@ -1970,7 +1970,7 @@ fn card_late_windows() {
             // Ours and the table's: nothing took it since.
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
                 carded(&shadow);
-                map.insert(key, shadow);
+                insert_loose(&mut map, &LOOSE_MAX_SIZE, key, shadow);
                 moved.push(old);
             } else {
                 unused.push(shadow);
@@ -12256,14 +12256,18 @@ pub(crate) fn for_each_overlapping(address: u64, len: u64, mut f: impl FnMut(&Ar
     }
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        for (_, shadow) in map.range((address, 0)..(end, 0)) {
-            f(shadow);
-        }
-        for (&(start, bytes), shadow) in map.range(..(address, 0)).rev().take(32) {
-            if start.saturating_add(bytes) > address {
-                f(shadow);
-            }
-        }
+        loose_overlaps(&map, LOOSE_MAX_SIZE.load(Ordering::Relaxed), address, end, f);
+    }
+}
+
+/// Walk by address extent, not by a fixed number of preceding entries. A long
+/// covering window can lie behind arbitrarily many shorter neighbours; missing
+/// it also misses a barrier target or an owner that needs copy-back coherence.
+fn loose_overlaps<T>(map: &BTreeMap<(u64, u64), T>, max_size: u64, address: u64, end: u64, mut f: impl FnMut(&T)) {
+    for (_, shadow) in map.range((address, 0)..(end, 0)) { f(shadow); }
+    let lowest = address.saturating_sub(max_size);
+    for (&(start, bytes), shadow) in map.range((lowest, 0)..(address, 0)).rev() {
+        if start.saturating_add(bytes) > address { f(shadow); }
     }
 }
 
@@ -12939,6 +12943,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// High-water length, updated under LOOSE's write lock before every insertion
+/// and read under its read lock. Removal need not shrink it: a stale larger
+/// bound only visits extra entries, while a smaller bound would omit overlaps.
+static LOOSE_MAX_SIZE: AtomicU64 = AtomicU64::new(0);
+
+fn insert_loose<T>(map: &mut BTreeMap<(u64, u64), T>, max_size: &AtomicU64, key: (u64, u64), value: T) {
+    max_size.fetch_max(key.1, Ordering::Relaxed);
+    map.insert(key, value);
+}
+
 /// A window the pass over the heap brought up to date for slots that shaders
 /// pick by index (`draw.rs`, `heap_buffer_pass`) counts as asked for in this
 /// frame, as one a draw names does ([`loose`]'s note). The pass keeps the
@@ -13031,7 +13045,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let shadow = made_window(start, len)?;
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    insert_loose(&mut map, &LOOSE_MAX_SIZE, (start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -13228,7 +13242,7 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
         GROWN[0].fetch_add(1, Ordering::Relaxed);
     }
     note(&shadow);
-    map.insert((from, to - from), shadow.clone());
+    insert_loose(&mut map, &LOOSE_MAX_SIZE, (from, to - from), shadow.clone());
     Some(shadow)
 }
 
@@ -15200,7 +15214,48 @@ mod page_buffer_tests;
 
 #[cfg(test)]
 mod overlapping_tests {
-    use super::{for_each_overlapping, peek_overlapping};
+    use super::{for_each_overlapping, peek_overlapping, loose_overlaps, insert_loose};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn loose_overlap_walk_keeps_covering_windows_beyond_many_neighbours() {
+        let mut map = std::collections::BTreeMap::new();
+        let max_size = AtomicU64::new(0);
+        insert_loose(&mut map, &max_size, (0, 2 << 20), 0);
+        for i in 1..=128u64 { insert_loose(&mut map, &max_size, (i * 4096, 256), i); }
+        let mut found = Vec::new();
+        loose_overlaps(&map, max_size.load(Relaxed), 600 << 10, (600 << 10) + 64, |&id| found.push(id));
+        assert_eq!(found, [0], "small nonoverlapping neighbours must not hide the covering window");
+    }
+
+    #[test]
+    fn loose_overlap_walk_matches_all_ranges_after_replacement_and_removal() {
+        let mut map = std::collections::BTreeMap::new();
+        let max_size = AtomicU64::new(0);
+        for i in 0..256u64 {
+            let start = i * 257;
+            for len in [1, (i * 103) % 8192 + 1] {
+                insert_loose(&mut map, &max_size, (start, len), (start, len));
+            }
+        }
+        insert_loose(&mut map, &max_size, (0, 2 << 20), (0, 2 << 20));
+        insert_loose(&mut map, &max_size, (u64::MAX - 128, 256), (u64::MAX - 128, 256));
+        // Replacing an entry and removing the longest one must never make the
+        // retained high-water bound understate another window's reach.
+        insert_loose(&mut map, &max_size, (0, 2 << 20), (0, 2 << 20));
+        map.remove(&(0, 2 << 20));
+        assert_eq!(max_size.load(Relaxed), 2 << 20);
+        for (address, end) in (0..512u64).map(|i| (i * 139, i * 139 + 64))
+            .chain([(0, 1), (4096, 4097), (600 << 10, (600 << 10) + 64), (u64::MAX - 64, u64::MAX)])
+        {
+            let mut expected: Vec<_> = map.keys().copied()
+                .filter(|&(start, len)| start < end && start.saturating_add(len) > address).collect();
+            let mut actual = Vec::new();
+            loose_overlaps(&map, max_size.load(Relaxed), address, end, |&key| actual.push(key));
+            expected.sort_unstable(); actual.sort_unstable();
+            assert_eq!(actual, expected, "overlaps at {address:#x}..{end:#x}");
+        }
+    }
 
     /// No copy is named for an address no title buffer was taken at: the
     /// walk gives the same answer both ways, and calls nothing.
