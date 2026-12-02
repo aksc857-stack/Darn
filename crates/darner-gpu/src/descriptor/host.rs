@@ -18,6 +18,8 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 pub(super) mod viewstart;
+#[path = "metadata.rs"]
+mod metadata;
 
 /// The stride words occupy the start of the upload buffer. The aligned tail
 /// is bound as its own root SRV when a shader reads guest view addresses.
@@ -3620,7 +3622,9 @@ impl HostHeap {
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
-                let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, strides_wb(|| crate::host::scratch_wb(host)))?;
+                let (buffer, data, wb) = metadata::allocate(host, bytes)
+                    .map(|(buffer, data)| (buffer, data, false))
+                    .or_else(|| host.upload_buffer_maybe_wb(bytes, strides_wb(|| crate::host::scratch_wb(host))))?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
