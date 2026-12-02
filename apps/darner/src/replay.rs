@@ -499,6 +499,38 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     });
     println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    // (`DARNER_RETRANSLATE_MESH_CORNERS=<mesh>:<pixel>,...`: those pairs as a mesh pipeline
+    // on a host without native barycentrics makes them, with mesh corners
+    // (`darner_shader::emit::with_mesh_corner_barycentrics`), in place of their plain
+    // translations. A replay has no pairs of its own: it takes one file a shader, so a mesh
+    // shader of other pipelines too is given to them as linked to this pixel shader.)
+    let pairs = std::env::var("DARNER_RETRANSLATE_MESH_CORNERS").unwrap_or_default();
+    for pair in pairs.split(',').filter(|p| !p.trim().is_empty()) {
+        let Some((ms, ps)) = pair.trim().split_once(':') else {
+            println!("mesh corners: {pair}: not <mesh>:<pixel>");
+            continue;
+        };
+        let read = |hash: &str| std::fs::read(kept.join(format!("{hash}.cdxil")));
+        let (Ok(ms_bytes), Ok(ps_bytes)) = (read(ms), read(ps)) else {
+            println!("mesh corners: {pair}: a container not found");
+            continue;
+        };
+        let pixel = darner_shader::emit::with_program(ps, || {
+            darner_shader::emit::with_mesh_corner_barycentrics(|| darner_shader::emit::link_pixel(&ps_bytes))
+        });
+        let made = pixel.and_then(|pixel| {
+            let mesh = darner_shader::emit::with_program(ms, || darner_shader::emit::link_mesh_corners(&ms_bytes, &pixel.dxil))?;
+            Ok((mesh, pixel))
+        });
+        match made {
+            Ok((mesh, pixel)) => {
+                std::fs::write(into.join(format!("{ms}.dxil")), &mesh.dxil)?;
+                std::fs::write(into.join(format!("{ps}.dxil")), &pixel.dxil)?;
+                println!("mesh corners: {pair}");
+            }
+            Err(e) => println!("mesh corners: {pair}: {e}"),
+        }
+    }
     Ok(())
 }
 

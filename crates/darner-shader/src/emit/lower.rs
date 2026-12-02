@@ -517,6 +517,10 @@ struct Lower<'a> {
     vertex_inputs: HashMap<(usize, u8), usize>,
     /// Pixel inputs appended for barycentric basis vectors, keyed by DXIL mode.
     bary_inputs: HashMap<u8, usize>,
+    /// A mesh variant for a pixel program with mesh corners ([`corners`]), and why it cannot
+    /// be one.
+    corners: Option<corners::Corners>,
+    corner_refusal: Option<Why>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// The title's heap index and dedup key of each texture handle made from
     /// the heap, for [`Lower::mark_sampled`].
@@ -800,6 +804,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 // Instructions that read a lane mask (not EXEC implicitly, not a lane's
 // bit) as a number.
 mod analysis;
+mod corners;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
@@ -867,6 +872,9 @@ pub(crate) fn host_barycentrics_setting() -> u32 {
     if APPROXIMATE_HERE.get() {
         return 3;
     }
+    if CORNERS_HERE.get() {
+        return 4;
+    }
     #[cfg(test)]
     if let Some(setting) = TEST_BARYCENTRICS.get() {
         return setting;
@@ -877,6 +885,31 @@ pub(crate) fn host_barycentrics_setting() -> u32 {
 thread_local! {
     /// See [`with_approximate_barycentrics`].
     static APPROXIMATE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_corner_barycentrics`].
+    static CORNERS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this translation is a mesh pipeline's pixel program with exact barycentrics from
+/// its mesh program's corners ([`with_mesh_corner_barycentrics`]).
+fn host_barycentrics_mesh_corners() -> bool {
+    host_barycentrics_setting() == 4
+}
+
+/// `f` (a translation) for a pixel program a mesh pipeline pairs with on a host without native
+/// barycentrics, with exact ones, on this thread only. As in the geometry-stage fallback, a
+/// vertex's value of an input is a private flat input; the mesh program fills those as
+/// per-primitive outputs instead ([`super::mesh_link::link_mesh_corners`]). A barycentric
+/// itself is worked out here: the mesh program also gives the clip position's x, y and w as a
+/// vertex output, interpolated as the barycentric is, and per primitive the rows of the inverse
+/// of the matrix whose columns are the three corners' (x, y, w). The interpolated position is
+/// the corners weighted by the barycentrics, so row k times it is weight k, perspective-correct
+/// (or not, as the mode is) with no viewport. Where the program needs more inputs than the host
+/// has, [`super::translate`] falls back on approximate barycentrics as before.
+pub fn with_mesh_corner_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+    let was = CORNERS_HERE.replace(true);
+    let r = f();
+    CORNERS_HERE.set(was);
+    r
 }
 
 /// `f` (a translation) with the approximate barycentrics of
@@ -1910,6 +1943,7 @@ impl<'a> Lower<'a> {
             _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
+        let (mut corner_state, mut corner_refusal) = (None, None);
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1925,6 +1959,13 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            // (a mesh variant for a pixel program with mesh corners: their outputs and shared
+            // memory, before the prologue sizes the outputs)
+            let (threads, mesh) = (s.threads.expect("mesh")[0], s.mesh.expect("mesh"));
+            match corners::setup(&mut s, mesh, threads) {
+                Ok(c) => corner_state = c,
+                Err(why) => corner_refusal = Some(why),
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -2077,6 +2118,8 @@ impl<'a> Lower<'a> {
             group_blocks,
             pair_safe: true,
             flat: None,
+            corners: corner_state,
+            corner_refusal,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2857,6 +2900,9 @@ impl<'a> Lower<'a> {
             self.pixel_mask().map_err(|w| unsupported(0, w))?;
         }
         if let Some(mesh) = self.s.mesh {
+            if let Some(why) = self.corner_refusal {
+                return Err(unsupported(0, why));
+            }
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -3010,6 +3056,7 @@ impl<'a> Lower<'a> {
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
+        self.corner_end().map_err(|why| unsupported(0, why))?;
         super::mesh_link::apply(&mut self.s);
         Ok(Lowered {
             wave_size,
@@ -3405,6 +3452,12 @@ impl<'a> Lower<'a> {
         }
         if host_barycentrics_approximate() {
             return Val::I32(self.s.m.i32(0x3EAA_AAAB));
+        }
+        if host_barycentrics_mesh_corners() {
+            return match self.mesh_corner_weight(mode, index + 1) {
+                Ok(v) => Val::I32(v),
+                Err(why) => Val::Missing(why),
+            };
         }
         if !host_barycentrics_supported() {
             let id = if let Some(&id) = self.bary_inputs.get(&mode) {
@@ -12992,6 +13045,48 @@ impl<'a> Lower<'a> {
         (0..32).find(|&row| self.s.inputs.iter().all(|e| e.row != Some(row)))
     }
 
+    /// Weight `k` (1 or 2: of corner k) of interpolation mode `mode` with mesh corners
+    /// ([`with_mesh_corner_barycentrics`]): inverse row k of the corners dotted with the
+    /// interpolated clip position, as raw bits.
+    fn mesh_corner_weight(&mut self, mode: u8, k: u8) -> Result<V, Why> {
+        use super::container::{MESH_CLIP_SEMANTIC_INDEX, MESH_ROW_SEMANTIC_INDEX};
+        // (keys of `bary_inputs`: the mode for the clip position, 0x40 + k for a row; the
+        // plain fallback's basis inputs are not made in this setting)
+        let clip = match self.bary_inputs.get(&mode) {
+            Some(&id) => id,
+            None => {
+                let id = self.basis_input(MESH_CLIP_SEMANTIC_INDEX | u32::from(mode), mode)?;
+                self.bary_inputs.insert(mode, id);
+                id
+            }
+        };
+        let row = match self.bary_inputs.get(&(0x40 + k)) {
+            Some(&id) => id,
+            None => {
+                let id = self.basis_input(MESH_ROW_SEMANTIC_INDEX | u32::from(k), 1)?;
+                self.bary_inputs.insert(0x40 + k, id);
+                id
+            }
+        };
+        let e = self.s.entry;
+        let f32t = self.s.t.f32;
+        let mut acc = None;
+        for ch in 0..3 {
+            let (Val::I32(p), Val::I32(r)) = (self.load_any_input(clip, ch), self.load_any_input(row, ch)) else {
+                return Err("a mesh corner input");
+            };
+            let p = self.s.m.cast(e, Cast::Bitcast, p, f32t);
+            let r = self.s.m.cast(e, Cast::Bitcast, r, f32t);
+            let product = self.s.m.bin(e, Bin::Mul, r, p);
+            acc = Some(match acc {
+                Some(a) => self.s.m.bin(e, Bin::Add, a, product),
+                None => product,
+            });
+        }
+        let acc = acc.ok_or("a mesh corner weight")?;
+        Ok(self.s.m.cast(e, Cast::Bitcast, acc, self.s.t.i32))
+    }
+
     /// A private input carrying the barycentric weights of interpolation mode `interp`, in a
     /// free row ([`super::container::BARY_SEMANTIC_INDEX`]).
     fn basis_input(&mut self, index: u32, interp: u8) -> Result<usize, Why> {
@@ -14741,6 +14836,7 @@ impl<'a> Lower<'a> {
                         .iter()
                         .position(|o| {
                             row.is_some_and(|r| o.row == Some(u32::from(r)))
+                                && o.name != super::container::INTERNAL_SEMANTIC
                                 && ch >= o.col
                                 && ch < o.col + o.cols
                         })
@@ -14900,6 +14996,10 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+            // (a mesh program with corners keeps what they read)
+            if mesh && !primitive {
+                self.corner_store(id, col, args[3]);
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -14959,6 +15059,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.corner_indices([args[1], args[2], args[3]]);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -15083,7 +15184,8 @@ impl<'a> Lower<'a> {
                 // (a lane leaving takes its half's count of lanes in the program down)
                 let here = self.cur;
                 self.pair_leave(here);
-                Term::Ret
+                // (a mesh program with corners writes them where every lane has ended)
+                self.corner_exit().unwrap_or(Term::Ret)
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -15294,7 +15396,8 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.pair_leave(a);
-        self.s.m.terminate(a, Term::Ret);
+        let leave = self.corner_exit().unwrap_or(Term::Ret);
+        self.s.m.terminate(a, leave);
         self.abort = Some(a);
         a
     }

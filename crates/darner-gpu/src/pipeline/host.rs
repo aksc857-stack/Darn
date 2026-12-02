@@ -771,9 +771,42 @@ impl HostPipeline {
             let mesh_shader = &stages[0].0;
             let needs_link = mesh_shader.translated()?.mesh_requires_link;
             // The barycentric fallback's geometry stage cannot follow a mesh stage: such a pixel
-            // program is translated again for this pipeline with approximate barycentrics (a
-            // third each), so its draws are made, shaded wrong in detail, instead of refused.
-            let approximate_ps = if fallback_ps {
+            // program is translated again for this pipeline with mesh corners, exact barycentrics
+            // its mesh program gives (`darner_shader::emit::with_mesh_corner_barycentrics`), and
+            // the mesh program again to give them. Where either does not translate (or
+            // `DARNER_MESH_CORNERS=0`), with approximate barycentrics (a third each), so its
+            // draws are made, shaded wrong in detail, instead of refused.
+            let corners = if fallback_ps && crate::toggled!("DARNER_MESH_CORNERS") {
+                let pixel = &stages.get(1)?.0;
+                // (linked whether or not the mesh shader needs it: the corners' mesh shader is
+                // linked to it, so it declares only what that writes)
+                let made = crate::shader_cache::mesh_pixel_corners(&pixel.container, true, pixel.masked)
+                    .and_then(|ps| {
+                        // (its corner values are private inputs as the geometry stage's are;
+                        // the mesh link refuses a basis only that stage gives)
+                        let ms = crate::shader_cache::linked_shader(
+                            &mesh_shader.container,
+                            crate::shader_cache::MeshLink::Corners(&ps.dxil),
+                        )?;
+                        Ok((ms, ps))
+                    });
+                match made {
+                    Ok(pair) => {
+                        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            tracing::info!(?shaders, "mesh pipeline: barycentrics from the mesh program's corners");
+                        }
+                        Some(pair)
+                    }
+                    Err(error) => {
+                        tracing::info!(%error, ?shaders, "mesh pipeline: no mesh corners, approximate barycentrics instead");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let approximate_ps = if fallback_ps && corners.is_none() {
                 let pixel = &stages.get(1)?.0;
                 let made = crate::shader_cache::mesh_pixel_approximate(&pixel.container, needs_link, pixel.masked);
                 match made {
@@ -802,13 +835,17 @@ impl HostPipeline {
             let linked;
             let mut ms = code(0);
             let mut ps = code(1);
-            if let Some(shader) = &approximate_ps {
-                ps = D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: shader.dxil.as_ptr().cast(),
-                    BytecodeLength: shader.dxil.len(),
-                };
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            if let Some((corner_ms, corner_ps)) = &corners {
+                ms = bytecode(&corner_ms.dxil);
+                ps = bytecode(&corner_ps.dxil);
+            } else if let Some(shader) = &approximate_ps {
+                ps = bytecode(&shader.dxil);
             }
-            if needs_link {
+            if needs_link && corners.is_none() {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 let link = || -> Result<_, String> {
                     let pixel = match &approximate_ps {
@@ -835,10 +872,6 @@ impl HostPipeline {
                         tracing::warn!(%error, ?shaders, "mesh signature link failed: the pair as translated")
                     })
                     .ok();
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                };
                 if let Some((mesh, pixel)) = &linked {
                     ms = bytecode(&mesh.dxil);
                     if let Some(pixel) = pixel {

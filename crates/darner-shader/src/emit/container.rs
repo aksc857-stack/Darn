@@ -6,6 +6,12 @@
 pub(crate) const INTERNAL_SEMANTIC: &str = "DARNER_INTERNAL";
 pub(crate) const ATV_SEMANTIC_INDEX: u32 = 0x8100_0000;
 pub(crate) const BARY_SEMANTIC_INDEX: u32 = 0x8001_0000;
+/// Mesh corners ([`super::lower::with_mesh_corner_barycentrics`]): the clip position's x, y
+/// and w, interpolated in the mode of the low byte, a vertex output of the mesh program.
+pub(crate) const MESH_CLIP_SEMANTIC_INDEX: u32 = 0x8002_0000;
+/// Mesh corners: row `k` (1 or 2, the low byte) of the inverse of the triangle's corner
+/// matrix (columns: each corner's clip x, y and w), a per-primitive output of the mesh program.
+pub(crate) const MESH_ROW_SEMANTIC_INDEX: u32 = 0x8003_0000;
 
 /// The private semantic encodes the source row/start column, the vertex,
 /// and the source-relative column behind each compact output column.

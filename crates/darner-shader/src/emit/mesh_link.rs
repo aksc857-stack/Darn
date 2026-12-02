@@ -62,19 +62,26 @@ pub fn mesh_requires_link(dxil: &[u8]) -> Result<bool, ShaderError> {
     )
 }
 
+/// A pixel program's input signature with each element's read channels as its usage.
+fn pixel_inputs(pixel: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
+    let c = Container::parse(pixel)?;
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Ok(Vec::new());
+    };
+    let mut inputs = super::signature(part.data)?;
+    let base = u32_at(part.data, 4)? as usize;
+    for (i, input) in inputs.iter_mut().enumerate() {
+        input.usage = part.data[base + i * 32 + 25] >> input.col;
+    }
+    Ok(inputs)
+}
+
 /// Materialize the mesh variant for a specific translated pixel shader, or a depth-only draw.
 pub fn link_mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, ShaderError> {
-    let mut inputs = Vec::new();
-    if let Some(pixel) = pixel {
-        let c = Container::parse(pixel)?;
-        if let Some(part) = c.part(FourCC::ISG1) {
-            inputs = super::signature(part.data)?;
-            let base = u32_at(part.data, 4)? as usize;
-            for (i, input) in inputs.iter_mut().enumerate() {
-                input.usage = part.data[base + i * 32 + 25] >> input.col;
-            }
-        }
-    }
+    let inputs = match pixel {
+        Some(pixel) => pixel_inputs(pixel)?,
+        None => Vec::new(),
+    };
     let linked = scoped_translate(source, inputs)?;
     if mesh_requires_link(&linked.dxil)? {
         return Err(ShaderError::Unsupported {
@@ -85,10 +92,133 @@ pub fn link_mesh(source: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, Shad
     Ok(linked)
 }
 
+/// One per-primitive corner value a pixel program translated with mesh corners reads
+/// ([`super::with_mesh_corner_barycentrics`]): its private input, the pixel input it is a
+/// corner of (by semantic), the column of that input each of its columns carries, and
+/// the corner (0 the first index of the primitive, the provoking vertex).
+#[derive(Debug, Clone)]
+pub(super) struct Corner {
+    pub element: SigElement,
+    pub name: String,
+    pub index: u32,
+    pub channels: Vec<u8>,
+    pub vertex: u8,
+}
+
+/// What a pixel program translated with mesh corners needs of its mesh program: the clip
+/// position as a vertex output (one element per interpolation mode it is read in), and as
+/// per-primitive outputs the inverse rows of the corners and the corner values.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CornerPlan {
+    pub clip: Vec<SigElement>,
+    pub rows: Vec<SigElement>,
+    pub corners: Vec<Corner>,
+}
+
+impl CornerPlan {
+    /// The plan of a pixel program's inputs; empty if it reads no mesh corners.
+    pub(super) fn of(inputs: &[SigElement]) -> Result<Self, ShaderError> {
+        use container::{INTERNAL_SEMANTIC, MESH_CLIP_SEMANTIC_INDEX, MESH_ROW_SEMANTIC_INDEX};
+        let mut plan = Self::default();
+        for e in inputs.iter().filter(|e| e.name == INTERNAL_SEMANTIC && e.cols != 0) {
+            match e.index & 0xFFFF_0000 {
+                MESH_CLIP_SEMANTIC_INDEX => plan.clip.push(e.clone()),
+                MESH_ROW_SEMANTIC_INDEX => plan.rows.push(e.clone()),
+                container::BARY_SEMANTIC_INDEX => {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a pixel program with the geometry stage's barycentrics, not mesh corners",
+                    });
+                }
+                _ => {
+                    let Some((source, vertex, columns)) = container::corner_source(inputs, e) else {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a private pixel input mesh corners cannot give",
+                        });
+                    };
+                    plan.corners.push(Corner {
+                        element: e.clone(),
+                        name: source.name.clone(),
+                        index: source.index,
+                        channels: columns[..usize::from(e.cols)].to_vec(),
+                        vertex: vertex as u8,
+                    });
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.clip.is_empty() && self.rows.is_empty() && self.corners.is_empty()
+    }
+}
+
+/// The mesh variant for a pixel program translated with mesh corners
+/// ([`super::with_mesh_corner_barycentrics`]): linked to it as [`link_mesh`] links, and also
+/// writing what [`CornerPlan`] says it reads. Refused when the pixel program reads no corners
+/// or the mesh program cannot give them (its outputs or shared memory past the host's).
+pub fn link_mesh_corners(source: &[u8], pixel: &[u8]) -> Result<HostShader, ShaderError> {
+    let linked = with_corners(pixel, |inputs| scoped_translate(source, inputs))??;
+    if mesh_requires_link(&linked.dxil)? {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "live mesh outputs exceed the 32 KiB limit",
+        });
+    }
+    Ok(linked)
+}
+
+/// `f` (given the pixel program's inputs, to link to) with the corner plan of `pixel` on this
+/// thread.
+pub(super) fn with_corners<R>(pixel: &[u8], f: impl FnOnce(Vec<SigElement>) -> R) -> Result<R, ShaderError> {
+    let inputs = pixel_inputs(pixel)?;
+    let plan = CornerPlan::of(&inputs)?;
+    if plan.is_empty() {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a pixel program that reads no mesh corners" });
+    }
+    struct Restore(Option<CornerPlan>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CORNERS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CORNERS.replace(Some(plan)));
+    Ok(f(inputs))
+}
+
+/// [`with_corners`] with the pixel program's inputs as the link scope too (a test's mesh
+/// program, translated without a console container).
+#[cfg(test)]
+pub(super) fn with_corner_link<R>(pixel: &[u8], f: impl FnOnce() -> R) -> Result<R, ShaderError> {
+    with_corners(pixel, |inputs| with_link(inputs, f))
+}
+
+/// `f` (a test's translation, without a console container) linked to `inputs` as
+/// [`scoped_translate`] links: a pixel program, as [`link_pixel`], with none.
+#[cfg(test)]
+pub(super) fn with_link<R>(inputs: Vec<SigElement>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Vec<SigElement>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INPUTS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(INPUTS.replace(Some(inputs)));
+    f()
+}
+
+/// The corner plan of the mesh variant being translated on this thread ([`link_mesh_corners`]).
+pub(super) fn corner_plan() -> Option<CornerPlan> {
+    CORNERS.with_borrow(Clone::clone)
+}
+
 // Lowering may retry with a different control-flow form. Keep the requested
 // linkage across those attempts, restoring the caller's context on unwind.
 thread_local! {
     static INPUTS: std::cell::RefCell<Option<Vec<SigElement>>> = const { std::cell::RefCell::new(None) };
+    static CORNERS: std::cell::RefCell<Option<CornerPlan>> = const { std::cell::RefCell::new(None) };
 }
 fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
     struct Restore(Option<Vec<SigElement>>);
@@ -111,10 +241,20 @@ pub(super) fn apply(shader: &mut Shader) {
     INPUTS.with_borrow(|scope| {
         let Some(inputs) = scope else { return };
         if shader.pixel {
+            // (an input read only through its corners, with mesh corners, stays: the mesh
+            // program finds what to write as a corner by it)
+            let sources: Vec<(u32, u8)> = shader
+                .inputs
+                .iter()
+                .filter(|e| e.name == container::INTERNAL_SEMANTIC && e.index & 0xFFFE_0000 == container::ATV_SEMANTIC_INDEX)
+                .map(|e| ((e.index >> 12) & 31, ((e.index >> 10) & 3) as u8))
+                .collect();
             let mut map = Vec::with_capacity(shader.inputs.len());
             let mut next = 0;
             shader.inputs.retain_mut(|i| {
-                if i.kind == 0 {
+                let source = i.name != container::INTERNAL_SEMANTIC
+                    && i.row.is_some_and(|r| sources.contains(&(r, i.col)));
+                if i.kind == 0 && !source {
                     i.cols = i.cols.min((8 - i.usage.leading_zeros()) as u8);
                 }
                 let keep = i.cols != 0;
@@ -130,6 +270,9 @@ pub(super) fn apply(shader: &mut Shader) {
 }
 
 fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) {
+    // (with mesh corners the pixel program keeps an input it reads only through its corners,
+    // unread: the output stays as wide as that input is declared)
+    let corners = CORNERS.with_borrow(Option::is_some);
     let prune = |outputs: &mut Vec<SigElement>| {
         let mut map = Vec::with_capacity(outputs.len());
         let mut next = 0;
@@ -140,7 +283,7 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) {
                     .filter(|i| {
                         i.kind == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(&o.name)
                     })
-                    .map(|i| i.usage)
+                    .map(|i| if corners { (1u8 << i.cols) - 1 } else { i.usage })
                     .fold(0u8, |a, b| a | b);
                 o.cols = o.cols.min((8 - used.leading_zeros()) as u8);
                 o.usage &= ((1u16 << o.cols) - 1) as u8;

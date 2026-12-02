@@ -145,7 +145,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
-pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_approximate, set_host_barycentrics_unknown, set_host_intel, lds_wave_fence_on, with_approximate_barycentrics};
+pub use lower::{host_barycentrics_supported, set_host_barycentrics, set_host_barycentrics_approximate, set_host_barycentrics_unknown, set_host_intel, lds_wave_fence_on, with_approximate_barycentrics, with_mesh_corner_barycentrics};
 mod barycentric;
 pub use barycentric::{barycentric_gs, needs_barycentric_fallback};
 pub use rect::rect_list_gs;
@@ -706,7 +706,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 mod mesh_link;
-pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+pub use mesh_link::{link_mesh, link_mesh_corners, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -3903,7 +3903,7 @@ mod tests {
         )
         .ok();
         for prim in [
-            TRIANGLE,
+            1 << 10 | 2 << 20, // triangle (0, 1, 2)
             TRIANGLE | EDGE_FLAGS,
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
@@ -5435,6 +5435,162 @@ mod barycentric_tests {
         rows.dedup();
         assert_eq!(rows.len(), 2);
         validate(&ps);
+    }
+
+    /// A one-wave triangle mesh program as [`triangle_mesh`] (corners (-1, -1), (3, -1) and
+    /// (-1, 3)) that also exports `param0.x` = 4 x lane + 2 (corners 2, 6 and 10), TEXCOORD0
+    /// in output row 0 and the position in row 1.
+    fn corner_value_mesh() -> Result<HostShader, ShaderError> {
+        let [x, y] = [4f32.to_bits(), 2f32.to_bits()];
+        let words = [
+            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            0x3604_0281, // v_and_b32 v2, 1, v1
+            0x3606_0282, // v_and_b32 v3, 2, v1
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+            0x1008_04FF, // v_mul_f32 v4, 4.0, v2
+            x,
+            0x0608_08F3, // v_add_f32 v4, -1.0, v4
+            0x100A_06FF, // v_mul_f32 v5, 2.0, v3
+            y,
+            0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+            0x7E0C_02F0, // v_mov_b32 v6, 0.5
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0x7E10_0D01, // v_cvt_f32_u32 v8, v1
+            0x1010_10F6, // v_mul_f32 v8, 4.0, v8
+            0x0610_10F4, // v_add_f32 v8, 2.0, v8
+            0x7E12_02FF, // v_mov_b32 v9, prim
+            1 << 10 | 2 << 20, // triangle (0, 1, 2)
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xF800_0201, // exp param0 v8, off, off, off
+            0x0000_0008,
+            0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+            0x0706_0504,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.usage = 1;
+        let mut position = element("SV_Position", 3, 1);
+        position.usage = 0xF;
+        let osg1 = container::signature(&[texcoord, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// Mesh corners ([`with_mesh_corner_barycentrics`]): a mesh pipeline's pixel program on a
+    /// host without native barycentrics reads exact ones and each corner's value from its mesh
+    /// program. A computed-weight pair (P0 + 0.5 i P10 + j P20) over a full-screen triangle
+    /// gives the exact value at every pixel, where approximate barycentrics gave one value for
+    /// the whole triangle (the doors of the prison cell, 2026-12-02).
+    #[test]
+    fn mesh_corners_give_exact_barycentrics() {
+        // (linked, as a mesh pipeline's pixel program with mesh corners always is)
+        let ps = with_mesh_corner_barycentrics(|| {
+            mesh_link::with_link(Vec::new(), || pixel(&computed_weight_words(), PERSP_CENTER))
+        })
+        .unwrap();
+        // (the corner values are the geometry-stage fallback's private inputs; the basis is not)
+        assert!(needs_barycentric_fallback(&ps.dxil));
+        let (_, inputs) = parts(&ps);
+        let private = |base: u32| {
+            inputs
+                .iter()
+                .filter(|e| e.name == container::INTERNAL_SEMANTIC && e.index & 0xFFFF_0000 == base)
+                .count()
+        };
+        assert_eq!(private(container::MESH_CLIP_SEMANTIC_INDEX), 1, "{inputs:?}");
+        assert_eq!(private(container::MESH_ROW_SEMANTIC_INDEX), 2, "{inputs:?}");
+        assert_eq!(private(container::BARY_SEMANTIC_INDEX), 0, "{inputs:?}");
+        let corners = inputs.iter().filter(|e| container::corner_source(&inputs, e).is_some()).count();
+        assert_eq!(corners, 3, "{inputs:?}");
+        validate(&ps);
+        let ms = mesh_link::with_corner_link(&ps.dxil, corner_value_mesh).unwrap().unwrap();
+        validate(&ms);
+        let c = Container::parse(&ms.dxil).unwrap();
+        let prims = signature(c.part(FourCC::PSG1).unwrap().data).unwrap();
+        let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        // Every private input the pixel program reads is a mesh output in the same place.
+        for e in inputs.iter().filter(|e| e.name == container::INTERNAL_SEMANTIC) {
+            let found = prims.iter().chain(&outputs).find(|o| o.name == e.name && o.index == e.index);
+            let o = found.unwrap_or_else(|| panic!("{e:?} not written: {outputs:?} {prims:?}"));
+            assert_eq!((o.row, o.col), (e.row, e.col), "{e:?}");
+        }
+        #[cfg(windows)]
+        {
+            use super::host::{Draw, Host, Root};
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+            };
+            let _one = super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let Ok(host) = Host::new(warp) else {
+                    continue;
+                };
+                let Ok(root) = host.root_signature_for(&[
+                    (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                    (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                ]) else {
+                    continue;
+                };
+                let pso = match host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) {
+                    Ok(pso) => pso,
+                    Err(e) => {
+                        eprintln!("no mesh pipeline on {label}: {e}; skipped");
+                        continue;
+                    }
+                };
+                let texels = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (8, 8),
+                            mesh_groups: 1,
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                assert_eq!(texels.len(), 64);
+                for (n, texel) in texels.iter().enumerate() {
+                    let x = -1.0 + ((n % 8) as f32 + 0.5) / 4.0;
+                    let y = 1.0 - ((n / 8) as f32 + 0.5) / 4.0;
+                    let (i, j) = ((x + 1.0) / 4.0, (y + 1.0) / 4.0);
+                    let want = 2.0 + 0.5 * i * 4.0 + j * 8.0;
+                    assert!((texel[0] - want).abs() < 1e-4, "{label} pixel {n}: {texel:?}, want {want}");
+                }
+                eprintln!("{label}: mesh corners rendered");
+            }
+        }
     }
 
     /// Approximate barycentrics (a mesh pipeline's pixel program on a host without native
