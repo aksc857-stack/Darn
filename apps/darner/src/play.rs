@@ -153,6 +153,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("DARNER_PRELUDE_UPLOADS", "1"),
+    // Keep copied mips while still uploading untouched CPU-authored levels.
+    // Reproduced on WARP; strict and normal 4K checks 209/210 kept scenery intact.
+    ("DARNER_GPU_WRITTEN_MIPS", "1"),
     ("DARNER_SHOW_NEW_LATER", "1"),
     // Small textures at 4 KiB in blocks of their own with a discrete NVIDIA card: about
     // 2.4 GB less on the card at the bench, twice as many textures kept while driving.
