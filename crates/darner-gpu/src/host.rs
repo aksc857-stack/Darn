@@ -11618,13 +11618,7 @@ impl Host {
         let Showing { chain, tearing, frame, presenting, called } = s;
         // (The call's time is counted from here, not from its publishing.)
         let called = called.map(|_| std::time::Instant::now());
-        // SAFETY: our own live swap chain; nothing else calls it until this
-        // has returned (the next present waits for what is published).
-        let shown = unsafe { chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
-        // (Refused where it may tear: once more at the next refresh, and
-        // the presents after it too, as on the line's thread.)
-        // SAFETY: as above.
-        let retry = (shown.is_err() && tearing).then(|| unsafe { chain.Present(0, DXGI_PRESENT(0)) }.0);
+        let (shown, retry, tearing_refused) = present_chain(&chain, tearing, false, frame);
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
         crate::streamline::fsr::presented(&chain, frame);
@@ -11633,10 +11627,9 @@ impl Host {
         let Some(p) = presentation.presenter.as_mut() else {
             return;
         };
-        if retry.is_some() {
-            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+        if tearing_refused {
             p.presents_tearing = false;
-        } else if shown.is_err() && !p.present_refused {
+        } else if shown.is_err() && retry.is_none() && !p.present_refused {
             p.present_refused = true;
             tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
         }
@@ -18316,7 +18309,7 @@ mod present_aside {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain3};
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
     use windows::core::Interface;
 
     /// What the thread copies into the back buffer before it presents (`DARNER_PRESENT_QUEUE`).
@@ -18352,7 +18345,7 @@ mod present_aside {
     struct State {
         job: Option<Job>,
         busy: bool,
-        /// A present that may tear was refused: the rest of the run presents at the next refresh.
+        /// A present with allow-tearing was refused: later presents leave the flag clear.
         refused: bool,
     }
 
@@ -18626,7 +18619,10 @@ mod present_aside {
             THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
         });
         if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
-            present(&job, &mut Pace::default());
+            if present(&job, &mut Pace::default()) {
+                let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                s.get_or_insert_with(State::default).refused = true;
+            }
             return;
         }
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -18687,8 +18683,7 @@ mod present_aside {
         }
         let paced = pace.wait(&job.chain, job.scene);
         let called = began.map(|_| stamp());
-        // SAFETY: the swap chain's own call, by the one thread that uses it now.
-        let shown = unsafe { job.chain.Present(0, if job.tearing && !paced { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        let (shown, retry, tearing_refused) = super::present_chain(&job.chain, job.tearing, paced, job.frame);
         pace.presented();
         if let (Some(began), Some(called)) = (began, called) {
             let returned = stamp();
@@ -18706,13 +18701,7 @@ mod present_aside {
                 u64::from(statistics.PresentRefreshCount),
             ]);
         }
-        let mut refused = false;
-        if shown.is_err() && job.tearing {
-            tracing::warn!(code = %shown, frame = job.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
-            // SAFETY: as above.
-            let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
-            refused = true;
-        } else if shown.is_err() {
+        if shown.is_err() && retry.is_none() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(code = %shown, frame = job.frame, "a present was refused (logged once)"));
         }
@@ -18720,7 +18709,7 @@ mod present_aside {
             // SAFETY: the queue's own fence; the copy and the present are before it.
             let _ = unsafe { c.queue.Signal(&c.ran, c.at) };
         }
-        refused
+        tearing_refused
     }
 
     fn run() {
@@ -19044,27 +19033,20 @@ impl Presenter {
         let issued = Instant::now();
         // (The benchmark record times the host's Present call.)
         let call_began = crate::bench::get().map(|_| Instant::now());
-        let shown = match (self.own.as_mut(), own) {
+        let (shown, retry, tearing_refused) = match (self.own.as_mut(), own) {
             (Some(theirs), Some((queue, back))) => {
                 theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
-                windows::core::HRESULT(0)
+                (windows::core::HRESULT(0), None, false)
             }
             _ if present_aside::on() => {
                 present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
-                windows::core::HRESULT(0)
+                (windows::core::HRESULT(0), None, false)
             }
-            // SAFETY: our own live swap chain, under the presenter's lock.
-            _ => unsafe { self.swap_chain.Present(0, if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) },
+            _ => present_chain(&self.swap_chain, self.presents_tearing, false, frame),
         };
-        let mut retry = None;
-        if shown.is_err() && self.presents_tearing {
-            // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-            // were not shown. The rest of the run presents at the next refresh.
-            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+        if tearing_refused {
             self.presents_tearing = false;
-            // SAFETY: as above.
-            retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
-        } else if shown.is_err() && !self.present_refused {
+        } else if shown.is_err() && retry.is_none() && !self.present_refused {
             self.present_refused = true;
             tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
         }
@@ -19109,12 +19091,8 @@ impl Presenter {
     }
 }
 
-/// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
-/// next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`; `DARNER_TEARING=0`: not). Without it a
-/// window in front, which Windows then shows without its compositor ("independent flip"), had
-/// each frame wait for a refresh with two buffers: frame times rounded up to whole refreshes,
-/// about 2 fps fewer than the same window behind another (2026-11-28). On a G-SYNC or FreeSync
-/// screen nothing tears; on others a frame may.
+/// Whether to create the swap chain with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`.
+/// `DARNER_TEARING=0` also asks for the next refresh in [`present_chain`] (#80).
 fn tearing(factory: &IDXGIFactory2) -> bool {
     if std::env::var("DARNER_TEARING").is_ok_and(|v| v.trim() == "0") {
         return false;
@@ -19135,6 +19113,53 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 /// The swap chain's flags for [`tearing`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// Issues a present on the caller's swap chain and returns the initial HRESULT, the last
+/// retry HRESULT (if any), and whether the allow-tearing flag was refused.
+///
+/// With tearing off, interval 1 requests VSync; clearing the flag alone leaves interval 0
+/// (#80). A paced present already waited, and DLSS-G must report support before we ask.
+/// If the backend refuses interval 1, retry at interval 0 with no flags. Later presents
+/// leave VSync unrequested for the rest of the run, with the tearing flag still clear.
+fn present_chain(
+    chain: &IDXGISwapChain3,
+    tearing: bool,
+    paced: bool,
+    frame: u64,
+) -> (windows::core::HRESULT, Option<i32>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
+
+    static VSYNC_REFUSED: AtomicBool = AtomicBool::new(false);
+    let sync_interval = || u32::from(
+        !paced && !VSYNC_REFUSED.load(Relaxed) && crate::streamline::present_vsync_available(),
+    );
+    let tearing = tearing && !paced;
+    let mut interval = if tearing { 0 } else { sync_interval() };
+    let flags = if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+    // SAFETY: callers own this present, including retries; other threads wait for it to return.
+    let shown = unsafe { chain.Present(interval, flags) };
+    let tearing_refused = tearing && shown.is_err();
+    let mut retry = None;
+    let result = if tearing_refused {
+        // A white window on an RTX 5070 at 1440p (2026-11-28): presents with the flag were refused.
+        tracing::warn!(code = %shown, frame, "a present with allow-tearing was refused; retrying without the flag");
+        interval = sync_interval();
+        // SAFETY: same swap chain and caller as above.
+        let result = unsafe { chain.Present(interval, DXGI_PRESENT(0)) };
+        retry = Some(result.0);
+        result
+    } else {
+        shown
+    };
+    if interval == 1 && matches!(result, DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG | E_NOTIMPL) {
+        VSYNC_REFUSED.store(true, Relaxed);
+        tracing::warn!(code = %result, frame, "VSync was refused; retrying without sync for the rest of the run");
+        // SAFETY: same swap chain and caller as above.
+        retry = Some(unsafe { chain.Present(0, DXGI_PRESENT(0)) }.0);
+    }
+    (shown, retry, tearing_refused)
 }
 
 /// The frame rate, shown in the window's caption every second and logged

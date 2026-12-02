@@ -2874,11 +2874,11 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\n";
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_TEARING=0\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_TEARING=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
         assert!(migrated(&new).is_none());
@@ -2887,6 +2887,10 @@ mod tests {
         // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
         let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
         assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
+        let renamed = darner_core::renamed::new_names("VICTORY_TEARING=0\r\n");
+        let (kept, gone) = migrated(&renamed).unwrap();
+        assert!(gone.is_empty());
+        assert_eq!(kept, "DARNER_TEARING=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n");
         // Nothing to take out: only the version is added.
         let (plain, none) = migrated("DARNER_MENU_RES=1440\r\n").unwrap();
         assert_eq!((plain.as_str(), none.len()), ("DARNER_MENU_RES=1440\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", 0));
