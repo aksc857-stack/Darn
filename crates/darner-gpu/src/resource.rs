@@ -12,6 +12,10 @@ use std::ptr::NonNull;
 
 use darner_formats::texture;
 
+#[cfg(all(test, windows))]
+#[path = "resource/mip_write_tests.rs"]
+mod mip_write_tests;
+
 /// `DARNER_DEMOTE=1`: textures unused longest made small while the card is
 /// over its budget.
 #[cfg(windows)]
@@ -1985,6 +1989,7 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) gpu_written: crate::texture::writes::State,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -6870,11 +6875,13 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             texture,
+            gpu_written: crate::texture::writes::State::of(&desc),
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
@@ -6913,6 +6920,7 @@ impl HostTexture {
         });
         HostTexture {
             texture,
+            gpu_written: crate::texture::writes::State::of(&desc),
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
@@ -6938,9 +6946,11 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
         HostTexture {
             texture,
+            gpu_written: crate::texture::writes::State::of(&desc),
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,

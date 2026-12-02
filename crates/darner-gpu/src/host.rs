@@ -5553,6 +5553,7 @@ struct Deferred {
     /// Uploads other lists' texture passes recorded, claimed by this list's
     /// prelude ahead of its own (`crate::texture::hoist`): held as long.
     hoisted_uploads: Vec<crate::texture::PreludeUpload>,
+    texture_writes: Vec<crate::texture::writes::Pending>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -5689,6 +5690,7 @@ impl Deferred {
         self.uploads.trim();
         self.prelude_uploads.clear();
         self.hoisted_uploads.clear();
+        self.texture_writes.clear();
         self.upload_bytes = 0;
         self.kept.trim();
         self.bound.trim();
@@ -8709,6 +8711,7 @@ pub(crate) mod awake;
 mod bus;
 pub(crate) mod card_copy;
 mod gpu_constants;
+mod texture_writes;
 mod refresh_profile;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
@@ -12102,6 +12105,7 @@ impl Host {
             if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_wait) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
+            list.publish_texture_copies();
             card_wait |= list.card_written_any();
         }
         let async_preludes = if async_preludes_on() && !pending_preludes.is_empty() {
@@ -15120,7 +15124,7 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| {
+            .filter_map(|mut upload| {
                 let first = upload.finish_refresh();
                 if upload.was_hoisted() {
                     crate::texture::hoist::own_list(first.is_some());
@@ -15150,7 +15154,7 @@ impl HostList {
         let total = hoisted.len();
         let claimed: Vec<_> = hoisted
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|mut upload| upload.finish_refresh().map(|first| (upload, first)))
             .collect();
         crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
         let mut deferred = self.deferred();

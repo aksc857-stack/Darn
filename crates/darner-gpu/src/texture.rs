@@ -18,6 +18,7 @@
 pub(crate) mod ahead;
 pub(crate) mod claim;
 pub(crate) mod hoist;
+pub(crate) mod writes;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1147,7 +1148,11 @@ fn record_host_written_view(resource: usize, address: u64, bytes: u64) {
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = mark_host_written(resource as usize);
+    let new = writes::opaque(resource);
+    note_host_written(resource, new);
+}
+
+fn note_host_written(resource: This, new: bool) {
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -1166,7 +1171,7 @@ pub(crate) fn host_written(resource: This) {
 /// tracked in [`HOST_WRITTEN_PLACED`] instead so [`remapped`] clears its
 /// `HOST_WRITTEN` state when the title unmaps, remaps or frees that memory.
 pub(crate) fn host_written_view(resource: This) {
-    let new = mark_host_written(resource as usize);
+    let new = writes::opaque(resource);
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
@@ -1746,7 +1751,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
-        return;
+        let allowed = writes::on() && !BAKING.get()
+            && crate::resource::made_copy(resource).is_some_and(|copy| writes::can_upload(resource, &copy, first));
+        if !allowed { return; }
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
@@ -1764,6 +1771,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    // Movie planes retain the existing inline predicate path, rather than
+    // allowing a partial upload whose mask is decided only at submission.
+    if host_written && staging.movie_plane() { return; }
     UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
@@ -1856,7 +1866,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
         let hoisted = (hoist::on() && crate::descriptor::IN_TEXTURE_PASS.get())
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let upload = PreludeUpload { staging, copy, on_demand, resource: resource as usize, hoisted };
+        let upload = PreludeUpload { staging, copy, on_demand, resource: resource as usize, hoisted, skipped: Default::default() };
         if upload.hoisted.is_some() {
             hoist::push(upload.clone());
         }
@@ -1987,6 +1997,7 @@ pub(crate) struct PreludeUpload {
     /// Recorded by a texture pass and queued for the next submission
     /// ([`hoist`]): set once a submission claimed it through there.
     hoisted: Option<Arc<std::sync::atomic::AtomicBool>>,
+    skipped: writes::Mask,
 }
 
 /// Whether a host copy or resolve has written the title's texture `resource`.
@@ -2024,7 +2035,7 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         // The host wrote the texture (a bake's copy into it) after this list
         // was recorded, on another recording thread: its title memory holds
@@ -2033,7 +2044,16 @@ impl PreludeUpload {
         // uploads a host-written texture): a character's baked skin drawn as
         // coloured specks or a blue face for a whole scene, in about half the
         // runs (the diner's bartender).
-        if prelude_recheck() && is_host_written(self.resource) {
+        if writes::on() {
+            // Capture the preceding lists' ownership now. Prelude recording
+            // can be parallel; later lists must not change this upload's mask.
+            let mask = writes::snapshot(self.resource as This, &self.copy)?;
+            self.skipped = mask;
+            if mask.covers(self.staging.first - self.staging.level0, self.staging.footprints.len()) {
+                writes::note_upload(mask, self.staging.first - self.staging.level0, self.staging.footprints.len());
+                return None;
+            }
+        } else if prelude_recheck() && is_host_written(self.resource) {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -2055,6 +2075,7 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        if writes::on() { writes::note_upload(self.skipped, self.staging.first - self.staging.level0, self.staging.footprints.len()); }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -2088,6 +2109,7 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            if self.skipped.contains(self.staging.first - self.staging.level0 + i as u32) { continue; }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
