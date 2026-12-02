@@ -783,6 +783,20 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    register_view(at, len, section, offset, false);
+}
+
+/// As [`title_memory_view`], for a view kept in the runtime's books alone
+/// (`DARNER_SOFT_VIEWS`): the host has a non-writable placeholder at
+/// `[at, at + len)` so nothing can write through it until a fault calls
+/// [`crate::watch::title_memory_made_real`]. Existing guarded views of the
+/// same physical pages therefore stay clean and published instead of being
+/// unguarded on every soft mapping.
+pub fn title_memory_soft_view(at: usize, len: usize, section: usize, offset: u64) {
+    register_view(at, len, section, offset, true);
+}
+
+fn register_view(at: usize, len: usize, section: usize, offset: u64, soft: bool) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -811,10 +825,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     }
     #[cfg(feature = "diagnostics")]
     crate::backing::view_made(section);
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    if !soft {
+        // This view is writable from now on: a guard over the same bytes at
+        // another view must look at them again, and the pages are noted written
+        // there (`crate::watch`).
+        crate::watch::views_mapped(section, offset, len);
+    }
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):

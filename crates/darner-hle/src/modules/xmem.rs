@@ -4019,11 +4019,31 @@ fn use_soft_views() {
     });
 }
 
+/// Cache-line-padded shard for [`LAZY`] so concurrent GPU refresh workers
+/// reading soft views do not contend with streaming `map_lazy`/`unlazy`
+/// writers on unrelated 256 MiB address-space slices.
+const LAZY_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct LazyShard(RwLock<BTreeMap<usize, (usize, Slice)>>);
+
 /// The views in our books that are no host mapping yet: address, bytes and
-/// what they show. Written with [`PHYSICAL`] held (after it); read without
-/// it, so that the many questions and reads of the GPU side about title
-/// memory cost no wait behind a mapping call.
-static LAZY: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+/// what they show, sharded by `(addr >> LAZY_PIECE) & (LAZY_SHARDS - 1)`.
+/// Views crossing a 256 MiB boundary are indexed in each overlapped shard.
+/// Written with [`PHYSICAL`] held (after it); read without it, so that the
+/// many questions and reads of the GPU side about title memory cost no wait
+/// behind a mapping call.
+static LAZY: LazyLock<Box<[LazyShard]>> = LazyLock::new(|| {
+    (0..LAZY_SHARDS)
+        .map(|_| LazyShard(RwLock::new(BTreeMap::new())))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+});
+
+#[inline]
+fn lazy_shard(chunk: usize) -> &'static RwLock<BTreeMap<usize, (usize, Slice)>> {
+    &LAZY[chunk & (LAZY_SHARDS - 1)].0
+}
 
 /// How many views [`LAZY`] holds: none, and nothing is asked of it.
 static LAZY_N: AtomicUsize = AtomicUsize::new(0);
@@ -4159,8 +4179,13 @@ fn unlazy(at: usize) -> bool {
     if LAZY_N.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    let first = at >> LAZY_PIECE;
+    let gone = lazy_shard(first).write().unwrap_or_else(|e| e.into_inner()).remove(&at);
     if let Some((size, _)) = &gone {
+        let last = at.saturating_add((*size).max(1) - 1) >> LAZY_PIECE;
+        for chunk in (first + 1)..=last {
+            lazy_shard(chunk).write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+        }
         lazy_at(at, *size, false);
         LAZY_N.fetch_sub(1, Ordering::AcqRel);
     }
@@ -4197,16 +4222,34 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
     lazy_at(base, len, true);
-    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+    let first_chunk = base >> LAZY_PIECE;
+    let last_chunk = base.saturating_add(len.max(1) - 1) >> LAZY_PIECE;
+    let prev = lazy_shard(first_chunk)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base, (len, slice.clone()));
+    for chunk in (first_chunk + 1)..=last_chunk {
+        lazy_shard(chunk)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(base, (len, slice.clone()));
+    }
+    match prev {
         // (None was there: `unmap` took it out. Counted right all the same.)
-        Some((before, _)) => lazy_at(base, before, false),
+        Some((before, _)) => {
+            let prev_last = base.saturating_add(before.max(1) - 1) >> LAZY_PIECE;
+            for chunk in (last_chunk + 1)..=prev_last {
+                lazy_shard(chunk).write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+            }
+            lazy_at(base, before, false);
+        }
         None => {
             LAZY_N.fetch_add(1, Ordering::AcqRel);
         }
     }
     shown_mut().note(base, len, &slice);
     darner_gpu::title_memory_remapped(base, len);
-    darner_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    darner_gpu::title_memory_soft_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     darner_gpu::stream_retire::record_mapped(
         base,
         len,
@@ -4251,11 +4294,14 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     if !maybe_lazy(at, len) {
         return (false, len);
     }
+    let chunk = at >> LAZY_PIECE;
+    let chunk_end = (chunk + 1).checked_shl(LAZY_PIECE).unwrap_or(usize::MAX);
+    let in_chunk = chunk_end.saturating_sub(at).min(len);
     let found = {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let lazy = lazy_shard(chunk).read().unwrap_or_else(|e| e.into_inner());
         match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
             Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
-            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+            None => Err(lazy.range(at..).next().map_or(in_chunk, |(&next, _)| (next - at).min(in_chunk))),
         }
     };
     let (base, size, slice) = match found {
@@ -4387,14 +4433,29 @@ fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         return runs;
     }
     let end = at.saturating_add(len);
-    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-    let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at).map(|(&base, view)| (base, view.0));
-    let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(&base, view)| (base, view.0));
-    for (base, size) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), (base + size).min(end));
-        match runs.last_mut() {
-            Some((start, bytes)) if *start + *bytes == from => *bytes += to - from,
-            _ => runs.push((from, to - from)),
+    let first_chunk = at >> LAZY_PIECE;
+    let last_chunk = end.saturating_sub(1) >> LAZY_PIECE;
+    for chunk in first_chunk..=last_chunk {
+        if chunk < LAZY_AT.len() && LAZY_AT[chunk].load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let c_lo = at.max(chunk << LAZY_PIECE);
+        let c_hi = end.min((chunk + 1).checked_shl(LAZY_PIECE).unwrap_or(usize::MAX));
+        if c_lo >= c_hi {
+            continue;
+        }
+        let lazy = lazy_shard(chunk).read().unwrap_or_else(|e| e.into_inner());
+        let first = lazy.range(..=c_lo).next_back().filter(|(base, view)| **base + view.0 > c_lo).map(|(&base, view)| (base, view.0));
+        let rest = lazy.range(c_lo.saturating_add(1)..c_hi.max(c_lo.saturating_add(1))).map(|(&base, view)| (base, view.0));
+        for (base, size) in first.into_iter().chain(rest) {
+            let (from, to) = (base.max(c_lo), (base + size).min(c_hi));
+            if from >= to {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((start, bytes)) if *start + *bytes >= from => *bytes = (*bytes).max(to - *start),
+                _ => runs.push((from, to - from)),
+            }
         }
     }
     runs
@@ -4460,20 +4521,34 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
-        lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
-    };
-    {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        if lazy.is_empty() || overlapping(&lazy).is_empty() {
-            return false;
+    let first_chunk = at >> LAZY_PIECE;
+    let last_chunk = end.saturating_sub(1) >> LAZY_PIECE;
+    let overlapping = || -> Vec<usize> {
+        let mut bases = Vec::new();
+        for chunk in first_chunk..=last_chunk {
+            if chunk < LAZY_AT.len() && LAZY_AT[chunk].load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let lazy = lazy_shard(chunk).read().unwrap_or_else(|e| e.into_inner());
+            if lazy.is_empty() {
+                continue;
+            }
+            for (&base, _) in lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at) {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
+            }
         }
+        bases
+    };
+    if overlapping().is_empty() {
+        return false;
     }
     if HOLDING.get() {
         return false;
     }
     let physical = physical();
-    let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
+    let bases = overlapping();
     let mut all = !bases.is_empty();
     for base in bases {
         let Some((size, slice)) = physical.views.get(&base).cloned() else {
@@ -5813,7 +5888,7 @@ mod tests {
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (a, b, c, d) = (reserve(), reserve(), reserve(), reserve());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
-        let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
+        let lazy = |p: *mut c_void| lazy_shard((p as usize) >> LAZY_PIECE).read().unwrap().contains_key(&(p as usize));
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
             use darner_gpu::memcalls::sys::VirtualQuery;
@@ -5901,7 +5976,7 @@ mod tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
         let (pool, heap) = (reserve(), reserve());
-        let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
+        let lazy = |at: usize| lazy_shard(at >> LAZY_PIECE).read().unwrap().contains_key(&at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
             use darner_gpu::memcalls::sys::VirtualQuery;

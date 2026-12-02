@@ -17000,15 +17000,38 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
-        self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
+        self.refresh_front_spans_with(
+            &mut due,
+            |staging| staging.memory().1,
+            |staging| {
+                let (at, len) = staging.memory();
+                (len != 0).then_some((at, at.saturating_add(len)))
+            },
+            &|staging| staging.refresh(),
+        );
     }
 
     /// Executes the span-filtering and parallel refresh portion of
     /// [`Batch::refresh_front`] for `self.front_spans` and `due`.
+    #[cfg(test)]
     fn refresh_front_spans<T: Sync>(
         &mut self,
         due: &mut [T],
         due_bytes: impl Fn(&T) -> usize,
+        refresh_due: &(dyn Fn(&T) + Sync),
+    ) {
+        self.refresh_front_spans_with(due, due_bytes, |_| None, refresh_due);
+    }
+
+    /// Executes the span-filtering and parallel refresh portion of
+    /// [`Batch::refresh_front`] for `self.front_spans` and `due`, with
+    /// optional title-memory ranges for `due` so view-memory textures can be
+    /// pre-guarded together with dirty buffers before worker fan-out.
+    fn refresh_front_spans_with<T: Sync>(
+        &mut self,
+        due: &mut [T],
+        due_bytes: impl Fn(&T) -> usize,
+        due_range: impl Fn(&T) -> Option<(usize, usize)>,
         refresh_due: &(dyn Fn(&T) + Sync),
     ) {
         self.front_dirty.clear();
@@ -17085,6 +17108,11 @@ impl Batch {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
+        // Pause background async alias VirtualProtect while this submission
+        // runs `ask_ahead` and `wide_each_scoped`, so worker cores suffer zero
+        // TLB shootdown IPIs and zero Windows `AddressCreationLock` stalls
+        // against `GetWriteWatch`.
+        let _bg_pause = crate::watch::pause_async_guard();
         FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         let ahead = !kept && self.front_dirty.len() > 1;
@@ -17101,6 +17129,42 @@ impl Batch {
             }
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Pre-guard unpublished view-memory spans (`GUARDED` buffers, newly
+        // created view buffers, and view textures in `due`) in coalesced chunks
+        // and install `Journal::guard_ahead` before fanning out across `wide`
+        // threads, eliminating multi-thread guard lock-convoy stampedes and
+        // redundant `guard()` re-entries on resting/uncovered blocks.
+        let guard_ahead_active = if self.front_dirty.len() + due.len() > 1 {
+            self.ranges.clear();
+            self.ranges.extend(
+                self.front_dirty
+                    .iter()
+                    .filter(|&&(idx, from, _)| {
+                        let s = &self.spans[idx].0;
+                        s.is_guarded() || (s.is_unknown() && crate::watch::is_known_view_at(from))
+                    })
+                    .map(|&(_, from, to)| (from, to)),
+            );
+            for item in due.iter() {
+                if let Some((from, to)) = due_range(item)
+                    && crate::watch::is_known_view_at(from)
+                {
+                    self.ranges.push((from, to));
+                }
+            }
+            !self.ranges.is_empty() && crate::watch::guard_ahead(&self.ranges)
+        } else {
+            false
+        };
+        struct GuardAheadDrop(bool);
+        impl Drop for GuardAheadDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::watch::guard_ahead_done();
+                }
+            }
+        }
+        let _guard_ahead_drop = GuardAheadDrop(guard_ahead_active);
         lap = std::time::Instant::now();
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("DARNER_LARGE_TEXTURE_FIRST") {
             largest_first(due, due_bytes);
@@ -17131,6 +17195,8 @@ impl Batch {
             }
         });
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        drop(_guard_ahead_drop);
+        drop(_bg_pause);
         if ahead {
             crate::watch::ask_ahead_done();
         }

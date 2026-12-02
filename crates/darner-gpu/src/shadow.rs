@@ -8087,6 +8087,16 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the copy's memory is tracked by page guards (`GUARDED`).
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
+    /// Whether the copy's watch mode has not been probed yet (`0`).
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 0
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
