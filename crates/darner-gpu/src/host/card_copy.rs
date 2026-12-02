@@ -35,6 +35,14 @@
 //! and its prelude copy omitted. This includes previously cached tables and
 //! later-recorded writers. A software read/write/read regression on 2026-12-02
 //! read the first value twice without this restoration, with validation clean.
+//!
+//! The ring limit is not an allocation request. A 4K Balanced comparison on
+//! RTX 4080 (2026-12-02) copied about 60 KiB per frame but keeping a full 1 MiB
+//! for each participating list added about 930 MiB of local residency; frame
+//! time rose from 47.6 to 89.1 ms. Start at the 64 KiB allocation granularity
+//! and grow with actual use, up to the same limit. Copies run only at submit,
+//! so growth redirects the recording's existing volatile descriptors without
+//! copying old contents or omitting any of the accepted views.
 
 use super::*;
 use std::sync::atomic::AtomicU64;
@@ -89,6 +97,11 @@ fn most_copies() -> usize {
 fn ring_bytes() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| number("DARNER_TABLE_COPY_RING", 1 << 20).max(256))
+}
+
+fn capacity_for(required: u64, limit: u64) -> Option<u64> {
+    if required == 0 || required > limit { return None; }
+    Some(required.checked_next_power_of_two().unwrap_or(limit).max(64 << 10).min(limit))
 }
 
 /// Whether the tables of a stage running the shader `hash` are copied from.
@@ -154,6 +167,15 @@ fn gcd(a: u64, b: u64) -> u64 {
 /// earlier copy, ranges read in place because written, too big, or full;
 /// restored views, then copies and bytes retained for the prelude.
 static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static RING_COUNT: AtomicU64 = AtomicU64::new(0);
+static RING_CAPACITY: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn released_ring(capacity: u64) {
+    if capacity != 0 {
+        RING_COUNT.fetch_sub(1, Ordering::Relaxed);
+        RING_CAPACITY.fetch_sub(capacity, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn log(frames: f64) {
     if !on() {
@@ -164,7 +186,7 @@ pub(crate) fn log(frames: f64) {
         "small placed buffers of tables copied to the card ahead of their lists, per frame (DARNER_TABLE_COPY): {:.1} copies, \
          {:.1} KB; {:.1} viewed again from a copy; read in place: {:.1} written in the list, {:.1} over {} bytes, {:.1} past \
          the ring or the count; {:.1} table views restored after later writes; \
-         {:.1} copies {:.1} KB kept for the prelude",
+         {:.1} copies {:.1} KB kept for the prelude; {} retained rings with {:.1} MB of capacity",
         t[0],
         t[1] / 1024.0,
         t[2],
@@ -175,6 +197,8 @@ pub(crate) fn log(frames: f64) {
         t[6],
         t[7],
         t[8] / 1024.0,
+        RING_COUNT.load(Ordering::Relaxed),
+        RING_CAPACITY.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
     );
 }
 
@@ -206,46 +230,64 @@ impl HostList {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if self.deferred().card_ring.is_none() {
-            let ring = host()?.uav_buffer(ring_bytes())?;
-            name(&ring, || "small placed buffers of tables, on the card".into());
-            self.deferred().card_ring.get_or_insert(ring);
-        }
-        let mut deferred = self.deferred();
-        let end = address + len;
-        let written = deferred.card_written.touches(address, len)
-            || deferred.placed_written.iter().any(|(dst, to, _)| (*dst as u64) < end && address < *to as u64);
-        let seen = deferred.card_seen.get(&(shadow.id(), address, len)).copied();
-        let at = match take(len, align, written, seen, deferred.card_copies.len(), deferred.card_used, [most_bytes(), most_copies() as u64, ring_bytes()]) {
-            Take::Copy(at) => {
-                deferred.card_used = at + len;
-                deferred.card_copies.push((shadow.buffer.clone(), shadow.offset(address), at, len));
-                if !shadow.in_place() {
-                    deferred.card_copied.push(std::sync::Arc::clone(shadow));
+        loop {
+            let mut deferred = self.deferred();
+            let end = address + len;
+            let written = deferred.card_written.touches(address, len)
+                || deferred.placed_written.iter().any(|(dst, to, _)| (*dst as u64) < end && address < *to as u64);
+            let seen = deferred.card_seen.get(&(shadow.id(), address, len)).copied();
+            let at = match take(len, align, written, seen, deferred.card_copies.len(), deferred.card_used, [most_bytes(), most_copies() as u64, ring_bytes()]) {
+                Take::Copy(at) => {
+                    if at + len > deferred.card_capacity {
+                        let capacity = capacity_for(at + len, ring_bytes())?;
+                        drop(deferred);
+                        // Allocation/residency can wait: do not hold this list's
+                        // deferred-work lock across it. Recheck under the lock.
+                        let ring = host()?.uav_buffer(capacity)?;
+                        name(&ring, || "small placed buffers of tables, on the card".into());
+                        let mut deferred = self.deferred();
+                        if capacity > deferred.card_capacity {
+                            for view in deferred.card_views.iter().filter(|v| !v.restored) {
+                                if !view.view.restore(&ring, view.at) {
+                                    fail(format_args!("cannot grow a copied table's recording buffer"));
+                                }
+                            }
+                            deferred.card_ring = Some(ring);
+                            if deferred.card_capacity == 0 { RING_COUNT.fetch_add(1, Ordering::Relaxed); }
+                            RING_CAPACITY.fetch_add(capacity - deferred.card_capacity, Ordering::Relaxed);
+                            deferred.card_capacity = capacity;
+                        }
+                        continue;
+                    }
+                    deferred.card_used = at + len;
+                    deferred.card_copies.push((shadow.buffer.clone(), shadow.offset(address), at, len));
+                    if !shadow.in_place() {
+                        deferred.card_copied.push(std::sync::Arc::clone(shadow));
+                    }
+                    deferred.card_seen.insert((shadow.id(), address, len), at);
+                    STATS[0].fetch_add(1, Ordering::Relaxed);
+                    STATS[1].fetch_add(len, Ordering::Relaxed);
+                    at
                 }
-                deferred.card_seen.insert((shadow.id(), address, len), at);
-                STATS[0].fetch_add(1, Ordering::Relaxed);
-                STATS[1].fetch_add(len, Ordering::Relaxed);
-                at
-            }
-            Take::Seen(at) => {
-                STATS[2].fetch_add(1, Ordering::Relaxed);
-                at
-            }
-            Take::Written => {
-                STATS[3].fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-            Take::Big => {
-                STATS[4].fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-            Take::Full => {
-                STATS[5].fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-        };
-        Some((deferred.card_ring.clone()?, at))
+                Take::Seen(at) => {
+                    STATS[2].fetch_add(1, Ordering::Relaxed);
+                    at
+                }
+                Take::Written => {
+                    STATS[3].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Take::Big => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Take::Full => {
+                    STATS[5].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
+            return Some((deferred.card_ring.clone()?, at));
+        }
     }
 
     /// The prelude's copies: the ring and them.
@@ -285,11 +327,14 @@ impl HostList {
         self.deferred().card_views.push(ViewCopy { shadow, address, len, at, view, restored: false });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
     pub(crate) fn card_view_status(&self) -> (usize, usize, usize) {
         let deferred = self.deferred();
         (deferred.card_copies.len(), deferred.card_views.len(), deferred.card_views.iter().filter(|v| v.restored).count())
     }
+
+    #[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
+    pub(crate) fn card_ring_bytes(&self) -> u64 { self.deferred().card_capacity }
 
     /// Whether a host copy the prelude copies from (mode 2) was declared
     /// written on the card since: by a list recorded after this one, which
@@ -342,6 +387,18 @@ mod tests {
     use super::*;
 
     const CAPS: [u64; 3] = [4096, 4, 1024];
+
+    #[test]
+    fn rings_grow_with_use_without_reducing_the_limit() {
+        assert_eq!(capacity_for(16, 1 << 20), Some(64 << 10));
+        assert_eq!(capacity_for(64 << 10, 1 << 20), Some(64 << 10));
+        assert_eq!(capacity_for((64 << 10) + 1, 1 << 20), Some(128 << 10));
+        assert_eq!(capacity_for(90_000, 100_000), Some(100_000));
+        assert_eq!(capacity_for(256, 256), Some(256));
+        assert_eq!(capacity_for(1 << 20, 1 << 20), Some(1 << 20));
+        assert_eq!(capacity_for((1 << 20) + 1, 1 << 20), None);
+        assert_eq!(capacity_for(0, 1 << 20), None);
+    }
 
     #[test]
     fn copies_small_ranges_on_256() {

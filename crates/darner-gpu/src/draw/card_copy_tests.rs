@@ -9,34 +9,40 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 #[test]
 #[ignore = "own software process: WARP=1, DEBUG=1, ERROR_ABORT=1, TABLE_COPY=0 or2, CARD_BUFFERS=0 (DARNER_ prefix)"]
 fn a_cached_table_reads_a_shader_write_after_its_first_read() {
-    table_readbacks(true, false, false, false);
+    table_readbacks(true, false, false, false, false);
 }
 
 #[test]
 #[ignore = "same software-only configuration as the cached table write regression"]
 fn a_read_only_cached_table_keeps_its_gpu_snapshot() {
-    table_readbacks(false, false, false, false);
+    table_readbacks(false, false, false, false, false);
 }
 
 #[test]
 #[ignore = "same software-only configuration as the cached table write regression"]
 fn a_later_recorded_writer_submitted_first_precedes_the_snapshot() {
-    table_readbacks(true, true, false, false);
+    table_readbacks(true, true, false, false, false);
 }
 
 #[test]
 #[ignore = "same software-only configuration as the cached table write regression"]
 fn two_tables_sharing_a_snapshot_observe_a_later_write() {
-    table_readbacks(true, false, true, false);
+    table_readbacks(true, false, true, false, false);
 }
 
 #[test]
 #[ignore = "same software-only configuration as the cached table write regression"]
 fn a_restored_typed_view_keeps_its_format_and_nonzero_offset() {
-    table_readbacks(true, false, false, true);
+    table_readbacks(true, false, false, true, false);
 }
 
-fn table_readbacks(writes: bool, late_writer: bool, separate_tables: bool, typed: bool) {
+#[test]
+#[ignore = "same software-only configuration as the cached table write regression"]
+fn growing_the_ring_preserves_descriptors_already_recorded() {
+    table_readbacks(false, false, false, false, true);
+}
+
+fn table_readbacks(writes: bool, late_writer: bool, separate_tables: bool, typed: bool, grow: bool) {
     assert!(crate::switch::on("DARNER_D3D12_WARP")
         && crate::switch::on("DARNER_D3D12_DEBUG")
         && crate::switch::on("DARNER_D3D12_ERROR_ABORT"));
@@ -64,7 +70,7 @@ fn table_readbacks(writes: bool, late_writer: bool, separate_tables: bool, typed
         assert!(bounds.card_copy(&shadow, address - 1, 4, 4).is_none(), "copy starts before the source");
         assert_eq!(bounds.card_view_status(), (0, 0, 0));
     }
-    let heap_desc = [0u32, 4, 1, 1, 0, 0, 0, 0];
+    let heap_desc = [0u32, 64, 1, 1, 0, 0, 0, 0];
     let mut heap = std::ptr::null();
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(), heap_desc.as_ptr().cast(),
         &crate::object::IUNKNOWN, &mut heap), crate::object::S_OK);
@@ -103,6 +109,7 @@ cbuffer Args : register(b1) { uint offset; }
     let read = crate::host::compile(&code, s!("read_value"), s!("cs_5_1")).unwrap();
     let write = crate::host::compile(&code, s!("write_value"), s!("cs_5_1")).unwrap();
     let (output, result) = host.shared_buffer(256).unwrap();
+    let growth_source = grow.then(|| crate::resource::test_buffer(128 << 10));
     let initial = host.new_list().unwrap();
     let earlier = host.new_list().unwrap();
     let list = host.new_list().unwrap();
@@ -136,6 +143,7 @@ cbuffer Args : register(b1) { uint offset; }
         list.list.SetComputeRootUnorderedAccessView(2, shadow.gpu(address + 16));
         let first = state.tables(&list, &plan, true);
         let index = first.iter().find(|(slot, _)| *slot == 0).unwrap().1 / 32;
+        if mode == 2 { assert_eq!(list.card_ring_bytes(), 64 << 10, "small tables must not reserve the full 1 MiB limit"); }
         let second_index = if separate_tables {
             state.set_table(true, 0, table + 64);
             let other = state.tables(&list, &plan, true);
@@ -147,6 +155,27 @@ cbuffer Args : register(b1) { uint offset; }
         list.list.SetPipelineState(&reading);
         list.list.SetComputeRoot32BitConstant(3, 0, 0);
         list.list.Dispatch(1, 1, 1);
+        if let Some(extra) = growth_source {
+            let (bytes, _) = crate::resource::buffer_bytes(extra).unwrap();
+            bytes.write_bytes(0x5a, 128 << 10);
+            for i in 0..17 {
+                let base = bytes.add(i * 4096) as u64;
+                let mut large_desc = desc;
+                large_desc[4] = 0;
+                large_desc[6] = 1024;
+                large_desc[10] = base as u32;
+                large_desc[11] = (base >> 32) as u32;
+                let mut large_resource = resource;
+                large_resource[4] = 128 << 10;
+                let other = table + (i as u64 + 1) * 64;
+                crate::descriptor::create_placed_srv(std::ptr::null(), &large_resource, &large_desc, other);
+                crate::descriptor::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 256, 0], other + 32);
+                state.set_table(true, 0, other);
+                assert_eq!(state.tables(&list, &plan, true).len(), 1);
+            }
+            state.set_table(true, 0, table);
+            if mode == 2 { assert_eq!(list.card_ring_bytes(), 128 << 10, "the recording can grow past its initial capacity"); }
+        }
         let write_to = |target: &HostList| {
             shadow.gpu_writes(target, address + 16, 4);
             target.list.SetComputeRootSignature(&root);
@@ -170,8 +199,9 @@ cbuffer Args : register(b1) { uint offset; }
         list.close();
         if late_writer { write_to(&earlier); }
         earlier.close();
-        let view_count = 1 + usize::from(separate_tables);
-        assert_eq!(list.card_view_status(), if mode == 2 { (1, view_count, 0) } else { (0, 0, 0) });
+        let copy_count = 1 + if grow { 17 } else { 0 };
+        let view_count = copy_count + usize::from(separate_tables);
+        assert_eq!(list.card_view_status(), if mode == 2 { (copy_count, view_count, 0) } else { (0, 0, 0) });
         if mode == 2 {
             assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap), view_count as u32,
                 "snapshot records must retain the console heap after its owner releases it");
@@ -186,7 +216,7 @@ cbuffer Args : register(b1) { uint offset; }
         let mask = if typed { 0xffff } else { u32::MAX };
         assert_eq!(actual, [if late_writer { SECOND } else { FIRST }, if writes { SECOND } else { FIRST }].map(|v| v & mask),
             "cached table must observe shader writes in submission order");
-        assert_eq!(list.card_view_status(), if mode == 2 { (1, view_count, if writes { view_count } else { 0 }) } else { (0, 0, 0) });
+        assert_eq!(list.card_view_status(), if mode == 2 { (copy_count, view_count, if writes { view_count } else { 0 }) } else { (0, 0, 0) });
         for slot in [index, second_index] {
             assert_eq!(views.shows(slot, &shadow.buffer), Some(mode == 0 || writes),
                 "retained-resource metadata must describe the descriptor actually used");
@@ -194,5 +224,6 @@ cbuffer Args : register(b1) { uint offset; }
         drop(state);
         if mode == 0 { crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap); }
         crate::object::slot::<extern "system" fn(This) -> u32>(source, 0x10)(source);
+        if let Some(extra) = growth_source { crate::object::slot::<extern "system" fn(This) -> u32>(extra, 0x10)(extra); }
     }
 }

@@ -5623,6 +5623,7 @@ struct Deferred {
     /// from recording to recording, and the bytes of it this one took
     /// ([`card_copy`]).
     card_ring: Option<ID3D12Resource>,
+    card_capacity: u64,
     card_used: u64,
     /// The copies into it the prelude makes.
     card_copies: Vec<card_copy::CardCopy>,
@@ -5781,6 +5782,7 @@ impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Trim for std::collec
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        card_copy::released_ring(self.card_capacity);
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         let mut uavs = std::mem::take(&mut self.retired_uavs);
