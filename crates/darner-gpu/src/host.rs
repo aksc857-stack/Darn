@@ -8674,6 +8674,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     card_copy::log(frames);
     gpu_constants::log(frames);
+    refresh_profile::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -8705,6 +8706,7 @@ pub(crate) mod awake;
 mod bus;
 pub(crate) mod card_copy;
 mod gpu_constants;
+mod refresh_profile;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -16942,6 +16944,7 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
+        let mut profile = refresh_profile::Profile::new(self.refreshes.len());
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
@@ -16969,6 +16972,7 @@ impl Batch {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
         }
+        profile.mark(0);
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
         // With an asking kept for the whole submission, the parallel update
@@ -16984,6 +16988,7 @@ impl Batch {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        profile.mark(1);
         if self.refreshes.is_empty() {
             return;
         }
@@ -17010,6 +17015,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        profile.mark(1);
         let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -17037,7 +17043,7 @@ impl Batch {
                             noops += 1;
                             continue;
                         }
-                        Self::update(shadow, *from, *to);
+                        profile.update(|| Self::update(shadow, *from, *to));
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -17045,6 +17051,7 @@ impl Batch {
                 });
                 self.refreshes.clear();
             } else {
+                profile.unmeasured(self.refreshes.len());
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
@@ -17063,7 +17070,7 @@ impl Batch {
                     noops += 1;
                     continue;
                 }
-                Self::update(shadow, *from, *to);
+                profile.update(|| Self::update(shadow, *from, *to));
             }
             if noops > 0 {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -17071,9 +17078,10 @@ impl Batch {
             self.refreshes.clear();
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+                profile.update(|| Self::update(&shadow, from, to));
             }
         }
+        profile.mark(2);
         if many {
             AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

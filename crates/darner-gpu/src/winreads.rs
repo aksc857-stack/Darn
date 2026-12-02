@@ -331,6 +331,7 @@ struct Row {
     asked: u64,
     frames: u64,
     pages: u64,
+    written: bool,
 }
 
 /// The report ([`frame_end`], every [`EVERY`] frames): the period's counts, taken.
@@ -376,7 +377,7 @@ fn report(frame: u64) {
                 tiles.iter().filter(|&&t| t == 1).count()
             ),
         };
-        rows.push(Row { start, len, place, all, exact, asked: asked + asked_wide, frames: frames_read, pages: read_pages });
+        rows.push(Row { start, len, place, all, exact, asked: asked + asked_wide, frames: frames_read, pages: read_pages, written: shadow.card_written() });
     }
     let read_pc_pages = pc_pages.len() as u64;
     let covers = cover(&mut pc_pages, &[0.5, 0.8, 0.95]);
@@ -422,6 +423,15 @@ fn report(frame: u64) {
     }
     if crate::pagebuf::four() {
         crate::hotpages::report(frames, p[8], p[1], p[3]);
+    }
+    // GPU-local windows dominated every row of the mixed top20 in the RTX4080
+    // profile. Show the whole PC-backed windows separately. These remain view
+    // range estimates, not hardware traffic or a promise of read-only contents.
+    for row in rows.iter().filter(|r| r.place == "PC").take(20) {
+        tracing::info!(
+            "  PC window ranges: {:#x} {:.2} MB; {:.2} MB/frame (bounded {:.2}), {} pages; GPU-written ever {}",
+            row.start, mb(row.len), mb(row.all) / frames, mb(row.exact) / frames, row.pages, row.written,
+        );
     }
 }
 
