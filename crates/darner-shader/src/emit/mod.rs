@@ -466,7 +466,8 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `DARNER_SHADER_OPT`:
-/// - unset: every pass but `DOM_LOADS` (`511`); `1023` adds it.
+/// - unset: every pass but the load experiments `DOM_LOADS` and `LOOP_LOADS`
+///   (`511`); `2047` adds both.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -478,7 +479,8 @@ pub(crate) fn bvh_no_hit_for(
 ///   loop-invariant code motion, 256 adjacent and read-after-read redundant
 ///   barrier elimination, 512 matching raw SRV reads reused across dominated
 ///   blocks without writes on intervening paths (`959` adds it to the defaults;
-///   `1023` enables it and wide loads).
+///   `1023` enables it and wide loads), 1024 guaranteed loop-entry raw SRV reads
+///   moved before loops with no writes/barriers (`1471` adds it to defaults).
 ///
 /// Part of the translation: the shader cache keys on it (`darner-gpu`'s
 /// does).
@@ -2601,16 +2603,17 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 1023, "every pass including WIDE and DOM_LOADS");
-        assert_eq!(usual, 511, "every pass but DOM_LOADS, WIDE too");
+        assert_eq!(all, 2047, "every pass including WIDE and the optional load experiments");
+        assert_eq!(usual, 511, "every pass but the load experiments, WIDE too");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("447")), usual & !super::bitcode::opt::WIDE);
         assert_eq!(parse_shader_opt(Some("511")), usual);
-        assert_eq!(parse_shader_opt(Some("959")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("1023")), all);
+        assert_eq!(parse_shader_opt(Some("1023")), usual | super::bitcode::opt::DOM_LOADS);
+        assert_eq!(parse_shader_opt(Some("1535")), usual | super::bitcode::opt::LOOP_LOADS);
+        assert_eq!(parse_shader_opt(Some("2047")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

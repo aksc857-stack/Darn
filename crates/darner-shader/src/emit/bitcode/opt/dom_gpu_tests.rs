@@ -118,7 +118,7 @@ fn finish(mut s: Shader, stage: crate::HwStage, passes: u32) -> (HostShader, usi
     (shader, reads)
 }
 
-fn strict_host() -> (Host, ID3D12InfoQueue) {
+pub(super) fn strict_host() -> (Host, ID3D12InfoQueue) {
     assert!(std::env::var("DARNER_D3D12_DEBUG").is_ok_and(|v| v == "1"));
     let host = Host::new(true).expect("software host required");
     let info: ID3D12InfoQueue = host.device.cast().expect("strict debug layer required");

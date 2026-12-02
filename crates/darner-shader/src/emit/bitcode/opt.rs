@@ -37,6 +37,12 @@
 //! - [`LICM`]: pure, non-trapping loop-invariant instructions are hoisted out
 //!   of natural loops to their dominating preheader (splitting a conditional
 //!   entry edge lazily when needed).
+//! - [`LOOP_LOADS`]: also hoist invariant raw SRV reads which execute on every
+//!   loop entry, only when the entire loop has no writes, barriers, unknown
+//!   effects or volatile reads. A conditional entry is split, so a zero-trip
+//!   path still reads nothing. Guarded loads and UAVs stay put. Opt-in: the
+//!   December 2026 offline audit found repeated reads in two sampled compute
+//!   programs, but static call counts are not evidence of a frame-time gain.
 //! - [`BARRIERS`]: redundant `dx.op.barrier(mode)` calls within a block are
 //!   dropped when an earlier barrier covers all of their mode bits — either
 //!   immediately across pure ALU, or between consecutive non-escaping LDS
@@ -52,6 +58,10 @@ use std::collections::HashMap;
 #[cfg(all(test, windows))]
 #[path = "opt/dom_gpu_tests.rs"]
 mod dom_gpu_tests;
+
+#[cfg(test)]
+#[path = "opt/loop_load_tests.rs"]
+mod loop_load_tests;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -88,14 +98,17 @@ pub const LICM: u32 = 128;
 pub const BARRIERS: u32 = 256;
 /// Raw SRV load reuse across dominated blocks with no intervening writes.
 pub const DOM_LOADS: u32 = 512;
+/// Guaranteed loop-entry raw SRV reads in loops with unchanged memory.
+pub const LOOP_LOADS: u32 = 1024;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS | LOOP_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one, [`WIDE`] too
 /// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out),
-/// but not [`DOM_LOADS`], an experiment (`1023` asks for it as well).
-pub const DEFAULT: u32 = ALL & !DOM_LOADS;
+/// but not the load experiments [`DOM_LOADS`] and [`LOOP_LOADS`] (`1023` and
+/// `1535` ask for each as well, `2047` for both).
+pub const DEFAULT: u32 = ALL & !(DOM_LOADS | LOOP_LOADS);
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -477,7 +490,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS | LOOP_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
@@ -497,8 +510,8 @@ impl Module {
                     }
                     changed |= self.simplify_cfg();
                 }
-                if passes & LICM != 0 {
-                    changed |= self.licm();
+                if passes & (LICM | LOOP_LOADS) != 0 {
+                    changed |= self.licm(passes & LOOP_LOADS != 0);
                 }
                 if !changed {
                     break;
@@ -1732,7 +1745,8 @@ impl Module {
         entry
     }
 
-    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+    /// A raw SRV read, excluding UAV/coherent/ROV/structured annotations.
+    fn raw_srv_read(&self, i: u32) -> Option<(u32, &[V])> {
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") { return None; }
         let V::Inst(handle) = *args.get(1)? else { return None };
@@ -1740,10 +1754,13 @@ impl Module {
         if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" { return None; }
         let V::Const(props) = *a.get(2)? else { return None };
         let Const::Aggregate(words) = &self.consts[props as usize].1 else { return None };
-        // RawBuffer SRV only, no UAV/coherent/ROV flags. The entire call
-        // identity includes function, handle, offset, component mask and alignment.
         (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
-            .then(|| Key::BufferRead(region, *f, args.clone()))
+            .then_some((*f, args.as_slice()))
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        // Preserve the function, handle, offset, component mask and alignment.
+        self.raw_srv_read(i).map(|(f, args)| Key::BufferRead(region, f, args.to_vec()))
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`DOM_LOADS`] and [`BARRIERS`]: one walk
@@ -2610,7 +2627,7 @@ impl Module {
 
     /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
     /// natural loops (innermost first) to their dominating preheader.
-    fn licm(&mut self) -> bool {
+    fn licm(&mut self, loop_loads: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2726,6 +2743,16 @@ impl Module {
                 .copied()
                 .filter(|&b| loops[idx].in_loop[b])
                 .collect();
+            // A read may alias any resource write. Do not rely on distinct
+            // descriptors or pointer roots: two title views may share memory.
+            // Barriers, outputs, unknown calls and volatile polling also block
+            // this extension. No new read is speculated onto a guarded path.
+            let unchanged_memory = loop_loads && loop_blocks.iter().all(|&b| {
+                self.blocks[b].body.iter().all(|&i| {
+                    self.class(&effects, i) != Effect::Writes
+                        && !matches!(self.insts[i as usize].op, Op::VolatileLoad(_))
+                })
+            });
 
             loop {
                 let mut round_changed = false;
@@ -2741,7 +2768,9 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed)
+                        let read_can_move = unchanged_memory && guaranteed
+                            && self.raw_srv_read(i).is_some();
+                        if (self.can_hoist(&effects, i, guaranteed) || read_can_move)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
