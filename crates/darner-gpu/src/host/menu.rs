@@ -173,7 +173,7 @@ const PAGE: &str = "DARNER_MENU_PAGE";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" | VIGNETTE => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -397,6 +397,7 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
 /// Sharpening after DLSS (`crate::sharpen`) and which filter, live.
 const SHARPEN: &str = crate::sharpen::SWITCH;
 const SHARPENER: &str = crate::sharpen::SHARPENER;
+const VIGNETTE: &str = crate::view_fx::VIGNETTE_VAR;
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 /// A part of the stats panel: shown unless turned off.
@@ -501,6 +502,10 @@ const ITEMS: &[Item] = &[
     // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "SHARPEN AMOUNT", values: &[("0", "OFF"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "2.0 (MAX)")], live: true },
     Item { var: SHARPENER, label: "SHARPENER", values: &[("", "NIS"), ("cas", "CAS")], live: true },
+    // The title's own vignette (darkened picture edges): OFF packs every one with strength 0
+    // (view_fx, hle viewhook). Armed at the start only when the switch is set (any value);
+    // unset = no hook, and the row says NOT ARMED.
+    Item { var: VIGNETTE, label: "VIGNETTE", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "DARNER_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -889,6 +894,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "DARNER_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        VIGNETTE => [
+            "OFF REMOVES THE DARKENED PICTURE EDGES THE GAME DRAWS.",
+            "ON LEAVES THE GAME ALONE. LIVE. NOT ARMED: SAVE ON OR OFF",
+            "AND RESTART. NOT ACTIVE: NOT A GAME BUILD WE KNOW.",
+        ],
         SHARPEN => [
             "SHARPENS THE PICTURE DLSS MAKES, BEFORE THE INTERFACE IS",
             "DRAWN. HIGHER IS SHARPER. ONLY WITH DLSS ON. APPLIES LIVE",
@@ -1078,6 +1088,21 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+/// What a row whose switch works through a hook in the title's code says when the hook is not in
+/// (`crate::view_fx`): NOT ARMED (not installed at the start) or NOT ACTIVE (not a build we know).
+fn hook_note(var: &str) -> &'static str {
+    use crate::view_fx::{self, State};
+    let state = match var {
+        VIGNETTE => view_fx::vignette_state(),
+        _ => return "",
+    };
+    match state {
+        State::NotInstalled => "NOT ARMED",
+        State::Refused => "NOT ACTIVE",
+        State::Active => "",
+    }
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -1921,8 +1946,11 @@ impl Menu {
                         Some(pick) => format!("{} (ENTER)", shown_value(item, pick)),
                         None => shown_value(item, value),
                     };
+                    let hook = hook_note(item.var);
                     let mark = if item.var == PAGE {
                         ""
+                    } else if !hook.is_empty() {
+                        hook
                     } else if *value != self.started[row] { if live(item) { "*LIVE" } else { "*" } } else if live(item) { "LIVE" } else { "" };
                     Row::Setting { label: item.label, colour: value_colour(item.var, &shown), value: shown, mark }
                 } else {
@@ -2181,6 +2209,7 @@ impl Menu {
             "DARNER_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
+            VIGNETTE => crate::view_fx::set_vignette_off(crate::view_fx::asked_off(Some(value))),
             _ => {}
         }
     }

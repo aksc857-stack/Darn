@@ -836,6 +836,8 @@ pub fn run(
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
+    // SAFETY: as above. The vignette hook (DARNER_VIGNETTE=0 takes the vignette off, live from F1).
+    unsafe { darner_hle::viewhook::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
