@@ -1206,6 +1206,42 @@ fn game_device() -> Option<ID3D12Device> {
     Some(device)
 }
 
+/// Standard GPU-upload capability, without allocating a resource or submitting
+/// commands. Preserve query failure separately from a supported query returning
+/// false: an older runtime is not proof of the adapter's hardware capability.
+pub fn device_gpu_upload(device: &ID3D12Device) -> windows::core::Result<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: the runtime fills exactly this feature structure.
+    unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(), size_of_val(&options) as u32)?;
+    }
+    Ok(options.GPUUploadHeapSupported.as_bool())
+}
+
+/// The title's selected adapter and its GPU-upload support. This diagnostic
+/// creates only a device: no queue, heap, shader, window or Streamline context.
+/// Do not silently query a different adapter when the selected one fails.
+pub fn card_gpu_upload() -> Result<(String, bool), String> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    let (adapter, name) = game_adapter().ok_or("no adapter for the title")?;
+    // SAFETY: ordinary device creation and read-only adapter queries.
+    let device = unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+            .map_err(|e| format!("creating a query device on {name}: {e}"))?;
+        let device = device.ok_or("device creation returned no device")?;
+        let expected = adapter.GetDesc1().map_err(|e| e.to_string())?.AdapterLuid;
+        let actual = device.GetAdapterLuid();
+        if (actual.LowPart, actual.HighPart) != (expected.LowPart, expected.HighPart) {
+            return Err("query device does not match the selected adapter".into());
+        }
+        device
+    };
+    let supported = device_gpu_upload(&device).map_err(|e| format!("querying GPU upload on {name}: {e}"))?;
+    Ok((name, supported))
+}
+
 /// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`
 /// under Memory Management, one "path min max" a file, in MB), for the check
 /// before a start; `None` where either cannot be read.
@@ -4210,6 +4246,18 @@ mod tests {
     }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "owned capability-only process: DARNER_CAPABILITY_QUERY=1 and DARNER_CAPABILITY_ADAPTER naming the expected card"]
+    fn report_gpu_upload_capability_without_rendering() {
+        assert!(crate::switch::on("DARNER_CAPABILITY_QUERY"), "explicit capability query required");
+        let expected = std::env::var("DARNER_CAPABILITY_ADAPTER").expect("expected adapter name");
+        assert!(!expected.is_empty());
+        assert!(adapter_name().is_some_and(|name| name.contains(&expected)), "unexpected selected adapter");
+        let (name, supported) = card_gpu_upload().expect("GPU-upload capability query");
+        assert!(name.contains(&expected));
+        eprintln!("GPU upload capability: adapter={name}; supported={supported}; no commands submitted");
+    }
 
     #[test]
     fn submitted_inputs_keep_their_snapshot_until_released() {

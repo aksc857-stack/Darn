@@ -2788,6 +2788,7 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    gpu_constants: Mutex<gpu_constants::Arena>,
     /// Shared memory for root constant buffers (`fill_scratch`) that the card
     /// may fill too ([`card_steps`]), reused after a reset.
     shared_scratch: Mutex<Scratch>,
@@ -8672,6 +8673,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     card_copy::log(frames);
+    gpu_constants::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -8702,6 +8704,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 pub(crate) mod card_copy;
+mod gpu_constants;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -9261,6 +9264,7 @@ impl Host {
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                gpu_constants: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -13117,6 +13121,7 @@ impl HostList {
     /// Only with shared chunks ([`scratch_pool`]); `DARNER_SCRATCH_AT_LANDING=0`: at the
     /// reset, as before.
     pub(crate) fn release_scratch(&self) {
+        self.gpu_constants.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !scratch_pool() || !scratch_at_landing() {
             return;
         }
@@ -13187,6 +13192,7 @@ impl HostList {
         }
         self.recycle_read_backs();
         self.deferred().clear();
+        self.gpu_constants.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
@@ -14408,7 +14414,10 @@ impl HostList {
                 }
             }
         }
-        let (buffer, gpu, to) = self.scratch_held(len)?;
+        let local = if gpu_constants::on() {
+            host().and_then(|h| self.gpu_constants.lock().unwrap_or_else(|e| e.into_inner()).allocate(h, len))
+        } else { None };
+        let (buffer, gpu, to) = local.or_else(|| self.scratch_held(len))?;
         self.defer_constants(to, src, len as usize, slot);
         if cbv_once() {
             self.deferred().constants.insert(key, (buffer.clone(), gpu, to as usize, false));
@@ -14668,7 +14677,7 @@ impl HostList {
         [&self.scratch, &self.shared_scratch]
             .into_iter()
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).chunks.iter().map(|c| c.1).sum::<u64>())
-            .sum()
+            .sum::<u64>() + self.gpu_constants.lock().unwrap_or_else(|e| e.into_inner()).bytes()
     }
 
     /// The resource and host address of the list's indirect-work budget,
@@ -21178,18 +21187,7 @@ impl Host {
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
+            let supported = crate::streamline::device_gpu_upload(&self.device).unwrap_or(false);
             tracing::info!(supported, "card memory the CPU maps");
             if !supported {
                 // A quarter of players' logs (72 of 266 on 2026-12-03); the title's graphics
@@ -21225,6 +21223,14 @@ impl Host {
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_impl(size, written, false)
+    }
+
+    pub(crate) fn gpu_constants_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_impl(size, false, true)
+    }
+
+    fn mapped_card_buffer_impl(&self, size: u64, written: bool, cpu_write_only: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
         }
@@ -21261,7 +21267,7 @@ impl Host {
                     &heap,
                     buffer_not_resident(),
                     &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    if cpu_write_only { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON },
                     None,
                     &mut buffer,
                 )
@@ -21270,7 +21276,8 @@ impl Host {
                     buffer_resident(&self.device, b)?;
                     hot(&self.device, b);
                     buffer_mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    let reads = D3D12_RANGE { Begin: 0, End: 0 };
+                    b.Map(0, cpu_write_only.then_some(&reads), Some(&mut data))
                 })
         });
         match made {

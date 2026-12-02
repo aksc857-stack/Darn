@@ -514,6 +514,9 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Report GPU-upload heap support on the selected adapter without rendering.
+    #[cfg(windows)]
+    GpuUpload,
     #[command(about = i18n::text("cli.command.run"))]
     Run {
         exe: PathBuf,
@@ -909,6 +912,16 @@ fn main() -> Result<()> {
                 Some(false) => println!("no gpu upload heaps"),
                 None => {}
             }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::GpuUpload => {
+            let (card, supported) = darner_hle::streamline::card_gpu_upload().map_err(anyhow::Error::msg)?;
+            println!("card {card}");
+            if let Some(core) = darner_hle::streamline::d3d12_core_path() {
+                println!("runtime {}", core.display());
+            }
+            println!("gpu-upload {}", if supported { "supported" } else { "unsupported" });
             Ok(())
         }
         Command::Run {
