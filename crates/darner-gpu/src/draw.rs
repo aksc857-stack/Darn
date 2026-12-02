@@ -720,6 +720,8 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    root_capture: Option<crate::indirect::roots::Snapshot>,
+    view_rebinds: u64,
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
@@ -2269,6 +2271,8 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.view_rebinds = 0;
+        self.root_capture = None;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2409,7 +2413,39 @@ impl State {
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         let changed = set(self.roots(compute), slot, Root::View(address));
+        self.view_rebinds += u64::from(changed);
         self.rebound(OTHERS, changed);
+    }
+
+    /// Captures actual root arguments during a root-bearing indirect prepare.
+    /// Otherwise records the original D3D12 setter immediately.
+    /// Safety: the same live-list/resource contract as the native root setter.
+    unsafe fn record_root(&mut self, list: &HostList, compute: bool, param: u32, arg: crate::indirect::roots::Arg<'_>) {
+        use crate::indirect::roots::Arg;
+        use crate::root_args::Kind;
+        if let Some(capture) = self.root_capture.as_mut().filter(|c| c.compute() == compute) {
+            capture.set(param, &arg);
+            // (`DARNER_ROOT_ARG_SKIP`: the batch sets this argument itself, so
+            // what the host list holds afterwards is not known.)
+            if !compute {
+                self.root_args.clear();
+            }
+            return;
+        }
+        match arg {
+            // (`DARNER_ROOT_ARG_SKIP=1`: not when the list holds these very
+            // dwords there already.)
+            Arg::Words(values) => {
+                if compute || !crate::root_args::on() || self.root_args.constants(param, values) {
+                    // SAFETY: the caller's root binding contract.
+                    unsafe { crate::indirect::roots::set_native(&list.list, compute, param, &arg) };
+                }
+            }
+            Arg::Table(value) => self.root_arg(&list.list, compute, param, Kind::Table, value),
+            Arg::Cbv(value) => self.root_arg(&list.list, compute, param, Kind::Cbv, value),
+            Arg::Srv(value) => self.root_arg(&list.list, compute, param, Kind::Srv, value),
+            Arg::Uav(value) => self.root_arg(&list.list, compute, param, Kind::Uav, value),
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -2901,6 +2937,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if self.root_capture.is_none() { list.flush_indirect(); }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3059,10 +3096,19 @@ impl State {
     /// descriptors its tables hold.
     /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if self.root_capture.is_none() { list.flush_indirect(); }
         // Dispatches come here without `prepare_for`: the same check, so a
         // dispatch first in a new recording sets its root signature, heaps
         // and pipeline instead of trusting the last recording's.
         self.follow_host_list(list);
+        if let Some(capture) = self.root_capture.as_mut()
+            && !capture.plan.matches(p)
+        {
+            match p.indirect_roots.get(p, capture.plan.kind) {
+                Some(plan) => *capture = crate::indirect::roots::Snapshot::new(plan),
+                None => capture.invalidate(),
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
@@ -3275,14 +3321,13 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 // (`DARNER_ROOT_ARG_SKIP=1`: not when the list holds these
-                // very dwords there already.)
-                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
+                // very dwords there already; `record_root` asks.)
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else if !skip {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        self.record_root(list, true, param, crate::indirect::roots::Arg::Words(values));
+                    } else {
+                        self.record_root(list, false, param, crate::indirect::roots::Arg::Words(values));
                     }
                 }
             }
@@ -3293,7 +3338,15 @@ impl State {
                         // (The directory lives as long as the process and
                         // the list holds it.)
                         if let Some(m) = &memory {
-                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, m.directory);
+                            // SAFETY: an open list; the directory lives as
+                            // long as the process and the list holds it.
+                            unsafe {
+                                if compute {
+                                    self.record_root(list, true, param, crate::indirect::roots::Arg::Srv(m.directory));
+                                } else {
+                                    self.record_root(list, false, param, crate::indirect::roots::Arg::Srv(m.directory));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3301,9 +3354,15 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // (The table lives as long as the heap the list
-                            // holds.)
-                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    self.record_root(list, true, param, crate::indirect::roots::Arg::Srv(gpu));
+                                } else {
+                                    self.record_root(list, false, param, crate::indirect::roots::Arg::Srv(gpu));
+                                }
+                            },
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -3316,9 +3375,15 @@ impl State {
                             0
                         };
                         match self.heap_strides(list).map(|gpu| gpu + offset) {
-                            // (The table lives as long as the heap the list
-                            // holds.)
-                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    self.record_root(list, true, param, crate::indirect::roots::Arg::Srv(gpu));
+                                } else {
+                                    self.record_root(list, false, param, crate::indirect::roots::Arg::Srv(gpu));
+                                }
+                            },
                             None => {
                                 once!("a shader reads descriptor metadata without a view heap set");
                                 if slot == darner_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -3350,8 +3415,15 @@ impl State {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
                         }
-                        // (`tlas_gpu_va` keeps the host structure on the list.)
-                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                self.record_root(list, true, param, crate::indirect::roots::Arg::Srv(gpu));
+                            } else {
+                                self.record_root(list, false, param, crate::indirect::roots::Arg::Srv(gpu));
+                            }
+                        }
                         continue;
                     }
                     let tabled = srv && (indexed || crate::pipeline::host::bounded_root_srvs());
@@ -3382,9 +3454,15 @@ impl State {
                             None,
                         ));
                     }
-                    // (The address is in live memory.)
-                    let kind = if srv { crate::root_args::Kind::Srv } else { crate::root_args::Kind::Cbv };
-                    self.root_arg(l, compute, param, kind, gpu);
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe {
+                        match (compute, srv) {
+                            (false, false) => self.record_root(list, false, param, crate::indirect::roots::Arg::Cbv(gpu)),
+                            (false, true) => self.record_root(list, false, param, crate::indirect::roots::Arg::Srv(gpu)),
+                            (true, false) => self.record_root(list, true, param, crate::indirect::roots::Arg::Cbv(gpu)),
+                            (true, true) => self.record_root(list, true, param, crate::indirect::roots::Arg::Srv(gpu)),
+                        }
+                    }
                 }
             }
             for &RootViewBinding { slot, param, indexed, .. } in &stage.root_uavs {
@@ -3392,7 +3470,14 @@ impl State {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     // (The buffer lives as long as the process.)
                     if let Some(gpu) = crate::pairmiss::address() {
-                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                self.record_root(list, true, param, crate::indirect::roots::Arg::Uav(gpu));
+                            } else {
+                                self.record_root(list, false, param, crate::indirect::roots::Arg::Uav(gpu));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3401,7 +3486,7 @@ impl State {
                         // SAFETY: an open list; the buffer lives for the process.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                                self.record_root(list, true, param, crate::indirect::roots::Arg::Uav(gpu));
                             }
                         }
                     }
@@ -3412,7 +3497,15 @@ impl State {
                     // (The buffer lives as long as the process and the list
                     // holds it.)
                     if let Some(m) = &memory {
-                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, m.faults);
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                self.record_root(list, true, param, crate::indirect::roots::Arg::Uav(m.faults));
+                            } else {
+                                self.record_root(list, false, param, crate::indirect::roots::Arg::Uav(m.faults));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3420,7 +3513,15 @@ impl State {
                     // Ours: where shaders mark the texture slots they read.
                     // (The buffer lives as long as the process.)
                     if let Some(gpu) = crate::sampled::gpu() {
-                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                self.record_root(list, true, param, crate::indirect::roots::Arg::Uav(gpu));
+                            } else {
+                                self.record_root(list, false, param, crate::indirect::roots::Arg::Uav(gpu));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3527,8 +3628,14 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // (The address is in a live buffer.)
-            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Uav, gpu);
+            // SAFETY: an open list; the address is in a live buffer.
+            unsafe {
+                if compute {
+                    self.record_root(list, true, param, crate::indirect::roots::Arg::Uav(gpu));
+                } else {
+                    self.record_root(list, false, param, crate::indirect::roots::Arg::Uav(gpu));
+                }
+            }
             return true;
         }
         let heap = match self.heaps[0] {
@@ -3576,21 +3683,16 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        if indexed {
-            // SAFETY: an open list; the slot is in the bound view heap. The
-            // pipeline selects a one-word root parameter for indexed views
-            // (never a table parameter, so the root argument cache keeps none).
-            unsafe {
-                if compute {
-                    list.list.SetComputeRoot32BitConstant(param, index, 0);
-                } else {
-                    list.list.SetGraphicsRoot32BitConstant(param, index, 0);
-                }
-            }
+        // SAFETY: an open list; the slot is in the bound view heap. The
+        // pipeline selects a one-word root parameter for indexed views
+        // (`record_root` sets tables through the root argument cache).
+        let words = [index];
+        let arg = if indexed {
+            crate::indirect::roots::Arg::Words(&words)
         } else {
-            // (The slot is in the bound view heap.)
-            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
-        }
+            crate::indirect::roots::Arg::Table(handle.ptr)
+        };
+        unsafe { self.record_root(list, compute, param, arg) };
         true
     }
 
@@ -3675,21 +3777,16 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        if indexed {
-            // SAFETY: an open list; the slot is in the bound view heap. The
-            // pipeline selects a one-word root parameter for indexed views
-            // (never a table parameter, so the root argument cache keeps none).
-            unsafe {
-                if compute {
-                    list.list.SetComputeRoot32BitConstant(param, index, 0);
-                } else {
-                    list.list.SetGraphicsRoot32BitConstant(param, index, 0);
-                }
-            }
+        // SAFETY: an open list; the slot is in the bound view heap. The
+        // pipeline selects a one-word root parameter for indexed views
+        // (`record_root` sets tables through the root argument cache).
+        let words = [index];
+        let arg = if indexed {
+            crate::indirect::roots::Arg::Words(&words)
         } else {
-            // (The slot is in the bound view heap.)
-            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
-        }
+            crate::indirect::roots::Arg::Table(handle.ptr)
+        };
+        unsafe { self.record_root(list, compute, param, arg) };
         true
     }
 
@@ -7618,7 +7715,8 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         (arguments, len): (u64, u64),
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        roots: Option<u32>,
+    ) -> Option<(ID3D12Resource, u64, u32, bool, Option<crate::indirect::batch::RootJob>)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -7641,24 +7739,97 @@ impl State {
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
         }
         let (id, offset) = (args.id(), args.offset(arguments));
+        let place = |table: &mut crate::indirect::batch::Table| {
+            if table.has_roots() != roots.is_some() { return None; }
+            match roots {
+                Some(n) => table.reserve_roots(id, offset, kind, n).map(|(at, job)| (at, crate::indirect::batch::ROOT_SLOT, Some(job))),
+                None => table.place(id, offset, kind).map(|at| (at, SLOT, None)),
+            }
+        };
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some((at, step, job)) = place(&mut b.table)
         {
-            return Some((b.scratch.clone(), at, SLOT, false));
+            return Some((b.scratch.clone(), at, step, false, job));
         }
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
         let wait = self.wait_needed(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait, roots.is_some())?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let (at, step, job) = place(&mut table)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
         if batches() >= 2 {
             list.batch_opened();
         }
-        Some((scratch, at, SLOT, true))
+        Some((scratch, at, step, true, job))
+    }
+
+    /// Root-bearing records share the existing GPU clamp, but prepare each
+    /// draw so all descriptors/refreshes are retained. Root setters are captured
+    /// until the held execution; any resource work flushes it before proceeding.
+    #[allow(clippy::too_many_arguments)]
+    fn root_indirect(
+        &mut self, list: &HostList, p: &HostPipeline, kind: u32,
+        buffer: &ID3D12Resource, at: u64, step: u32, clamped: bool,
+        job: crate::indirect::batch::RootJob, plan: std::sync::Arc<crate::indirect::roots::Plan>,
+    ) -> Option<Result<bool, ()>> {
+        use crate::indirect::{merge, roots};
+        let others = self.rebinds[1].wrapping_sub(self.view_rebinds);
+        let call = merge::Call { calls: list.title_calls(), rebinds: self.rebinds(), kind,
+            pipeline: p.pso.as_raw() as usize, single: true, alone: false, clamped,
+            epoch: list.epoch(), buffer: buffer.as_raw() as usize, at, step };
+        let boundary = |run: &merge::Run, held: &merge::Held| {
+            held.roots.as_ref().is_some_and(|s| s.other_rebinds == others)
+                && run.calls == call.calls && run.kind == kind && run.pipeline == call.pipeline
+                && run.single && !run.alone && !clamped && run.settled && run.epoch == call.epoch
+                && run.buffer == call.buffer && run.step == step && run.next() == at
+        };
+        {
+            let mut run = list.indirect_run();
+            if !run.as_ref().is_some_and(|(r, h)| h.as_ref().is_some_and(|h| boundary(r, h))) {
+                list.record_held(&mut run);
+            }
+        }
+        self.root_capture = Some(roots::Snapshot::new(plan));
+        let ran = match kind {
+            0 | 1 => self.prepare(list, kind == 1),
+            10 => self.prepare_for(list, false, true),
+            2 => self.bind(list, p, true),
+            _ => false,
+        };
+        let captured = self.root_capture.take();
+        if !ran { list.flush_indirect(); return Some(Err(())); }
+        let Some(mut capture) = captured.filter(|s| s.fill(job)) else {
+            roots::COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            list.flush_indirect();
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.quiet = false;
+            return None; // normal binding and one indirect execution below
+        };
+        capture.other_rebinds = others;
+        let epoch = list.epoch();
+        let mut run = list.indirect_run();
+        if let Some((r, Some(held))) = run.as_mut()
+            && boundary(r, held) && epoch == call.epoch
+        {
+            if let Some(before) = held.roots.as_mut()
+                && before.same_fixed(&capture)
+            {
+                r.join(&call, epoch);
+                **before = capture;
+                return Some(Ok(true));
+            }
+            roots::COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        }
+        list.record_held(&mut run);
+        *run = Some((merge::Run::of(&call, epoch), Some(merge::Held {
+            signature: capture.plan.signature.clone(), buffer: buffer.clone(), roots: Some(Box::new(capture)),
+        })));
+        list.hold_indirect();
+        Some(Ok(false))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -7782,9 +7953,17 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
+        let root_plan = (crate::indirect::roots::on() && batches() > 0 && (kind != DISPATCH || batches() >= 2) && max == 1 && count.is_none()
+            && !crate::pipeline::is_builder(self.pipeline as This) && !(kind == MESH && mesh_test() == 2)
+            && p.stages.iter().all(|s| s.shader.ambient.is_none()))
+            .then(|| p.indirect_roots.get(p, kind)).flatten();
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, (arguments, len), kind)
+            self.batched(list, &args, (arguments, len), kind, root_plan.as_ref().map(|p| p.words())).or_else(|| {
+                root_plan.as_ref()?;
+                crate::indirect::roots::COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                self.batched(list, &args, (arguments, len), kind, None)
+            })
         } else {
             None
         };
@@ -7816,7 +7995,8 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let root_job = batch.as_ref().and_then(|b| b.4);
+        let (bounded, mut at, step, clamped) = match batch.map(|(b, a, s, c, _)| (b, a, s, c)).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -7883,6 +8063,22 @@ impl State {
                 (bounded, 0, step, true)
             }
         };
+        let mut root_fallback_signature = None;
+        let root_result = match (root_job, root_plan) {
+            (Some(job), Some(plan)) => {
+                let result = self.root_indirect(list, p, kind, &bounded, at, step, clamped, job, plan.clone());
+                if result.is_none() {
+                    at += u64::from(plan.words()) * 4;
+                    root_fallback_signature = Some(plan.single().clone());
+                }
+                result
+            }
+            _ => None,
+        };
+        let joined = if let Some(result) = root_result {
+            match result { Ok(joined) => joined, Err(()) => return false }
+        } else {
+        let signature = root_fallback_signature.as_ref().unwrap_or(signature);
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;
@@ -7966,6 +8162,7 @@ impl State {
                     Some(merge::Held {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
+                        roots: None,
                     }),
                 ));
                 list.hold_indirect();
@@ -7995,6 +8192,8 @@ impl State {
                 }
             }
         }
+            joined
+        };
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
@@ -8096,7 +8295,7 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once and cached per thread as a `'static` reference (zero COM refcount
 /// traffic per indirect execution and zero COM calls during thread teardown).
-fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     type Entry = ((u32, u32), &'static ID3D12CommandSignature);
     static MADE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
     thread_local! {

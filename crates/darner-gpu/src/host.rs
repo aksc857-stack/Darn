@@ -13174,7 +13174,8 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
-        self.changed_something();
+        // Reset abandons pending work; it must not record it into the old list.
+        self.epoch.store(next_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -13295,6 +13296,7 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
+        self.flush_indirect();
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
@@ -13412,10 +13414,11 @@ impl HostList {
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                changed = true;
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -13423,12 +13426,13 @@ impl HostList {
                 let after = if read_state_covers(before, wanted) { before } else { wanted };
                 o.get_mut().1 = after;
                 if before != after {
-                    self.changed_something();
+                    changed = true;
                 }
                 (before != after).then_some((texture, before))
             }
         };
         drop(states);
+        if changed { self.changed_something(); }
         // Track physical-page ownership for aliased transient RTs so an
         // intra-list aliasing barrier is emitted only when a write takes over
         // pages previously touched by a different aliased resource in this list.
@@ -13655,9 +13659,7 @@ impl HostList {
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
-        if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
-        }
+        let changed = was != (u.needs, u.behind, u.writing) || copy || colour;
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
         // still recording the title's commands cannot take. This use sees
@@ -13668,6 +13670,7 @@ impl HostList {
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
+        if changed { self.changed_something(); }
         if copy {
             self.twin_copy(&depth, &twin, colour);
         } else if colour {
@@ -13845,6 +13848,7 @@ impl HostList {
         }
         let mut depth_planes = false;
         let mut aliased = false;
+        let mut changed = false;
         {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
             for u in twins.values_mut().filter(|u| u.writing) {
@@ -13852,9 +13856,10 @@ impl HostList {
                 u.behind[0] = Some(true);
                 depth_planes |= u.twin.plane.is_some();
                 aliased |= u.depth.aliased_rt.is_some();
-                self.changed_something();
+                changed = true;
             }
         }
+        if changed { self.changed_something(); }
         // Mode 2: an aliased depth texture gets what the shaders wrote into
         // its twin right here, where the console wrote the texture itself:
         // later passes of the list may take its tiles
@@ -14340,6 +14345,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        drop(deferred);
         self.changed_something();
     }
 
@@ -14855,10 +14861,16 @@ impl HostList {
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
-    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+    pub(crate) fn batch_roots_room(&self) -> bool {
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 <= (4 << 20) - uav_pool::BATCH_ARGS_BYTES as u32
+    }
+
+    pub(crate) fn batch_place(&self, slot: u32) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::{JOBS, SLOT, ROOT_JOBS, ROOT_SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        let bytes = match slot { SLOT => JOBS * SLOT, ROOT_SLOT if args.1 < 4 << 20 => ROOT_JOBS * ROOT_SLOT, _ => return None };
+        let (buffer, at, next) = crate::indirect::batch::location(args.1, bytes, uav_pool::BATCH_ARGS_BYTES as u32)?;
+        if slot == ROOT_SLOT && next > 4 << 20 { return None; }
         if buffer == args.0.len() {
             // One a list that has run gave back ([`HostList::reset`]), else a
             // new one.
@@ -14875,16 +14887,16 @@ impl HostList {
             };
             args.0.push(made);
         }
-        args.1 += 1;
+        args.1 = next;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        let state = if at == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
         let batch = args.0[buffer].clone();
         // The batch's arguments are written into it: a use, for the card
         // ledger's list of the largest (it is kept from recording to recording,
         // so nothing else would tell that frame).
         crate::cardledger::touch(&batch);
-        Some((batch, i * JOBS * SLOT, state))
+        Some((batch, at, state))
     }
 
     /// Before the list closes: the buffers of `HostList::between` go back to
@@ -14908,7 +14920,7 @@ impl HostList {
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let used = std::mem::take(&mut args.1).div_ceil(uav_pool::BATCH_ARGS_BYTES as u32) as usize;
         if close_lean() >= 2 {
             return;
         }

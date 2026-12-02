@@ -23,13 +23,31 @@ pub(crate) const JOBS: u32 = 256;
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
+/// Root-bearing records stay within the existing 64 KiB scratch blocks.
+pub(crate) const ROOT_JOBS: u32 = 128;
+pub(crate) const ROOT_WORDS: u32 = 64;
+pub(crate) const ROOT_SLOT: u32 = ROOT_WORDS * 4 + SLOT;
+pub(crate) const ROOT_TABLE: u64 = TABLE + ROOT_JOBS as u64 * ROOT_WORDS as u64 * 4;
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
+/// A bounded allocation within retained scratch blocks, permitting mixed
+/// ordinary and root-bearing batches without overlapping their records.
+pub(crate) fn location(cursor: u32, bytes: u32, block: u32) -> Option<(usize, u32, u32)> {
+    if bytes == 0 || bytes > block || block == 0 { return None; }
+    let mut base = cursor / block * block;
+    let mut at = cursor % block;
+    if bytes > block - at { base = base.checked_add(block)?; at = 0; }
+    Some(((base / block) as usize, at, base.checked_add(at)?.checked_add(bytes)?))
+}
+
 pub(crate) const SOURCE: &str = r#"
+#ifndef ROOT_WORDS
+#define ROOT_WORDS 0
+#endif
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
@@ -175,8 +193,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+    uint arguments = job.z;
+#if ROOT_WORDS
+    // The CPU supplies only constants, never the GPU-produced arguments.
+    // Each root job has its own row, even when argument addresses repeat.
+    uint constants = min(job.w, (uint)ROOT_WORDS);
+    for (uint r = 0; r < constants; r++) {
+        dst_args.Store(arguments + r * 4, jobs.Load(ROOT_TABLE_OFFSET + id.x * ROOT_WORDS * 4 + r * 4));
+    }
+    arguments += constants * 4;
+#endif
     for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
+        dst_args.Store(arguments + s * 4, record[s]);
     }
 }
 "#;
@@ -206,6 +234,26 @@ pub(crate) struct Table {
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    roots: bool,
+}
+
+/// A row in the list-owned upload table. It is filled before submission;
+/// it neither reads back arguments nor outlives the table's recording.
+#[derive(Clone, Copy)]
+pub(crate) struct RootJob { at: usize, words: u32 }
+
+impl RootJob {
+    pub(crate) fn fill(self, words: &[u32]) -> bool {
+        if words.len() != self.words as usize { return false; }
+        // SAFETY: only Table::reserve_roots constructs this bounded row,
+        // whose upload storage the host list retains through completion.
+        unsafe {
+            for (i, &word) in words.iter().enumerate() {
+                (self.at as *mut u32).add(i).write_volatile(word);
+            }
+        }
+        true
+    }
 }
 
 impl Table {
@@ -221,11 +269,49 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// As new, but the mapping covers ROOT_TABLE and scratch covers
+    /// ROOT_JOBS * ROOT_SLOT bytes starting at base.
+    pub(crate) unsafe fn new_roots(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+        // SAFETY: the caller supplies the larger mapping, including TABLE.
+        let mut table = unsafe { Self::new(at, base, sources) };
+        table.roots = true;
+        table
+    }
+
+    pub(crate) fn has_roots(&self) -> bool { self.roots }
+
+    pub(crate) fn reserve_roots(&mut self, id: u64, offset: u64, kind: u32, count: u32) -> Option<(u64, RootJob)> {
+        if !self.roots || !(1..=ROOT_WORDS).contains(&count) { return None; }
+        let source = self.sources.iter().position(|&s| s == id)? as u32;
+        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+        offset.checked_add(words(kind)? * 4)?;
+        let i = self.times.len() as u32;
+        if i >= ROOT_JOBS { return None; }
+        let place = self.base.checked_add(i.checked_mul(ROOT_SLOT)?)?;
+        place.checked_add(ROOT_SLOT)?;
+        let data = self.at.checked_add(TABLE as usize + i as usize * ROOT_WORDS as usize * 4)?;
+        let row = RootJob { at: data, words: count };
+        if !row.fill(&[0; ROOT_WORDS as usize][..count as usize]) { return None; }
+        self.times.push(1);
+        // SAFETY: i < ROOT_JOBS <= JOBS and Table::new_roots owns ROOT_TABLE.
+        unsafe {
+            let table = self.at as *mut u32;
+            let to = table.add(4 + 4 * i as usize);
+            to.write_volatile(job(source, kind, 1));
+            to.add(1).write_volatile(offset);
+            to.add(2).write_volatile(place);
+            to.add(3).write_volatile(count);
+            table.write_volatile(i + 1);
+        }
+        Some((u64::from(place), row))
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        if self.roots { return None; }
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
@@ -356,6 +442,48 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::WriteLog;
+
+    #[test]
+    fn root_jobs_keep_repeated_addresses_distinct_and_bound_their_upload_rows() {
+        use super::*;
+        let mut words = vec![0xdeadbeefu32; ROOT_TABLE as usize / 4];
+        // SAFETY: owned, aligned upload stand-in remains live throughout this test.
+        let mut table = unsafe { Table::new_roots(words.as_mut_ptr().cast(), 128, [7, 0, 0, 0]) };
+        let (a, first) = table.reserve_roots(7, 16, 2, 3).unwrap();
+        let (b, second) = table.reserve_roots(7, 16, 2, 3).unwrap();
+        assert_eq!((a, b), (128, 128 + u64::from(ROOT_SLOT)));
+        assert!(first.fill(&[11, 12, 13]));
+        assert!(second.fill(&[21, 22, 23]));
+        assert!(!first.fill(&[99]));
+        assert_eq!(&words[TABLE as usize / 4..][..4], &[11, 12, 13, 0xdeadbeef]);
+        assert_eq!(&words[TABLE as usize / 4 + ROOT_WORDS as usize..][..3], &[21, 22, 23]);
+        assert!(table.place(7, 16, 2).is_none());
+        assert!(table.reserve_roots(7, 1, 2, 3).is_none());
+        assert!(table.reserve_roots(7, u64::from(u32::MAX) - 3, 2, 3).is_none());
+        assert!(table.reserve_roots(7, 16, 2, ROOT_WORDS + 1).is_none());
+        for _ in 2..ROOT_JOBS { assert!(table.reserve_roots(7, 16, 2, 1).is_some()); }
+        assert!(table.reserve_roots(7, 16, 2, 1).is_none());
+        assert_eq!(words[0], ROOT_JOBS);
+    }
+
+    #[test]
+    fn mixed_batch_slots_never_overlap_or_cross_a_scratch_block() {
+        use super::*;
+        let block = 65536;
+        let mut cursor = 0;
+        let mut spans = Vec::new();
+        for bytes in [JOBS * SLOT, ROOT_JOBS * ROOT_SLOT, JOBS * SLOT, ROOT_JOBS * ROOT_SLOT, JOBS * SLOT] {
+            let (buffer, at, next) = location(cursor, bytes, block).unwrap();
+            assert!(at + bytes <= block);
+            let start = buffer as u32 * block + at;
+            assert!(spans.iter().all(|&(a, b)| start >= b || next <= a));
+            spans.push((start, next));
+            cursor = next;
+        }
+        assert!(location(0, block + 1, block).is_none());
+        assert!(location(u32::MAX - 3, 16, block).is_none());
+        assert_eq!(location(0, 8192, block), Some((0, 0, 8192)));
+    }
 
     #[test]
     fn write_log() {

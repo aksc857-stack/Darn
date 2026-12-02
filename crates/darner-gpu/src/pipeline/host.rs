@@ -449,6 +449,7 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) indirect_roots: crate::indirect::roots::Plans,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -744,6 +745,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                indirect_roots: crate::indirect::roots::Plans::new(&params),
                 compute: true,
                 mesh: false,
                 pso,
@@ -842,6 +844,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                indirect_roots: crate::indirect::roots::Plans::new(&params),
                 compute: false,
                 mesh: true,
                 pso,
@@ -969,6 +972,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+                indirect_roots: crate::indirect::roots::Plans::new(&params),
             compute: false,
             mesh: false,
             pso,
@@ -1960,7 +1964,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn synthetic_shader(
+    pub(super) fn synthetic_shader(
         stage: &'static str,
         hw: darner_shader::HwStage,
         hash: &str,
@@ -3639,3 +3643,7 @@ cbuffer OutputIndex : register(b1,space4) { uint outputIndex; };
             .expect("color-only stream with ForcedSampleCount=1 must build PSO");
     }
 }
+
+#[cfg(test)]
+#[path = "root_batch_tests.rs"]
+mod root_batch_tests;

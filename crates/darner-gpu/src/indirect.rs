@@ -46,6 +46,7 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 pub(crate) mod merge;
+pub(crate) mod roots;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -575,18 +576,24 @@ pub(crate) fn early() {
     }
     let began = std::time::Instant::now();
     let one = clamp().is_some();
-    let batched = batch_clamp().is_some();
+    let batched = batch_clamp(false).is_some();
     tracing::info!(one, batched, ms = began.elapsed().as_millis() as u64, "argument clamps made early");
 }
 
 /// The batched clamp's pipeline ([`batch`]).
 /// Made aside, as [`clamp`] is: records are clamped one at a time until it
 /// is made.
-fn batch_clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    static ASKED: std::sync::Once = std::sync::Once::new();
-    crate::host::made_aside(&CLAMP, &ASKED, "darner-batch-clamp", || {
-        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+fn batch_clamp(roots: bool) -> Option<&'static Clamp> {
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    static ASKED: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    let i = usize::from(roots);
+    let make: fn() -> Option<Clamp> = if roots { || make_batch(true) } else { || make_batch(false) };
+    crate::host::made_aside(&CLAMP[i], &ASKED[i], "darner-batch-clamp", make)
+}
+
+fn make_batch(roots: bool) -> Option<Clamp> {
+        let source = if roots { format!("#define ROOT_WORDS {}\n#define ROOT_TABLE_OFFSET {}\n{}", batch::ROOT_WORDS, batch::TABLE, batch::SOURCE) } else { batch::SOURCE.to_owned() };
+        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &source));
         match made {
             Ok(c) => Some(c),
             Err(e) => {
@@ -594,7 +601,6 @@ fn batch_clamp() -> Option<&'static Clamp> {
                 None
             }
         }
-    })
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -609,11 +615,13 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
     wait: bool,
+    roots: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
+    let c = batch_clamp(roots)?;
     let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
+    if roots && !list.batch_roots_room() { return None; }
+    let (jobs, at) = list.scratch(if roots { batch::ROOT_TABLE } else { batch::TABLE })?;
+    let (dst, base, before) = list.batch_place(if roots { batch::ROOT_SLOT } else { batch::SLOT })?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -648,7 +656,7 @@ pub(crate) fn open_batch(
     );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    Some((unsafe { if roots { batch::Table::new_roots(at, base, ids) } else { batch::Table::new(at, base, ids) } }, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3719,7 +3727,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())], true).unwrap();
+                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())], true, false).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3779,7 +3787,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             std::ptr::write_bytes(hits_ptr, 0, 256);
             hits_buf.GetGPUVirtualAddress()
         };
-        let (mut table, scratch) = open_batch(&list, (1, &source), &[(1, source.clone())], true).unwrap();
+        let (mut table, scratch) = open_batch(&list, (1, &source), &[(1, source.clone())], true, false).unwrap();
         // SAFETY: an open list; the worker's root signature and pipeline;
         // buffers the test holds until the list has run.
         unsafe {
@@ -3809,7 +3817,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
+                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone(), roots: None }),
                     ));
                     drop(run);
                     list.hold_indirect();

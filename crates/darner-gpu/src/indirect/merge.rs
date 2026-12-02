@@ -208,11 +208,13 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
+    pub(crate) roots: Option<Box<super::roots::Snapshot>>,
 }
 
 impl Held {
     /// Records the execution of `run`.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        if let Some(roots) = &self.roots { return roots.record(list, run, &self.buffer); }
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature
@@ -236,6 +238,7 @@ pub(crate) fn count(verdict: Verdict, joined: bool) {
 
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
+    super::roots::line(frames);
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
