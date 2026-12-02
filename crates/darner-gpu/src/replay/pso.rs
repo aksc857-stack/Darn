@@ -342,6 +342,22 @@ impl Library {
     }
 }
 
+/// Pipelines made from a cached blob and blobs written ([`blobs_dir`]).
+#[cfg(feature = "diagnostics")]
+pub(super) static BLOBS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// `DARNER_REPLAY_BLOBS=<folder>`: where each pipeline's cached blob is kept.
+#[cfg(feature = "diagnostics")]
+fn blobs_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::path::PathBuf::from(std::env::var_os("DARNER_REPLAY_BLOBS")?);
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d)
+    })
+    .as_deref()
+}
+
 /// Whether a pipeline of this kind is taken from the library when it is there
 /// (`DARNER_REPLAY_LIBRARY=compute` or `=graphics`: only that kind; the other is made
 /// each run). Loaded from a library, the cell frame ran 20% slower on an Arc A770
@@ -443,6 +459,20 @@ pub(super) fn make(
             }
         }
     }
+    // `DARNER_REPLAY_BLOBS=<folder>`: the driver's cached blob of each pipeline kept there
+    // by name (`GetCachedBlob`) and given back when it is made (`CachedPSO`), instead of
+    // a pipeline library: whether a pipeline restored that way draws as fast as one made
+    // (graphics pipelines loaded from a library drew a third slower on an Arc A770).
+    let blob_path = blobs_dir().map(|d| d.join(format!("{}.bin", &key.clone().finalize().to_hex()[..32])));
+    let cached: Option<Vec<u8>> = blob_path.as_ref().and_then(|p| std::fs::read(p).ok());
+    let plain_len = bytes.len();
+    if let Some(c) = &cached {
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO.0.to_le_bytes());
+        bytes.extend([0u8; 4]);
+        bytes.extend((c.as_ptr() as usize).to_le_bytes());
+        bytes.extend(c.len().to_le_bytes());
+    }
     bytes.resize(bytes.len().next_multiple_of(8), 0);
     // Aligned for the pointers in it.
     let mut words: Vec<u64> = bytes
@@ -467,9 +497,38 @@ pub(super) fn make(
         }
     }
     // SAFETY: a stream of whole subobjects; all it points at is alive.
-    let made: windows::core::Result<ID3D12PipelineState> =
+    let mut made: windows::core::Result<ID3D12PipelineState> =
         unsafe { device.CreatePipelineState(&desc) };
+    if cached.is_some() {
+        if made.is_ok() {
+            BLOBS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            // a blob the driver refuses: made without it
+            let mut plain: Vec<u64> = {
+                let mut b = bytes[..plain_len].to_vec();
+                b.resize(b.len().next_multiple_of(8), 0);
+                b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default())).collect()
+            };
+            let again = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: plain.len() * 8,
+                pPipelineStateSubobjectStream: plain.as_mut_ptr().cast(),
+            };
+            // SAFETY: as above, without the cached blob.
+            made = unsafe { device.CreatePipelineState(&again) };
+        }
+    }
     let made = made.map_err(|e| e.to_string())?;
+    if cached.is_none()
+        && let Some(path) = &blob_path
+        // SAFETY: a live pipeline; the blob is read while held.
+        && let Ok(blob) = unsafe { made.GetCachedBlob() }
+    {
+        // SAFETY: the blob's own pointer and size.
+        let data = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        if std::fs::write(path, data).is_ok() {
+            BLOBS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if let Some(library) = library {
         // (The same pipeline made twice at once: the second store is refused, and harmless.)
         // SAFETY: a live pipeline and a name that lives through the call.

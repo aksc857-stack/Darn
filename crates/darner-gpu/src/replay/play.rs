@@ -1316,6 +1316,13 @@ impl Player {
             );
             self.note(n);
         }
+        let [from_blobs, blobs_written] = super::pso::BLOBS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        if from_blobs + blobs_written > 0 {
+            self.note(format!(
+                "pipelines: {from_blobs} made from cached blobs, {blobs_written} blobs written (DARNER_REPLAY_BLOBS, {:.1} s)",
+                started.elapsed().as_secs_f64()
+            ));
+        }
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {

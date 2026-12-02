@@ -1020,6 +1020,44 @@ pub(crate) fn naming_only() -> bool {
     NAME_ONLY.with(|n| n.borrow().is_some())
 }
 
+/// Whether graphics pipelines (vertex, mesh) are made in each run and kept out of
+/// the library (`DARNER_LIBRARY_GRAPHICS=0`; unset, loaded and stored as the
+/// others). On an Arc A770 a graphics pipeline loaded from an
+/// `ID3D12PipelineLibrary`, or made from its cached blob, draws a third slower
+/// than the same one made: the cell frame's replay took 890-900 ms with the 520
+/// graphics pipelines loaded and the compute ones made, 726-732 with the
+/// graphics ones made and the compute loaded, and making those 520 took 30 s of
+/// the load against 131 s for the 552 compute ones (docs/arc-a770.md,
+/// 2026-12-02). Compute pipelines keep the library: loaded, they ran as made.
+pub(crate) fn graphics_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_LIBRARY_GRAPHICS").is_some_and(|v| v == "0");
+        if on {
+            tracing::info!("graphics pipelines are made in this run, not loaded from the library (DARNER_LIBRARY_GRAPHICS=0)");
+        }
+        on
+    })
+}
+
+/// A graphics pipeline: as [`pipeline`], or made alone where [`graphics_made`].
+pub(crate) fn graphics_pipeline(
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    // (`darner warm` naming pipelines: as the others, `pipeline` loads and makes nothing)
+    if !graphics_made() || naming_only() {
+        return pipeline(name, load, create);
+    }
+    // (As without a library: not started while the PC is short of memory.)
+    let Some(_permit) = crate::compilemem::begin(name) else {
+        return Err(crate::memguard::refusal());
+    };
+    MADE.fetch_add(1, Ordering::Relaxed);
+    create()
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
