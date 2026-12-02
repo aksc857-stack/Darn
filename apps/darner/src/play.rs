@@ -74,6 +74,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_CARD_REHASH_RUNS", "1"),
     ("DARNER_JOIN_COPIES", "1"),
     ("DARNER_CARD_STEPS", "2"),
+    // SEND_FREE_FIRST sends a submission blocked on flights in the air its first lists,
+    // which need nothing from that work, at once, so the card does not run dry while the
+    // submitting thread prepares the rest. SWEEP_AHEAD lets the once-a-second sweep run
+    // beside flights in the air instead of draining the card for it. Both measured neutral
+    // in the ablations of the GitHub defaults PR 4815 (an RTX 5070: -0.4 % and -0.8 %,
+    // within the controls' spread; no rig measured a gain), and are kept for the card-idle
+    // pattern their docs record. CARD_STEPS_LEARN and DARNER_LATE_FILLS stay off: measured
+    // there at -29.0 % and -21.5 % fps (the learning of late-written pages makes the
+    // submitting thread wait on the card 20 to 29 ms a frame more).
+    ("DARNER_SEND_FREE_FIRST", "1"),
+    ("DARNER_SWEEP_AHEAD", "1"),
     // Not DARNER_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set DARNER_CARD_AWAKE=1` turns it on.
