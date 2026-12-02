@@ -4235,17 +4235,17 @@ mod tests {
         let _ = super::emit(&c, &native, &p, &st, &io, &res);
     }
 
-    /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
+    /// `s_buffer_load_dwordx2`, `x4`, `x8` and `x16` from a raw SRV read the dwords
     /// the console's range-checked load reads, a call a dword or
     /// (`DARNER_SHADER_OPT` with 64) a call for every four: also where a
     /// call's four dwords lie across the view's end (the dwords out of it
-    /// are 0, the others are read). On the software adapter only: run the
-    /// test once plain and once with `DARNER_SHADER_OPT=127`.
+    /// are 0, the others are read). Both lowering modes run on the software
+    /// adapter in one test, including alignment, bit patterns and offset wrap.
     #[test]
     #[cfg(windows)]
     fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
         // (first register, dwords) of the three loads, in order.
-        const LOADS: [(u32, u32); 3] = [(16, 8), (24, 4), (32, 16)];
+        const LOADS: [(u32, u32); 5] = [(16, 8), (24, 4), (32, 16), (48, 2), (52, 4)];
         let mut words: Vec<u32> = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
@@ -4258,6 +4258,8 @@ mod tests {
             0xFA00_0008, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x8
             0xF430_0804,
             0x0200_0004, // s_buffer_load_dwordx16 s[32:47], s[8:11], s1, 0x4
+            0xF424_0C04, 0x0400_0000, // s_buffer_load_dwordx2 s[48:49], s[8:11], s2
+            0xF428_0D04, 0x0600_0000, // s_buffer_load_dwordx4 s[52:55], s[8:11], s3
         ];
         let mut out_dword = 0u32;
         for (first, n) in LOADS {
@@ -4314,76 +4316,116 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-        })
-        .unwrap();
-        // The calls that read the SRV: 28 a dword, 7 with four a call.
-        let wide = shader_opt() & super::bitcode::opt::WIDE != 0;
-        let mut dxil = l.dxil;
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut dxil).unwrap();
-        }
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = super::host::Host::new(true) else {
-            eprintln!("no software adapter; the dispatch is skipped");
-            return;
+        let strict = std::env::var("DARNER_D3D12_ERROR_ABORT").as_deref() == Ok("1");
+        let host = match super::host::Host::new(true) {
+            Ok(host) => host,
+            Err(e) if !strict => { eprintln!("no software adapter; skipped: {e}"); return; }
+            Err(e) => panic!("strict software test requires a working WARP device: {e}"),
         };
-        let cs = super::HostShader {
-            ray_queries: Default::default(),
-            stage: super::HwStage::Cs,
-            dxil,
-            user_data: l.user_data,
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_indexed_views: Vec::new(),
-        };
-        let (root, pso) = host.compute_pipeline(&cs).unwrap();
-        // Twelve dwords: the loads below run across the view's end.
-        let data: Vec<u32> = (0..12u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
-        let dword = |byte: u64| -> u32 {
-            if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
-        };
-        for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, 0]))],
-                        views: &[
-                            super::host::View::Buffer {
-                                data: &data,
-                                stride: super::host::Stride::Raw,
-                            },
-                            super::host::View::RawUav(32),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap();
-            let starts = [u64::from(s0), 8, u64::from(s1) + 4];
-            let mut want = Vec::new();
-            for (&(_, n), start) in LOADS.iter().zip(starts) {
-                want.extend((0..u64::from(n)).map(|k| dword(start + 4 * k)));
+        let queue = host.device.cast::<ID3D12InfoQueue>().ok();
+        assert!(!strict || queue.is_some(), "strict software test requires the debug layer");
+        if let Some(queue) = &queue {
+            let mut severities = [D3D12_MESSAGE_SEVERITY_ERROR, D3D12_MESSAGE_SEVERITY_CORRUPTION];
+            // SAFETY: the queue copies the filter's severity array during this call.
+            unsafe {
+                queue.ClearStoredMessages();
+                queue.AddStorageFilterEntries(&D3D12_INFO_QUEUE_FILTER {
+                    AllowList: D3D12_INFO_QUEUE_FILTER_DESC { NumSeverities: 2,
+                        pSeverityList: severities.as_mut_ptr(), ..Default::default() },
+                    ..Default::default()
+                }).unwrap();
             }
-            eprintln!("offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}", &out[0][..28]);
-            assert_eq!(out[0][..28], want[..], "offsets {s0} and {s1}, four dwords a call: {wide}");
         }
+        let clean = || {
+            if let Some(queue) = &queue {
+                // SAFETY: read-only queries of the live software device's queue.
+                unsafe {
+                    assert_eq!(queue.GetNumStoredMessages(), 0, "D3D12 error in scalar-load test");
+                    assert_eq!(queue.GetNumMessagesDiscardedByMessageCountLimit(), 0);
+                }
+            }
+        };
+        let mut failures = 0;
+        for (wide, passes) in [(false, super::bitcode::opt::DEFAULT), (true, super::bitcode::opt::ALL)] {
+            let l = super::with_shader_opt(passes, || super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            }))
+            .unwrap();
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let cs = super::HostShader {
+                ray_queries: Default::default(),
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            // Twelve dwords: the loads below run across the view's end.
+            let data: Vec<u32> = vec![0x7f80_0000, 0xff80_0000, 0x7fc0_1234, 0x7fa1_2345,
+                0x8000_0000, 0, 0xffff_ffff, 0xffc0_4321, 1, 0x007f_ffff, 0xdead_beef, 0x1234_5678];
+            let dword = |byte: u64| -> u32 {
+                if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
+            };
+            for [s0, s1, s2, s3] in [
+                [0u32, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3],
+                [16, 0, 44, 44], [24, 4, 48, 40], [40, 28, 0, 36], [48, 44, 40, 48], [8, 12, 44, 8],
+                [0xffff_fffc, 0, 0xffff_fffc, 0xffff_fffc],
+                [0xffff_fff0, 0, 0xffff_fffc, 0xffff_fff0], [0xffff_ffe0, 0, 44, 4],
+                [0, 0xffff_ffdc, 0, 0], [0, 0xffff_fff8, 0, 0], [0, 0xffff_fffb, 0, 0],
+            ] {
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &super::host::Dispatch {
+                            roots: vec![(0, super::host::Root::Constants(vec![s0, s1, s2, s3, 0]))],
+                            views: &[
+                                super::host::View::Buffer {
+                                    data: &data,
+                                    stride: super::host::Stride::Raw,
+                                },
+                                super::host::View::RawUav(40),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap();
+                clean();
+                let starts = [u64::from(s0 & !3), 8, (u64::from(s1) + 4) & !3, u64::from(s2 & !3), u64::from(s3 & !3)];
+                let mut want = Vec::new();
+                for (&(_, n), start) in LOADS.iter().zip(starts) {
+                    want.extend((0..u64::from(n)).map(|k| dword(start + 4 * k)));
+                }
+                eprintln!("offsets {s0:#x}, {s1:#x}, {s2:#x}, {s3:#x}, four dwords a call: {wide}: {:x?}", &out[0][..34]);
+                if out[0][..34] != want[..] {
+                    failures += 1;
+                    eprintln!("incorrect load, wide={wide}, offsets={s0:#x}/{s1:#x}/{s2:#x}/{s3:#x}, expected={want:x?}");
+                }
+            }
+        }
+        assert_eq!(failures, 0, "scalar buffer loads wrapped out-of-range words into the view");
     }
 
     // Exercise the fixup with independent q/den/num, not only a complete

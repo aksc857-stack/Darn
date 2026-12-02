@@ -32,6 +32,16 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
+    // Explicit unit-test runtime selection, as in darner-gpu. Production
+    // builds and ordinary runners retain their normal SDK selection.
+    println!("cargo:rerun-if-env-changed=DARNER_TEST_AGILITY");
+    if std::env::var("DARNER_TEST_AGILITY").as_deref() == Ok("1")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
     // Read when the script runs, not baked in when it is compiled: worktrees sharing a target
     // folder can be given one compiled script, which then scanned another tree's sources (the
     // switch list missed DARNER_LEGACY_FINITE and three more, and the source hash was another's).

@@ -8140,12 +8140,28 @@ impl<'a> Lower<'a> {
     }
 
     fn view_dwords(&mut self, h: V, addr: V, count: u32, bounds: Option<(V, V)>) -> Vec<V> {
+        self.view_dwords_by(h, addr, count, bounds, 4)
+    }
+
+    /// One instruction's consecutive words must not wrap at the 32-bit DXIL
+    /// byte offset. AMD RDNA2 ISA 7.2.1/7.5 checks each returned dword; a WARP
+    /// regression at 0xfffffffc returned the beginning of the view instead.
+    /// Use the same carry check for scalar calls and four-component groups.
+    /// A DXIL group itself checks its components without wrapping; only each
+    /// separately formed group's starting offset needs this extra guard.
+    /// (A view with a start bias is already checked by [`Self::view_byte`].)
+    fn view_dwords_by(&mut self, h: V, addr: V, count: u32, bounds: Option<(V, V)>, width: usize) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
+        for first in (0..count).step_by(width) {
+            let n = (count - first).min(width as u32);
             let a = self.view_byte(bounds, addr, 4 * first, 4 * n);
+            let no_wrap = (first != 0).then(|| {
+                let off = self.s.m.i32(4 * first);
+                let end = self.s.m.bin(c, Bin::Add, addr, off);
+                self.s.m.cmp(c, pred::IUGE, end, addr)
+            });
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -8157,7 +8173,12 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                let x = self.as_int(x);
+                let x = if let Some(no_wrap) = no_wrap {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(c, no_wrap, x, zero)
+                } else { x };
+                out.push(x);
             }
         }
         out
@@ -8247,29 +8268,9 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let bounds = self.view_bounds(h, src);
-            let mut raw = Vec::new();
-            let wide = Self::wide_loads();
-            if wide {
-                let dwords = self.view_dwords(h, addr, count, bounds);
-                raw.extend(dwords.into_iter().map(|x| (x, zero)));
-            }
-            for k in 0..if wide { 0 } else { count } {
-                let b = self.cur;
-                let a = self.view_byte(bounds, addr, 4 * k, 4);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let width = if Self::wide_loads() { 4 } else { 1 };
+            let raw: Vec<_> = self.view_dwords_by(h, addr, count, bounds, width)
+                .into_iter().map(|x| (x, zero)).collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8324,27 +8325,9 @@ impl<'a> Lower<'a> {
                 None => self.handle(site, src, false, (11, 0))?,
             };
             let bounds = self.view_bounds(h, src);
-            if count > 1 && Self::wide_loads() {
-                for (k, x) in self.view_dwords(h, addr, count, bounds).into_iter().enumerate() {
-                    self.write(inst, Reg::S(code + k as u8), x, None);
-                }
-                return Ok(());
-            }
             let c = self.cur;
-            for k in 0..count {
-                let a = self.view_byte(bounds, addr, 4 * k, 4);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let mut x = self.as_int(x);
+            let width = if Self::wide_loads() { 4 } else { 1 };
+            for (k, mut x) in self.view_dwords_by(h, addr, count, bounds, width).into_iter().enumerate() {
                 if size && root {
                     let (most, zero) = (self.s.m.i32(1 << 20), self.s.m.i32(0));
                     let sane = self.s.m.cmp(c, pred::IULT, x, most);

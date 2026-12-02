@@ -21,6 +21,9 @@ pub mod structure;
 #[cfg(test)]
 mod oracle64;
 
+#[cfg(all(test, windows))]
+mod test_agility;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
