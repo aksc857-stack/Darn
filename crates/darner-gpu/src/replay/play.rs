@@ -326,6 +326,13 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
     })
 }
 
+/// Whether the copies a loop restores buffers from all lie in the PC's memory
+/// (`DARNER_REPLAY_COPIES_PC=1`), not only where the card lacks room.
+fn copies_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_REPLAY_COPIES_PC").is_some_and(|v| v == "1"))
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -2194,8 +2201,13 @@ impl Player {
             let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
             // With all buffers in the card's memory there is no room for
             // their copies as well.
+            // (`DARNER_REPLAY_COPIES_PC=1`: every buffer's copy there, to leave the card's
+            // memory to the frame; the Arc A770 ran some processes' graphics a third slower
+            // at 14.2 GB of a 14.75 GB budget, 2026-12-02.)
             let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+                && (buffers == Buffers::Card
+                    || copies_pc()
+                    || room.is_some_and(|room| room < size + (1 << 30)));
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
