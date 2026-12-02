@@ -119,6 +119,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+#[cfg(test)]
+#[path = "pagebuf/hot_tests.rs"]
+mod hot_tests;
+
 /// The card's tile: 64 KiB.
 pub(crate) const TILE: u64 = 64 << 10;
 
@@ -242,6 +246,31 @@ pub(crate) fn tier(device: &ID3D12Device) -> i32 {
     // SAFETY: a plain query into a struct of its own size.
     let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32) };
     if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 }
+}
+
+/// Query the software implementation before choosing a paging test path.
+/// This fixture creates no resources, queues, mappings or command lists.
+#[cfg(test)]
+#[test]
+#[ignore = "isolated WARP/debug process with the private test SDK; capability query only"]
+fn software_tiled_resource_capability() {
+    use windows::Win32::Graphics::Dxgi::*;
+    assert!(crate::switch::on("DARNER_WARP") && crate::switch::on("DARNER_D3D12_DEBUG"));
+    let host = darner_shader::emit::host::Host::new(true).expect("software device required");
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: read-only feature queries of the verified software device, with
+    // correctly sized structures. No GPU workloads are recorded or submitted.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+        assert_ne!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32).unwrap();
+        host.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut architecture).cast(), size_of_val(&architecture) as u32).unwrap();
+    }
+    eprintln!("software capabilities: tiled_tier={} heap_tier={} binding_tier={} uma={} coherent_uma={}",
+        tier(&host.device), options.ResourceHeapTier.0, options.ResourceBindingTier.0,
+        architecture.UMA.as_bool(), architecture.CacheCoherentUMA.as_bool());
 }
 
 /// The bytes from which a copy is made this way (`DARNER_PAGE_BUFFERS_MIN_KB`;

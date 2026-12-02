@@ -269,12 +269,11 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
     let look = *LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     let sent = (d[3] + d[4]) as f64 / frames;
-    let saved = hot_read as f64 / frames / crate::winreads::BUS_BYTES_A_MS;
     tracing::info!(
         "hot pages (DARNER_PAGE_BUFFERS=4): {:.0} MB of window pages on tiles on the card ({} tiles; at most {} MB, the card's use under its budget less {} MB); \
-         a frame: read from the card {:.1} MB (hot pages {:.1} MB), from the PC's memory {:.1} MB; sent for hot pages {:.2} MB \
+         declared view-range estimates per frame: on the card {:.1} MB (hot pages {:.1} MB), in the PC's memory {:.1} MB; queued for hot pages {:.2} MB \
          ({:.2} MB of CPU writes + {:.2} MB of pages moved whole); moved to the card {} and back {} over {frames:.0} frames ({} found no room); \
-         card time saved about {saved:.2} ms a frame (hot reads at 6.4 GB/s; less the sends {:.2} ms); the last look: {} hot, room {} tiles, \
+         these ranges are not measured shader reads or GPU time saved; the last look: {} hot, room {} tiles, \
          textures waiting {}, {} candidates, {} in, {} out",
         mb(now[0] * TILE),
         now[0],
@@ -289,7 +288,6 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
         d[1],
         d[2],
         d[5],
-        (hot_read as f64 / frames - sent) / crate::winreads::BUS_BYTES_A_MS,
         look[0],
         look[1],
         look[2] != 0,
