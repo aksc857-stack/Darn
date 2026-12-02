@@ -544,7 +544,7 @@ Settings marked *Advanced* are tuned already: change one only to test a problem,
 it back if nothing improves. Each group ends with the settings that only add logging or are
 for tests; they don't change how the game plays.
 
-<details><summary><b>Picture and upscaling</b> (28 settings)</summary>
+<details><summary><b>Picture and upscaling</b> (29 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -555,6 +555,7 @@ for tests; they don't change how the game plays.
 | `DARNER_MENU_S_RES` | 720, 626, 540, 360 | 720 (the game's own 1280x720) | The Series S drawing size saved by the F1 menu (the picture shown is 1920x1080). Sizes other than 720 need DLSS and set its mode: 720 quality, 626 balanced, 540 performance, 360 ultra performance; without DLSS it goes back to 720. Also in F1: PICTURE > RESOLUTION. | Smaller is faster; at 360 the character's arms flicker. |
 | `DARNER_SHADOW_LIFT` | 0 to 0.3 (0.03 = 10% in the menu) | 0 (off) | Brightens the darkest pixels of the picture before the HUD is drawn. For scenes that look too dark on your screen. Changes live. Also in F1: LIGHTING > GRAY SHADOW LIFT. | None. |
 | `DARNER_VIGNETTE` | 0 = off, 1 = on (the game's own) | not set (no hook) | Takes the darkened picture edges (vignette) the game draws off. Set to 0 or 1 at the start to arm it; F1 PICTURE > VIGNETTE then turns it off and on, live. Not set: nothing in the game is changed and the row says NOT ARMED. NOT ACTIVE: not a game build it knows. | None measured. |
+| `DARNER_LENS_FLARE` | 0 = off, 1 = on (the game's own) | not set (no hook) | Turns the game's lens flares down to their least, with the game's own preset for that, applied each frame. Set to 0 or 1 at the start to arm it; F1 PICTURE > LENS FLARES then turns it off and on, live. Not set: nothing in the game is changed and the row says NOT ARMED. NOT ACTIVE: not a game build it knows. MISSING: this build has no such preset. | None measured. |
 | `DARNER_COMPOSE_NAN` | 0 = off | on (not set) | *Advanced.* When the display layers are put together, invalid colour values do not come out black. | Not measured. |
 | `DARNER_DEPTH_TWINS` | 0, stencil, nodepth | on (not set) | *Advanced.* Depth textures that shaders also write get a colour twin the PC side can write, copied back and forth. 0 makes none (those views are left empty); stencil only for formats with a stencil part; nodepth none for the depth part of such formats. | Not measured. |
 | `DARNER_DLSS` | 1 = on | 1 (on) in darner.exe when NVIDIA's DLSS files are present and the DLSS row is not OFF; off otherwise | *Advanced.* NVIDIA DLSS does the game's upscaling instead of its own upscaler. darner.exe sets it from the F1 DLSS row (and asks once to download NVIDIA's files, about 70 MB); change that row rather than this. Also in F1: PICTURE > DLSS. | Faster than OFF at the same output size, since the game draws a smaller picture (except DLAA). |
