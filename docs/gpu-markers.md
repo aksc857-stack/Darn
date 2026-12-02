@@ -42,3 +42,10 @@ or add GPU commands. Resource-property queries occur outside ownership locks.
 Heap types describe allocation policy; they do not prove residency or the bytes
 accessed. Table rows describe retained primary slots, and dynamically selected
 bindless slots remain unobserved. An unknown row is not proof of a null binding.
+
+`DARNER_METADATA_PUBLICATIONS=1` reports cumulative mapped address/stride stores
+and identical stores avoided. These count CPU operations, not PCIe transactions
+or bytes. CPU write-back stride data is compared directly. A CPU publication
+cache is used for mappings that must not be read; `DARNER_METADATA_WRITE_CACHE=0` retains the original store
+path for comparisons. It does not bypass the slot lock or the current-record
+check, and GPU-local metadata itself remains opt-in.

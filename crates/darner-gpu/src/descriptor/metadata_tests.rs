@@ -100,6 +100,25 @@ fn failed_allocations_release_reserved_budget_and_oversize_is_rejected() {
 }
 
 #[test]
+fn publication_cache_has_bounded_storage_and_keeps_heaps_independent() {
+    assert!(WriteCache::new(0).is_none());
+    assert!(WriteCache::new(usize::MAX).is_none());
+    let a = WriteCache::new(2).unwrap();
+    assert!(a.same(0, 0));
+    a.published(0, u64::MAX);
+    assert!(a.same(0, u64::MAX));
+    assert!(!a.same(2, 0));
+    a.published(2, 12);
+    let b = WriteCache::new(2).unwrap();
+    assert!(b.same(0, 0), "a new heap must not inherit another heap's publication cache");
+    a.published(0, 0);
+    assert!(a.same(0, 0));
+    a.word_published(0, 0x1234);
+    assert!(a.same_word(0, 0x1234) && b.same_word(0, 0));
+    assert!(!a.same_word(darner_shader::emit::SLOT_STRIDES_COUNT, 0));
+}
+
+#[test]
 #[ignore = "owned strict WARP with GPU_VIEW_METADATA=1 and GPU_VIEW_METADATA_TEST_UPLOAD=1; separately admitted hardware mode available"]
 fn external_resource_references_keep_the_metadata_budget_charged() {
     let host = checked_host();
@@ -135,6 +154,87 @@ fn shader_reads_metadata_updates_and_cpu_lookup_uses_current_records() {
 #[ignore = "same owned strict software/hardware fixture as the metadata ownership test"]
 fn exhausted_metadata_pool_preserves_the_original_upload_path() {
     metadata_updates(true);
+}
+
+#[test]
+#[ignore = "owned strict WARP, GPU_VIEW_METADATA=1 and GPU_VIEW_METADATA_TEST_UPLOAD=1, STRIDES_WB=0"]
+fn unchanged_addresses_do_not_republish_but_stale_records_and_zero_transitions_do() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let host = checked_host();
+    assert!(!crate::switch::on("DARNER_STRIDES_WB"));
+    let heap = HostHeap::new(false, 2).unwrap();
+    assert!(!heap.strides_wb);
+    let record = |address| {
+        let [i, generation] = crate::descriptor::words_for(View::Constant(address, 256));
+        [VIEW_TAG, i, generation]
+    };
+    let first = record(0x12_3456_7800);
+    let second = record(0x24_68ac_f000);
+    let before = ADDRESS_STORES.load(Relaxed);
+    for _ in 0..1025 {
+        heap.copied_view_address_sync(0, first.as_ptr() as u64, first, false);
+    }
+    let repeated = ADDRESS_STORES.load(Relaxed) - before;
+    eprintln!("1025 unchanged address observations produced {repeated} mapped stores");
+    assert_eq!(repeated, 1, "unchanged metadata must not cross the CPU/GPU mapping again");
+    heap.quick_is(0, u64::from(first[2]) << 32 | u64::from(first[1]));
+    // The caller's old snapshot agrees with the published address. We must
+    // still re-read the current record under the slot lock, then publish it.
+    heap.copied_view_address_sync(0, second.as_ptr() as u64, first, false);
+    assert_eq!(ADDRESS_STORES.load(Relaxed) - before, 2);
+    let buffer = heap.strides_buffer().unwrap();
+    let at = VIEW_ADDRESSES_OFFSET as u32 + 8;
+    assert_eq!(read_words(host, buffer, &[at, at + 4]), [0x68ac_f000, 0x24]);
+    assert_eq!(heap.quick[0].load(Relaxed), 0);
+    let empty = [0u32; 3];
+    heap.copied_view_address_sync(0, empty.as_ptr() as u64, second, false);
+    heap.copied_view_address_sync(0, empty.as_ptr() as u64, empty, false);
+    assert_eq!(ADDRESS_STORES.load(Relaxed) - before, 3);
+    assert_eq!(read_words(host, buffer, &[at, at + 4]), [0, 0]);
+    assert!(!heap.addressed.contains(0));
+    assert_eq!(host.log_messages(), None);
+}
+
+#[test]
+#[ignore = "same owned strict WARP metadata fixture; cache enabled"]
+fn unchanged_stride_words_do_not_republish_and_kind_bits_and_zero_are_preserved() {
+    stride_publications(false);
+}
+
+#[test]
+#[ignore = "owned strict WARP, STRIDES_WB=1 and SCRATCH_WB=1; metadata allocation forced to the WB fallback"]
+fn writeback_stride_comparison_preserves_format_changes_without_a_cpu_shadow() {
+    stride_publications(true);
+}
+
+fn stride_publications(writeback: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let host = checked_host();
+    let heap = if writeback {
+        assert!(software_backing(), "this fixture is software only");
+        let old = POOL.lock().unwrap().limit;
+        POOL.lock().unwrap().limit = 0;
+        let made = HostHeap::new(false, 2);
+        POOL.lock().unwrap().limit = old;
+        made.unwrap()
+    } else { HostHeap::new(false, 2).unwrap() };
+    assert_eq!(heap.strides_wb, writeback);
+    if writeback { assert!(heap.metadata_cache.is_none()); }
+    let before = STRIDE_STORES.load(Relaxed);
+    let integer = 16 | darner_shader::emit::VIEW_INTEGER;
+    for _ in 0..1025 { heap.write_stride(0, integer); }
+    let repeated = STRIDE_STORES.load(Relaxed) - before;
+    eprintln!("1025 unchanged stride observations produced {repeated} mapped stores");
+    assert_eq!(repeated, 1);
+    let signed = 16 | darner_shader::emit::VIEW_SIGNED;
+    heap.write_stride(0, signed);
+    assert_eq!(STRIDE_STORES.load(Relaxed) - before, 2, "same stride, different format bits must be published");
+    assert_eq!(read_words(host, heap.strides_buffer().unwrap(), &[0]), [signed]);
+    heap.write_stride(0, 0);
+    heap.write_stride(0, 0);
+    assert_eq!(STRIDE_STORES.load(Relaxed) - before, 3);
+    assert_eq!(read_words(host, heap.strides_buffer().unwrap(), &[0]), [0]);
+    assert_eq!(host.log_messages(), None);
 }
 
 fn metadata_updates(exhausted: bool) {

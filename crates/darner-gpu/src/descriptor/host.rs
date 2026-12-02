@@ -282,6 +282,7 @@ pub(crate) struct HostHeap {
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
     strides_wb: bool,
+    metadata_cache: Option<metadata::WriteCache>,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -3636,6 +3637,8 @@ impl HostHeap {
             })
             .flatten()
             .map_or((None, false), |(s, wb)| (Some(s), wb));
+        let metadata_cache = (strides.is_some() && !strides_wb)
+            .then(|| metadata::WriteCache::new(count as usize)).flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3669,6 +3672,7 @@ impl HostHeap {
             strides,
             published_strides: Slots::new(if sampler || !darner_shader::emit::view_start_remainder() { 0 } else { count as usize }),
             strides_wb,
+            metadata_cache,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -5783,6 +5787,17 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < darner_shader::emit::SLOT_STRIDES_COUNT
         {
+            let same = metadata::write_cache_on() && if self.strides_wb {
+                // SAFETY: an aligned word in the initialised CPU write-back
+                // mapping. Title-slot writers are serialised; dynamic slots
+                // are exclusively owned. GPU_UPLOAD never takes this branch.
+                unsafe { (*data as *const u32).add(index as usize).read_volatile() == word }
+            } else {
+                self.metadata_cache.as_ref().is_some_and(|cache| cache.same_word(index, word))
+            };
+            if same { metadata::stride_publication(false); return; }
+            #[cfg(test)]
+            metadata::STRIDE_STORES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -5800,6 +5815,8 @@ impl HostHeap {
                 }
                 entry.write_volatile(word);
             }
+            if let Some(cache) = &self.metadata_cache { cache.word_published(index, word); }
+            metadata::stride_publication(true);
         }
     }
 
@@ -5815,6 +5832,14 @@ impl HostHeap {
         } else if !self.addressed.remove(index) {
             return;
         }
+        // The current guest record was already checked under the slot lock.
+        // Never use this cache to skip that check, or read a GPU_UPLOAD mapping.
+        if self.metadata_cache.as_ref().is_some_and(|cache| cache.same(index, address)) {
+            metadata::address_publication(false);
+            return;
+        }
+        #[cfg(test)]
+        metadata::ADDRESS_STORES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: mirror callers bound index to the title slots. The header
         // and entries are aligned u64s. The final null entry is never written.
         unsafe {
@@ -5826,6 +5851,8 @@ impl HostHeap {
                 table.add(index as usize + 1).write_volatile(address);
             }
         }
+        if let Some(cache) = &self.metadata_cache { cache.published(index, address); }
+        metadata::address_publication(true);
     }
 
     /// A raw CPU copy can change the guest address before a draw needs the
