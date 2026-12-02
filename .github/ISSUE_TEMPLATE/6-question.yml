@@ -1,0 +1,30 @@
+name: Question
+description: A question about setting up, running or building Darner.
+title: "[question] "
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not post game files, copyrighted footage, or links to either.** No attached game data, no gameplay or cutscene videos, no download links. Such posts are removed.
+
+        For a question. Check the [troubleshooting guide](../src/branch/main/docs/troubleshooting.md) and the README first. If something is broken, open a crash, graphics or performance issue instead, with its logs.
+        Search the [open issues](../issues) first; if yours is there, add to it instead.
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Checked first
+      options:
+        - label: I searched the open and closed issues, and this isn't already reported. (If it is, I add to that issue instead.)
+          required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you checked already
+      description: The docs you read, the settings you tried, and the release or commit you use.

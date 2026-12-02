@@ -1,1 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: Known problems and fixes
+    url: https://git.gtahub.st/TrustNo1/Darner/src/branch/main/docs/troubleshooting.md
+    about: Check here first. It covers the errors people ask about most.
+  - name: Known crash addresses
+    url: https://git.gtahub.st/TrustNo1/Darner/src/branch/main/docs/crash-addresses.md
+    about: Look up the +0x... address from your crashes.log.
