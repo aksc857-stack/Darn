@@ -695,9 +695,12 @@ impl Player {
                             | Cmd::ResolveRegion { dst, dst_sub, .. } => {
                                 to = Some((*dst, *dst_sub, false));
                             }
-                            Cmd::ClearTarget { view, .. } | Cmd::ClearDepth { view, .. } => {
+                            Cmd::ClearTarget { view, .. }
+                            | Cmd::ClearDepth { view, .. }
+                            | Cmd::ClearUavFloat { view, .. } => {
                                 to = self.seen_by(view).map(|s| (view.res, s.0, false));
                             }
+                            Cmd::Upscale { .. } => to = c.upscale_output().map(|res| (res, ALL, false)),
                             _ => {}
                         }
                         if let Some((res, sub, is_copy)) = to {
@@ -729,7 +732,8 @@ impl Player {
                         Cmd::Dispatch { .. } => "Dispatch",
                         Cmd::Indirect { .. } if dispatches => "indirect Dispatch",
                         Cmd::Indirect { .. } => "indirect draw",
-                        Cmd::ClearTarget { .. } | Cmd::ClearDepth { .. } => "clear",
+                        Cmd::ClearTarget { .. } | Cmd::ClearDepth { .. } | Cmd::ClearUavFloat { .. } => "clear",
+                        Cmd::Upscale { .. } => "DLSS upscaling",
                         Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "resolve",
                         _ => "copy",
                     };

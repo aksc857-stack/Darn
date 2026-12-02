@@ -551,6 +551,43 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    upscaler: Upscaler,
+}
+
+/// DLSS for the frame's upscalings ([`Cmd::Upscale`]): Streamline on the
+/// replay's device, set up when the frame has one.
+#[derive(Default)]
+struct Upscaler {
+    ready: bool,
+    /// Frame numbers given to Streamline, one per evaluation recorded.
+    frames: std::sync::atomic::AtomicU64,
+    /// Evaluations Streamline refused, and the first reason.
+    failed: AtomicUsize,
+    why: std::sync::Mutex<Option<String>>,
+}
+
+impl Upscaler {
+    /// What went wrong since the last call, for a report.
+    fn failures(&self) -> Option<String> {
+        let n = self.failed.swap(0, Ordering::Relaxed);
+        let why = self.why.lock().unwrap_or_else(|e| e.into_inner()).take();
+        (n > 0).then(|| {
+            format!(
+                "{n} DLSS upscalings were not evaluated ({}): their outputs keep what they had",
+                why.unwrap_or_default()
+            )
+        })
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if self.upscaler.ready
+            && let Some(line) = crate::streamline::replay_shut_down()
+        {
+            tracing::info!("{line}");
+        }
+    }
 }
 
 /// What a command of a list is timed as.
@@ -627,8 +664,10 @@ impl Player {
                 .map(|n| format!("recorder: {n}"))
                 .collect(),
             frame,
+            upscaler: Upscaler::default(),
         };
         player.check()?;
+        player.set_up_upscaler();
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
@@ -681,6 +720,79 @@ impl Player {
     fn note(&mut self, n: String) {
         tracing::warn!("{n}");
         self.notes.push(n);
+    }
+
+    /// Streamline with DLSS on this device, if the frame has upscalings: the
+    /// model and the fixes of the first one (one run of the title asks for
+    /// one of each).
+    fn set_up_upscaler(&mut self) {
+        let first = self.commands.iter().flatten().find_map(|c| match c {
+            Cmd::Upscale { preset, asked, .. } => Some((*preset, *asked)),
+            _ => None,
+        });
+        let Some((preset, asked)) = first else { return };
+        let n = self.commands.iter().flatten().filter(|c| matches!(c, Cmd::Upscale { .. })).count();
+        match crate::streamline::replay_init(&self.device, preset, asked) {
+            Ok(()) => {
+                self.upscaler.ready = true;
+                self.notes.push(format!("{n} DLSS upscalings are evaluated again with Streamline (DARNER_STREAMLINE_DIR)"));
+            }
+            Err(why) => self.note(format!(
+                "{n} DLSS upscalings cannot be evaluated: {why}; their outputs keep what they had (set DARNER_STREAMLINE_DIR to NVIDIA's files)"
+            )),
+        }
+    }
+
+    /// A DLSS upscaling of the frame, evaluated into `l` ([`Cmd::Upscale`]).
+    fn upscale(&self, l: &ID3D12GraphicsCommandList, c: &Cmd) {
+        let Cmd::Upscale {
+            textures,
+            mode,
+            camera,
+            sizes,
+            reset,
+            flags,
+            pre_exposure,
+            ..
+        } = c
+        else {
+            return;
+        };
+        if !self.upscaler.ready {
+            return;
+        }
+        let fail = |why: String| {
+            self.upscaler.failed.fetch_add(1, Ordering::Relaxed);
+            let mut first = self.upscaler.why.lock().unwrap_or_else(|e| e.into_inner());
+            if first.is_none() {
+                tracing::warn!("a DLSS upscaling was not evaluated: {why}");
+                *first = Some(why);
+            }
+        };
+        let mut given: crate::streamline::Textures = Default::default();
+        for &(which, id, state) in textures {
+            let Some(t) = self.resource(id) else {
+                return fail(format!("texture #{id} is not in the replay"));
+            };
+            if let Some(slot) = given.get_mut(which as usize) {
+                *slot = Some((t.clone(), state));
+            }
+        }
+        let camera = crate::streamline::plan::Camera {
+            jitter: [camera[0], camera[1]],
+            motion_scale: [camera[2], camera[3]],
+            render: [sizes[0], sizes[1]],
+            output: [sizes[2], sizes[3]],
+            near: camera[4],
+            far: camera[5],
+            fov_y: camera[6],
+            reset: *reset,
+            flags: *flags,
+        };
+        let frame = self.upscaler.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Err(why) = crate::streamline::replay_evaluate(l, &given, &camera, *pre_exposure, *mode, frame) {
+            fail(why);
+        }
     }
 
     /// Says what of the frame is not there.
@@ -1809,6 +1921,7 @@ impl Player {
                 Cmd::Predication { res, .. } => _ = named.insert(*res),
                 Cmd::ResolveQuery { dst, .. } => _ = named.insert(*dst),
                 Cmd::ClearUavFloat { view, .. } => _ = named.insert(view.res),
+                Cmd::Upscale { textures, .. } => named.extend(textures.iter().map(|t| t.1)),
                 _ => {}
             }
         }
@@ -1879,6 +1992,7 @@ impl Player {
                         | Cmd::CopyResource { dst, .. }
                         | Cmd::ResolveQuery { dst, .. } => _ = written.insert(*dst),
                         Cmd::ClearUavFloat { view, .. } => _ = written.insert(view.res),
+                        Cmd::Upscale { .. } => written.extend(c.upscale_output()),
                         Cmd::CopyTexture {
                             dst: Loc::Sub { res, .. } | Loc::Placed { res, .. },
                             ..
@@ -2700,6 +2814,7 @@ impl Player {
                         "clears"
                     }
                     Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "resolves",
+                    Cmd::Upscale { .. } => "DLSS upscalings",
                     _ => self.copy_kind(c),
                 };
                 let runs = match c {
@@ -3047,6 +3162,7 @@ impl Player {
                         l.ClearRenderTargetView(view(v), color, rects);
                     }
                 }
+                Cmd::Upscale { .. } => self.upscale(l, c),
                 Cmd::ClearUavFloat { heap, index, view: v, color, rects } => {
                     if let Some((versions, step)) = self.descriptors.get(heap)
                         && let Some(version) = versions.get(version)
@@ -3298,7 +3414,9 @@ impl Player {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let built = self.build(&submits, o)?;
+        report.notes.extend(self.upscaler.failures());
+        Ok((built, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.

@@ -139,6 +139,23 @@ report counts them). `--no-merge` runs the copies as recorded.
 
 The `--diverge` family runs the recorded copies without the merge.
 
+## DLSS
+
+NGX launches DLSS's kernels past the list's methods, so the recorder never
+sees them. Each DLSS upscaling (`DARNER_DLSS=1`, `darner play --dlss`) is
+therefore written down as one command, `Upscale`, where Streamline recorded
+it: its textures and states, the mode, the model asked for, the camera
+(jitter, motion scale, planes, reset, FidelityFX flags), the pre-exposure and
+the jitter and motion vector fixes (`DARNER_DLSS_JITTER`, `DARNER_DLSS_MV`).
+The replay loads Streamline on its own device (from `DARNER_STREAMLINE_DIR`,
+or where `darner play` finds NVIDIA's files) and evaluates DLSS again there:
+its time is in the frame's, as "DLSS upscalings", and `--pixel` names it as
+what wrote the output. DLSS keeps its history: the first loop starts without
+it, the next ones have the frame's own. Without Streamline the report says
+so and the output keeps what it had (the picture is then of an older frame
+or black). Captures made before this have no `Upscale`: their pictures and
+times are without DLSS.
+
 ## Limits
 
 - Translated ray tracing uses compute dispatches. The by-address directory

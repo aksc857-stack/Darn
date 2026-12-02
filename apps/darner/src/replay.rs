@@ -234,6 +234,16 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    // A capture's DLSS upscalings are evaluated again (`Cmd::Upscale`): with
+    // NVIDIA's files from where `darner play` finds them.
+    if std::env::var_os("DARNER_STREAMLINE_DIR").is_none_or(|v| v.is_empty())
+        && let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(crate::play::streamline_dir))
+    {
+        // SAFETY: called before any other thread is started.
+        unsafe { std::env::set_var("DARNER_STREAMLINE_DIR", dir) };
+    }
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::os::windows::fs::FileExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -52,12 +53,15 @@ pub(super) struct Phase {
     /// recorded.
     submits: u32,
     missing: u32,
+    /// Completed captures so far in this process.
+    captures: u32,
+    /// Folder of the most recently completed capture.
+    pub(super) last_finished: Option<PathBuf>,
 }
 
-impl Phase {
-    pub(super) fn done(&self) -> bool {
-        matches!(self.stage, Stage::Done)
-    }
+fn multi(r: &Recorder) -> bool {
+    r.settings.at == At::Trigger
+        || std::env::var_os("DARNER_RECORD_MULTI").is_some_and(|v| v == "1")
 }
 
 /// A submission to a queue other than the drawing one: left out.
@@ -154,10 +158,11 @@ fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
 /// The capture failed.
 fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Sync)) {
     tracing::error!("frame recorder: the capture failed: {e}");
-    let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
-    phase.stage = Stage::Done;
+    let _ = std::fs::write(r.current_folder().join("failed.txt"), e.to_string());
+    phase.stage = if multi(r) { Stage::Waiting } else { Stage::Done };
+    phase.captures += 1;
     r.watching.store(false, Ordering::SeqCst);
-    r.arm(false);
+    r.arm(r.settings.always);
     let held = std::mem::take(&mut *lock(&r.held));
     drop(held);
 }
@@ -173,18 +178,35 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
     let mut finished = None;
     match &mut phase.stage {
         Stage::Waiting => {
-            let due = match r.settings.at {
-                At::Seconds(s) => r.began.elapsed().as_secs_f64() >= s,
-                At::Frame(f) => presents >= f,
-                At::Trigger => false,
-            };
+            let due = phase.captures == 0
+                && match r.settings.at {
+                    At::Seconds(s) => r.began.elapsed().as_secs_f64() >= s,
+                    At::Frame(f) => presents >= f,
+                    At::Trigger => false,
+                };
             // Polled at every present, also when due, so that the edge is not missed.
             let key = capture_key_pressed();
-            if due || key || r.settings.folder.join("go").exists() {
+            let go_file = r.settings.folder.join("go");
+            let triggered = go_file.exists();
+            if due || key || triggered {
                 if key {
                     tracing::info!(presents, "frame recorder: {} pressed, the capture starts", CAPTURE_KEY.1);
                 }
-                tracing::info!(presents, "frame recorder: lists are recorded from now on");
+                if triggered {
+                    let _ = std::fs::remove_file(&go_file);
+                }
+                if phase.captures > 0
+                    && let Err(e) = r.advance_folder()
+                {
+                    stop(r, &mut phase, &e);
+                    return;
+                }
+                lock(&r.writes).clear();
+                tracing::info!(
+                    presents,
+                    folder = %r.current_folder().display(),
+                    "frame recorder: lists are recorded from now on"
+                );
                 r.arm(true);
                 phase.stage = Stage::Armed(presents);
             }
@@ -219,9 +241,13 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
             match done {
                 Ok(false) => {}
                 Ok(true) => {
+                    let cap_folder = c.folder.clone();
                     r.watching.store(false, Ordering::SeqCst);
-                    r.arm(false);
-                    if let Stage::Capturing(c) = std::mem::replace(&mut phase.stage, Stage::Done) {
+                    r.arm(r.settings.always);
+                    phase.captures += 1;
+                    phase.last_finished = Some(cap_folder);
+                    let next_stage = if multi(r) { Stage::Waiting } else { Stage::Done };
+                    if let Stage::Capturing(c) = std::mem::replace(&mut phase.stage, next_stage) {
                         finished = Some((c, std::mem::take(&mut *lock(&r.held))));
                     }
                 }
@@ -348,6 +374,7 @@ unsafe impl Send for CpuBuffer {}
 unsafe impl Sync for CpuBuffer {}
 
 struct Capture {
+    folder: PathBuf,
     worker: Worker,
     others: Vec<Worker>,
     started: bool,
@@ -388,6 +415,7 @@ impl Capture {
         for (queue, _) in queues.iter().filter(|q| q.0 != direct.0) {
             others.push(Worker::new(&device, queue)?);
         }
+        let folder = r.current_folder();
         Ok(Capture {
             worker: Worker::new(&device, &direct.0)?,
             others,
@@ -401,16 +429,17 @@ impl Capture {
             known: HashSet::new(),
             viewed: HashSet::new(),
             blocks: Vec::new(),
-            deltas: File::create(r.folder.join("deltas.bin"))?,
+            deltas: File::create(folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
             lists: Vec::new(),
             submits: Vec::new(),
             presents: Vec::new(),
-            present_file: File::create(r.folder.join("present.bin"))?,
+            present_file: File::create(folder.join("present.bin"))?,
             present_at: 0,
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            folder,
         })
     }
 
@@ -596,7 +625,7 @@ impl Capture {
                 D3D12_RESOURCE_FLAG_NONE,
             )?);
         }
-        let file = File::create(r.folder.join("contents.bin"))?;
+        let file = File::create(self.folder.join("contents.bin"))?;
         let end = AtomicU64::new(0);
         let contents: std::sync::Mutex<Vec<Content>> = std::sync::Mutex::default();
         let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
@@ -955,7 +984,7 @@ impl Capture {
         self.present_at += total;
         match gpu::rgb(width, height, pitch, desc.Format.0, bytes) {
             Some(rgb) => std::fs::write(
-                r.folder.join(format!("frame-{}.png", self.frame)),
+                self.folder.join(format!("frame-{}.png", self.frame)),
                 png(width, height, &rgb),
             )?,
             None => r.problem("the presented format is not shown in a PNG"),
@@ -1132,9 +1161,10 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
         };
-        frame.write(&r.folder.join("frame.bin"))?;
-        std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
-        tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
+        r.link_shaders(&self.folder)?;
+        frame.write(&self.folder.join("frame.bin"))?;
+        std::fs::write(self.folder.join("notes.txt"), notes.join("\n"))?;
+        tracing::info!(folder = %self.folder.display(), "frame recorder: the frame is captured");
         Ok(())
     }
 }

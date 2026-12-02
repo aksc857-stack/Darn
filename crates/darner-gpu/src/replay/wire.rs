@@ -202,6 +202,11 @@ macro_rules! wire_enum {
 pub const NONE: u32 = 0;
 /// All subresources.
 pub const ALL: u32 = u32::MAX;
+/// Which of an upscaling's `textures` is the one it writes: `streamline::OUTPUT`,
+/// written out as a number because the `capture_probe` example compiles this file
+/// on its own, outside the crate (`record.rs` checks the two agree).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
+pub const UPSCALE_OUTPUT: u32 = 6;
 
 /// What a descriptor slot holds: the view last made in it. `res` and
 /// `counter` are object ids; `desc` the view's description as D3D12 lays it
@@ -376,12 +381,31 @@ wire_enum! {
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
         36 Predication { res: u32, at: u64, op: i32 },
+        /// A DLSS upscaling (Streamline's `slEvaluateFeature`) where the
+        /// title's FidelityFX dispatch was. NGX launches its kernels past
+        /// the list's methods, so they are not in the capture: the replay
+        /// evaluates DLSS again from what is here. `textures`: (which of
+        /// `streamline::COLOUR`..`OUTPUT`, resource id, state); `camera`:
+        /// jitter, motion scale, near, far, field of view; `sizes`: render,
+        /// output; `asked`: the jitter and motion vector fixes asked
+        /// (`DARNER_DLSS_JITTER`, `DARNER_DLSS_MV`).
+        37 Upscale {
+            textures: Vec<(u32, u32, u32)>,
+            mode: u32,
+            preset: u32,
+            camera: [f32; 7],
+            sizes: [u32; 4],
+            reset: bool,
+            flags: u32,
+            pre_exposure: f32,
+            asked: [f32; 4],
+        },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 36;
+const LAST_CMD: u8 = 37;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -411,7 +435,18 @@ impl Cmd {
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
+                    | Cmd::Upscale { .. }
             )
+    }
+
+    /// The texture an upscaling writes.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
+    pub fn upscale_output(&self) -> Option<u32> {
+        let Cmd::Upscale { textures, .. } = self else { return None };
+        textures
+            .iter()
+            .find(|&&(which, _, _)| which == UPSCALE_OUTPUT)
+            .map(|&(_, res, _)| res)
     }
 
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
@@ -836,6 +871,17 @@ pub(crate) mod tests {
                 rects,
             },
             Cmd::Predication { res: 42, at: 16, op: 1 },
+            Cmd::Upscale {
+                textures: vec![(0, 11, 192), (1, 12, 192), (6, 13, 8)],
+                mode: 2,
+                preset: 0,
+                camera: [0.25, -0.5, 1706.0, 960.0, 10_000.0, 0.15, 1.0],
+                sizes: [1706, 960, 2560, 1440],
+                reset: true,
+                flags: 9,
+                pre_exposure: 1.5,
+                asked: [1.0, 1.0, 1.0, 1.0],
+            },
         ]
     }
 

@@ -1064,7 +1064,7 @@ fn fetched_streamline(dir: &Path) -> bool {
 /// The folder with NVIDIA's files: the one `DARNER_STREAMLINE_DIR` names,
 /// where `get-dlss` puts them, or beside this program (a repository's
 /// `nvidia-sdk`, or the files themselves).
-fn streamline_dir(here: &Path) -> Option<PathBuf> {
+pub(crate) fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("DARNER_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     // Ours only once a fetch finished there; a folder of one's own may hold less (DLSS alone).
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64")).filter(|d| fetched_streamline(d));

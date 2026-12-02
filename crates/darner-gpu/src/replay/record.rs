@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
@@ -26,6 +26,9 @@ use super::hook::{self, method, noted_entry, orig};
 use super::states::{self, Change, States};
 use super::wire::{self, ALL, Barrier, Cmd, Loc, NONE, Part, Place, Slot, Va, Wire, slot};
 use super::{gpu, pso, snap};
+
+// The replay finds an upscaling's output by this number (`wire::UPSCALE_OUTPUT`).
+const _: () = assert!(wire::UPSCALE_OUTPUT as usize == crate::streamline::OUTPUT);
 
 type Ptr = *mut c_void;
 type Out = *mut *mut c_void;
@@ -295,6 +298,7 @@ struct QueueState {
 
 /// Shader code, written to `shaders.bin` as it is met, once each.
 pub(super) struct Codes {
+    path: PathBuf,
     file: Option<std::fs::File>,
     at: u64,
     index: HashMap<[u8; 32], u32>,
@@ -325,8 +329,8 @@ impl Ids {
 
 pub(super) struct Recorder {
     pub(super) settings: Settings,
-    /// Where this process' capture goes.
-    pub(super) folder: PathBuf,
+    /// Where the active capture goes (advances to `capture-<n>` on each trigger).
+    folder: Mutex<PathBuf>,
     pub(super) began: std::time::Instant,
     next: AtomicU32,
     ids: Ids,
@@ -403,22 +407,27 @@ fn ours() -> bool {
     OURS.with(|o| o.get() > 0)
 }
 
+fn create_capture_folder(root: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut n = 1;
+    loop {
+        let folder = root.join(format!("capture-{n}"));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl Recorder {
     fn new(settings: Settings) -> std::io::Result<Recorder> {
-        std::fs::create_dir_all(&settings.folder)?;
-        let mut n = 1;
-        let folder = loop {
-            let folder = settings.folder.join(format!("capture-{n}"));
-            match std::fs::create_dir(&folder) {
-                Ok(()) => break folder,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(e),
-            }
-        };
-        let file = std::fs::File::create(folder.join("shaders.bin"))?;
+        let folder = create_capture_folder(&settings.folder)?;
+        let shaders_path = folder.join("shaders.bin");
+        let file = std::fs::File::create(&shaders_path)?;
         Ok(Recorder {
             settings,
-            folder,
+            folder: Mutex::new(folder),
             began: std::time::Instant::now(),
             next: AtomicU32::new(1),
             ids: Ids::default(),
@@ -433,6 +442,7 @@ impl Recorder {
             queries: Mutex::default(),
             names: Mutex::default(),
             codes: Mutex::new(Codes {
+                path: shaders_path,
                 file: Some(file),
                 at: 0,
                 index: HashMap::new(),
@@ -448,6 +458,33 @@ impl Recorder {
             problems: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
+    }
+
+    pub(super) fn current_folder(&self) -> PathBuf {
+        lock(&self.folder).clone()
+    }
+
+    /// Creates a fresh `capture-<n>` folder for the next capture in the same process.
+    pub(super) fn advance_folder(&self) -> std::io::Result<PathBuf> {
+        let next = create_capture_folder(&self.settings.folder)?;
+        *lock(&self.folder) = next.clone();
+        lock(&self.problems).clear();
+        lock(&self.writes).clear();
+        Ok(next)
+    }
+
+    /// Ensures `folder/shaders.bin` holds every shader recorded so far (hard-linked when possible).
+    pub(super) fn link_shaders(&self, folder: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut codes = lock(&self.codes);
+        if let Some(file) = codes.file.as_mut() {
+            let _ = file.flush();
+        }
+        let dst = folder.join("shaders.bin");
+        if dst != codes.path && !dst.exists() && std::fs::hard_link(&codes.path, &dst).is_err() {
+            std::fs::copy(&codes.path, &dst)?;
+        }
+        Ok(())
     }
 
     fn id(&self) -> u32 {
@@ -842,7 +879,7 @@ pub(crate) fn from_env(device: &ID3D12Device) {
 /// made nothing the frame will use. Where the capture will be.
 pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathBuf> {
     let r = Recorder::new(settings)?;
-    let folder = r.folder.clone();
+    let folder = r.current_folder();
     if RECORDER.set(r).is_err() {
         return Err(std::io::Error::other("the recorder is already on"));
     }
@@ -894,6 +931,52 @@ fn query(p: Ptr, iid: &GUID) -> Option<IUnknown> {
     }
 }
 
+/// What a DLSS upscaling was recorded with, for [`upscale`].
+pub(crate) struct Upscaling<'a> {
+    /// (which of `streamline::COLOUR`..`OUTPUT`, texture, state).
+    pub textures: &'a [(usize, Ptr, u32)],
+    pub mode: u32,
+    pub preset: u32,
+    pub camera: [f32; 7],
+    pub sizes: [u32; 4],
+    pub reset: bool,
+    pub flags: u32,
+    pub pre_exposure: f32,
+    pub asked: [f32; 4],
+}
+
+/// A DLSS upscaling Streamline recorded into `list` (a list of ours the
+/// recorder hooked): written down as one command where it is, because NGX
+/// launches its kernels past the list's methods and nothing of it would be
+/// in the capture otherwise (`Cmd::Upscale`; the replay evaluates it again).
+pub(crate) fn upscale(list: Ptr, up: &Upscaling) {
+    let Some(r) = recorder() else { return };
+    if ours() || !r.armed.load(Ordering::Relaxed) {
+        return;
+    }
+    // Looked up, not taken from the list's table: a list the recorder did
+    // not see made has no state of ours.
+    let Some(state) = read(&r.lists).get(&(list as usize)).cloned() else {
+        r.problem("a DLSS upscaling was recorded into a list the recorder did not see made: it is not in the capture");
+        return;
+    };
+    state.push(&Cmd::Upscale {
+        textures: up
+            .textures
+            .iter()
+            .map(|&(which, t, s)| (which as u32, r.resource(t), s))
+            .collect(),
+        mode: up.mode,
+        preset: up.preset,
+        camera: up.camera,
+        sizes: up.sizes,
+        reset: up.reset,
+        flags: up.flags,
+        pre_exposure: up.pre_exposure,
+        asked: up.asked,
+    });
+}
+
 /// Names an object for reports.
 pub fn name(object: &impl Interface, text: &str) {
     if let Some(r) = recorder() {
@@ -912,7 +995,7 @@ pub fn present(texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
 /// Where the capture is, once it is done.
 pub fn finished() -> Option<PathBuf> {
     let r = recorder()?;
-    lock(&r.submits).done().then(|| r.folder.clone())
+    lock(&r.submits).last_finished.clone()
 }
 
 /// Sets a method of a table to a function of its type.

@@ -2549,6 +2549,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     // (`DARNER_CARD_TIMES=1`: the evaluation's own time on the card.)
     let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
     let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    // `DARNER_RECORD`: NGX's kernels do not go through the list's methods,
+    // so the frame recorder is told of the upscaling itself.
+    #[cfg(any(feature = "diagnostics", feature = "record"))]
+    if let Ok(done) = &recorded {
+        record_for_replay(host.list.as_raw(), &textures, &camera, up.pre_exposure, done.mode, &plan.asked);
+    }
     crate::cardmeter::end(&host.list, timed);
     let recorded = match recorded {
         Ok(recorded) => recorded,
@@ -2599,7 +2605,81 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
 
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
 /// output: the host textures DLSS is given and the states they are in.
-type Textures = [Option<(ID3D12Resource, u32)>; 7];
+pub type Textures = [Option<(ID3D12Resource, u32)>; 7];
+
+/// The frame recorder's copy of an upscaling ([`evaluate`]).
+#[cfg(any(feature = "diagnostics", feature = "record"))]
+fn record_for_replay(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, mode: u32, asked: &Asked) {
+    if !crate::replay::record::on() {
+        return;
+    }
+    let given: Vec<(usize, *mut c_void, u32)> = textures
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.as_ref().map(|(t, state)| (i, t.as_raw(), *state)))
+        .collect();
+    crate::replay::record::upscale(
+        list,
+        &crate::replay::record::Upscaling {
+            textures: &given,
+            mode,
+            preset: asked.preset,
+            camera: [
+                camera.jitter[0],
+                camera.jitter[1],
+                camera.motion_scale[0],
+                camera.motion_scale[1],
+                camera.near,
+                camera.far,
+                camera.fov_y,
+            ],
+            sizes: [camera.render[0], camera.render[1], camera.output[0], camera.output[1]],
+            reset: camera.reset,
+            flags: camera.flags,
+            pre_exposure,
+            asked: [asked.jitter[0], asked.jitter[1], asked.mvec[0], asked.mvec[1]],
+        },
+    );
+}
+
+/// For `darner replay`: Streamline loaded and handed the replay's `device`,
+/// with DLSS Super Resolution only, the model `preset` and the jitter and
+/// motion vector fixes `fixes` the capture was made with. Once a process.
+#[cfg(feature = "diagnostics")]
+pub fn replay_init(device: &ID3D12Device, preset: u32, fixes: [f32; 4]) -> Result<(), String> {
+    if PLAN.get().is_some() {
+        return if DLSS_READY.load(Acquire) { Ok(()) } else { Err("Streamline was set up before, without DLSS".into()) };
+    }
+    let mut asked = Asked::from_env()?;
+    asked.dlss = true;
+    asked.framegen = false;
+    asked.fsr_framegen = false;
+    asked.present_hook = false;
+    asked.preset = preset;
+    asked.jitter = [fixes[0], fixes[1]];
+    asked.mvec = [fixes[2], fixes[3]];
+    load_and_init(&asked, false, false)?;
+    if !PLAN.get().is_some_and(|plan| plan.dlss) {
+        return Err("DLSS Super Resolution is not supported here".into());
+    }
+    // (No frame generation: no queue is made through a proxy.)
+    let _ = device_made(device);
+    if DLSS_READY.load(Acquire) { Ok(()) } else { Err("Streamline did not take the device".into()) }
+}
+
+/// For `darner replay`: the upscaling of a capture's `Cmd::Upscale`
+/// recorded into `list` (open), frame `id` (a new one per evaluation).
+#[cfg(feature = "diagnostics")]
+pub fn replay_evaluate(list: &ID3D12GraphicsCommandList, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, mode: u32, id: u64) -> Result<(), String> {
+    record_mode(list.as_raw(), textures, camera, pre_exposure, id, Some(mode)).map(|_| ())
+}
+
+/// For `darner replay`, at its end: Streamline shut down before the device
+/// goes (its guide asks for that order).
+#[cfg(feature = "diagnostics")]
+pub fn replay_shut_down() -> Option<String> {
+    shut_down()
+}
 
 fn formats(textures: &Textures) -> Vec<i32> {
     textures
