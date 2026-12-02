@@ -546,6 +546,7 @@ fn record_clamp(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let timed = crate::cardmeter::begin_clamp(l, crate::cardmeter::Own::Clamp);
     unsafe {
         // Earlier shader writes to the argument, count, and budget buffers first.
         crate::barstat::rb(l, &first[..first_len]);
@@ -561,6 +562,7 @@ fn record_clamp(
         }
         crate::barstat::rb(l, &[after]);
     }
+    crate::cardmeter::end(l, timed);
     true
 }
 
@@ -645,6 +647,8 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let timed = crate::cardmeter::begin_clamp(&list.list,
+        if roots { crate::cardmeter::Own::RootClamp } else { crate::cardmeter::Own::BatchClamp });
     batch::record(
         c,
         &list.list,
@@ -654,6 +658,7 @@ pub(crate) fn open_batch(
         jobs,
         wait,
     );
+    crate::cardmeter::end(&list.list, timed);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { if roots { batch::Table::new_roots(at, base, ids) } else { batch::Table::new(at, base, ids) } }, dst))

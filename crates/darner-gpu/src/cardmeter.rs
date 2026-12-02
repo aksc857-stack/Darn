@@ -31,6 +31,12 @@
 //! repeating pass orders, with inverse-probability weighted counts and time.
 //! Whole-list/class timings stay unsampled. The default remains one; samples
 //! are estimates, and an absent sampled row is not evidence of zero cost.
+//!
+//! DARNER_CLAMP_TIMES=1 adds separately sampled argument-clamp intervals,
+//! including their barriers. They are already inside title-list/pipeline
+//! time, not additional time to add to those totals. This distinguishes
+//! helper overhead from shader work after indirect grouping alone did not
+//! improve the local RTX4080 result (runs196/197,2026-12-02).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -67,13 +73,48 @@ pub(crate) enum Own {
     /// DLSS's evaluation, inside the title's list that asks for it
     /// (`crate::streamline`): counted in the title's lists too.
     Dlss = 1,
+    Clamp = 2,
+    BatchClamp = 3,
+    RootClamp = 4,
 }
 
-const OWNS: usize = 2;
+const OWNS: usize = 5;
 const OWN_NAMES: [&str; OWNS] = [
     "preludes ahead of the title's lists (lists of their own)",
     "DLSS evaluation (inside the title's lists)",
+    "argument clamps with barriers (sampled, inside title lists)",
+    "batched argument clamps with barriers (sampled, inside title lists)",
+    "root-record argument clamps with barriers (sampled, inside title lists)",
 ];
+
+fn clamp_times() -> bool { crate::asked_for!("DARNER_CLAMP_TIMES") }
+static CLAMP_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn clamp_sample_period() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| std::env::var("DARNER_CLAMP_SAMPLE").ok()
+        .and_then(|v| v.parse::<u32>().ok()).unwrap_or(16).clamp(1,1024))
+}
+
+/// One sampled helper interval, without changing pipeline/binding state.
+pub(crate) fn begin_clamp(list: &ID3D12GraphicsCommandList, kind: Own) -> Span {
+    if !clamp_times() || !times() { return Span::NONE; }
+    let i = kind as usize;
+    if i < Own::Clamp as usize { return Span::NONE; }
+    static NEXT: [AtomicU64; OWNS] = [const { AtomicU64::new(0) }; OWNS];
+    let weight = clamp_sample_period();
+    if !crate::sampling::selected(NEXT[i].fetch_add(1,Relaxed), weight) { return Span::NONE; }
+    begin_weighted(list, Kind::Own(kind), weight)
+}
+
+fn add_own_sample(total: &mut (u64,u64), begin: u64, end: u64, frequency: u64, weight: u32) {
+    total.1 = total.1.saturating_add(u64::from(weight));
+    if end > begin && frequency != 0 {
+        let ns = ((end-begin) as u128 * 1_000_000_000 / frequency as u128).min(10_000_000_000);
+        let us = (ns * u128::from(weight) / 1000).min(u128::from(u64::MAX)) as u64;
+        total.0 = total.0.saturating_add(us);
+    }
+}
 
 /// The title's lists by what they bind, for [`times`]: a class each.
 const PASS_NAMES: [&str; 5] = [
@@ -412,6 +453,7 @@ fn begin_weighted(list: &ID3D12GraphicsCommandList, kind: Kind, weight: u32) -> 
         if matches!(kind, Kind::Pipeline) {
             DROPPED.fetch_add(1, Relaxed);
         }
+        if matches!(kind, Kind::Own(o) if o as usize >= Own::Clamp as usize) { CLAMP_DROPPED.fetch_add(1,Relaxed); }
         return Span::NONE;
     }
     let pair = m.next;
@@ -774,8 +816,13 @@ fn report(t: &Times) {
         tracing::info!("  card times: title's lists, {name}: {:6.2} ms a frame in {:6.1} lists", ms(us), n as f64 / frames);
     }
     for (i, name) in OWN_NAMES.iter().enumerate() {
+        if i >= Own::Clamp as usize && !clamp_times() { continue; }
         let (us, n) = t.own[i];
         tracing::info!("  card times: {name}: {:6.2} ms a frame in {:6.1}", ms(us), n as f64 / frames);
+    }
+    if clamp_times() {
+        tracing::info!(one_in=clamp_sample_period(), untimed=CLAMP_DROPPED.load(Relaxed),
+            "argument clamp timings are weighted samples inside title totals; untimed pairs since start");
     }
 }
 
@@ -849,8 +896,7 @@ pub(crate) fn collect() {
             }
             Kind::Own(own) => {
                 let e = &mut m.times.own[own as usize];
-                e.0 += us;
-                e.1 += 1;
+                add_own_sample(e, begin, end, m.frequency, weight);
             }
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
@@ -958,6 +1004,11 @@ mod tests {
         let mut near_limit = (u64::MAX - 1, u64::MAX - 1, u64::MAX - 1);
         add_pipeline_sample(&mut near_limit, 1, 11, 1, 8, 3);
         assert_eq!(near_limit, (u64::MAX, u64::MAX, u64::MAX));
+        let mut own = (0,0);
+        add_own_sample(&mut own, 7,12,10_000_000,8);
+        assert_eq!(own,(4,8),"weight before rounding a sub-microsecond interval");
+        add_own_sample(&mut own, 12,7,10_000_000,8);
+        assert_eq!(own,(4,16));
     }
 
     #[cfg(any(feature = "diagnostics", feature = "gpu-validation"))]
@@ -970,6 +1021,7 @@ mod tests {
         assert!(crate::switch::on("DARNER_D3D12_DEBUG") && crate::switch::on("DARNER_D3D12_ERROR_ABORT") && pipelines());
         assert!(!crate::host::late());
         assert_eq!(pipeline_sample_period(), 8);
+        if clamp_times() { assert!(times()); assert_eq!(clamp_sample_period(),8); }
         let host = crate::host::host().expect("software host required");
         let _: ID3D12InfoQueue = host.device.cast().expect("validation required");
         // SAFETY: read-only adapter query before synthetic commands.
@@ -982,6 +1034,7 @@ mod tests {
             "[RootSignature(\"\")] [numthreads(1,1,1)] void main() {}",s!("main"),s!("cs_5_1"),
         ).unwrap();
         let mut picked = Vec::new();
+        let mut own_picked = Vec::new();
         // SAFETY: synthetic code and objects remain alive until synchronous
         // completion; every selected query pair ends on the same open list.
         unsafe {
@@ -996,9 +1049,12 @@ mod tests {
             list.list.SetPipelineState(&pso);
             for _ in 0..512 {
                 let span = begin_named(&list.list, "synthetic sampled");
+                let own = begin_clamp(&list.list, Own::BatchClamp);
                 list.list.Dispatch(1,1,1);
+                end(&list.list, own);
                 end_pipeline(&list.list, span, 1);
                 if span.raw() != u32::MAX { picked.push(span.raw()); }
+                if own.raw() != u32::MAX { own_picked.push(own.raw()); }
             }
             assert!(!picked.is_empty() && picked.len() < 512);
             {
@@ -1008,6 +1064,8 @@ mod tests {
                     assert_eq!(meter.pending.iter().find(|p| p.0 == *pair).unwrap().3, 8);
                 }
                 assert_eq!(DROPPED.load(Relaxed), 0);
+                for pair in &own_picked { assert_eq!(meter.pending.iter().find(|p|p.0==*pair).unwrap().3,8); }
+                assert_eq!(CLAMP_DROPPED.load(Relaxed),0);
             }
             list.close();
             assert_eq!(host.log_messages(), None);
@@ -1021,6 +1079,12 @@ mod tests {
         assert_eq!(meter.by_pipeline.get("synthetic sampled").unwrap().0, picked.len() as u64 * 8);
         assert_eq!(meter.by_pipeline.get("synthetic sampled").unwrap().2, picked.len() as u64 * 8);
         assert!(picked.iter().all(|pair| !meter.pending.iter().any(|p| p.0 == *pair)));
+        if clamp_times() {
+            assert!(!own_picked.is_empty() && own_picked.len()<512);
+            assert_eq!(meter.times.own[Own::BatchClamp as usize].1,own_picked.len() as u64*8);
+            assert!(own_picked.iter().all(|pair|!meter.pending.iter().any(|p|p.0==*pair)));
+            eprintln!("sampled own pairs: {}, weight8 verified after software completion",own_picked.len());
+        }
     }
 
     #[test]
