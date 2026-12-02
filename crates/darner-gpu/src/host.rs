@@ -5627,7 +5627,10 @@ struct Deferred {
     /// The copies into it the prelude makes.
     card_copies: Vec<card_copy::CardCopy>,
     /// Where each range copied lies in it.
-    card_seen: std::collections::HashMap<(u64, u64), u64>,
+    card_seen: std::collections::HashMap<(u64, u64, u64), u64>,
+    /// Snapshot table slots, retained until completion and restored before
+    /// submission if a later recorded operation can write their source.
+    card_views: Vec<card_copy::ViewCopy>,
     /// What shaders of this recording write of title memory in place, and
     /// whether they write any.
     card_written: crate::indirect::batch::WriteLog,
@@ -5715,6 +5718,7 @@ impl Deferred {
         self.card_used = 0;
         self.card_copies.clear();
         self.card_seen.clear();
+        self.card_views.clear();
         self.card_written = Default::default();
         self.card_written_any = false;
         self.card_copied.clear();

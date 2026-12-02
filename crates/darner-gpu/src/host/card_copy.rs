@@ -11,7 +11,7 @@
 //! bytes are the CPU's as the submission's sends left them, and the prelude
 //! runs after those sends, so the copy reads what the draw would. A window
 //! declared written by the card after the draw was recorded, by a list
-//! recorded later but sent ahead, makes the prelude wait as for mode 1.
+//! recorded later but sent ahead, is restored to its source before submission.
 //!
 //! With renderer port 1 a draw reads the title's buffers where the title has
 //! them, in PC memory: each load crosses the bus. The decals of a city frame
@@ -30,9 +30,11 @@
 //! What it assumes: what a draw reads of title memory in place is what the
 //! title's CPU wrote before it submitted, as port 1 does. Not copied: bytes
 //! that shaders or copies of the same list wrote ahead of the draw. A table
-//! made again later in the same list keeps its copy, even if a shader wrote
-//! those bytes since. With shader writes into title memory in place by a list
-//! ahead of it in the submission, the prelude first waits for them.
+//! can keep its descriptor after a later shader write. Before submission,
+//! every snapshot of a source declared GPU-written is restored to that source
+//! and its prelude copy omitted. This includes previously cached tables and
+//! later-recorded writers. A software read/write/read regression on 2026-12-02
+//! read the first value twice without this restoration, with validation clean.
 
 use super::*;
 use std::sync::atomic::AtomicU64;
@@ -149,8 +151,9 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 /// Since the last line: copies, their bytes, ranges viewed again from an
-/// earlier copy, ranges read in place because written, too big, or full.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// earlier copy, ranges read in place because written, too big, or full;
+/// restored views, then copies and bytes retained for the prelude.
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub(crate) fn log(frames: f64) {
     if !on() {
@@ -160,7 +163,8 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "small placed buffers of tables copied to the card ahead of their lists, per frame (DARNER_TABLE_COPY): {:.1} copies, \
          {:.1} KB; {:.1} viewed again from a copy; read in place: {:.1} written in the list, {:.1} over {} bytes, {:.1} past \
-         the ring or the count",
+         the ring or the count; {:.1} table views restored after later writes; \
+         {:.1} copies {:.1} KB kept for the prelude",
         t[0],
         t[1] / 1024.0,
         t[2],
@@ -168,11 +172,26 @@ pub(crate) fn log(frames: f64) {
         t[4],
         most_bytes(),
         t[5],
+        t[6],
+        t[7],
+        t[8] / 1024.0,
     );
 }
 
 /// A copy the prelude makes: host buffer, offset in it, offset in the ring, bytes.
 pub(super) type CardCopy = (ID3D12Resource, u64, u64, u64);
+
+/// A table's private slot, and the source it must read if a later operation
+/// makes the prelude snapshot stale. Both buffer and descriptor heap are held
+/// through the list's completion, independently of the title's object refs.
+pub(super) struct ViewCopy {
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    at: u64,
+    view: crate::descriptor::host::CopiedBufferView,
+    restored: bool,
+}
 
 impl HostList {
     /// Where a copy of `len` bytes of title memory in place at `address` (in
@@ -183,7 +202,7 @@ impl HostList {
         if !eligible(mode(), shadow.in_place(), || shadow.read_over_bus()) {
             return None;
         }
-        if len == 0 || len > most_bytes() {
+        if len == 0 || len > most_bytes() || shadow.offset_in(address).is_none() || len > shadow.left(address) {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -196,7 +215,7 @@ impl HostList {
         let end = address + len;
         let written = deferred.card_written.touches(address, len)
             || deferred.placed_written.iter().any(|(dst, to, _)| (*dst as u64) < end && address < *to as u64);
-        let seen = deferred.card_seen.get(&(address, len)).copied();
+        let seen = deferred.card_seen.get(&(shadow.id(), address, len)).copied();
         let at = match take(len, align, written, seen, deferred.card_copies.len(), deferred.card_used, [most_bytes(), most_copies() as u64, ring_bytes()]) {
             Take::Copy(at) => {
                 deferred.card_used = at + len;
@@ -204,7 +223,7 @@ impl HostList {
                 if !shadow.in_place() {
                     deferred.card_copied.push(std::sync::Arc::clone(shadow));
                 }
-                deferred.card_seen.insert((address, len), at);
+                deferred.card_seen.insert((shadow.id(), address, len), at);
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 STATS[1].fetch_add(len, Ordering::Relaxed);
                 at
@@ -234,8 +253,42 @@ impl HostList {
         if !on() {
             return None;
         }
+        let mut deferred = self.deferred();
+        let written: std::collections::BTreeSet<u64> = deferred.card_views.iter().filter(|v| {
+            v.restored || v.shadow.card_written()
+                || deferred.card_written.touches(v.address, v.len)
+                || deferred.placed_written.iter().any(|&(from, to, _)|
+                    (from as u64) < v.address.saturating_add(v.len) && v.address < to as u64)
+        }).map(|v| v.at).collect();
+        let mut live = std::collections::BTreeSet::new();
+        for v in &mut deferred.card_views {
+            if written.contains(&v.at) {
+                if !v.restored {
+                    if !v.view.restore(&v.shadow.buffer, v.shadow.offset(v.address)) {
+                        fail(format_args!("cannot restore a mutable source of a copied table"));
+                    }
+                    v.restored = true;
+                    STATS[6].fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                live.insert(v.at);
+            }
+        }
+        let copies: Vec<_> = deferred.card_copies.iter().filter(|c| live.contains(&c.2)).cloned().collect();
+        STATS[7].fetch_add(copies.len() as u64, Ordering::Relaxed);
+        STATS[8].fetch_add(copies.iter().map(|c| c.3).sum::<u64>(), Ordering::Relaxed);
+        deferred.card_ring.clone().filter(|_| !copies.is_empty()).map(|ring| (ring, copies))
+    }
+
+    pub(crate) fn card_view(&self, shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64,
+        len: u64, at: u64, view: crate::descriptor::host::CopiedBufferView) {
+        self.deferred().card_views.push(ViewCopy { shadow, address, len, at, view, restored: false });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card_view_status(&self) -> (usize, usize, usize) {
         let deferred = self.deferred();
-        deferred.card_ring.clone().filter(|_| !deferred.card_copies.is_empty()).map(|ring| (ring, deferred.card_copies.clone()))
+        (deferred.card_copies.len(), deferred.card_views.len(), deferred.card_views.iter().filter(|v| v.restored).count())
     }
 
     /// Whether a host copy the prelude copies from (mode 2) was declared

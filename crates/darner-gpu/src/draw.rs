@@ -6918,8 +6918,9 @@ impl State {
                     && let Some((start, len, element)) = crate::descriptor::host::placed_buffer_bytes(&view)
                     && let Some(shadow) = crate::shadow::find(start, len)
                     && let Some((ring, at)) = list.card_copy(&shadow, start, len, element)
-                    && host.placed_copy_at(index, &view, &ring, at)
+                    && let Some(copied) = host.placed_copy_at(index, &view, &ring, at, heap)
                 {
+                    list.card_view(shadow, start, len, at, copied);
                     readable(list, ResourceType::Srv, &view);
                     constants = true;
                     continue;
@@ -9847,6 +9848,10 @@ float4 main(uint id : SV_VertexID) : SV_Position {
     }
 }
 
+
+#[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
+#[path = "draw/card_copy_tests.rs"]
+mod card_copy_tests;
 
 #[cfg(all(test, any(feature = "diagnostics", feature = "gpu-validation")))]
 mod null_root_tests {

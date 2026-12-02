@@ -155,7 +155,32 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// Owned console heap reference for descriptor updates deferred to submission.
+/// Stored as an address as with query::Reference; refcounts and host heap
+/// metadata are thread-safe, and the reference is released after execution.
+#[cfg(windows)]
+pub(crate) struct HeapRef(usize);
+
+#[cfg(windows)]
+impl HeapRef {
+    pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        heap(self.0 as This).host()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeapRef {
+    fn drop(&mut self) { release(self.0 as This); }
+}
+
 impl Heap {
+    #[cfg(windows)]
+    pub(crate) fn hold(&self) -> HeapRef {
+        let this = std::ptr::from_ref(self).cast();
+        object::add_ref(this);
+        HeapRef(this as usize)
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS

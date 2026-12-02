@@ -6042,11 +6042,13 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a dynamic one) the placed buffer view `view` over a
-    /// copy of its bytes at `at` in `ring` ([`placed_buffer_bytes`]); false
-    /// (the slot is not made) if the host would refuse it.
-    pub(crate) fn placed_copy_at(&self, index: u32, view: &View, ring: &ID3D12Resource, at: u64) -> bool {
+    /// copy of its bytes at `at` in `ring` ([`placed_buffer_bytes`]). Keeps
+    /// the destination handles so submission can restore a mutable source.
+    pub(crate) fn placed_copy_at(&self, index: u32, view: &View, ring: &ID3D12Resource, at: u64,
+        owner: &super::Heap) -> Option<CopiedBufferView> {
+        debug_assert!(owner.host().is_some_and(|h| std::ptr::eq(h, self)));
         let View::Placed(false, _, desc) = view else {
-            return false;
+            return None;
         };
         let mut desc = srv_desc(desc[..10].try_into().unwrap_or(&[0; 10]));
         // SAFETY: a buffer view's union member; a plain query of a live buffer.
@@ -6054,14 +6056,18 @@ impl HostHeap {
             desc.Anonymous.Buffer.FirstElement = 0;
             ring.GetDesc().Width
         };
-        let Some(kept) = buffer_srv_on(ring, at, width, desc, self.at(index), self.twin(index), None) else {
-            return false;
-        };
+        let kept = buffer_srv_on(ring, at, width, desc, self.at(index), self.twin(index), None)?;
         self.put(index);
         self.twin_made(index, twinned(view));
         self.write_stride(index, view_stride_word(view));
         self.keep(index, kept);
-        true
+        Some(CopiedBufferView {
+            owner: owner.hold(),
+            index,
+            to: self.cpu(index),
+            twin: (twinned(view) && self.twins.get(index as usize).is_some()).then(|| self.cpu(self.raw + index)),
+            desc,
+        })
     }
 }
 
@@ -13291,6 +13297,45 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
             h.release(h.id(), slot, 2, true);
         }
+    }
+}
+
+/// A private dynamic table slot redirected to a small GPU snapshot. The heap
+/// reference retains its descriptor memory and console bookkeeping together.
+/// Restoring changes only the buffer and offset: format, bounds, raw twins and
+/// stride metadata stay identical. The caller retains the source through GPU
+/// completion; translated table ranges allow descriptor changes before submit.
+pub(crate) struct CopiedBufferView {
+    owner: super::HeapRef,
+    index: u32,
+    to: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+}
+
+impl CopiedBufferView {
+    pub(crate) fn restore(&self, buffer: &ID3D12Resource, at: u64) -> bool {
+        let Some(owner) = self.owner.host() else { return false };
+        // SAFETY: a query of the live source held by the snapshot record.
+        let width = unsafe { buffer.GetDesc().Width };
+        let to = staged(false, 0).unwrap_or(self.to);
+        let twin = self.twin.map(|t| staged(false, 1).unwrap_or(t));
+        if buffer_srv_on(buffer, at, width, self.desc, to, twin, None).is_none() {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        // SAFETY: the owned heap retains both destinations; these thread-local
+        // source descriptors are copied before reuse, as in HostHeap::put.
+        unsafe {
+            if to.ptr != self.to.ptr {
+                host.device.CopyDescriptorsSimple(1, self.to, to, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            if let (Some(to), Some(from)) = (self.twin, twin) && to.ptr != from.ptr {
+                host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+        owner.keep_ref(self.index, Some(buffer));
+        true
     }
 }
 
