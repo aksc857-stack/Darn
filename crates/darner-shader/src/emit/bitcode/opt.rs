@@ -30,6 +30,10 @@
 //!   non-aliasing writes preserve unrelated reads, forward thread-private
 //!   stores to loads, reuse consecutive shared reads, and drop overwritten
 //!   dead local/shared stores within a block.
+//! - [`DOM_LOADS`]: matching raw SRV reads in dominated blocks share a result
+//!   only when every incoming path preserves the same memory definition. From
+//!   lobomfz/VIctory-xmem fd19a206 (Lucalocastro), adapted to this fork's
+//!   alias-aware local forwarding and existing pass bits. Opt-in until measured.
 //! - [`LICM`]: pure, non-trapping loop-invariant instructions are hoisted out
 //!   of natural loops to their dominating preheader (splitting a conditional
 //!   entry edge lazily when needed).
@@ -44,6 +48,10 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+
+#[cfg(all(test, windows))]
+#[path = "opt/dom_gpu_tests.rs"]
+mod dom_gpu_tests;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -78,13 +86,16 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// Raw SRV load reuse across dominated blocks with no intervening writes.
+pub const DOM_LOADS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one, [`WIDE`] too
-/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
-pub const DEFAULT: u32 = ALL;
+/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out),
+/// but not [`DOM_LOADS`], an experiment (`1023` asks for it as well).
+pub const DEFAULT: u32 = ALL & !DOM_LOADS;
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -121,6 +132,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -465,14 +477,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
-                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
+                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS | DOM_LOADS) != 0 {
                     changed |= self.merge(passes);
                 }
                 if passes & FOLD != 0 {
@@ -1697,7 +1709,44 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
+    /// A join inherits a memory definition only if all predecessors are already
+    /// visited and agree. Unvisited loop backedges keep a fresh region at the
+    /// header, preventing reuse of an earlier iteration's read. Block and write
+    /// instruction IDs occupy disjoint ranges. Any write/barrier is conservative
+    /// here, including stores which the separate local forwarding pass removes.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(self.blocks[b].body.iter().rev()
+                .find(|&&i| self.class(effects, i) == Effect::Writes)
+                .map_or(entry[b], |&i| n + i as usize));
+        }
+        entry
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") { return None; }
+        let V::Inst(handle) = *args.get(1)? else { return None };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else { return None };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" { return None; }
+        let V::Const(props) = *a.get(2)? else { return None };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else { return None };
+        // RawBuffer SRV only, no UAV/coherent/ROV flags. The entire call
+        // identity includes function, handle, offset, component mask and alignment.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`DOM_LOADS`] and [`BARRIERS`]: one walk
     /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -1705,6 +1754,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1786,6 +1836,7 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1923,10 +1974,12 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else { None };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -1935,6 +1988,7 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
+                if class == Effect::Writes { region = self.blocks.len() + i as usize; }
                 match self.insts[i as usize].op.clone() {
                     Op::Load(_) if class == Effect::Pure => {
                         barriers.on_load(PtrRoot::ConstGlobal(0));
@@ -4095,6 +4149,67 @@ mod tests {
             then,
             other,
             join,
+        }
+    }
+
+    /// CPU graph checks for the xmem DOM_LOADS port. GPU fixtures separately
+    /// validate real DXIL types and numerical results; these synthetic calls
+    /// isolate the dominance and memory invalidation rules.
+    #[test]
+    fn dominated_raw_srv_reads_preserve_writes_barriers_loops_and_call_identity() {
+        for passes in [DOM_LOADS, DOM_LOADS | LOADS | REUSE] {
+            for case in 0..15 {
+                let Diamond { k: Kit { mut m, b, writes, .. }, then, other, join, x, y, c } = diamond();
+                let word = m.int(32);
+                let props = m.named_struct("dx.types.ResourceProperties", vec![word, word]);
+                let ty = m.func_ty(word, vec![word, word, props]);
+                let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+                let ty = m.func_ty(word, vec![word; 6]);
+                let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+                let (op, zero, mask, align) = (m.i32(216), m.i32(0), m.i32(1), m.i32(4));
+                let kind = m.i32(match case { 4 => 0x100b, 5 => 10, 6 => 0x400b, _ => 11 });
+                let desc = m.aggregate(props, &[kind, zero]);
+                let h = m.call(b, annotate, vec![op, x, desc]);
+                let h2 = if case == 7 { m.call(b, annotate, vec![op, y, desc]) } else { h };
+                let op = m.i32(139);
+                // A read in just one branch never dominates the join.
+                let first_block = if case == 8 { then } else { b };
+                let first = m.call(first_block, load, vec![op, h, x, zero, mask, align]);
+                match case {
+                    1 => { m.call(other, writes, vec![x, y]); }
+                    2 => {
+                        let void = m.void(); let ty = m.func_ty(void, vec![word, word]);
+                        let barrier = m.function("dx.op.barrier", ty, Some(Attr::NoUnwind), false);
+                        let code = m.i32(80); let mode = m.i32(9);
+                        m.call(other, barrier, vec![code, mode]);
+                    }
+                    3 | 12 => {
+                        let tail = m.new_block();
+                        m.terminate(join, Term::CondBr(c, then, tail));
+                        m.terminate(tail, Term::Ret);
+                        if case == 3 { m.call(then, writes, vec![y, x]); }
+                    }
+                    9 => {
+                        let ptr = m.global("counter", word, 3);
+                        m.atomic(other, super::super::Rmw::Add, ptr, mask);
+                    }
+                    10 => { m.call(b, writes, vec![x, y]); }
+                    _ => {}
+                }
+                let second_offset = if case == 11 { y } else { x };
+                let second_mask = if case == 13 { m.i32(3) } else { mask };
+                let second_align = if case == 14 { m.i32(8) } else { align };
+                let second = m.call(join, load, vec![op, h2, second_offset, zero, second_mask, second_align]);
+                let reaching_first = if case == 8 {
+                    let value = m.phi(join, word);
+                    m.set_phi(value, vec![(first, then), (zero, other)]);
+                    value
+                } else { first };
+                m.call(join, writes, vec![reaching_first, second]);
+                m.optimise(passes);
+                assert_eq!(stores(&m, join), [vec![reaching_first, if case == 0 { first } else { second }]],
+                    "case={case} passes={passes}");
+            }
         }
     }
 
