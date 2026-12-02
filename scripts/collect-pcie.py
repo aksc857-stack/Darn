@@ -44,6 +44,9 @@ def collect(pid, output, interval):
                         raise RuntimeError(f"NVML PCIe counter {counter}: {code}")
                     rates.append(value.value)
                 writer.writerow([dt.datetime.now(dt.timezone.utc).isoformat(), f"{sampled-began:.6f}", *rates])
+                # The benchmark's owned job ends at its hard deadline; retain
+                # the last samples even if process teardown skips this finally.
+                f.flush()
                 time.sleep(max(0, interval - (time.perf_counter() - sampled)))
     finally:
         if initialized:
