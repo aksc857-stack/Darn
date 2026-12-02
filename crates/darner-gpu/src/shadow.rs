@@ -2001,12 +2001,14 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// of the card's budget is left. Most of the windows on the card can sit
 /// idle for a long time while every window made after them is read over the
 /// bus. One idle this long gives its room back to the next window made.
-fn card_windows_idle_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+fn card_windows_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("DARNER_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        std::env::var("DARNER_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok())
     })
 }
+
+mod window_cache;
 
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
@@ -7846,6 +7848,7 @@ pub(crate) fn let_go_idle() {
     release_idle_mirrors();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    let cache_pressure = window_cache::pressure();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -7862,19 +7865,9 @@ pub(crate) fn let_go_idle() {
             idle_ms = idle_ms.min(shared_ms);
         }
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let idle = window_cache::pick(&map, idle_ms, card_ms, cache_pressure, |used, ms| {
+            crate::host::long_ago(used, ms, IDLE_FRAMES)
+        });
         let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         drop(map);
         crate::host::sweeper::held(crate::host::sweeper::Held::Windows, held);
