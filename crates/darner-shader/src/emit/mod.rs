@@ -1526,7 +1526,7 @@ const DEPTH_HBO: [u8; 16] = [0x6e, 0x87, 0xde, 0x15, 0xf8, 0x3d, 0xa7, 0xf6, 0x9
 /// wave of 64 lanes to a group and no barrier on the console; its plain lowering is two host
 /// waves trading values through 26 group barriers, as a wave OR is used as data. Paired it
 /// translates and validates with 13 barriers, each reached by the group's one host wave, and
-/// 2.3 times the code (docs/arc-perf-frame.md). Not timed on the card when made the default.
+/// 2.3 times the code (VIctory-NVIDIA's docs/arc-perf-frame.md). Not timed on the card when made the default.
 fn hbo_paired(digest: &[u8; 16]) -> bool {
     *digest == DEPTH_HBO
         && lower::host_intel()
