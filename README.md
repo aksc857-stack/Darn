@@ -1265,7 +1265,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Window, display and frame pacing</b> (27 settings)</summary>
+<details><summary><b>Window, display and frame pacing</b> (28 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -1280,6 +1280,7 @@ For logs and tests:
 | `DARNER_FULLSCREEN_RES` | WIDTHxHEIGHT, e.g. 2560x1440 | the screen's size | The screen size fullscreen fits the picture into, if Windows reports the wrong one. | None. |
 | `DARNER_ICON` | game, 0, or a .ico or .png file path | game (the game's own logo) | The window and taskbar icon: the game's logo from your installation, 0 for the plain Windows icon, or a picture file of your own. | None. |
 | `DARNER_KEEP_AWAKE` | 0 = off | on (not set) | Keeps the screen on while the game runs. Controller input does not count as activity for Windows, so the display could otherwise turn off mid-game. 0 leaves it to your power plan. | None. |
+| `DARNER_LOCK_ASPECT` | 0 = off | on (not set) | Keeps the game window's client area at the picture's aspect ratio when resized by dragging any edge or corner. 0 lets the window stretch freely. | None. |
 | `DARNER_MENU_FPS` | 1000 (no cap), 120, 60, 30, or any number 1 to 1000 | 1000 (no cap) | The frame rate cap saved by the F1 menu: the most frames per second shown. 30 is what the console runs at. Also in F1: PICTURE > FRAME RATE CAP. | A cap never raises fps; one the PC always reaches keeps pacing even and the card cooler and quieter. |
 | `DARNER_PACE` | a number of display refreshes (0 to 64), or auto | 0 (off: each frame shown as soon as it is ready) | Shows every frame for exactly this many refreshes of your display, for even pacing on screens without G-SYNC or FreeSync (at 240 Hz, 8 is 30 fps). auto starts near 30 fps and adjusts to what the PC keeps up with. The game is held to that rate. | Caps the frame rate; smoother pacing (94% of frames exactly on time at 8 in one test). |
 | `DARNER_PANEL` | 0, 1 | 0 (off) | The panel of numbers in the top corner: frame times, card and memory use, what was skipped or waited for. F3 shows or hides it while playing. Also in F1: STATS PANEL > STATS PANEL (F3). | Negligible. |

@@ -360,6 +360,129 @@ struct Windowed {
 }
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
+/// Initial aspect ratio remembered per top-level title window, used by
+/// `WM_SIZING` until the host swap chain reports its live dimensions.
+static WINDOW_ASPECT: Mutex<Vec<(usize, i32, i32)>> = Mutex::new(Vec::new());
+
+fn store_window_aspect(hwnd: HWND, orig_w: i32, orig_h: i32) {
+    let dims = if orig_w > 0 && orig_h > 0 {
+        Some((orig_w, orig_h))
+    } else {
+        client_size(hwnd)
+    };
+    let Some((w, h)) = dims else { return };
+    let key = hwnd as usize;
+    let mut table = WINDOW_ASPECT.lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|&(id, ..)| id != key);
+    table.push((key, w, h));
+}
+
+fn remove_window_aspect(hwnd: HWND) {
+    let key = hwnd as usize;
+    let mut table = WINDOW_ASPECT.lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|&(id, ..)| id != key);
+}
+
+fn window_aspect(hwnd: HWND) -> Option<(i32, i32)> {
+    if let Some((w, h)) = darner_gpu::swap_chain_size() {
+        return Some((w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32));
+    }
+    let key = hwnd as usize;
+    let table = WINDOW_ASPECT.lock().unwrap_or_else(|e| e.into_inner());
+    table.iter().find(|&&(id, ..)| id == key).map(|&(_, w, h)| (w, h))
+}
+
+fn lock_aspect_enabled() -> bool {
+    std::env::var_os("DARNER_LOCK_ASPECT").is_none_or(|v| v != "0")
+}
+
+/// Constrains a `WM_SIZING` outer window rectangle so the client area retains
+/// `aspect_w : aspect_h`, accounting for non-client chrome (`chrome_w`,
+/// `chrome_h`) and anchoring the edge or corner opposite the one being dragged.
+fn retain_aspect_rect(
+    rect: &mut RECT,
+    edge: usize,
+    aspect_w: i32,
+    aspect_h: i32,
+    chrome_w: i32,
+    chrome_h: i32,
+    cur_cw: i32,
+    cur_ch: i32,
+) {
+    if aspect_w <= 0 || aspect_h <= 0 {
+        return;
+    }
+    let chrome_w = chrome_w.max(0);
+    let chrome_h = chrome_h.max(0);
+    let aw = f64::from(aspect_w);
+    let ah = f64::from(aspect_h);
+    const MIN_LONG: i32 = 160;
+    let (min_w, min_h) = if aspect_w >= aspect_h {
+        (MIN_LONG, ((f64::from(MIN_LONG) * ah / aw).round() as i32).max(1))
+    } else {
+        (((f64::from(MIN_LONG) * aw / ah).round() as i32).max(1), MIN_LONG)
+    };
+    let height_for = |cw: i32| ((f64::from(cw) * ah / aw).round() as i32).max(min_h);
+    let width_for = |ch: i32| ((f64::from(ch) * aw / ah).round() as i32).max(min_w);
+
+    let raw_cw = ((rect.right - rect.left) - chrome_w).max(min_w);
+    let raw_ch = ((rect.bottom - rect.top) - chrome_h).max(min_h);
+
+    match edge as u32 {
+        wm::WMSZ_LEFT => {
+            let ch = height_for(raw_cw);
+            rect.left = rect.right - (raw_cw + chrome_w);
+            rect.bottom = rect.top + (ch + chrome_h);
+        }
+        wm::WMSZ_RIGHT => {
+            let ch = height_for(raw_cw);
+            rect.right = rect.left + (raw_cw + chrome_w);
+            rect.bottom = rect.top + (ch + chrome_h);
+        }
+        wm::WMSZ_TOP => {
+            let cw = width_for(raw_ch);
+            rect.top = rect.bottom - (raw_ch + chrome_h);
+            rect.right = rect.left + (cw + chrome_w);
+        }
+        wm::WMSZ_BOTTOM => {
+            let cw = width_for(raw_ch);
+            rect.bottom = rect.top + (raw_ch + chrome_h);
+            rect.right = rect.left + (cw + chrome_w);
+        }
+        wm::WMSZ_TOPLEFT | wm::WMSZ_TOPRIGHT | wm::WMSZ_BOTTOMLEFT | wm::WMSZ_BOTTOMRIGHT => {
+            let dw = (raw_cw - cur_cw).abs() as f64 / aw;
+            let dh = (raw_ch - cur_ch).abs() as f64 / ah;
+            let (cw, ch) = if dh > dw {
+                (width_for(raw_ch), raw_ch)
+            } else {
+                (raw_cw, height_for(raw_cw))
+            };
+            let outer_w = cw + chrome_w;
+            let outer_h = ch + chrome_h;
+            match edge as u32 {
+                wm::WMSZ_TOPLEFT => {
+                    rect.left = rect.right - outer_w;
+                    rect.top = rect.bottom - outer_h;
+                }
+                wm::WMSZ_TOPRIGHT => {
+                    rect.right = rect.left + outer_w;
+                    rect.top = rect.bottom - outer_h;
+                }
+                wm::WMSZ_BOTTOMLEFT => {
+                    rect.left = rect.right - outer_w;
+                    rect.bottom = rect.top + outer_h;
+                }
+                wm::WMSZ_BOTTOMRIGHT => {
+                    rect.right = rect.left + outer_w;
+                    rect.bottom = rect.top + outer_h;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Makes `hwnd` borderless over `area` (screen coordinates), keeping what
 /// it was to go back to.
 ///
@@ -800,6 +923,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if on_screen_top_level {
+            store_window_aspect(hwnd, orig_w, orig_h);
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             super::icon::start(hwnd);
@@ -958,6 +1082,7 @@ extern "system" fn window_proc(
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
+            remove_window_aspect(hwnd);
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
@@ -1115,6 +1240,30 @@ extern "system" fn window_proc(
             toggle_fullscreen(hwnd);
         }
         return 0;
+    }
+    // Retain the picture's aspect ratio when drag-resizing the top-level window
+    // (`DARNER_LOCK_ASPECT=0` allows free stretching).
+    if message == wm::WM_SIZING
+        && lparam != 0
+        && !offscreen()
+        && lock_aspect_enabled()
+        // SAFETY: a plain query of the window this message is for.
+        && unsafe { wm::GetParent(hwnd) }.is_null()
+        && let Some((aw, ah)) = window_aspect(hwnd)
+    {
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        // SAFETY: `hwnd` is this thread's live window; `lparam` is a valid `RECT` pointer for `WM_SIZING`.
+        unsafe {
+            if wm::GetWindowRect(hwnd, &mut wr) != 0 && wm::GetClientRect(hwnd, &mut cr) != 0 {
+                let cur_cw = (cr.right - cr.left).max(1);
+                let cur_ch = (cr.bottom - cr.top).max(1);
+                let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
+                let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+                retain_aspect_rect(&mut *(lparam as *mut RECT), wparam, aw, ah, chrome_w, chrome_h, cur_cw, cur_ch);
+                return 1;
+            }
+        }
     }
     // `DARNER_WINDOW_OFFSCREEN`: a move of a top-level window stays off the
     // screen, and nothing activates it.
@@ -1930,5 +2079,92 @@ mod tests {
         assert_eq!(client_xy(((540_i32 << 16) | 960_i32) as isize), (960, 540));
         let neg = ((-12_i16 as u16 as usize) << 16) | (-5_i16 as u16 as usize);
         assert_eq!(client_xy(neg as isize), (-5, -12));
+    }
+
+    #[test]
+    fn retain_aspect_rect_preserves_client_ratio_on_all_edges_and_corners() {
+        let (cw_chrome, ch_chrome) = (16, 39);
+        // Drag right edge to 1920 client width -> 1080 client height, top-left anchored.
+        let mut r = RECT { left: 100, top: 50, right: 100 + 1920 + cw_chrome, bottom: 50 + 720 + ch_chrome };
+        retain_aspect_rect(&mut r, wm::WMSZ_RIGHT as usize, 2560, 1440, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.left, r.top, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (100, 50, 1920, 1080));
+
+        // Drag left edge -> right edge stays anchored.
+        let mut r = RECT { left: 200, top: 50, right: 200 + 1600 + cw_chrome, bottom: 50 + 720 + ch_chrome };
+        let orig_right = r.right;
+        retain_aspect_rect(&mut r, wm::WMSZ_LEFT as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.right, r.top, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (orig_right, 50, 1600, 900));
+
+        // Drag bottom edge to 900 client height -> 1600 client width, top-left anchored.
+        let mut r = RECT { left: 100, top: 50, right: 100 + 1280 + cw_chrome, bottom: 50 + 900 + ch_chrome };
+        retain_aspect_rect(&mut r, wm::WMSZ_BOTTOM as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.left, r.top, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (100, 50, 1600, 900));
+
+        // Drag top edge -> bottom edge stays anchored.
+        let mut r = RECT { left: 100, top: 20, right: 100 + 1280 + cw_chrome, bottom: 20 + 900 + ch_chrome };
+        let orig_bottom = r.bottom;
+        retain_aspect_rect(&mut r, wm::WMSZ_TOP as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.left, r.bottom, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (100, orig_bottom, 1600, 900));
+
+        // Drag top-left corner horizontally -> bottom-right stays anchored.
+        let mut r = RECT { left: 400, top: 200, right: 400 + 1600 + cw_chrome, bottom: 200 + 750 + ch_chrome };
+        let (orig_right, orig_bottom) = (r.right, r.bottom);
+        retain_aspect_rect(&mut r, wm::WMSZ_TOPLEFT as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.right, r.bottom, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (orig_right, orig_bottom, 1600, 900));
+
+        // Drag bottom-right corner vertically more than horizontally -> height drives width, top-left anchored.
+        let mut r = RECT { left: 100, top: 50, right: 100 + 1300 + cw_chrome, bottom: 50 + 900 + ch_chrome };
+        retain_aspect_rect(&mut r, wm::WMSZ_BOTTOMRIGHT as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.left, r.top, r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (100, 50, 1600, 900));
+
+        // Minimum size clamp stays proportional (160x90 for 16:9).
+        let mut r = RECT { left: 100, top: 50, right: 100 + 20 + cw_chrome, bottom: 50 + 20 + ch_chrome };
+        retain_aspect_rect(&mut r, wm::WMSZ_RIGHT as usize, 16, 9, cw_chrome, ch_chrome, 1280, 720);
+        assert_eq!((r.right - r.left - cw_chrome, r.bottom - r.top - ch_chrome), (160, 90));
+    }
+
+    #[test]
+    fn wm_sizing_constrains_hooked_top_level_window() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("aspect"),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            640,
+            360,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread; `SendMessageW` runs synchronously.
+        unsafe {
+            let mut wr = RECT::default();
+            let mut cr = RECT::default();
+            assert_ne!(wm::GetWindowRect(hwnd, &mut wr), 0);
+            assert_ne!(wm::GetClientRect(hwnd, &mut cr), 0);
+            let chrome_w = (wr.right - wr.left) - (cr.right - cr.left);
+            let chrome_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+            let mut proposed = RECT {
+                left: wr.left,
+                top: wr.top,
+                right: wr.left + 800 + chrome_w,
+                bottom: wr.top + 300 + chrome_h,
+            };
+            let handled = wm::SendMessageW(
+                hwnd,
+                wm::WM_SIZING,
+                wm::WMSZ_RIGHT as usize,
+                (&raw mut proposed) as isize,
+            );
+            assert_eq!(handled, 1);
+            assert_eq!(proposed.right - proposed.left - chrome_w, 800);
+            assert_eq!(proposed.bottom - proposed.top - chrome_h, 450);
+            wm::DestroyWindow(hwnd);
+        }
     }
 }

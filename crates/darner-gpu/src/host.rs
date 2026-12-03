@@ -18595,6 +18595,24 @@ pub const BUFFERS: u32 = 8;
 /// `DARNER_SWAP_BUFFERS` took fewer): what Streamline is told.
 pub(crate) static SWAP_BUFFERS_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(BUFFERS);
 
+/// The host swap chain's dimensions, packed as `(width << 32) | height` (0 before
+/// the swap chain is created). Used by the window hook to lock drag-resizing to
+/// the rendered picture's exact aspect ratio.
+static SWAP_CHAIN_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn set_swap_chain_size(width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        SWAP_CHAIN_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    }
+}
+
+/// The host swap chain's current `(width, height)`, once created.
+pub fn swap_chain_size() -> Option<(u32, u32)> {
+    let packed = SWAP_CHAIN_SIZE.load(Ordering::Relaxed);
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 /// [`SWAP_BUFFERS_NOW`].
 pub(crate) fn swap_buffers_now() -> u32 {
     SWAP_BUFFERS_NOW.load(Ordering::Relaxed)
@@ -19887,6 +19905,7 @@ impl Host {
                     }
                     (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
                     SWAP_BUFFERS_NOW.store(buffers, Ordering::Relaxed);
+                    set_swap_chain_size(width, height);
                     crate::cardledger::swap_chain(&self.device, width, height, format, buffers);
                     tracing::info!(
                         width,
@@ -20445,6 +20464,7 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
+            set_swap_chain_size(width, height);
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list()?;
             copy.close();
