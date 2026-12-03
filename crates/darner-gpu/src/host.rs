@@ -19155,6 +19155,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
+        crate::texture::alias_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);

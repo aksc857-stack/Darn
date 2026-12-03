@@ -339,6 +339,8 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// into each other ([`direct`]).
 struct Through {
     buffer: Option<ID3D12Resource>,
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -348,8 +350,12 @@ struct Through {
 impl Through {
     /// Whether it was made for the two textures as they are now
     /// ([`through_fits`]).
-    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        through_fits(&self.parts, self.buffer.is_some(), written, read)
+    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC, direct: bool) -> bool {
+        // A replacement with the same formats/part count can still have
+        // another width, height or volume depth. Its old buffer footprints
+        // cannot describe a whole-subresource copy from that replacement.
+        self.written == *written && self.read == *read
+            && through_fits(&self.parts, self.buffer.is_some(), written, read, direct)
     }
 }
 
@@ -386,13 +392,14 @@ fn through_fits(
     buffered: bool,
     written: &D3D12_RESOURCE_DESC,
     read: &D3D12_RESOURCE_DESC,
+    direct: bool,
 ) -> bool {
     let Some((w, r)) = parts.first() else { return false };
     parts.len() == alias_parts(written) as usize
         && parts.len() == alias_parts(read) as usize
         && w.Footprint.Format == written.Format
         && r.Footprint.Format == read.Format
-        && buffered != direct(written.Format, read.Format)
+        && buffered != direct
 }
 
 #[cfg(test)]
@@ -441,18 +448,57 @@ mod alias_layout_tests {
         let written = texture(DXGI_FORMAT_R32_UINT, 3);
         let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3);
         let parts = layouts(&written, &read);
-        assert!(through_fits(&parts, true, &written, &read));
+        assert!(through_fits(&parts, true, &written, &read, false));
         // Another target at the view's memory, of the same size and width.
         let other = texture(DXGI_FORMAT_R16G16_FLOAT, 3);
-        assert!(!through_fits(&parts, true, &other, &read));
+        assert!(!through_fits(&parts, true, &other, &read, false));
         // The same format with another level count, either side.
         let fewer = texture(DXGI_FORMAT_R32_UINT, 2);
-        assert!(!through_fits(&parts, true, &fewer, &read));
+        assert!(!through_fits(&parts, true, &fewer, &read, false));
         let held = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1);
-        assert!(!through_fits(&parts, true, &written, &held));
-        // Without the buffer they were made with (`DARNER_ALIAS_DIRECT` is off here).
-        assert!(!through_fits(&parts, false, &written, &read));
-        assert!(!through_fits(&[], true, &written, &read));
+        assert!(!through_fits(&parts, true, &written, &held, false));
+        // Changing copy policy rebuilds the cached plan in either direction.
+        assert!(!through_fits(&parts, false, &written, &read, false));
+        assert!(!through_fits(&parts, true, &written, &read, true));
+        assert!(through_fits(&parts, false, &written, &read, true));
+        assert!(!through_fits(&[], true, &written, &read, false));
+    }
+
+    #[test]
+    fn direct_alias_policy_accepts_only_the_documented_integer_shared_exponent_pairs() {
+        use super::direct_formats;
+        let shared = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        for integer in [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT] {
+            assert!(direct_formats(integer, shared));
+            assert!(direct_formats(shared, integer));
+        }
+        for other in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN] {
+            assert!(!direct_formats(other, shared));
+            assert!(!direct_formats(shared, other));
+        }
+    }
+
+    #[test]
+    fn alias_plan_rejects_resized_replacements_even_with_the_same_formats_and_part_count() {
+        let written = texture(DXGI_FORMAT_R32_UINT, 3);
+        let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3);
+        let plan = super::Through { buffer: None, written, read, parts: layouts(&written, &read) };
+        assert!(plan.fits(&written, &read, true));
+        for field in 0..4 {
+            let mut other = written;
+            match field {
+                0 => other.Width *= 2,
+                1 => other.Height *= 2,
+                2 => other.SampleDesc.Count = 2,
+                _ => other.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            }
+            // The old format/part-count predicate alone accepts each one.
+            assert!(through_fits(&plan.parts, false, &other, &read, true));
+            assert!(!plan.fits(&other, &read, true));
+            other.Format = read.Format;
+            assert!(!plan.fits(&written, &other, true));
+        }
     }
 }
 
@@ -481,12 +527,32 @@ fn direct(
     written: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> bool {
+    crate::asked_for!("DARNER_ALIAS_DIRECT") && direct_formats(written, read)
+}
+
+/// D3D12's explicitly documented bit reinterpretations; equal texel width
+/// alone does not make arbitrary formats copy-compatible.
+fn direct_formats(
+    written: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::*;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_DIRECT").is_some_and(|v| v == "1"));
     let word = |f| f == DXGI_FORMAT_R32_UINT || f == DXGI_FORMAT_R32_SINT;
     let shared = |f| f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-    on && (word(written) && shared(read) || shared(written) && word(read))
+    word(written) && shared(read) || shared(written) && word(read)
+}
+
+// December 2026 trace: texture copies occupied ~3.2 ms of queue intervals,
+// not all exclusive/avoidable cost. Count the actual alias operations while
+// comparing the two bit-preserving paths; normal launches add no counters.
+static ALIAS_COPIES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+fn alias_profile() -> bool { crate::asked_for!("DARNER_ALIAS_PROFILE") }
+pub(crate) fn alias_line(frames: f64) {
+    if !alias_profile() { return; }
+    let [buffered, direct] = ALIAS_COPIES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(buffered_parts = buffered as f64 / frames, direct_parts = direct as f64 / frames,
+        "alias texture copies per frame (two commands per buffered part, one per direct part)");
 }
 
 /// The copy buffers of [`alias`], by the placed view's texture.
@@ -544,13 +610,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    // Snapshot once: an A/B phase may change while the plan is being made.
+    // Its allocation and reuse decision must describe the same copy policy.
+    let directly = direct(of_from.Format, of_to.Format);
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         // Made for these two textures as they are, or made again
         // ([`through_fits`]).
         let stale = match map.get(&(placed as usize)) {
-            Some(through) if through.fits(&of_from, &of_to) => None,
+            Some(through) if through.fits(&of_from, &of_to, directly) => None,
             Some(_) => map.remove(&(placed as usize)),
             None => None,
         };
@@ -613,7 +682,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let buffer = if direct(of_from.Format, of_to.Format) {
+                let buffer = if directly {
                     None
                 } else {
                     let Some(buffer) = host.uav_buffer(bytes[0]) else {
@@ -642,6 +711,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written: of_from,
+                    read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -679,6 +750,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    if alias_profile() {
+        ALIAS_COPIES[usize::from(through.buffer.is_none())]
+            .fetch_add(through.parts.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(buffer) = &through.buffer else {
         for index in 0..through.parts.len() {
             // SAFETY: an open list and live textures whose formats the
@@ -4756,6 +4831,7 @@ mod alias_copy_tests {
             }
             assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
+        eprintln!("direct alias readback verified all 6 format/direction cases, 3 mips and 2 layers, both copy paths");
     }
 }
 
