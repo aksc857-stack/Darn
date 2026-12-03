@@ -162,7 +162,7 @@ fn build(
             && e.index & 0xFFFF_0000 == container::BARY_SEMANTIC_INDEX
     }) {
         let mode = (hidden.index & 0xFFFF) as u8;
-        if !matches!(mode, 2 | 3 | 4 | 5 | 6 | 7) || hidden.cols != 3 || hidden.comp != 9 {
+        if !matches!(mode, 2..=7) || hidden.cols != 3 || hidden.comp != 9 {
             return Err(unsupported(
                 "barycentric fallback has an invalid basis input",
             ));
@@ -246,7 +246,7 @@ fn build(
                 }
                 Output::PrimitiveId => {
                     let value = primitive_value
-                        .ok_or_else(|| ShaderError::Malformed("barycentric primitive id"))?;
+                        .ok_or(ShaderError::Malformed("barycentric primitive id"))?;
                     store(&mut shader, id, 0, value);
                 }
             }
