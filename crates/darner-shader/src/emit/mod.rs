@@ -1548,7 +1548,7 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         // host wave building its own half of the console wave's light lists. On an Arc A770 that
         // was the blocky checkerboard on lit surfaces; widened it translates exactly, and a
         // five-minute run had no checkerboard where direct light dominates and no device loss
-        // (docs/arc-shader-tasks.md).
+        // (VIctory-NVIDIA's docs/arc-shader-tasks.md).
         [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34],
     ];
     const GROUPS_OF_128: [[u8; 16]; 1] =
