@@ -3994,9 +3994,11 @@ fn log_replay_breadcrumbs(device: &ID3D12Device) {
                         }
                         if done > 0 && shown < 8 {
                             shown += 1;
-                            let name = (!crumb.pCommandListDebugNameW.is_null())
-                                .then(|| crumb.pCommandListDebugNameW.to_string().unwrap_or_default())
-                                .unwrap_or_default();
+                            let name = if crumb.pCommandListDebugNameW.is_null() {
+                                String::new()
+                            } else {
+                                crumb.pCommandListDebugNameW.to_string().unwrap_or_default()
+                            };
                             // The stopped op and its neighbours, by D3D12 op number.
                             let from = done.saturating_sub(4);
                             let to = (done + 3).min(crumb.BreadcrumbCount);
@@ -4058,6 +4060,45 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
         .collect()
 }
 
+/// With `DARNER_REPLAY_PHASES=1`: how long a phase of a run took, logged (what a replay
+/// spends after loading).
+fn phase(what: &str, since: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DARNER_REPLAY_PHASES").is_some_and(|v| v == "1")) {
+        tracing::warn!(ms = since.elapsed().as_millis() as u64, "replay phase: {what}");
+    }
+}
+
+/// Reports of the same run prepared more than once (`Options::replicas`) as one: the loops of
+/// all its instances pooled, in the order the runs first appear, and a note with each
+/// instance's own median.
+fn pooled(each: Vec<(String, Report)>) -> Vec<(String, Report)> {
+    let mut out: Vec<(String, Report, Vec<f64>)> = Vec::new();
+    for (what, r) in each {
+        match out.iter_mut().find(|(w, _, _)| *w == what) {
+            Some((_, kept, medians)) => {
+                medians.push(r.median_ms());
+                kept.frame_ms.extend(r.frame_ms);
+                kept.busy_ms.extend(r.busy_ms);
+                kept.delta_ms.extend(r.delta_ms);
+            }
+            None => {
+                let m = r.median_ms();
+                out.push((what, r, vec![m]));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(what, mut r, medians)| {
+            if medians.len() > 1 {
+                let each: Vec<String> = medians.iter().map(|m| format!("{m:.2}")).collect();
+                r.notes.push(format!("instances' medians, ms: {}", each.join(" ")));
+            }
+            (what, r)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4103,43 +4144,4 @@ mod tests {
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
     }
-}
-
-/// With `DARNER_REPLAY_PHASES=1`: how long a phase of a run took, logged (what a replay
-/// spends after loading).
-fn phase(what: &str, since: std::time::Instant) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("DARNER_REPLAY_PHASES").is_some_and(|v| v == "1")) {
-        tracing::warn!(ms = since.elapsed().as_millis() as u64, "replay phase: {what}");
-    }
-}
-
-/// Reports of the same run prepared more than once (`Options::replicas`) as one: the loops of
-/// all its instances pooled, in the order the runs first appear, and a note with each
-/// instance's own median.
-fn pooled(each: Vec<(String, Report)>) -> Vec<(String, Report)> {
-    let mut out: Vec<(String, Report, Vec<f64>)> = Vec::new();
-    for (what, r) in each {
-        match out.iter_mut().find(|(w, _, _)| *w == what) {
-            Some((_, kept, medians)) => {
-                medians.push(r.median_ms());
-                kept.frame_ms.extend(r.frame_ms);
-                kept.busy_ms.extend(r.busy_ms);
-                kept.delta_ms.extend(r.delta_ms);
-            }
-            None => {
-                let m = r.median_ms();
-                out.push((what, r, vec![m]));
-            }
-        }
-    }
-    out.into_iter()
-        .map(|(what, mut r, medians)| {
-            if medians.len() > 1 {
-                let each: Vec<String> = medians.iter().map(|m| format!("{m:.2}")).collect();
-                r.notes.push(format!("instances' medians, ms: {}", each.join(" ")));
-            }
-            (what, r)
-        })
-        .collect()
 }
