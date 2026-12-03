@@ -508,6 +508,7 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
+    tiled_groups: Option<[V;3]>,
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
@@ -810,6 +811,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 // bit) as a number.
 mod analysis;
 pub use analysis::with_program;
+pub(super) use analysis::current_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::once_per_thread;
@@ -1944,6 +1946,7 @@ impl<'a> Lower<'a> {
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            tiled_groups: None,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
             descriptors: x
@@ -3213,6 +3216,23 @@ impl<'a> Lower<'a> {
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         if opcode == 94 && let Some(state) = &self.s.fusion && let Some(group) = state.group {
+            return Val::I32(group[usize::from(c)]);
+        }
+        if opcode==94 && c<3 && self.x.native.stage==HwStage::Cs && super::compute_tiles::wanted() {
+            let group=match self.tiled_groups {
+                Some(group)=>group,
+                None=>{
+                    let raw=[0,1,2].map(|axis|{
+                        let axis=self.s.m.i32(axis);
+                        self.s.op(self.s.entry,"groupId.i32",Attr::ReadNone,self.s.t.i32,94,&[axis])
+                    });
+                    let grid=[super::USER_COMPUTE_GRID_X,super::USER_COMPUTE_GRID_Y]
+                        .map(|kind|self.host_word(RootType::Other(kind),0,0));
+                    let group=super::compute_tiles::remap(&mut self.s,raw,grid);
+                    self.tiled_groups=Some(group);
+                    group
+                }
+            };
             return Val::I32(group[usize::from(c)]);
         }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));

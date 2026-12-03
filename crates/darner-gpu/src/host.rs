@@ -19506,6 +19506,10 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
+            let (tiled_dispatches,tiled_groups)=crate::draw::compute_tile_counts();
+            if tiled_dispatches!=0 {
+                tracing::info!(dispatches=tiled_dispatches,groups=tiled_groups,"spatial compute groups since start");
+            }
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
                     dispatches = defrag_dispatches,

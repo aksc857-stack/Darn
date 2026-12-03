@@ -318,8 +318,7 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
 }
 
 /// The program [`with_program`] set on this thread (empty outside it).
-#[cfg(test)]
-fn current_program() -> String {
+pub(in crate::emit) fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 

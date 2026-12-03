@@ -36,6 +36,64 @@ fn wait_pipeline(p: This) {
 }
 
 #[test]
+#[ignore = "owned strict WARP process: COMPUTE_TILING_EXECUTE=1, ROOT_BUFFER_INDICES=1, INDIRECT_ROOTS=1/batch3"]
+fn direct_compute_grid_is_restored_before_indirect_and_unbound_followup_dispatches() {
+    assert!(crate::switch::on("DARNER_D3D12_WARP"));
+    assert!(crate::asked_for!("DARNER_COMPUTE_TILING_EXECUTE"));
+    let host=host().unwrap();assert!(host.adapter_name().unwrap().1);
+    let _:ID3D12InfoQueue=host.device.cast().expect("strict debug layer required");
+    let source=r#"
+cbuffer User:register(b0){uint offset;uint gx;uint gy;};
+cbuffer Index:register(b1,space4){uint outputIndex;};
+[numthreads(1,1,1)] void main(uint3 id:SV_GroupID){
+    if(any(id))return;
+    RWByteAddressBuffer result=ResourceDescriptorHeap[outputIndex];
+    result.Store3(offset,uint3(gx,gy,1));
+}"#;
+    let mut code=crate::hlsl::compile_for("compute-grid-state",source,"main","cs_6_6").unwrap();
+    darner_shader::emit::validator::Validator::load(
+        darner_shader::emit::validator::Validator::default_path().as_deref()).unwrap().validate(&mut code).unwrap();
+    let user=vec![UserData {index:0,slot:2,root:RootType::Constants,dword:0},
+        UserData {index:1,slot:0,root:RootType::Other(darner_shader::emit::USER_COMPUTE_GRID_X),dword:0},
+        UserData {index:2,slot:0,root:RootType::Other(darner_shader::emit::USER_COMPUTE_GRID_Y),dword:0}];
+    let mut shader=super::tests::synthetic_shader("compute",darner_shader::HwStage::Cs,"compute-grid-state",code,
+        user,vec![],vec![],vec![],vec![],true);
+    Arc::get_mut(&mut shader).unwrap().translated.get_mut().unwrap().as_mut().unwrap().host.root_buffer_indices=
+        vec![RootBufferIndex {slot:1,writable:true}];
+    let mut p=std::ptr::null();
+    assert_eq!(super::super::hand_out(vec![shader],None,None,&IUNKNOWN,&mut p),S_OK);wait_pipeline(p);
+    let heap=view_heap();let output=zero_buffer();let args=zero_buffer();
+    // SAFETY: owned, live256-byte argument buffer.
+    unsafe {std::ptr::copy_nonoverlapping([1u32,1,1].as_ptr(),address(args) as *mut u32,3)};
+    let list=host.new_list().unwrap();let mut state=crate::draw::State::default();
+    state.set_heaps(&[heap]);state.set_pipeline(p);state.set_view(true,1,address(output));
+    let before=crate::draw::compute_tile_counts();
+    state.set_constants(true,2,&[0],0);state.dispatch(&list,17,3,1,0);
+    list.title_call();state.synced();
+    state.set_constants(true,2,&[16],0);
+    assert!(state.execute_indirect(&list,(2,12,1),address(args),None));
+    list.title_call();state.synced();
+    state.set_constants(true,2,&[32],0);state.dispatch(&list,18,5,1,0);
+    // SAFETY: only the output offset changes. The grid must already be zero,
+    // without another State::bind masking a stale direct-dispatch value.
+    unsafe {list.list.SetComputeRoot32BitConstant(0,48,0);list.list.Dispatch(1,1,1)};
+    list.title_call();state.synced();
+    state.set_constants(true,2,&[64],0);state.dispatch(&list,9,1,1,0);
+    list.close();assert_eq!(host.log_messages(),None);host.execute(&[&list]);assert_eq!(host.log_messages(),None);
+    assert_eq!(crate::draw::compute_tile_counts(),(before.0+2,before.1+51+90));
+    // SAFETY: synchronous completion includes the stand-in's copyback.
+    unsafe {
+        let words=std::slice::from_raw_parts(address(output) as *const u32,64);
+        for (row,expected) in [[17,3,1],[0,0,1],[18,5,1],[0,0,1],[0,0,1]].iter().enumerate() {
+            assert_eq!(&words[row*4..row*4+3],expected);
+            assert_eq!(words[row*4+3],0);
+        }
+        assert!(words[20..].iter().all(|w|*w==0));
+    }
+    drop(state);drop(list);for r in [heap,output,args,p]{release(r);}
+}
+
+#[test]
 #[ignore = "tiny RTX4080-only process: debug/error-abort, INDIRECT_ROOTS=1/batch1; unused IA changes, real boundaries and exact4x4pixels"]
 fn mesh_records_ignore_unused_ia_but_keep_pipeline_heap_and_dependency_boundaries() {
     use crate::draw::{VertexView,IndexView};

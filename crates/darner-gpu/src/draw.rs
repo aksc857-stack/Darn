@@ -1854,6 +1854,12 @@ fn dropped(pipeline: usize) {
 
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static TILED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static TILED_GROUPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn compute_tile_counts() -> (u64,u64) {
+    (TILED_DISPATCHES.load(Ordering::Relaxed),TILED_GROUPS.load(Ordering::Relaxed))
+}
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -2793,6 +2799,11 @@ impl State {
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
+            return 0;
+        }
+        // Indirect dispatches keep their original group IDs. A direct dispatch
+        // temporarily supplies its grid and restores these zeros immediately.
+        if matches!(kind,darner_shader::emit::USER_COMPUTE_GRID_X | darner_shader::emit::USER_COMPUTE_GRID_Y) {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -5774,8 +5785,28 @@ impl State {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         let marker = crate::host::markers::begin(&list.list, "dispatch", || Some(&p.name));
+        let tile_words=if crate::asked_for!("DARNER_COMPUTE_TILING_EXECUTE") {
+            [darner_shader::emit::USER_COMPUTE_GRID_X,darner_shader::emit::USER_COMPUTE_GRID_Y]
+                .map(|kind|compute_word(p,kind))
+        } else {[None;2]};
+        let tiled=tile_words.iter().all(Option::is_some) && x>16 && y>1 && x<=65535 && y<=65535;
+        if tiled {
+            TILED_DISPATCHES.fetch_add(1,Ordering::Relaxed);
+            TILED_GROUPS.fetch_add(u64::from(x)*u64::from(y)*u64::from(z),Ordering::Relaxed);
+            for ((param,word),value) in tile_words.into_iter().flatten().zip([x,y]) {
+                // SAFETY: the translated pipeline declares these user words.
+                unsafe {list.list.SetComputeRoot32BitConstant(param,value,word)};
+            }
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if tiled {
+            for (param,word) in tile_words.into_iter().flatten() {
+                // SAFETY: restore bind's zero values so an indirect execution
+                // or a cached bind cannot inherit a previous direct grid.
+                unsafe {list.list.SetComputeRoot32BitConstant(param,0,word)};
+            }
+        }
         drop(marker);
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
