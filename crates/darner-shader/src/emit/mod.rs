@@ -806,6 +806,7 @@ mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+pub mod mesh_fusion;
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -3674,7 +3675,7 @@ mod tests {
     /// primitive `prim` and, as vertex `lane`, the position
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
-    fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+    pub(super) fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         triangle_mesh_to(prim, 4.0)
     }
 

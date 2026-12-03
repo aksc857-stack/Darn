@@ -2695,6 +2695,7 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+        super::mesh_fusion::prepare(&mut self.s).map_err(Stop::Fail)?;
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
         self.pair_safe = !counted;
@@ -2946,6 +2947,7 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         super::mesh_link::apply(&mut self.s);
+        super::mesh_fusion::check(&self.s).map_err(Stop::Fail)?;
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3209,6 +3211,9 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        if opcode == 94 && let Some(state) = &self.s.fusion && let Some(group) = state.group {
+            return Val::I32(if c == 0 { group } else { self.s.m.i32(0) });
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -3474,6 +3479,7 @@ impl<'a> Lower<'a> {
 
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
+        if let Some(word) = super::mesh_fusion::user(&mut self.s, index) { return word; }
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -5941,7 +5947,7 @@ impl<'a> Lower<'a> {
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        if !fits(mesh) && self.s.fusion.is_none() {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // Outputs past the cap even at the lane count (71 of the
@@ -5998,6 +6004,11 @@ impl<'a> Lower<'a> {
                 169,
                 &[index, z, z, z],
             );
+            if let Some(state) = &self.s.fusion && let Some(id) = state.primitive {
+                let row = state.row;
+                let args = [self.s.m.i32(id), z, self.s.m.i8(0), row, index];
+                self.s.op(self.cur, "storePrimitiveOutput.i32", Attr::NoUnwind, void, 172, &args);
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -6188,7 +6199,11 @@ impl<'a> Lower<'a> {
                 None => read,
                 Some(r) => {
                     let mut here = self.s.m.bool(false);
+                    // Only the low two bits select between this primitive's
+                    // quad operations; no value crosses a logical draw.
+                    let previous = self.s.fusion.as_mut().map(|s| { let old = s.quad_scope; s.quad_scope = true; old });
                     let lane = self.lane_index();
+                    if let Some(old) = previous { self.s.fusion.as_mut().expect("fusion context").quad_scope = old; }
                     let three = self.s.m.i32(3);
                     let at = self.s.m.bin(c, Bin::And, lane, three);
                     for i in (0..4).filter(|&i| across(i) == by) {
@@ -6216,6 +6231,10 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
+        // This ballot only tests a source lane in the current primitive's quad;
+        // it cannot observe another fused draw. Native wave operations outside
+        // this generated guard remain refused by mesh_fusion::observe.
+        let previous = self.s.fusion.as_mut().map(|s| { let old = s.quad_scope; s.quad_scope = true; old });
         let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
         let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
@@ -6232,6 +6251,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
         let ok = self.lane_bit_of(c, src, lo, hi);
         if !super::quad_helpers() {
+            if let Some(old) = previous { self.s.fusion.as_mut().expect("fusion context").quad_scope = old; }
             return self.s.m.select(c, ok, r, x);
         }
         // The ballot leaves helper lanes out, the console's whole-quad mode has them in EXEC:
@@ -6239,6 +6259,7 @@ impl<'a> Lower<'a> {
         // the quad's differences came out zero and rsqrt(0) times 0 made NaN along every water
         // tile's diagonal (`5178`, PSO 378 of capture 44). A helper source counts as present,
         // told by a quad read of its own `isHelperLane` (`DARNER_QUAD_HELPERS=0`: the ballot only).
+        // (Still inside the current primitive's quad: the fusion quad scope stays.)
         let helper = self.helper_lane();
         let c = self.cur;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
@@ -6248,6 +6269,7 @@ impl<'a> Lower<'a> {
         let src_helper = self.s.m.cmp(c, pred::NE, src_helper, zero);
         let yes = self.s.m.bool(true);
         let ok = self.s.m.select(c, ok, yes, src_helper);
+        if let Some(old) = previous { self.s.fusion.as_mut().expect("fusion context").quad_scope = old; }
         self.s.m.select(c, ok, r, x)
     }
 

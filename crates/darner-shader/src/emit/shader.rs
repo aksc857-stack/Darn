@@ -363,6 +363,7 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    pub fusion: Option<super::mesh_fusion::State>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -434,6 +435,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            fusion: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -487,7 +489,9 @@ impl Shader {
             .function(&format!("dx.op.{name}"), fty, Some(attr), false);
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
-        self.m.call(block, f, all)
+        let value = self.m.call(block, f, all);
+        super::mesh_fusion::observe(self, name, value);
+        value
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -737,6 +741,11 @@ impl Shader {
         let binding = super::RootBufferIndex { slot, writable };
         if let Some(&(_, h)) = self.root_buffer_indices.iter().find(|(b, _)| *b == binding) { return h; }
         let block = self.entry;
+        if let Some(index) = super::mesh_fusion::buffer(self, binding) {
+            let h = self.heap_handle_at(block, index, false, self.pixel, (11 | if writable { 0x1000 } else { 0 }, 0), true);
+            self.root_buffer_indices.push((binding, h));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let space = self.m.i32(binding.space());
         let cbv = self.m.i8(2);
@@ -820,6 +829,9 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // A fused pixel wave may contain different original draws. Even a
+        // console-uniform descriptor is now only uniform within its primitive.
+        let nonuniform = nonuniform || (self.pixel && self.fusion.is_some());
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -982,7 +994,7 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
-            if !self.root_buffer_indices.is_empty() {
+            if !self.root_buffer_indices.is_empty() && self.fusion.is_none() {
                 let ty = self.m.named_struct("RootBufferIndex", vec![self.t.i32]);
                 let pointer = self.m.ptr(ty);
                 let value = self.m.undef(pointer);

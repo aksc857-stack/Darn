@@ -3692,9 +3692,10 @@ impl Module {
         }
     }
 
-    /// Removes dead instructions and phis from reachable blocks and empties
-    /// unreachable blocks (leaving function/global tables to [`Self::drop_dead`]).
-    fn drop_dead_insts(&mut self) {
+    /// Values needed by effects and control flow, before rewriting or merging
+    /// instructions. Fusion admission uses the same proof as dead-code removal,
+    /// preserving the identity of each native/generated wave-operation site.
+    fn effect_liveness(&self) -> Vec<bool> {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -3725,6 +3726,22 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        live
+    }
+
+    pub(crate) fn any_required(&self, values: &[V]) -> bool {
+        let live = self.effect_liveness();
+        values.iter().any(|value| match value {
+            V::Inst(i) => live.get(*i as usize).copied().unwrap_or(true),
+            _ => true,
+        })
+    }
+
+    /// Removes dead instructions and phis from reachable blocks and empties
+    /// unreachable blocks (leaving function/global tables to [`Self::drop_dead`]).
+    fn drop_dead_insts(&mut self) {
+        let live = self.effect_liveness();
+        let reached = self.reached();
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
