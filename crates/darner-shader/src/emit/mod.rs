@@ -5396,11 +5396,6 @@ mod barycentric_tests {
         words
     }
 
-    #[cfg(windows)]
-    pub(super) fn computed_weight_pixel_without_barycentrics() -> HostShader {
-        pixel_without_barycentrics(&computed_weight_z_words(), PERSP_CENTER).unwrap()
-    }
-
     #[test]
     fn corner_compaction_preserves_nonalphabetic_read_order() {
         let [mul, p1z, p2z, ..] = computed_weight_z_words();
