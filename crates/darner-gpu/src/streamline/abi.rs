@@ -57,6 +57,10 @@ pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 
 pub const REFLEX_REPORT: StructType = guid(0x0d56_9b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
 pub const REFLEX_REPORT2: StructType = guid(0x68bb_0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
 pub const REFLEX_STATE: StructType = guid(0xf0bb_5985, 0xdaf9, 0x4728, [0xb2, 0xfd, 0xae, 0x80, 0xa2, 0xbd, 0x79, 0x89]);
+/// `sl_dlss_d.h` (DLSS Ray Reconstruction, `super::rr`).
+pub const DLSSD_OPTIONS: StructType = guid(0x0ad8_7504, 0x774e, 0x4bf3, [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8]);
+pub const DLSSD_OPTIMAL_SETTINGS: StructType =
+    guid(0xfbd0_c637, 0xa28f, 0x41f2, [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e]);
 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
@@ -66,6 +70,9 @@ pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+/// `sl::kFeatureDLSS_RR` (`sl.dlss_d.dll`, NGX's `nvngx_dlssd.dll`). Not 1: that id is
+/// `kFeatureNRD_INVALID` in `sl_core_types.h` of 2.14.16.
+pub const FEATURE_DLSS_RR: u32 = 1001;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -76,6 +83,13 @@ pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+/// The guides DLSS Ray Reconstruction reads (`ProgrammingGuideDLSS_RR.md`, 4.1).
+pub const BUFFER_NORMALS: u32 = 5;
+pub const BUFFER_ROUGHNESS: u32 = 6;
+pub const BUFFER_ALBEDO: u32 = 7;
+pub const BUFFER_SPECULAR_ALBEDO: u32 = 8;
+pub const BUFFER_SPECULAR_MOTION_VECTORS: u32 = 10;
+pub const BUFFER_NORMAL_ROUGHNESS: u32 = 14;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
@@ -438,6 +452,67 @@ impl Default for DlssOptimalSettings {
     }
 }
 
+/// `sl::DLSSDNormalRoughnessMode`: normals and roughness in two textures, or
+/// roughness in the normals' alpha.
+pub const DLSSD_NORMAL_ROUGHNESS_UNPACKED: u32 = 0;
+pub const DLSSD_NORMAL_ROUGHNESS_PACKED: u32 = 1;
+
+/// `sl::DLSSDOptions` (version 3, `sl_dlss_d.h` of 2.14.16).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssdOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub sharpness: f32,
+    pub pre_exposure: f32,
+    pub exposure_scale: f32,
+    pub color_buffers_hdr: u8,
+    pub indicator_invert_axis_x: u8,
+    pub indicator_invert_axis_y: u8,
+    pub normal_roughness_mode: u32,
+    pub world_to_camera_view: Float4x4,
+    pub camera_view_to_world: Float4x4,
+    pub alpha_upscaling_enabled: u8,
+    pub dlaa_preset: u32,
+    pub quality_preset: u32,
+    pub balanced_preset: u32,
+    pub performance_preset: u32,
+    pub ultra_performance_preset: u32,
+    pub ultra_quality_preset: u32,
+}
+
+impl DlssdOptions {
+    /// The header's defaults (matrices of `INVALID_FLOAT`, as `sl::float4`'s
+    /// constructor leaves them: they are read only with a specular hit
+    /// distance, which is not tagged), with `mode` for an output of `output`.
+    pub fn new(mode: u32, output: [u32; 2], normal_roughness_mode: u32) -> Self {
+        DlssdOptions {
+            base: BaseStructure::new(DLSSD_OPTIONS, 3),
+            mode,
+            output_width: output[0],
+            output_height: output[1],
+            sharpness: 0.0,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: TRUE,
+            indicator_invert_axis_x: FALSE,
+            indicator_invert_axis_y: FALSE,
+            normal_roughness_mode,
+            world_to_camera_view: [[INVALID_FLOAT; 4]; 4],
+            camera_view_to_world: [[INVALID_FLOAT; 4]; 4],
+            alpha_upscaling_enabled: FALSE,
+            dlaa_preset: 0,
+            quality_preset: 0,
+            balanced_preset: 0,
+            performance_preset: 0,
+            ultra_performance_preset: 0,
+            ultra_quality_preset: 0,
+        }
+    }
+}
+
 /// `sl::DLSSGOptions` (version 5).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -665,6 +740,10 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 // Per-feature functions (`slGetFeatureFunction`).
 pub type SlDlssGetOptimalSettings = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
+/// `slDLSSDGetOptimalSettings` takes `DLSSDOptions` and fills a structure laid out as
+/// `DLSSOptimalSettings` with its own type id ([`DLSSD_OPTIMAL_SETTINGS`]).
+pub type SlDlssdGetOptimalSettings = unsafe extern "C" fn(*const DlssdOptions, *mut DlssOptimalSettings) -> i32;
+pub type SlDlssdSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssdOptions) -> i32;
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
@@ -679,6 +758,8 @@ pub const RESULT_OS_OUT_OF_DATE: i32 = 3;
 pub const RESULT_OS_DISABLED_HWS: i32 = 4;
 pub const RESULT_NO_SUPPORTED_ADAPTER_FOUND: i32 = 6;
 pub const RESULT_ADAPTER_NOT_SUPPORTED: i32 = 7;
+/// `eErrorDuplicatedConstants`: other constants for a frame and viewport that have some.
+pub const RESULT_DUPLICATED_CONSTANTS: i32 = 27;
 pub const RESULT_FEATURE_NOT_SUPPORTED: i32 = 32;
 pub const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
@@ -796,6 +877,7 @@ mod tests {
         assert_eq!(result_name(RESULT_NO_SUPPORTED_ADAPTER_FOUND), "no supported adapter found");
         assert_eq!(result_name(RESULT_ADAPTER_NOT_SUPPORTED), "adapter not supported");
         assert_eq!(result_name(26), "missing constants");
+        assert_eq!(result_name(RESULT_DUPLICATED_CONSTANTS), "duplicated constants");
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");

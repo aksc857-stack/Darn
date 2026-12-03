@@ -272,6 +272,7 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub(crate) mod rr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -784,6 +785,11 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
     }
+    // DLSS Ray Reconstruction (`DARNER_RR=1`, [`rr`]): a mode of DLSS, loaded beside it.
+    let rr_loaded = rr::loads(asked.dlss, &asked.dir);
+    if rr_loaded {
+        features.push(abi::FEATURE_DLSS_RR);
+    }
     if framegen_asked {
         features.push(abi::FEATURE_DLSS_G);
     }
@@ -841,6 +847,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         Some(Err(code)) => Some(NoDlss::from_code(code)),
         _ => None,
     };
+    if rr_loaded && dlss {
+        rr::check(sl, supported(abi::FEATURE_DLSS_RR));
+    }
     let (mut framegen, mut no_dlss_fg, mut reflex) = (false, None, false);
     if asked.framegen {
         if !framegen_asked {
@@ -962,7 +971,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
-            if text.contains("NGX evaluate feature failed") {
+            // Ray Reconstruction's refusals are its own: it is given up, DLSS SR goes on ([`rr::refused_by_ngx`]).
+            if rr::refusal_is_ours(text) {
+                rr::refused_by_ngx(text);
+            } else if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
         }
@@ -1508,6 +1520,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
+        if ready {
+            rr::fetch(sl, &function);
+        }
     }
     let mut reflex_ok = false;
     if plan.reflex {
@@ -2545,11 +2560,18 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     // (`DARNER_CARD_TIMES=1`: the evaluation's own time on the card.)
     let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
-    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    // Ray Reconstruction's G-buffer guides, prepared on the same list; none: SR, said why ([`rr`]).
+    let guides = rr::gather(host, &camera);
+    let recorded = record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_ref());
     crate::cardmeter::end(&host.list, timed);
     let recorded = match recorded {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(why) => {
+            // The pass that made the guides set its own pipeline and heap in the list: the
+            // title's are set again all the same (`crate::list::external`).
+            let pass_recorded = guides.as_ref().is_some_and(rr::Guides::recorded_work);
+            return fail(&why) || pass_recorded;
+        }
     };
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
@@ -2643,6 +2665,18 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Whether constants set a second time for one frame and viewport are the ones Streamline now
+/// has: on ok (they were the same as the first), and on "duplicated constants" (27), which
+/// sl.common answers for other ones after it has put them in place of the first
+/// (`ViewportIdFrameData::set`, `commonInterface.h` of 2.14.16; its log then says "Setting
+/// different 'common' constants multiple times within the same frame is NOT allowed!"). Taken
+/// as a failure, a frame Ray Reconstruction refused was left without an upscaler: the second
+/// `slSetConstants` (another `reset` for SR) answered 27, the recording returned, and DLSS SR
+/// never took the frame ([`record_guided`]).
+fn constants_set_again(code: i32) -> bool {
+    matches!(code, abi::RESULT_OK | abi::RESULT_DUPLICATED_CONSTANTS)
+}
+
 /// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
 /// and on [`OUT_OF_VRAM`], which it returns like the evaluation does, with
 /// the state read and the card's memory past its budget. #856, an RTX 5060
@@ -2677,6 +2711,20 @@ fn dlss_planes_order_on() -> bool {
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
+    record_guided(list, textures, camera, pre_exposure, id, selected, None)
+}
+
+/// [`record_mode`], by DLSS Ray Reconstruction when `guides` are given and it takes them
+/// (else, and when Streamline refuses it, by DLSS SR as always).
+fn record_guided(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    selected: Option<u32>,
+    guides: Option<&rr::Guides>,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -2780,6 +2828,15 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         RENDER_RATIO.store((camera.render[0] as f32 / output[0] as f32).to_bits(), Relaxed);
     }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    // Ray Reconstruction's options, and what it refuses without an evaluation (a render outside
+    // its range), before the constants: they are set once a frame, for the upscaler that takes it.
+    let guides = guides.filter(|g| match rr::prepare(&viewport, mode, camera, options.pre_exposure, g) {
+        Ok(()) => true,
+        Err(why) => {
+            rr::failed(&why);
+            false
+        }
+    });
     // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
     // stasadance's PR #3743 on the old GitHub repo, a48d4df058 + 29cdc4af46): the nearer
     // plane as the near one, as frame generation has it. The title names the
@@ -2788,7 +2845,13 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // against it (a smear, worst where depth tells most apart). Off: the
     // planes as named, as upscaling was recorded before.
     let in_order = dlss_planes_order_on();
-    let constants = camera.for_upscaling(in_order).constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.for_upscaling(in_order).constants(plan.asked.jitter, plan.asked.mvec);
+    // Ray Reconstruction and SR keep histories of their own: the one that takes over from the
+    // other starts from what it last saw, frames or minutes ago, unless told to start anew.
+    let by_rr_planned = guides.is_some();
+    if rr::switching(by_rr_planned) {
+        constants.reset = abi::TRUE;
+    }
     if in_order {
         // The jitter sequence and the rest of what upscaling is told, now and then: a smear
         // that comes and goes is matched to these by time.
@@ -2832,10 +2895,47 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
-    // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    let Some(over_budget) = evaluated(code) else {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    // Ray Reconstruction overrides SR completely (NVIDIA's guide): one or the other per frame.
+    let by_rr = guides.and_then(|g| match rr::evaluate(sl, token, list, mode, camera, &inputs, g) {
+        Ok(over_budget) => Some(over_budget),
+        Err(why) => {
+            rr::failed(&why);
+            None
+        }
+    });
+    let over_budget = match by_rr {
+        Some(over_budget) => {
+            rr::took(true);
+            over_budget
+        }
+        None => {
+            // Streamline refused Ray Reconstruction's evaluation after the constants said
+            // whether to start anew for it: SR needs its own answer (anew after Ray
+            // Reconstruction's frames, not after its own). Only where the two differ are the
+            // constants set a second time, and SR takes the frame whatever Streamline says of
+            // that ([`constants_set_again`]): returning here left the frame to neither upscaler,
+            // 30 times in a row before Ray Reconstruction is given up.
+            let anew = abi::boolean(camera.reset || rr::switching(false));
+            if by_rr_planned && anew != constants.reset {
+                constants.reset = anew;
+                // SAFETY: constants for this frame and viewport, set again before the evaluation.
+                let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+                if !constants_set_again(code) {
+                    once!(
+                        warn,
+                        "DLSS: slSetConstants a second time for a frame Ray Reconstruction refused: {} ({code}); DLSS SR takes the frame with the constants as they were set for Ray Reconstruction",
+                        abi::result_name(code)
+                    );
+                }
+            }
+            rr::took(false);
+            // SAFETY: an open command list; inputs that live through the call.
+            let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+            let Some(over_budget) = evaluated(code) else {
+                return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+            };
+            over_budget
+        }
     };
     if let Some(began) = began {
         spent(T_UPSCALE, began);
@@ -2860,6 +2960,7 @@ pub fn upscaler_destroyed(context: usize) {
     let mut calls = calls();
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    rr::free(sl, &viewport);
     calls.last = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
@@ -4269,6 +4370,18 @@ mod tests {
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
         *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A frame Ray Reconstruction refused goes to SR with SR's own `reset`: Streamline answers
+    /// those other constants with "duplicated constants" and has taken them all the same; that
+    /// answer must not leave the frame without an upscaler.
+    #[test]
+    fn other_constants_for_a_frame_count_as_set_on_streamlines_duplicate_answer() {
+        assert_eq!(abi::RESULT_DUPLICATED_CONSTANTS, 27, "sl::Result::eErrorDuplicatedConstants of 2.14.16");
+        assert!(constants_set_again(abi::RESULT_OK));
+        assert!(constants_set_again(abi::RESULT_DUPLICATED_CONSTANTS));
+        assert!(!constants_set_again(26), "missing constants");
+        assert!(!constants_set_again(abi::RESULT_WARN_OUT_OF_VRAM));
     }
 
     /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is
