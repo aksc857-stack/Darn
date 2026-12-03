@@ -2,6 +2,21 @@
 //! of cores, and the whole process where it has two sizes of last-level cache
 //! (`DARNER_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
+//!
+//! Two dies of one size of L3 and one class of core (5900X, 5950X, 7900X,
+//! 9950X) have one opt-in placement here, off by default: `DARNER_CCD_SPLIT`
+//! puts the title's threads on one die and ours on the other
+//! ([`start_ccd_split`]). It comes from VIctory-NVIDIA (the fork's name before
+//! the rename), its PR #730.
+//!
+//! The split's layout is autogenes-sudo's, measured on VIctory-NVIDIA #730 on a 5900X with an
+//! RTX 5060 (`DARNER_AB`, 15 s phases, 63 pairs): the title's threads on CCD0
+//! and the layer's on CCD1 saved 4.3 ms +- 1.0 a frame against no placement;
+//! the reverse (title on CCD1, layer on CCD0) cost 9.7 ms +- 1.1 against it.
+//! Their method, which [`start_ccd_split`] repeats: re-apply
+//! `SetThreadSelectedCpuSets` every second by thread name, the title's threads
+//! (no name, or `title-main`) on one die, the layer's (`darner-*`,
+//! `dstorage*`) on the other, the runtime's background compiles left alone.
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
@@ -106,6 +121,250 @@ fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32
     let big = big_cache_of(&places, caches);
     let rest: Vec<u32> = places.iter().map(|p| p.0).filter(|id| !big.contains(id)).collect();
     (big.len() >= 16 && big.len() >= rest.len()).then_some((big, rest))
+}
+
+/// The sets (id, class, logical processor, core index) of the first two
+/// last-level caches (by their lowest logical processor) of a processor of two
+/// or more like dies and one class of core, four sets or more on each: die 0
+/// and die 1 of a two-die Ryzen without 3D V-Cache (5900X, 5950X, 7900X,
+/// 9950X). None otherwise: one last-level cache, two kinds of cores (hybrid
+/// Intel), or caches of two sizes (V-Cache, [`split`]).
+fn two_dies(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+    if !fast_of(&classes).is_empty() || caches.len() < 2 || caches.iter().any(|c| c.1 != caches[0].1) {
+        return None;
+    }
+    let mut masks: Vec<usize> = caches.iter().map(|c| c.0).filter(|m| *m != 0).collect();
+    masks.sort_by_key(|m| m.trailing_zeros());
+    let under = |mask: usize| -> Vec<u32> {
+        sets.iter().filter(|s| u32::from(s.2) < usize::BITS && mask >> s.2 & 1 != 0).map(|s| s.0).collect()
+    };
+    let (first, second) = (under(*masks.first()?), under(*masks.get(1)?));
+    (first.len() >= 4 && second.len() >= 4 && first.iter().all(|id| !second.contains(id))).then_some((first, second))
+}
+
+/// `DARNER_CCD_SPLIT`: `0` or unset = off; `1` = the title's threads on die 0
+/// and ours on die 1; `reverse` = the opposite, for an A/B run. Anything else
+/// is off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SplitMode {
+    Off,
+    TitleOnDie0,
+    TitleOnDie1,
+}
+
+fn parse_split(value: Option<&str>) -> SplitMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") => SplitMode::TitleOnDie0,
+        Some("reverse") => SplitMode::TitleOnDie1,
+        _ => SplitMode::Off,
+    }
+}
+
+fn split_mode() -> SplitMode {
+    static MODE: std::sync::OnceLock<SplitMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("DARNER_CCD_SPLIT").ok();
+        let mode = parse_split(value.as_deref());
+        if mode == SplitMode::Off && value.as_deref().is_some_and(|v| v.trim() != "0" && !v.trim().is_empty()) {
+            tracing::warn!(value, "DARNER_CCD_SPLIT is 0, 1 or reverse: anything else is off");
+        }
+        mode
+    })
+}
+
+/// Whose thread it is, by its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Title,
+    Layer,
+    /// The driver's and the runtime's own (the D3D background compiles among them): not touched.
+    Leave,
+}
+
+/// Ours (`darner-*`, `dstorage*`: DirectStorage's) are the layer's; no name,
+/// or the loader's `title-main`, the title's (it makes its threads without
+/// names, and the loader names only that one); the rest is left alone.
+fn classify(name: &str) -> Side {
+    let name = name.trim();
+    let starts = |prefix: &[u8]| name.as_bytes().get(..prefix.len()).is_some_and(|b| b.eq_ignore_ascii_case(prefix));
+    if starts(b"darner") || starts(b"dstorage") {
+        Side::Layer
+    } else if name.is_empty() || name == "title-main" {
+        Side::Title
+    } else {
+        Side::Leave
+    }
+}
+
+/// The threads already placed and on which side, so that a pass sets only the
+/// new ones and those whose name has changed (a thread names itself after it
+/// starts), and forgets those that have ended.
+#[derive(Default)]
+struct Known(std::collections::HashMap<u32, Side>);
+
+impl Known {
+    fn needs(&mut self, thread: u32, side: Side) -> bool {
+        self.0.insert(thread, side) != Some(side) && side != Side::Leave
+    }
+
+    fn forget_dead(&mut self, alive: &std::collections::HashSet<u32>) {
+        self.0.retain(|thread, _| alive.contains(thread));
+    }
+}
+
+/// The two dies' sets, if `DARNER_CCD_SPLIT` is on and this processor has them.
+struct Dies {
+    title: Vec<u32>,
+    layer: Vec<u32>,
+}
+
+fn ccd_dies() -> Option<&'static Dies> {
+    static DIES: std::sync::OnceLock<Option<Dies>> = std::sync::OnceLock::new();
+    DIES.get_or_init(|| {
+        let mode = split_mode();
+        if mode == SplitMode::Off {
+            return None;
+        }
+        // SAFETY: a plain query.
+        let groups = unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() };
+        if groups != 1 {
+            tracing::info!(groups, "DARNER_CCD_SPLIT: more than one processor group, nothing is placed");
+            return None;
+        }
+        if SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::info!("DARNER_CCD_SPLIT: a core is kept for the submitting thread alone (DARNER_SUBMIT_CORE_ALONE=1), nothing is placed");
+            return None;
+        }
+        let Some((die0, die1)) = two_dies(&cpu_sets(), &last_level_caches()) else {
+            tracing::info!("DARNER_CCD_SPLIT: not a processor of two like dies of one kind of core, nothing is placed");
+            return None;
+        };
+        let (title, layer) = if mode == SplitMode::TitleOnDie0 { (die0, die1) } else { (die1, die0) };
+        Some(Dies { title, layer })
+    })
+    .as_ref()
+}
+
+/// `DARNER_CCD_SPLIT` (off unless `1` or `reverse`): on a processor of two
+/// or more like dies (5900X: 12 + 12 logical processors, 32 MB of L3 each) and
+/// one class of core, the title's threads run on die 0 and ours on die 1
+/// (`reverse`: the other way round). Elsewhere it logs once and does nothing.
+///
+/// Measured by autogenes-sudo on VIctory-NVIDIA #730 (5900X, RTX 5060, `DARNER_AB` with 15 s
+/// phases, 63 pairs): title on CCD0 and layer on CCD1, 4.3 ms +- 1.0 a frame
+/// less than no placement; title on CCD1 and layer on CCD0, 9.7 ms +- 1.1 more.
+/// Off until more processors are measured.
+///
+/// One thread, `darner-ccd-split`, walks the process's threads once a second
+/// (Toolhelp) and gives each new one the selected CPU sets of its side, by the
+/// name it has then ([`classify`]); the title makes threads whenever it
+/// likes, so no one-off call at start would reach them. It is started from
+/// [`place_process`], which the runtime calls once, before the title's first
+/// thread exists, and which already places the process on the V-Cache halves:
+/// the same decision about where threads run, in the one place.
+///
+/// The threads that ask for the fast cores themselves ([`select_fast_cores`])
+/// do not fight it: with the split on, the die they choose is the layer's,
+/// the one the placer would give them. The submitting thread's own core
+/// (`DARNER_SUBMIT_CORE_ALONE=1`) is not combined with it.
+fn start_ccd_split() {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(dies) = ccd_dies() else { return };
+        tracing::info!(
+            title_sets = ?dies.title,
+            layer_sets = ?dies.layer,
+            "DARNER_CCD_SPLIT: the title's threads (no name, title-main) on one die, ours (darner*, dstorage*) on the other, the rest left alone"
+        );
+        let spawned = std::thread::Builder::new().name("darner-ccd-split".to_owned()).spawn(move || {
+            let mut known = Known::default();
+            let (mut placed, mut failed, mut last) = (0usize, 0usize, Instant::now());
+            loop {
+                let mut alive = HashSet::new();
+                for (thread, name) in own_threads() {
+                    alive.insert(thread);
+                    let side = classify(&name);
+                    if !known.needs(thread, side) {
+                        continue;
+                    }
+                    let sets = if side == Side::Title { &dies.title } else { &dies.layer };
+                    if set_thread_sets(thread, sets) {
+                        placed += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                known.forget_dead(&alive);
+                if last.elapsed() >= Duration::from_secs(60) && (placed > 0 || failed > 0) {
+                    tracing::info!(placed, failed, threads = alive.len(), "DARNER_CCD_SPLIT: threads placed in the last minute");
+                    (placed, failed, last) = (0, 0, Instant::now());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "DARNER_CCD_SPLIT: the placing thread could not be started, nothing is placed");
+        }
+    });
+}
+
+/// The process's threads: id and description (empty where it has none or it
+/// cannot be read).
+fn own_threads() -> Vec<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    let mut threads = Vec::new();
+    // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return threads;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == own {
+                let mut text = String::new();
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    let mut name = std::ptr::null_mut();
+                    if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                        text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                        LocalFree(name.cast());
+                    }
+                    CloseHandle(thread);
+                }
+                threads.push((entry.th32ThreadID, text));
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    threads
+}
+
+/// Selects `sets` for another thread of this process; whether the system took it.
+fn set_thread_sets(thread: u32, sets: &[u32]) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION};
+    // SAFETY: a handle opened here and closed here, and a list of the system's own set ids.
+    unsafe {
+        let handle = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, thread);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = SetThreadSelectedCpuSets(handle, sets.as_ptr(), sets.len() as u32) != 0;
+        CloseHandle(handle);
+        ok
+    }
 }
 
 /// How the submitting thread is placed on a dual-CCD V-Cache processor
@@ -222,6 +481,8 @@ pub(crate) fn place_process() {
             tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
         }
     });
+    // After the above, which decides `SUBMIT_ALONE`; a processor with two like dies is never one it places on halves.
+    start_ccd_split();
 }
 
 /// Where the process is not put on one half ([`place_process`]): on a processor of one core class
@@ -513,22 +774,31 @@ fn select_fast_cores(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    // The fast cores, or with DARNER_CCD_SPLIT on a two-die processor of one
+    // class, the layer's die ([`ccd_dies`]).
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, bool)> = std::sync::OnceLock::new();
+    let (fast, of, die) = FAST.get_or_init(|| {
         let sets = cpu_sets();
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
+        let fast = fast_of(&classes);
+        // With the split on, the layer's die: what the placer gives these threads anyway, at once.
+        if fast.is_empty() && let Some(dies) = ccd_dies() {
+            return (dies.layer.clone(), sets.len(), true);
+        }
+        (fast, sets.len(), false)
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for. On one die, only
+    // what a frame waits for and its helpers (stages 1 and 2).
+    if fast.is_empty() || (*die && from > 2) {
         return;
     }
     // SAFETY: our own thread and a list of the system's own set ids.
     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
+    let cores = if *die { "one die" } else { "the fast cores" };
     if ok == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on {cores}");
     } else {
-        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (DARNER_FAST_CORES=0: not)");
+        tracing::info!(what, sets = fast.len(), of, "the thread is kept on {cores} (DARNER_FAST_CORES=0: not)");
     }
 }
 
@@ -758,6 +1028,63 @@ mod tests {
         assert!(unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) } != 0);
         assert_eq!(ids[..count as usize], *PROCESS_SETS.get().map_or(&[][..], Vec::as_slice));
         println!("placed on {count} of {} logical processors", cpu_sets().len());
+    }
+
+    #[test]
+    fn two_like_dies_are_told_apart_by_their_lowest_logical_processor() {
+        let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
+        let low = |n: u8| (1usize << n) - 1;
+        let l3 = |m: usize| (m, 32u32 << 20);
+        let (die0, die1) = two_dies(&like(24), &[l3(low(24) & !low(12)), l3(low(12))]).unwrap();
+        assert_eq!(die0, (256..268).collect::<Vec<_>>());
+        assert_eq!(die1, (268..280).collect::<Vec<_>>());
+        // One cache, two sizes (V-Cache), two classes of core (hybrid), dies too small: none.
+        assert_eq!(two_dies(&like(24), &[l3(low(24))]), None);
+        assert_eq!(two_dies(&like(24), &[(low(12), 96 << 20), (low(24) & !low(12), 32 << 20)]), None);
+        let mut hybrid = like(24);
+        hybrid[23].1 = 1;
+        assert_eq!(two_dies(&hybrid, &[l3(low(12)), l3(low(24) & !low(12))]), None);
+        assert_eq!(two_dies(&like(6), &[l3(low(3)), l3(low(6) & !low(3))]), None);
+        assert_eq!(two_dies(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_split_switch_is_off_unless_one_or_reverse() {
+        assert_eq!(parse_split(None), SplitMode::Off);
+        assert_eq!(parse_split(Some("0")), SplitMode::Off);
+        assert_eq!(parse_split(Some("1")), SplitMode::TitleOnDie0);
+        assert_eq!(parse_split(Some(" 1 ")), SplitMode::TitleOnDie0);
+        assert_eq!(parse_split(Some("reverse")), SplitMode::TitleOnDie1);
+        assert_eq!(parse_split(Some("Reverse")), SplitMode::TitleOnDie1);
+        assert_eq!(parse_split(Some("2")), SplitMode::Off);
+        assert_eq!(parse_split(Some("yes")), SplitMode::Off);
+        assert_eq!(parse_split(Some("")), SplitMode::Off);
+    }
+
+    #[test]
+    fn threads_are_told_apart_by_their_names() {
+        assert_eq!(classify("darner-list-3"), Side::Layer);
+        assert_eq!(classify("darner-ccd-split"), Side::Layer);
+        assert_eq!(classify("dstorage-io"), Side::Layer);
+        assert_eq!(classify("DStorage worker"), Side::Layer);
+        assert_eq!(classify(""), Side::Title);
+        assert_eq!(classify("title-main"), Side::Title);
+        assert_eq!(classify("nvwgf2umx compile"), Side::Leave);
+        assert_eq!(classify("D3D12 shader compile"), Side::Leave);
+        assert_eq!(classify("D3D Background Thread"), Side::Leave);
+    }
+
+    #[test]
+    fn a_thread_is_set_once_again_when_its_name_changes_and_forgotten_when_it_ends() {
+        let mut known = Known::default();
+        assert!(known.needs(10, Side::Title));
+        assert!(!known.needs(10, Side::Title));
+        assert!(known.needs(10, Side::Layer));
+        assert!(!known.needs(11, Side::Leave));
+        assert!(known.needs(12, Side::Layer));
+        known.forget_dead(&[10].into_iter().collect());
+        assert!(!known.needs(10, Side::Layer));
+        assert!(known.needs(12, Side::Layer));
     }
 
     #[test]
