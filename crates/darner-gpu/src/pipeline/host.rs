@@ -20,6 +20,8 @@ use crate::host::host;
 
 #[path = "mesh_fusion.rs"]
 pub(crate) mod fusion;
+#[path = "mesh_outputs.rs"]
+pub(crate) mod output_bounds;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -432,6 +434,7 @@ impl RootViewBinding {
 }
 
 /// One stage of a host pipeline and where its bindings go.
+#[derive(Clone)]
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
@@ -457,6 +460,9 @@ pub(crate) struct HostPipeline {
     pub(crate) identity: Arc<()>,
     pub(crate) indirect_roots: crate::indirect::roots::Plans,
     pub(crate) mesh_fusion: Option<Arc<fusion::Pipeline>>,
+    /// An optional complete pipeline with identical bindings. Kept beside the
+    /// original so A/B selection also selects the correct PSO and plan identity.
+    pub(crate) output_variant: Option<Box<HostPipeline>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -492,6 +498,12 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    pub(crate) fn selected(&self) -> &Self {
+        if let Some(variant)=&self.output_variant && crate::toggled!("DARNER_MESH_OUTPUT_EXECUTE") {
+            variant
+        }else{self}
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
@@ -756,6 +768,7 @@ impl HostPipeline {
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 compute: true,
                 mesh_fusion: None,
+                output_variant: None,
                 mesh: false,
                 pso,
                 root,
@@ -853,6 +866,13 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let mesh_fusion = fusion::build(&params, &samplers, &bound, g, depth_bounds);
+            let output_variant=if mesh_fusion.is_none() {
+                output_bounds::build(&root,&root_blob,&bound,g,depth_bounds).map(|(pso,mode)|Box::new(HostPipeline {
+                    identity:Arc::new(()),indirect_roots:crate::indirect::roots::Plans::new(&params),
+                    mesh_fusion:None,output_variant:None,compute:false,mesh:true,pso,root:root.clone(),stages:bound.clone(),
+                    name:format!("{shaders:?} / {mode}"),slots:0,inputs:Vec::new(),rects:false,state:String::new(),
+                }))
+            }else{None};
             let (pso,root)=match mesh_fusion.as_ref().filter(|p|p.shared.is_some()) {
                 Some(shared)=>(shared.pso.clone(),shared.root.clone()),
                 None=>(pso,root),
@@ -861,6 +881,7 @@ impl HostPipeline {
                 identity: Arc::new(()),
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 mesh_fusion,
+                output_variant,
                 compute: false,
                 mesh: true,
                 pso,
@@ -991,6 +1012,7 @@ impl HostPipeline {
             identity: Arc::new(()),
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
             mesh_fusion: None,
+            output_variant: None,
             compute: false,
             mesh: false,
             pso,

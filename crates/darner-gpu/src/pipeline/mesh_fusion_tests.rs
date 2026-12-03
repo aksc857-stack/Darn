@@ -441,7 +441,7 @@ fn hardware_compare(controller: bool, flip: bool, shared: bool) {
         assert_eq!(list.kept_len(),kept+2);
         assert!(!list.keep_pipeline(&fused,&fused_root));
         assert_eq!(list.kept_len(),kept+2,"alternate ownership must be deduplicated");
-        let pipeline=HostPipeline {identity:Arc::new(()),indirect_roots:Plans::new(&fixture_params()),
+        let pipeline=HostPipeline {identity:Arc::new(()),indirect_roots:Plans::new(&fixture_params()),output_variant:None,
             mesh_fusion:Some(Arc::new(super::fusion::Pipeline {root:fused_root.clone(),pso:fused.clone(),rows:params.rows,prefix:params.prefix,
                 shared:params.mode.map(|mode|super::fusion::Shared::new(mode).unwrap())})),
             compute:false,mesh:true,pso:if shared {fused.clone()}else{ordinary.clone()},root:if shared {fused_root.clone()}else{root.clone()},

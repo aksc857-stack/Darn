@@ -378,6 +378,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) enum MeshLink<'a> {
     Pixel { masked: bool },
     Mesh(Option<&'a [u8]>),
+    MeshOutputs(Option<&'a [u8]>),
 }
 
 pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
@@ -419,6 +420,10 @@ fn variant_key(
                 if let Some(pixel) = pixel {
                     hasher.update(pixel);
                 }
+            }
+            MeshLink::MeshOutputs(pixel) => {
+                hasher.update(b"deferred mesh outputs");
+                if let Some(pixel)=pixel {hasher.update(pixel);}
             }
         }
         key = *hasher.finalize().as_bytes();
@@ -484,6 +489,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             None => emit::translate(c),
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+            Some(MeshLink::MeshOutputs(pixel)) => emit::mesh_outputs::mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
             let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
@@ -937,6 +943,8 @@ mod tests {
         let depth_only = MeshLink::Mesh(None);
         let paired_a = MeshLink::Mesh(Some(b"synthetic pixel A"));
         let paired_b = MeshLink::Mesh(Some(b"synthetic pixel B"));
+        let output_depth=MeshLink::MeshOutputs(None);
+        let output_a=MeshLink::MeshOutputs(Some(b"synthetic pixel A"));
 
         assert!(!variant_masked(None, false));
         assert!(variant_masked(None, true));
@@ -952,6 +960,8 @@ mod tests {
             variant_key(base, Some(&depth_only), false),
             variant_key(base, Some(&paired_a), false),
             variant_key(base, Some(&paired_b), false),
+            variant_key(base, Some(&output_depth), false),
+            variant_key(base, Some(&output_a), false),
         ];
 
         let distinct: std::collections::HashSet<_> =

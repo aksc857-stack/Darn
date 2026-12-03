@@ -94,6 +94,7 @@ mod keep_old_tests;
 mod container;
 mod compute_tiles;
 pub use compute_tiles::{USER_COMPUTE_GRID_X, USER_COMPUTE_GRID_Y};
+pub mod mesh_outputs;
 pub(crate) mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;

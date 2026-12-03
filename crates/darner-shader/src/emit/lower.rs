@@ -2951,6 +2951,10 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         super::mesh_link::apply(&mut self.s);
+        if super::mesh_outputs::enabled() && self.s.mesh.is_some() && self.mesh_counts.is_none() {
+            let flat=self.flat.ok_or_else(||Stop::Fail(super::mesh_outputs::refuse("mesh lane index absent")))?;
+            super::mesh_outputs::finish(&mut self.s,flat).map_err(Stop::Fail)?;
+        }
         super::mesh_fusion::check(&self.s).map_err(Stop::Fail)?;
         Ok(Lowered {
             wave_size,
@@ -5989,6 +5993,14 @@ impl<'a> Lower<'a> {
         }
         if self.mesh_counts.is_some() {
             // (both after the barrier that follows the request: `mesh_counts_now`)
+            return Ok(());
+        }
+        if super::mesh_outputs::enabled() {
+            // Create the lane index before any body control flow. Actual
+            // outputs are retained by the deferred pass; no maximum-count
+            // allocation or artificial tail primitives are emitted here.
+            // (Not with `DARNER_MESH_COUNTS=exact`'s counts, returned above.)
+            self.mesh_thread();
             return Ok(());
         }
         let e = self.s.entry;

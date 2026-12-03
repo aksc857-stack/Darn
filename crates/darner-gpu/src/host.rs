@@ -19510,6 +19510,10 @@ impl Meter {
             if tiled_dispatches!=0 {
                 tracing::info!(dispatches=tiled_dispatches,groups=tiled_groups,"spatial compute groups since start");
             }
+            let (linked,deferred,refused)=crate::pipeline::host::output_bounds::counts();
+            if linked+deferred+refused!=0 {
+                tracing::info!(linked,deferred,refused,"mesh-output pipelines since start (creation, not draw counts)");
+            }
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
                     dispatches = defrag_dispatches,

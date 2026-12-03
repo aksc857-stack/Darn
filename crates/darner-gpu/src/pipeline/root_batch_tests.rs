@@ -148,7 +148,7 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
     let param=D3D12_ROOT_PARAMETER1 {ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {ShaderRegister:0,RegisterSpace:0,Num32BitValues:4}},
         ShaderVisibility:D3D12_SHADER_VISIBILITY_PIXEL};
-    let separate=HostPipeline {identity:Arc::new(()),indirect_roots:crate::indirect::roots::Plans::new(&[param]),mesh_fusion:None,
+    let separate=HostPipeline {identity:Arc::new(()),indirect_roots:crate::indirect::roots::Plans::new(&[param]),mesh_fusion:None,output_variant:None,
         compute:false,mesh:true,pso:original.pso.clone(),root:original.root.clone(),stages:vec![],slots:0,inputs:vec![],
         rects:false,name:"separate synthetic host description".into(),state:String::new()};
     let weak=Arc::downgrade(&separate.identity);

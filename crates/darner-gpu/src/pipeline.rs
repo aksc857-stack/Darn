@@ -620,7 +620,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(this).host).map(host::HostPipeline::selected)
 }
 
 /// The host pipeline of a title pipeline for a draw under the console's
@@ -635,7 +635,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
     }
     let p = pipeline(this);
     let masked = p.masked_pending(true)?;
-    make::made_or_start(masked)
+    make::made_or_start(masked).map(host::HostPipeline::selected)
 }
 
 #[cfg(windows)]
