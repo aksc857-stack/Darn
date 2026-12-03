@@ -188,7 +188,9 @@ const NVIDIA_ONLY: [&str; 9] = [
 /// The menu of an Intel card:
 /// [`NVIDIA_ONLY`] left out and XeSS's lines shown, which other menus leave out.
 fn intel_menu() -> bool {
-    crate::switch::intel()
+    // (Not in unit tests: a test that makes a device on an Intel card would turn the menu of
+    // the tests after it; `hidden_in` is told which menu where a test asks.)
+    !cfg!(test) && crate::switch::intel()
 }
 const CONSOLE: &str = "DARNER_MENU_CONSOLE";
 const X_RES: &str = "DARNER_MENU_RES";
