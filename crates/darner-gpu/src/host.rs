@@ -15265,7 +15265,7 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| {
+            .filter_map(|mut upload| {
                 let first = upload.finish_refresh();
                 if upload.was_hoisted() {
                     crate::texture::hoist::own_list(first.is_some());
@@ -15295,7 +15295,7 @@ impl HostList {
         let total = hoisted.len();
         let claimed: Vec<_> = hoisted
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|mut upload| upload.finish_refresh().map(|first| (upload, first)))
             .collect();
         crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
         let mut deferred = self.deferred();
