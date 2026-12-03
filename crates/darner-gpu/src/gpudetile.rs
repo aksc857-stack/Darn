@@ -414,6 +414,7 @@ mod tests {
             unsafe {
                 self.list.Close().unwrap();
                 let run: ID3D12CommandList = windows::core::Interface::cast(&self.list).unwrap();
+                crate::host::before_send(&self.queue);
                 let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 drop(_cq);

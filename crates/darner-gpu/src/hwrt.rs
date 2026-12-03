@@ -3432,6 +3432,7 @@ impl HwRtManager {
             );
             list.Close()?;
             let cl: ID3D12CommandList = list.cast()?;
+            crate::host::before_send(&queue);
             let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(cl)]);
             drop(_cq);

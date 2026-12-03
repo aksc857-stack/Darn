@@ -3153,6 +3153,7 @@ mod tests {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
             list.CopyBufferRegion(&to, 0, &from, 0, LEN as u64);
             list.Close().expect("the list closed");
+            crate::host::before_send(&queue);
             let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
             drop(_cq);

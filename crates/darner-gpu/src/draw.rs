@@ -10192,6 +10192,7 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
             list.Close().unwrap();
 
             let cmd: ID3D12CommandList = list.cast().unwrap();
+            crate::host::before_send(&queue);
             let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(cmd)]);
             drop(_cq);

@@ -3855,9 +3855,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             let w_cl: ID3D12CommandList = writer.list.cast().unwrap();
             let o_cl: ID3D12CommandList = own.list.list.cast().unwrap();
+            crate::host::before_send(&host.queue);
             let _cq = crate::host::compute_queue::to_queue(&host.queue);
             host.queue.ExecuteCommandLists(&[Some(w_cl)]);
             drop(_cq);
+            crate::host::before_send(&host.queue);
             let _cq = crate::host::compute_queue::to_queue(&host.queue);
             host.queue.ExecuteCommandLists(&[Some(o_cl)]);
             drop(_cq);

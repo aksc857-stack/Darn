@@ -162,6 +162,7 @@ impl Rig {
             list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
             list.Close()?;
+            crate::host::before_send(&self.queue);
             let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             drop(_cq);

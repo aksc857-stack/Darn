@@ -932,6 +932,7 @@ void look() {
             unsafe {
                 self.list.Close().unwrap();
                 let run: ID3D12CommandList = self.list.cast().unwrap();
+                crate::host::before_send(&self.queue);
                 let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 drop(_cq);

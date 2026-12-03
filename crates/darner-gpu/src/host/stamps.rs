@@ -173,6 +173,7 @@ mod tests {
             // SAFETY: closed lists; the fence and event are the host's, under
             // its lock.
             unsafe {
+                crate::host::before_send(&host.queue);
                 let _cq = crate::host::compute_queue::to_queue(&host.queue);
                 host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
                 drop(_cq);
