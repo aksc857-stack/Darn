@@ -5657,7 +5657,7 @@ mod barycentric_tests {
     /// `v_mbcnt`): every thread gets the group's first thread's, 0. The host's waves of 32 or
     /// fewer each have their own first lane, so the read goes through shared memory and a group
     /// barrier, which `DARNER_MESH_FIRST_LANE=0` leaves out (capture-2's rainbow triangles,
-    /// mesh `8f690b0f5dbbce02`: the first lane's meshlet counts, docs/arc-a770.md).
+    /// mesh `8f690b0f5dbbce02`: the first lane's meshlet counts, VIctory-NVIDIA's docs/arc-a770.md).
     #[test]
     fn a_wave64_mesh_reads_its_groups_first_lane() {
         let mut words = vec![

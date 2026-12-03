@@ -6196,7 +6196,7 @@ impl<'a> Lower<'a> {
     /// rainbow triangles were drawn over the window in 3 of 10 replays; with each console wave's,
     /// in 5 of 12 (the second wave's counts other than the group's: vertices no lane wrote);
     /// also turning off what lies past the group's request, 4 of 12; with the group's first, in
-    /// none of 12, each picture the same as a clean run's (2026-12-02, docs/arc-a770.md). A
+    /// none of 12, each picture the same as a clean run's (2026-12-02, VIctory-NVIDIA's docs/arc-a770.md). A
     /// program that reads another value in each console wave on purpose would be wrong here.
     fn mesh_first_lane(&mut self, x: V) -> Option<V> {
         if !self.mesh_first.as_ref()?.get(self.cur_ir).copied().unwrap_or(false) {
