@@ -180,9 +180,8 @@ $settings = @{
     DARNER_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
-    # Left out: the face-relocation compute and the heat-haze pass
-    DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # Heat haze uses the early-depth correction above (frame generation: below).
+    DARNER_LEAVE_OUT = '02384a60fda6f2d0'
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
@@ -196,6 +195,9 @@ $settings = @{
     # (Not DARNER_WAIT_RESIDENT, DARNER_AHEAD_CARD_PCT, DARNER_BUFFERS_KEPT or DARNER_AHEAD_NORMAL any more:
     # `darner play` does not set them, and a player's GPU hang after 25 minutes had them on, #205.)
 }
+# The restored heat-haze path was checked without generated frames: with frame generation on or made
+# ready, both passes stay left out, as `darner play` does (the menu and -More still decide).
+if ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)) { $settings.DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298' }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
 # RTX 5060 Laptop (8 GB) with 16 GB of RAM, Series S, the prison's day room (diagnostics build, memory line): the

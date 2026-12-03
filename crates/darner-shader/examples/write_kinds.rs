@@ -21,6 +21,10 @@ struct Counts {
     address: usize,
     unknown: usize,
     compute: usize,
+    wave64: usize,
+    vgprs: u16,
+    threads: u64,
+    lds: u32,
 }
 
 fn inspect(bytes: &[u8]) -> Result<Counts, darner_shader::ShaderError> {
@@ -33,6 +37,19 @@ fn inspect(bytes: &[u8]) -> Result<Counts, darner_shader::ShaderError> {
     if programs.is_empty() { counts.unknown = 1; }
     for program in programs {
         counts.compute += usize::from(program.stage == HwStage::Cs);
+        counts.wave64 += usize::from(program.wave64);
+        counts.vgprs = counts.vgprs.max(program.vgprs);
+        match &program.io {
+            darner_shader::native::StageIo::Cs(cs) => {
+                counts.threads = counts.threads.max(cs.threads.iter().fold(1u64, |n, &m| n.saturating_mul(u64::from(m))));
+                counts.lds = counts.lds.max(cs.lds_bytes());
+            }
+            darner_shader::native::StageIo::Ms(ms) => {
+                counts.threads = counts.threads.max(u64::from(ms.threads));
+                counts.lds = counts.lds.max(ms.lds_bytes);
+            }
+            _ => {}
+        }
         for instruction in gfx10::decode(&program.code)? {
             counts.instructions += 1;
             let name = instruction.name();
@@ -71,17 +88,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "cdxil"))
         .collect::<Vec<_>>();
     files.sort();
-    println!("hash,compute,instructions,buffer_writes,image_writes,address_writes,unknown,status");
+    println!("hash,compute,instructions,buffer_writes,image_writes,address_writes,unknown,status,native_wave64,native_vgprs_max,native_threads_max,native_lds_bytes_max");
     for file in files {
         // Offline diagnostic only; cap accidental non-container inputs.
         if std::fs::metadata(&file)?.len() > 64 * 1024 * 1024 { return Err("input exceeds64MiB".into()); }
         let bytes = std::fs::read(&file)?;
         let hash = blake3::hash(&bytes).to_hex();
         match inspect(&bytes) {
-            Ok(c) => println!("{},{},{},{},{},{},{},ok", &hash[..16], c.compute, c.instructions, c.buffer, c.image, c.address, c.unknown),
+            Ok(c) => println!("{},{},{},{},{},{},{},ok,{},{},{},{}", &hash[..16], c.compute, c.instructions, c.buffer, c.image, c.address, c.unknown,
+                c.wave64, c.vgprs, c.threads, c.lds),
             Err(error) => {
                 eprintln!("{}: {error}", &hash[..16]);
-                println!("{},0,0,0,0,0,1,unreadable", &hash[..16]);
+                println!("{},0,0,0,0,0,1,unreadable,0,0,0,0", &hash[..16]);
             }
         }
     }

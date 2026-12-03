@@ -182,9 +182,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Keep heap relocation excluded. Heat haze runs with the native early-depth
+    // correction above; pipeline policy withholds it if that correction is off.
+    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -1117,7 +1117,7 @@ const ULTRA_OFF: &[&str] = &[
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
-/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+/// ... and the passes the aggressive preset leaves out: face relocation and heat haze.
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
@@ -1415,6 +1415,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // The restored heat path was validated without generated frames. Keep
+    // the previous FG default, before applying explicit menu/--set choices.
+    if framegen || (o.framegen_ready && !o.no_framegen_ready) {
+        set("DARNER_LEAVE_OUT", ULTRA_LEAVE_OUT);
+    }
     if !series_s {
         match res {
             "1440" => set("DARNER_NATIVE_1440P", "1"),
@@ -3703,9 +3708,29 @@ mod tests {
         assert_eq!((get("DARNER_FRAMEGEN"), get("DARNER_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("DARNER_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("DARNER_FRAMEGEN_ROOM_RESERVE"), Some("1"));
+        assert_eq!(get("DARNER_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
         assert_eq!(get("DARNER_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("DARNER_MENU_DLSS"), get("DARNER_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("DARNER_MENU_CONSOLE"), get("DARNER_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn heat_restore_defaults_keep_frame_generation_and_explicit_choices_separate() {
+        let sdk = Some(Path::new("sdk"));
+        let mut o = options();
+        let (normal, _) = settings(&o, &[], sdk);
+        assert_eq!(normal.get("DARNER_LEAVE_OUT").map(String::as_str), Some("02384a60fda6f2d0"));
+        assert_eq!(normal.get("DARNER_EARLY_DEPTH").map(String::as_str), Some("1"));
+        o.framegen = Some(2);
+        let (generated, _) = settings(&o, &[], sdk);
+        assert_eq!(generated.get("DARNER_LEAVE_OUT").map(String::as_str), Some(ULTRA_LEAVE_OUT));
+        let (saved_off, _) = settings(&o, &parse_menu("DARNER_MENU_FRAMEGEN=0\n"), sdk);
+        assert_eq!(saved_off.get("DARNER_LEAVE_OUT").map(String::as_str), Some("02384a60fda6f2d0"));
+        let (explicit, _) = settings(&o, &parse_menu("DARNER_LEAVE_OUT=0123456789abcdef\n"), sdk);
+        assert_eq!(explicit.get("DARNER_LEAVE_OUT").map(String::as_str), Some("0123456789abcdef"));
+        o.more = vec!["DARNER_LEAVE_OUT=".into()];
+        let (overridden, _) = settings(&o, &parse_menu("DARNER_LEAVE_OUT=0123456789abcdef\n"), sdk);
+        assert_eq!(overridden.get("DARNER_LEAVE_OUT").map(String::as_str), Some(""));
     }
 
     #[test]

@@ -273,9 +273,32 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+const HEAT_HAZE: &str = "731a39171b568298";
+
+/// Explicit exclusions remain authoritative. The old blanket heat-haze exclusion
+/// also hid the corrected path: native early depth keeps occluded glass from
+/// replacing the depth/motion subsequently read by this compute pass. Guard its
+/// prerequisite instead. December2026 RTX4080 checks at4K/DLSS Balanced without
+/// frame generation covered the waterfront and character silhouettes against glass.
+/// Do not initialise the cached depth setting for unrelated or explicitly omitted
+/// pipelines; their registration need not imply that a shader is being translated.
+fn selected_left_out<'a>(
+    mut hashes: impl Iterator<Item = &'a str> + Clone,
+    excluded: &[String],
+    early_depth: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !excluded.is_empty() && hashes.clone().any(|h| excluded.iter().any(|e| e == h)) {
         return Some("named in DARNER_LEAVE_OUT, left out");
+    }
+    if hashes.any(|h| h == HEAT_HAZE) && !early_depth() {
+        return Some("heat haze needs the native early depth correction (DARNER_EARLY_DEPTH=1), left out");
+    }
+    None
+}
+
+fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
+    if let Some(reason) = selected_left_out(shaders.iter().map(|s| s.hash.as_str()), leave_out(), darner_shader::emit::early_depth) {
+        return Some(reason);
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves (dark blocks; DARNER_WATER_LIGHT=1 runs it), left out");
@@ -2349,6 +2372,19 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heat_policy_preserves_explicit_exclusions_and_checks_depth_only_when_needed() {
+        let reads = std::cell::Cell::new(0);
+        assert!(selected_left_out([HEAT_HAZE].into_iter(), &[], || { reads.set(reads.get() + 1); true }).is_none());
+        assert_eq!(reads.get(), 1);
+        assert!(selected_left_out([HEAT_HAZE].into_iter(), &[], || false).unwrap().contains("early depth"));
+        assert_eq!(selected_left_out([HEAT_HAZE].into_iter(), &[HEAT_HAZE.into()], || panic!("explicit exclusion must win")),
+            Some("named in DARNER_LEAVE_OUT, left out"));
+        assert!(selected_left_out(["unrelated"].into_iter(), &[], || panic!("unrelated shader must not initialise depth policy")).is_none());
+        assert_eq!(selected_left_out(["unrelated", HEAT_HAZE].into_iter(), &["unrelated".into()], || panic!("user selection must win")),
+            Some("named in DARNER_LEAVE_OUT, left out"));
+    }
 
     #[test]
     fn a_late_draw_cannot_reopen_the_next_frames_pipeline_wait_budget() {

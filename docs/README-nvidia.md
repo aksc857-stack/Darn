@@ -31,8 +31,12 @@ What is known to be wrong:
   shaders. They are off (`DARNER_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
-- **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
-  heap's defragmentation (5.6 ms of GPU a frame). `DARNER_LEAVE_OUT` names them.
+- **Left out:** the decal heap's defragmentation remains excluded by the normal preset.
+  Heat haze / in-scattering runs with the native early-depth correction; pipeline policy
+  withholds it if that correction is disabled. Explicit `DARNER_LEAVE_OUT` entries still win.
+  Guarded RTX 4080 checks at 4K with DLSS Balanced and no frame generation covered the
+  waterfront and a character in front of glass. These do not validate every motion or
+  frame-generation path; frame-generation presets keep their old exclusion.
 - **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
 - **Frame rate:** the title runs at 30 fps. `-Fps 60` lets frames start every 1/60 s, but the layer itself costs
   about 33 ms a frame today, so it stays near 30. 60 fps is the goal.
