@@ -1238,7 +1238,7 @@ impl Section {
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
         let mut flags = if backing.is_some() {
             0
-        } else if on_wine() || sec_commit() {
+        } else if on_wine() || sec_commit() || pool_commit() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
@@ -1319,6 +1319,12 @@ impl Section {
     /// its layer opens one is not known.)
     fn whole_committed(&self) -> bool {
         !self.reserved && self.backing.is_none() && !on_wine()
+    }
+
+    /// Whether the host can open it as one heap: a pagefile section made with
+    /// `SEC_COMMIT` (a reserved one is refused; RTX 3090 probe of 2026-11-29).
+    fn heap_ready(&self) -> bool {
+        self.native_gpu_importable() && !self.reserved
     }
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
@@ -1896,6 +1902,25 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The most pages a committed section of physical pages holds: 1 GiB.
+const POOL_PIECE: usize = (1 << 30) / PAGE;
+
+/// Whether the sections of physical pages are made committed on Windows too
+/// (`DARNER_POOL_COMMIT=1`; off by default): only such a section can be
+/// opened as a host heap, for the card to copy the title's pages itself
+/// (`DARNER_POOL_GPU`). Committed whole, a section counts against the commit
+/// limit from the start, though no page takes memory until it is touched.
+fn pool_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("DARNER_POOL_COMMIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("sections of physical pages made committed (DARNER_POOL_COMMIT=1)");
+        }
+        on
+    });
+    *ON
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1914,18 +1939,39 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
-    let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
-        Ok(section) => Arc::new(section),
-        Err(error) => {
-            tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
-            // Requested file backing is fail-closed: never retry this large
-            // allocation against the pagefile and consume the host's RAM.
-            // SAFETY: checked non-null.
-            unsafe { count.write(0) };
-            return 0;
+    // Committed (`DARNER_POOL_COMMIT`), a request is made of sections of at
+    // most `POOL_PIECE` pages: the host opens no heap on one of 6 GiB (RTX
+    // 3090: invalid parameter; 710 and 185 MB opened).
+    let piece = if pool_commit() && dir.is_none() { POOL_PIECE } else { n };
+    let mut reused = (piece == n && dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
+    let mut sections: Vec<Arc<Section>> = Vec::new();
+    let mut made = 0;
+    while made < n {
+        let pages_here = piece.min(n - made);
+        let bytes = pages_here * PAGE;
+        let section = match reused.take().map_or_else(|| Section::new(bytes, pages_here, dir), |k| Ok(Section::reused(k))) {
+            Ok(section) => Arc::new(section),
+            Err(error) => {
+                tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
+                // Requested file backing is fail-closed: never retry this large
+                // allocation against the pagefile and consume the host's RAM.
+                // SAFETY: checked non-null. The sections made go with `sections`.
+                unsafe { count.write(0) };
+                return 0;
+            }
+        };
+        // Eligibility belongs to this exact section, not an environment flag.
+        // Disk mappings under Wine have returned success from native GPU import
+        // APIs while exposing corrupt bytes, so they are always excluded.
+        let importable = if pool_commit() { section.heap_ready() } else { section.native_gpu_importable() };
+        darner_gpu::title_memory_section(section.handle as usize, bytes as u64, importable);
+        if section.whole_committed() {
+            darner_gpu::title_memory_section_committed(section.handle as usize);
         }
-    };
+        darner_gpu::procmem::section_made(bytes as u64);
+        sections.push(section);
+        made += pages_here;
+    }
     if dir.is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1938,34 +1984,23 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // Eligibility belongs to this exact section, not an environment flag.
-    // Disk mappings under Wine have returned success from native GPU import
-    // APIs while exposing corrupt bytes, so they are always excluded.
-    darner_gpu::title_memory_section(
-        section.handle as usize,
-        size as u64,
-        section.native_gpu_importable(),
-    );
-    if section.whole_committed() {
-        darner_gpu::title_memory_section_committed(section.handle as usize);
-    }
-    darner_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
-        // SAFETY: checked non-null. The section goes with `section`.
+        // SAFETY: checked non-null. The sections go with `sections`.
         unsafe { count.write(0) };
         return 0;
     };
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / piece].clone(),
+            index: index % piece,
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
@@ -1973,7 +2008,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        tracing::info!(section = sections[0].handle as usize, sections = sections.len(), first_page = first, pages = n, "xmem physical pages allocated");
     }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.

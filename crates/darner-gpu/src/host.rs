@@ -101,6 +101,68 @@ fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>>
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Our copy queue for the pool's pages ([`Host::pool_snapshot`]): queue, list and
+/// its allocator, fence and its last value, event; and the snapshot buffers, each
+/// with its bytes and the submission count after which it is free again.
+struct PoolQueue {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+    event: windows::Win32::Foundation::HANDLE,
+    buffers: Vec<(ID3D12Resource, u64, u64)>,
+    /// The fence value of copies given to the queue and not yet waited for by
+    /// this thread ([`pool_settle`]).
+    pending: u64,
+}
+
+/// Waits until our copy queue has taken the pool's pages it was given: before
+/// the submitting thread puts bytes of its own into title memory, or refreshes
+/// again (`crate::inplace::pool_gpu`). By then it has, nearly always.
+fn pool_settle() {
+    let mut guard = POOL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(q) = guard.as_mut() else {
+        return;
+    };
+    if q.pending == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    // SAFETY: our fence and event.
+    unsafe {
+        if q.fence.GetCompletedValue() < q.pending && q.fence.SetEventOnCompletion(q.pending, q.event).is_ok() {
+            windows::Win32::System::Threading::WaitForSingleObject(q.event, windows::Win32::System::Threading::INFINITE);
+        }
+    }
+    q.pending = 0;
+    POOL_COPIED[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+// SAFETY: Direct3D objects and an event handle may be used from any thread.
+unsafe impl Send for PoolQueue {}
+
+static POOL_QUEUE: Mutex<Option<PoolQueue>> = Mutex::new(None);
+
+/// The card's copies from the pool since the last line
+/// ([`crate::inplace::pool_gpu`]): bytes, copies, submissions whose pages went
+/// without a snapshot (no room), and the microseconds the submitting thread
+/// waited for the snapshots.
+static POOL_COPIED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The process is ending: the copy queue for the pool's pages and its snapshot
+/// buffers go now (`crate::inplace::release_pool`).
+pub(crate) fn release_pool_snapshots() {
+    let q = POOL_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(q) = q {
+        // SAFETY: our event.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(q.event);
+        }
+        drop(q);
+    }
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
@@ -6541,6 +6603,8 @@ struct CardTake<'a> {
     /// dirty bytes as they were at the take (copy index, offset, bytes).
     sealed: Option<Vec<u8>>,
     sides: Option<Vec<(usize, usize, Vec<u8>)>>,
+    /// The pages the card copies from the pool ([`Host::pool_snapshot`]).
+    pooled: Vec<crate::shadow::PoolCopy>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -9479,6 +9543,132 @@ impl Host {
         }
     }
 
+    /// The pages the card copies from the pool for this submission
+    /// (`crate::inplace::pool_gpu`), taken now: our copy queue copies them into a
+    /// snapshot buffer, and this thread waits for that, so the bytes are those of
+    /// this moment, as the CPU's sides' are when they are taken; the copies the
+    /// submission makes into the copies in the card's memory read the snapshot,
+    /// in the order of the drawing queue. (Copied when the card ran the
+    /// submission, a ring of constants could hold the next frame's: cars without
+    /// paint.) If no snapshot can be had, the pages are copied from the pool as
+    /// the submission runs.
+    fn pool_snapshot(&self, pooled: Vec<crate::shadow::PoolCopy>) -> Vec<crate::shadow::PoolCopy> {
+        if pooled.is_empty() {
+            return pooled;
+        }
+        let bytes: u64 = pooled.iter().map(|p| p.4).sum();
+        let mut guard = POOL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<PoolQueue> {
+                    let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                        ..Default::default()
+                    })?;
+                    let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.Close()?;
+                    Ok(PoolQueue {
+                        queue,
+                        allocator,
+                        list,
+                        fence: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        value: 0,
+                        event: windows::Win32::System::Threading::CreateEventW(None, false, false, None)?,
+                        buffers: Vec::new(),
+                        pending: 0,
+                    })
+                })()
+            };
+            match made {
+                Ok(q) => *guard = Some(q),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no copy queue for the pool's pages: they are copied as the submission runs");
+                    return pooled;
+                }
+            }
+        }
+        let Some(q) = guard.as_mut() else {
+            return pooled;
+        };
+        // (The list's last copies are done before it is reset.)
+        if q.pending != 0 {
+            drop(guard);
+            pool_settle();
+            guard = POOL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let Some(q) = guard.as_mut() else {
+            return pooled;
+        };
+        // A snapshot buffer free again (its submission has finished), else a new one.
+        let finished = FINISHED.load(Ordering::Acquire);
+        let busy_until = STARTED.load(Ordering::Acquire) + crate::queue::queued() + 2;
+        let at = match q.buffers.iter().position(|b| b.1 >= bytes && b.2 <= finished) {
+            Some(at) => at,
+            None => {
+                let size = bytes.next_multiple_of(16 << 20).max(64 << 20);
+                // Free ones too small for this give their room back first.
+                let (small, kept): (Vec<_>, Vec<_>) = q.buffers.drain(..).partition(|b| b.2 <= finished && b.1 < bytes);
+                q.buffers = kept;
+                for (buffer, ..) in small {
+                    retire_resource(buffer);
+                }
+                let total: u64 = q.buffers.iter().map(|b| b.1).sum();
+                if total + size > (4 << 30) {
+                    POOL_COPIED[2].fetch_add(1, Ordering::Relaxed);
+                    return pooled;
+                }
+                let Some(buffer) = self.uav_buffer(size) else {
+                    return pooled;
+                };
+                name(&buffer, || format!("snapshot of the pool's pages, {} MB", size >> 20));
+                q.buffers.push((buffer, size, 0));
+                q.buffers.len() - 1
+            }
+        };
+        q.buffers[at].2 = busy_until;
+        let snapshot = q.buffers[at].0.clone();
+        // SAFETY: the list's last run was waited for below; live buffers, and
+        // the ranges lie in them.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                q.allocator.Reset()?;
+                q.list.Reset(&q.allocator, None)?;
+                let mut o = 0;
+                for (_, _, source, from, n) in &pooled {
+                    q.list.CopyBufferRegion(&snapshot, o, source, *from, *n);
+                    o += n;
+                }
+                q.list.Close()?;
+                crate::host::before_send(&q.queue);
+                q.queue.ExecuteCommandLists(&[Some(q.list.cast()?)]);
+                q.value += 1;
+                q.queue.Signal(&q.fence, q.value)?;
+                // The drawing queue goes on once the copies are done; this
+                // thread only before it writes title memory or refreshes
+                // again (`pool_settle`).
+                self.queue.Wait(&q.fence, q.value)?;
+                q.pending = q.value;
+                Ok(())
+            })()
+        };
+        if let Err(e) = ran {
+            tracing::warn!(error = %e, "the pool's pages not taken by the copy queue: copied as the submission runs");
+            return pooled;
+        }
+        let mut o = 0;
+        pooled
+            .into_iter()
+            .map(|(shadow, to, _, _, n)| {
+                let from = o;
+                o += n;
+                (shadow, to, snapshot.clone(), from, n)
+            })
+            .collect()
+    }
+
     /// Before a submission's lists run, for copies in the card's memory
     /// ([`crate::shadow::cards`]): what changed on their CPU side since
     /// the last submission goes to their card side (a list of ours, run
@@ -9552,6 +9742,14 @@ impl Host {
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let (mut dirty, pages) = crate::shadow::card_dirty(sent_as);
+        // The pages the card copies from the pool itself (`crate::inplace::pool_gpu`),
+        // after the bytes from the CPU's sides: theirs are newer.
+        let pooled = self.pool_snapshot(crate::shadow::take_pool_copies());
+        for (shadow, ..) in &pooled {
+            if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                dirty.push((shadow.clone(), Arc::new(Vec::new())));
+            }
+        }
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
             return None;
@@ -9634,6 +9832,7 @@ impl Host {
             befores,
             sealed,
             sides,
+            pooled,
         })
     }
 
@@ -9653,6 +9852,7 @@ impl Host {
             befores,
             sealed,
             sides,
+            pooled,
         } = take;
         // Whether a copy's hashes are there for this record: with mode 2 as
         // the take saw them, whatever a later take made since ([`split2`],
@@ -9765,6 +9965,11 @@ impl Host {
                         for copy in &plan.hot_copies {
                             list.CopyBufferRegion(&shadow.buffer, copy.dst, &copy.src, copy.src_offset, copy.len);
                         }
+                    }
+                    for (shadow, at, source, from, bytes) in &pooled {
+                        list.CopyBufferRegion(&shadow.buffer, *at, source, *from, *bytes);
+                        POOL_COPIED[0].fetch_add(*bytes, Ordering::Relaxed);
+                        POOL_COPIED[1].fetch_add(1, Ordering::Relaxed);
                     }
                     if !sent.is_empty() {
                         crate::barstat::rb(list, &sent);
@@ -12053,6 +12258,11 @@ impl Host {
         // `DARNER_SEND_ONEPASS`: the send memory the refreshes write what
         // they change into, as well as into the copies' CPU sides.
         send::onepass_open(self);
+        // The pool's pages the last submission had our copy queue take are
+        // taken before anything here writes title memory.
+        if crate::inplace::pool_gpu() {
+            pool_settle();
+        }
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -19653,6 +19863,31 @@ impl Meter {
                         kept / 1e6
                     );
                 }
+            }
+            if crate::inplace::pool_gpu() {
+                let [bytes, runs, unsnapped, waited] = POOL_COPIED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let why = crate::shadow::POOL_WHY.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64 / frames);
+                tracing::info!(
+                    "copied by the card from the pool itself per frame (DARNER_POOL_GPU): {:.1} MB in {:.0} copies, taken by the copy queue \
+                     ({:.2} ms waited for it) ({:.1} submissions without a snapshot); of the refreshes' \
+                     copies, MB a frame: by the card {:.1}, by the CPU as not in the card's memory {:.1}, as shaders write it {:.1}, \
+                     as only changes go up {:.1}, as our own steps wrote it lately {:.1}, as no opened section's view holds it {:.1}, as taken before and written again {:.1}",
+                    bytes as f64 / (1 << 20) as f64 / frames,
+                    runs as f64 / frames,
+                    waited as f64 / 1e3 / frames,
+                    unsnapped as f64 / frames,
+                    why[0],
+                    why[1],
+                    why[2],
+                    why[3],
+                    why[4],
+                    why[5],
+                    why[6]
+                );
+            }
+            // (Once, with `DARNER_POOL_COMMIT=1`: whether the pool opens as a heap.)
+            if crate::host::now_ms() > 20_000 {
+                crate::inplace::pool_check();
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

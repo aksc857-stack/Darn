@@ -368,6 +368,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    #[cfg(windows)]
+    darner_gpu::release_pool();
     host::exit(code)
 }
 
@@ -380,6 +382,8 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
     #[cfg(windows)]
     darner_loader::exit_notices();
+    #[cfg(windows)]
+    darner_gpu::release_pool();
     host::exit_process(code)
 }
 

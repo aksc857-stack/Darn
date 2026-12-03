@@ -191,6 +191,9 @@ pub(crate) struct Shadow {
     taken_over: std::sync::atomic::AtomicBool,
     /// A window's reads, made at its first read (`crate::winreads`, `DARNER_WINDOW_READS=1`).
     reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
+    /// Whether the card copied pages of it from the pool itself since the
+    /// CPU's side last took all of title memory ([`Shadow::unpool`]).
+    pooled: std::sync::atomic::AtomicBool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -673,6 +676,24 @@ fn card_count(arena: Arena, system: bool, window: bool) -> &'static AtomicU64 {
         Arena::No if window => &WINDOW_CARD_BYTES,
         Arena::No => &CARD_BYTES[0],
     }
+}
+
+/// Copies the card makes from the pool itself before the next submission
+/// ([`crate::inplace::pool_gpu`]): the copy, its offset, the buffer over the
+/// section, the offset in it, bytes.
+pub(crate) type PoolCopy = (Arc<Shadow>, u64, ID3D12Resource, u64, u64);
+static POOL_COPIES: Mutex<Vec<PoolCopy>> = Mutex::new(Vec::new());
+
+/// Bytes [`Shadow::copy`] took since the last line, by what became of them with
+/// [`crate::inplace::pool_gpu`]: 0 copied by the card, 1 not a copy in the card's
+/// memory, 2 shaders write it, 3 only changes go up, 4 our own steps wrote it
+/// lately, 5 no view of an opened section holds it, 6 taken before and written
+/// again (or copied whole, or around landings).
+pub(crate) static POOL_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// [`POOL_COPIES`], taken.
+pub(crate) fn take_pool_copies() -> Vec<PoolCopy> {
+    std::mem::take(&mut *POOL_COPIES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -8330,6 +8351,7 @@ impl Shadow {
             place: None,
             place_keep: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
+            pooled: std::sync::atomic::AtomicBool::new(false),
             before_me: Mutex::default(),
             taken_over: Default::default(),
             reads: Default::default(),
@@ -8560,6 +8582,9 @@ impl Shadow {
             }
             return;
         }
+        // (The card copied pages of it from the pool: its CPU's side takes
+        // all of title memory first.)
+        self.unpool();
         // Write-combined title memory, which the title's CPU does not read
         // (`DARNER_WC_NO_BACK`, and always for `DARNER_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -10233,7 +10258,7 @@ impl Shadow {
                     return self.take_landed(from, to, blocks);
                 }
             }
-            return self.copy(from, to);
+            return self.copy_as(from, to, true);
         };
         let whole = !known && card.before.get().is_none();
         let [send_total, send_unchanged, send_bytes, send_runs] = self.take_into(from, to, whole);
@@ -10348,6 +10373,12 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_as(from, to, false)
+    }
+
+    /// [`Shadow::copy`]; `pool`: pages never taken before, which the card may
+    /// copy from the pool itself ([`crate::inplace::pool_gpu`]).
+    fn copy_as(&self, from: usize, to: usize, pool: bool) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // `DARNER_PAGE_BUFFERS=3`: straight into the tiles, nothing to send.
@@ -10361,6 +10392,57 @@ impl Shadow {
         if from < to {
             self.watch_sent(from, to);
         }
+        if from < to && crate::inplace::pool_gpu() && !pool {
+            POOL_WHY[6].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
+        if from < to && pool && crate::inplace::pool_gpu() {
+            let why = if self.card.is_none() {
+                1
+            } else if self.written.load(Ordering::Relaxed) {
+                2
+            } else if self.changes_only.load(Ordering::Relaxed) || crate::host::upcheck::on() {
+                3
+            } else {
+                0
+            };
+            let me = self.card.as_ref().and_then(|c| c.me.get()).and_then(std::sync::Weak::upgrade);
+            if why == 0
+                && let Some(me) = me
+                && let Some(runs) = crate::inplace::pool_runs(from, to - from)
+            {
+                let mut cpu = Vec::new();
+                {
+                    let mut pool = POOL_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+                    for (a, b, source) in runs {
+                        match source {
+                            Some((source, offset)) => {
+                                pool.push((me.clone(), (a - start) as u64, source, offset, (b - a) as u64));
+                                POOL_WHY[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            }
+                            None => {
+                                POOL_WHY[5].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                cpu.push((a, b));
+                            }
+                        }
+                    }
+                }
+                self.pooled.store(true, Ordering::Relaxed);
+                // (The CPU's side keeps what it had where the card copies: see
+                // `unpool`.)
+                self.changed(from - start, to - start);
+                for (a, b) in cpu {
+                    self.copy_cpu(a, b);
+                }
+                return to - from;
+            }
+            POOL_WHY[if why == 0 { 5 } else { why }].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
+        self.copy_cpu(from, to)
+    }
+
+    /// [`Shadow::copy`] by the CPU, `[from, to)` inside the buffer.
+    fn copy_cpu(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.mirrorless() {
@@ -10396,6 +10478,16 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// Shaders are declared to write the copy: if the card copied pages of it
+    /// from the pool, the CPU's side lacks them; it takes all of title memory
+    /// once, and that goes up as any change would.
+    fn unpool(&self) {
+        if self.pooled.swap(false, Ordering::Relaxed) {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            self.copy_cpu(start, end);
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory

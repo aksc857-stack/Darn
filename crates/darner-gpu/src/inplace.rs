@@ -682,6 +682,217 @@ pub(crate) fn live_section_bytes() -> u64 {
     views().sections.iter().fold(0u64, |total, &(_, bytes, _, _)| total.saturating_add(bytes))
 }
 
+/// Once, some seconds into play: each committed section of physical pages
+/// opened as a host heap, a buffer placed over its first GiB, and both let go
+/// again, with what that took (`DARNER_POOL_COMMIT=1`). Says whether the card
+/// could copy the title's pages itself on this PC, and at what cost.
+pub(crate) fn pool_check() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DARNER_POOL_COMMIT").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let sections: Vec<(usize, u64)> = views().sections.iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect();
+    if sections.is_empty() || DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    for (handle, bytes) in sections {
+        let began = std::time::Instant::now();
+        let heap = open(&host.device, From::Section(handle));
+        let opened_us = began.elapsed().as_micros();
+        match heap {
+            Ok(heap) => {
+                // SAFETY: a live heap.
+                let desc = unsafe { heap.GetDesc() };
+                let size = bytes.min(1 << 30) / (64 << 10) * (64 << 10);
+                let began = std::time::Instant::now();
+                let placed = place(&host.device, &heap, 0, size);
+                let placed_us = began.elapsed().as_micros();
+                tracing::info!(
+                    section_mb = bytes >> 20,
+                    heap_mb = desc.SizeInBytes >> 20,
+                    opened_us,
+                    placed_mb = size >> 20,
+                    placed_us,
+                    placed = placed.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()),
+                    "pool check: a section of physical pages opened as a host heap (DARNER_POOL_COMMIT)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(section_mb = bytes >> 20, opened_us, error = %e, "pool check: a section of physical pages not opened as a host heap (DARNER_POOL_COMMIT)");
+            }
+        }
+    }
+}
+
+/// Whether the card copies the title's pages into copies in its own memory
+/// itself, from the sections of physical pages opened as heaps
+/// (`DARNER_POOL_GPU=1`, with `DARNER_POOL_COMMIT=1`; off by default): for
+/// copies shaders never write, the refresh's bytes go up as copies on the card
+/// in place of the CPU's copy into the staging side and the card's copy from
+/// there. The census of 2026-11-29 (i7-10700K): 45 to 68 MB a frame of such
+/// pages, 70 to 128 ms of the threads' time, 1.8 ms a MB.
+pub(crate) fn pool_gpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_POOL_GPU").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the card copies the title's pages from the pool itself (DARNER_POOL_GPU=1)");
+        }
+        on
+    })
+}
+
+/// The sections opened as heaps for [`pool_gpu`], by handle: the heap and a
+/// buffer over all of it.
+static POOL: std::sync::Mutex<Vec<(usize, ID3D12Heap, ID3D12Resource)>> = std::sync::Mutex::new(Vec::new());
+
+/// Sections that may be opened for [`pool_gpu`], by handle, with their bytes and
+/// whether their opening was asked for: a section is opened once a refresh
+/// reads its pages ([`pool_runs`]). Opened, a heap counts whole against the
+/// memory the PC shares with the card (15.6 GB on 32 GB), touched or not: the
+/// whole pool, 7 GB, filled it on 11.29.05 (1,850 upload buffers refused).
+static POOL_ELIGIBLE: std::sync::Mutex<Vec<(usize, u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The most bytes of sections opened for [`pool_gpu`] (`DARNER_POOL_OPEN_MB`,
+/// 3,072 unless given): each counts whole against the memory the PC shares
+/// with the card.
+fn pool_open_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("DARNER_POOL_OPEN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3072) << 20)
+}
+
+/// Opens `section` as a heap with a buffer over it, on a thread of its own once
+/// the host device is there ([`pool_gpu`]).
+fn pool_open(section: usize, bytes: u64) {
+    let _ = std::thread::Builder::new().name("darner-pool-open".into()).spawn(move || {
+        let began = std::time::Instant::now();
+        let host = loop {
+            if let Some(host) = crate::host::host() {
+                break host;
+            }
+            if began.elapsed().as_secs() > 120 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        let opened = std::time::Instant::now();
+        let made = open(&host.device, From::Section(section)).and_then(|heap| {
+            let size = bytes / (64 << 10) * (64 << 10);
+            place(&host.device, &heap, 0, size).map(|buffer| (heap, buffer))
+        });
+        match made {
+            Ok((heap, buffer)) => {
+                crate::host::name(&buffer, || format!("title pages, a section of {} MB", bytes >> 20));
+                tracing::info!(mb = bytes >> 20, ms = opened.elapsed().as_millis() as u64, "a section of physical pages opened for the card's copies (DARNER_POOL_GPU)");
+                POOL.lock().unwrap_or_else(|e| e.into_inner()).push((section, heap, buffer));
+            }
+            Err(e) => tracing::warn!(mb = bytes >> 20, error = %e, "a section of physical pages not opened for the card's copies: the CPU copies its pages"),
+        }
+    });
+}
+
+/// The process is about to end: the heaps opened on the title's sections, the
+/// buffers over them and our views of whole sections are let go now
+/// ([`pool_gpu`]). Left to the end of the process, the driver kept the shared
+/// heaps' pages committed after it: 7 to 10 GB a session on Windows 11, RTX
+/// 3090, until the PC was restarted.
+pub fn release_pool() {
+    if !pool_gpu() {
+        return;
+    }
+    // The card done with everything first: a heap let go while work given to
+    // the card reads it is let go when that work is done, by the driver,
+    // which the end of the process does not wait for.
+    crate::host::settle_now(crate::host::WHY_SYNC);
+    let pool: Vec<_> = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    let opened = pool.len();
+    drop(pool);
+    POOL_ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::host::release_pool_snapshots();
+    let whole: Vec<usize> = std::mem::take(&mut views_mut().whole).into_iter().map(|w| w.1).collect();
+    for base in whole.iter().copied().filter(|&b| b != 0) {
+        // SAFETY: views of ours; the process is ending, nothing writes through them now.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    }
+    // The driver's own releases done before the process ends: the queue run
+    // dry once more, and a moment for the kernel's side.
+    crate::host::settle_now(crate::host::WHY_SYNC);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if opened > 0 || !whole.is_empty() {
+        tracing::info!(heaps = opened, views = whole.len(), "the pool's heaps and our views of sections let go as the process ends");
+    }
+}
+
+/// The section `section` is gone: its heap goes when the lists that copy from it
+/// have run.
+fn pool_gone(section: usize) {
+    POOL_ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.0 != section);
+    let gone: Vec<_> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, kept): (Vec<_>, Vec<_>) = pool.drain(..).partition(|p| p.0 == section);
+        *pool = kept;
+        gone
+    };
+    for (_, heap, buffer) in gone {
+        crate::host::retire_resource(buffer);
+        crate::host::retire(heap);
+    }
+}
+
+/// Where the card reads title memory `[at, at + len)` from in the opened
+/// sections, run by run in order (title address from, to, and the buffer over
+/// the section with the offset in it, or `None` where no view of an opened
+/// section holds it: the CPU copies that part). `None` if nothing is opened.
+pub(crate) fn pool_runs(at: usize, len: usize) -> Option<Vec<(usize, usize, Option<(ID3D12Resource, u64)>)>> {
+    let end = at.checked_add(len)?;
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut eligible = POOL_ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.is_empty() && eligible.is_empty() {
+        return None;
+    }
+    let v = views();
+    let mut runs = Vec::new();
+    let mut here = at;
+    let first = v.views.range(..=at).next_back().map_or(at, |(&a, _)| a);
+    for (&va, &(vlen, section, offset)) in v.views.range(first..end) {
+        if va + vlen <= here {
+            continue;
+        }
+        if va > here {
+            runs.push((here, va.min(end), None));
+            here = va.min(end);
+            if here >= end {
+                break;
+            }
+        }
+        let to = (va + vlen).min(end);
+        let source = pool.iter().find(|p| p.0 == section).map(|p| (p.2.clone(), offset + (here - va) as u64));
+        // Not opened yet: asked for now (the CPU copies these pages meanwhile).
+        if source.is_none() {
+            let asked: u64 = eligible.iter().filter(|e| e.2).map(|e| e.1).sum();
+            if let Some(e) = eligible.iter_mut().find(|e| e.0 == section && !e.2)
+                && asked + e.1 <= pool_open_most()
+            {
+                e.2 = true;
+                pool_open(e.0, e.1);
+            }
+        }
+        runs.push((here, to, source));
+        here = to;
+        if here >= end {
+            break;
+        }
+    }
+    if here < end {
+        runs.push((here, end, None));
+    }
+    Some(runs)
+}
+
 /// The runtime made a section of `bytes` for physical pages;
 /// `native_importable` says this exact backing may be opened as a host heap.
 /// In particular, disk-backed mappings under Wine are never eligible even
@@ -696,6 +907,9 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
     v.next_generation = v.next_generation.wrapping_add(1).max(1);
     let generation = v.next_generation;
     v.sections.push((section, bytes, native_importable, generation));
+    if native_importable && pool_gpu() {
+        POOL_ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()).push((section, bytes, false));
+    }
 }
 
 /// The runtime made the section it last told of with [`title_memory_section`]
@@ -759,6 +973,7 @@ static STATS_SECTIONS: AtomicU64 = AtomicU64::new(0);
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != section);
+    pool_gone(section);
     crate::alias_rt::section_gone(section);
     // Nothing of ours may outlive the section: the port's regions over it are forgotten here
     // (their views stay mapped only while placed buffers hold them).
