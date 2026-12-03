@@ -829,6 +829,14 @@ pub fn run(
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
+    // Only with DARNER_DOF=0 in the environment (the same read `install` makes); otherwise nothing is touched.
+    if darner_hle::viewhook::Armed::from_env().dof {
+        // SAFETY: `image` is the title image, mapped at `image.base()` with `size_of_image` bytes and
+        // already bound (the same point as the mousehook above), and no title thread has started, so
+        // nothing runs or reads the code that is checked and patched. `install` reads only inside those
+        // `size_of_image` bytes and writes only after comparing the bytes it expects.
+        unsafe { darner_hle::viewhook::install(image.base(), image.info().size_of_image as usize) };
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

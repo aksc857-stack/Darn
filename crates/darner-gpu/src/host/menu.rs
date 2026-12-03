@@ -173,7 +173,7 @@ const PAGE: &str = "DARNER_MENU_PAGE";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | "DARNER_MENU_FPS" | DOF => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -396,6 +396,7 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
 
 /// NIS sharpening after DLSS (`crate::sharpen`), live.
 const SHARPEN: &str = crate::sharpen::SWITCH;
+const DOF: &str = crate::view_fx::DOF_VAR;
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 /// A part of the stats panel: shown unless turned off.
@@ -498,6 +499,9 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     // NIS sharpening of the DLSS output (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "SHARPEN (NIS)", values: &[("0", "OFF"), ("0.2", "0.2"), ("0.35", "0.35"), ("0.5", "0.5"), ("0.7", "0.7"), ("1", "1.0 (MAX)")], live: true },
+    // The title's depth of field (blur by distance): OFF sets it up as none at the next start
+    // (view_fx, hle viewhook); the title decides it once, so it is not live.
+    Item { var: DOF, label: "DEPTH OF FIELD", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: "DARNER_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -847,6 +851,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "DARNER_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        DOF => [
+            "OFF REMOVES THE GAME BLUR BY DISTANCE (CUTSCENES AND",
+            "SCOPES TOO). ON LEAVES IT ALONE. APPLIES AT THE NEXT",
+            "START, NOT LIVE. NOT ACTIVE: NOT A GAME BUILD WE KNOW.",
+        ],
         SHARPEN => [
             "SHARPENS THE PICTURE DLSS MAKES (NVIDIA IMAGE SCALING),",
             "BEFORE THE INTERFACE IS DRAWN. HIGHER IS SHARPER. ONLY",
@@ -1031,6 +1040,17 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+/// What a row whose switch works through a patch in the title's code says when the patch cannot
+/// be made (`crate::view_fx`): NOT ACTIVE (not a build we know).
+fn hook_note(var: &str) -> &'static str {
+    use crate::view_fx::{self, State};
+    match var {
+        // ON (unset) writes nothing: nothing to say.
+        DOF if view_fx::dof_off() && view_fx::dof_state() == State::Refused => "NOT ACTIVE",
+        _ => "",
+    }
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -1874,8 +1894,11 @@ impl Menu {
                         Some(pick) => format!("{} (ENTER)", shown_value(item, pick)),
                         None => shown_value(item, value),
                     };
+                    let hook = hook_note(item.var);
                     let mark = if item.var == PAGE {
                         ""
+                    } else if !hook.is_empty() {
+                        hook
                     } else if *value != self.started[row] { if live(item) { "*LIVE" } else { "*" } } else if live(item) { "LIVE" } else { "" };
                     Row::Setting { label: item.label, colour: value_colour(item.var, &shown), value: shown, mark }
                 } else {

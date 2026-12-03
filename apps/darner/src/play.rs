@@ -910,6 +910,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_SHARPEN",
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
+        "DARNER_DOF",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }

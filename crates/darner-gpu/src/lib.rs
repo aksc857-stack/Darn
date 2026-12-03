@@ -275,6 +275,7 @@ mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
+pub mod view_fx;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
