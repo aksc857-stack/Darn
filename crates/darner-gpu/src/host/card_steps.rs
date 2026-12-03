@@ -545,6 +545,7 @@ fn placed_source_written(written: &[(usize, usize)], runs: &[&HostList]) -> bool
     })
 }
 
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -1357,7 +1358,22 @@ enum To {
 /// Pass `first_uav = Some(extra)` for the first level to emit resource-scoped
 /// UAV barriers covering `reads`, `writes`, and any buffers touched only by
 /// later levels (`extra`). Pass `None` for subsequent levels.
+#[cfg(test)]
 fn record(
+    first_uav: Option<&[&ID3D12Resource]>,
+    list: &ID3D12GraphicsCommandList,
+    between: &ID3D12Resource,
+    reads: &[(&ID3D12Resource, u64, u64, u64)],
+    writes: &[(&ID3D12Resource, u64, u64, u64)],
+) {
+    record_with(None, first_uav, list, between, reads, writes);
+}
+
+/// [`record`], with the reads into the buffer between done by [`GATHER`] where `gather` is
+/// given and they allow it: on 4 bytes in both buffers, within the source's bytes, and room left
+/// in the table. The rest are copies, as before.
+fn record_with(
+    mut gather: Option<&mut Gather<'_>>,
     first_uav: Option<&[&ID3D12Resource]>,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
@@ -1366,40 +1382,122 @@ fn record(
 ) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    let mut sources: Vec<&ID3D12Resource> = Vec::new();
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // Each source once, with the read states its reads put it in (promoted from common).
+    let mut sources: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES)> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
+    for &(buffer, ..) in writes {
+        if !dests.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            dests.push(buffer);
+        }
+    }
+    // The reads [`GATHER`] does, by source (entries: source offset, offset here, bytes), and the
+    // ones copied.
+    let mut gathered: Vec<(&ID3D12Resource, Vec<[u32; 3]>)> = Vec::new();
+    let mut copied: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
+    let mut widths: Vec<(usize, u64)> = Vec::new();
+    let mut room = gather.as_ref().map_or(0, |g| GATHER_ENTRIES - g.used);
+    for &(buffer, offset, at, len) in reads {
+        let raw = buffer.as_raw() as usize;
+        let width = match widths.iter().find(|w| w.0 == raw) {
+            Some(w) => w.1,
+            None => {
+                // SAFETY: a live buffer.
+                let w = unsafe { buffer.GetDesc() }.Width;
+                widths.push((raw, w));
+                w
             }
+        };
+        let len4 = len.next_multiple_of(4);
+        let takes = gather.is_some()
+            && room > 0
+            && offset % 4 == 0
+            && at % 4 == 0
+            && offset + len4 <= width
+            && offset + len4 <= u64::from(u32::MAX)
+            && at + len4 <= BETWEEN;
+        let state = if takes { srv } else { source };
+        match sources.iter_mut().find(|s| s.0.as_raw() == buffer.as_raw()) {
+            Some(s) => s.1 |= state,
+            None => sources.push((buffer, state)),
+        }
+        if takes {
+            room -= 1;
+            let entry = [offset as u32, at as u32, len4 as u32];
+            match gathered.iter_mut().find(|g| g.0.as_raw() == buffer.as_raw()) {
+                Some(g) => g.1.push(entry),
+                None => gathered.push((buffer, vec![entry])),
+            }
+        } else {
+            copied.push((buffer, offset, at, len));
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
-    barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if let Some(extra_uav) = first_uav {
+        // The buffer between: common in the first level (the list's first use of it), the
+        // constants it was left in after a level before.
+        let mut state = if let Some(extra_uav) = first_uav {
             // What earlier lists' shaders wrote to the buffers these levels
             // read or overwrite, first.
             let uav = crate::host::scoped_uav_barriers(
-                sources.iter().copied().chain(dests.iter().copied()).chain(extra_uav.iter().copied()),
+                sources.iter().map(|s| s.0).chain(dests.iter().copied()).chain(extra_uav.iter().copied()),
             );
             if !uav.is_empty() {
                 crate::barstat::rb(list, &uav);
             }
+            common
         } else {
-            crate::barstat::rb(list, &[transition(between, constants, dest)]);
+            constants
+        };
+        if let Some(g) = &mut gather
+            && !gathered.is_empty()
+        {
+            crate::barstat::rb(list, &[transition(between, state, uav)]);
+            state = uav;
+            list.SetComputeRootSignature(&g.made.root);
+            list.SetPipelineState(&g.made.pso);
+            list.SetComputeRootShaderResourceView(2, g.table.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, between.GetGPUVirtualAddress());
+            for (buffer, entries) in &gathered {
+                let first = g.used;
+                // SAFETY: the table holds `GATHER_ENTRIES` entries and `room` kept `used` within it.
+                std::ptr::copy_nonoverlapping(entries.as_ptr(), g.entries.add(first), entries.len());
+                g.used += entries.len();
+                list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                let mut done = 0;
+                while done < entries.len() {
+                    let n = (entries.len() - done).min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION as usize);
+                    let constants = [(first + done) as u32, n as u32];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    list.Dispatch(n as u32, 1, 1);
+                    done += n;
+                }
+                GATHERED[0].fetch_add(entries.len() as u64, Ordering::Relaxed);
+                GATHERED[1].fetch_add(1, Ordering::Relaxed);
+            }
         }
-        for &(buffer, offset, at, len) in reads {
+        if !copied.is_empty() {
+            if state != common {
+                crate::barstat::rb(list, &[transition(between, state, dest)]);
+            }
+            state = dest;
+        }
+        for &(buffer, offset, at, len) in &copied {
             { let _m = crate::marks::copy(list, "ours: card steps, reads"); list.CopyBufferRegion(between, at, buffer, offset, len); }
         }
-        crate::barstat::rb(list, &barriers);
+        GATHERED[2].fetch_add(copied.len() as u64, Ordering::Relaxed);
+        // (A level without reads left it as it was.)
+        let mut barriers = if state == constants { Vec::new() } else { vec![transition(between, state, constants)] };
+        barriers.extend(sources.iter().map(|&(b, read)| transition(b, read, if both(b) { dest } else { common })));
+        if !barriers.is_empty() {
+            crate::barstat::rb(list, &barriers);
+        }
         for &(buffer, offset, at, len) in writes {
             { let _m = crate::marks::copy(list, "ours: card steps, writes"); list.CopyBufferRegion(buffer, offset, between, at, len); }
         }
@@ -1409,12 +1507,106 @@ fn record(
     }
 }
 
+
+/// `DARNER_CARD_STEPS_GATHER` (on by default on an Intel card): the reads into the buffer between
+/// done by [`GATHER`], one dispatch per host copy read, instead of one copy each. On an Arc A770
+/// a list of 2,000-3,300 copies of a few hundred bytes took 120-200 ms of the submitting thread
+/// a frame to record (about 65 us a copy in play), all of it in the driver.
+fn gather_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_CARD_STEPS_GATHER"))
+}
+
+/// Entries of one list's [`GATHER`] table (12 bytes each).
+const GATHER_ENTRIES: usize = 1 << 16;
+
+/// Copies `count` table entries (source offset, offset in the buffer between, bytes; the bytes a
+/// multiple of 4) from `first` on, one group of 64 threads each.
+const GATHER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer C : register(b0) {
+    uint first;
+    uint count;
+};
+ByteAddressBuffer from : register(t0);
+ByteAddressBuffer table : register(t1);
+RWByteAddressBuffer to : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x >= count) {
+        return;
+    }
+    uint3 e = table.Load3((first + group.x) * 12u);
+    [loop]
+    for (uint o = thread * 4u; o < e.z; o += 256u) {
+        to.Store(e.y + o, from.Load(e.x + o));
+    }
+}
+"#;
+
+/// [`GATHER`]'s root signature and pipeline.
+struct Gatherer {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded; these are only bound.
+unsafe impl Send for Gatherer {}
+// SAFETY: as above.
+unsafe impl Sync for Gatherer {}
+
+/// [`GATHER`], made at the first ask; `None` if it could not be (copies, as before).
+fn gatherer(device: &ID3D12Device) -> Option<&'static Gatherer> {
+    static MADE: OnceLock<Option<Gatherer>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let made = (|| -> windows::core::Result<Gatherer> {
+            let code = crate::hlsl::compile_for("card steps gather", GATHER, "main", "cs_5_1")?;
+            // SAFETY: compiled code with its root signature in it.
+            unsafe {
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+                let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })?;
+                Ok(Gatherer { root, pso })
+            }
+        })();
+        match made {
+            Ok(g) => {
+                tracing::info!("the card's steps read into the buffer between by one dispatch per host copy (DARNER_CARD_STEPS_GATHER)");
+                Some(g)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no gather for the card's steps: copies, as before");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// For [`record_with`]: the pipeline, and the list's table and how much of it is taken.
+struct Gather<'a> {
+    made: &'static Gatherer,
+    table: &'a ID3D12Resource,
+    entries: *mut [u32; 3],
+    used: usize,
+}
+
+/// Since the last frame-rate line: reads done by [`GATHER`], its dispatches' host copies, and
+/// reads copied.
+static GATHERED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
     /// What the buffer between held, read back ([`late`]).
     back: Option<ID3D12Resource>,
+    /// [`GATHER`]'s table, in upload memory, and where it is mapped; made at its first use.
+    table: Option<(ID3D12Resource, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -2209,7 +2401,7 @@ impl Host {
             end = (end + len).next_multiple_of(256);
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -2278,6 +2470,16 @@ impl Host {
         };
         // Collect buffers touched only by later levels so level 0 emits one
         // deduplicated resource-scoped UAV barrier batch covering all levels.
+        if gather_on() && own.table.is_none() && gatherer(&self.device).is_some() {
+            own.table = self.upload_buffer_own((GATHER_ENTRIES * 12) as u64).map(|(b, p)| {
+                name(&b, || "card steps gather table".into());
+                (b, p as usize)
+            });
+        }
+        let mut gather = match (gather_on().then(|| gatherer(&self.device)).flatten(), own.table.as_ref()) {
+            (Some(made), Some((table, at))) => Some(Gather { made, table, entries: *at as *mut [u32; 3], used: 0 }),
+            _ => None,
+        };
         let mut later_uav: Vec<&ID3D12Resource> = Vec::new();
         if levels > 1 {
             for s in read_spans.iter().filter(|s| s.level > 0) {
@@ -2318,7 +2520,7 @@ impl Host {
                 }
             }
             let first_uav = (level == 0).then_some(later_uav.as_slice());
-            record(first_uav, &own.list.list, &own.between, &reads, &writes);
+            record_with(gather.as_mut(), first_uav, &own.list.list, &own.between, &reads, &writes);
         }
         // [`three`]'s, behind stage 2's (whose steps ahead of them that read a destination read
         // it before), card copy to card copy.
@@ -2446,7 +2648,7 @@ impl Host {
         crate::cardledger::retag(&between, crate::cardledger::Kind::Scratch);
         let list = self.new_list().ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
-        Some(Own { list, between, back })
+        Some(Own { list, between, back, table: None })
     }
 }
 
@@ -2510,6 +2712,16 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    let g: Vec<f64> = GATHERED.iter().map(|g| g.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if g.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "reads into the buffer between per frame (DARNER_CARD_STEPS_GATHER={}): {:.1} gathered in {:.1} dispatches,              {:.1} copied",
+            u8::from(gather_on()),
+            g[0],
+            g[1],
+            g[2],
+        );
+    }
     let c: Vec<f64> = COPIED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if stage() >= 2 {
         tracing::info!(
@@ -3267,6 +3479,72 @@ mod tests {
         POOL.lock().unwrap().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
+    }
+
+    /// [`record_with`] with [`GATHER`]: the reads on 4 bytes are gathered, the others copied, in
+    /// both levels; what lands is what [`record`] gives.
+    #[test]
+    fn the_gather_reads_what_copies_would() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(made) = gatherer(&host.device) else {
+            panic!("the gather pipeline was not made");
+        };
+        let (table, table_data) = host.upload_buffer_own((GATHER_ENTRIES * 12) as u64).unwrap();
+        let mut gather = Gather { made, table: &table, entries: table_data.cast(), used: 0 };
+        let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
+        let (b, b_data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: mappings of 64 KiB.
+        let (a_bytes, b_bytes) =
+            unsafe { (std::slice::from_raw_parts_mut(a_data, 1 << 16), std::slice::from_raw_parts_mut(b_data, 1 << 16)) };
+        for (i, (x, y)) in a_bytes.iter_mut().zip(b_bytes.iter_mut()).enumerate() {
+            (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
+        }
+        let was = a_bytes.to_vec();
+        let own = host.own_list().unwrap();
+        let before = GATHERED[0].load(Ordering::Relaxed);
+        record_with(
+            Some(&mut gather),
+            Some(&[]),
+            &own.list.list,
+            &own.between,
+            &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4), (&a, 8192, 1536, 400)],
+            &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7), (&b, 12000, 1536, 400)],
+        );
+        record_with(
+            Some(&mut gather),
+            None,
+            &own.list.list,
+            &own.between,
+            &[(&b, 77, 2048, 7), (&b, 12000, 3072, 256)],
+            &[(&b, 1077, 2048, 7), (&b, 20000, 3072, 256)],
+        );
+        assert!(GATHERED[0].load(Ordering::Relaxed) >= before + 3, "the reads on 4 bytes were gathered");
+        assert_eq!(gather.used, 3);
+        own.list.close();
+        let next = host.new_list().unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            next.list.CopyBufferRegion(&out, 0, &own.between, 1024, 4);
+            next.list.CopyBufferRegion(&b, 4096, &a, 33, 100);
+        }
+        next.close();
+        host.execute(&[&own.list, &next]);
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(a_bytes[2000..2100], was[33..133]);
+        assert_eq!(a_bytes[33..133], was[2000..2100]);
+        assert_eq!(b_bytes[77..84], was[5001..5008]);
+        assert_eq!(b_bytes[1077..1084], was[5001..5008]);
+        assert_eq!(b_bytes[12000..12400], was[8192..8592]);
+        assert_eq!(b_bytes[20000..20256], was[8192..8448]);
+        assert_eq!(b_bytes[4096..4196], was[2000..2100]);
+        // SAFETY: a mapping of 64 KiB.
+        assert_eq!(unsafe { std::slice::from_raw_parts(out_data, 4) }, &was[9..13]);
+        assert!(b_bytes[..77].iter().all(|&x| x == 0xee));
+        assert!(b_bytes[12400..12404].iter().all(|&x| x == 0xee), "nothing past a gathered write");
+        POOL.lock().unwrap().push(own);
     }
 
     /// The whole way, in a process of its own with the relay on:

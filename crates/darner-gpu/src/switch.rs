@@ -42,10 +42,11 @@ static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 ///   screen, in the café and in the prison cell, in every run of 2026-12-01 but one; at 1
 ///   and at 2 in none. Stage 2 cost about 8% (median 4.8 fps against 5.2), stage 1 about
 ///   15%; the relay off (`DARNER_RELAY=0`), also free of them, 44%.
-const INTEL_DEFAULTS: [(&str, &str); 3] = [
+const INTEL_DEFAULTS: [(&str, &str); 4] = [
     ("DARNER_LAZY_COMPARE_MB", "64"),
     ("DARNER_CARD_STEPS_JOIN", "4096"),
     ("DARNER_LATE_WAIT", "2"),
+    ("DARNER_CARD_STEPS_GATHER", "1"),
 ];
 
 /// Notes the host card's vendor (when the device is made, before any list is translated),
