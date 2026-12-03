@@ -568,8 +568,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = darner_core::Config::load()?;
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads = jobs.unwrap_or_else(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // Under Wine/Proton, fewer concurrent compiler threads avoid
+        // vkd3d-proton cache write conflicts ("Failed to open stream archive
+        // write file exclusively").
+        let default = if std::env::var_os("WINEPREFIX").is_some()
+            || std::env::var_os("WINEDLLOVERRIDES").is_some()
+            || std::env::var_os("WINELOADER").is_some()
+        {
+            2
+        } else {
+            n
+        };
+        default.max(1)
+    });
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);

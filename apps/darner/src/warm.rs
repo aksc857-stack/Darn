@@ -159,6 +159,16 @@ fn used_list_has_pipelines(list: &str, at_least: usize) -> bool {
     list.lines().filter(|line| !line.trim().is_empty()).take(at_least.max(1)).count() >= at_least.max(1)
 }
 
+/// Whether this process runs under Wine (Proton, etc.): multiple concurrent
+/// shader compilers then contend on vkd3d-proton's cache write
+/// ("Failed to open stream archive write file exclusively"), so fewer jobs
+/// are the default.
+pub(crate) fn running_under_wine() -> bool {
+    std::env::var_os("WINEPREFIX").is_some()
+        || std::env::var_os("WINEDLLOVERRIDES").is_some()
+        || std::env::var_os("WINELOADER").is_some()
+}
+
 /// Whether an earlier run left enough pipelines for `preload` to select by
 /// default ([`USED_LIST_MIN`]). A missing list is normal before the first
 /// run; other read errors are not silently turned into an expensive
@@ -231,7 +241,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(|| {
+        // Under Wine/Proton, fewer concurrent compiler processes avoid
+        // vkd3d-proton cache write conflicts ("Failed to open stream archive
+        // write file exclusively").
+        let default = if running_under_wine() { 2 } else { cores * 2 / 3 };
+        default.max(1)
+    });
     let naming = Instant::now();
     let names = known::names(&dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
