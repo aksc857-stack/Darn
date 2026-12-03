@@ -187,6 +187,9 @@ mod hlsl;
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
+/// DLSS 5 neural rendering of the presented frame (`DARNER_NR=1`).
+#[cfg(windows)]
+pub(crate) mod neural;
 pub(crate) mod gpu_owned;
 pub(crate) mod pagemap;
 pub(crate) mod cardledger;

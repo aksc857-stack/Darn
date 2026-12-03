@@ -209,7 +209,8 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS"
+        | NR_ON | NR_STYLE | NR_INTENSITY | NR_TONE | NR_STRUCTURE | NR_SKIN => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -456,6 +457,55 @@ const SHARPEN: &str = crate::sharpen::SWITCH;
 const SHARPENER: &str = crate::sharpen::SHARPENER;
 /// A texture LOD bias added to the samplers the title makes (`crate::mip_bias`), live.
 const MIP_BIAS: &str = crate::mip_bias::SWITCH;
+/// DLSS 5 neural rendering of the presented frame (`crate::neural`): the switch, and the
+/// five numbers its page sets. The pass reads all six every present, so they are live.
+const NR_ON: &str = crate::neural::SWITCH;
+const NR_STYLE: &str = crate::neural::STYLE;
+const NR_INTENSITY: &str = crate::neural::INTENSITY;
+const NR_TONE: &str = crate::neural::TONE;
+const NR_STRUCTURE: &str = crate::neural::STRUCTURE;
+const NR_SKIN: &str = crate::neural::SKIN_STRUCTURE;
+/// The pass's own row: off, or the strength it is asked for, 1X to 4X. One pass of the
+/// network either way: a layer multiplies its strength numbers, it is not another pass (a
+/// second pass over the same frame costs ten times what the first did: 341 ms against 27).
+const NR_LAYERS: &[(&str, &str)] = &[
+    ("", "menu.value.off"),
+    ("1", "1X"),
+    ("2", "2X"),
+    ("3", "3X"),
+    ("4", "menu.option.neural_layers.4"),
+];
+/// The four strength numbers. The unset value is the build's own, which is the one marked
+/// as such here, so a row never has to be set to mean its default.
+const NR_AMOUNTS: &[(&str, &str)] = &[
+    ("", "menu.option.neural_amount.default"),
+    ("0", "0.0"),
+    ("0.25", "0.25"),
+    ("0.5", "0.5"),
+    ("0.75", "0.75"),
+    ("1", "1.0"),
+];
+const NR_SKINS: &[(&str, &str)] = &[
+    ("", "menu.option.neural_skin.default"),
+    ("0", "0.0"),
+    ("0.25", "0.25"),
+    ("0.5", "0.5"),
+    ("0.75", "0.75"),
+    ("1", "1.0"),
+];
+const NR_TONES: &[(&str, &str)] = &[
+    ("", "menu.option.neural_tone.default"),
+    ("-1", "-1.0"),
+    ("-0.5", "-0.5"),
+    ("0.5", "0.5"),
+    ("1", "1.0"),
+];
+const NR_STYLES: &[(&str, &str)] = &[
+    ("0", "0"),
+    ("1", "1"),
+    ("2", "2"),
+    ("3", "menu.option.neural_style.3"),
+];
 const ON_UNSET: &[(&str, &str)] = &[("1", "menu.value.on"), ("", "menu.value.off")];
 const UNSET_ON: &[(&str, &str)] = &[("", "menu.value.off"), ("1", "menu.value.on")];
 /// A part of the stats panel: shown unless turned off.
@@ -569,6 +619,15 @@ const ITEMS: &[Item] = &[
     // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "menu.setting.sharpen_amount", values: &[("0", "menu.value.off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "menu.option.sharpen_amount.2")], live: true },
     Item { var: SHARPENER, label: "menu.setting.sharpener", values: &[("", "NIS"), ("cas", "CAS")], live: true },
+    // DLSS 5 neural rendering (crate::neural): a pass over the finished frame, so it asks
+    // nothing of the card's NGX features and runs on any RTX. Off unless asked for; the
+    // launcher's DARNER_NR=1 or these rows turn it on.
+    Item { var: NR_ON, label: "menu.setting.neural_render", values: NR_LAYERS, live: true },
+    Item { var: NR_INTENSITY, label: "menu.setting.neural_intensity", values: NR_AMOUNTS, live: true },
+    Item { var: NR_STRUCTURE, label: "menu.setting.neural_structure", values: NR_AMOUNTS, live: true },
+    Item { var: NR_SKIN, label: "menu.setting.neural_skin", values: NR_SKINS, live: true },
+    Item { var: NR_TONE, label: "menu.setting.neural_tone", values: NR_TONES, live: true },
+    Item { var: NR_STYLE, label: "menu.setting.neural_style", values: NR_STYLES, live: true },
     // Texture LOD bias for the samplers the title makes (crate::mip_bias): OFF is the title's own.
     Item { var: MIP_BIAS, label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS)"), ("auto-soft", "AUTO SOFT"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
@@ -999,6 +1058,36 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.sharpener.help.1",
             "menu.setting.sharpener.help.2",
             "menu.setting.sharpener.help.3",
+        ],
+        NR_ON => [
+            "menu.setting.neural_render.help.1",
+            "menu.setting.neural_render.help.2",
+            "menu.setting.neural_render.help.3",
+        ],
+        NR_INTENSITY => [
+            "menu.setting.neural_intensity.help.1",
+            "menu.setting.neural_intensity.help.2",
+            "",
+        ],
+        NR_STRUCTURE => [
+            "menu.setting.neural_structure.help.1",
+            "menu.setting.neural_structure.help.2",
+            "",
+        ],
+        NR_SKIN => [
+            "menu.setting.neural_skin.help.1",
+            "menu.setting.neural_skin.help.2",
+            "",
+        ],
+        NR_TONE => [
+            "menu.setting.neural_tone.help.1",
+            "menu.setting.neural_tone.help.2",
+            "",
+        ],
+        NR_STYLE => [
+            "menu.setting.neural_style.help.1",
+            "menu.setting.neural_style.help.2",
+            "",
         ],
         _ => [""; 3],
     }

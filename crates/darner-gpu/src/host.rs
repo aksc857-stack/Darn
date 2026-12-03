@@ -19010,6 +19010,9 @@ struct Presenter {
     flicker: Option<flicker::Detector>,
     /// Presents shown at an even pace ([`pace`]).
     pace: pace::Pace,
+    /// The frame's neural rendering (`crate::neural`, `DARNER_NR=1`): off
+    /// unless it was asked for.
+    neural: Option<crate::neural::Nr>,
 }
 
 impl Presenter {
@@ -20240,6 +20243,19 @@ impl Host {
                 }
             }
         }
+        // The frame's neural rendering (`DARNER_NR=1`): read back, enhanced
+        // by the DLSS 5 runtime's host bridge, and shown from its enhanced
+        // copy. `None` — the pass unused, off, or failed — means the title's
+        // own texture is copied to the back buffer exactly as before.
+        let neural = crate::neural::enhance(
+            self,
+            &mut p.neural,
+            texture,
+            state_u32,
+            [width, height],
+            format,
+            planes.is_some() || single.is_some(),
+        );
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -20285,6 +20301,9 @@ impl Host {
             };
             copy.reset();
             copy.keep(texture);
+            if let Some(shown) = &neural {
+                copy.keep(shown);
+            }
             let list = &copy.list;
             // `DARNER_SHARPEN` with two planes: the scene sharpened before the
             // interface goes over it; what is composed, and what frame
@@ -20293,7 +20312,25 @@ impl Host {
                 Some((_, Some(_))) if p.composer.is_some() => crate::sharpen::at_present(self, copy, texture, state, video),
                 _ => None,
             };
-            let (scene, scene_state) = sharpened.as_ref().map_or((texture, state), |(t, s)| (t, *s));
+            // What is drawn: the pass's enhanced copy when it ran (its own list
+            // left it in `COMMON`), else the sharpened scene, else the title's
+            // own texture as it stands.
+            let (scene, scene_state) = match (&neural, &sharpened) {
+                (Some(shown), _) => (shown, D3D12_RESOURCE_STATE_COMMON),
+                (None, Some((shown, at))) => (shown, *at),
+                (None, None) => (texture, state),
+            };
+            // Once: that what the screen is given really is the pass's copy
+            // and not the title's own texture under it.
+            if neural.is_some() {
+                static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SHOWN.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        frame,
+                        "neural rendering: shown from the enhanced copy (not the title's texture)"
+                    );
+                }
+            }
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
                     copy.keep(over);
@@ -20400,7 +20437,14 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 crate::barstat::rb(list, &pre);
-                { let _m = crate::marks::copy(list, "ours: present placed"); list.CopyResource(&back, texture); }
+                // (The enhanced copy when the pass ran: its own texture, the
+                // same size and format, left in `COMMON` for this copy's
+                // promotion.)
+                let shown = neural.as_ref().unwrap_or(texture);
+                {
+                    let _m = crate::marks::copy(list, "ours: present placed");
+                    list.CopyResource(&back, shown);
+                }
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks
             // must not send a read-back of a list that was sent ahead.)
@@ -20797,6 +20841,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 flicker: flicker::Detector::asked(),
                 pace: pace::Pace::default(),
+                neural: None,
             })
         }
     }

@@ -407,3 +407,86 @@ focus.
 
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
+
+---
+
+## DLSS 5 Neural Rendering (`DARNER_NR`)
+
+A community post-process pass using `dlssnr_host.dll` (the DLSS 5 Neural
+Render bridge). It runs **after** the title's own frame is finished: the frame
+is read back from the GPU, handed to the bridge, and uploaded again. The pass
+is off unless asked for, and every failure falls back to showing the title's
+own frame.
+
+### Single-call architecture
+
+The bridge accepts **one `dlssnr_process` call per frame**. A second call over
+the same frame invalidates the bridge's internal staging cache and costs roughly
+ten times the first (measured: 27 ms for the first call, ~341 ms for a second
+call on the same frame). There is no way to stack passes cheaply.
+
+`DARNER_NR=2` (and `3`, `4`) does **not** call the network twice. Instead, it
+multiplies the network's own strength parameters — intensity, local tone,
+structure, and skin structure — by the layer count, then makes a single call.
+The cost is the same as `DARNER_NR=1`; only the effect strength changes.
+
+### Setup
+
+1. Obtain `dlssnr_host.dll` and `nvngx_dlssnr.dll` from the community DLSS 5
+   Neural Render build.
+2. Place both beside `darner.exe`, or in a `dlss5/` subfolder next to it, or
+   set the paths explicitly:
+   - `DARNER_NR_HOST=<path to dlssnr_host.dll>`
+   - `DARNER_NR_RUNTIME=<path to nvngx_dlssnr.dll>`
+3. Set `DARNER_NR=1` (or use F1 → PICTURE → DLSS 5 NEURAL RENDER).
+
+The bridge is not part of this repository and is not downloaded: without the two
+files the pass stays off and a line in the log says what it looked for. Only an
+8-bit back buffer (`R8G8B8A8` or `B8G8R8A8`) can be handed over; on any other
+format the pass stays off rather than guess.
+
+### Switches
+
+| Variable | Values | Default | What |
+|---|---|---|---|
+| `DARNER_NR` | `0`..`4`, `true`, `on` | off | Strength level. `0` / unset is off. `1`–`4` runs the network once at 1×–4× strength. `true` and `on` mean `1`. |
+| `DARNER_NR_HOST` | path | beside `darner.exe` or in `dlss5/` | Path to `dlssnr_host.dll`. |
+| `DARNER_NR_RUNTIME` | path | beside `darner.exe` or in `dlss5/` | Path to `nvngx_dlssnr.dll`. |
+| `DARNER_NR_LOG` | path | none | Bridge log file. |
+| `DARNER_NR_STYLE` | `0`..`3` | `0` | Network style preset (0 = default, 3 = most detail). |
+| `DARNER_NR_INTENSITY` | `0.0`..`1.0` | `1.0` | Reconstruction intensity, multiplied by the layer count. |
+| `DARNER_NR_TONE` | `-1.0`..`1.0` | `0.0` | Local tone adjustment, multiplied by the layer count. |
+| `DARNER_NR_STRUCTURE` | `0.0`..`1.0` | `1.0` | Local structure strength, multiplied by the layer count. |
+| `DARNER_NR_SKIN` | `0.0`..`1.0` | `0.5` | Skin structure strength, multiplied by the layer count (capped at 1.6). |
+| `DARNER_NR_FLIP` | seconds | off | Measurement only: alternates the pass on/off every N seconds in one run. |
+
+### Typical cost (RTX 5070 Ti, 2560×1440, Series S scene upscaled)
+
+| Phase | Time |
+|---|---|
+| GPU read-back | 1–15 ms (a wait for the card, so it grows with the scene) |
+| Bridge network call | 31–33 ms |
+| GPU upload | ~1 ms |
+| **Total per frame** | **~33 ms light, ~48 ms in a heavy district** |
+
+Measured over one run: `layers=1` held 32.5 ms in the network and `layers=4`
+held 31.6 ms, which is the same figure within noise. The cost is the one call;
+what a layer changes is the numbers handed to it. At 4K the read-back roughly
+doubles and the network itself scales modestly.
+
+That is why the pass is off by default: it is a large share of a 30 ms frame.
+Turn it on where the picture matters more than the rate.
+
+### Standing aside
+
+At the start of a run — district loading, a shader storm — the title's own
+frame is already far behind, and the pass would only deepen it. So the pass
+measures the title's own frame time (the gap between presents less what the
+pass itself took) and, above 150 ms, steps out of the way until the title is on
+its feet again. The log says when it does:
+
+```
+neural rendering: standing aside while the title is this far behind title_ms=489 held=1
+neural rendering: back on as the title caught up held=7
+```
+
