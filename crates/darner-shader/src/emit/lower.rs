@@ -1119,7 +1119,7 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
 /// (`CS_GenerateShadowMasks_Checkerboard_NoHair` hands each 4x8 group's atlas slot to its
 /// lanes that way). In D3D12 that is a race between threads, which a host compiler may
 /// reorder: on Intel Arc the lanes then read a stale slot and whole 8x8 shadow tiles come out
-/// wrong (docs/arc-a770.md). Without the switch it follows the host, so call it after
+/// wrong (VIctory-NVIDIA's docs/arc-a770.md). Without the switch it follows the host, so call it after
 /// [`set_host_intel`].
 pub fn lds_wave_fence_on() -> bool {
     #[cfg(test)]
