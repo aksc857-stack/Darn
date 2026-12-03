@@ -1100,6 +1100,9 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
+            // (the light clustering's forms diagnostic: what it translates, where to)
+            "DARNER_FORMS_DIR",
+            "DARNER_FORMS_OUT",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
