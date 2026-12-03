@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::host::Trim;
 
 pub(crate) mod bindings;
+pub(crate) mod alias_profile;
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -3107,6 +3108,8 @@ impl State {
     /// descriptors its tables hold.
     /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let mut alias_observation = alias_profile::begin(&p.name, compute, &self.targets,
+            (self.depth_state == DEPTH_WRITE).then_some(self.depth));
         self.binding_profile.begin(&p.name, crate::frame::current());
         if self.root_capture.is_none() { list.flush_indirect(); }
         // Dispatches come here without `prepare_for`: the same check, so a
@@ -3554,6 +3557,7 @@ impl State {
             bindings::stage(self, list, stage, &made, compute);
         }
         self.binding_profile.finish();
+        alias_observation.complete();
         true
     }
 
@@ -8979,6 +8983,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            alias_profile::unordered(*resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.

@@ -19039,6 +19039,7 @@ impl Meter {
         self.frames += 1;
         crate::cardmeter::collect();
         crate::pipeline::root_profile::frame(crate::frame::current());
+        crate::draw::alias_profile::frame(crate::frame::current());
         if crate::pagemap::on() {
             crate::pagemap::report(crate::frame::current());
         }

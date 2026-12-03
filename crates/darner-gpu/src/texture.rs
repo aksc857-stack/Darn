@@ -750,6 +750,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    crate::draw::alias_profile::copied(source as usize, placed as usize,
+        &of_from, of_to.Format.0, through.parts.len());
     if alias_profile() {
         ALIAS_COPIES[usize::from(through.buffer.is_none())]
             .fetch_add(through.parts.len() as u64, std::sync::atomic::Ordering::Relaxed);
