@@ -124,12 +124,12 @@ pub(crate) struct Snapshot {
     fixed: [u64; 64],
     seen: u64,
     valid: bool,
-    pixel_words_equal: bool,
+    pixel_sequence: census::Sequence,
 }
 
 impl Snapshot {
     pub(crate) fn new(plan: Arc<Plan>) -> Self {
-        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_words_equal: true }
+        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new() }
     }
 
     pub(crate) fn compute(&self) -> bool { self.plan.kind == 2 }
@@ -158,11 +158,12 @@ impl Snapshot {
     }
 
     /// Observe only after the existing boundary and fixed-binding checks pass.
-    /// Carry whole-group equality into the replacement (last) snapshot.
+    /// Carry whole-group and contiguous-run state into the last snapshot.
     pub(crate) fn observe_join(&mut self, before: &Self) {
         if census::on() && self.plan.kind == 10 {
-            self.pixel_words_equal = before.pixel_words_equal
-                && census::same_words(self.plan.layout.pixel_words, &before.words, &self.words);
+            let mask = if self.plan.pixel { self.plan.layout.pixel_words } else { 0 };
+            self.pixel_sequence = before.pixel_sequence.continued(
+                census::same_words(mask, &before.words, &self.words));
         }
     }
 
@@ -184,7 +185,7 @@ impl Snapshot {
     }
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource) {
-        if self.plan.kind == 10 { census::recorded(run.records, self.plan.pixel, self.pixel_words_equal); }
+        if self.plan.kind == 10 { census::recorded(run.records, self.plan.pixel, self.pixel_sequence); }
         self.apply(list);
         let (signature, at) = if run.records == 1 {
             COUNTS[2].fetch_add(1, Relaxed);
