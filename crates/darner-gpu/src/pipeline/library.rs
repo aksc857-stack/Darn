@@ -1027,7 +1027,7 @@ pub(crate) fn naming_only() -> bool {
 /// than the same one made: the cell frame's replay took 890-900 ms with the 520
 /// graphics pipelines loaded and the compute ones made, 726-732 with the
 /// graphics ones made and the compute loaded, and making those 520 took 30 s of
-/// the load against 131 s for the 552 compute ones (docs/arc-a770.md,
+/// the load against 131 s for the 552 compute ones (VIctory-NVIDIA's docs/arc-a770.md,
 /// 2026-12-02). Compute pipelines keep the library: loaded, they ran as made.
 pub(crate) fn graphics_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
