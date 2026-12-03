@@ -1090,6 +1090,8 @@ mod tests {
             "DARNER_DXIL",
             "DARNER_PC_DXC",
             "DARNER_CONSOLE_DXC",
+            // (where the host's dxc is, for the pixel wave tests)
+            "DARNER_DXC",
             "DARNER_DIFF_ONLY",
             "DARNER_PROBE",
             "DARNER_REF_VS",
