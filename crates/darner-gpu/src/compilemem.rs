@@ -430,7 +430,8 @@ mod tests {
     #[test]
     fn none_running_asks_only_the_floors() {
         assert_eq!(admit(figures(GB, 40 * GB), floors(), 0, GB, false), Verdict::Allow);
-        assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
+        // The physical floor is 512 MB: below it a compile is throttled.
+        assert_eq!(admit(figures(512 * MB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
         // Commit is the hard limit.
         assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
     }
