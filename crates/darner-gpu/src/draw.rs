@@ -5457,6 +5457,10 @@ impl State {
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        if tracing::enabled!(tracing::Level::DEBUG) && crate::capture::listed(crate::queue::presented() + 1) {
+            tracing::debug!("dispatch {x}x{y}x{z} pipeline {:#x} reads {:?}", self.pipeline, self.reads(true));
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
@@ -7462,6 +7466,10 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        if kind == 2 && tracing::enabled!(tracing::Level::DEBUG) && crate::capture::listed(crate::queue::presented() + 1) {
+            tracing::debug!("dispatch indirect pipeline {:#x} reads {:?}", self.pipeline, self.reads(true));
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -7475,6 +7483,19 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // Ray Reconstruction's camera: the title's per-view constants, which the reflections'
+        // temporal resolve (`sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics`) reads at s1+152.
+        if kind == DISPATCH
+            && crate::streamline::rr::asked()
+            && p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a")
+            && let Some(Root::Table(table)) = self.roots_ref(true).get(1)
+            && let Some(View::Constant(address, 480)) = crate::descriptor::view(table + 152 * 4)
+        {
+            let mut bytes = [0u8; 480];
+            if crate::host::read_into(address as *const u8, &mut bytes) {
+                crate::streamline::rr::note_view(&bytes);
+            }
+        }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
             return false;
@@ -8624,12 +8645,16 @@ fn describe(view: Option<&View>) -> String {
             r[11],
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
-        // The first four values, as a colour rectangle's constants are.
+        // The first four values, as a colour rectangle's constants are; `DARNER_TRACE_CB_FULL=1`:
+        // every value, to find matrices.
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {
-            // SAFETY: 16 committed bytes of title memory.
-            let v = unsafe { (*address as *const [f32; 4]).read_unaligned() };
+            let full = crate::asked_for!("DARNER_TRACE_CB_FULL")
+                && crate::texture::committed(*address as *const u8, *size as usize);
+            let n = if full { *size as usize / 4 } else { 4 };
+            // SAFETY: `n` committed floats of title memory.
+            let v: Vec<f32> = (0..n).map(|i| unsafe { (*address as *const f32).add(i).read_unaligned() }).collect();
             format!("Constant({address:#x}, {size}) {v:?}")
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),

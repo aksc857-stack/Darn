@@ -448,6 +448,55 @@ pub(super) fn took(by_rr: bool) {
     }
 }
 
+/// The frame's camera, from the title's per-view constants (480 bytes; the reflections' temporal
+/// resolve reads them at s1+152). Row vectors as in D3D: the view rotation (world to view, no
+/// translation: the title renders camera-relative, the view looks down -z), its inverse at word
+/// 32, the camera's world position at word 48. Ray Reconstruction reads the G-buffer's
+/// world-space normals through it (`worldToCameraView`), and DLSS's constants take its axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct View {
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_world: [[f32; 4]; 4],
+    pub position: [f32; 3],
+}
+
+static VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+impl View {
+    /// The view in the title's per-view constants, if their first block is a rotation (rows of
+    /// unit length at right angles, the fourth row and column those of no translation) and its
+    /// inverse is its transpose.
+    pub(crate) fn of_constants(bytes: &[u8; 480]) -> Option<View> {
+        let word = |i: usize| f32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+        let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| word(at + r * 4 + c))) };
+        let (rotation, inverse) = (block(0), block(32));
+        let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let rotation_rows = (0..3).all(|i| {
+            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
+        });
+        let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
+        let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
+        (rotation_rows && no_translation && transposed)
+            .then(|| View { world_to_view: rotation, view_to_world: inverse, position: [word(48), word(49), word(50)] })
+    }
+}
+
+/// Notes the frame's camera from the title's per-view constants; a block that is no rotation
+/// keeps the last camera.
+pub(crate) fn note_view(bytes: &[u8; 480]) {
+    if let Some(view) = View::of_constants(bytes) {
+        once!(info, forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: the title's camera, from the reflections' per-view constants");
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+    } else {
+        once!(warn, "Ray Reconstruction: the reflections' per-view constants hold no rotation; DLSS keeps its own camera");
+    }
+}
+
+/// The last camera noted ([`note_view`]).
+pub(super) fn view() -> Option<View> {
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether the feature is loaded (`load_and_init`): asked, with DLSS, and its files in `dir`.
 /// Says why not.
 pub(super) fn loads(dlss: bool, dir: &std::path::Path) -> bool {
@@ -782,6 +831,10 @@ pub(super) fn prepare(
         if guides.packed { abi::DLSSD_NORMAL_ROUGHNESS_PACKED } else { abi::DLSSD_NORMAL_ROUGHNESS_UNPACKED };
     let mut options = abi::DlssdOptions::new(mode, camera.output, normal_roughness);
     options.pre_exposure = pre_exposure;
+    if let Some(v) = view() {
+        options.world_to_camera_view = v.world_to_view;
+        options.camera_view_to_world = v.view_to_world;
+    }
     let range = {
         let mut optimal = OPTIMAL.lock().unwrap_or_else(|e| e.into_inner());
         match optimal.iter().find(|(m, o, _)| *m == mode && *o == camera.output) {
@@ -1019,5 +1072,32 @@ mod tests {
     fn nvidias_two_files_and_the_buffer_names() {
         assert_eq!(FILES, ["sl.dlss_d.dll", "nvngx_dlssd.dll"]);
         assert_eq!(buffer_name(abi::BUFFER_NORMAL_ROUGHNESS), "normals with roughness");
+    }
+
+    /// The per-view constants of the house view (run tr4, 2026-12-03): a rotation, its transpose
+    /// at word 32, the position at 48. The camera looks along -z of the view: level, to -x +y.
+    #[test]
+    fn the_camera_of_the_per_view_constants() {
+        let mut words = [0f32; 120];
+        let rotation = [[0.64794, 0.01922, 0.76145], [0.76169, -0.01635, -0.64773], [0.0, 0.99968, -0.02524]];
+        for r in 0..3 {
+            for c in 0..3 {
+                words[r * 4 + c] = rotation[r][c];
+                words[32 + c * 4 + r] = rotation[r][c];
+            }
+        }
+        words[15] = 1.0;
+        words[47] = 1.0;
+        words[48..51].copy_from_slice(&[2557.3, 5933.757, -3.45329]);
+        let bytes: [u8; 480] = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+        let view = View::of_constants(&bytes).expect("a rotation");
+        assert_eq!(view.position, [2557.3, 5933.757, -3.45329]);
+        let forward = view.view_to_world[2].map(|x| -x);
+        assert!(forward[0] < -0.7 && forward[1] > 0.6 && forward[2].abs() < 0.05, "{forward:?}");
+        // A block that is no rotation (the reflections' other constants) is none.
+        let mut other = words;
+        other[0] = 960.0;
+        let bytes: [u8; 480] = std::array::from_fn(|i| other[i / 4].to_le_bytes()[i % 4]);
+        assert!(View::of_constants(&bytes).is_none());
     }
 }

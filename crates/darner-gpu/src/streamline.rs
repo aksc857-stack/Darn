@@ -2852,6 +2852,14 @@ fn record_guided(
     if rr::switching(by_rr_planned) {
         constants.reset = abi::TRUE;
     }
+    // Ray Reconstruction reads its world-space guides and reflections by the title's camera.
+    if by_rr_planned && let Some(v) = rr::view() {
+        let axis = |row: usize, sign: f32| std::array::from_fn(|i| sign * v.view_to_world[row][i]);
+        constants.camera_pos = v.position;
+        constants.camera_right = axis(0, 1.0);
+        constants.camera_up = axis(1, 1.0);
+        constants.camera_fwd = axis(2, -1.0);
+    }
     if in_order {
         // The jitter sequence and the rest of what upscaling is told, now and then: a smear
         // that comes and goes is matched to these by time.
