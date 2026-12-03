@@ -22,7 +22,7 @@ pub(crate) fn on(name: &str) -> bool {
 /// Whether the host card is an Intel one ([`set_intel`]).
 static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Switches an Intel card gets when their variables are unset (`docs/arc-perf-frame.md`):
+/// Switches an Intel card gets when their variables are unset (VIctory-NVIDIA's `docs/arc-perf-frame.md`):
 /// the CPU-side work the Arc A770's frame was found bound by, untimed on that card when
 /// these were made defaults. Each is turned off as before by setting its variable (`0`).
 ///
