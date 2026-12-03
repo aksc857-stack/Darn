@@ -1076,6 +1076,8 @@ mod tests {
         // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
             "DARNER_WAVE_WHY",
+            // (the semantic name of the barycentric fallback's inputs, not a switch)
+            "DARNER_INTERNAL",
             "DARNER_HW_RT_WHY",
             "DARNER_KNOWN_SHADERS",
             "DARNER_FOLD_DUMP",
