@@ -1,6 +1,7 @@
 //! End-to-end software checks through State::execute_indirect, not just
 //! signature/layout construction. The producer writes arguments on the GPU;
 //! consumers vary constants and bounded descriptor indices in one recording.
+//! The explicitly requested mesh-state fixture uses only a tiny RTX4080 target.
 use super::*;
 use windows::core::Interface;
 use std::sync::atomic::Ordering;
@@ -32,6 +33,136 @@ fn wait_pipeline(p: This) {
         assert!(start.elapsed().as_secs() < 5, "synthetic pipeline did not become ready");
         std::thread::yield_now();
     }
+}
+
+#[test]
+#[ignore = "tiny RTX4080-only process: debug/error-abort, INDIRECT_ROOTS=1/batch1; unused IA changes, real boundaries and exact4x4pixels"]
+fn mesh_records_ignore_unused_ia_but_keep_pipeline_heap_and_dependency_boundaries() {
+    use crate::draw::{VertexView,IndexView};
+    use windows::Win32::Foundation::RECT;
+    assert!(crate::asked_for!("DARNER_MESH_FUSION_HARDWARE_TEST"));
+    assert!(!crate::switch::on("DARNER_D3D12_WARP"));
+    assert!(crate::indirect::roots::on());
+    let host=host().unwrap();
+    let (name,software)=host.adapter_name().unwrap();
+    assert!(!software && name.contains("RTX 4080"));
+    let _:ID3D12InfoQueue=host.device.cast().expect("strict validation required");
+    let compile=|name:&str,source:&str,profile:&str| {
+        let mut code=crate::hlsl::compile_for(name,source,"main",profile).unwrap();
+        darner_shader::emit::validator::Validator::load(
+            darner_shader::emit::validator::Validator::default_path().as_deref()).unwrap().validate(&mut code).unwrap();
+        code
+    };
+    let ms=super::tests::synthetic_shader("mesh",darner_shader::HwStage::Ms,"ia-boundary-ms",
+        compile("ia-boundary-ms",r#"
+struct Vertex {float4 p:SV_Position;};
+[outputtopology("triangle")] [numthreads(32,1,1)]
+void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1]) {
+    SetMeshOutputCounts(3,1);
+    if(lane<3) v[lane].p=float4(lane==0?float2(-1,-1):lane==1?float2(3,-1):float2(-1,3),0,1);
+    if(lane==0)t[0]=uint3(0,1,2);
+}"#,"ms_6_6"),vec![],vec![],vec![],vec![],vec![],false);
+    let make_pipeline=|variant| {
+        let body=if variant {"return colour*0.5;"}else{"return colour;"};
+        let source=format!("cbuffer U:register(b0){{float4 colour;}};float4 main():SV_Target{{{body}}}");
+        let ps=super::tests::synthetic_shader("pixel",darner_shader::HwStage::Ps,
+            if variant {"ia-boundary-ps2"}else{"ia-boundary-ps"},compile("ia-boundary-ps",&source,"ps_6_6"),
+            (0..4).map(|i|UserData {index:i,slot:2,root:RootType::Constants,dword:i}).collect(),
+            vec![],vec![],vec![],vec![],false);
+        let mut g=GraphicsState {topology:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,..Default::default()};
+        g.targets.NumRenderTargets=1;g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;g.depth.DepthEnable=false.into();g.depth.StencilEnable=false.into();
+        g.blend.RenderTarget[0].BlendEnable=true.into();g.blend.RenderTarget[0].DestBlend=D3D12_BLEND_ONE;
+        g.blend.RenderTarget[0].DestBlendAlpha=D3D12_BLEND_ONE;
+        let mut p=std::ptr::null();
+        assert_eq!(super::super::hand_out(vec![ms.clone(),ps],Some(Box::new(g)),None,&IUNKNOWN,&mut p),S_OK);
+        wait_pipeline(p);assert_eq!(crate::pipeline::host_pipeline(p).unwrap().slots,0);p
+    };
+    let pipelines=[make_pipeline(false),make_pipeline(true)];
+    let heaps=[view_heap(),view_heap()];
+    let args=zero_buffer();let unused=[zero_buffer(),zero_buffer()];
+    // SAFETY: owned title stand-in holds the single console mesh group count.
+    unsafe {std::ptr::copy_nonoverlapping([1u32,1,1].as_ptr(),address(args) as *mut u32,3)};
+    let props=D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
+    let desc=D3D12_RESOURCE_DESC {Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,MipLevels:1,
+        Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()};
+    let mut target=std::ptr::null();
+    assert_eq!(crate::resource::create_committed(std::ptr::null(),(&raw const props).cast(),0,(&raw const desc).cast(),4,
+        std::ptr::null(),&crate::resource::PAGEABLE_IIDS[0],&mut target),S_OK);
+    let mut record=[0u64;16];let rtv=record.as_mut_ptr() as u64;
+    crate::descriptor::create_rtv(std::ptr::null(),target,std::ptr::null(),rtv);
+    let copy=crate::resource::host_copy(target).unwrap();
+    let list=host.new_list().unwrap();let mut state=crate::draw::State::default();
+    state.set_heaps(&[heaps[0]]);state.set_pipeline(pipelines[0]);state.set_targets(&list,&[rtv],0);
+    state.set_viewports(&list,&[D3D12_VIEWPORT {Width:4.,Height:4.,MinDepth:0.,MaxDepth:1.,..Default::default()}]);
+    state.set_scissors(&list,&[RECT {left:0,top:0,right:4,bottom:4}]);
+    let native_rtv:ID3D12DescriptorHeap;
+    // SAFETY: descriptors refer to the live4x4target; recorded transitions use
+    // its tracked state before any clear or draw.
+    unsafe {
+        native_rtv=host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV,NumDescriptors:1,..Default::default()}).unwrap();
+        let handle=native_rtv.GetCPUDescriptorHandleForHeapStart();
+        host.device.CreateRenderTargetView(&copy.texture,None,handle);
+        if let Some((t,before))=list.transition(target,D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32) {
+            list.list.ResourceBarrier(&[crate::host::transition(t,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        list.list.ClearRenderTargetView(handle,&[0.;4],None);
+    }
+    state.set_constants(false,2,&[0;4],0);
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));list.flush_indirect();
+    let before=crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed);
+    for (i,colour) in [[0.25f32,0.,0.,0.],[0.,0.25,0.,0.],[0.,0.,0.25,0.]].into_iter().enumerate() {
+        // SAFETY: repr(C) views have exactly these integer fields. The supplied
+        // addresses name owned256-byte buffers even though this MS uses no IA.
+        let (vertex,index)=unsafe {(
+            std::mem::transmute::<[u64;2],VertexView>([address(unused[i%2]),256 | ((16+i as u64*16)<<32)]),
+            std::mem::transmute::<[u64;2],IndexView>([address(unused[(i+1)%2]),256 | (57u64<<32)]),
+        )};
+        if i==1 {state.clear_vertex_buffers(0,1);}else{state.set_vertex_buffers(0,&[vertex]);}
+        state.set_index_buffer(Some(&index));
+        state.set_constants(false,2,&colour.map(f32::to_bits),0);
+        assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    }
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,3,"unused IA changes split the actual controller");
+    assert_eq!(crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed)-before,2);
+    list.flush_indirect();
+    // SAFETY: no rebind; last colour and ordinary roots must have been restored.
+    unsafe {list.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1)};
+    state.set_constants(false,2,&[0;4],0);
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    state.set_pipeline(pipelines[1]);
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"pipeline change must split");
+    state.set_heaps(&[heaps[1]]);
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"heap change must split");
+    list.changed_something();
+    assert!(list.indirect_run().as_ref().unwrap().1.is_none(),"dependency change must flush pending work");
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1);
+    let back=host.read_back_buffer(1024).unwrap();
+    if let Some((t,before))=list.transition(target,D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32) {
+        // SAFETY: transition flushes the held run before the target is copied.
+        unsafe {list.list.ResourceBarrier(&[crate::host::transition(t,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)])};
+    }
+    // SAFETY: owned target/readback and bounded4x4footprint; synchronous execute
+    // completes all nine tiny mesh groups before reading the initialized pixels.
+    unsafe {
+        let src=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&copy.texture),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {SubresourceIndex:0}};
+        let dst=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&back),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT {
+                Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}}}};
+        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+        list.close();assert_eq!(host.log_messages(),None);host.execute(&[&list]);assert_eq!(host.log_messages(),None);
+        let mut mapped=std::ptr::null_mut();back.Map(0,Some(&D3D12_RANGE {Begin:0,End:1024}),Some(&mut mapped)).unwrap();
+        let pixels=std::slice::from_raw_parts(mapped.cast::<u8>(),1024);
+        for y in 0..4 {for x in 0..4 {assert_eq!(&pixels[y*256+x*4..y*256+x*4+4],&[64,64,128,0]);}}
+        back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
+    }
+    drop(state);drop(list);drop(copy);drop(native_rtv);
+    for r in pipelines.into_iter().chain(heaps).chain([args,target]).chain(unused) {release(r);}
+    eprintln!("required mesh IA controller fixture passed: nine mesh groups, exact4x4pixels, real boundaries retained");
 }
 
 fn pipeline(name: &str, producer: bool) -> This {
@@ -333,6 +464,17 @@ fn grouped_graphics_restore_roots_for_following_native_draw() {
     list.flush_indirect();
     // SAFETY: no rebinding: the held draw must have restored its last values.
     unsafe { list.list.DrawInstanced(3,1,0,0) };
+    // Even an unindexed vertex draw keeps the existing IA boundary contract.
+    // These extra zero-colour draws cannot change the expected target pixels.
+    state.set_constants(false,2,&[0;4],0);
+    assert!(state.execute_indirect(&list,(0,16,1),address(args),None));
+    // SAFETY: repr(C) integer view fields, with a live256-byte title buffer.
+    let index=unsafe {std::mem::transmute::<[u64;2],crate::draw::IndexView>([address(args),256|(57u64<<32)])};
+    state.set_index_buffer(Some(&index));
+    assert!(state.execute_indirect(&list,(0,16,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"ordinary graphics must retain IA boundaries");
+    state.set_index_buffer(None);
+    state.set_constants(false,2,&[0f32,0.,0.25,0.].map(f32::to_bits),0);
     // Switch to compute and back in the SAME list. Its clamp changes compute
     // state; the next graphics prepare must retain the correct graphics roots.
     let cp=pipeline("synthetic-root-cross-domain",false);

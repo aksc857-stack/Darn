@@ -727,6 +727,7 @@ pub(crate) struct State {
     binding_profile: bindings::Current,
     view_rebinds: u64,
     table_rebinds: u64,
+    ia_rebinds: u64,
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
@@ -2282,6 +2283,7 @@ impl State {
         self.rebinds = [0; 2];
         self.view_rebinds = 0;
         self.table_rebinds = 0;
+        self.ia_rebinds = 0;
         self.root_capture = None;
     }
 
@@ -2403,6 +2405,16 @@ impl State {
         self.rebinds
     }
 
+    /// Mesh pipelines have no IA input slots. Their shader inputs are captured
+    /// in root rows/fixed bindings; changing an unused VB/IB must not split an
+    /// otherwise identical run. Ordinary draws retain the full IA boundary.
+    /// December 2026 profiles found many undifferentiated other-state splits;
+    /// the join counter measures whether this exception actually helps.
+    fn root_other_rebinds(&self, mesh_without_ia: bool) -> u64 {
+        let other=self.rebinds[OTHERS].wrapping_sub(self.view_rebinds).wrapping_sub(self.table_rebinds);
+        if mesh_without_ia {other.wrapping_sub(self.ia_rebinds)} else {other}
+    }
+
     #[cfg(test)]
     pub(crate) fn host_roots(&self) -> [usize; 2] {
         self.host_roots
@@ -2487,6 +2499,7 @@ impl State {
                 *slot = *v;
             }
         }
+        self.ia_rebinds+=u64::from(changed);
         self.rebound(OTHERS, changed);
     }
 
@@ -2496,11 +2509,13 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
+        self.ia_rebinds+=u64::from(changed);
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
+        self.ia_rebinds+=u64::from(self.index != index);
         self.rebound(OTHERS, self.index != index);
         self.index = index;
     }
@@ -7841,7 +7856,8 @@ impl State {
         use crate::indirect::{merge, roots};
         // Title table pointers become user-data words too. Actual fixed root
         // bindings still have to match the captured snapshot below.
-        let others = self.rebinds[1].wrapping_sub(self.view_rebinds).wrapping_sub(self.table_rebinds);
+        let mesh_without_ia=kind==10 && p.mesh && p.slots==0;
+        let others=self.root_other_rebinds(mesh_without_ia);
         let call = merge::Call { calls: list.title_calls(), rebinds: self.rebinds(), kind,
             pipeline: p.pso.as_raw() as usize, single: true, alone: false, clamped,
             epoch: list.epoch(), buffer: buffer.as_raw() as usize, at, step };
@@ -7860,6 +7876,11 @@ impl State {
                     let why = if s.other_rebinds != others { 6 }
                         else if !r.settled || r.epoch != call.epoch { 7 } else { 8 };
                     roots::COUNTS[why].fetch_add(1, Ordering::Relaxed);
+                    if why==6 && kind==10 && s.plan.matches(p) && s.heaps==self.heaps {
+                        // Observe possible redundant title-state boundaries;
+                        // this does not relax the actual boundary or snapshots.
+                        roots::COUNTS[11].fetch_add(1,Ordering::Relaxed);
+                    }
                 }
                 list.record_held(&mut run);
             }
@@ -7882,6 +7903,8 @@ impl State {
             return None; // normal binding and one indirect execution below
         };
         capture.other_rebinds = others;
+        capture.ia_rebinds = self.ia_rebinds;
+        capture.heaps = self.heaps;
         let epoch = list.epoch();
         let mut run = list.indirect_run();
         if let Some((r, Some(held))) = run.as_mut()
@@ -7890,6 +7913,9 @@ impl State {
             if let Some(before) = held.roots.as_mut()
                 && before.same_fixed(&capture)
             {
+                if mesh_without_ia && before.ia_rebinds!=capture.ia_rebinds {
+                    roots::COUNTS[10].fetch_add(1,Ordering::Relaxed);
+                }
                 capture.observe_join(before);
                 r.join(&call, epoch);
                 **before = capture;
@@ -9364,6 +9390,32 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mesh_root_boundaries_ignore_only_ia_and_reset_the_counter() {
+        use super::{State,VertexView,IndexView};
+        let mut state=State::default();
+        state.set_pipeline(1usize as crate::object::This);
+        let mesh=state.root_other_rebinds(true);
+        state.set_vertex_buffers(0,&[VertexView {address:0x1000,size:256,stride:16}]);
+        state.set_index_buffer(Some(&IndexView {address:0x2000,size:256,format:57}));
+        assert_eq!(state.root_other_rebinds(true),mesh);
+        assert_eq!(state.root_other_rebinds(false),mesh+2);
+        state.clear_vertex_buffers(0,1);
+        state.set_index_buffer(None);
+        assert_eq!(state.root_other_rebinds(true),mesh);
+        assert_eq!(state.root_other_rebinds(false),mesh+4);
+        // The same values do not manufacture changes; tables/views still have
+        // their existing independent snapshot validation rather than IA rules.
+        state.set_index_buffer(None);state.clear_vertex_buffers(0,1);
+        state.set_view(false,2,0x3000);state.set_table(false,3,0x4000);
+        assert_eq!(state.root_other_rebinds(true),mesh);
+        assert_eq!(state.root_other_rebinds(false),mesh+4);
+        state.set_pipeline(2usize as crate::object::This);
+        assert_eq!(state.root_other_rebinds(true),mesh+1);
+        state.reset(std::ptr::null());
+        assert_eq!((state.root_other_rebinds(true),state.root_other_rebinds(false),state.ia_rebinds),(0,0,0));
+    }
+
     use super::{SharedTables, staging_budget_per_frame};
 
     #[test]
