@@ -224,10 +224,6 @@ impl Lower<'_> {
         let Some(end) = corners.end else {
             return Err("mesh corners: a program that does not end");
         };
-        // (the paired form has lanes leave early, which would miss the barrier below)
-        if self.twin.is_some() {
-            return Err("mesh corners in the paired form");
-        }
         let (f32t, void) = (self.s.t.f32, self.s.t.void);
         // (a group barrier with a fence on group shared memory, whatever DARNER_GROUP_SYNC says)
         let sync = self.s.m.i32(1 | 8);
