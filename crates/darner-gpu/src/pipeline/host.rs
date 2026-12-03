@@ -3647,3 +3647,7 @@ cbuffer OutputIndex : register(b1,space4) { uint outputIndex; };
 #[cfg(test)]
 #[path = "root_batch_tests.rs"]
 mod root_batch_tests;
+
+#[cfg(test)]
+#[path = "texture_batch_tests.rs"]
+mod texture_batch_tests;

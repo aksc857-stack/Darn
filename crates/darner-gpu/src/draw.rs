@@ -846,6 +846,9 @@ pub(crate) struct State {
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
     pub(crate) root_binds: [u64; 2],
+    /// Successful clamp batches recorded by this controller (software tests).
+    #[cfg(test)]
+    pub(crate) argument_clamps: u64,
     /// `DARNER_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
 }
@@ -5725,7 +5728,7 @@ impl State {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
         }
-        self.buffers_written();
+        self.dispatched(p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
@@ -7562,6 +7565,31 @@ impl State {
         }
     }
 
+    /// An image-only dispatch cannot change the host buffers holding the
+    /// batch's source arguments. Graphics already uses `Translated::stores`
+    /// for this distinction; compute previously discarded every batch. The
+    /// December2026 inventory found hundreds of image-only dispatches per
+    /// frame, so that policy can add clamps between unchanged argument reads.
+    ///
+    /// Opt-in until measured. Keep the ordinary mode1 rules for every buffer
+    /// writer, unknown program, external ambient pass, and aliased-target mode.
+    /// Image writes still make waits necessary: this does not remove a title
+    /// barrier or infer independence between the dispatches' texture accesses.
+    /// Recorded argument copies and recording/reset boundaries still invalidate
+    /// through their existing paths. No argument or count bounds are relaxed.
+    fn dispatched(&mut self, p: &HostPipeline) {
+        if crate::asked_for!("DARNER_INDIRECT_TEXTURE_BATCH")
+            && batches() == 1
+            && !crate::alias_rt::on()
+            && !p.stages.is_empty()
+            && p.stages.iter().all(|s| !s.translated().stores && s.shader.ambient.is_none())
+        {
+            self.quiet = false;
+        } else {
+            self.buffers_written();
+        }
+    }
+
     /// `DARNER_BARRIER_STATS`: what a dispatch of `p` touches, from its bindings (`None`: not known).
     fn barstat_access(&self, p: &HostPipeline, compute: bool) -> Option<crate::barstat::Access> {
         use crate::barstat::{Access, Key};
@@ -7763,6 +7791,8 @@ impl State {
         self.host_roots[1] = 0;
         let (at, step, job) = place(&mut table)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
+        #[cfg(test)]
+        { self.argument_clamps += 1; }
         if batches() >= 2 {
             list.batch_opened();
         }
@@ -8219,7 +8249,7 @@ impl State {
                 });
                 self.bar.dispatch(access, true);
             }
-            self.buffers_written();
+            self.dispatched(p);
         } else {
             self.drew(Some(p));
         }
