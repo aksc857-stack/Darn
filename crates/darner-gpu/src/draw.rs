@@ -2421,6 +2421,15 @@ impl State {
         if mesh_without_ia {other.wrapping_sub(self.ia_rebinds).wrapping_sub(self.pipeline_rebinds)} else {other}
     }
 
+    /// HostHeap IDs distinguish a replaced heap even if its title object is
+    /// allocated at the same address. An unmade explicit heap is conservative:
+    /// its zero ID cannot match a previously prepared host heap.
+    fn heap_identities(&self) -> [(usize,u64);2] {
+        self.heaps.map(|at| (at,if at==0 {0} else {
+            crate::descriptor::heap(at as This).host_if_made().map_or(0,|h|h.id())
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn host_roots(&self) -> [usize; 2] {
         self.host_roots
@@ -2985,6 +2994,12 @@ impl State {
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
+        self.prepare_for_pipeline(list,indexed,mesh,p)
+    }
+
+    /// Root-bearing mesh draws resolve the effective (possibly masked)
+    /// pipeline once before checking their boundary, then prepare that object.
+    fn prepare_for_pipeline(&mut self, list: &HostList, indexed: bool, mesh: bool, p: &HostPipeline) -> bool {
         // The tracking of what the host list already has (`host_roots` and the
         // rest) is valid for one recording of one host list: another list, or
         // the same list after a reset began a new recording, has none of it
@@ -7862,15 +7877,21 @@ impl State {
         use crate::indirect::{merge, roots};
         // Title table pointers become user-data words too. Actual fixed root
         // bindings still have to match the captured snapshot below.
+        // The December 2026 boundary census found about296 heap-counter cuts
+        // per frame. A set/restore sequence records no native work: compare
+        // the final heap identities for mesh draws, then compare the actual
+        // captured bindings after prepare. Native state setters still flush
+        // through title_call_keeping_mesh; resource work still changes epoch.
         let mesh_without_ia=kind==10 && p.mesh && p.slots==0;
         let others=self.root_other_rebinds(mesh_without_ia);
-        let pipeline_rebinds=self.pipeline_rebinds;
+        let heaps=self.heap_identities();
         let call = merge::Call { calls: list.title_calls(), rebinds: self.rebinds(), kind,
             pipeline: p.pso.as_raw() as usize, single: true, alone: false, clamped,
             epoch: list.epoch(), buffer: buffer.as_raw() as usize, at, step };
         let boundary = |run: &merge::Run, held: &merge::Held| {
-            held.roots.as_ref().is_some_and(|s| s.other_rebinds == others
-                && (!mesh_without_ia || s.pipeline_rebinds==pipeline_rebinds || s.plan.matches(p)))
+            held.roots.as_ref().is_some_and(|s| if mesh_without_ia {
+                s.heaps==heaps && s.plan.matches(p)
+            } else {s.other_rebinds==others})
                 && run.calls == call.calls && run.kind == kind && run.pipeline == call.pipeline
                 && run.single && !run.alone && !clamped && run.settled && run.epoch == call.epoch
                 && run.buffer == call.buffer && run.step == step && run.next() == at
@@ -7881,10 +7902,10 @@ impl State {
                 if let Some((r, Some(h))) = run.as_ref()
                     && let Some(s) = &h.roots
                 {
-                    let why = if s.other_rebinds != others { 6 }
+                    let why = if (mesh_without_ia && s.heaps!=heaps) || (!mesh_without_ia && s.other_rebinds!=others) { 6 }
                         else if !r.settled || r.epoch != call.epoch { 7 } else { 8 };
                     roots::COUNTS[why].fetch_add(1, Ordering::Relaxed);
-                    if why==6 && kind==10 && s.plan.matches(p) && s.heaps==self.heaps {
+                    if kind==10 && s.other_rebinds!=others && s.plan.matches(p) && s.heaps==heaps {
                         // Observe possible redundant title-state boundaries;
                         // this does not relax the actual boundary or snapshots.
                         roots::COUNTS[11].fetch_add(1,Ordering::Relaxed);
@@ -7896,7 +7917,7 @@ impl State {
         self.root_capture = Some(roots::Snapshot::new(plan));
         let ran = match kind {
             0 | 1 => self.prepare(list, kind == 1),
-            10 => self.prepare_for(list, false, true),
+            10 => self.prepare_for_pipeline(list, false, true, p),
             2 => self.bind(list, p, true),
             _ => false,
         };
@@ -7913,7 +7934,7 @@ impl State {
         capture.other_rebinds = others;
         capture.ia_rebinds = self.ia_rebinds;
         capture.pipeline_rebinds = self.pipeline_rebinds;
-        capture.heaps = self.heaps;
+        capture.heaps = self.heap_identities();
         let epoch = list.epoch();
         let mut run = list.indirect_run();
         if let Some((r, Some(held))) = run.as_mut()
@@ -7927,6 +7948,9 @@ impl State {
                 }
                 if mesh_without_ia && before.pipeline_rebinds!=capture.pipeline_rebinds {
                     roots::COUNTS[12].fetch_add(1,Ordering::Relaxed);
+                }
+                if mesh_without_ia && before.other_rebinds!=capture.other_rebinds {
+                    roots::COUNTS[13].fetch_add(1,Ordering::Relaxed);
                 }
                 capture.observe_join(before);
                 r.join(&call, epoch);
@@ -7992,7 +8016,9 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let masked=(kind==MESH).then(|| self.pixel_mask().filter(|_|sample_mask_on())
+            .and_then(|_|crate::pipeline::host_pipeline_masked(self.pipeline as This))).flatten();
+        let Some(p) = masked.or_else(||crate::pipeline::host_pipeline(self.pipeline as This)) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

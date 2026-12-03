@@ -577,6 +577,11 @@ pub(crate) fn test_alias_of(this: This) -> This {
     out
 }
 
+#[cfg(all(test,windows))]
+pub(crate) fn test_masked_variant(this: This, variant: This) {
+    assert!(pipeline(this).masked.set(Some(pipeline(variant).host.clone())).is_ok());
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

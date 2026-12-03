@@ -134,6 +134,7 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
     assert!(state.execute_indirect(&list,(10,12,1),address(args),None));list.flush_indirect();
     let before=crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed);
     let aliases_before=crate::indirect::roots::COUNTS[12].load(Ordering::Relaxed);
+    let heaps_before=crate::indirect::roots::COUNTS[13].load(Ordering::Relaxed);
     for (i,colour) in [[0.25f32,0.,0.,0.],[0.,0.25,0.,0.],[0.,0.,0.25,0.]].into_iter().enumerate() {
         // SAFETY: repr(C) views have exactly these integer fields. The supplied
         // addresses name owned256-byte buffers even though this MS uses no IA.
@@ -144,12 +145,14 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
         if i==1 {state.clear_vertex_buffers(0,1);}else{state.set_vertex_buffers(0,&[vertex]);}
         state.set_index_buffer(Some(&index));
         state.set_pipeline(pipelines[i%2]);
+        state.set_heaps(&[]);state.set_heaps(&[heaps[0]]);
         state.set_constants(false,2,&colour.map(f32::to_bits),0);
         assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
     }
     assert_eq!(list.indirect_run().as_ref().unwrap().0.records,3,"unused IA changes split the actual controller");
     assert_eq!(crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed)-before,2);
     assert_eq!(crate::indirect::roots::COUNTS[12].load(Ordering::Relaxed)-aliases_before,2);
+    assert_eq!(crate::indirect::roots::COUNTS[13].load(Ordering::Relaxed)-heaps_before,2);
     list.flush_indirect();
     // SAFETY: no rebind; last colour and ordinary roots must have been restored.
     unsafe {list.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1)};
@@ -165,13 +168,32 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
     assert!(list.indirect_run().as_ref().unwrap().1.is_none(),"dependency change must flush pending work");
     assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
     assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1);
+    // A synthetic alternative stands in for an already prepared sample-mask
+    // pipeline. This checks selection/order, not sample-mask shader semantics.
+    list.flush_indirect();
+    crate::pipeline::test_masked_variant(pipelines[1],pipelines[2]);
+    state.set_pipeline(pipelines[1]);state.set_sample_mask(1);
+    state.set_constants(false,2,&[0.25f32,0.,0.,0.].map(f32::to_bits),0);
+    for _ in 0..2 {
+        state.set_heaps(&[]);state.set_heaps(&[heaps[1]]);
+        assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    }
+    {
+        let held=list.indirect_run();let (run,_)=held.as_ref().unwrap();
+        assert_eq!(run.records,2);
+        assert_eq!(run.pipeline,crate::pipeline::host_pipeline(pipelines[2]).unwrap().pso.as_raw() as usize,
+            "the boundary and actual bind must use the same effective pipeline");
+    }
+    state.set_sample_mask(u64::MAX);state.set_constants(false,2,&[0;4],0);
+    assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"effective pipeline change must cut the run");
     let back=host.read_back_buffer(1024).unwrap();
     if let Some((t,before))=list.transition(target,D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32) {
         // SAFETY: transition flushes the held run before the target is copied.
         unsafe {list.list.ResourceBarrier(&[crate::host::transition(t,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)])};
     }
     // SAFETY: owned target/readback and bounded4x4footprint; synchronous execute
-    // completes all nine tiny mesh groups before reading the initialized pixels.
+    // completes all twelve tiny mesh groups before reading the initialized pixels.
     unsafe {
         let src=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&copy.texture),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {SubresourceIndex:0}};
@@ -182,12 +204,12 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
         list.close();assert_eq!(host.log_messages(),None);host.execute(&[&list]);assert_eq!(host.log_messages(),None);
         let mut mapped=std::ptr::null_mut();back.Map(0,Some(&D3D12_RANGE {Begin:0,End:1024}),Some(&mut mapped)).unwrap();
         let pixels=std::slice::from_raw_parts(mapped.cast::<u8>(),1024);
-        for y in 0..4 {for x in 0..4 {assert_eq!(&pixels[y*256+x*4..y*256+x*4+4],&[64,64,128,0]);}}
+        for y in 0..4 {for x in 0..4 {assert_eq!(&pixels[y*256+x*4..y*256+x*4+4],&[128,64,128,0]);}}
         back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
     }
     drop(state);drop(list);drop(copy);drop(native_rtv);
     for r in pipelines.into_iter().chain(heaps).chain([args,target]).chain(unused) {release(r);}
-    eprintln!("required mesh IA/alias controller fixture passed: nine mesh groups, exact4x4pixels, real boundaries and identity lifetime retained");
+    eprintln!("required mesh IA/alias controller fixture passed: twelve mesh groups, exact4x4pixels, effective pipeline and real boundaries retained");
 }
 
 fn pipeline(name: &str, producer: bool) -> This {

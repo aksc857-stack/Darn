@@ -124,7 +124,7 @@ pub(crate) struct Snapshot {
     pub(crate) other_rebinds: u64,
     pub(crate) ia_rebinds: u64,
     pub(crate) pipeline_rebinds: u64,
-    pub(crate) heaps: [usize;2],
+    pub(crate) heaps: [(usize,u64);2],
     words: [u32; 64],
     fixed: [u64; 64],
     seen: u64,
@@ -135,7 +135,7 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn new(plan: Arc<Plan>) -> Self {
-        Self { plan, other_rebinds: 0, ia_rebinds: 0, pipeline_rebinds: 0, heaps: [0;2], words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new(), fusion_job: None }
+        Self { plan, other_rebinds: 0, ia_rebinds: 0, pipeline_rebinds: 0, heaps: [(0,0);2], words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new(), fusion_job: None }
     }
 
     pub(crate) fn compute(&self) -> bool { self.plan.kind == 2 }
@@ -161,7 +161,7 @@ impl Snapshot {
     }
 
     pub(crate) fn same_fixed(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.plan.identity,&other.plan.identity)
+        self.heaps==other.heaps && Arc::ptr_eq(&self.plan.identity,&other.plan.identity)
             && self.plan.kind == other.plan.kind && self.plan.root.as_raw() == other.plan.root.as_raw()
             && self.plan.pso.as_raw() == other.plan.pso.as_raw() && self.fixed == other.fixed
     }
@@ -307,7 +307,7 @@ pub(crate) unsafe fn set_native(list: &ID3D12GraphicsCommandList, compute: bool,
     }
 }
 
-pub(crate) static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub(crate) static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 pub(crate) fn resource_flush() { if on() { COUNTS[9].fetch_add(1, Relaxed); } }
 pub(crate) fn line(frames: f64) {
     if !on() { return; }
@@ -319,8 +319,9 @@ pub(crate) fn line(frames: f64) {
     tracing::info!("root indirect boundaries per frame: {:.1} other-state changes, {:.1} unsettled epochs, {:.1} pipeline/argument boundaries, {:.1} resource-change flushes",
         c[6], c[7], c[8], c[9]);
     tracing::info!(joins=c[10],"mesh root joins across unused input-assembler changes per frame");
-    tracing::info!(splits=c[11],"mesh other-state splits with matching native pipeline and heap identities per frame (candidate observation only)");
+    tracing::info!(splits=c[11],"mesh restored-state candidates still split by execution boundaries per frame");
     tracing::info!(joins=c[12],"mesh root joins across aliases of the same host pipeline per frame");
+    tracing::info!(joins=c[13],"mesh root joins across restored heap bindings per frame");
 }
 
 #[cfg(test)]
