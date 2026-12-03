@@ -62,9 +62,11 @@ pub(crate) fn set_intel(intel: bool) {
     }
 }
 
-/// The value an Intel card gives `name` when it is unset ([`INTEL_DEFAULTS`]).
+/// The value an Intel card gives `name` when it is unset ([`INTEL_DEFAULTS`]). None in unit
+/// tests: a test that makes a device on an Intel card would otherwise change the switches of
+/// the tests run after it.
 fn intel_default(name: &str) -> Option<&'static str> {
-    if !INTEL.load(std::sync::atomic::Ordering::Relaxed) {
+    if cfg!(test) || !INTEL.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     INTEL_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, value)| *value)
