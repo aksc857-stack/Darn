@@ -7888,6 +7888,7 @@ impl State {
             if let Some(before) = held.roots.as_mut()
                 && before.same_fixed(&capture)
             {
+                capture.observe_join(before);
                 r.join(&call, epoch);
                 **before = capture;
                 return Some(Ok(true));

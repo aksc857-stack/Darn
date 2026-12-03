@@ -14,17 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
+mod census;
+
 pub(crate) fn on() -> bool { crate::asked_for!("DARNER_INDIRECT_ROOTS") }
 
 #[derive(Clone, Copy, Debug)]
 enum Param { Words { at: usize, n: usize }, Table, Cbv, Srv, Uav }
 
-struct Layout { params: Vec<Param>, words: usize, mask: u64 }
+struct Layout { params: Vec<Param>, words: usize, mask: u64, pixel_words: u64 }
 
 impl Layout {
     fn new(params: &[D3D12_ROOT_PARAMETER1]) -> Option<Self> {
         if params.is_empty() || params.len() > 64 { return None; }
         let mut words = 0usize;
+        let mut pixel_words = 0u64;
         let mut out = Vec::with_capacity(params.len());
         for p in params {
             out.push(match p.ParameterType {
@@ -34,6 +37,9 @@ impl Layout {
                     let at = words;
                     words = words.checked_add(n)?;
                     if n == 0 || words > super::batch::ROOT_WORDS as usize { return None; }
+                    if matches!(p.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL | D3D12_SHADER_VISIBILITY_PIXEL) {
+                        for word in at..words { pixel_words |= 1u64 << word; }
+                    }
                     Param::Words { at, n }
                 }
                 D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => Param::Table,
@@ -45,7 +51,7 @@ impl Layout {
         }
         if words == 0 { return None; }
         let mask = if out.len() == 64 { u64::MAX } else { (1u64 << out.len()) - 1 };
-        Some(Self { params: out, words, mask })
+        Some(Self { params: out, words, mask, pixel_words })
     }
 }
 
@@ -84,7 +90,8 @@ impl Plans {
                 return None;
             }
             let single = crate::draw::host_signature(kind, super::min_stride(kind)?)?.clone();
-            Some(Arc::new(Plan { layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind }))
+            let pixel = p.stages.iter().any(|s| s.translated().host.stage == darner_shader::HwStage::Ps);
+            Some(Arc::new(Plan { layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind, pixel }))
         }).clone()
     }
 }
@@ -96,6 +103,7 @@ pub(crate) struct Plan {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     pub(crate) kind: u32,
+    pixel: bool,
 }
 
 impl Plan {
@@ -116,11 +124,12 @@ pub(crate) struct Snapshot {
     fixed: [u64; 64],
     seen: u64,
     valid: bool,
+    pixel_words_equal: bool,
 }
 
 impl Snapshot {
     pub(crate) fn new(plan: Arc<Plan>) -> Self {
-        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true }
+        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_words_equal: true }
     }
 
     pub(crate) fn compute(&self) -> bool { self.plan.kind == 2 }
@@ -148,6 +157,15 @@ impl Snapshot {
             && self.plan.pso.as_raw() == other.plan.pso.as_raw() && self.fixed == other.fixed
     }
 
+    /// Observe only after the existing boundary and fixed-binding checks pass.
+    /// Carry whole-group equality into the replacement (last) snapshot.
+    pub(crate) fn observe_join(&mut self, before: &Self) {
+        if census::on() && self.plan.kind == 10 {
+            self.pixel_words_equal = before.pixel_words_equal
+                && census::same_words(self.plan.layout.pixel_words, &before.words, &self.words);
+        }
+    }
+
     fn apply(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: held pipeline/root objects and list-owned resources/descriptors.
         unsafe {
@@ -166,6 +184,7 @@ impl Snapshot {
     }
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource) {
+        if self.plan.kind == 10 { census::recorded(run.records, self.plan.pixel, self.pixel_words_equal); }
         self.apply(list);
         let (signature, at) = if run.records == 1 {
             COUNTS[2].fetch_add(1, Relaxed);
@@ -216,6 +235,7 @@ pub(crate) static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(crate) fn resource_flush() { if on() { COUNTS[9].fetch_add(1, Relaxed); } }
 pub(crate) fn line(frames: f64) {
     if !on() { return; }
+    census::line(frames);
     let c = COUNTS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     tracing::info!("root indirect records per frame: {:.1} grouped executions for {:.1} records, {:.1} singles; {:.1} incomplete captures, {:.1} fixed-binding splits, {:.1} allocation fallbacks (DARNER_INDIRECT_ROOTS)",
         c[0], c[1], c[2], c[3], c[4], c[5]);
@@ -227,6 +247,27 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn pixel_census_mask_includes_all_visible_constants_and_skips_fixed_parameters() {
+        let words = |n, visibility| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: n,
+            } },
+            ShaderVisibility: visibility,
+        };
+        let fixed = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let layout = Layout::new(&[words(2, D3D12_SHADER_VISIBILITY_MESH), fixed,
+            words(3, D3D12_SHADER_VISIBILITY_PIXEL), words(1, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+        assert_eq!((layout.words, layout.pixel_words), (6, 0b11_1100));
+        assert_eq!(Layout::new(&[words(64, D3D12_SHADER_VISIBILITY_ALL)]).unwrap().pixel_words, u64::MAX);
+        assert!(Layout::new(&[words(1, D3D12_SHADER_VISIBILITY_MESH), words(64, D3D12_SHADER_VISIBILITY_PIXEL)]).is_none());
+    }
 
     #[test]
     #[ignore = "software-only own process: WARP, debug/error-abort; reads packed bytes before any indirect execution"]
