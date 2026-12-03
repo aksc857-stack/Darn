@@ -91,12 +91,13 @@ impl Plans {
             }
             let single = crate::draw::host_signature(kind, super::min_stride(kind)?)?.clone();
             let pixel = p.stages.iter().any(|s| s.translated().host.stage == darner_shader::HwStage::Ps);
-            Some(Arc::new(Plan { layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind, pixel, fusion: p.mesh_fusion.clone() }))
+            Some(Arc::new(Plan { identity:p.identity.clone(), layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind, pixel, fusion: p.mesh_fusion.clone() }))
         }).clone()
     }
 }
 
 pub(crate) struct Plan {
+    identity: Arc<()>,
     layout: Arc<Layout>,
     pub(crate) signature: ID3D12CommandSignature,
     single: ID3D12CommandSignature,
@@ -111,7 +112,7 @@ impl Plan {
     pub(crate) fn words(&self) -> u32 { self.layout.words as u32 }
     pub(crate) fn single(&self) -> &ID3D12CommandSignature { &self.single }
     pub(crate) fn matches(&self, p: &crate::pipeline::host::HostPipeline) -> bool {
-        self.root.as_raw() == p.root.as_raw() && self.pso.as_raw() == p.pso.as_raw()
+        Arc::ptr_eq(&self.identity,&p.identity) && self.root.as_raw() == p.root.as_raw() && self.pso.as_raw() == p.pso.as_raw()
     }
 }
 
@@ -122,6 +123,7 @@ pub(crate) struct Snapshot {
     pub(crate) plan: Arc<Plan>,
     pub(crate) other_rebinds: u64,
     pub(crate) ia_rebinds: u64,
+    pub(crate) pipeline_rebinds: u64,
     pub(crate) heaps: [usize;2],
     words: [u32; 64],
     fixed: [u64; 64],
@@ -133,7 +135,7 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn new(plan: Arc<Plan>) -> Self {
-        Self { plan, other_rebinds: 0, ia_rebinds: 0, heaps: [0;2], words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new(), fusion_job: None }
+        Self { plan, other_rebinds: 0, ia_rebinds: 0, pipeline_rebinds: 0, heaps: [0;2], words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new(), fusion_job: None }
     }
 
     pub(crate) fn compute(&self) -> bool { self.plan.kind == 2 }
@@ -159,7 +161,8 @@ impl Snapshot {
     }
 
     pub(crate) fn same_fixed(&self, other: &Self) -> bool {
-        self.plan.kind == other.plan.kind && self.plan.root.as_raw() == other.plan.root.as_raw()
+        Arc::ptr_eq(&self.plan.identity,&other.plan.identity)
+            && self.plan.kind == other.plan.kind && self.plan.root.as_raw() == other.plan.root.as_raw()
             && self.plan.pso.as_raw() == other.plan.pso.as_raw() && self.fixed == other.fixed
     }
 
@@ -304,7 +307,7 @@ pub(crate) unsafe fn set_native(list: &ID3D12GraphicsCommandList, compute: bool,
     }
 }
 
-pub(crate) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+pub(crate) static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 pub(crate) fn resource_flush() { if on() { COUNTS[9].fetch_add(1, Relaxed); } }
 pub(crate) fn line(frames: f64) {
     if !on() { return; }
@@ -317,6 +320,7 @@ pub(crate) fn line(frames: f64) {
         c[6], c[7], c[8], c[9]);
     tracing::info!(joins=c[10],"mesh root joins across unused input-assembler changes per frame");
     tracing::info!(splits=c[11],"mesh other-state splits with matching native pipeline and heap identities per frame (candidate observation only)");
+    tracing::info!(joins=c[12],"mesh root joins across aliases of the same host pipeline per frame");
 }
 
 #[cfg(test)]

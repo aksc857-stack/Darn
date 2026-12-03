@@ -728,6 +728,7 @@ pub(crate) struct State {
     view_rebinds: u64,
     table_rebinds: u64,
     ia_rebinds: u64,
+    pipeline_rebinds: u64,
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
@@ -2284,6 +2285,7 @@ impl State {
         self.view_rebinds = 0;
         self.table_rebinds = 0;
         self.ia_rebinds = 0;
+        self.pipeline_rebinds = 0;
         self.root_capture = None;
     }
 
@@ -2376,6 +2378,7 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        self.pipeline_rebinds+=u64::from(self.pipeline != pipeline as usize);
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
     }
@@ -2407,12 +2410,15 @@ impl State {
 
     /// Mesh pipelines have no IA input slots. Their shader inputs are captured
     /// in root rows/fixed bindings; changing an unused VB/IB must not split an
-    /// otherwise identical run. Ordinary draws retain the full IA boundary.
+    /// otherwise identical run. A title pipeline pointer is likewise not its
+    /// identity: root_indirect also requires the retained exact HostPipeline
+    /// token, native PSO/root and captured fixed bindings to match. Ordinary
+    /// draws retain both counters as before.
     /// December 2026 profiles found many undifferentiated other-state splits;
     /// the join counter measures whether this exception actually helps.
     fn root_other_rebinds(&self, mesh_without_ia: bool) -> u64 {
         let other=self.rebinds[OTHERS].wrapping_sub(self.view_rebinds).wrapping_sub(self.table_rebinds);
-        if mesh_without_ia {other.wrapping_sub(self.ia_rebinds)} else {other}
+        if mesh_without_ia {other.wrapping_sub(self.ia_rebinds).wrapping_sub(self.pipeline_rebinds)} else {other}
     }
 
     #[cfg(test)]
@@ -7858,11 +7864,13 @@ impl State {
         // bindings still have to match the captured snapshot below.
         let mesh_without_ia=kind==10 && p.mesh && p.slots==0;
         let others=self.root_other_rebinds(mesh_without_ia);
+        let pipeline_rebinds=self.pipeline_rebinds;
         let call = merge::Call { calls: list.title_calls(), rebinds: self.rebinds(), kind,
             pipeline: p.pso.as_raw() as usize, single: true, alone: false, clamped,
             epoch: list.epoch(), buffer: buffer.as_raw() as usize, at, step };
         let boundary = |run: &merge::Run, held: &merge::Held| {
-            held.roots.as_ref().is_some_and(|s| s.other_rebinds == others)
+            held.roots.as_ref().is_some_and(|s| s.other_rebinds == others
+                && (!mesh_without_ia || s.pipeline_rebinds==pipeline_rebinds || s.plan.matches(p)))
                 && run.calls == call.calls && run.kind == kind && run.pipeline == call.pipeline
                 && run.single && !run.alone && !clamped && run.settled && run.epoch == call.epoch
                 && run.buffer == call.buffer && run.step == step && run.next() == at
@@ -7904,6 +7912,7 @@ impl State {
         };
         capture.other_rebinds = others;
         capture.ia_rebinds = self.ia_rebinds;
+        capture.pipeline_rebinds = self.pipeline_rebinds;
         capture.heaps = self.heaps;
         let epoch = list.epoch();
         let mut run = list.indirect_run();
@@ -7915,6 +7924,9 @@ impl State {
             {
                 if mesh_without_ia && before.ia_rebinds!=capture.ia_rebinds {
                     roots::COUNTS[10].fetch_add(1,Ordering::Relaxed);
+                }
+                if mesh_without_ia && before.pipeline_rebinds!=capture.pipeline_rebinds {
+                    roots::COUNTS[12].fetch_add(1,Ordering::Relaxed);
                 }
                 capture.observe_join(before);
                 r.join(&call, epoch);
@@ -9391,27 +9403,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn mesh_root_boundaries_ignore_only_ia_and_reset_the_counter() {
+    fn mesh_root_counters_defer_pipeline_identity_and_reset_ia_tracking() {
         use super::{State,VertexView,IndexView};
         let mut state=State::default();
         state.set_pipeline(1usize as crate::object::This);
         let mesh=state.root_other_rebinds(true);
+        let ordinary=state.root_other_rebinds(false);
         state.set_vertex_buffers(0,&[VertexView {address:0x1000,size:256,stride:16}]);
         state.set_index_buffer(Some(&IndexView {address:0x2000,size:256,format:57}));
         assert_eq!(state.root_other_rebinds(true),mesh);
-        assert_eq!(state.root_other_rebinds(false),mesh+2);
+        assert_eq!(state.root_other_rebinds(false),ordinary+2);
         state.clear_vertex_buffers(0,1);
         state.set_index_buffer(None);
         assert_eq!(state.root_other_rebinds(true),mesh);
-        assert_eq!(state.root_other_rebinds(false),mesh+4);
+        assert_eq!(state.root_other_rebinds(false),ordinary+4);
         // The same values do not manufacture changes; tables/views still have
         // their existing independent snapshot validation rather than IA rules.
         state.set_index_buffer(None);state.clear_vertex_buffers(0,1);
         state.set_view(false,2,0x3000);state.set_table(false,3,0x4000);
         assert_eq!(state.root_other_rebinds(true),mesh);
-        assert_eq!(state.root_other_rebinds(false),mesh+4);
+        assert_eq!(state.root_other_rebinds(false),ordinary+4);
         state.set_pipeline(2usize as crate::object::This);
-        assert_eq!(state.root_other_rebinds(true),mesh+1);
+        assert_eq!(state.root_other_rebinds(true),mesh,"actual HostPipeline identity is checked by the capture boundary");
+        assert_eq!(state.root_other_rebinds(false),ordinary+5);
         state.reset(std::ptr::null());
         assert_eq!((state.root_other_rebinds(true),state.root_other_rebinds(false),state.ia_rebinds),(0,0,0));
     }

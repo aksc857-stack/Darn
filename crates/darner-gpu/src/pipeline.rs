@@ -564,6 +564,19 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// A second console object sharing the same Pending as prefetched title aliases.
+/// Test-only ownership fixture; no shader, driver or application state is changed.
+#[cfg(all(test,windows))]
+pub(crate) fn test_alias_of(this: This) -> This {
+    let first=pipeline(this);
+    let alias=Box::new(Pipeline {object:Object::new(&FUNCTIONS),packet:[0;8],
+        shaders:first.shaders.clone(),bound:std::sync::atomic::AtomicBool::new(false),
+        host:first.host.clone(),masked:OnceLock::new(),masked_noted:std::sync::atomic::AtomicBool::new(false),builder:first.builder,trace_creation:0});
+    let mut out=std::ptr::null();
+    assert_eq!(object::hand_out(PIPELINE,alias,&crate::object::IUNKNOWN,&PIPELINE_IIDS,&mut out),crate::object::S_OK);
+    out
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

@@ -78,7 +78,29 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
         assert_eq!(super::super::hand_out(vec![ms.clone(),ps],Some(Box::new(g)),None,&IUNKNOWN,&mut p),S_OK);
         wait_pipeline(p);assert_eq!(crate::pipeline::host_pipeline(p).unwrap().slots,0);p
     };
-    let pipelines=[make_pipeline(false),make_pipeline(true)];
+    let first=make_pipeline(false);
+    let pipelines=[first,crate::pipeline::test_alias_of(first),make_pipeline(true)];
+    assert_ne!(pipelines[0],pipelines[1]);
+    let original=crate::pipeline::host_pipeline(pipelines[0]).unwrap();
+    let alias=crate::pipeline::host_pipeline(pipelines[1]).unwrap();
+    assert!(std::ptr::eq(original,alias),"fixture must exercise real shared host ownership");
+    let original_plan=original.indirect_roots.get(original,10).unwrap();
+    // Even identical native PSO/root objects are not enough: a distinct host
+    // description has its own token and must retain the conservative boundary.
+    let param=D3D12_ROOT_PARAMETER1 {ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {ShaderRegister:0,RegisterSpace:0,Num32BitValues:4}},
+        ShaderVisibility:D3D12_SHADER_VISIBILITY_PIXEL};
+    let separate=HostPipeline {identity:Arc::new(()),indirect_roots:crate::indirect::roots::Plans::new(&[param]),mesh_fusion:None,
+        compute:false,mesh:true,pso:original.pso.clone(),root:original.root.clone(),stages:vec![],slots:0,inputs:vec![],
+        rects:false,name:"separate synthetic host description".into(),state:String::new()};
+    let weak=Arc::downgrade(&separate.identity);
+    let separate_plan=separate.indirect_roots.get(&separate,10).unwrap();
+    assert!(!original_plan.matches(&separate));
+    let a=crate::indirect::roots::Snapshot::new(original_plan.clone());
+    let b=crate::indirect::roots::Snapshot::new(separate_plan.clone());
+    assert!(!a.same_fixed(&b));
+    drop(b);drop(separate);assert!(weak.upgrade().is_some(),"held plan retains its non-recycled identity");
+    drop(separate_plan);assert!(weak.upgrade().is_none());
     let heaps=[view_heap(),view_heap()];
     let args=zero_buffer();let unused=[zero_buffer(),zero_buffer()];
     // SAFETY: owned title stand-in holds the single console mesh group count.
@@ -111,6 +133,7 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
     state.set_constants(false,2,&[0;4],0);
     assert!(state.execute_indirect(&list,(10,12,1),address(args),None));list.flush_indirect();
     let before=crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed);
+    let aliases_before=crate::indirect::roots::COUNTS[12].load(Ordering::Relaxed);
     for (i,colour) in [[0.25f32,0.,0.,0.],[0.,0.25,0.,0.],[0.,0.,0.25,0.]].into_iter().enumerate() {
         // SAFETY: repr(C) views have exactly these integer fields. The supplied
         // addresses name owned256-byte buffers even though this MS uses no IA.
@@ -120,17 +143,19 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
         )};
         if i==1 {state.clear_vertex_buffers(0,1);}else{state.set_vertex_buffers(0,&[vertex]);}
         state.set_index_buffer(Some(&index));
+        state.set_pipeline(pipelines[i%2]);
         state.set_constants(false,2,&colour.map(f32::to_bits),0);
         assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
     }
     assert_eq!(list.indirect_run().as_ref().unwrap().0.records,3,"unused IA changes split the actual controller");
     assert_eq!(crate::indirect::roots::COUNTS[10].load(Ordering::Relaxed)-before,2);
+    assert_eq!(crate::indirect::roots::COUNTS[12].load(Ordering::Relaxed)-aliases_before,2);
     list.flush_indirect();
     // SAFETY: no rebind; last colour and ordinary roots must have been restored.
     unsafe {list.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1)};
     state.set_constants(false,2,&[0;4],0);
     assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
-    state.set_pipeline(pipelines[1]);
+    state.set_pipeline(pipelines[2]);
     assert!(state.execute_indirect(&list,(10,12,1),address(args),None));
     assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"pipeline change must split");
     state.set_heaps(&[heaps[1]]);
@@ -162,7 +187,7 @@ void main(uint lane:SV_GroupIndex,out vertices Vertex v[3],out indices uint3 t[1
     }
     drop(state);drop(list);drop(copy);drop(native_rtv);
     for r in pipelines.into_iter().chain(heaps).chain([args,target]).chain(unused) {release(r);}
-    eprintln!("required mesh IA controller fixture passed: nine mesh groups, exact4x4pixels, real boundaries retained");
+    eprintln!("required mesh IA/alias controller fixture passed: nine mesh groups, exact4x4pixels, real boundaries and identity lifetime retained");
 }
 
 fn pipeline(name: &str, producer: bool) -> This {
@@ -474,6 +499,11 @@ fn grouped_graphics_restore_roots_for_following_native_draw() {
     assert!(state.execute_indirect(&list,(0,16,1),address(args),None));
     assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"ordinary graphics must retain IA boundaries");
     state.set_index_buffer(None);
+    let title_alias=crate::pipeline::test_alias_of(p);
+    state.set_pipeline(title_alias);
+    assert!(state.execute_indirect(&list,(0,16,1),address(args),None));
+    assert_eq!(list.indirect_run().as_ref().unwrap().0.records,1,"ordinary graphics must retain title pipeline boundaries");
+    state.set_pipeline(p);
     state.set_constants(false,2,&[0f32,0.,0.25,0.].map(f32::to_bits),0);
     // Switch to compute and back in the SAME list. Its clamp changes compute
     // state; the next graphics prepare must retain the correct graphics roots.
@@ -513,5 +543,5 @@ fn grouped_graphics_restore_roots_for_following_native_draw() {
         back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
     }
     drop(state);drop(list);drop(copy);drop(native_rtv);
-    for r in [p,target,heap,args,palette[0],palette[1],cp,ca,co,cf] {release(r);}
+    for r in [p,title_alias,target,heap,args,palette[0],palette[1],cp,ca,co,cf] {release(r);}
 }

@@ -452,6 +452,9 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    /// Shared by title aliases of this exact host pipeline. Plans retain the
+    /// token, so a later allocation cannot reuse its identity after release.
+    pub(crate) identity: Arc<()>,
     pub(crate) indirect_roots: crate::indirect::roots::Plans,
     pub(crate) mesh_fusion: Option<Arc<fusion::Pipeline>>,
     /// A compute pipeline (else graphics).
@@ -749,6 +752,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                identity: Arc::new(()),
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 compute: true,
                 mesh_fusion: None,
@@ -854,6 +858,7 @@ impl HostPipeline {
                 None=>(pso,root),
             };
             return Some(HostPipeline {
+                identity: Arc::new(()),
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 mesh_fusion,
                 compute: false,
@@ -983,6 +988,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            identity: Arc::new(()),
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
             mesh_fusion: None,
             compute: false,
