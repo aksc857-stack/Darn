@@ -6,7 +6,8 @@ else's pull request instead of opening another.
 
 **Using a coding agent?** It must follow [AGENTS.md](AGENTS.md). You're
 responsible for what it posts: read the change and the description before they
-go up.
+go up. Your agent drafts; you open the issue or pull request yourself, in the
+browser, through its form or template.
 
 ## Never post
 

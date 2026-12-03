@@ -10,6 +10,13 @@ body:
         
         For a new feature or an improvement.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Checked first
+      options:
+        - label: I searched the open and closed issues, and this isn't already reported. (If it is, I add to that issue instead.)
+          required: true
   - type: textarea
     id: what
     attributes:

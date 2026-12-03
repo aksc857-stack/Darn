@@ -29,7 +29,7 @@ in the title, like [pr-fix]. -->
   - Depends on: none
   <!-- Replace the indented item above with one item per prerequisite using
   "- Depends on #N (reason)". Keep this PR in draft while any prerequisite is
-  unmerged. Add the same PRs in CodeFloe's Dependencies panel if you can edit it. -->
+  unmerged. Add the same PRs in the pull request's Dependencies panel if you can edit it. -->
 
 <!-- Address review feedback in this PR. Open a new PR for follow-up work. -->
 

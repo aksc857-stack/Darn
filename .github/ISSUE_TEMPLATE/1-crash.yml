@@ -10,6 +10,15 @@ body:
         
         For a crash, a freeze, or a game that will not start.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Checked first
+      options:
+        - label: I searched the open and closed issues, and this isn't already reported. (If it is, I add to that issue instead.)
+          required: true
+        - label: It still happens on the [latest release](https://git.gtahub.st/TrustNo1/Darner/releases/latest) or a newer build.
+          required: true
   - type: textarea
     id: what
     attributes:
