@@ -1922,7 +1922,9 @@ fn a_frame_is_recorded_and_replayed() {
     };
     player.run(&kept).unwrap();
     check(&mut player, &plain, &expected, "unchanged again");
-    drop(player);
+    // (`Player::load` keeps a player for the process's life: this one is let go of here,
+    // before the next is loaded)
+    drop(std::mem::ManuallyDrop::into_inner(player));
     for buffers in [Buffers::Card, Buffers::Pc] {
         let o = Options {
             buffers,
