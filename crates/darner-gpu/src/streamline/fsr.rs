@@ -24,6 +24,7 @@ use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -768,6 +769,43 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     code
 }
 
+/// The interval between the last two presents the title made, in ms: the real
+/// cadence frame generation interpolates against. The title's own
+/// `frame_time_delta` (what `inputs.frame_ms` carries) is what it told its
+/// upscaler — here it reports ~18 ms while real presents are ~50 ms apart, so
+/// FSR 3 interpolated at the wrong rate and bright lights flickered.
+static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The measured present-to-present interval in ms, or None on the very first
+/// present. Clamped to [4, 200] ms so a stall or the first frame cannot poison
+/// `frameTimeDelta`.
+fn measured_frame_ms() -> Option<f32> {
+    let now = Instant::now();
+    let mut g = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+    let prev: Option<Instant> = g.take();
+    *g = Some(now);
+    let ms = prev.map(|t| now.duration_since(t).as_secs_f32() * 1000.0);
+    ms.filter(|m| (4.0..=200.0).contains(m))
+}
+
+/// `DARNER_FRAMEGEN_FRAME_MS=<ms>`: force the frame time delta FSR 3 sees
+/// (milliseconds), in place of both the title's and the measured interval.
+fn asked_frame_ms() -> Option<f32> {
+    static ASKED: OnceLock<Option<f32>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = match std::env::var("DARNER_FRAMEGEN_FRAME_MS").ok() {
+            Some(v) => v,
+            None => return None,
+        };
+        let m = match v.trim().parse::<f32>() {
+            Ok(m) if m.is_finite() && m > 0.0 => m,
+            _ => return None,
+        };
+        tracing::info!(frame_ms = m, "frame generation frame time delta forced (DARNER_FRAMEGEN_FRAME_MS)");
+        Some(m)
+    })
+}
+
 /// Into `host_list` (the last list before our Present, on the same queue): with a
 /// fresh upscaling, the frame's prepare dispatch from its depth and motion
 /// vectors, and the frame's configuration (frame generation on or off), for
@@ -845,6 +883,9 @@ pub(crate) fn before_present(
         once!(info, "FSR 3 frame generation: held off for a movie plane letterbox");
     }
     let wanted = super::framegen_wanted() != 0 && !video && !crate::frame::pause_idle_active();
+    // Measure the real present-to-present interval on every present, whether
+    // generation is held off or not.
+    let _ = measured_frame_ms();
     // Take the newest inputs even while held off: leaving them queued would
     // let the first present after the movie generate from stale movie frames.
     let mut fresh = super::fresh_inputs().filter(|inputs| wanted && (line || inputs.snapshot.is_some()));
@@ -930,6 +971,19 @@ pub(crate) fn before_present(
         // SAFETY: live textures.
         let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
         live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
+        // Frame time delta: forced override, then the measured real present
+        // interval, then the title's upscale `frame_time_delta` as a last
+        // resort. Interpolating at the title's cadence when real frames come
+        // much slower (here ~18 ms reported vs ~50 ms real) is what made bright
+        // lights flicker.
+        let forced = asked_frame_ms();
+        let measured = measured_frame_ms();
+        let frame_ms = forced.or(measured).unwrap_or(inputs.frame_ms);
+        let title_ms = inputs.frame_ms;
+        // Reset interpolation history when the real cadence disagrees with the
+        // title's by a lot: otherwise stale bright frames are blended in.
+        let cadence_jump = frame_ms > 0.0 && title_ms > 0.0
+            && (frame_ms / title_ms).max(title_ms / frame_ms) > 2.0;
         let mut prepare = PrepareV2 {
             header: Header::new(DISPATCH_PREPARE_V2),
             frame_id,
@@ -938,8 +992,8 @@ pub(crate) fn before_present(
             render_size: camera.render.into(),
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
-            frame_time_delta: inputs.frame_ms,
-            reset: camera.reset || (live.ml.is_some() && live.reset_history),
+            frame_time_delta: frame_ms,
+            reset: camera.reset || (live.ml.is_some() && live.reset_history) || cadence_jump,
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -972,7 +1026,9 @@ pub(crate) fn before_present(
                 fov = camera.fov_y,
                 jitter = ?camera.jitter,
                 mvec_scale = ?camera.motion_scale,
-                frame_ms = inputs.frame_ms,
+                frame_ms = frame_ms,
+                title_frame_ms = title_ms,
+                measured = measured.is_some(),
                 "FSR 3 frame generation: first frame prepared from depth and motion vectors"
             );
         } else {
