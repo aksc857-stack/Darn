@@ -1039,7 +1039,7 @@ pub(super) fn is_paired() -> bool {
 /// program's barriers are reached as on the console. Unlike the wave-wide form (a console
 /// wave as two host waves kept together with group barriers), no barrier is added inside the
 /// program: on an Arc A770 the light clustering's barriers cost about 125 ms a frame
-/// (`docs/arc-a770.md`, "Frame time").
+/// (VIctory-NVIDIA's `docs/arc-a770.md`, "Frame time").
 pub(super) fn with_paired_lanes<R>(f: impl FnOnce() -> R) -> R {
     let was = PAIRED.replace(true);
     let r = f();
@@ -7387,7 +7387,7 @@ impl<'a> Lower<'a> {
     /// with what both lanes hold ([`Self::paired_cross`]). An LDS access that follows another
     /// gets a fence first unless both read: what one lane wrote (or still read) must not move
     /// past another lane's access the console made after it (Intel's compiler does move them
-    /// without one: the interior checkerboard, `docs/arc-a770.md`).
+    /// without one: the interior checkerboard, VIctory-NVIDIA's `docs/arc-a770.md`).
     fn paired_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let name = inst.name();
