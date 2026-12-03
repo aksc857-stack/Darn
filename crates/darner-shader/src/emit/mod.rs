@@ -1551,7 +1551,7 @@ const INTEL_PAIRED: [[u8; 16]; 1] = [
 /// ([`INTEL_PAIRED`]; `DARNER_INTEL_PAIRS=0`: none of them). Timed in replays of the prison
 /// cell on an A770 (2026-12-02: `--compare --replicas 4`, eight loops, each form prepared four
 /// times and run in turn, the loops pooled), the loops' pictures the same as the plain forms'
-/// (docs/arc-perf-frame.md). Not the whole of
+/// (VIctory-NVIDIA's docs/arc-perf-frame.md). Not the whole of
 /// `DARNER_WAVE_PAIRS=1`: Whiplash-NVIDIA found `sr_tracing:CS_Tiling_Generate_Opaque` drawing
 /// dark slabs in the form, so a program goes in this list only once timed and looked at.
 fn intel_paired(digest: &[u8; 16]) -> bool {
