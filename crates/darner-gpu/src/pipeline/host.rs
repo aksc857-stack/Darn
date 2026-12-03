@@ -18,6 +18,9 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[path = "mesh_fusion.rs"]
+pub(crate) mod fusion;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -450,6 +453,7 @@ impl Stage {
 
 pub(crate) struct HostPipeline {
     pub(crate) indirect_roots: crate::indirect::roots::Plans,
+    pub(crate) mesh_fusion: Option<Arc<fusion::Pipeline>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -747,6 +751,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 compute: true,
+                mesh_fusion: None,
                 mesh: false,
                 pso,
                 root,
@@ -843,8 +848,10 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let mesh_fusion = fusion::build(&params, &samplers, &bound, g, depth_bounds);
             return Some(HostPipeline {
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
+                mesh_fusion,
                 compute: false,
                 mesh: true,
                 pso,
@@ -973,6 +980,7 @@ impl HostPipeline {
         );
         Some(HostPipeline {
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
+            mesh_fusion: None,
             compute: false,
             mesh: false,
             pso,

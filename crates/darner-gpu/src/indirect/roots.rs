@@ -91,7 +91,7 @@ impl Plans {
             }
             let single = crate::draw::host_signature(kind, super::min_stride(kind)?)?.clone();
             let pixel = p.stages.iter().any(|s| s.translated().host.stage == darner_shader::HwStage::Ps);
-            Some(Arc::new(Plan { layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind, pixel }))
+            Some(Arc::new(Plan { layout, signature: signature?, single, root: p.root.clone(), pso: p.pso.clone(), kind, pixel, fusion: p.mesh_fusion.clone() }))
         }).clone()
     }
 }
@@ -104,6 +104,7 @@ pub(crate) struct Plan {
     pso: ID3D12PipelineState,
     pub(crate) kind: u32,
     pixel: bool,
+    fusion: Option<Arc<crate::pipeline::host::fusion::Pipeline>>,
 }
 
 impl Plan {
@@ -125,11 +126,12 @@ pub(crate) struct Snapshot {
     seen: u64,
     valid: bool,
     pixel_sequence: census::Sequence,
+    fusion_job: Option<super::fusion::Ticket>,
 }
 
 impl Snapshot {
     pub(crate) fn new(plan: Arc<Plan>) -> Self {
-        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new() }
+        Self { plan, other_rebinds: 0, words: [0; 64], fixed: [0; 64], seen: 0, valid: true, pixel_sequence: census::Sequence::new(), fusion_job: None }
     }
 
     pub(crate) fn compute(&self) -> bool { self.plan.kind == 2 }
@@ -148,8 +150,10 @@ impl Snapshot {
     }
 
     pub(crate) fn complete(&self) -> bool { self.valid && self.seen == self.plan.layout.mask }
-    pub(crate) fn fill(&self, job: super::batch::RootJob) -> bool {
-        self.complete() && job.fill(&self.words[..self.plan.layout.words])
+    pub(crate) fn fill(&mut self, job: super::batch::RootJob) -> bool {
+        if !self.complete() || !job.fill(&self.words[..self.plan.layout.words]) { return false; }
+        self.fusion_job = job.fusion;
+        true
     }
 
     pub(crate) fn same_fixed(&self, other: &Self) -> bool {
@@ -184,8 +188,14 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource) {
+    pub(crate) fn record(&self, owner: &crate::host::HostList, run: &super::merge::Run, buffer: &ID3D12Resource) {
+        // Root-bearing signatures belong to the pipeline's Plan, not the
+        // process-wide cache of plain signatures. Retain one even if the title
+        // releases its pipeline and this final held snapshot before submission.
+        if run.records > 1 { owner.keep_command_signature(&self.plan.signature); }
+        let list = &owner.list;
         if self.plan.kind == 10 { census::recorded(run.records, self.plan.pixel, self.pixel_sequence); }
+        if self.record_fused(list, run, buffer) { return; }
         self.apply(list);
         let (signature, at) = if run.records == 1 {
             COUNTS[2].fetch_add(1, Relaxed);
@@ -207,6 +217,35 @@ impl Snapshot {
                 unsafe { set_native(list, self.compute(), i as u32, &Arg::Words(&self.words[at..at + n])) };
             }
         }
+    }
+
+    fn record_fused(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource) -> bool {
+        let Some(fused) = &self.plan.fusion else { return false; };
+        let Some(prefix) = self.fusion_job.as_ref().and_then(|job|job.publish(run,self.plan.words())) else { return false; };
+        // SAFETY: the same held-run boundaries protect every original binding.
+        // Prefix counts choose either one bounded fused dispatch or ALL original
+        // records. Both outputs and root rows are list-owned and shader-readable.
+        unsafe {
+            list.SetPipelineState(&fused.pso);list.SetGraphicsRootSignature(&fused.root);
+            for (i,param) in self.plan.layout.params.iter().enumerate() {
+                let arg=match *param {
+                    Param::Words {at,..}=>Arg::Words(&self.words[at..at+1]),
+                    Param::Table=>Arg::Table(self.fixed[i]),Param::Cbv=>Arg::Cbv(self.fixed[i]),
+                    Param::Srv=>Arg::Srv(self.fixed[i]),Param::Uav=>Arg::Uav(self.fixed[i]),
+                };
+                set_native(list,false,i as u32,&arg);
+            }
+            list.SetGraphicsRootShaderResourceView(fused.rows,buffer.GetGPUVirtualAddress()+run.at);
+            list.SetGraphicsRootShaderResourceView(fused.prefix,prefix.buffer.GetGPUVirtualAddress()+prefix.at);
+            list.ExecuteIndirect(&self.plan.single,1,&prefix.buffer,prefix.at,&prefix.buffer,prefix.at+12);
+            self.apply(list);
+            list.ExecuteIndirect(&self.plan.signature,run.records,buffer,run.at,&prefix.buffer,prefix.at+16);
+        }
+        // Even a zero-count ExecuteIndirect invalidates signature-written root
+        // constants. Restore the COMPLETE ordinary state, matching State's cache.
+        self.apply(list);
+        super::fusion::recorded(run.records);
+        true
     }
 }
 
@@ -237,6 +276,7 @@ pub(crate) fn resource_flush() { if on() { COUNTS[9].fetch_add(1, Relaxed); } }
 pub(crate) fn line(frames: f64) {
     if !on() { return; }
     census::line(frames);
+    super::fusion::line(frames);
     let c = COUNTS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     tracing::info!("root indirect records per frame: {:.1} grouped executions for {:.1} records, {:.1} singles; {:.1} incomplete captures, {:.1} fixed-binding splits, {:.1} allocation fallbacks (DARNER_INDIRECT_ROOTS)",
         c[0], c[1], c[2], c[3], c[4], c[5]);

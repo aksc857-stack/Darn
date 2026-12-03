@@ -214,9 +214,10 @@ pub(crate) struct Held {
 
 impl Held {
     /// Records the execution of `run`.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+    pub(crate) fn record(&self, owner: &crate::host::HostList, run: &Run) {
+        let list = &owner.list;
         let _marker = crate::host::markers::begin_label(list, self.marker.as_ref());
-        if let Some(roots) = &self.roots { return roots.record(list, run, &self.buffer); }
+        if let Some(roots) = &self.roots { return roots.record(owner, run, &self.buffer); }
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature

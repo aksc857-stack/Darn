@@ -5648,6 +5648,8 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Prefix tables read by fused mesh draws; returned to COMMON at close.
+    fusion_prefixes: Vec<ID3D12Resource>,
     /// What of ours the list's commands use and that may be used again only
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
@@ -8776,6 +8778,7 @@ mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod uav_pool;
+mod fusion;
 mod upq;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
@@ -13387,7 +13390,7 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
-            held.record(&self.list, run);
+            held.record(self, run);
         }
     }
 
@@ -14313,17 +14316,7 @@ impl HostList {
         // Every binding, the list's first of this pipeline or not: a pass
         // that goes back to a pipeline it bound before is timed as that one.
         self.meter_pipeline(name);
-        {
-            let mut deferred = self.deferred();
-            if !deferred.bound.insert(pso.as_raw() as usize) {
-                return;
-            }
-            deferred.kept.push(pso.clone().into());
-            if deferred.bound.insert(root.as_raw() as usize) {
-                deferred.kept.push(root.clone().into());
-            }
-        }
-        self.used_pipeline(name);
+        if self.keep_pipeline(pso, root) { self.used_pipeline(name); }
     }
 
     #[cfg(test)]
@@ -14902,7 +14895,7 @@ impl HostList {
         args.1 = next;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if at == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        let state = if at == 0 { D3D12_RESOURCE_STATE_COMMON } else { crate::indirect::fusion::arguments_state() };
         let batch = args.0[buffer].clone();
         // The batch's arguments are written into it: a use, for the card
         // ledger's list of the largest (it is kept from recording to recording,
@@ -14931,6 +14924,7 @@ impl HostList {
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
+        self.fusion_prefixes_common();
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(uav_pool::BATCH_ARGS_BYTES as u32) as usize;
         if close_lean() >= 2 {
@@ -14938,7 +14932,7 @@ impl HostList {
         }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+            .map(|b| transition(b, crate::indirect::fusion::arguments_state(), D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in

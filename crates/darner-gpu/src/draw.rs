@@ -3238,6 +3238,7 @@ impl State {
             }
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+            if let Some(fused) = &p.mesh_fusion { list.keep_pipeline(&fused.pso, &fused.root); }
         }
         // The card meter's count of the pipeline's draws and dispatches
         // (`DARNER_CARD_METER_PIPELINES=1`).
@@ -7871,7 +7872,7 @@ impl State {
         };
         let captured = self.root_capture.take();
         if !ran { list.flush_indirect(); return Some(Err(())); }
-        let Some(mut capture) = captured.filter(|s| s.fill(job)) else {
+        let Some(mut capture) = captured.and_then(|mut s| s.fill(job).then_some(s)) else {
             roots::COUNTS[3].fetch_add(1, Ordering::Relaxed);
             list.flush_indirect();
             self.host_pipeline = 0;
@@ -8067,7 +8068,7 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let root_job = batch.as_ref().and_then(|b| b.4);
+        let root_job = batch.as_ref().and_then(|b| b.4.clone());
         let (bounded, mut at, step, clamped) = match batch.map(|(b, a, s, c, _)| (b, a, s, c)).or(hit) {
             Some(hit) => hit,
             None => {

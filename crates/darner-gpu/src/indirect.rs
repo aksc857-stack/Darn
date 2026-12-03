@@ -47,7 +47,6 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 pub(crate) mod roots;
-#[cfg(test)]
 pub(crate) mod fusion;
 
 const SOURCE: &str = r#"
@@ -663,7 +662,9 @@ pub(crate) fn open_batch(
     crate::cardmeter::end(&list.list, timed);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { if roots { batch::Table::new_roots(at, base, ids) } else { batch::Table::new(at, base, ids) } }, dst))
+    let mut table = unsafe { if roots { batch::Table::new_roots(at, base, ids) } else { batch::Table::new(at, base, ids) } };
+    if roots { table.fusion = fusion::open(list, &dst, base); }
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the

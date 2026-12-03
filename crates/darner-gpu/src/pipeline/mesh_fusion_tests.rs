@@ -109,16 +109,87 @@ fn fusion_prefix_and_fallback_counts_are_gpu_produced_without_losing_records() {
     eprintln!("required fusion packing fixture executed on software; eight cases, no mesh dispatch");
 }
 
+#[test]
+#[ignore = "software-only own process: WARP/debug/error-abort, MESH_FUSION=1/INDIRECT_ROOTS=1; clamp/prefix bytes only, no mesh execution"]
+fn batched_prefixes_preserve_boundaries_fallback_and_repeat_submission_states() {
+    use crate::indirect::{batch,merge::Run};
+    assert!(crate::switch::on("DARNER_D3D12_WARP"));assert!(fusion::on());
+    let host=host().unwrap();assert!(host.adapter_name().unwrap().1);
+    let _:ID3D12InfoQueue=host.device.cast().unwrap();
+    let (source,mapped)=host.shared_buffer_own(4096).unwrap();
+    let mut counts=[1u32;128];
+    counts[..7].copy_from_slice(&[2,0,3,65535,1,0,0]);
+    counts[124..].copy_from_slice(&[1,2,3,4]);
+    // SAFETY: all128 synthetic argument records fit the owned mapping. Only X
+    // is supplied for mesh, matching the real clamp's console input contract.
+    unsafe {
+        std::ptr::write_bytes(mapped,0,4096);
+        for (i,&x) in counts.iter().enumerate() {mapped.add(i*16).cast::<u32>().write(x);}
+    }
+    let list=host.new_list().unwrap();list.keep(&source);
+    let (mut table,scratch)=crate::indirect::open_batch(&list,(1,&source),&[],true,true).unwrap();
+    let mut jobs=Vec::new();
+    for i in 0..128u32 {
+        let (at,job)=table.reserve_roots(1,u64::from(i)*16,10,9).unwrap();
+        assert!(job.fill(&[i;9]));jobs.push((at,job));
+    }
+    let run=|first:usize,n:u32|Run {kind:10,pipeline:1,single:true,alone:false,
+        buffer:scratch.as_raw() as usize,at:jobs[first].0,step:batch::ROOT_SLOT,records:n,
+        calls:0,rebinds:[0;2],epoch:0,settled:true};
+    let mut prefixes=Vec::new();
+    for (first,n) in [(0,3),(3,2),(5,2),(124,4)] {
+        let ticket=jobs[first+n as usize-1].1.fusion.as_ref().unwrap();
+        prefixes.push(ticket.publish(&run(first,n),9).unwrap());
+    }
+    let ticket=jobs[10].1.fusion.as_ref().unwrap();
+    assert!(ticket.publish(&run(0,3),9).is_none(),"wrong final job cannot publish a run");
+    assert!(ticket.publish(&Run {buffer:0,..run(9,2)},9).is_none());
+    assert!(ticket.publish(&Run {step:32,..run(9,2)},9).is_none());
+    assert!(ticket.publish(&Run {at:u64::MAX-3,..run(9,2)},9).is_none());
+    assert!(ticket.publish(&run(9,2),65).is_none());
+    let bytes=u64::from(fusion::BYTES)*prefixes.len() as u64;
+    let back=host.read_back_buffer(bytes).unwrap();
+    // SAFETY: all published headers share one owned output, copied while the
+    // list still retains it. Restore its read state for close's COMMON barrier.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&prefixes[0].buffer,fusion::prefix_state(),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        for (i,prefix) in prefixes.iter().enumerate() {
+            assert_eq!(prefix.buffer.as_raw(),prefixes[0].buffer.as_raw());
+            list.list.CopyBufferRegion(&back,i as u64*u64::from(fusion::BYTES),&prefix.buffer,prefix.at,u64::from(fusion::BYTES));
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(&prefixes[0].buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,fusion::prefix_state())]);
+    }
+    list.close();assert_eq!(host.log_messages(),None);
+    for _ in 0..2 {
+        host.execute(&[&list]);assert_eq!(host.log_messages(),None);
+        let words=read_words(&back,bytes as usize);
+        for (i,expected) in [[5,1,1,1,0,3],[0,1,1,0,2,2],[0,1,1,0,0,2],[10,1,1,1,0,4]].iter().enumerate() {
+            let at=i*fusion::BYTES as usize/4;assert_eq!(&words[at..at+6],expected);
+        }
+        assert_eq!(&words[16..19],&[2,2,5]);
+        let last=3*fusion::BYTES as usize/4+16;assert_eq!(&words[last..last+4],&[1,3,6,10]);
+    }
+    eprintln!("required batched fusion fixture passed on software:128 rows, four runs, capacity fallback, two submissions, no mesh work");
+}
+
 const COMMON: &str = r#"
+#ifndef FUSION_BASE
+#define FUSION_BASE 0
+#endif
 cbuffer Control : register(b0) { uint sourceRow; uint rowCount; };
 cbuffer Words : register(b1) { uint4 meshWords; uint4 pixelWords; uint paletteIndex; };
+#if FUSED && CONTROLLER
+ByteAddressBuffer rows : register(t248,space1);
+ByteAddressBuffer prefix : register(t249,space1);
+#else
 ByteAddressBuffer rows : register(t0);
 ByteAddressBuffer prefix : register(t1);
+#endif
 struct Vertex { float4 p : SV_Position; };
 struct Primitive { nointerpolation uint row : DARNER_ROW; nointerpolation uint group : DARNER_GROUP; };
 uint word(uint row, uint n) {
 #if FUSED
-    return rows.Load(row * 288 + n * 4);
+    return rows.Load(row * 288 + (n + FUSION_BASE) * 4);
 #else
     return n < 4 ? meshWords[n] : n < 8 ? pixelWords[n-4] : paletteIndex;
 #endif
@@ -133,7 +204,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     uint row = sourceRow;
     uint originalGroup = group.x;
 #if FUSED
-    uint lo=0, hi=rowCount;
+    uint lo=0, hi=prefix.Load(20);
     // Upper bound skips empty rows, including leading and trailing empty rows.
     [unroll] for (uint step=0;step<8;++step) {
         if (lo<hi) {
@@ -174,8 +245,9 @@ float4 main(Vertex v, Primitive p) : SV_Target {
 }
 "#;
 
-fn shader_pair(fused: bool) -> (Vec<u8>,Vec<u8>) {
-    let header=format!("#define FUSED {}\n{COMMON}\n",u8::from(fused));
+fn shader_pair_for(fused: bool, controller: bool) -> (Vec<u8>,Vec<u8>) {
+    let header=format!("#define FUSED {}\n#define CONTROLLER {}\n#define FUSION_BASE {}\n{COMMON}\n",
+        u8::from(fused),u8::from(controller),if controller {2}else{0});
     (compile("fusion-ms",&(header.clone()+MESH),"ms_6_6"),
      compile("fusion-ps",&(header+PIXEL),"ps_6_6"))
 }
@@ -183,14 +255,18 @@ fn shader_pair(fused: bool) -> (Vec<u8>,Vec<u8>) {
 #[test]
 #[ignore = "CPU-only own process with DXC and validator; no device acquisition"]
 fn both_mesh_transport_variants_validate_without_a_device() {
-    for fused in [false,true] {
-        let (ms,ps)=shader_pair(fused);
+    for (fused,controller) in [(false,false),(true,false),(false,true),(true,true)] {
+        let (ms,ps)=shader_pair_for(fused,controller);
         assert!(!ms.is_empty() && !ps.is_empty());
     }
-    eprintln!("four mesh/pixel transport modules compiled and validated, no device acquired");
+    eprintln!("eight mesh/pixel transport modules compiled and validated, no device acquired");
 }
 
 fn fixture_root(host: &crate::host::Host) -> ID3D12RootSignature {
+    root_signature(&host.device,&fixture_params(),&[],false).unwrap().0
+}
+
+fn fixture_params() -> Vec<D3D12_ROOT_PARAMETER1> {
     let constants=|register,n| D3D12_ROOT_PARAMETER1 {
         ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {ShaderRegister:register,RegisterSpace:0,Num32BitValues:n}},
@@ -202,12 +278,23 @@ fn fixture_root(host: &crate::host::Host) -> ID3D12RootSignature {
             ShaderRegister:register,RegisterSpace:0,Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE}},
         ShaderVisibility:if register==1 {D3D12_SHADER_VISIBILITY_MESH}else{D3D12_SHADER_VISIBILITY_ALL},
     };
-    root_signature(&host.device,&[constants(0,2),constants(1,9),srv(0),srv(1)],&[],false).unwrap().0
+    vec![constants(0,2),constants(1,9),srv(0),srv(1)]
 }
 
 #[test]
 #[ignore = "tiny hardware-only own process: MESH_FUSION_HARDWARE_TEST=1, debug/error-abort; two 16x16 targets, 12 mesh groups each"]
 fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
+    hardware_compare(false);
+}
+
+#[test]
+#[ignore = "tiny hardware-only own process: MESH_FUSION_HARDWARE_TEST=1, MESH_FUSION=1/INDIRECT_ROOTS=1, debug;26 mesh groups,16x16 targets"]
+fn held_fused_run_preserves_pixels_and_restores_roots_for_a_following_draw() {
+    assert!(fusion::on());
+    hardware_compare(true);
+}
+
+fn hardware_compare(controller: bool) {
     use windows::Win32::Foundation::RECT;
     assert!(crate::asked_for!("DARNER_MESH_FUSION_HARDWARE_TEST"));
     assert!(!crate::switch::on("DARNER_D3D12_WARP"));
@@ -216,9 +303,11 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
     assert!(!software && name.contains("RTX 4080"),"fixture restricted to the profiled adapter: {name}");
     assert!(host.mesh_shaders(),"mesh shader support required");
     let _: ID3D12InfoQueue=host.device.cast().expect("debug validation required");
-    let (ordinary_ms,ordinary_ps)=shader_pair(false);
-    let (fused_ms,fused_ps)=shader_pair(true);
+    let (ordinary_ms,ordinary_ps)=shader_pair_for(false,controller);
+    let (fused_ms,fused_ps)=shader_pair_for(true,controller);
     let root=fixture_root(host);
+    let parameters=controller.then(||super::fusion::parameters(&fixture_params()).unwrap());
+    let fused_root=parameters.as_ref().map_or_else(||root.clone(),|p|root_signature(&host.device,&p.native,&[],false).unwrap().0);
     let mut g=GraphicsState::default();
     g.targets.NumRenderTargets=1;g.targets.RTFormats[0]=DXGI_FORMAT_R32G32B32A32_FLOAT;
     g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
@@ -229,13 +318,16 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
     let ordinary_name=format!("synthetic-fusion-ordinary-{}-{}",blake3::hash(&ordinary_ms),blake3::hash(&ordinary_ps));
     let fused_name=format!("synthetic-fusion-fused-{}-{}",blake3::hash(&fused_ms),blake3::hash(&fused_ps));
     let ordinary=mesh_pipeline(&host.device,&root,code(&ordinary_ms),code(&ordinary_ps),&g,false,&ordinary_name).unwrap();
-    let fused=mesh_pipeline(&host.device,&root,code(&fused_ms),code(&fused_ps),&g,false,&fused_name).unwrap();
+    let fused=mesh_pipeline(&host.device,&fused_root,code(&fused_ms),code(&fused_ps),&g,false,&fused_name).unwrap();
     // Leading, interior and trailing empty rows; repeated roots and alternating
     // descriptors; varying original GroupID and noncommutative blending.
     let groups=[0u32,3,0,2,1,0,4,2,0];
     assert_eq!(groups.iter().sum::<u32>(),12);
     let len=groups.len()*crate::indirect::batch::ROOT_SLOT as usize;
-    let (rows,mapped)=host.upload_buffer(len as u64).unwrap();
+    // The real clamp places a UAV barrier on its argument producer. Its source
+    // therefore needs the same UAV capability as real GPU-written arguments;
+    // an UPLOAD-only stand-in would make that pre-existing barrier invalid.
+    let (rows,mapped)=if controller {host.shared_buffer_own(len as u64)}else{host.upload_buffer(len as u64)}.unwrap();
     let mut constants=Vec::<[u32;9]>::new();
     for i in 0..groups.len() {
         let mut c=[0u32;9];
@@ -303,19 +395,51 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
         }
     }
     let list=host.new_list().unwrap();
+    let held=parameters.as_ref().map(|params| {
+        use crate::indirect::{batch,merge::Run,roots::{Arg,Plans,Snapshot}};
+        let kept=list.kept_len();
+        assert!(list.keep_pipeline(&fused,&fused_root));
+        assert_eq!(list.kept_len(),kept+2);
+        assert!(!list.keep_pipeline(&fused,&fused_root));
+        assert_eq!(list.kept_len(),kept+2,"alternate ownership must be deduplicated");
+        let pipeline=HostPipeline {indirect_roots:Plans::new(&fixture_params()),
+            mesh_fusion:Some(Arc::new(super::fusion::Pipeline {root:fused_root.clone(),pso:fused.clone(),rows:params.rows,prefix:params.prefix})),
+            compute:false,mesh:true,pso:ordinary.clone(),root:root.clone(),stages:vec![],slots:0,inputs:vec![],rects:false,name:"synthetic held fusion".into(),state:String::new()};
+        let plan=pipeline.indirect_roots.get(&pipeline,10).unwrap();
+        assert_eq!(plan.words(),11);
+        list.keep(&rows);
+        let (mut table,scratch)=crate::indirect::open_batch(&list,(1,&rows),&[],true,true).unwrap();
+        // SAFETY: the upload buffer remains alive through this recording.
+        let address=unsafe {rows.GetGPUVirtualAddress()};
+        let mut last=None;let mut ticket=None;let mut first=None;
+        for (row,c) in constants.iter().enumerate() {
+            let (at,job)=table.reserve_roots(1,row as u64*u64::from(batch::ROOT_SLOT)+36,10,11).unwrap();
+            first.get_or_insert(at);ticket=job.fusion.clone();
+            let mut snapshot=Snapshot::new(plan.clone());
+            snapshot.set(0,&Arg::Words(&[row as u32,groups.len() as u32]));
+            snapshot.set(1,&Arg::Words(c));snapshot.set(2,&Arg::Srv(address));snapshot.set(3,&Arg::Srv(address));
+            assert!(snapshot.fill(job));last=Some(snapshot);
+        }
+        let run=Run {kind:10,pipeline:ordinary.as_raw() as usize,single:true,alone:false,buffer:scratch.as_raw() as usize,
+            at:first.unwrap(),step:batch::ROOT_SLOT,records:groups.len() as u32,calls:0,rebinds:[0;2],epoch:0,settled:true};
+        (last.unwrap(),run,scratch,ticket.unwrap())
+    });
+    let before=fusion::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed);
     let list6: ID3D12GraphicsCommandList6=list.list.cast().unwrap();
     let signature: ID3D12CommandSignature;
     // SAFETY: the compute helper has checked bounds, all graphics resources and
-    // descriptors stay alive, and only 24 mesh workgroups are executed in total.
+    // descriptors stay alive, and at most26 mesh workgroups execute in total.
     unsafe {
-        list.list.ResourceBarrier(&[crate::host::transition(&packed,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-        list.list.SetPipelineState(&pack_pso);list.list.SetComputeRootSignature(&pack_root);
-        list.list.SetComputeRoot32BitConstants(0,4,[0,crate::indirect::batch::ROOT_SLOT,9,groups.len() as u32].as_ptr().cast(),0);
-        list.list.SetComputeRootShaderResourceView(1,rows.GetGPUVirtualAddress());
-        list.list.SetComputeRootUnorderedAccessView(2,packed.GetGPUVirtualAddress());
-        list.list.Dispatch(1,1,1);
         let readable=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        list.list.ResourceBarrier(&[crate::host::transition(&packed,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,readable)]);
+        if !controller {
+            list.list.ResourceBarrier(&[crate::host::transition(&packed,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetPipelineState(&pack_pso);list.list.SetComputeRootSignature(&pack_root);
+            list.list.SetComputeRoot32BitConstants(0,4,[0,crate::indirect::batch::ROOT_SLOT,9,groups.len() as u32].as_ptr().cast(),0);
+            list.list.SetComputeRootShaderResourceView(1,rows.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(2,packed.GetGPUVirtualAddress());
+            list.list.Dispatch(1,1,1);
+            list.list.ResourceBarrier(&[crate::host::transition(&packed,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,readable)]);
+        }
         let arg=D3D12_INDIRECT_ARGUMENT_DESC {Type:D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,..Default::default()};
         let mut made=None;
         host.device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {ByteStride:12,NumArgumentDescs:1,pArgumentDescs:&arg,NodeMask:0},None,&mut made).unwrap();
@@ -323,7 +447,7 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
         list.list.SetDescriptorHeaps(&[Some(views.clone()),Some(samplers.clone())]);
         list.list.SetGraphicsRootSignature(&root);
         list.list.SetGraphicsRootShaderResourceView(2,rows.GetGPUVirtualAddress());
-        list.list.SetGraphicsRootShaderResourceView(3,packed.GetGPUVirtualAddress());
+        list.list.SetGraphicsRootShaderResourceView(3,if controller {rows.GetGPUVirtualAddress()}else{packed.GetGPUVirtualAddress()});
         list.list.RSSetViewports(&[D3D12_VIEWPORT {Width:16.,Height:16.,MinDepth:0.,MaxDepth:1.,..Default::default()}]);
         list.list.RSSetScissorRects(&[RECT {left:0,top:0,right:16,bottom:16}]);
         let step=host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
@@ -338,12 +462,21 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
                     list.list.SetGraphicsRoot32BitConstants(1,9,c.as_ptr().cast(),0);
                     list6.DispatchMesh(groups[row],1,1);
                 }
+            } else if let Some((snapshot,run,source,_))=&held {
+                let kept=list.kept_len();
+                snapshot.record(&list,run,source);
+                assert_eq!(list.kept_len(),kept+1,"list must own the per-pipeline indirect signature");
             } else {
                 list.list.SetGraphicsRoot32BitConstants(0,2,[0,groups.len() as u32].as_ptr().cast(),0);
                 // Deliberately poison ordinary roots: a fused shader must read
                 // the original row's words, never the last bound draw's values.
                 list.list.SetGraphicsRoot32BitConstants(1,9,[0u32;9].as_ptr().cast(),0);
                 list.list.ExecuteIndirect(&signature,1,&packed,0,&packed,12);
+            }
+            if controller {
+                // Absolutely no rebind: proves the fused controller restored
+                // the ordinary pipeline and every original root parameter.
+                list6.DispatchMesh(1,1,1);
             }
             list.list.ResourceBarrier(&[crate::host::transition(&targets[i],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let src=D3D12_TEXTURE_COPY_LOCATION {pResource:std::mem::transmute_copy(&targets[i]),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -353,9 +486,14 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
                     Footprint:D3D12_SUBRESOURCE_FOOTPRINT {Format:DXGI_FORMAT_R32G32B32A32_FLOAT,Width:16,Height:16,Depth:1,RowPitch:256}}}};
             list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
         }
-        list.list.ResourceBarrier(&[crate::host::transition(&packed,readable,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        list.list.CopyBufferRegion(&pack_back,0,&packed,0,u64::from(fusion::BYTES));
+        let prefix=held.as_ref().map(|(_,run,_,ticket)|ticket.publish(run,11).unwrap());
+        let (buffer,at)=prefix.as_ref().map_or((&packed,0),|p|(&p.buffer,p.at));
+        list.list.ResourceBarrier(&[crate::host::transition(buffer,readable,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.list.CopyBufferRegion(&pack_back,0,buffer,at,u64::from(fusion::BYTES));
+        list.list.ResourceBarrier(&[crate::host::transition(buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,readable)]);
     }
+    if controller {assert_eq!(fusion::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed)-before,1,"actual held fusion path must execute");}
+    drop(held); // the retained command signature must outlive its last Plan
     list.close();assert_eq!(host.log_messages(),None);
     host.execute(&[&list]);assert_eq!(host.log_messages(),None);
     let a=read_words(&backs[0],4096);let b=read_words(&backs[1],4096);
@@ -363,5 +501,5 @@ fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
     assert!(a.iter().copied().map(f32::from_bits).all(f32::is_finite));
     assert_eq!(a,b,"ordered fusion must preserve every output bit");
     assert_eq!(&read_words(&pack_back,fusion::BYTES as usize)[..6],&[12,1,1,1,0,9]);
-    eprintln!("required hardware fusion fixture passed: {name}, 24 total mesh groups, two 16x16 targets, exact RGBA32F match");
+    eprintln!("required hardware fusion fixture passed: {name}, {} total mesh groups, controller={controller}, two16x16 targets, exact RGBA32F match",if controller {26}else{24});
 }

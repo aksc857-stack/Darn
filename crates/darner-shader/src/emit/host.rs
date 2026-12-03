@@ -968,8 +968,7 @@ pub enum Root {
         sampler: bool,
         index: usize,
     },
-    /// A root CBV (or with `srv`, a root SRV) over a buffer of these
-    /// dwords ([`Host::dispatch`] only).
+    /// A root CBV (or with `srv`, a root SRV) over a buffer of these dwords.
     View {
         srv: bool,
         data: Vec<u32>,
@@ -1250,7 +1249,21 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                    Root::View { srv, data } => {
+                        if data.is_empty() { return Err("empty root-view test buffer".into()); }
+                        let bytes=(data.len()*4).next_multiple_of(256);
+                        let buffer=make(D3D12_HEAP_TYPE_UPLOAD,&buf_desc(bytes as u64),D3D12_RESOURCE_STATE_GENERIC_READ,None)?;
+                        let mut mapped=std::ptr::null_mut();
+                        buffer.Map(0,None,Some(&mut mapped)).map_err(err)?;
+                        // Owned upload span, retained in keep until the fence.
+                        std::ptr::write_bytes(mapped.cast::<u8>(),0,bytes);
+                        std::ptr::copy_nonoverlapping(data.as_ptr(),mapped.cast::<u32>(),data.len());
+                        buffer.Unmap(0,None);
+                        if *srv { list.SetGraphicsRootShaderResourceView(*param,buffer.GetGPUVirtualAddress()); }
+                        else { list.SetGraphicsRootConstantBufferView(*param,buffer.GetGPUVirtualAddress()); }
+                        keep.push(buffer);
+                    }
+                    Root::Uav(_) => return Err("root UAV in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);

@@ -291,6 +291,10 @@ mod tests {
     }
 
     fn buffer_pixel() -> Vec<u8> {
+        buffer_pixel_shader().dxil
+    }
+
+    fn buffer_pixel_shader() -> HostShader {
         scoped(&Layout {user:None,buffers:vec![(RootBufferIndex {slot:2,writable:false},63)]},||{
             struct Reset(Option<bool>);
             impl Drop for Reset {fn drop(&mut self){super::super::shader::ROOT_BUFFER_INDICES_HERE.set(self.0);}}
@@ -307,7 +311,11 @@ mod tests {
                 s.op(s.entry,"storeOutput.f32",Attr::NoUnwind,s.t.void,5,&args);
             }
             s.m.terminate(s.entry,super::super::bitcode::Term::Ret);
-            check(&s)?;Ok(s.finish())
+            check(&s)?;
+            let root_srvs=s.root_srvs.iter().map(|r|r.0).collect();
+            let root_buffer_indices=s.root_buffer_indices.iter().map(|r|r.0).collect();
+            Ok(HostShader {stage:HwStage::Ps,dxil:s.finish(),user_data:vec![],samplers:vec![],static_samplers:vec![],
+                root_cbvs:vec![],root_srvs,root_uavs:vec![],root_buffer_indices,root_indexed_views:vec![],ray_queries:Default::default()})
         }).unwrap()
     }
 
@@ -352,6 +360,67 @@ mod tests {
         }
         validator.validate(&mut buffer_pixel()).unwrap();
         eprintln!("native synthetic mesh/pixel and indexed-buffer variants validated; no GPU device");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "tiny RTX4080-only process: MESH_FUSION_HARDWARE_TEST=1/debug, matching Agility; native emitted shaders, six4x4 draws,12 mesh groups total"]
+    fn native_emitted_draw_rows_and_descriptor_indices_match_exact_pixels() {
+        use super::super::host::{Host,Draw,Root};
+        use windows::core::Interface;
+        use windows::Win32::Graphics::{Direct3D12::*,Dxgi::*};
+        assert_eq!(std::env::var("DARNER_MESH_FUSION_HARDWARE_TEST").as_deref(),Ok("1"));
+        assert_ne!(std::env::var("DARNER_WARP").as_deref(),Ok("1"));
+        let host=Host::new(false).expect("explicit hardware fixture requires adapter");
+        // SAFETY: read-only adapter identity query, then a copied debug retrieval
+        // filter; all errors/corruption remain visible through test completion.
+        let info=unsafe {
+            let factory:IDXGIFactory4=CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter:IDXGIAdapter1=factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            let desc=adapter.GetDesc1().unwrap();
+            let end=desc.Description.iter().position(|&c|c==0).unwrap_or(desc.Description.len());
+            assert!(String::from_utf16_lossy(&desc.Description[..end]).contains("RTX 4080"));
+            assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,0);
+            let info:ID3D12InfoQueue=host.device.cast().expect("strict debug required");
+            let mut ignored=[D3D12_MESSAGE_SEVERITY_WARNING,D3D12_MESSAGE_SEVERITY_INFO,D3D12_MESSAGE_SEVERITY_MESSAGE];
+            info.AddRetrievalFilterEntries(&D3D12_INFO_QUEUE_FILTER {DenyList:D3D12_INFO_QUEUE_FILTER_DESC {
+                NumSeverities:ignored.len() as u32,pSeverityList:ignored.as_mut_ptr(),..Default::default()},..Default::default()}).unwrap();
+            info
+        };
+        let mut mesh=scoped(&Layout::default(),||super::super::tests::triangle_mesh(0x20_0400)).unwrap();
+        let mut pixels=[scoped(&Layout {user:Some((16,4)),buffers:vec![]},pixel_words).unwrap(),buffer_pixel_shader()];
+        let mut validator=super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).unwrap();
+        validator.validate(&mut mesh.dxil).unwrap();
+        let colours=[[0.25f32,0.5,0.75,1.],[1.,0.,1.,1.],[0.75,0.25,0.5,1.],[0.5,0.75,0.25,1.]];
+        let mut rows=vec![0u32;4*ROW_STRIDE as usize/4];
+        for (i,colour) in colours.iter().enumerate() {
+            let at=i*ROW_STRIDE as usize/4;
+            rows[at+16..at+20].copy_from_slice(&colour.map(f32::to_bits));
+            rows[at+63]=u32::from(i==1 || i==2);
+        }
+        let mut prefix=vec![0u32;144];prefix[5]=4;prefix[16..20].copy_from_slice(&[1,1,2,3]);
+        for (indexed,pixel) in pixels.iter_mut().enumerate() {
+            validator.validate(&mut pixel.dxil).unwrap();
+            let (root,pipeline)=host.mesh_pipeline(&mesh,pixel).unwrap();
+            for (groups,row) in [(1,0usize),(2,2),(3,3)] {
+                // Host's synthetic root layout: two stage-local user blocks,
+                // sorted shared SRVs248/249, then the optional index word.
+                let mut roots=vec![(0,Root::Constants(vec![0])),(1,Root::Constants(vec![0;pixel.user_data_dwords().max(1) as usize])),
+                    (2,Root::View {srv:true,data:rows.clone()}),(3,Root::View {srv:true,data:prefix.clone()})];
+                if indexed!=0 {
+                    // Both views stay alive. The last root index is deliberately
+                    // wrong for row0/3; the fused pixel must use its own row63.
+                    roots.push((4,Root::IndexedBuffer(colours[0].map(f32::to_bits).to_vec())));
+                    roots.push((4,Root::IndexedBuffer(colours[2].map(f32::to_bits).to_vec())));
+                }
+                let actual=host.draw(&root,&pipeline,&Draw {roots,textures:&[],samplers:&[],vertices:&[],stride:0,size:(4,4),mesh_groups:groups}).unwrap();
+                let expected=if indexed==0 {colours[row]}else{colours[if row==2 {2}else{0}]};
+                assert_eq!(actual,vec![expected;16],"groups={groups}, indexed={indexed}");
+                // SAFETY: read-only debug queue after synchronous completion.
+                assert_eq!(unsafe {info.GetNumStoredMessagesAllowedByRetrievalFilter()},0,"D3D12 validation error");
+            }
+        }
+        eprintln!("required native fusion hardware fixture passed:12 mesh groups, six4x4 targets, exact root colours and per-draw descriptor indices");
     }
 
     #[cfg(windows)]

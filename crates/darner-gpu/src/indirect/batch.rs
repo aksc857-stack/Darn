@@ -235,15 +235,16 @@ pub(crate) struct Table {
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
     roots: bool,
+    pub(crate) fusion: Option<std::sync::Arc<super::fusion::Batch>>,
 }
 
 /// A row in the list-owned upload table. It is filled before submission;
 /// it neither reads back arguments nor outlives the table's recording.
-#[derive(Clone, Copy)]
-pub(crate) struct RootJob { at: usize, words: u32 }
+#[derive(Clone)]
+pub(crate) struct RootJob { at: usize, words: u32, pub(crate) fusion: Option<super::fusion::Ticket> }
 
 impl RootJob {
-    pub(crate) fn fill(self, words: &[u32]) -> bool {
+    pub(crate) fn fill(&self, words: &[u32]) -> bool {
         if words.len() != self.words as usize { return false; }
         // SAFETY: only Table::reserve_roots constructs this bounded row,
         // whose upload storage the host list retains through completion.
@@ -290,7 +291,7 @@ impl Table {
         let place = self.base.checked_add(i.checked_mul(ROOT_SLOT)?)?;
         place.checked_add(ROOT_SLOT)?;
         let data = self.at.checked_add(TABLE as usize + i as usize * ROOT_WORDS as usize * 4)?;
-        let row = RootJob { at: data, words: count };
+        let row = RootJob { at: data, words: count, fusion: self.fusion.as_ref().and_then(|b|b.ticket(i)) };
         if !row.fill(&[0; ROOT_WORDS as usize][..count as usize]) { return None; }
         self.times.push(1);
         // SAFETY: i < ROOT_JOBS <= JOBS and Table::new_roots owns ROOT_TABLE.
@@ -417,7 +418,7 @@ pub(super) fn record(
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        super::fusion::arguments_state(),
     );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).

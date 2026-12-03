@@ -82,7 +82,7 @@ RWByteAddressBuffer output : register(u0);
                 marker: Label::new("indirect joined", "synthetic deferred compute") };
             let run = Run { kind: 2, pipeline: 0, single: true, alone: false, buffer: 0,
                 at: 0, step: 12, records: 1, calls: 0, rebinds: [0, 0], epoch: 0, settled: true };
-            held.record(&list.list, &run);
+            held.record(&list, &run);
         } else {
             let mut resolved_name = false;
             let marker = begin(&list.list, "dispatch", || { resolved_name = true; Some("synthetic direct compute") });
