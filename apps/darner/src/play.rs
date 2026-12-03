@@ -1332,13 +1332,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     // F1's ULTRAWIDE. STRETCHED only changes full screen. FULL WIDTH is Series X at a
-    // 1440-line output with DLSS's Performance modes or none: the only ones a wider output
-    // was played with (RTX 5080, 2026-11-28); at 4K it needed 710 MB more render memory.
+    // 1440-line output, or Series S at its 1080 lines (not a larger PICTURE SIZE), with
+    // DLSS's Performance modes or none: the only ones a wider output was played with
+    // (RTX 5080, 2026-11-28); at 4K it needed 710 MB more render memory.
     match saved(ULTRAWIDE) {
         Some("stretch") if s.get("DARNER_FULLSCREEN").is_some_and(|v| v == "1") => {
             s.insert("DARNER_FULLSCREEN".to_owned(), "stretch".to_owned());
         }
-        Some("full") if !series_s && res != "4k" => {
+        Some("full") if (series_s && s_out.is_none()) || (!series_s && res != "4k") => {
             s.insert("DARNER_NATIVE_WIDE".to_owned(), "1".to_owned());
             if s.get("DARNER_DLSS_MODE").is_some_and(|m| !["performance", "ultraperformance"].contains(&m.as_str())) && !pc_fsr {
                 s.insert("DARNER_DLSS_MODE".to_owned(), "performance".to_owned());
@@ -3214,42 +3215,26 @@ DARNER_MENU_ULTRA=1
         let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
         let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
         // SIDE BARS, the default: nothing changes.
-        let s = run("DARNER_FULLSCREEN=1
-DARNER_MENU_DLSS=quality
-");
+        let s = run("DARNER_FULLSCREEN=1\nDARNER_MENU_DLSS=quality\n");
         assert_eq!((get(&s, "DARNER_NATIVE_WIDE"), get(&s, "DARNER_FULLSCREEN").as_deref()), (None, Some("1")));
         assert_eq!(get(&s, "DARNER_DLSS_MODE").as_deref(), Some("quality"));
         // STRETCHED: full screen stretches; in a window nothing changes.
-        let s = run("DARNER_FULLSCREEN=1
-DARNER_MENU_ULTRAWIDE=stretch
-");
+        let s = run("DARNER_FULLSCREEN=1\nDARNER_MENU_ULTRAWIDE=stretch\n");
         assert_eq!(get(&s, "DARNER_FULLSCREEN").as_deref(), Some("stretch"));
-        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=stretch
-"), "DARNER_FULLSCREEN"), None);
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=stretch\n"), "DARNER_FULLSCREEN"), None);
         // FULL WIDTH: the monitor's shape, DLSS at Performance (or Ultra Performance, or off).
-        let s = run("DARNER_MENU_ULTRAWIDE=full
-DARNER_MENU_RES=1440
-DARNER_MENU_DLSS=quality
-");
+        let s = run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_RES=1440\nDARNER_MENU_DLSS=quality\n");
         assert_eq!((get(&s, "DARNER_NATIVE_WIDE").as_deref(), get(&s, "DARNER_DLSS_MODE").as_deref()), (Some("1"), Some("performance")));
-        let s = run("DARNER_MENU_ULTRAWIDE=full
-DARNER_MENU_RES=1440
-DARNER_MENU_DLSS=ultraperformance
-");
+        let s = run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_RES=1440\nDARNER_MENU_DLSS=ultraperformance\n");
         assert_eq!(get(&s, "DARNER_DLSS_MODE").as_deref(), Some("ultraperformance"));
-        // Not at 4K, and not on Series S.
-        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full
-DARNER_MENU_RES=4k
-"), "DARNER_NATIVE_WIDE"), None);
-        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full
-DARNER_MENU_CONSOLE=series-s
-"), "DARNER_NATIVE_WIDE"), None);
+        // Not at Series X's 4K; Series S at its 1080 lines.
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_RES=4k\n"), "DARNER_NATIVE_WIDE"), None);
+        let s = run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_CONSOLE=series-s\nDARNER_MENU_RES=4k\n");
+        assert_eq!(get(&s, "DARNER_NATIVE_WIDE").as_deref(), Some("1"));
         // `--set` still wins.
         let mut o = options();
         o.more = vec!["DARNER_NATIVE_WIDE=0".to_owned()];
-        let s = settings(&o, &parse_menu("DARNER_MENU_ULTRAWIDE=full
-DARNER_MENU_RES=1440
-"), Some(Path::new("sdk"))).0;
+        let s = settings(&o, &parse_menu("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_RES=1440\n"), Some(Path::new("sdk"))).0;
         assert_eq!(get(&s, "DARNER_NATIVE_WIDE").as_deref(), Some("0"));
     }
 

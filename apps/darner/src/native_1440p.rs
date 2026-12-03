@@ -409,6 +409,70 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// The output's width for Series S's 1080 lines in the main monitor's shape,
+/// with `DARNER_NATIVE_WIDE=1` (F1's ULTRAWIDE: FULL WIDTH) on a monitor more
+/// than 1% wider than 16:9: a multiple of 4 (2580 on 3440x1440).
+pub(super) fn series_s_wide_width() -> Option<u32> {
+    if std::env::var("DARNER_NATIVE_WIDE").as_deref() != Ok("1") {
+        return None;
+    }
+    let (w, h) = monitor_size()?;
+    (h > 0 && u64::from(w) * 9 * 100 > u64::from(h) * 16 * 101).then(|| (1080 * w / h + 2) / 4 * 4)
+}
+
+/// Series S's entry of the title's display mode table (1920x1080, 60 Hz):
+/// its output is drawn at that size while the mode reported is 3840x2160.
+const SERIES_S_MODE: u32 = 0x0615_c0e0;
+/// `mov eax, 0x5200000`: Series S's scanout reservation (82 MiB).
+const SERIES_S_RESERVATION: u32 = 0x0247_ad45;
+/// The settings' default picture size (`FUN_145b37a20`): 1920x1080.
+const SERIES_S_ASKED: u32 = 0x05b3_7a20;
+/// The title's check of the scanout reservation (`cmp rax, 0x1fffff; jbe;
+/// int3`): what was reserved less what the buffers took must be under 2 MiB.
+const SCANOUT_CHECK: u32 = 0x0247_af25;
+
+/// Series S's scanout reservation for a `width`x1080 picture: the stock
+/// 82 MiB grown with the width, rounded up to 2 MiB. More than the buffers
+/// take (2580 wide took 76.75 MiB, read from a stopped start's registers),
+/// so [`SCANOUT_CHECK`] is let through for any amount left over; one that
+/// took more than reserved still stops there.
+fn series_s_pool(width: u32) -> Result<u32> {
+    let bytes = (0x0520_0000u64 * u64::from(width.max(1920))).div_ceil(1920);
+    Ok(u32::try_from(bytes.next_multiple_of(2 << 20))?)
+}
+
+/// A wider Series S output, `width`x1080. Every entry of the title's display
+/// mode table becomes that size (with only the 1080 entry widened, Series S
+/// still took 1664x936), its scanout reservation is grown
+/// ([`series_s_pool`]), the default picture asked for is the wider one, and
+/// the check's upper bound on what is left over is raised.
+pub(super) fn prepare_series_s_wide(image: &mut PreparedImage, width: u32) -> Result<()> {
+    ensure!(
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "a wider Series S output is only known for the retail build {RETAIL_BUILD}"
+    );
+    for (i, (w, h)) in [(1280u32, 720u32), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)].into_iter().enumerate() {
+        let mode = field::<16>(image, SERIES_S_MODE - 0x20 + 0x10 * i as u32)?;
+        let stock: Vec<u8> = [w, h, 60, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(mode[..] == stock[..], "unexpected display mode entry {w}x{h}");
+        mode[..4].copy_from_slice(&width.to_le_bytes());
+        mode[4..8].copy_from_slice(&1080u32.to_le_bytes());
+    }
+    let pool = series_s_pool(width)?;
+    let reservation = field::<5>(image, SERIES_S_RESERVATION)?;
+    ensure!(*reservation == [0xb8, 0, 0, 0x20, 0x05], "unexpected Series S scanout reservation");
+    reservation[1..].copy_from_slice(&pool.to_le_bytes());
+    // The picture asked for by default (`mov rax, 1080 << 32 | 1920`, stored at
+    // settings +0x204): Series S looks for that mode, so it asks for the wider one.
+    let asked = field::<10>(image, SERIES_S_ASKED)?;
+    ensure!(*asked == [0x48, 0xb8, 0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0], "unexpected default picture size");
+    asked[2..6].copy_from_slice(&width.to_le_bytes());
+    let check = field::<9>(image, SCANOUT_CHECK)?;
+    ensure!(*check == [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], "unexpected scanout check");
+    check[2..6].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    Ok(())
+}
+
 /// The scene at the output's size with no upscaler (`DARNER_NATIVE_4K=1`
 /// on Series X, DLSS off): the stock path is left as it is, its own
 /// temporal pass still resolves the picture, and only that pass's scene
@@ -499,6 +563,14 @@ mod tests {
         let s = *field::<5>(&mut image, UI_POOL_S).unwrap();
         assert_eq!((s[0], &s[1..]), (0xb8, &x[1..]));
         assert!(u32::from_le_bytes(x[1..].try_into().unwrap()) > 0x0520_0000);
+    }
+
+    #[test]
+    fn series_s_pool_grows_with_the_width() {
+        assert_eq!(series_s_pool(1920).unwrap(), 0x0520_0000);
+        // 2580 wide took 0x4cc0000 (a stopped start's registers): the pool holds it.
+        assert!(series_s_pool(2580).unwrap() >= 0x04cc_0000);
+        assert_eq!(series_s_pool(2580).unwrap() % (2 << 20), 0);
     }
 
     #[test]

@@ -551,10 +551,11 @@ pub fn run(
             }
         }
     } else if let Some(mode) = upscaler {
+        let wide = series_s_wide(console, &mut prepared);
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
-                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+                cfg.cache_subdir(&format!("images/upscaler-{}{wide}", mode.name()))?
             }
             Err(e) => {
                 println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
@@ -587,7 +588,8 @@ pub fn run(
             }
         }
     } else {
-        cfg.cache_subdir("images")?
+        let wide = series_s_wide(console, &mut prepared);
+        cfg.cache_subdir(&if wide.is_empty() { "images".to_owned() } else { format!("images/stock{wide}") })?
     };
     // Room for a full-size scene on Series X, or for a larger output on
     // Series S (`heap_budget`): the title's render-target heap (both) and its
@@ -2271,6 +2273,34 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// Series S with F1's ULTRAWIDE: FULL WIDTH, its 1080-line output widened to
+/// the monitor's shape (`native_1440p::prepare_series_s_wide`). Series S asks
+/// for 1920x1080 and, failing an exact match, takes the modes of the
+/// display's shape nearest to that: the display is reported in the wider
+/// shape too (`DARNER_DISPLAY_MODE`), so the widened entry is the one it
+/// finds. The image's cache folder suffix, empty when nothing was patched.
+#[cfg(windows)]
+fn series_s_wide(console: Console, prepared: &mut darner_loader::PreparedImage) -> String {
+    let Some(width) = native_1440p::series_s_wide_width().filter(|_| matches!(console, Console::SeriesS)) else {
+        return String::new();
+    };
+    match native_1440p::prepare_series_s_wide(prepared, width) {
+        Ok(()) => {
+            println!("display        Series S output widened to {width}x1080");
+            // SAFETY: nothing else runs yet; the title and the window read these later.
+            unsafe {
+                std::env::set_var("DARNER_DISPLAY_MODE", format!("{width}x1080"));
+                std::env::set_var("DARNER_PICTURE_ASPECT", format!("{width}:1080"));
+            }
+            format!("-s{width}")
+        }
+        Err(e) => {
+            println!("display        Series S stays 16:9: {e:#}");
+            String::new()
+        }
+    }
 }
 
 /// Bytes as lower-case hex.
