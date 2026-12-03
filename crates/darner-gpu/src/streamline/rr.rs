@@ -492,8 +492,12 @@ pub(crate) fn note_view(bytes: &[u8; 480]) {
     }
 }
 
-/// The last camera noted ([`note_view`]).
+/// The last camera noted ([`note_view`]); none with `DARNER_RR_CAMERA=0` (DLSS's identity
+/// camera, as before the title's was read).
 pub(super) fn view() -> Option<View> {
+    if std::env::var_os("DARNER_RR_CAMERA").is_some_and(|v| v == "0") {
+        return None;
+    }
     *VIEW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
