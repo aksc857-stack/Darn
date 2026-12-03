@@ -7850,6 +7850,17 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     if !pending {
         return;
     }
+    // The flights land in the pages it shows now (`crate::inplace::land_old_pages`).
+    if relay() && crate::inplace::land_old_pages() {
+        let mark = {
+            let line = line();
+            line.landed_items + line.taking + line.line.len() as u64
+        };
+        if crate::inplace::redirect_remap(from, to, mark) {
+            REMAPS_REDIRECTED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
     if relay() {
         // Only until the flights that may write there have landed (the
@@ -7860,6 +7871,10 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         settle_now(WHY_SYNC);
     }
 }
+
+/// Remaps whose flights land in the pages of before instead of being waited
+/// for, since the last line (`crate::inplace::land_old_pages`).
+static REMAPS_REDIRECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
@@ -8570,6 +8585,12 @@ fn late_line(frames: f64) {
     }
     if cut_waiting_on() {
         tracing::info!("joined submissions cut before a part that waits for flights, per frame (DARNER_CUT_WAITING=1): {:.1}", s[19]);
+    }
+    if crate::inplace::land_old_pages() {
+        tracing::info!(
+            "remaps under flights' writes whose flights land in the pages of before, per frame (DARNER_LAND_OLD_PAGES): {:.2}",
+            REMAPS_REDIRECTED.swap(0, Ordering::Relaxed) as f64 / frames
+        );
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
@@ -10777,6 +10798,8 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        // (For flights of remapped memory, `crate::inplace::redirected`.)
+        crate::inplace::LANDING_FIRST.store(line().landed_items, Ordering::Release);
         let trace = relay_timing();
         let mut fetch_fence_time = Duration::ZERO;
         let item_count = items.len();
@@ -10935,6 +10958,7 @@ impl Host {
             } = &mut *line;
             kept.extend(landed);
             *landed_items += std::mem::take(taking);
+            crate::inplace::redirects_landed(*landed_items);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.

@@ -646,7 +646,17 @@ unsafe fn piece_at(
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    // Remapped since its flight was given it: the pages it showed then
+    // (`crate::inplace::land_old_pages`), and nothing noted of the title's.
+    let old = crate::inplace::redirected(title, end);
+    let redirected = old.is_some();
+    let beside = if old.is_some() {
+        old
+    } else if reading.is_some() || beside && anytime() {
+        crate::inplace::beside(title, end)
+    } else {
+        None
+    };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -715,7 +725,8 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
-            if beside.is_some() {
+            if redirected {
+            } else if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
                 if notes.pages.last() != Some(&page) {

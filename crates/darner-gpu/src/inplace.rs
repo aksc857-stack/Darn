@@ -765,6 +765,14 @@ pub fn title_memory_section_gone(section: usize) {
     crate::port::section_gone(section);
     #[cfg(feature = "diagnostics")]
     crate::backing::section_gone(section);
+    // Flights still to land in its pages (`land_old_pages`): our view of it
+    // stays, for them to write through (the section with it).
+    if REDIRECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.2 == section) {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        v.committed.retain(|c| c.0 != section);
+        return;
+    }
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -1275,6 +1283,105 @@ pub(crate) fn view_shares(at: usize, len: usize) -> Vec<(usize, usize, Option<(u
         .into_iter()
         .map(|(from, to, section)| (from, to, section.map(|s| (s, v.sections.iter().find(|x| x.0 == s).map_or(0, |x| x.1)))))
         .collect()
+}
+
+/// Whether flights that may write pages the title remaps land in the pages
+/// those addresses showed before, through our view of the whole section, in
+/// place of the remap waiting for them (`DARNER_LAND_OLD_PAGES=1`; off by
+/// default). The console runs a queue's remap behind the work given to the
+/// queue before it, whose writes go to the pages shown then. On 11.29.05 the
+/// waits were 15-20 ms a frame while an area streams in (1.2-1.5 a frame,
+/// "pages remapped under flights' writes"); leaving them out
+/// (`DARNER_LAND_BEFORE_REMAP=0`) had the flights write the new pages, and
+/// the game ended within a minute.
+pub(crate) fn land_old_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_LAND_OLD_PAGES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("flights land in the pages remapped addresses showed before (DARNER_LAND_OLD_PAGES=1)");
+        }
+        on
+    })
+}
+
+/// Remapped title memory whose flights land in the pages it showed before
+/// ([`land_old_pages`]): address, bytes, the section, the offset in it, and the
+/// count of the line's items after which every flight of then has landed.
+static REDIRECTS: std::sync::Mutex<Vec<(usize, usize, usize, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The count of the line's items landed when the landing under way began.
+pub(crate) static LANDING_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Title memory `[from, to)` is about to show other pages while flights up to
+/// item `mark` may write it: notes the pages it shows now. False (and nothing
+/// noted) unless views of sections hold all of it.
+pub(crate) fn redirect_remap(from: usize, to: usize, mark: u64) -> bool {
+    let v = views();
+    let mut got = Vec::new();
+    let mut here = from;
+    let first = v.views.range(..=from).next_back().map_or(from, |(&a, _)| a);
+    for (&va, &(vlen, section, offset)) in v.views.range(first..to) {
+        if va + vlen <= here {
+            continue;
+        }
+        if va > here {
+            return false;
+        }
+        let end = (va + vlen).min(to);
+        got.push((here, end - here, section, offset + (here - va) as u64, mark));
+        here = end;
+        if here >= to {
+            break;
+        }
+    }
+    drop(v);
+    if here < to {
+        return false;
+    }
+    REDIRECTS.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
+    true
+}
+
+/// Where a landing that began after `first` items writes `[at, at + len)`, if
+/// it is remapped memory whose flights land in the pages of before.
+pub(crate) fn redirected(at: usize, len: usize) -> Option<usize> {
+    let first = LANDING_FIRST.load(Ordering::Acquire);
+    let (section, offset) = {
+        let r = REDIRECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if r.is_empty() {
+            return None;
+        }
+        r.iter()
+            .rev()
+            .find(|e| e.4 > first && e.0 <= at && at + len <= e.0 + e.1)
+            .map(|e| (e.2, e.3 + (at - e.0) as u64))?
+    };
+    section_view(section).map(|base| base + offset as usize)
+}
+
+/// The flights up to item `landed` have landed: their notes go.
+pub(crate) fn redirects_landed(landed: u64) {
+    let mut r = REDIRECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.is_empty() {
+        r.retain(|e| e.4 > landed);
+    }
+}
+
+/// Our view of the whole section `section` ([`beside`]'s).
+fn section_view(section: usize) -> Option<usize> {
+    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let mut v = views_mut();
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made, its handle open.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    v.whole.push((section, base));
+    (base != 0).then_some(base)
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of
