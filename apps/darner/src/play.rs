@@ -1382,6 +1382,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set(ULTRA, if ultra { "1" } else { "0" });
+    // The menu reads its rows from the run's switches, and `DARNER_MENU_` lines of the file are
+    // not passed on by themselves: without this ULTRAWIDE showed SIDE BARS whatever was saved.
+    set(ULTRAWIDE, saved(ULTRAWIDE).filter(|v| ["stretch", "full"].contains(v)).unwrap_or(""));
     set(PRESET, if ultra { "ultra" } else { preset.unwrap_or("custom") });
     let rt = if s.get("DARNER_HW_RT").is_some_and(|v| v == "1") {
         "hardware"
@@ -3231,6 +3234,9 @@ DARNER_MENU_ULTRA=1
         assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_RES=4k\n"), "DARNER_NATIVE_WIDE"), None);
         let s = run("DARNER_MENU_ULTRAWIDE=full\nDARNER_MENU_CONSOLE=series-s\nDARNER_MENU_RES=4k\n");
         assert_eq!(get(&s, "DARNER_NATIVE_WIDE").as_deref(), Some("1"));
+        // The menu shows what was saved.
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full\n"), "DARNER_MENU_ULTRAWIDE").as_deref(), Some("full"));
+        assert_eq!(get(&run(""), "DARNER_MENU_ULTRAWIDE").as_deref(), Some(""));
         // `--set` still wins.
         let mut o = options();
         o.more = vec!["DARNER_NATIVE_WIDE=0".to_owned()];
