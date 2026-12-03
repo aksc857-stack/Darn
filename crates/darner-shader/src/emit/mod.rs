@@ -981,7 +981,7 @@ fn emit_strict(
     // lowering, which may translate a console wave64 program as two host waves exchanging its
     // cross-lane values through group barriers: `CS_GenerateMaterialMasks` did so with five,
     // and without their waits its dispatch took 3.5 ms on an Arc A770 instead of 20.5
-    // (docs/arc-a770.md). Refused, the program goes on as before.
+    // (VIctory-NVIDIA's docs/arc-a770.md). Refused, the program goes on as before.
     if native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
@@ -1869,7 +1869,7 @@ fn paired_entry_names(entry: &str, c: &Container) -> bool {
 /// the console's waves reach them; the only barriers added are on entry, where a group of
 /// several console waves numbers its waves (`lower::paired_wave_base_prologue`). A thread
 /// group whose console waves are not full would need the lanes past its end kept out of every
-/// effect: refused. (From Whiplash-NVIDIA, 2026-11-30: `docs/arc-perf-comparison.md`.)
+/// effect: refused. (From Whiplash-NVIDIA, 2026-11-30: VIctory-NVIDIA's `docs/arc-perf-comparison.md`.)
 fn paired(
     c: &Container,
     native: &NativeProgram,
