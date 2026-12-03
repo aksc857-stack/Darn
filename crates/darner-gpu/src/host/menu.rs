@@ -198,6 +198,9 @@ const RT: &str = "DARNER_MENU_RT";
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
+/// How the picture fills a screen wider than 16:9: SIDE BARS (the picture
+/// keeps 16:9), STRETCHED or FULL WIDTH (the monitor's shape).
+const ULTRAWIDE: &str = "DARNER_MENU_ULTRAWIDE";
 
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
@@ -208,7 +211,7 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
-        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE => "display",
+        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | ULTRAWIDE | "DARNER_HDR" | LANGUAGE => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
@@ -537,6 +540,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PANEL_GRAPHS", label: "menu.setting.stats_graphs", values: SHOWN_HIDDEN, live: true },
     Item { var: "DARNER_PANEL_COST", label: "menu.setting.stats_cost", values: UNSET_ON, live: true },
     Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: false },
+    // How the picture fills a screen wider than 16:9 (apps\darner\src\play.rs).
+    Item { var: ULTRAWIDE, label: "menu.setting.ultrawide", values: &[("", "menu.option.ultrawide.side_bars"), ("stretch", "menu.option.ultrawide.stretched"), ("full", "menu.option.ultrawide.full_width")], live: false },
     Item { var: "DARNER_HDR", label: "menu.setting.hdr", values: UNSET_ON, live: false },
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
@@ -768,6 +773,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.fullscreen.help.1",
             "menu.setting.fullscreen.help.2",
             "",
+        ],
+        ULTRAWIDE => [
+            "menu.setting.ultrawide.help.1",
+            "menu.setting.ultrawide.help.2",
+            "menu.setting.ultrawide.help.3",
         ],
         "DARNER_HDR" => [
             "menu.setting.hdr.help.1",

@@ -75,10 +75,11 @@ pub(super) fn size() -> (u32, u32) {
                 );
                 DEFAULT
             }
-            // The monitor's shape only with DARNER_NATIVE_WIDE=1: a wider
-            // output (3440x1440) breaks the picture past 2560 columns (the
-            // title's upscaler and window stay 2560 wide: a seam at 74.4%,
-            // a ghosted half-head; issues 4015 4044 4058 3735 3707 3246).
+            // The monitor's shape only with DARNER_NATIVE_WIDE=1 (F1's
+            // ULTRAWIDE: FULL WIDTH). On Series X the title's 2560x1440 mode
+            // entry is widened to it ([`widened`]); before that a wider output
+            // broke past 2560 columns (a seam at 74.4%, a ghosted half-head;
+            // issues 4015 4044 4058 3735 3707 3246).
             _ if std::env::var("DARNER_NATIVE_WIDE").as_deref() == Ok("1") => {
                 monitor_size().map_or(DEFAULT, for_monitor)
             }
@@ -160,7 +161,19 @@ pub(super) fn width() -> u32 {
 pub(super) fn height() -> u32 {
     size().1
 }
+
+/// Whether Series X's output is wider than 2560 at 1440 lines, so the
+/// title's 2560x1440 mode entry is widened to it ([`OUTPUT_MODE`]). Without
+/// that, the title's upscaler and window stayed 2560 wide: a seam at 74.4%
+/// of the screen and a ghosted half-head (issues 4015 4044 4058).
+pub(super) fn widened(series_s: bool) -> bool {
+    !series_s && height() == DEFAULT.1 && width() > DEFAULT.0
+}
 const SDR_MODE: u32 = 0x0615_c100;
+/// The title's display mode table entry for 2560x1440 at 60 Hz, the output
+/// Series X's 1440 settings ask for. For a wider output it is made that
+/// width ([`widened`]).
+const OUTPUT_MODE: u32 = 0x0615_c0f0;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const LEGACY_UI_WIDTH: u32 = 3840;
 const LEGACY_UI_HEIGHT: u32 = 2160;
@@ -275,7 +288,9 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
     // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
     // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
     // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = ui_pool_bytes(DEFAULT)?;
+    // With the mode entry widened ([`widened`]) the UI targets are the
+    // output's size, and the pool is sized for them.
+    let pool_size = ui_pool_bytes(if widened(series_s) { size() } else { DEFAULT })?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -283,6 +298,14 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
         let pool_s = field::<5>(image, UI_POOL_S)?;
         ensure!(*pool_s == [0xb8, 0, 0, 0x20, 5], "unexpected Series S UI pool size");
         pool_s[1..].copy_from_slice(&ui_pool_s_bytes(size())?.to_le_bytes());
+    }
+
+    // A wider output: the title finds a display mode of its size.
+    if widened(series_s) {
+        let mode = field::<16>(image, OUTPUT_MODE)?;
+        let stock: Vec<u8> = [2560u32, 1440, 60, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(mode[..] == stock[..], "unexpected 2560x1440 display mode entry");
+        mode[..4].copy_from_slice(&width().to_le_bytes());
     }
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
@@ -299,7 +322,8 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
+    // 1080 lines at the output's shape (1920 wide at 16:9).
+    let (render_width, render_height) = if render_1080p { (width() * 1080 / height() / 4 * 4, 1080) } else { (width(), height()) };
     *scale = (render_width as f32 / width() as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.

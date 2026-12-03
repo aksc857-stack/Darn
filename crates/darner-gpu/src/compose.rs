@@ -132,14 +132,61 @@ float4 ps_pq(float4 s, float4 o) {
 }
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    // A second plane over the whole screen keeps its shape: on a wider scene (the 16:9
+    // interface over an ultrawide picture, DARNER_NATIVE_WIDE) it is centred, not stretched.
+    float4 place = over_place;
+    bool narrow = false;
+    if (has_over != 0 && all(over_place == float4(0, 0, 1, 1))) {
+        float sw, sh, ow, oh;
+        scene.GetDimensions(sw, sh);
+        over.GetDimensions(ow, oh);
+        float2 shown = (scene_source.zw - scene_source.xy) * float2(sw, sh);
+        float2 plane_px = (over_source.zw - over_source.xy) * float2(ow, oh);
+        float fit = (plane_px.x / plane_px.y) / (shown.x / shown.y);
+        narrow = fit < 0.999;
+        if (narrow) place = float4(0.5 - 0.5 * fit, 0, 0.5 + 0.5 * fit, 1);
+        else if (fit > 1.001) place = float4(0, 0.5 - 0.5 / fit, 1, 0.5 + 0.5 / fit);
+    }
+    // A cut scene's black bars (and a title card's), drawn by the title on its 16:9 interface
+    // plane for a 16:9 picture, are taller than the wider scene's own: centred over it they
+    // showed as extra black strips in the middle. A row of the plane black and opaque all
+    // across, near its top or bottom, is such a bar, unless the plane's middle row is black
+    // too (a fade to black, a black screen): the bar goes across the whole screen.
+    float row = (v.uv.y - place.y) / (place.w - place.y);
+    if (narrow && (row < 0.2 || row > 0.8)) {
+        bool bar = true, middle_black = true;
+        [unroll] for (int i = 0; i < 12; i++) {
+            float x = lerp(place.x, place.z, (i + 0.5) / 12.0);
+            float4 a = plane(over, over_source, place, float2(x, lerp(place.y, place.w, row)));
+            float4 m = plane(over, over_source, place, float2(x, lerp(place.y, place.w, 0.5)));
+            bar = bar && a.a > 0.99 && max(a.r, max(a.g, a.b)) < 0.004;
+            middle_black = middle_black && m.a > 0.99 && max(m.r, max(m.g, m.b)) < 0.004;
+        }
+        if (bar && !middle_black) return float4(0, 0, 0, 1);
+    }
+    // Beside the plane, while it shows a card of its own between bars (a title over a
+    // backdrop: its middle row opaque all across, its top row a black bar): black, as on a
+    // 16:9 screen, not the blurred scene. A cut scene leaves the plane's middle clear, so it
+    // keeps the whole wide picture.
+    if (narrow && (v.uv.x < place.x || v.uv.x > place.z)) {
+        bool card = true, top_bar = true;
+        [unroll] for (int i = 0; i < 8; i++) {
+            float x = lerp(place.x, place.z, (i + 0.5) / 8.0);
+            float4 m = plane(over, over_source, place, float2(x, lerp(place.y, place.w, 0.5)));
+            float4 a = plane(over, over_source, place, float2(x, lerp(place.y, place.w, 0.01)));
+            card = card && m.a > 0.99 && max(m.r, max(m.g, m.b)) >= 0.004;
+            top_bar = top_bar && a.a > 0.99 && max(a.r, max(a.g, a.b)) < 0.004;
+        }
+        if (card && top_bar) return float4(0, 0, 0, 1);
+    }
     if (pq != 0) {
-        return ps_pq(s, has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0);
+        return ps_pq(s, has_over != 0 ? plane(over, over_source, place, v.uv) : 0);
     }
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
+    float4 o = has_over != 0 ? plane(over, over_source, place, v.uv) : 0;
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family

@@ -326,6 +326,9 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .as_deref()
             .and_then(parse_window_limit)
             .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        // A wider output (`DARNER_PICTURE_ASPECT`, `W:H`, set for F1's ULTRAWIDE: FULL WIDTH):
+        // the picture has that shape, whatever size the title made its window.
+        let (cw, ch) = std::env::var("DARNER_PICTURE_ASPECT").ok().as_deref().and_then(parse_aspect).unwrap_or((cw, ch));
         let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
         enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
         let bars = std::env::var_os("DARNER_FULLSCREEN_BARS").is_none_or(|v| v != "0");
@@ -340,6 +343,12 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             "borderless fullscreen applied"
         );
     }
+}
+
+/// `W:H`, both above 0. Pure, for testing.
+fn parse_aspect(value: &str) -> Option<(i32, i32)> {
+    let (w, h) = value.split_once(':')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?)).filter(|&(w, h)| w > 0 && h > 0)
 }
 
 /// The style bits of a borderless full-screen window: no frame or title
@@ -1794,6 +1803,18 @@ mod tests {
         assert_eq!(fullscreen_box(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
         // Explicit stretch fills the screen.
         assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+    }
+
+    #[test]
+    fn a_wider_picture_fills_its_own_screen() {
+        assert_eq!(parse_aspect("3440:1440"), Some((3440, 1440)));
+        assert_eq!(parse_aspect(" 5120 : 1440 "), Some((5120, 1440)));
+        for v in ["", "3440", "0:1440", "3440:-1", "a:b"] {
+            assert_eq!(parse_aspect(v), None, "{v}");
+        }
+        // A 3440x1440 picture on its own monitor fills it; 2560x1440 there has bars.
+        assert_eq!(fullscreen_box(3440, 1440, 3440, 1440, false), (0, 0, 3440, 1440));
+        assert_eq!(fullscreen_box(3440, 1440, 2560, 1440, false), (440, 0, 2560, 1440));
     }
 
     #[test]

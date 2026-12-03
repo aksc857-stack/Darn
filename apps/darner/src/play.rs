@@ -921,6 +921,11 @@ fn fidelityfx_dir(here: &Path, need_upscaler: bool) -> Option<PathBuf> {
 /// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
 /// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
 const ULTRA: &str = "DARNER_MENU_ULTRA";
+/// F1's ULTRAWIDE: how the picture fills a screen wider than 16:9. Empty, the
+/// picture keeps 16:9 (black bars beside it in full screen); `stretch`, full
+/// screen stretches it; `full`, the output takes the monitor's shape
+/// (`DARNER_NATIVE_WIDE`).
+const ULTRAWIDE: &str = "DARNER_MENU_ULTRAWIDE";
 /// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
 /// also overrides here. Not saved, an older file's `DARNER_MENU_ULTRA=1` is that preset.
 const PRESET: &str = "DARNER_MENU_PRESET";
@@ -961,6 +966,7 @@ const SAFE_START_LEAVES_OUT: &[&str] = &[
     "DARNER_VRAM_BUDGET_MB",
     "DARNER_TEXTURE_QUALITY",
     "DARNER_FULLSCREEN",
+    ULTRAWIDE,
     "DARNER_HDR",
 ];
 
@@ -1324,6 +1330,21 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             "hardware" => drop(s.insert("DARNER_HW_RT".to_owned(), "1".to_owned())),
             _ => {}
         }
+    }
+    // F1's ULTRAWIDE. STRETCHED only changes full screen. FULL WIDTH is Series X at a
+    // 1440-line output with DLSS's Performance modes or none: the only ones a wider output
+    // was played with (RTX 5080, 2026-11-28); at 4K it needed 710 MB more render memory.
+    match saved(ULTRAWIDE) {
+        Some("stretch") if s.get("DARNER_FULLSCREEN").is_some_and(|v| v == "1") => {
+            s.insert("DARNER_FULLSCREEN".to_owned(), "stretch".to_owned());
+        }
+        Some("full") if !series_s && res != "4k" => {
+            s.insert("DARNER_NATIVE_WIDE".to_owned(), "1".to_owned());
+            if s.get("DARNER_DLSS_MODE").is_some_and(|m| !["performance", "ultraperformance"].contains(&m.as_str())) && !pc_fsr {
+                s.insert("DARNER_DLSS_MODE".to_owned(), "performance".to_owned());
+            }
+        }
+        _ => {}
     }
     // (`--set VICTORY_X=1`, the name from before the rename, sets `DARNER_X`: scripts keep working.)
     let more: Vec<String> = o.more.iter().map(|m| darner_core::renamed::new_names(m)).collect();
@@ -3186,6 +3207,50 @@ DARNER_MENU_ULTRA=1
         assert_eq!(saved.get(limit).map(String::as_str), Some("8192"));
         let cli = run("DARNER_VRAM_BUDGET_MB=\n", Some("10240"));
         assert_eq!(cli.get(limit).map(String::as_str), Some("10240"));
+    }
+
+    #[test]
+    fn the_ultrawide_row() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        // SIDE BARS, the default: nothing changes.
+        let s = run("DARNER_FULLSCREEN=1
+DARNER_MENU_DLSS=quality
+");
+        assert_eq!((get(&s, "DARNER_NATIVE_WIDE"), get(&s, "DARNER_FULLSCREEN").as_deref()), (None, Some("1")));
+        assert_eq!(get(&s, "DARNER_DLSS_MODE").as_deref(), Some("quality"));
+        // STRETCHED: full screen stretches; in a window nothing changes.
+        let s = run("DARNER_FULLSCREEN=1
+DARNER_MENU_ULTRAWIDE=stretch
+");
+        assert_eq!(get(&s, "DARNER_FULLSCREEN").as_deref(), Some("stretch"));
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=stretch
+"), "DARNER_FULLSCREEN"), None);
+        // FULL WIDTH: the monitor's shape, DLSS at Performance (or Ultra Performance, or off).
+        let s = run("DARNER_MENU_ULTRAWIDE=full
+DARNER_MENU_RES=1440
+DARNER_MENU_DLSS=quality
+");
+        assert_eq!((get(&s, "DARNER_NATIVE_WIDE").as_deref(), get(&s, "DARNER_DLSS_MODE").as_deref()), (Some("1"), Some("performance")));
+        let s = run("DARNER_MENU_ULTRAWIDE=full
+DARNER_MENU_RES=1440
+DARNER_MENU_DLSS=ultraperformance
+");
+        assert_eq!(get(&s, "DARNER_DLSS_MODE").as_deref(), Some("ultraperformance"));
+        // Not at 4K, and not on Series S.
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full
+DARNER_MENU_RES=4k
+"), "DARNER_NATIVE_WIDE"), None);
+        assert_eq!(get(&run("DARNER_MENU_ULTRAWIDE=full
+DARNER_MENU_CONSOLE=series-s
+"), "DARNER_NATIVE_WIDE"), None);
+        // `--set` still wins.
+        let mut o = options();
+        o.more = vec!["DARNER_NATIVE_WIDE=0".to_owned()];
+        let s = settings(&o, &parse_menu("DARNER_MENU_ULTRAWIDE=full
+DARNER_MENU_RES=1440
+"), Some(Path::new("sdk"))).0;
+        assert_eq!(get(&s, "DARNER_NATIVE_WIDE").as_deref(), Some("0"));
     }
 
     #[test]

@@ -525,6 +525,11 @@ pub fn run(
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("DARNER_NATIVE_1440P", "1");
+            // A wider output: the full-screen window takes its shape, whatever
+            // size the title makes its window (`lifecycle::fullscreen`).
+            if native_1440p::widened(series_s) {
+                std::env::set_var("DARNER_PICTURE_ASPECT", format!("{}:{}", native_1440p::width(), native_1440p::height()));
+            }
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
