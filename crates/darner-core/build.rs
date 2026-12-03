@@ -13,12 +13,16 @@ struct Locale {
 
 fn main() {
     let dir = Path::new("../../locales");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
         .collect();
     files.sort();
+    for path in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let locales: Vec<Locale> = files.iter().map(|path| {
         serde_json::from_slice(&std::fs::read(path).unwrap())
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()))

@@ -752,7 +752,7 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         card: crate::cardledger::on_card(),
         submit: Vec::new(),
         console,
-        build: env!("DARNER_BUILD").to_owned(),
+        build: crate::start_notice::build().to_owned(),
         scene: dlss.map(|(_, scene, ..)| scene),
         output: dlss.map_or([output.0, output.1], |(_, _, out, _)| out),
         upscaler: match (dlss, crate::streamline::host_upscaler()) {
@@ -1549,7 +1549,7 @@ fn first_start_of_build() -> bool {
     // Under DARNER_HOME when it is set, as the settings file is (codeberg #171).
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let Some(home) = set("DARNER_HOME").or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner"))) else { return false };
-    let build: String = env!("DARNER_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let build: String = crate::start_notice::build().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
     let mark = home.join("advisor-shown").join(build);
     if mark.exists() {
         return false;

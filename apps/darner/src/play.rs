@@ -62,6 +62,9 @@ const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// 2026-12-03: none on the house's windows without it, there again with it).
 const EXACT64_RT: &str = "1";
 
+/// The build this program is (`DARNER_BUILD_NAME`, else the release tag it was built at).
+const BUILD: &str = env!("DARNER_BUILD");
+
 /// The settings the title is started with (`scripts\play-nvidia.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
@@ -1500,7 +1503,7 @@ fn log_stamp(name: &str) -> Option<&str> {
 pub(crate) fn record_startup_error(error: &anyhow::Error) {
     let write = || -> Result<PathBuf> {
         let log = log_file(&home()?.join("logs"))?;
-        let version = darner_hle::start_notice::BUILD;
+        let version = BUILD;
         std::fs::write(&log, format!("# version={version}\nError preparing to play: {error:#}\n"))
             .with_context(|| format!("writing {}", log.display()))?;
         Ok(log)
@@ -1580,7 +1583,7 @@ fn tag_name(json: &str) -> Option<&str> {
 /// request for the release's name, with Windows' own curl.exe and a 5 s limit; nothing is
 /// downloaded or sent but the request. `DARNER_UPDATE_CHECK=0` turns it off.
 fn check_for_update() {
-    if std::env::var("DARNER_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(darner_hle::start_notice::BUILD).is_none() {
+    if std::env::var("DARNER_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(BUILD).is_none() {
         return;
     }
     std::thread::spawn(|| {
@@ -1593,8 +1596,8 @@ fn check_for_update() {
         }
         let Ok(out) = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return };
         let json = String::from_utf8_lossy(&out.stdout);
-        let Some(newer) = tag_name(&json).and_then(|latest| newer_release(darner_hle::start_notice::BUILD, latest)) else { return };
-        println!("A newer Darner is out: {newer} (this is {}). Get it from {DOWNLOAD_AT}", darner_hle::start_notice::BUILD);
+        let Some(newer) = tag_name(&json).and_then(|latest| newer_release(BUILD, latest)) else { return };
+        println!("A newer Darner is out: {newer} (this is {BUILD}). Get it from {DOWNLOAD_AT}");
         let line = format!("NEW VERSION {newer} IS OUT: {}", DOWNLOAD_AT.trim_start_matches("https://").to_ascii_uppercase());
         darner_hle::start_notice::add(&[&line]);
     });
@@ -2517,7 +2520,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release version={BUILD} switches: {}\n{mods_line}{note_lines}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("DARNER_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());

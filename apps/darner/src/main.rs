@@ -589,6 +589,8 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    darner_hle::start_notice::set_build(env!("DARNER_BUILD"));
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.

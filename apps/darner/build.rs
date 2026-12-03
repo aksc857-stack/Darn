@@ -21,6 +21,7 @@
 //! resource file written here, so no resource compiler is needed. It is the icon of the file
 //! in Explorer and on the taskbar; a launcher that starts darner.exe shows its own.
 fn main() {
+    emit_build_env();
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
             icon();
@@ -37,6 +38,52 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={}", def.display());
         }
     }
+}
+
+/// Emits `DARNER_BUILD` (`DARNER_BUILD_NAME` when set, else the nearest `v20*` tag with
+/// commit distance, else the short commit hash). Computed here rather than in `darner-gpu`
+/// so git commits and checkouts only rebuild the CLI crate.
+fn emit_build_env() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DARNER_BUILD_NAME");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&manifest_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let mut watch = vec!["HEAD", "packed-refs", "refs/tags"];
+    let branch_ref = git(&["symbolic-ref", "-q", "HEAD"]);
+    if let Some(r) = branch_ref.as_deref() {
+        watch.push(r);
+    }
+    for rel in watch {
+        if let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", rel])
+            && std::path::Path::new(&p).exists()
+        {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    let build = std::env::var("DARNER_BUILD_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
+                // tag-commits-gHASH
+                Some(d) => {
+                    let mut parts = d.rsplitn(3, '-');
+                    let (_, since, tag) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(&d));
+                    if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
+                }
+                None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
+            }
+        });
+    println!("cargo:rustc-env=DARNER_BUILD={build}");
 }
 /// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
 /// RT_GROUP_ICON that lists them) and hands it to the linker.

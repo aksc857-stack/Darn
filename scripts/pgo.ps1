@@ -8,23 +8,24 @@
 #       the profile is written when the program ends by that switch, and only then (closing the window
 #       writes none). Every run adds to the same profile, so a second scene widens it.
 #   .\scripts\pgo.ps1 use
-#       merges the profile and builds target\release\darner.exe with it. This build's last step works on one
-#       core for 45 to 70 minutes (the plain release build takes about six). If it is done in minutes, the
-#       profile did not apply.
+#       merges the profile and builds target\<profile>\darner.exe with it. Pass -Profile dist
+#       for single-unit Fat LTO (much slower final link); default release uses parallel ThinLTO.
 #
-# The exe built with the profile is likewise the one -Build release starts.
+# The exe built with the profile is likewise the one -Build release starts (with -Profile release).
 # A later plain `cargo build --release --locked -p darner` gives the plain exe back. The profile stays usable
 # after small source changes (a function that changed loses its counts, with a warning), not after large ones.
 #
 #   -Data <folder>        where the profile is kept (default target\pgo-data; no spaces in the path)
 #   -TargetDir <folder>   cargo's target folder, to keep target\release\darner.exe as it is
+#   -Profile <name>       cargo profile to build ('release' ThinLTO, or 'dist' Fat LTO)
 #
 # Merging needs llvm-profdata: `rustup component add llvm-tools` puts the toolchain's own beside rustc; one on
 # the PATH or in Program Files\LLVM is taken otherwise.
 param(
     [Parameter(Mandatory = $true, Position = 0)][ValidateSet('instrument', 'use')][string]$Step,
     [string]$Data = '',
-    [string]$TargetDir = ''
+    [string]$TargetDir = '',
+    [ValidateSet('release', 'dist')][string]$Profile = 'release'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -32,9 +33,9 @@ if (-not $Data) { $Data = Join-Path $root 'target\pgo-data' }
 if ($Data -match '\s') { throw "the profile folder's path has a space in it ($Data): pass -Data <folder>" }
 if (Get-Process darner -ErrorAction SilentlyContinue) { throw 'the game is running: close it first' }
 New-Item -ItemType Directory -Force $Data | Out-Null
-$build = @('build', '--release', '--locked', '-p', 'darner')
+$build = @('build', '--profile', $Profile, '--locked', '-p', 'darner')
 if ($TargetDir) { $build += @('--target-dir', $TargetDir) }
-$exe = Join-Path $(if ($TargetDir) { $TargetDir } else { Join-Path $root 'target' }) 'release\darner.exe'
+$exe = Join-Path $(if ($TargetDir) { $TargetDir } else { Join-Path $root 'target' }) "$Profile\darner.exe"
 $flagsBefore = $env:RUSTFLAGS
 Push-Location $root
 try {

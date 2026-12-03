@@ -13168,7 +13168,7 @@ mod made_once_tests {
         let got: Vec<usize> = std::thread::scope(|s| {
             let cell = &cell;
             let threads: Vec<_> = (1..=8)
-                .map(|n| s.spawn(move || *made_once(cell, || (n % 2 == 0).then_some(n)).unwrap_or(&0)))
+                .map(|n| s.spawn(move || *made_once(cell, || n.is_multiple_of(2).then_some(n)).unwrap_or(&0)))
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
@@ -19937,7 +19937,7 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         // (With the build's name, so a player can tell which exe runs: #306, #307.)
-        let build = crate::start_notice::BUILD;
+        let build = crate::start_notice::build();
         let text = match crate::streamline::shown_per_frame() {
             1 => format!(" | Darner {build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | Darner {build} {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
