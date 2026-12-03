@@ -47,6 +47,8 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 pub(crate) mod roots;
+#[cfg(test)]
+pub(crate) mod fusion;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"

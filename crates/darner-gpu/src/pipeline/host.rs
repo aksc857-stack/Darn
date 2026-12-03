@@ -3663,3 +3663,7 @@ mod root_batch_tests;
 #[cfg(test)]
 #[path = "texture_batch_tests.rs"]
 mod texture_batch_tests;
+
+#[cfg(test)]
+#[path = "mesh_fusion_tests.rs"]
+mod mesh_fusion_tests;
