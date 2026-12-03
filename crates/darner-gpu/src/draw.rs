@@ -3223,6 +3223,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                     // Every root argument is undefined now.
                     self.root_args.clear();
+                    if let Some(fused)=&p.mesh_fusion {fused.ordinary(l);}
                 }
             }
             self.host_roots[usize::from(compute)] = root;

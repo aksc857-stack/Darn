@@ -185,6 +185,7 @@ impl Snapshot {
                 };
                 set_native(list, self.compute(), i as u32, &arg);
             }
+            if let Some(fused)=&self.plan.fusion {fused.ordinary(list);}
         }
     }
 
@@ -235,6 +236,24 @@ impl Snapshot {
         let Some(prefix) = self.fusion_job.as_ref().and_then(|job|job.publish(run,self.plan.words(),execute)) else { return false; };
         super::fusion::recorded(run.records);
         if !execute {return false;}
+        if let Some(shared)=&fused.shared {
+            self.apply(list);
+            // SAFETY: this admitted pipeline uses one full-width root and PSO
+            // in both modes. Prefix/rows are owned and bounded as in the legacy
+            // path; the fallback signature changes only original constants.
+            unsafe {
+                list.SetGraphicsRootShaderResourceView(fused.rows,buffer.GetGPUVirtualAddress()+run.at);
+                list.SetGraphicsRootShaderResourceView(fused.prefix,prefix.buffer.GetGPUVirtualAddress()+prefix.at);
+                list.SetGraphicsRoot32BitConstant(shared.mode,1,0);
+                list.ExecuteIndirect(&self.plan.single,1,&prefix.buffer,prefix.at,&prefix.buffer,prefix.at+12);
+                list.SetGraphicsRoot32BitConstant(shared.mode,0,0);
+                list.ExecuteIndirect(&self.plan.signature,run.records,buffer,run.at,&prefix.buffer,prefix.at+16);
+                for (i,param) in self.plan.layout.params.iter().enumerate() {
+                    if let Param::Words {at,n}=*param {set_native(list,false,i as u32,&Arg::Words(&self.words[at..at+n]));}
+                }
+            }
+            return true;
+        }
         // SAFETY: the same held-run boundaries protect every original binding.
         // Prefix counts choose either one bounded fused dispatch or ALL original
         // records. Both outputs and root rows are list-owned and shader-readable.

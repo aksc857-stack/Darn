@@ -186,6 +186,9 @@ const COMMON: &str = r#"
 #endif
 cbuffer Control : register(b0) { uint sourceRow; uint rowCount; };
 cbuffer Words : register(b1) { uint4 meshWords; uint4 pixelWords; uint paletteIndex; };
+#if SHARED
+cbuffer Mode : register(b250,space1) { uint fusionMode; };
+#endif
 #if FUSED && CONTROLLER
 ByteAddressBuffer rows : register(t248,space1);
 ByteAddressBuffer prefix : register(t249,space1);
@@ -196,6 +199,9 @@ ByteAddressBuffer prefix : register(t1);
 struct Vertex { float4 p : SV_Position; };
 struct Primitive { nointerpolation uint row : DARNER_ROW; nointerpolation uint group : DARNER_GROUP; };
 uint word(uint row, uint n) {
+#if SHARED
+    if (fusionMode==0) return n < 4 ? meshWords[n] : n < 8 ? pixelWords[n-4] : paletteIndex;
+#endif
 #if FUSED
     return rows.Load(row * 288 + (n + FUSION_BASE) * 4);
 #else
@@ -212,6 +218,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     uint row = sourceRow;
     uint originalGroup = group.x;
 #if FUSED
+#if SHARED
+    if (fusionMode!=0) {
+#endif
     uint lo=0, hi=prefix.Load(20);
     // Upper bound skips empty rows, including leading and trailing empty rows.
     [unroll] for (uint step=0;step<8;++step) {
@@ -222,6 +231,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     }
     row=lo;
     originalGroup-=row==0 ? 0 : prefix.Load(64+(row-1)*4);
+#if SHARED
+    }
+#endif
 #endif
     if (lane<3) {
         float2 corner = lane==0 ? float2(-1,-1) : lane==1 ? float2(3,-1) : float2(-1,3);
@@ -254,8 +266,12 @@ float4 main(Vertex v, Primitive p) : SV_Target {
 "#;
 
 fn shader_pair_for(fused: bool, controller: bool) -> (Vec<u8>,Vec<u8>) {
-    let header=format!("#define FUSED {}\n#define CONTROLLER {}\n#define FUSION_BASE {}\n{COMMON}\n",
-        u8::from(fused),u8::from(controller),if controller {2}else{0});
+    shader_pair_for_mode(fused,controller,false)
+}
+
+fn shader_pair_for_mode(fused: bool, controller: bool, shared: bool) -> (Vec<u8>,Vec<u8>) {
+    let header=format!("#define FUSED {}\n#define CONTROLLER {}\n#define SHARED {}\n#define FUSION_BASE {}\n{COMMON}\n",
+        u8::from(fused),u8::from(controller),u8::from(shared),if controller {2}else{0});
     (compile("fusion-ms",&(header.clone()+MESH),"ms_6_6"),
      compile("fusion-ps",&(header+PIXEL),"ps_6_6"))
 }
@@ -292,24 +308,31 @@ fn fixture_params() -> Vec<D3D12_ROOT_PARAMETER1> {
 #[test]
 #[ignore = "tiny hardware-only own process: MESH_FUSION_HARDWARE_TEST=1, debug/error-abort; two 16x16 targets, 12 mesh groups each"]
 fn fused_mesh_matches_separate_draws_with_varying_roots_and_ordered_blending() {
-    hardware_compare(false,false);
+    hardware_compare(false,false,false);
 }
 
 #[test]
 #[ignore = "tiny hardware-only own process: MESH_FUSION_HARDWARE_TEST=1, MESH_FUSION=1/INDIRECT_ROOTS=1, debug;26 mesh groups,16x16 targets"]
 fn held_fused_run_preserves_pixels_and_restores_roots_for_a_following_draw() {
     assert!(fusion::on());
-    hardware_compare(true,false);
+    hardware_compare(true,false,false);
 }
 
 #[test]
 #[ignore = "tiny hardware-only own process: fusion/debug/error-abort;52 mesh groups, four16x16 targets, execute OFF/ON/OFF in one recording"]
 fn held_execute_flips_preserve_pixels_and_ordinary_roots_in_one_recording() {
     assert!(fusion::on());
-    hardware_compare(true,true);
+    hardware_compare(true,true,false);
 }
 
-fn hardware_compare(controller: bool, flip: bool) {
+#[test]
+#[ignore = "tiny RTX4080-only process: shared fusion/debug,52 mesh groups,four16x16 targets; ordinary/fused/ordinary with one PSO and full root widths"]
+fn shared_held_runs_preserve_pixels_and_restore_ordinary_constants_without_pso_changes() {
+    assert!(fusion::on());
+    hardware_compare(true,true,true);
+}
+
+fn hardware_compare(controller: bool, flip: bool, shared: bool) {
     use windows::Win32::Foundation::RECT;
     assert!(crate::asked_for!("DARNER_MESH_FUSION_HARDWARE_TEST"));
     assert!(!crate::switch::on("DARNER_D3D12_WARP"));
@@ -320,9 +343,9 @@ fn hardware_compare(controller: bool, flip: bool) {
     let variants=if flip {4}else{2};
     let _: ID3D12InfoQueue=host.device.cast().expect("debug validation required");
     let (ordinary_ms,ordinary_ps)=shader_pair_for(false,controller);
-    let (fused_ms,fused_ps)=shader_pair_for(true,controller);
+    let (fused_ms,fused_ps)=shader_pair_for_mode(true,controller,shared);
     let root=fixture_root(host);
-    let parameters=controller.then(||super::fusion::parameters(&fixture_params()).unwrap());
+    let parameters=controller.then(||super::fusion::parameters_for(&fixture_params(),shared).unwrap());
     let fused_root=parameters.as_ref().map_or_else(||root.clone(),|p|root_signature(&host.device,&p.native,&[],false).unwrap().0);
     let mut g=GraphicsState::default();
     g.targets.NumRenderTargets=1;g.targets.RTFormats[0]=DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -419,8 +442,10 @@ fn hardware_compare(controller: bool, flip: bool) {
         assert!(!list.keep_pipeline(&fused,&fused_root));
         assert_eq!(list.kept_len(),kept+2,"alternate ownership must be deduplicated");
         let pipeline=HostPipeline {indirect_roots:Plans::new(&fixture_params()),
-            mesh_fusion:Some(Arc::new(super::fusion::Pipeline {root:fused_root.clone(),pso:fused.clone(),rows:params.rows,prefix:params.prefix})),
-            compute:false,mesh:true,pso:ordinary.clone(),root:root.clone(),stages:vec![],slots:0,inputs:vec![],rects:false,name:"synthetic held fusion".into(),state:String::new()};
+            mesh_fusion:Some(Arc::new(super::fusion::Pipeline {root:fused_root.clone(),pso:fused.clone(),rows:params.rows,prefix:params.prefix,
+                shared:params.mode.map(|mode|super::fusion::Shared::new(mode).unwrap())})),
+            compute:false,mesh:true,pso:if shared {fused.clone()}else{ordinary.clone()},root:if shared {fused_root.clone()}else{root.clone()},
+            stages:vec![],slots:0,inputs:vec![],rects:false,name:"synthetic held fusion".into(),state:String::new()};
         let plan=pipeline.indirect_roots.get(&pipeline,10).unwrap();
         assert_eq!(plan.words(),11);
         list.keep(&rows);
@@ -438,7 +463,7 @@ fn hardware_compare(controller: bool, flip: bool) {
                 snapshot.set(1,&Arg::Words(c));snapshot.set(2,&Arg::Srv(address));snapshot.set(3,&Arg::Srv(address));
                 assert!(snapshot.fill(job));last=Some(snapshot);
             }
-            let run=Run {kind:10,pipeline:ordinary.as_raw() as usize,single:true,alone:false,buffer:scratch.as_raw() as usize,
+            let run=Run {kind:10,pipeline:pipeline.pso.as_raw() as usize,single:true,alone:false,buffer:scratch.as_raw() as usize,
                 at:first.unwrap(),step:batch::ROOT_SLOT,records:groups.len() as u32,calls:0,rebinds:[0;2],epoch:0,settled:true};
             runs.push((last.unwrap(),run,scratch.clone(),ticket.unwrap()));
         }
@@ -531,5 +556,5 @@ fn hardware_compare(controller: bool, flip: bool) {
             [(variants-1) as u32,9*(variants-1) as u32,12*(variants-1) as u32,0,0,0,1,9,12]);
     }
     assert_eq!(&read_words(&pack_back,fusion::BYTES as usize)[..6],&[12,1,1,1,0,9]);
-    eprintln!("required hardware fusion fixture passed: {name}, {} total mesh groups, controller={controller}, {variants}16x16 targets, exact RGBA32F match",variants*if controller {13}else{12});
+    eprintln!("required hardware fusion fixture passed: {name}, {} total mesh groups, controller={controller}, shared={shared}, {variants}16x16 targets, exact RGBA32F match",variants*if controller {13}else{12});
 }

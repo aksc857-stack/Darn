@@ -849,6 +849,10 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let mesh_fusion = fusion::build(&params, &samplers, &bound, g, depth_bounds);
+            let (pso,root)=match mesh_fusion.as_ref().filter(|p|p.shared.is_some()) {
+                Some(shared)=>(shared.pso.clone(),shared.root.clone()),
+                None=>(pso,root),
+            };
             return Some(HostPipeline {
                 indirect_roots: crate::indirect::roots::Plans::new(&params),
                 mesh_fusion,
