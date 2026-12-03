@@ -18,9 +18,22 @@ use std::sync::{Arc, OnceLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
+pub(crate) mod probe;
+
+/// Execution may switch only after preparation/resource contracts are fixed.
+/// Evaluate once per complete held run; its metadata records that same choice.
+pub(crate) fn execute() -> bool {
+    #[cfg(test)]
+    if let Some(on)=TEST_EXECUTE.get() { return on; }
+    crate::toggled!("DARNER_MESH_FUSION_EXECUTE")
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static TEST_EXECUTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
 /// Resource read states and pipeline availability are fixed for this process.
-/// A live A/B flip would require retaining the same state contract in both
-/// phases; this prototype is deliberately compared in separate processes.
+/// This preparation flag cannot flip live. Only execute() may change while
+/// both phases keep this same prepared state contract and pipeline availability.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(||crate::asked_for!("DARNER_MESH_FUSION") && super::roots::on())
@@ -58,8 +71,9 @@ pub(crate) fn recorded(records: u32) {
 
 pub(crate) fn line(frames: f64) {
     if !on() {return;}
+    probe::line(frames);
     let c=COUNTS.each_ref().map(|v|v.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/frames.max(1.0));
-    tracing::info!("mesh fusion candidate runs per frame: {:.1} for {:.1} original records; GPU prefix counts select fused or original work",c[0],c[1]);
+    tracing::info!("mesh fusion candidate runs per frame: {:.1} for {:.1} original records; GPU eligibility and execution observations reported separately when enabled",c[0],c[1]);
 }
 
 /// Output: dispatch xyz, fused-record count, original-record count, row count,
@@ -70,7 +84,7 @@ pub(crate) fn line(frames: f64) {
 /// title-work budget. Nonempty non-linear shapes cause fallback; a zero in any
 /// dimension preserves the original record's empty execution.
 macro_rules! pack_body { () => { r#"
-void pack(uint start, uint stride, uint words, uint rows, uint dest) {
+void pack(uint start, uint stride, uint words, uint rows, uint dest, bool execute) {
     uint total = 0;
     bool valid = rows > 1 && rows <= 128 && words <= 64;
     for (uint i = 0; i < min(rows,128u); ++i) {
@@ -87,6 +101,14 @@ void pack(uint start, uint stride, uint words, uint rows, uint dest) {
     output.Store(dest+12,valid && total != 0 ? 1 : 0);
     output.Store(dest+16,valid ? 0 : rows);
     output.Store(dest+20,rows);
+#ifdef FUSION_PROFILE
+    bool eligible=valid && total!=0;
+    uint seen[9]={eligible ? 1 : 0,eligible ? rows : 0,eligible ? total : 0,
+        valid ? 0 : 1,valid ? 0 : rows,valid && total==0 ? 1 : 0,
+        eligible && execute ? 1 : 0,eligible && execute ? rows : 0,eligible && execute ? total : 0};
+    // Same nine atomic operations in both execute phases; no argument changes.
+    [unroll] for (uint k=0;k<9;++k) { uint was; notes.InterlockedAdd(20+k*4,seen[k],was); }
+#endif
 }
 "# }; }
 
@@ -98,11 +120,16 @@ ByteAddressBuffer records : register(t0);
 RWByteAddressBuffer output : register(u0);
 "#,pack_body!(),r#"
 [RootSignature(RS)] [numthreads(1,1,1)]
-void main() { pack(start,stride,words,rows,0); }
+void main() { pack(start,stride,words,rows,0,true); }
 "#);
 
 const BATCH_PACK: &str = concat!(r#"
+#ifdef FUSION_PROFILE
+#define RS "SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+RWByteAddressBuffer notes : register(u1);
+#else
 #define RS "SRV(t0), SRV(t1), UAV(u0)"
+#endif
 ByteAddressBuffer records : register(t0);
 ByteAddressBuffer jobs : register(t1);
 RWByteAddressBuffer output : register(u0);
@@ -112,7 +139,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= 128) return;
     uint4 job=jobs.Load4(id.x*16);
     if (job.z == 0) return;
-    pack(job.x,288,job.y,job.z,id.x*576);
+    pack(job.x,288,job.y,job.z,id.x*576,job.w!=0);
 }
 "#);
 
@@ -142,7 +169,7 @@ impl Ticket {
     /// Publish only a complete, compatible run, in its last row. The helper
     /// sees every run in this batch at once; recording draws adds no compute
     /// dispatch or compute-root mutation of its own.
-    pub(crate) fn publish(&self, run: &super::merge::Run, words: u32) -> Option<Prefix> {
+    pub(crate) fn publish(&self, run: &super::merge::Run, words: u32, execute: bool) -> Option<Prefix> {
         use super::batch::ROOT_SLOT;
         if run.kind!=10 || run.records<2 || run.buffer!=self.batch.source || run.step!=ROOT_SLOT {return None;}
         let relative=run.at.checked_sub(u64::from(self.batch.base))?;
@@ -157,7 +184,7 @@ impl Ticket {
         unsafe {
             let p=(self.batch.metadata as *mut u32).add(self.row as usize*4);
             p.write_volatile(start);p.add(1).write_volatile(words);
-            p.add(3).write_volatile(0);p.add(2).write_volatile(run.records);
+            p.add(3).write_volatile(u32::from(execute));p.add(2).write_volatile(run.records);
         }
         Some(Prefix {buffer:self.batch.output.clone(),at:u64::from(self.row)*u64::from(BYTES)})
     }
@@ -169,15 +196,18 @@ pub(crate) fn open(list: &crate::host::HostList, source: &ID3D12Resource, base: 
     if !on() {return None;}
     static PASS: OnceLock<Option<super::Clamp>> = OnceLock::new();
     let pass=PASS.get_or_init(|| {
-        match super::make_from(&crate::host::host()?.device,BATCH_PACK) {
+        let source=if probe::on() {format!("#define FUSION_PROFILE\n{BATCH_PACK}")} else {BATCH_PACK.to_owned()};
+        match super::make_from(&crate::host::host()?.device,&source) {
             Ok(pass)=>Some(pass),
             Err(error)=>{tracing::warn!(%error,"mesh fusion packer unavailable; original records retained");None}
         }
     }).as_ref()?;
+    let notes=if probe::on() {Some(list.budget()?.1)} else {None};
     let (metadata,mapped)=list.scratch(METADATA_BYTES)?;
     let output=list.copy_scratch(OUTPUT_BYTES)?;
     // SAFETY: the list-owned upload covers all128 initially-disabled jobs.
     unsafe {std::ptr::write_bytes(mapped,0,METADATA_BYTES as usize)};
+    let timed=crate::cardmeter::begin_fusion(&list.list,crate::cardmeter::Own::FusionPrefix);
     // SAFETY: all buffers are retained by this list, source is already clamped
     // and shader-readable, output is fresh COMMON, and2x64 bounded jobs launch.
     let size=unsafe {
@@ -186,10 +216,12 @@ pub(crate) fn open(list: &crate::host::HostList, source: &ID3D12Resource, base: 
         list.list.SetComputeRootShaderResourceView(0,source.GetGPUVirtualAddress());
         list.list.SetComputeRootShaderResourceView(1,metadata);
         list.list.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
+        if let Some(notes)=notes {list.list.SetComputeRootUnorderedAccessView(3,notes);}
         list.list.Dispatch(MAX_RECORDS.div_ceil(64),1,1);
         list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,prefix_state())]);
         source.GetDesc().Width
     };
+    crate::cardmeter::end(&list.list,timed);
     list.fusion_prefix(&output);
     Some(Arc::new(Batch {source:source.as_raw() as usize,base,source_size:size,metadata:mapped as usize,output}))
 }

@@ -90,9 +90,12 @@ pub(crate) enum Own {
     TitleBarrier = 5,
     TitleSync = 6,
     TitleGroups = 7,
+    FusionPrefix = 8,
+    FusionEnabled = 9,
+    FusionDisabled = 10,
 }
 
-const OWNS: usize = 8;
+const OWNS: usize = 11;
 const OWN_NAMES: [&str; OWNS] = [
     "preludes ahead of the title's lists (lists of their own)",
     "DLSS evaluation (inside the title's lists)",
@@ -102,6 +105,9 @@ const OWN_NAMES: [&str; OWNS] = [
     "title legacy barrier submissions (sampled, inside title lists)",
     "title pipeline sync submissions (sampled, inside title lists)",
     "title barrier group submissions (sampled, inside title lists)",
+    "mesh fusion prefix preparation (sampled, inside title lists)",
+    "held mesh runs with fusion requested, including GPU fallbacks (sampled, inside title lists)",
+    "held original mesh runs with fusion prepared (sampled, inside title lists)",
 ];
 
 fn clamp_times() -> bool { crate::asked_for!("DARNER_CLAMP_TIMES") }
@@ -124,6 +130,27 @@ pub(crate) fn begin_clamp(list: &ID3D12GraphicsCommandList, kind: Own) -> Span {
     begin_weighted(list, Kind::Own(kind), weight)
 }
 
+fn fusion_times() -> bool { crate::asked_for!("DARNER_MESH_FUSION_TIMES") }
+static FUSION_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn fusion_sample_period() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(||std::env::var("DARNER_MESH_FUSION_SAMPLE").ok()
+        .and_then(|v|v.parse::<u32>().ok()).unwrap_or(16).clamp(1,1024))
+}
+
+/// These spans surround the emitted prefix pass or held draw run, not the
+/// earlier State::bind that can defer its commands. They share the existing
+/// query ownership, bounded ring and weighted sampling; totals overlap title
+/// list time and are not exclusive, independently removable frame costs.
+pub(crate) fn begin_fusion(list: &ID3D12GraphicsCommandList, kind: Own) -> Span {
+    if !fusion_times() || !times() || (kind as usize)<Own::FusionPrefix as usize {return Span::NONE;}
+    static NEXT: [AtomicU64;3]=[const {AtomicU64::new(0)};3];
+    let weight=fusion_sample_period();
+    if !crate::sampling::selected(NEXT[kind as usize-Own::FusionPrefix as usize].fetch_add(1,Relaxed),weight) {return Span::NONE;}
+    begin_weighted(list,Kind::Own(kind),weight)
+}
+
 fn title_barrier_times() -> bool { crate::asked_for!("DARNER_TITLE_BARRIER_TIMES") }
 static TITLE_BARRIER_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -136,7 +163,7 @@ fn title_barrier_sample_period() -> u32 {
 /// Time exactly the caller's existing barrier command. The closure also runs
 /// once when profiling is off, unsampled or out of query space.
 pub(crate) fn record_title_barrier(list: &ID3D12GraphicsCommandList, kind: Own, record: impl FnOnce()) {
-    let span = if title_barrier_times() && times() && (kind as usize) >= Own::TitleBarrier as usize {
+    let span = if title_barrier_times() && times() && (Own::TitleBarrier as usize..=Own::TitleGroups as usize).contains(&(kind as usize)) {
         static NEXT: [AtomicU64; OWNS] = [const { AtomicU64::new(0) }; OWNS];
         let weight = title_barrier_sample_period();
         if crate::sampling::selected(NEXT[kind as usize].fetch_add(1,Relaxed), weight) {
@@ -494,6 +521,7 @@ fn begin_weighted(list: &ID3D12GraphicsCommandList, kind: Kind, weight: u32) -> 
             DROPPED.fetch_add(1, Relaxed);
         }
         match kind {
+            Kind::Own(o) if o as usize >= Own::FusionPrefix as usize => { FUSION_DROPPED.fetch_add(1,Relaxed); }
             Kind::Own(o) if o as usize >= Own::TitleBarrier as usize => { TITLE_BARRIER_DROPPED.fetch_add(1,Relaxed); }
             Kind::Own(o) if o as usize >= Own::Clamp as usize => { CLAMP_DROPPED.fetch_add(1,Relaxed); }
             _ => {}
@@ -860,7 +888,9 @@ fn report(t: &Times) {
         tracing::info!("  card times: title's lists, {name}: {:6.2} ms a frame in {:6.1} lists", ms(us), n as f64 / frames);
     }
     for (i, name) in OWN_NAMES.iter().enumerate() {
-        if i >= Own::TitleBarrier as usize {
+        if i >= Own::FusionPrefix as usize {
+            if !fusion_times() { continue; }
+        } else if i >= Own::TitleBarrier as usize {
             if !title_barrier_times() { continue; }
         } else if i >= Own::Clamp as usize && !clamp_times() { continue; }
         let (us, n) = t.own[i];
@@ -873,6 +903,10 @@ fn report(t: &Times) {
     if title_barrier_times() {
         tracing::info!(one_in=title_barrier_sample_period(), untimed=TITLE_BARRIER_DROPPED.load(Relaxed),
             "title barrier timings are weighted samples inside title totals; untimed pairs since start");
+    }
+    if fusion_times() {
+        tracing::info!(one_in=fusion_sample_period(),untimed=FUSION_DROPPED.load(Relaxed),
+            "mesh fusion timings are weighted samples inside title totals; untimed pairs since start");
     }
 }
 
@@ -1073,6 +1107,7 @@ mod tests {
         assert_eq!(pipeline_sample_period(), 8);
         if clamp_times() { assert!(times()); assert_eq!(clamp_sample_period(),8); }
         if title_barrier_times() { assert!(times()); assert_eq!(title_barrier_sample_period(),8); }
+        if fusion_times() { assert!(times()); assert_eq!(fusion_sample_period(),8); }
         let host = crate::host::host().expect("software host required");
         let _: ID3D12InfoQueue = host.device.cast().expect("validation required");
         // SAFETY: read-only adapter query before synthetic commands.
@@ -1086,6 +1121,8 @@ mod tests {
         ).unwrap();
         let mut picked = Vec::new();
         let mut own_picked = Vec::new();
+        let fusion_kinds=[Own::FusionPrefix,Own::FusionEnabled,Own::FusionDisabled];
+        let mut fusion_picked:[Vec<u32>;3]=Default::default();
         let barrier_kinds = [Own::TitleBarrier, Own::TitleSync, Own::TitleGroups];
         let mut barrier_picked: [Vec<u32>; 3] = Default::default();
         let mut recorded_barriers = 0;
@@ -1104,7 +1141,12 @@ mod tests {
             for _ in 0..512 {
                 let span = begin_named(&list.list, "synthetic sampled");
                 let own = begin_clamp(&list.list, Own::BatchClamp);
+                let fusion_spans=fusion_kinds.map(|kind|begin_fusion(&list.list,kind));
                 list.list.Dispatch(1,1,1);
+                for (i,span) in fusion_spans.into_iter().enumerate() {
+                    end(&list.list,span);
+                    if span.raw()!=u32::MAX {fusion_picked[i].push(span.raw());}
+                }
                 end(&list.list, own);
                 end_pipeline(&list.list, span, 1);
                 if span.raw() != u32::MAX { picked.push(span.raw()); }
@@ -1133,6 +1175,10 @@ mod tests {
                 assert_eq!(DROPPED.load(Relaxed), 0);
                 for pair in &own_picked { assert_eq!(meter.pending.iter().find(|p|p.0==*pair).unwrap().3,8); }
                 assert_eq!(CLAMP_DROPPED.load(Relaxed),0);
+                for picked in &fusion_picked {
+                    for pair in picked {assert_eq!(meter.pending.iter().find(|p|p.0==*pair).unwrap().3,8);}
+                }
+                assert_eq!(FUSION_DROPPED.load(Relaxed),0);
                 for (i, kind) in barrier_kinds.iter().enumerate() {
                     for &(pair, entry, _, weight, _) in &meter.pending {
                         if matches!(entry, Kind::Own(o) if o == *kind) {
@@ -1169,6 +1215,14 @@ mod tests {
             } else { assert!(pairs.is_empty()); }
         }
         eprintln!("title barrier samples: {:?}; {recorded_barriers} actual commands",barrier_picked.map(|p|p.len()));
+        for (kind,pairs) in fusion_kinds.iter().zip(&fusion_picked) {
+            if fusion_times() {
+                assert!(!pairs.is_empty() && pairs.len()<512);
+                assert_eq!(meter.times.own[*kind as usize].1,pairs.len() as u64*8);
+                assert!(pairs.iter().all(|pair|!meter.pending.iter().any(|p|p.0==*pair)));
+            } else {assert!(pairs.is_empty());}
+        }
+        eprintln!("fusion timing samples: {:?}; weights and completed resolution verified",fusion_picked.map(|p|p.len()));
     }
 
     #[test]

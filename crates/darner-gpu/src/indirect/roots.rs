@@ -189,13 +189,24 @@ impl Snapshot {
     }
 
     pub(crate) fn record(&self, owner: &crate::host::HostList, run: &super::merge::Run, buffer: &ID3D12Resource) {
+        let execute=super::fusion::execute();
+        let timed=if self.plan.kind==10 && super::fusion::on() {
+            crate::cardmeter::begin_fusion(&owner.list,if execute {
+                crate::cardmeter::Own::FusionEnabled
+            } else { crate::cardmeter::Own::FusionDisabled })
+        } else {crate::cardmeter::Span::NONE};
+        self.record_inner(owner,run,buffer,execute);
+        crate::cardmeter::end(&owner.list,timed);
+    }
+
+    fn record_inner(&self, owner: &crate::host::HostList, run: &super::merge::Run, buffer: &ID3D12Resource, execute: bool) {
         // Root-bearing signatures belong to the pipeline's Plan, not the
         // process-wide cache of plain signatures. Retain one even if the title
         // releases its pipeline and this final held snapshot before submission.
         if run.records > 1 { owner.keep_command_signature(&self.plan.signature); }
         let list = &owner.list;
         if self.plan.kind == 10 { census::recorded(run.records, self.plan.pixel, self.pixel_sequence); }
-        if self.record_fused(list, run, buffer) { return; }
+        if self.record_fused(list, run, buffer, execute) { return; }
         self.apply(list);
         let (signature, at) = if run.records == 1 {
             COUNTS[2].fetch_add(1, Relaxed);
@@ -219,9 +230,11 @@ impl Snapshot {
         }
     }
 
-    fn record_fused(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource) -> bool {
+    fn record_fused(&self, list: &ID3D12GraphicsCommandList, run: &super::merge::Run, buffer: &ID3D12Resource, execute: bool) -> bool {
         let Some(fused) = &self.plan.fusion else { return false; };
-        let Some(prefix) = self.fusion_job.as_ref().and_then(|job|job.publish(run,self.plan.words())) else { return false; };
+        let Some(prefix) = self.fusion_job.as_ref().and_then(|job|job.publish(run,self.plan.words(),execute)) else { return false; };
+        super::fusion::recorded(run.records);
+        if !execute {return false;}
         // SAFETY: the same held-run boundaries protect every original binding.
         // Prefix counts choose either one bounded fused dispatch or ALL original
         // records. Both outputs and root rows are list-owned and shader-readable.
@@ -244,7 +257,6 @@ impl Snapshot {
         // Even a zero-count ExecuteIndirect invalidates signature-written root
         // constants. Restore the COMPLETE ordinary state, matching State's cache.
         self.apply(list);
-        super::fusion::recorded(run.records);
         true
     }
 }
