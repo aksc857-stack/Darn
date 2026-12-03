@@ -96,6 +96,13 @@ pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
 }
 pub mod fence;
 pub mod frame;
+mod shader_sources;
+/// Capture selected native shader containers at registration, even when their
+/// pipelines remain excluded. The caller must first validate this absolute
+/// folder with darner_core::ensure_outside_repo. No GPU work is requested.
+pub fn capture_shader_sources(folder: std::path::PathBuf, hashes: &str) -> anyhow::Result<()> {
+    shader_sources::configure(folder, hashes)
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

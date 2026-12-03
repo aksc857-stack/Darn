@@ -37,6 +37,7 @@ pub use darner_gpu::frame::decline_coupled_interval;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use darner_gpu::frame_phase;
 pub use darner_gpu::frames_begun;
+pub use darner_gpu::capture_shader_sources;
 #[cfg(windows)]
 pub use darner_gpu::cpu_mirror_files;
 

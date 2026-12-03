@@ -113,10 +113,12 @@ pub(crate) fn kept() -> [u64; 7] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let mut registered = false;
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            registered = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(windows)]
@@ -137,7 +139,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 masked_twin: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    if registered {
+        crate::shader_sources::record(&shader.hash, shader.stage, &shader.container);
+    }
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1390,6 +1397,25 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "CPU-only own process: configures one process-wide selected-source capture"]
+    fn selected_source_is_saved_at_registration_without_translating_or_building_a_pipeline() {
+        let folder = tempfile::tempdir().unwrap();
+        let bytes = b"synthetic container intentionally not translatable";
+        let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
+        crate::capture_shader_sources(folder.path().to_owned(), &hash).unwrap();
+        let first = shader("pixel", bytes);
+        assert!(first.translated.get().is_none(), "capture must not ask for translation");
+        let path = folder.path().join(format!("{hash}.pixel.cdxil"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, "an existing capture is retained").unwrap();
+        let second = shader("pixel", bytes);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(second.translated.get().is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "an existing capture is retained");
+    }
 
     #[cfg(windows)]
     fn program(words: &[u32]) -> darner_shader::NativeProgram {

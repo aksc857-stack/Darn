@@ -18,6 +18,15 @@ fn prepare_capture_folder(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path).with_context(|| format!("creating capture folder {}", path.display()))
 }
 
+/// Native-source capture is separate from translation, so excluded pipelines
+/// can be inspected without enabling them. Reject repository destinations first.
+#[cfg(any(windows, test))]
+fn prepare_shader_sources(path: &Path, hashes: &str) -> Result<()> {
+    darner_core::ensure_outside_repo(path)?;
+    let absolute = std::path::absolute(path)?;
+    darner_hle::capture_shader_sources(absolute, hashes)
+}
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -362,6 +371,11 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();
     let cfg = darner_core::Config::load()?;
+    if let Some(folder) = std::env::var_os("DARNER_SHADER_CAPTURE") {
+        let hashes = std::env::var("DARNER_SHADER_CAPTURE_HASHES")
+            .context("DARNER_SHADER_CAPTURE requires an explicit DARNER_SHADER_CAPTURE_HASHES list")?;
+        prepare_shader_sources(Path::new(&folder), &hashes)?;
+    }
     #[cfg(any(feature = "diagnostics", feature = "frame-capture"))]
     if let Some(folder) = std::env::var_os("DARNER_CAPTURE") {
         prepare_capture_folder(Path::new(&folder))?;
@@ -1596,6 +1610,17 @@ impl LoaderLock {
 #[cfg(test)]
 mod package_tests {
     use super::check_package_files;
+
+    #[test]
+    fn shader_sources_reject_source_trees_before_creating_the_output_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".darner-root"), "").unwrap();
+        let forbidden = source.join("native/nested");
+        assert!(super::prepare_shader_sources(&forbidden, "0123456789abcdef").is_err());
+        assert!(!source.join("native").exists());
+    }
 
     #[test]
     fn capture_folder_is_created_outside_source_trees_only() {
