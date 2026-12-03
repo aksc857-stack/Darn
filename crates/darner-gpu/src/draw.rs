@@ -7571,14 +7571,18 @@ impl State {
     /// December2026 inventory found hundreds of image-only dispatches per
     /// frame, so that policy can add clamps between unchanged argument reads.
     ///
-    /// Opt-in until measured. Keep the ordinary mode1 rules for every buffer
+    /// The RTX4080 at PCIe4x4,4K DLSSBalanced, no frame generation: six settled
+    /// eight-second A/B phases measured50.25ms off versus48.43ms on (3December2026).
+    /// All three off/on pairs improved with similar draw counts and intact scenery.
+    /// Enabled by default; `DARNER_INDIRECT_TEXTURE_BATCH=0` retains the control.
+    /// Keep the ordinary mode1 rules for every buffer
     /// writer, unknown program, external ambient pass, and aliased-target mode.
     /// Image writes still make waits necessary: this does not remove a title
     /// barrier or infer independence between the dispatches' texture accesses.
     /// Recorded argument copies and recording/reset boundaries still invalidate
     /// through their existing paths. No argument or count bounds are relaxed.
     fn dispatched(&mut self, p: &HostPipeline) {
-        if crate::asked_for!("DARNER_INDIRECT_TEXTURE_BATCH")
+        if crate::toggled!("DARNER_INDIRECT_TEXTURE_BATCH")
             && batches() == 1
             && !crate::alias_rt::on()
             && !p.stages.is_empty()

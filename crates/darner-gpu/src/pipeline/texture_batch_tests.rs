@@ -62,7 +62,7 @@ fn texture_dispatches_reuse_arguments_and_buffer_writes_and_copies_invalidate_th
     assert!(crate::switch::on("DARNER_D3D12_WARP"));
     assert_eq!(crate::draw::batches(),1);
     assert!(!crate::indirect::roots::on());
-    let enabled=crate::switch::on("DARNER_INDIRECT_TEXTURE_BATCH");
+    let enabled=crate::toggled!("DARNER_INDIRECT_TEXTURE_BATCH");
     let host=host().unwrap();
     assert!(host.adapter_name().unwrap().1,"actual software adapter required");
     let _:ID3D12InfoQueue=host.device.cast().expect("strict debug layer required");
