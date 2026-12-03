@@ -1212,7 +1212,7 @@ const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
 
 /// Stack-inline word buffer for root-signature cache lookups, avoiding heap
 /// allocation on cache hits.
-struct RootSigKeyBuf {
+pub(super) struct RootSigKeyBuf {
     inline: [u32; 256],
     len: usize,
     spill: Vec<u32>,
@@ -1254,7 +1254,7 @@ impl RootSigKeyBuf {
         }
     }
 
-    fn into_boxed_slice(self) -> Box<[u32]> {
+    pub(super) fn into_boxed_slice(self) -> Box<[u32]> {
         if self.spill.is_empty() {
             self.inline[..self.len].into()
         } else {
@@ -1273,8 +1273,18 @@ fn root_sig_key(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
 ) -> Option<RootSigKeyBuf> {
     use windows::core::Interface;
-    let mut key = RootSigKeyBuf::new();
     let raw = device.as_raw() as usize as u64;
+    root_layout_key(raw, flags, params, samplers)
+}
+
+/// The same lossless key without requiring a device in CPU-only census tests.
+pub(super) fn root_layout_key(
+    raw: u64,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+) -> Option<RootSigKeyBuf> {
+    let mut key = RootSigKeyBuf::new();
     key.extend([
         raw as u32,
         (raw >> 32) as u32,
@@ -1369,7 +1379,9 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)
+    let made = root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)?;
+    super::root_profile::register(device, &made.0, params, samplers, compute);
+    Ok(made)
 }
 
 fn root_signature_in(

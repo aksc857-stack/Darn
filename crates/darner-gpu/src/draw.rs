@@ -3206,6 +3206,7 @@ impl State {
         }
         self.rested(list);
         let root = p.root.as_raw() as usize;
+        crate::pipeline::root_profile::bind(compute, p.mesh, self.host_roots[usize::from(compute)], root);
         if self.host_roots[usize::from(compute)] != root {
             #[cfg(test)]
             {
