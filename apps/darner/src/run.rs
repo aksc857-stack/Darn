@@ -478,6 +478,20 @@ pub fn run(
             if xess { "on" } else if available.dlss { "asked, DLSS takes the upscalings" } else { "asked, not available (see the log)" },
             upscaler.filter(|_| xess).map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
+        // XeSS-FG (`DARNER_XESS_FG=1`): its swap chain is made at the first upscaling.
+        let (fg_asked, fg_loaded) = darner_hle::xess::framegen();
+        if fg_asked {
+            println!(
+                "frame gen      XeSS-FG {}",
+                if fg_loaded {
+                    "loaded (up to 4x on Intel Arc, 2x elsewhere; DARNER_FRAMEGEN_X or F1 sets it)"
+                } else if xess {
+                    "asked, not available (libxess_fg.dll and libxell.dll beside libxess.dll: see the log)"
+                } else {
+                    "asked, needs XeSS upscaling"
+                }
+            );
+        }
     }
     if asked.any() {
         println!(

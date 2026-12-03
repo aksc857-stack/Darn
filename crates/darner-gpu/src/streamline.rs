@@ -1564,8 +1564,9 @@ pub fn upscale(up: &Upscale) -> Taken {
     let dlss = !given_up && plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
     // (Nothing for frame generation once DLSS is given up, as above.)
+    // (XeSS Frame Generation reads the same inputs too, where XeSS-SR takes the upscalings.)
     let native_fg = !given_up && plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire);
-    let framegen = native_fg || !given_up && fsr::noting();
+    let framegen = native_fg || !given_up && (fsr::noting() || crate::xess::fg::noting());
     // One upscaler per dispatch: XeSS only where DLSS does not take it.
     let xess_loaded = !dlss && crate::xess::available();
     if !dlss && !framegen && !xess_loaded {
@@ -3124,7 +3125,7 @@ const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
@@ -3132,7 +3133,8 @@ fn framegen_wanted() -> u32 {
 }
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
-/// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
+/// at the start, so our swap chain is Streamline's proxy, FidelityFX's or XeSS-FG's (the F1
+/// menu asks).
 /// Whether frame generation can run and is asked for now (menu, switch or
 /// cycle): the swap chain keeps all its back buffers then
 /// (`crate::host::swap_buffers_now`).
@@ -3141,7 +3143,18 @@ pub(crate) fn framegen_asked() -> bool {
 }
 
 pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain() || crate::xess::fg::live()
+}
+
+/// Whether DLSS Frame Generation has the presents (XeSS-FG then stays off).
+pub(crate) fn dlss_framegen_ready() -> bool {
+    FG_READY.load(Acquire)
+}
+
+/// Whether the velocity pass's camera is to be recorded and matched to the upscalings: FSR 4
+/// frame generation and XeSS-FG read it.
+pub(crate) fn framegen_camera_wanted() -> bool {
+    fsr::ml_active() || crate::xess::fg::noting()
 }
 
 /// Which frame generation provider is ready at the presenter.
@@ -3150,6 +3163,8 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
         Some("DLSS")
     } else if fsr::live_swap_chain() {
         Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
+    } else if crate::xess::fg::live() {
+        Some("XeSS")
     } else {
         None
     }
@@ -3167,6 +3182,7 @@ pub(crate) fn shown_per_frame() -> u32 {
     match framegen_reading() {
         FramegenReading::Dlss(Some(per)) => per.max(1),
         FramegenReading::Fsr => 2,
+        FramegenReading::Xess(per) => per.max(1),
         _ => 1,
     }
 }
@@ -3177,11 +3193,16 @@ pub(crate) enum FramegenReading {
     Dlss(Option<u32>),
     /// The FSR backend enables 2x but exposes no presented-frame counter.
     Fsr,
+    /// XeSS-FG: the frames it queued at the last present.
+    Xess(u32),
 }
 
 pub(crate) fn framegen_reading() -> FramegenReading {
     if fsr::shown_per_frame().is_some() {
         return FramegenReading::Fsr;
+    }
+    if let Some(per) = crate::xess::fg::shown_per_frame() {
+        return FramegenReading::Xess(per);
     }
     match FG_PER.load(Relaxed) {
         FG_DISABLED => FramegenReading::Off,
@@ -3723,6 +3744,7 @@ pub(crate) fn line(frames: f64) {
     ]
     .map(|c| c.swap(0, Relaxed));
     crate::xess::line(frames);
+    crate::xess::fg::line(frames);
     let opened = BINK_MOVIES_OPENED.swap(0, Relaxed);
     let closed = BINK_MOVIES_CLOSED.swap(0, Relaxed);
     tracing::info!(

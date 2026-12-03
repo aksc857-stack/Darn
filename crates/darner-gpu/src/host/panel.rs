@@ -513,6 +513,11 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> StatRow {
             theme::MINT,
         ),
         FramegenReading::Fsr => (tr("panel.metric.fsr3_frame_generation").to_owned(), tr("panel.frame_generation.fsr_target").to_owned(), theme::MINT),
+        FramegenReading::Xess(per) => (
+            tr_format("panel.frame_generation.xess_multiplier", &[&per]),
+            tr_format("panel.frame_generation.shown_fps", &[&format_args!("{:.1}", fps * f64::from(per))]),
+            theme::MINT,
+        ),
     };
     StatRow::Metric { label, value, color, bold: true, small: false }
 }
@@ -1889,7 +1894,8 @@ mod tests {
         assert_eq!(told(27.5, Dlss(Some(1))), "FRAME GEN 1X: SHOWN 27.5 FPS");
         assert_eq!(told(27.5, Dlss(Some(2))), "FRAME GEN 2X: SHOWN 55.0 FPS");
         assert_eq!(told(27.5, Fsr), "FSR 3 FRAME GEN: TARGET 2X");
-        rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr)]);
+        assert_eq!(told(27.5, Xess(4)), "XESS FRAME GEN 4X: SHOWN 110.0 FPS");
+        rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr), generated(999.9, Xess(4))]);
     }
 
     /// The upscaling row names DLSS's mode and preset, and fits the box.

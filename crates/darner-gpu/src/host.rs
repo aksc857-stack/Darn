@@ -11366,6 +11366,7 @@ impl Host {
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
         crate::streamline::fsr::presented(&chain, frame);
+        crate::xess::fg::presented();
         SHOWN_SENT[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = presentation.presenter.as_mut() else {
@@ -11772,7 +11773,7 @@ impl Host {
         // present tags the latest (frame generation).
         for run in runs {
             let id = run.take_upscale();
-            if crate::streamline::fsr::ml_active() {
+            if crate::streamline::framegen_camera_wanted() {
                 let camera = std::mem::take(&mut run.deferred().framegen_camera);
                 crate::streamline::submitted(id, Some(camera));
             } else if id != 0 {
@@ -15197,7 +15198,7 @@ impl HostList {
 
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
-        if crate::streamline::fsr::ml_active() {
+        if crate::streamline::framegen_camera_wanted() {
             self.record_framegen_camera(|camera| camera.mark_upscale());
         }
         crate::streamline::discard_pending(self.upscale.swap(id, Ordering::Relaxed));
@@ -18802,6 +18803,7 @@ impl Presenter {
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
         crate::streamline::fsr::presented(&self.swap_chain, frame);
+        crate::xess::fg::presented();
         let call_us = call_began.map(|began| began.elapsed().as_micros() as u64);
         if let Some(smooth) = self.smooth.as_mut() {
             // SAFETY: plain queries of our own live swap chain, under the presenter's lock.
@@ -20235,6 +20237,9 @@ impl Host {
                 composed && overlay.is_some(),
                 video,
             );
+            // XeSS-FG: this frame's depth and motion vectors, tagged last
+            // in the list before the Present, and its present id.
+            crate::xess::fg::before_present(list);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -20304,6 +20309,7 @@ impl Host {
                     && !present_aside::on()
                     && !crate::streamline::swap_chain_proxied()
                     && !crate::streamline::fsr::live_swap_chain()
+                    && !crate::xess::fg::live()
             });
             match due {
                 Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
@@ -20443,6 +20449,10 @@ impl Host {
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain.
             let fsr = crate::streamline::fsr::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc);
+            // XeSS-FG (where neither DLSS's nor FSR 3's frame generation
+            // has the presents): its proxy swap chain, made once, at the
+            // start (`xess::fg::start_flags`).
+            let fsr = fsr.or_else(|| crate::xess::fg::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc));
             // A queue of the swap chain's own (`DARNER_PRESENT_QUEUE=1`), where no frame
             // generation takes the swap chain.
             let mut own = None;

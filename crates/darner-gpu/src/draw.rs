@@ -6943,7 +6943,7 @@ impl State {
     }
 
     fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::streamline::fsr::ml_active() {
+        if !crate::streamline::framegen_camera_wanted() {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };

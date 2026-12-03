@@ -87,6 +87,9 @@ macro_rules! once {
     }};
 }
 
+/// XeSS Frame Generation (`DARNER_XESS_FG=1`), loaded from the folder `libxess.dll` is in.
+pub(crate) mod fg;
+
 /// What the user asked for, read from the environment once.
 #[derive(Clone, Debug)]
 pub struct Asked {
@@ -178,6 +181,7 @@ pub fn init(asked: &Asked) -> bool {
                     "XeSS: libxess.dll loaded; XeSS takes the title's upscalings that DLSS does not"
                 );
                 let _ = LIB.set(functions);
+                fg::init(dir);
                 return true;
             }
             Err(e) => why.push(e),
@@ -188,6 +192,12 @@ pub fn init(asked: &Asked) -> bool {
         why.join("; ")
     );
     false
+}
+
+/// XeSS Frame Generation: whether it was asked for (`DARNER_XESS_FG=1`),
+/// and whether its libraries are loaded (for the start's lines).
+pub fn framegen() -> (bool, bool) {
+    (fg::asked(), fg::loaded())
 }
 
 /// Whether XeSS is loaded and not given up.
