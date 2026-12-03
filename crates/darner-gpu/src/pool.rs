@@ -31,8 +31,11 @@ const BLOCK: u64 = 64 << 20;
 const GROWTH_BACKOFF_MS: u64 = 500;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// The same while the card has room ([`room`]): 2 GiB of them (64 were kept
+/// before, 4 GiB, for reuse as the card filled; halved 2026-12-04: fewer of
+/// the PC's commit kept for a reuse the fill makes rarer, and with
+/// `DARNER_SPARE_SCALE=1` the budget caps them lower still on most cards).
+const SPARE_KEPT: usize = 32;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
 /// host-memory pressure reduces it further to one block or none.

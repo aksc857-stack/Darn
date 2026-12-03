@@ -149,6 +149,11 @@ $settings = @{
     # Textures: pool with no blocks made ahead, 24 ms a pass with catch-up, levels not on demand (as play mode, #205)
     DARNER_TEXTURE_POOL = '1'; DARNER_RIPE_BLOCKS = '0'; DARNER_TEXTURE_NO_WAIT = '1'; DARNER_TEXTURE_CATCHUP = '1'
     DARNER_TEXTURE_STAGE_MS = '24'; DARNER_LEVELS_ON_DEMAND = '0'
+    # Windows of title memory cover only what was asked (WINDOW_GROW) and an ask without a length reads no
+    # further than its buffer (WINDOW_BUFFER_END; such windows held about 3.7 GB of an 8 GB card's shared
+    # memory in one log); empty texture blocks kept for reuse are capped by the card's budget (SPARE_SCALE;
+    # the plain cap is halved to 32 blocks, 2 GiB, in code). Not measured on a rig.
+    DARNER_WINDOW_GROW = '1'; DARNER_WINDOW_BUFFER_END = '1'; DARNER_SPARE_SCALE = '1'
     # DARNER_POOL_SMALL=auto, as play mode: small textures at 4 KiB in blocks of their own with a discrete NVIDIA
     # card (about 2.4 GB less on the card at the bench); other cards keep 64 KiB steps until tested
     DARNER_PRELUDE_UPLOADS = '1'; DARNER_SHOW_NEW_LATER = '1'; DARNER_POOL_SMALL = 'auto'; DARNER_TABLED_REREAD = '1'

@@ -117,6 +117,20 @@ const SETTINGS: &[(&str, &str)] = &[
     // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
     // thread's asking 27.5 ms a frame against 30.1, flicker counts the same.
     ("DARNER_ASK_JOIN_COST", "1"),
+    // Windows of title memory (what the card reads of the game's own buffers) cover only
+    // what was asked and grow when more is (WINDOW_GROW), and an ask without a length
+    // reads no further than its buffer (WINDOW_BUFFER_END): windows that each covered
+    // their whole 4 MiB cell and the reach past it held about 3.7 GB of an 8 GB card's
+    // shared memory in one log. A changed window's copies may lag a frame behind each
+    // other meanwhile; not measured on a rig.
+    ("DARNER_WINDOW_GROW", "1"),
+    ("DARNER_WINDOW_BUFFER_END", "1"),
+    // The empty 64 MiB texture blocks kept for reuse while the card has room are capped
+    // by the card's memory budget (SPARE_SCALE; with DARNER_RIPE_BLOCKS=0 here, a 16 GiB
+    // card keeps 8 blocks, 512 MiB) under the plain cap, SPARE_BLOCKS, halved to 32
+    // blocks, 2 GiB. Fewer may make more allocations as the card fills; not measured
+    // on a rig.
+    ("DARNER_SPARE_SCALE", "1"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_PACK_SMALL", "1"),
