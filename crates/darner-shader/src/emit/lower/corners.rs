@@ -4,7 +4,7 @@
 //! The vertex pipelines' fallback ([`crate::emit::barycentric`]) has a geometry stage hand the
 //! pixel program each corner's values and a barycentric basis. A geometry stage cannot follow a
 //! mesh stage, so those pixel programs had approximate barycentrics, a third each (the doors of
-//! the prison cell drew a fixed pattern on every copy: `docs/arc-a770.md`, 2026-12-02). Here the
+//! the prison cell drew a fixed pattern on every copy: VIctory-NVIDIA's `docs/arc-a770.md`, 2026-12-02). Here the
 //! mesh program gives the same things itself. Lane n exports vertex n and primitive n, so a
 //! triangle's corners are other lanes' vertices: each export is also kept in group shared memory,
 //! and where the program ends, after a group barrier, each lane reads its primitive's three
