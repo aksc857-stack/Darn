@@ -520,6 +520,7 @@ impl Shader {
     /// The handle of the root CBV of root parameter `slot`, made in the
     /// entry block.
     pub fn root_cbv_handle(&mut self, slot: u8) -> V {
+        super::mesh_fusion::native_cbv(self,slot);
         if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -944,6 +945,7 @@ impl Shader {
             || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
             || !self.root_buffer_indices.is_empty()
+            || super::mesh_fusion::shared(&self)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -976,14 +978,18 @@ impl Shader {
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
             for (slot, _) in self.root_cbvs.clone() {
+                let (value,bytes)=if slot==super::mesh_fusion::MODE_SLOT && super::mesh_fusion::shared(&self) {
+                    let ty=self.m.named_struct("FusionMode",vec![self.t.i32]);
+                    let p=self.m.ptr(ty);(self.m.undef(p),4)
+                } else {(u,65536)};
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
-                    Some(self.m.md_value(u)),
+                    Some(self.m.md_value(value)),
                     Some(empty),
                     Some(i32c(&mut self, ROOT_CBV_SPACE)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
-                    Some(i32c(&mut self, 65536)),
+                    Some(i32c(&mut self, bytes)),
                     None,
                 ];
                 cbv_list.push(Some(self.m.md_node(ops)));
@@ -994,7 +1000,7 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
-            if !self.root_buffer_indices.is_empty() && self.fusion.is_none() {
+            if !self.root_buffer_indices.is_empty() && (self.fusion.is_none() || super::mesh_fusion::shared(&self)) {
                 let ty = self.m.named_struct("RootBufferIndex", vec![self.t.i32]);
                 let pointer = self.m.ptr(ty);
                 let value = self.m.undef(pointer);

@@ -2696,6 +2696,7 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         super::mesh_fusion::prepare(&mut self.s).map_err(Stop::Fail)?;
+        self.cur=self.s.entry;
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
         self.pair_safe = !counted;
@@ -3212,7 +3213,7 @@ impl<'a> Lower<'a> {
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         if opcode == 94 && let Some(state) = &self.s.fusion && let Some(group) = state.group {
-            return Val::I32(if c == 0 { group } else { self.s.m.i32(0) });
+            return Val::I32(group[usize::from(c)]);
         }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
