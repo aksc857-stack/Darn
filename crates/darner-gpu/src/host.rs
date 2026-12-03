@@ -21228,6 +21228,26 @@ impl Host {
         }
     }
 
+    /// Whether this card can use Resizable BAR (GPU upload heaps): NVIDIA RTX 30
+    /// series and newer (Ampere, device 0x22xx+), AMD RX 5000 series and newer
+    /// (RDNA 1, device 0x73xx+). Older cards (Turing, Polaris, Vega) get the
+    /// same "not supported" answer with the BIOS setting on or off (#82).
+    fn card_supports_rebar(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return false;
+        };
+        // SAFETY: a plain DXGI query.
+        let desc = match unsafe { adapter.GetDesc1() } {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        match desc.VendorId {
+            0x10DE => desc.DeviceId >= 0x2200, // NVIDIA: Ampere and newer
+            0x1002 => desc.DeviceId >= 0x7300, // AMD: RDNA 1 and newer
+            _ => false,
+        }
+    }
+
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
     /// that offer it); logged once.
@@ -21259,11 +21279,19 @@ impl Host {
                         "the CPU cannot map the card's memory: this Windows is older than Windows 11 24H2 (build 26100), which GPU upload heaps need besides Resizable BAR; slower, and less tested"
                     );
                     crate::start_notice::add(&["The card's memory is not mapped: this needs Windows 11 24H2", "or newer (and Resizable BAR on) for speed, and the card", "is lost (device removed) far less often", ""]);
-                } else {
+                } else if self.card_supports_rebar() {
+                    // The card can use Resizable BAR but it is off (or the driver is too old).
                     tracing::warn!(
                         "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or the driver is too old for GPU upload heaps); slower, less tested, and in players' logs about three times as many device losses an hour"
                     );
                     crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed,", "and the card is lost (device removed) far less often", ""]);
+                } else {
+                    // The card cannot use Resizable BAR at all (Turing, Polaris, Vega, ...).
+                    // The BIOS setting would not help; say the memory is just not mapped.
+                    tracing::warn!(
+                        "the CPU cannot map the card's memory: this card does not support Resizable BAR; slower, less tested, and in players' logs about three times as many device losses an hour"
+                    );
+                    crate::start_notice::add(&["This card's memory is not mapped by the CPU", "(no Resizable BAR support); slower, less tested,", "and the card is lost (device removed) more often", ""]);
                 }
             }
             supported
