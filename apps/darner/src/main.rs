@@ -809,11 +809,12 @@ fn main() -> Result<()> {
                 if let Some(n) = jobs.filter(|&n| n > 0) {
                     switches.extend(["--jobs".to_owned(), n.to_string()]);
                 }
-                return match preload_ui::run(&std::env::current_exe()?, folder, &switches) {
-                    preload_ui::Outcome::Finished(done) => std::process::exit(done?.code().unwrap_or(1)),
-                    preload_ui::Outcome::PlayNow => std::process::exit(10),
-                    preload_ui::Outcome::Quit => std::process::exit(11),
+                let code = match preload_ui::run(&std::env::current_exe()?, folder, &switches) {
+                    preload_ui::Outcome::Finished(done) => done?.code().unwrap_or(1),
+                    preload_ui::Outcome::PlayNow => 10,
+                    preload_ui::Outcome::Quit => 11,
                 };
+                std::process::exit(code);
             }
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
