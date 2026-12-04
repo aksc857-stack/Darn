@@ -19,49 +19,68 @@ fn api() -> Option<&'static Api> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Absolute path plus restricted search for its dependencies; module is
         // deliberately retained for process lifetime, including thread locals.
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
         let lib = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x1000) };
         if lib.is_null() { return None; }
+        // SAFETY: `lib` is loaded and never freed; the name is a NUL-terminated C string.
         let open = unsafe { GetProcAddress(lib, c"darner_ds_open".as_ptr()) };
+        // SAFETY: as for `open`.
         let read = unsafe { GetProcAddress(lib, c"darner_ds_read".as_ptr()) };
+        // SAFETY: as for `open`.
         let close = unsafe { GetProcAddress(lib, c"darner_ds_close".as_ptr()) };
         if open.is_null() || read.is_null() || close.is_null() { return None; }
+        // SAFETY: as for `open`.
         let limits = unsafe { GetProcAddress(lib, c"darner_ds_get_limits".as_ptr()) };
         Some(Api {
+            // SAFETY: non-null exports of the bridge, which declares them with these signatures
+            // (`tools/native-dstorage-bridge/bridge.cpp`); the module stays loaded.
             open: unsafe { std::mem::transmute::<*const c_void, Open>(open) },
+            // SAFETY: as for `open`.
             read: unsafe { std::mem::transmute::<*const c_void, Read>(read) },
+            // SAFETY: as for `open`.
             close: unsafe { std::mem::transmute::<*const c_void, Close>(close) },
+            // SAFETY: as for `open`, and checked for null first.
             limits: if limits.is_null() { None } else { Some(unsafe { std::mem::transmute::<*const c_void, Limits>(limits) }) },
         })
     }).as_ref()
 }
 
 pub(super) struct NativeFile { context: *mut c_void, api: &'static Api }
-// The bridge owns a reference to the DirectStorage file object. Its per-thread
+// SAFETY: the bridge owns a reference to the DirectStorage file object. Its per-thread
 // queues and status buffers are independent, and a shared borrow keeps this
 // context alive until every synchronous read has completed.
 unsafe impl Send for NativeFile {}
+// SAFETY: as for `Send`: concurrent reads through `&self` use the bridge's per-thread queues.
 unsafe impl Sync for NativeFile {}
 impl NativeFile {
     pub(super) fn open(file: &File) -> Option<Self> {
         let api=api()?; let mut context=std::ptr::null_mut();
+        // SAFETY: the handle is the borrowed, open `file`; `context` is a valid out-pointer.
         let result=unsafe { (api.open)(file.as_raw_handle().cast(), &mut context) };
         (result >= 0 && !context.is_null()).then_some(Self { context, api })
     }
     pub(super) fn limits(&self) -> Option<(u32, u32, u64)> {
         let limits = self.api.limits?;
         let (mut slots, mut wait_ms, mut staging_bytes) = (0, 0, 0);
+        // SAFETY: three valid out-pointers to locals.
         unsafe { limits(&mut slots, &mut wait_ms, &mut staging_bytes) };
         Some((slots, wait_ms, staging_bytes))
     }
     pub(super) fn read(&self, output: &mut [u8], offset: u64) -> Result<usize,i32> {
         let len=u32::try_from(output.len()).map_err(|_| -1)?;
-        // Pending native writes target bridge-owned staging, never this output.
+        // SAFETY: `context` is open and `output` is `len` writable bytes. Pending
+        // native writes target bridge-owned staging, never this output.
         // The bridge copies into this slice only after successful completion.
         let hr=unsafe { (self.api.read)(self.context, output.as_mut_ptr().cast(), len, offset) };
         if hr < 0 { Err(hr) } else { Ok(output.len()) }
     }
 }
-impl Drop for NativeFile { fn drop(&mut self) { unsafe { (self.api.close)(self.context) } } }
+impl Drop for NativeFile {
+    fn drop(&mut self) {
+        // SAFETY: `context` came from `open` and is closed once, here, after every borrow has ended.
+        unsafe { (self.api.close)(self.context) }
+    }
+}
 
 #[cfg(test)]
 mod tests {
