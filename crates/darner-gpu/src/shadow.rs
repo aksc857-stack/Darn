@@ -2985,16 +2985,74 @@ impl Flights {
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
+/// AVX2 fast path ported from `ProjectLeonida/mandy` `653f60d37` (PR #2699,
+/// `bobcatchris`, GPL-3.0), refined to store only differing bytes into `title`
+/// so neighbouring bytes written concurrently by the title are never overwritten.
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    let mut differs = 0u8;
-    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
-        let wrote = if *n != *h { 0xffu8 } else { 0 };
-        let merged = (*t & !wrote) | (*n & wrote);
-        differs |= merged ^ *t;
-        *t = merged;
-        *h = (*h & !wrote) | (*n & wrote);
+    let n = now.len().min(held.len()).min(title.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified above and all three slices cover `n` bytes.
+        return unsafe { merge_piece_avx2(now, held, title, n) };
     }
-    differs != 0
+    merge_piece_scalar(&now[..n], &mut held[..n], &mut title[..n])
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    let mut differs = false;
+    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
+        if *n != *h {
+            *h = *n;
+            if *t != *n {
+                *t = *n;
+                differs = true;
+            }
+        }
+    }
+    differs
+}
+
+/// [`merge_piece`] with 32-byte AVX2 comparisons: skips 32-byte blocks where
+/// `now == held` without writing either `held` or `title`, and updates only
+/// differing bytes when a block has changes.
+///
+/// # Safety
+/// AVX2 must be supported and `now`, `held`, `title` must each hold at least
+/// `len` non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: usize) -> bool {
+    use std::arch::x86_64::*;
+    let mut differs = false;
+    let mut i = 0;
+    let np = now.as_ptr();
+    let hp = held.as_mut_ptr();
+    let tp = title.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, all pointers valid for `len` bytes.
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i).cast());
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            let eq_mask = _mm256_movemask_epi8(eq);
+            if eq_mask != -1i32 {
+                _mm256_storeu_si256(hp.add(i).cast(), vn);
+                let mut changed = !(eq_mask as u32);
+                while changed != 0 {
+                    let bit = changed.trailing_zeros() as usize;
+                    let val = *np.add(i + bit);
+                    let dst = tp.add(i + bit);
+                    if *dst != val {
+                        *dst = val;
+                        differs = true;
+                    }
+                    changed &= changed - 1;
+                }
+            }
+        }
+        i += 32;
+    }
+    differs | merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len])
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -3135,6 +3193,38 @@ mod relay_tests {
         let (title1, held1) = (title.clone(), held.clone());
         assert!(!merge_piece(&now, &mut held, &mut title));
         assert_eq!((title, held), (title1, held1));
+    }
+
+    #[test]
+    fn merge_piece_avx2_matches_scalar_across_lengths_and_patterns() {
+        for len in [0usize, 1, 15, 31, 32, 33, 63, 64, 65, 97, 128, 131] {
+            let held0: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37).wrapping_add(5)) as u8).collect();
+            let mut now = held0.clone();
+            let mut title0 = held0.clone();
+            for i in 0..len {
+                if i % 11 == 0 || i == len.saturating_sub(1) {
+                    now[i] ^= 0x5a;
+                }
+                if i % 7 == 0 {
+                    title0[i] = 0xc3;
+                }
+                if i % 17 == 0 && i < len {
+                    // Both GPU and title wrote the same new byte: held updates, title unchanged.
+                    now[i] = 0x77;
+                    title0[i] = 0x77;
+                }
+            }
+            let (mut h_fast, mut t_fast) = (held0.clone(), title0.clone());
+            let (mut h_ref, mut t_ref) = (held0.clone(), title0.clone());
+            let c_fast = merge_piece(&now, &mut h_fast, &mut t_fast);
+            let c_ref = super::merge_piece_scalar(&now, &mut h_ref, &mut t_ref);
+            assert_eq!(c_fast, c_ref, "changed mismatch at len={len}");
+            assert_eq!(h_fast, h_ref, "held mismatch at len={len}");
+            assert_eq!(t_fast, t_ref, "title mismatch at len={len}");
+            // Second pass with identical now/held is a no-op.
+            assert!(!merge_piece(&now, &mut h_fast, &mut t_fast));
+            assert_eq!(t_fast, t_ref);
+        }
     }
 
     #[test]
