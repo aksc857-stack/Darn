@@ -432,18 +432,24 @@ The cost is the same as `DARNER_NR=1`; only the effect strength changes.
 
 ### Setup
 
-1. Obtain `dlssnr_host.dll` and `nvngx_dlssnr.dll` from the community DLSS 5
-   Neural Render build.
-2. Place both beside `darner.exe`, or in a `dlss5/` subfolder next to it, or
-   set the paths explicitly:
+1. `darner get-dlss5` fetches both files into the Darner folder's `dlss5-sdk`
+   (about 158 MB, once), the way `darner get-dlss` fetches NVIDIA's. The
+   runtime is chosen by this PC's card: `nvngx_dlssnr.dll` for the 50 series,
+   `nvngx_dlssnr_40.dll` for the 40 and `nvngx_dlssnr_30.dll` for the 30, each
+   saved under the one name the bridge asks the driver for.
+2. Or name them yourself, beside `darner.exe` (or in a `dlss5/` subfolder), or
+   explicitly:
    - `DARNER_NR_HOST=<path to dlssnr_host.dll>`
    - `DARNER_NR_RUNTIME=<path to nvngx_dlssnr.dll>`
 3. Set `DARNER_NR=1` (or use F1 → PICTURE → DLSS 5 NEURAL RENDER).
 
-The bridge is not part of this repository and is not downloaded: without the two
-files the pass stays off and a line in the log says what it looked for. Only an
-8-bit back buffer (`R8G8B8A8` or `B8G8R8A8`) can be handed over; on any other
-format the pass stays off rather than guess.
+Neither file is part of this repository and nothing of them ships here: they are
+community builds published at `github.com/JDui/GUI-DLSS5`, fetched at your
+request from that project, which sets their terms. `SOURCE.txt` beside them
+records the commit fetched and each file's SHA-256. Without them the pass stays
+off and one line says what it looked for. Only an 8-bit back buffer
+(`R8G8B8A8` or `B8G8R8A8`) can be handed over; on any other format the pass
+stays off rather than guess.
 
 ### Switches
 
