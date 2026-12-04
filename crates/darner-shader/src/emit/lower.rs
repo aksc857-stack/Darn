@@ -4583,14 +4583,22 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, keep, r, t)
     }
 
-    /// Holds a pixel float colour output to `[-65024, 65024]` (`DARNER_HDR_CLAMP`).
-    /// Prevents >65504 values from becoming `+Inf` in 16-bit float host targets
-    /// (which the title's tonemap turns into black blobs/glitter).
-    fn clamp_hdr(&mut self, f: V) -> V {
-        if !hdr_clamp() {
-            return f;
+    /// Scrubs NaN/Inf (`DARNER_NAN_SCRUB`) and holds pixel float colour outputs
+    /// to `[-65024, 65024]` (`DARNER_HDR_CLAMP`) without repeating the integer
+    /// NaN test when both switches are active.
+    fn scrub_and_clamp_colour(&mut self, f: V) -> V {
+        match (nan_scrub(), hdr_clamp()) {
+            (true, true) => {
+                let finite = self.scrub_nan_value(f);
+                let min = self.s.m.f32((-HDR_MAX).to_bits());
+                let max = self.s.m.f32(HDR_MAX.to_bits());
+                let lo = self.binary(35, finite, min); // FMax
+                self.binary(36, lo, max) // FMin
+            }
+            (true, false) => self.scrub_nan_value(f),
+            (false, true) => self.clamp_hdr_value(f),
+            (false, false) => f,
         }
-        self.clamp_hdr_value(f)
     }
 
     fn clamp_hdr_value(&mut self, f: V) -> V {
@@ -14527,7 +14535,7 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { { let f = self.scrub_nan(f); self.clamp_hdr(f) } } else { f })
+                    (".f32", if colour { self.scrub_and_clamp_colour(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -14537,7 +14545,7 @@ impl<'a> Lower<'a> {
                     // `DARNER_NAN_SCRUB=1`: a colour a pixel shader writes is
                     // 0 where it is NaN, so one bad value does not spread
                     // through the title's blur and temporal passes.
-                    let f = if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f };
+                    let f = if colour { self.scrub_and_clamp_colour(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
