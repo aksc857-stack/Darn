@@ -1223,11 +1223,13 @@ fn only_shown_changes(mut done: crate::rig::Written) -> crate::rig::Written {
 }
 
 /// `text` in the box's letters: upper case, `;` as `,`, and anything the font lacks as a space.
+/// Accented letters (Á, Ñ) and Chinese are kept.
 fn drawn_text(text: &str) -> String {
     text.chars()
-        .map(|c| match c.to_ascii_uppercase() {
+        .flat_map(char::to_uppercase)
+        .map(|c| match c {
             ';' => ',',
-            c if c.is_ascii_alphanumeric() || "./%-><*:_=()+,!? ".contains(c) => c,
+            c if c.is_alphanumeric() || "./%-><*:_=()+,!? ".contains(c) => c,
             _ => ' ',
         })
         .collect()
@@ -1937,14 +1939,21 @@ const CAPITALS: &[&str] = &[
 /// first (`title`) or only a sentence's first (else). The names in [`CAPITALS`], a letter
 /// before a digit (F1, L3) and a single letter (SERIES X) stay as they are; a letter after a
 /// digit (2X, 2560X1440) is made small, but not the K of 4K.
-fn cased(text: &str, title: bool) -> String {
+///
+/// Letters with accents (Á, Ñ) are letters of their word. `spanish` writes a title as a
+/// sentence, as Spanish does, and the words of one letter Y, O, A and U small.
+fn cased(text: &str, title: bool, spanish: bool) -> String {
+    // Latin, Greek and Cyrillic letters; Chinese has no case and is left as it is.
+    let letter = |c: char| c.is_alphabetic() && (c as u32) < 0x2e80;
+    let title = title && !spanish;
+    let small_words: &[&str] = if spanish { &["A", "Y", "O", "U"] } else { &["A"] };
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut start_of_sentence = true;
     let mut i = 0;
     while i < chars.len() {
-        if !chars[i].is_ascii_alphabetic() {
-            if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(char::is_ascii_alphanumeric) {
+        if !letter(chars[i]) {
+            if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(|&c| c.is_ascii_digit() || letter(c)) {
                 start_of_sentence = true;
             } else if chars[i].is_ascii_digit() {
                 start_of_sentence = false;
@@ -1954,27 +1963,28 @@ fn cased(text: &str, title: bool) -> String {
             continue;
         }
         let begin = i;
-        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        while i < chars.len() && letter(chars[i]) {
             i += 1;
         }
         let word: String = chars[begin..i].iter().collect();
         let after_digit = begin > 0 && chars[begin - 1].is_ascii_digit();
         let before_digit = chars.get(i).is_some_and(char::is_ascii_digit);
-        let upper = word.to_ascii_uppercase();
+        let upper = word.to_uppercase();
+        let lower = word.to_lowercase();
+        let one_letter = i - begin == 1;
         // A name (darner.exe), or the end of a word after an apostrophe (STEP'S, DON'T).
         let in_a_name = begin > 0 && matches!(chars[begin - 1], '.' | '\'');
         let shown = if in_a_name {
-            word.to_ascii_lowercase()
+            lower
         } else if after_digit {
-            if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { word.to_ascii_lowercase() }
-        } else if before_digit || CAPITALS.contains(&upper.as_str()) || (word.len() == 1 && (title || upper != "A")) {
+            if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { lower }
+        } else if before_digit || CAPITALS.contains(&upper.as_str()) || (one_letter && (title || !small_words.contains(&upper.as_str()))) {
             upper
         } else if title || start_of_sentence {
-            let mut w = word.to_ascii_lowercase();
-            w[..1].make_ascii_uppercase();
-            w
+            let mut letters = lower.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
         } else {
-            word.to_ascii_lowercase()
+            lower
         };
         out.push_str(&shown);
         start_of_sentence = false;
@@ -1983,11 +1993,11 @@ fn cased(text: &str, title: bool) -> String {
 }
 
 fn nice(text: &str) -> String {
-    cased(menu_text(text), true)
+    cased(menu_text(text), true, darner_core::i18n::spanish())
 }
 
 fn sentence(text: &str) -> String {
-    cased(menu_text(text), false)
+    cased(menu_text(text), false, darner_core::i18n::spanish())
 }
 
 /// `text` broken into lines at most `room` pixels wide in `face`.
@@ -4400,6 +4410,7 @@ mod tests {
     #[test]
     fn drawn_text_keeps_the_fonts_letters() {
         assert_eq!(drawn_text("a; b'c"), "A, B C");
+        assert_eq!(drawn_text("ñandú; 画面"), "ÑANDÚ, 画面");
     }
 
     /// The read-only line: never run, all still auto, or how many the player changed.
@@ -6094,6 +6105,25 @@ mod tests {
         assert_eq!(sentence("SAVED TO BINDINGS.INI AND USED"), "Saved to bindings.ini and used");
         assert_eq!(nice("RT (SHOOT, ACCELERATE)"), "RT (Shoot, Accelerate)");
         assert_eq!(sentence("INTERFACE. 0% IS OFF"), "Interface. 0% is off");
+    }
+
+    /// Spanish: accented letters belong to their word, titles are written as sentences, and
+    /// the words of one letter Y, O, A and U are small; key names (Q, E, X) keep their capital.
+    #[test]
+    fn spanish_texts_are_shown_in_ordinary_letters() {
+        assert_eq!(cased("CALIDAD DE TEXTURAS", true, true), "Calidad de texturas");
+        assert_eq!(cased("GENERACIÓN DE FRAMES", true, true), "Generación de frames");
+        assert_eq!(cased("ÚLTIMO AÑO", true, true), "Último año");
+        assert_eq!(cased("PÁGINAS: Q Y E, O IZQUIERDA Y DERECHA", false, true), "Páginas: Q y E, o izquierda y derecha");
+        assert_eq!(cased("MOVERSE A LA IZQUIERDA", true, true), "Moverse a la izquierda");
+        assert_eq!(cased("SERIES X O S", true, true), "Series X o S");
+        assert_eq!(cased("A 1080P LOS VALORES", false, true), "A 1080p los valores");
+        assert_eq!(cased("LÍMITE DE FPS (F2)", true, true), "Límite de FPS (F2)");
+        assert_eq!(cased("GUARDADO. YA ACTIVO", false, true), "Guardado. Ya activo");
+        // English keeps a capital on every word of a title, accented or not.
+        assert_eq!(cased("CAFÉ AU LAIT", true, false), "Café Au Lait");
+        // Chinese has no case and is left as it is.
+        assert_eq!(cased("画面 DLSS 模式", true, false), "画面 DLSS 模式");
     }
 
     /// A key held down makes one press as it goes down; an arrow held makes another after
