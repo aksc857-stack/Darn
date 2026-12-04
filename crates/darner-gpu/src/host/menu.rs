@@ -4522,7 +4522,7 @@ mod binds {
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 25] = [
+    pub(super) const ROWS: [(&str, &str); 29] = [
         ("MoveUp", "menu.binding.move_up"),
         ("MoveDown", "menu.binding.move_down"),
         ("MoveLeft", "menu.binding.move_left"),
@@ -4547,6 +4547,10 @@ mod binds {
         ("LookDown", "menu.binding.look_down"),
         ("LookLeft", "menu.binding.look_left"),
         ("LookRight", "menu.binding.look_right"),
+        ("HoldLeftStick", "menu.binding.hold_left_stick"),
+        ("HoldRightStick", "menu.binding.hold_right_stick"),
+        ("HoldLT", "menu.binding.hold_lt"),
+        ("HoldRT", "menu.binding.hold_rt"),
         (SENSITIVITY, "menu.binding.sensitivity"),
     ];
 

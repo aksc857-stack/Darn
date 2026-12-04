@@ -2166,6 +2166,14 @@ close" after 4-20 minutes.
 - **Key bindings in F1**: pick a line, press the key. Saved to
   `%LOCALAPPDATA%\darner\bindings.ini` and used at once. While F1 is open the
   mouse is free and does not move the game.
+- **Held sticks and triggers from the mouse** (`HoldLeftStick`,
+  `HoldRightStick`, `HoldLT`, `HoldRT`; by default Z, C, 1 and 3 on a US
+  keyboard, the same keys by place on others, added to an older `bindings.ini`
+  unless it uses them): while the key is down the mouse places that stick
+  anywhere in its circle, or pulls that trigger part way, and it stays there;
+  the camera does not move meanwhile. For car jacking and the other mini games
+  that want a stick or trigger held at a spot. With two keys down, the mouse
+  moves the one pressed last and the other keeps its place.
 - **Pads**: DualSense and DualSense Edge, DualShock 4 over USB, Bluetooth or
   Sony's adapter, with rumble; Stadia pads; no-name USB pads
   (`darner pads` shows their buttons). Mouse and keyboard no longer hide the

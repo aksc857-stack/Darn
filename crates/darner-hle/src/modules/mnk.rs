@@ -79,6 +79,9 @@ const BUTTONS: &[(&str, u32)] = &[
 /// and fishing need it pushed and held).
 const AXES: [&str; 10] =
     ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
+/// The keys that, held, have the mouse place a stick or pull a trigger and keep it there
+/// (`gameinput::Hold`): car jacking wants both sticks held at points of a circle.
+const HOLDS: [&str; 4] = ["HoldLeftStick", "HoldRightStick", "HoldLT", "HoldRT"];
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -166,6 +169,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+    holds: [Vec<u8>; 4],
     sensitivity: f32,
 }
 
@@ -207,6 +211,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
+        holds: Default::default(),
         sensitivity: 0.045,
     };
     for (i, line) in file.lines().enumerate() {
@@ -235,6 +240,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
+        } else if let Some(index) = HOLDS.iter().position(|s| s.eq_ignore_ascii_case(out)) {
+            b.holds[index].extend(keys);
         } else {
             let index = AXES
                 .iter()
@@ -345,8 +352,22 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 /// and keyboard is off or the file does not read. That path used only its own table, so
 /// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
 /// and the Y key the Y button (user report, v2026.11.30.01).
+/// A hold key ([`HOLDS`]) is in it too, pressing no button (0): it is taken, so it does not
+/// also drive the table's control or reach the title.
 pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
-    config().map(|b| b.buttons.clone())
+    config().map(|b| b.buttons.iter().copied().chain(b.holds.iter().flatten().map(|&k| (k, 0))).collect())
+}
+
+/// Which of [`HOLDS`] are held down, in its order; `None` while mouse and keyboard is off.
+pub(crate) fn holds_down() -> Option<[bool; 4]> {
+    let b = config()?;
+    Some(std::array::from_fn(|i| {
+        b.holds[i].iter().any(|&vk| {
+            // SAFETY: plain query.
+            let down = unsafe { GetAsyncKeyState(vk.into()) } < 0;
+            if is_mouse_button(vk) { down || latched(vk) } else { down }
+        })
+    }))
 }
 
 /// The keys `bindings.ini` binds to the triggers and the left stick, in `AXES`' order (LT, RT,

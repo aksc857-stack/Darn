@@ -595,17 +595,43 @@ const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 /// between by a second start or by the player) was emptied and written over by the second,
 /// and the keys the player had set were gone. The letters are `letters`' (the player's
 /// layout, `gameinput::printed_letters`: Z/Q/S/D on AZERTY); a file still exactly as shipped
-/// holds no key of the player's and is the defaults, written again for that layout.
+/// holds no key of the player's and is the defaults, written again for that layout. A file
+/// from before the hold keys gets their default lines added ([`new_holds`]).
 fn default_bindings(file: &Path, letters: &[u8; 26]) -> std::io::Result<()> {
     let laid_out = laid_out(MNK_BINDINGS, letters);
-    if std::fs::read_to_string(file).is_ok_and(|old| old == MNK_BINDINGS && old != laid_out) {
-        return std::fs::write(file, laid_out);
+    if let Ok(old) = std::fs::read_to_string(file) {
+        if old == MNK_BINDINGS && old != laid_out {
+            return std::fs::write(file, laid_out);
+        }
+        let holds = new_holds(&old, &laid_out);
+        if holds.is_empty() {
+            return Ok(());
+        }
+        let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+        return std::fs::OpenOptions::new().append(true).open(file)?.write_all(format!("{gap}{holds}").as_bytes());
     }
     match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
         Ok(mut new) => new.write_all(laid_out.as_bytes()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// The `Hold...` lines of `defaults` that `old` does not set, leaving out one whose key `old`
+/// already uses (that key keeps its binding).
+fn new_holds(old: &str, defaults: &str) -> String {
+    let setting = |line: &str| line.split('#').next().and_then(|l| l.split_once('=')).map(|(name, keys)| (name.trim().to_owned(), keys.to_owned()));
+    let set: Vec<_> = old.lines().filter_map(setting).collect();
+    defaults
+        .lines()
+        .filter(|line| {
+            setting(line).is_some_and(|(name, key)| {
+                name.starts_with("Hold")
+                    && !set.iter().any(|(n, keys)| n.eq_ignore_ascii_case(&name) || keys.split(',').any(|k| k.trim().eq_ignore_ascii_case(key.trim())))
+            })
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 /// `text`, a `bindings.ini`, with each key that is one letter (`W`, not `Mouse1`) as
@@ -3543,10 +3569,14 @@ mod tests {
         default_bindings(&file, &other).unwrap();
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.lines().any(|l| l == "MoveUp = Z") && written.lines().any(|l| l == "RT = Mouse1"));
-        for own in ["Y = E\nSensitivity = 0.3\n", ""] {
+        // A file of the player's: kept, with the hold lines it lacks added, but none for a key
+        // it uses (C) or a hold it sets.
+        let holds = "HoldLeftStick = Z\nHoldLT = 1\n";
+        let kept = format!("Y = C\nHoldRT = 4\n{holds}");
+        for own in ["Y = C\nHoldRT = 4\n", "Y = C\nHoldRT = 4", &kept] {
             std::fs::write(&file, own).unwrap();
-            default_bindings(&file, &other).expect("a file already there is not an error");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+            default_bindings(&file, &us).expect("a file already there is not an error");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
         }
         // no folder to write in: an error, and nothing made
         let nowhere = home.join("gone").join("bindings.ini");

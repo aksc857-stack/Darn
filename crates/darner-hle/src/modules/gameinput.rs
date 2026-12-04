@@ -711,6 +711,74 @@ impl MouseLook {
     }
 }
 
+/// `bindings.ini`'s hold keys (`HoldLeftStick`, `HoldRightStick`, `HoldLT`, `HoldRT`): while
+/// one is down, the mouse places that stick or pulls that trigger, and it stays where it was
+/// left (car jacking wants both sticks held at points of a circle). The mouse drives the one
+/// whose key went down last; the others keep their place. Let go, a control is at rest again.
+/// The title's mouse does not move meanwhile, and does not jump after; with the native mouse
+/// (`DARNER_MNK=1`), the camera stays ([`HOLDING`]).
+#[derive(Default)]
+struct Hold {
+    /// The left stick, the right stick, then LT and RT (in `[1]`), as the mouse left them.
+    at: [[f32; 2]; 4],
+    was: [bool; 4],
+    driving: Option<usize>,
+    last: Option<(i64, i64)>,
+    /// The motion that went to a held control, kept from the title's mouse.
+    kept: (i64, i64),
+}
+
+/// Mouse counts from rest to a stick's rim or a trigger's full pull.
+const HOLD_RANGE: f32 = 400.0;
+
+impl Hold {
+    /// The held controls as a pad, and `mouse` as the title sees it. `down`: which hold keys
+    /// are held, in `Hold::at`'s order. `raw`: the native mouse's counts since the last step
+    /// ([`RAW_DX`]), the only motion there is with it on (`mouse` is then `None`).
+    fn step(&mut self, down: [bool; 4], mouse: Option<MouseState>, raw: (i64, i64)) -> (PadState, Option<MouseState>) {
+        let at = mouse.map(|m| (m.position_x, m.position_y));
+        let moved = at.zip(self.last).map_or((0, 0), |((x, y), (lx, ly))| (x - lx, y - ly));
+        self.last = at;
+        let (dx, dy) = (moved.0 + raw.0, moved.1 + raw.1);
+        for (i, &held) in down.iter().enumerate() {
+            if held && !self.was[i] {
+                self.driving = Some(i);
+            }
+            if !held {
+                self.at[i] = [0.0; 2];
+            }
+        }
+        self.was = down;
+        if self.driving.is_some_and(|i| !down[i]) {
+            self.driving = down.iter().position(|&held| held);
+        }
+        if let Some(i) = self.driving {
+            let [x, y] = &mut self.at[i];
+            *x += dx as f32 / HOLD_RANGE;
+            *y -= dy as f32 / HOLD_RANGE;
+            if i < 2 {
+                let rim = x.hypot(*y).max(1.0);
+                (*x, *y) = (*x / rim, *y / rim);
+            } else {
+                (*x, *y) = (0.0, y.clamp(0.0, 1.0));
+            }
+            self.kept = (self.kept.0 + moved.0, self.kept.1 + moved.1);
+        }
+        let [left, right, lt, rt] = self.at;
+        let pad = PadState {
+            buttons: 0,
+            left_trigger: lt[1],
+            right_trigger: rt[1],
+            left_x: left[0],
+            left_y: left[1],
+            right_x: right[0],
+            right_y: right[1],
+        };
+        let mouse = mouse.map(|m| MouseState { position_x: m.position_x - self.kept.0, position_y: m.position_y - self.kept.1, ..m });
+        (pad, mouse)
+    }
+}
+
 #[cfg(test)]
 fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for_seat(keys, VehicleSeat::None)
@@ -992,6 +1060,7 @@ struct State {
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
     look: MouseLook,
+    hold: Hold,
     /// Host pads that have shown input. Some wireless receivers answer for a
     /// pad that is switched off with a success and an all-zero state: that is
     /// not a device the title can use, and counting it as one would take the
@@ -1050,6 +1119,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 look: MouseLook::default(),
+                hold: Hold::default(),
                 shown_input: [false; PADS],
             }),
             returned: Condvar::new(),
@@ -1178,6 +1248,19 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        let down = if routing.menu_open { None } else { mnk::holds_down() };
+        #[cfg(not(windows))]
+        let down: Option<[bool; 4]> = None;
+        let down = down.unwrap_or_default();
+        let holding = down.contains(&true);
+        HOLDING.store(holding, Ordering::Relaxed);
+        let raw = if holding {
+            (i64::from(RAW_DX.swap(0, Ordering::AcqRel)), i64::from(RAW_DY.swap(0, Ordering::AcqRel)))
+        } else {
+            (0, 0)
+        };
+        let (held, mouse) = self.hold.step(down, mouse, raw);
         // Captured mouse motion can drive the stand-in gamepad while GameInput exposes only
         // controller devices. A missing capture, an open menu or a scripted
         // remote pad resets the look.
@@ -1185,7 +1268,7 @@ impl State {
         let visible_mouse = mouse.filter(|_| !routing.pads_only);
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
-        let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let base_fallback = merged(fallback_for_seat(&keys, overlay.seat), held);
         let keys = unbound(keys);
         if routing.one_pad {
             let pad = pads
@@ -2254,6 +2337,9 @@ static SWALLOW_MMB: AtomicBool = AtomicBool::new(false);
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// A hold key is down ([`Hold`]): the native mouse places a stick or trigger, so the camera
+/// gets none of it ([`take_mouse_delta_at`]).
+static HOLDING: AtomicBool = AtomicBool::new(false);
 static MAP_DRAG_DX: AtomicI32 = AtomicI32::new(0);
 static MAP_DRAG_DY: AtomicI32 = AtomicI32::new(0);
 static MAP_DRAG_STEP: Mutex<Option<MapDragStep>> = Mutex::new(None);
@@ -3276,6 +3362,9 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
     if !mouse_captured() {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
+        return (0, 0);
+    }
+    if HOLDING.load(Ordering::Relaxed) {
         return (0, 0);
     }
     #[cfg(windows)]
@@ -5746,6 +5835,35 @@ mod tests {
         assert_eq!(pad.buttons, RIGHT_SHOULDER);
         let pad = stand_in_pad(&[key(b'A')], VehicleSeat::None, Some(&bound), Some(&axes));
         assert_eq!((pad.left_x, pad.buttons), (0.0, RIGHT_SHOULDER));
+    }
+
+    #[test]
+    fn a_hold_key_has_the_mouse_place_a_control_that_stays() {
+        let at = |x, y| Some(MouseState { position_x: x, position_y: y, ..Default::default() });
+        let seen = |m: Option<MouseState>| m.map(|m| (m.position_x, m.position_y));
+        let (left, both, rt) = ([true, false, false, false], [true, true, false, false], [false, false, false, true]);
+        let mut hold = Hold::default();
+        let mut step = |down, mouse| hold.step(down, mouse, (0, 0));
+        assert_eq!(step([false; 4], at(0, 0)).0, PadState::default());
+        // The left stick: right and up, and it stays; the title's mouse does not move.
+        step(left, at(0, 0));
+        let (pad, mouse) = step(left, at(200, -200));
+        assert_eq!(((pad.left_x, pad.left_y), seen(mouse)), ((0.5, 0.5), Some((0, 0))));
+        assert_eq!(step(left, at(200, -200)).0.left_x, 0.5);
+        // The right stick as well: the mouse moves it, the left one keeps its place; past the
+        // rim is on the rim.
+        let (pad, _) = step(both, at(1000, -200));
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.5, 0.5, 1.0, 0.0));
+        // Let go: at rest, and the title's mouse goes on from where it was.
+        let (pad, mouse) = step([false; 4], at(1010, -195));
+        assert_eq!((pad, seen(mouse)), (PadState::default(), Some((10, 5))));
+        // A trigger: up pulls it.
+        step(rt, at(1010, -195));
+        assert_eq!(step(rt, at(1010, -395)).0.right_trigger, 0.5);
+        // The native mouse (no title's mouse): its counts move the control the same way.
+        let mut hold = Hold::default();
+        hold.step(left, None, (0, 0));
+        assert_eq!(hold.step(left, None, (-200, 200)).0.left_x, -0.5);
     }
 
     #[test]
