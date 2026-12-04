@@ -47,7 +47,8 @@ early development: one game runs so far, and compatibility with others varies.
 - FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
   other than 1280x720; with DLSS off the start says what was turned off).
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
+  `amd_fidelityfx_framegeneration_dx12.dll`; FSR 4 upscaling also
+  `amd_fidelityfx_upscaler_dx12.dll`, about 85 MB in all). They are AMD's and
   not part of this program. On a card without DLSS frame generation (or with
   FSR 3 chosen in F1) the first start of `darner.exe` asks once whether to
   download them from AMD's own GitHub (the FidelityFX SDK);
@@ -70,12 +71,29 @@ early development: one game runs so far, and compatibility with others varies.
 Every setting of the in-game **F1** menu, what it does and what it costs, is explained in
 [The F1 menu: every setting explained](#the-f1-menu-every-setting-explained).
 
+Use **F1 > Display and Info > Interface Language** to select a language, then save and
+restart. The menu includes System Language and every bundled language. For a single CLI
+session, use `--language zh-CN`
+or set `DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
+the saved setting and the system language. Untranslated messages use English.
+
+To add a language, copy `locales/en.json` to a new JSON file under `locales/`. Set its
+`tag` (for example, `fr-FR`) and `name` (for example, `Français`), and replace the message
+values. Keep the keys and numbered placeholders as written. Remove entries you want to leave
+in English. Rebuild Darner to include the catalog in the executable and the F1 language list.
+The PowerShell and batch launchers load the same language files directly.
+
+**F1 > Tools > Precompile Workers** saves the worker count for the next shader and pipeline
+preload. Auto uses each step's usual default. To set the count from the command line, use
+`darner preload --jobs 6` or `darner play --preload --set DARNER_PRELOAD_JOBS=6`.
+The PowerShell launcher accepts `-PrecompileJobs 6` and `-Language zh-CN`.
+
 Prompts follow the F1 settings: Xbox button prompts by default, keyboard keys
 when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, PlayStation buttons when
-CONTROLS is DUALSENSE or `DARNER_PROMPTS=playstation` is set, or with
-`DARNER_PROMPTS=auto` when a PlayStation pad is connected at the start
+CONTROLS is DUALSENSE, `DARNER_PROMPTS=playstation` is set, or a PlayStation
+pad is connected at the start (`DARNER_PROMPTS=xbox` keeps the Xbox pictures,
+with a PlayStation pad connected or mouse and keyboard on)
 ([docs/playstation-prompts.md](docs/playstation-prompts.md)).
-`DARNER_PROMPTS=xbox` keeps the Xbox pictures with mouse and keyboard on.
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
 bindings file keeps the gamepad pictures.
 
@@ -266,6 +284,44 @@ powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
 first start builds the layer, which takes a few minutes.
 
+**Fast and release builds**
+
+The build script runs a 'fast' build unless told otherwise. It uses every
+core on your machine, and skips optimising the whole program as one unit. This
+takes roughly 3 minutes from an empty build, instead of more than 10 minutes
+for a release build. The fast build may run slightly slower than a release
+build, so ensure that you run any performance checks against a release
+build.
+
+There is a reminder for this displayed at the start of a build, to avoid
+confusion and mismatched performance tests.
+
+```
+This is not a release build: This is a fast build (target/fast), which makes
+compiling much faster, at the cost of a slight performance penalty. If you are
+testing performance, or creating a release build, generate a fully optimized
+build using the -Build release parameter (At least 10-15 mins)
+```
+
+The release build optimises the whole program as one unit, on one core at
+the end, which takes about 11 minutes on a 48-thread PC, most of it required
+after any change.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build release
+```
+
+| Build | Command | Where it goes | Use it for |
+|---|---|---|---|
+| fast (the script's default) | `cargo build --locked --profile fast -p darner` | `target\fast\darner.exe` | playing, development, testing |
+| release | `cargo build --release --locked -p darner` | `target\release\darner.exe` | the fully optimised game, frame rates, performance reports |
+
+The two are kept apart, so switching does not throw the other away, and
+they share the shader cache. The script builds only when that build's
+`darner.exe` is missing: after a `git pull` or a change of branch, run the
+build's `cargo` command above (or delete its `darner.exe`) before starting.
+`PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
+
 **Starting it through Steam (controller support)**
 
 A game started outside Steam gets neither Steam's overlay nor Steam Input,
@@ -274,7 +330,8 @@ pad, not XInput, and Steam Input is what turns it into the virtual Xbox pad the
 title reads). Steam starts `darner.exe` itself:
 
 1. Steam, **Games → Add a Non-Steam Game → Browse** → your `darner.exe`
-   (`target\release\darner.exe` after a build, or the release's), then
+   (`target\fast\darner.exe` or `target\release\darner.exe` after a build,
+   or the release's), then
    **Add Selected Programs**. Rename it if you like (right-click, Properties).
 
 2. Right-click it, **Properties → Launch Options**, and put `play` and the path
@@ -383,9 +440,9 @@ passes (see LIGHTING) stay at their defaults in every preset.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **RESOLUTION** (Series X) | 2560X1440, 1920X1080 TO 2560X1440, 3840X2160 | **2560X1440** | The size the game draws at. "1920x1080 to 2560x1440" draws at 1080p and shows the result at 1440p. | One of the largest GPU costs. 1440p draws about 1.8 times the pixels of 1080p. 4K draws 2.25 times the pixels of 1440p and uses much more VRAM. |
-| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | Series S sizes; the picture shown is 1920x1080. Anything other than 720 needs DLSS (720 = Quality, 626 = Balanced, 540 = Performance, 360 = Ultra Performance). No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
+| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | These sizes are for 1920x1080 output. At 1440p or 4K the row shows the selected mode and, with DLSS configured, the scene size it targets if DLSS starts. For example, 4K Ultra Performance targets 1280x720. Without DLSS the output stays at 1080p. No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
 | **CONSOLE** | SERIES X, SERIES S (FASTER) | **SERIES X** | Which Xbox the game believes it runs on. Series X has more detail, longer view distance and larger textures. Series S is the cut-down version. | **Series S is much lighter** on GPU, CPU, RAM and VRAM. Use it on 8 GB cards or slower PCs. Series X looks better. |
-| **DLSS** | QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE, DLAA (NATIVE), OFF | **QUALITY** | NVIDIA upscaling. The game draws a smaller picture and DLSS rebuilds it at full size. DLAA draws at full size and uses DLSS only to smooth edges. Needs an RTX card. OFF shows the picture exactly as the game draws it. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest. DLAA is the slowest DLSS mode (native resolution) and the sharpest. OFF costs nothing extra but has no upscaling. |
+| **DLSS/FSR4** | QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE, DLAA (NATIVE), OFF | **QUALITY** | NVIDIA upscaling, or with FRAME GEN TYPE FSR 4 the scale of AMD's FSR 4 upscaler (then OFF is QUALITY). The game draws a smaller picture and DLSS (or FSR 4) rebuilds it at full size. DLAA draws at full size and only smooths edges. DLSS needs an RTX card. OFF shows the picture exactly as the game draws it. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest. DLAA is the slowest DLSS mode (native resolution) and the sharpest. OFF costs nothing extra but has no upscaling. |
 | **DLSS MODEL** | DEFAULT, AUTO (BY MODE), K, J, M, L | **DEFAULT** | Which DLSS model does the upscaling. DEFAULT is the one the game ships with. AUTO uses NVIDIA's recommendation for the mode: M for Performance, L for Ultra Performance, K otherwise. | Small differences in sharpness and ghosting. The newer models (K, M, L) cost a little more GPU time. |
 | **RAY TRACING** | OFF, SOFTWARE, HARDWARE | **OFF** | The game's ray-traced light, shadows and reflections. SOFTWARE runs them in shaders. HARDWARE runs them on the card's RT cores and is still a trial. With OFF, the LIGHT ESTIMATE stands in for them. | **Big GPU cost** either way. HARDWARE also uses a lot more VRAM (above 10 GB at Max). OFF is by far the fastest. |
 | **GPU** | AUTO, then each graphics card in the PC | **AUTO** | Which card runs the game on a PC with more than one. AUTO uses the card the monitor is plugged into, otherwise the one with the most memory. | Pick your fastest card if AUTO picks wrong. |
@@ -425,7 +482,7 @@ input gets slightly more delay.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **FRAME GENERATION** | OFF, 2X, 3X, 4X, 5X, 6X (MOST) | **OFF** | How many frames are shown for each frame the game makes. 2X needs an RTX 40 or later (or FSR 3 or the mod on older cards). 3X and more need an RTX 50. | Raises the **shown** fps, not the game's own fps. It costs some GPU time and VRAM. Works best when the game already reaches 30 fps or more. |
-| **FRAME GEN TYPE** | AUTO, DLSS, FSR 3 (OLDER CARDS), FSR 4 (EXPERIMENTAL) | **AUTO** | Which frame generation is used. AUTO picks DLSS on RTX 40 and later, and AMD FSR 3 (2x only) on older cards. FSR 3 needs DLSS upscaling on. | DLSS frame generation paces frames better. FSR 3 works on RTX 20 and 30 cards. |
+| **FRAME GEN TYPE** | AUTO, DLSS, FSR 3 (OLDER CARDS), FSR 4.0.2 (EXPERIMENTAL) | **AUTO** | Which frame generation is used. AUTO picks DLSS on RTX 40 and later, and AMD FSR 3 (2x only) on older cards. FSR 3 needs DLSS upscaling on. | DLSS frame generation paces frames better. FSR 3 works on RTX 20 and 30 cards. |
 | **FRAME GEN PAUSED IN MOVIES** | OFF, ON | **OFF** | ON pauses frame generation while the game plays a video. In the open world the game handles a video almost every frame, so ON can leave frame generation off the whole time. | Leave it OFF unless videos look wrong. |
 | **MFG UNLOCKER (MOD, RTX 20/30)** | OFF, ON | **OFF** | A third-party mod, not ours, that lets RTX 20 and 30 cards run DLSS frame generation. With ON, it is downloaded from its GitHub at the next start. NVIDIA does not support it: if the game fails, turn it off. | Like DLSS frame generation, on cards NVIDIA does not offer it for. |
 | **FORCE 3X ON RTX 40 (MOD)** | OFF, ON | **OFF** | 3x DLSS frame generation on RTX 40 through the same mod. RTX 40 has no flip metering, so pacing is less even than 2x. | More shown frames, less even pacing. |
@@ -437,6 +494,7 @@ input gets slightly more delay.
 | **WHAT LIMITS FPS (F2)** *(live)* | OFF, ON | **OFF** | A line at the top says what holds your frame rate back (the card, the CPU, or shaders still being built) and what may help. **F2** turns it on or off while playing. | Negligible. The best first step when the game runs slowly. |
 | **FPS AT THE TOP** *(live)* | ON, OFF | **ON** | The line at the top of the screen with the frame rate and how long each frame takes. | Negligible. |
 | **FULLSCREEN (NO BORDER)** | OFF, ON | **OFF** | ON fills the screen with a borderless window. OFF is a normal window you can move and resize. | No real difference. |
+| **SKIP INTRO VIDEOS** | OFF, ON | **OFF** | ON skips the logos and intro videos at the start (`DARNER_SKIP_BINK=1`). Videos during play still play. Applies at the next start. | Shorter start. |
 
 ### STATS PANEL
 
@@ -446,7 +504,7 @@ input gets slightly more delay.
 | Setting | Options | Default | What it does |
 | --- | --- | --- | --- |
 | **STATS PANEL (F3)** | OFF, ON | **OFF** | The panel of numbers in the top corner. |
-| **SEE-THROUGH** | OFF (SOLID), 25%, 50%, 75% | **OFF (SOLID)** | How much of the game shows through the panel's background. The text stays solid. |
+| **SEE-THROUGH** | OFF (SOLID), 25%, 50%, 75%, 100% | **OFF (SOLID)** | How much of the game shows through the panel's background and the FPS line's. The text stays solid. |
 | **FPS AND FRAME TIME** | SHOWN, HIDDEN | **SHOWN** | Frames per second, how long a frame takes, and the longest recent frame (stutters show up there). |
 | **CONSOLE AND BUILD** | SHOWN, HIDDEN | **SHOWN** | Which console the game runs as, and which build of this program. |
 | **RESOLUTION, DLSS, RAYS** | SHOWN, HIDDEN | **SHOWN** | The size drawn and shown, DLSS and its model, frame generation, and which ray tracing runs. |
@@ -480,6 +538,7 @@ None of these change performance.
 | **RESET ALL TO PLAY DEFAULTS** | Deletes your saved settings: the defaults return at the next start. Your game saves are kept. |
 | **EXPORT SAVE** | Copies your game save into the `Saves` folder next to the game, as a zip you can share. Your settings are never included. |
 | **IMPORT SAVE** | Loads a save from that `Saves` folder. |
+| **AUTO-DETECT: RUN AGAIN** | Picks settings for this PC again (from its video memory, card, memory and monitor) and saves them at once, then lists **UNDO** first, then each change, old -> new (amber: your own value was replaced), a one-line summary of what it found and BACK last. **UNDO** puts your old settings back, until you leave the list or close F1. Most changes apply at the next start (SAVE AND RESTART NOW). It runs only when you pick it, so no switch turns it on. While this row is picked, the note under the box says whether your settings are still as auto-detect set them. |
 
 These rows are on every page:
 
@@ -553,9 +612,10 @@ for tests; they don't change how the game plays.
 | `DARNER_DLSS_PRESET` | empty = default, auto, e, f, j, k, l, m | default (not set) | Which DLSS model does the upscaling. Default is the one the game ships with; auto uses NVIDIA's advice for the DLSS mode; or pick a model by letter. Also in F1: PICTURE > DLSS MODEL. | Small differences in sharpness and ghosting; newer models cost a little more GPU time. |
 | `DARNER_MENU_DLSS` | quality, balanced, performance, ultraperformance, dlaa, off | quality | The DLSS choice saved by the F1 menu. The game draws a smaller picture and DLSS rebuilds it at full size; DLAA draws at full size; off shows the picture as the game draws it. Needs an RTX card and NVIDIA's files (fetched at the next start). Also in F1: PICTURE > DLSS. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest; DLAA is the slowest DLSS mode. |
 | `DARNER_MENU_RES` | 1440, 1080to1440, 4k | 1440 | The Series X picture size saved by the F1 menu: 2560x1440; drawn at 1920x1080 and shown at 2560x1440; or the console's own 3840x2160. Ignored on Series S. Also in F1: PICTURE > RESOLUTION. | One of the largest GPU costs: 4K draws 2.25 times the pixels of 1440p and uses much more VRAM. |
-| `DARNER_MENU_S_RES` | 720, 626, 540, 360 | 720 (the game's own 1280x720) | The Series S drawing size saved by the F1 menu (the picture shown is 1920x1080). Sizes other than 720 need DLSS and set its mode: 720 quality, 626 balanced, 540 performance, 360 ultra performance; without DLSS it goes back to 720. Also in F1: PICTURE > RESOLUTION. | Smaller is faster; at 360 the character's arms flicker. |
+| `DARNER_MENU_S_RES` | 720, 626, 540, 360 | 720 (the game's own 1280x720) | The saved Series S choices correspond to scene heights at 1080p output (720 quality, 626 balanced, 540 performance, 360 ultra performance). At larger output sizes F1 shows the mode and its target scene size if DLSS runs. Also in F1: PICTURE > RESOLUTION. | Smaller is faster; at 360 the character's arms flicker. |
 | `DARNER_MENU_S_OUT` | empty, 1440, 4k | empty (the game's 1920x1080) | *Experimental.* The Series S picture size saved by the F1 menu (PICTURE SIZE, under CONSOLE). 1440 sets DARNER_NATIVE_1440P=1; 4k also sets DARNER_NATIVE_SIZE=3840x2160, and the start then gives the game the Series X's render-target heap (2199 MB) and scene pool (710 MB) unless DARNER_RT_HEAP_MB or DARNER_SCENE_POOL_MB says otherwise. Needs DLSS; without it the picture stays 1920x1080. Applies at the next start. On a card under 10 GB, 4k may run out of video memory, stutter or crash: its one test so far peaked at 5.6 GB. |
 | `DARNER_SHADOW_LIFT` | 0 to 0.3 (0.03 = 10% in the menu) | 0 (off) | Brightens the darkest pixels of the picture before the HUD is drawn. For scenes that look too dark on your screen. Changes live. Also in F1: LIGHTING > GRAY SHADOW LIFT. | None. |
+| `DARNER_MIP_BIAS` | empty = the game's own, auto, auto-soft, or a number such as -1.5 | off (not set) | Adds a texture LOD bias to the samplers the game makes, so textures stay sharper under DLSS. `auto` is NVIDIA's advice for DLSS (log2 of render width over display width, minus 1; about -2.0 at 720p to 1440p), `auto-soft` leaves out the minus 1, a number is added as it is. Comparison, min/max and point samplers and ones without mips are left alone. Changes live for samplers made from then on (full effect at the next start). Also in F1: PICTURE > TEXTURE LOD BIAS. | A larger minus is sharper but can shimmer and flicker in motion. Not yet played. |
 | `DARNER_COMPOSE_NAN` | 0 = off | on (not set) | *Advanced.* When the display layers are put together, invalid colour values do not come out black. | Not measured. |
 | `DARNER_DEPTH_TWINS` | 0, stencil, nodepth | on (not set) | *Advanced.* Depth textures that shaders also write get a colour twin the PC side can write, copied back and forth. 0 makes none (those views are left empty); stencil only for formats with a stencil part; nodepth none for the depth part of such formats. | Not measured. |
 | `DARNER_TWIN_VIA_BUFFER` | 1 = on | off (not set) | *Advanced, a test.* Depth textures without a stencil part are copied to and from their colour twin through a buffer, one slice and mip at a time, as the stencil ones are, not by one copy between a depth and a colour texture. For AMD cards that hang right after new depth twins are made. | Not measured: a little more copying where twins change sides. |
@@ -567,8 +627,10 @@ for tests; they don't change how the game plays.
 | `DARNER_DLSS_RANGE` | 0 = off | on (not set) | *Advanced.* When a driver DLSS override (NVIDIA App) answers every mode with its own size, the mode is still offered if the game's picture size is within DLSS's range. Without it the picture could be black. | Not measured. |
 | `DARNER_DLSS_REACTIVE` | 0 = off | on (not set) | *Advanced.* The game's reactive mask is given to DLSS. 0 leaves it out. | Not measured. |
 | `DARNER_HDR_CLAMP` | 0 = off | on (not set) | *Advanced.* Holds the colours shaders write to the console's brightness range, as the console does. 0 lets out-of-range colours through. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None. |
+| `DARNER_HDR_MAX_NITS` | 200 to 10000 nits | what Windows says of the display (1000 if it says none) | *Advanced.* With HDR on: the peak brightness the game is given, which it tunes its HDR picture to. Higher makes the picture brighter; above what the display can show, the brightest parts are lost. | None. |
+| `DARNER_HDR_PAPER_WHITE` | 80 to 500 nits | 150 | *Advanced.* With HDR on: how bright the SDR parts are shown: the F1 and F3 text, and on Series S the game's interface plane. On Series X the game draws its interface into its own HDR picture, which this does not change. | None. |
 | `DARNER_NAN_SCRUB` | 0, 1 (1 = on) | 1 in darner.exe, off otherwise | *Advanced.* Broken color values (not-a-number or infinity) that shaders write become 0. Without it they showed as black blobs that blur and DLSS spread across the picture. Part of the shader cache key: changing it rebuilds shaders. | Not measured. Changing it rebuilds the shader cache. |
-| `DARNER_NATIVE_1440P` | 1 = on | 1 (on) in darner.exe with Series X at 2560x1440; off otherwise | *Advanced.* The Series X game outputs a 2560x1440 picture instead of its 3840x2160 one. darner.exe sets it from the F1 RESOLUTION row; it works only with the known retail build. Also in F1: PICTURE > RESOLUTION. *Experimental* on Series S (F1 PICTURE SIZE): a 2560x1440 picture instead of 1920x1080; with DLSS its scene stays 1280x720 at most, so F1's Series S sizes then read differently: 1280X720, 1113X626 and 960X540 all draw 1280x720 (DLSS performance), 640X360 draws 853x480 (ultra performance). Without DLSS (not asked, off or not available) Series S keeps the game's 1920x1080 and the start says so: a 2560x1440 scene stops the title at boot. | Faster than the 4K output: far fewer pixels and less VRAM. On Series S slower than 1920x1080 (not measured): DLSS and the passes after it work on 1.78 times the pixels. |
+| `DARNER_NATIVE_1440P` | 1 = on | 1 (on) in darner.exe with Series X at 2560x1440; off otherwise | *Advanced.* The Series X game outputs a 2560x1440 picture instead of its 3840x2160 one. darner.exe sets it from the F1 RESOLUTION row; it works only with the known retail build. Also in F1: PICTURE > RESOLUTION. *Experimental* on Series S (F1 PICTURE SIZE): a 2560x1440 picture instead of 1920x1080; with DLSS its scene stays 1280x720 at most, so at this output the Quality, Balanced and Performance choices all target 1280x720 (DLSS performance), and Ultra Performance targets 853x480. Without DLSS (not asked, off or not available) Series S keeps the game's 1920x1080 and the start says so: a 2560x1440 scene stops the title at boot. | Faster than the 4K output: far fewer pixels and less VRAM. On Series S slower than 1920x1080 (not measured): DLSS and the passes after it work on 1.78 times the pixels. |
 | `DARNER_NATIVE_4K` | 1 = on | off (not set) | *Advanced.* Series X at its 3840x2160 output with the scene drawn at full size and no upscaler (only when DLSS is off and the 1440p output is not used). The game runs out of its own memory budgets this way unless DARNER_RT_HEAP_MB and DARNER_SCENE_POOL_MB are raised. | Much slower and much more VRAM. |
 | `DARNER_NATIVE_SIZE` | WxH, e.g. 3440x1440 (1280-7680 by 720-4320, multiples of 8) | 2560x1440 | *Advanced.* The output size of the 1440p picture (Series X, RESOLUTION 2560X1440 or 1080P TO 1440P). On Series S with DLSS, 3840x2160 (F1 PICTURE SIZE 3840X2160, experimental) draws a 1280x720 scene (ultra performance) and gives the game the Series X's render-target heap and scene pool (see DARNER_RT_HEAP_MB). Sizes wider than 2560 can break the picture past 2560 columns (a seam, ghosting), so change it only to test. The game starts only with 1440 lines, or more lines in exact 16:9 (3840x2160): a wider shape with more lines is held to 1440 (3840x1600 becomes 3456x1440). | Larger sizes are slower and use more VRAM. |
 | `DARNER_NATIVE_WIDE` | 1 = on | off (not set) | *Advanced.* The 1440p picture takes the main monitor's shape (e.g. 3440x1440 on 21:9, 5120x1440 on 32:9) instead of 2560x1440. Off by default because wider pictures broke past 2560 columns (a seam, a ghosted half-head). | Wider pictures are slower and use more VRAM. |
@@ -691,7 +753,7 @@ For logs and tests:
 | `DARNER_BUDGET_PACK` | 0, 1 | 1 (on) in darner.exe, off otherwise | *Advanced.* Small per-list buffers for the game's indirect drawing share 64 KB blocks instead of each taking a whole buffer of its own (602 of them held 37 MB in one area). | Uses less memory. |
 | `DARNER_BURY_LAG` | a number of submissions; 0 = none | 64 (16 on PCs with 32 GB of RAM or less) | *Advanced.* How many submissions later than needed a freed GPU object is really let go (about two frames). This stopped device losses caused by page faults in memory that was still in use. | 0 risks crashes (device lost); higher keeps freed memory a little longer. |
 | `DARNER_CARD_BUFFERS_MB` | a number of MB | by the card's memory: 18% of it (512-2048 MB) up to 12 GB, 2048 MB on 16 GB cards, a quarter (at most 8192 MB) on 20 GB and more | *Advanced.* The most card memory the copies of game buffers may take. Buffers that do not fit stay in PC memory, where the CPU does more work for them. | Higher moves work off the CPU and uses more VRAM. |
-| `DARNER_CARD_CPU_FILE` | 1 = on | 1 (on) in darner.exe, off otherwise | *Advanced.* The PC-side copies of the game's GPU buffers are kept in temporary files in the cache's cpu-mirrors folder instead of in private memory. This lowers how much memory the game commits from Windows; the files are deleted when the game closes. | Less committed RAM; cached file pages still use RAM and can cause disk activity. |
+| `DARNER_CARD_CPU_FILE` | 1 = on | 1 (on) in darner.exe, off otherwise | *Advanced.* The PC-side copies of the game's GPU buffers are kept in temporary files in the cache's cpu-mirrors folder instead of in private memory. This lowers how much memory the game commits from Windows; the files are deleted when the game closes, and files a PC reset left behind at the next start. | Less committed RAM; cached file pages still use RAM and can cause disk activity. |
 | `DARNER_MIRRORS_TMPFS` | 0 = off | on under Linux/Proton with more than 20 GB of RAM and 8 GB free in /dev/shm | *Linux.* The DARNER_CARD_CPU_FILE files go to /dev/shm instead of the cache folder: on btrfs the file system's locks took a third of the game's CPU (#144). Leftover files of a crashed run are removed at the next start. | Less stutter on Linux; the files' pages stay in RAM. |
 | `DARNER_CARD_CPU_HEAP` | 1 = on | off (not set) | *Advanced.* The PC side of two-sided buffer copies is kept in the program's own pageable memory instead of memory shared with the card. darner.exe uses a file-backed way for this instead (DARNER_CARD_CPU_FILE=1). | Uses less of the shared GPU memory. |
 | `DARNER_CARD_ROOM_FOR_BUFFERS` | 0 = off | on (not set) | *Advanced.* The texture queue keeps room on the card for buffer copies that are not made yet, so they are not turned down when the world loads. Without it, frames went from about 240 to 370-470 ms in one test. | On is faster. |
@@ -772,9 +834,11 @@ For logs and tests:
 
 | Setting | Values | Default | What it does |
 | --- | --- | --- | --- |
+| `DARNER_AUTO_SWITCHES` | 1 = on | off | Read by `darner play` only (the settings file or `--set`; a variable in the environment is cleared). When on, at every start it sets `DARNER_TEXTURE_ROOM_PERCENT` (84 to 90 on a card of about 14 GB or more with frame generation 2x or more; otherwise it is not set) and `DARNER_PIPELINE_WORKERS` (2 under 26 GB of commit free, 4 under 32 GB), the two rules of `scripts/play-rig.ps1`, and says each in the start's output with its reason. Never saved; a value you set in the settings file or with `--set` always wins; `darner rig` lists what it would pick. Off by default: the recommended settings are offered once at the first start (`DARNER_MENU_AUTO_OFFERED` notes the answer) and not applied again. | Off leaves both to the layer's own defaults. |
 | `DARNER_FRAMEGEN_ROOM_RESERVE` | 1 = on | set by darner.exe when frame generation is on or ready; off otherwise | An internal mark darner.exe sets with frame generation: the video memory held back for it is kept, and the texture limit is capped at 80% if no frame generation turns out to be available. Setting DARNER_TEXTURE_ROOM_PERCENT yourself removes it. |
 | `DARNER_RT_HEAP_MB` | a number of MB, above the game's own and at most 24576 | the game's own: 2199 MB on Series X, 1277 MB on Series S | Makes the game's render-target memory bigger: on Series X so a full-size 3840x2160 scene fits (it otherwise stops at its out-of-memory check), on Series S for a picture larger than 1920x1080 (set by itself to 2199 MB with a 3840x2160 output). 8000 ran on an RTX 5090; 12000 upset the game. Only for the known retail build. |
 | `DARNER_SCENE_POOL_MB` | a number of MB, above 710 and below 4096 (Series S: above 297, at most 710) | the game's own 710 MB (Series S: 297 MB) | Makes the game's scene memory pool bigger, needed with DARNER_RT_HEAP_MB for a full-size 3840x2160 scene on Series X, or a 3840x2160 output on Series S. Only for the known retail build. |
+| `DARNER_TILE_HEAP_MB` | a number of MiB, 1024 to 6236 | the game's own 6236 MiB | Series X only: makes the game's streaming heap smaller, for a PC with little RAM (all game memory is pinned RAM here). The author of the change (Simo) reports on 16 GB of RAM, RX 9070 and Ryzen 7 5700X3D: the stock size was OOM-killed, 3977 ran through with at least 1.8 GB of RAM free and a p99 frame time of 80 ms against 150-238 ms; not measured by us. Below 1024 the game stops at start. Only for the known retail build. | Less room for what the game streams in. |
 
 </details>
 
@@ -818,6 +882,7 @@ For logs and tests:
 | `DARNER_LDS_MESH_FREE` | 1 = on | off (not set) | *Advanced.* Mesh shaders are not held to the shared-memory bounds. Held to them, some characters could stand in their default pose (arms out). Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `DARNER_LDS_WRITE_ONLY_OK` | 1 = on | off (not set) | *Advanced.* Brings back an older shortcut for shaders that only write shared memory in some places. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `DARNER_LIBRARY_HANDLE` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Keeps the saved shader library file open while it is in use. Without this, saving the library in the same run could corrupt what was loaded from it (pages read as zeros). 0 closes it, as before. | None. |
+| `DARNER_LIBRARY_KEEP_OLD` | 1 = on | off (not set) | *Advanced.* Keeps loading a saved shader library that another build wrote. Off, a library from another build's shader translator is not loaded: the run starts an empty one and its first save replaces the old file. Pipelines of changed shaders stayed in an old library and slowed every load from it (#188: a preload of 80 minutes with an old library, 10 from none). | Off: the first start after an update builds the pipelines again, which the preload does. |
 | `DARNER_LIBRARY_KEEP_MB` | a number of MB (0 = never) | 1024 MB | *Advanced.* When the saved shader library on disk grows past this size, it is rebuilt at the end of a run with only what is still used. Old builds' shaders pile up otherwise (one library held 4.78 GB, of which 986 shaders were used). | Keeps the cache file smaller; less disk and RAM. |
 | `DARNER_LIBRARY_KEEP_MIN_S` | a number of seconds (0 = any run) | 600 | *Advanced.* A run shorter than this never rebuilds the saved shader library at its end, even past DARNER_LIBRARY_KEEP_MB. A short run that reached the world used a few thousand shaders, and the library rebuilt from those alone left the next run building ~300 shaders again in play. | A short run leaves the library at its size until a longer one ends. |
 | `DARNER_LIBRARY_LOADS` | a number, or never | no limit (not set) | *Advanced.* The most shaders loaded from the saved library at once. never loads nothing from it and builds every shader again, to tell slow loads from slow builds. | never is much slower (every shader is built again); a test. |
@@ -861,6 +926,7 @@ For logs and tests:
 | `DARNER_PIPELINE_WAIT_MS` | a number of milliseconds | 500 ms | *Advanced.* How long a frame may wait in total, over all threads, for shaders that are not built yet before draws are skipped. | Higher gives longer hitches and fewer missing objects. |
 | `DARNER_PIPELINE_WAIT_SHARED` | 0, 1 (0 = off) | 1 (on) | *Advanced.* The frame's waiting budget for shaders is shared by all threads. 0 gives each thread its own, which let five threads wait 2.5 s in one frame. | Faster: shorter hitches while shaders build. |
 | `DARNER_PIPELINE_WORKERS` | a number from 1 to 64 | three quarters of the CPU's threads, 2 to 24 (at most 8 on PCs with little RAM) | *Advanced.* How many threads build shaders. They run below the game's own threads. | More builds a fresh cache faster but uses more CPU and RAM. |
+| `DARNER_PRELOAD_SAVE_EVERY` | a number of seconds (30 or more) | off (not set): the pipeline library is saved once, at the end | *Advanced.* While a preload builds the early and slow pipelines into the host pipeline library, also save it every this many seconds, so a preload stopped by Play now, Quit or a crash keeps what it built and the next start loads those pipelines instead of building them again. Each save rewrites the whole pipeline library file (about 2 GB on a warmed install) and holds the building for the seconds it takes, so a short interval costs disk time; that cost is not measured. | None in game; changes how a preload ends when it is stopped. |
 | `DARNER_PRELOAD_USED_MIN` | a number of pipelines | 1000 | *Advanced.* A preload builds only the pipelines earlier runs used when their list holds at least this many; a shorter list (a run that ended at the menu or crashed) means every known pipeline is built instead. | None in game; changes how long a preload takes. |
 | `DARNER_QUAD_DIVERGENT` | 0 = off | on (not set) | *Advanced.* Lets shaders that compare neighbouring pixels inside branches translate. 0 refuses them, which dropped every draw with such a shader: about a quarter of the game's shaders. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None; 0 breaks the picture. |
 | `DARNER_RAW_HIGH` | 1 = on | off (not set) | *Advanced.* Lets some compute shaders whose memory addresses cannot be fully traced translate instead of being refused. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
@@ -956,7 +1022,7 @@ For logs and tests:
 | `DARNER_PLANE_ASIDE` | 0, 1 (1 = on) | off (not set) | *Advanced.* The small helper programs that convert some depth textures are made on a thread of their own, so the drawing thread never waits in the driver; such textures stay as they are until it is made. | Not measured. |
 | `DARNER_PLANE_PIN` | 0, 1 (1 = on) | off (not set) | *Advanced.* 1 always takes the memory-mapping lock before reading CPU-written image planes, as before. Off, it reads first without the lock and only retries with it if a page is missing. | 1 is slower: about 4.9 ms a frame of waiting in one test. |
 | `DARNER_PLANE_SAME` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Simple image planes the CPU writes (single-level 8-bit textures) are uploaded again only when they changed. 0 uploads them for every list that uses them, every frame. | Faster (less CPU): uploads took about 19 ms and 25 MB a frame in one cutscene. |
-| `DARNER_POOL_SMALL` | 0, 1 (0 = off) | 0 (off) in darner.exe; on otherwise | *Advanced.* Textures of 64 KB or less are packed at 4 KB steps instead of 64 KB steps. Off in darner.exe because trees flashed in and out with it. | Uses much less VRAM: about 800 MB less and 10 to 13 fps on an RTX 2060 (Series S); off for picture reasons. |
+| `DARNER_POOL_SMALL` | auto, 0, 1 | auto: on with a discrete NVIDIA card, off with other cards | *Advanced.* Small textures (most detailed level of 64 KB or less) are packed at 4 KB steps instead of 64 KB steps, in blocks of their own (DARNER_POOL_SMALL_APART). Not yet tested on AMD or Intel cards: 1 turns it on there, 0 turns it off everywhere. | Uses much less VRAM: about 2.4 GB less on the card at the Series S bench, twice as many textures kept while driving, never over an 8 GB budget; about 800 MB less and 10 to 13 fps on an RTX 2060. |
 | `DARNER_POOL_SMALL_APART` | 0, 1 (0 = off) | 1 (on) | *Advanced.* With DARNER_POOL_SMALL, small textures get memory blocks of their own, never shared with larger ones. Mixed, house walls came out black. | None measured. |
 | `DARNER_PRELUDE_RECHECK` | 0, 1 (0 = off) | 1 (on) | *Advanced.* With DARNER_PRELUDE_UPLOADS, a texture upload is checked again when its list is sent, in case the program wrote the texture after the list was recorded. 0 skips that check, as before. | Not measured. |
 | `DARNER_PRELUDE_UPLOADS` | 0, 1 (1 = on) | 1 in darner.exe, off otherwise | *Advanced.* Whether a texture needs uploading is decided when its drawing list is sent, not when the list was recorded, so the upload carries the newest bytes. Without it, videos could show an old picture and streamed textures one frame late. | Not measured. |
@@ -1273,7 +1339,7 @@ For logs and tests:
 | `DARNER_ADVISOR_FIRST` | 0 = never | on (not set) | On the first start of each new build, the WHAT LIMITS FPS line is shown for one minute to explain what the game is doing. 0 stops that. | None. |
 | `DARNER_DARK_TITLE` | auto, 1 = always dark, 0 = leave alone | auto (follows the Windows app theme) | The colour of the game window's title bar. By default it follows the Windows light or dark app theme; 1 always makes it dark, 0 leaves it as Windows draws it. | None. |
 | `DARNER_FPS_LINE` | 0, 1 | 1 (on) | The line at the top of the screen with the frame rate and how long each frame takes. Changes at once. Also in F1: DISPLAY AND INFO > FPS AT THE TOP. | Negligible. |
-| `DARNER_HUD_SIDE` | left, right | left | Which top corner the frame-rate line and the stats panel sit in. Use right if the game shows something of its own in the top left. Changes at once. Also in F1: DISPLAY AND INFO > FPS AND STATS POSITION. | None. |
+| `DARNER_HUD_SIDE` | left, right, bottom-left, bottom-right | left | Which corner the frame-rate line and the stats panel sit in (left and right are the top corners). Pick one where they do not cover the game's own display, such as health (top left) or cash and ammunition (top right). Changes at once. Also in F1: DISPLAY AND INFO > FPS AND STATS POSITION. | None. |
 | `DARNER_FRAME_INTERVAL_MS` | ms, 0 to 1000; 0 = no wait | not set (darner.exe paces by FRAME RATE CAP) | The time between frames, in place of the game's own: 16.667 for 60 fps, 0 for no wait. Overrides the F1 FRAME RATE CAP; use it for a cap the menu does not offer. | Lower allows more fps; a cap never raises fps. |
 | `DARNER_FULLSCREEN` | 0 or unset = window, 1 = on, stretch | off (not set) | 1 fills the screen with a borderless window, keeping the picture's shape (black bars where the screen's shape differs). stretch fills the whole screen. Off is a normal window you can move and resize. Also in F1: DISPLAY AND INFO > FULLSCREEN (NO BORDER). | No real difference. |
 | `DARNER_FULLSCREEN_BARS` | 0 = off | on (not set) | In fullscreen, a black window fills the bars beside or above a picture that does not match the screen's shape. 0 shows the desktop there instead. | None. |
@@ -1307,6 +1373,9 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `DARNER_CONTROLS` | keyboard, gamepad, dualsense, empty = auto | auto (not set) | Which input the game reads. Auto shows controller prompts (keyboard ones when mouse and keyboard is on); keyboard makes the game always see keyboard and mouse with keyboard prompts; gamepad and dualsense are controllers only, dualsense reading a PS5 controller directly. Also in F1: CONTROLS > CONTROLS. | None. |
 | `DARNER_DUALSENSE` | 0 = off, 1 = always, unset = auto | auto (not set) | Reading PlayStation controllers (DualSense and DualShock 4) directly. Auto reads them only while no Xbox-style controller is connected; 1 reads them alongside; 0 never. | None. |
+| `DARNER_DS_TRIGGERS` | 1, 2, 3 | off (not set) | 1: a DualSense read directly (`DARNER_DUALSENSE`) gets the title's adaptive-trigger effects (resistance and weapon stops over the part of the pull the title asks for, released when an effect ends) and trigger rumble as trigger vibration. 2: a fixed full-strength effect, to check that the pad takes it. 3: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
+| `DARNER_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With DARNER_DS_TRIGGERS=1: trigger rumble as a firm wall instead of a vibration. | None. |
+| `DARNER_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the pad's own (not set) | The light bar colour of a DualSense read directly. | None. |
 | `DARNER_GENERIC_PADS` | 0 = off | on (not set) | Reads generic USB and Bluetooth controllers that are neither Xbox nor PlayStation pads (no-name "USB Gamepad" pads, Logitech in DirectInput mode, Switch Pro Controller). 0 ignores them. | None. |
 | `DARNER_HID_PADS` | 0 = off | on (not set) | Reads a Stadia controller (USB or Bluetooth), which Windows does not show as an Xbox pad. 0 does not look for one. | None. |
 | `DARNER_TRAINER` | 1 = on | off (not set) | For a mod menu that runs inside the game (the Z-ROX trainer): it gets the controller's buttons through a shared page, so RB + D-pad left opens it, and while it is open the D-pad, A, B, LB and RB drive the menu, not the game. The page is Zettrox's (`cgbj-controller-hold.patch`, GPL-3.0). | None. |
@@ -1330,6 +1399,7 @@ For logs and tests:
 | `DARNER_MOUSE_STICK` | 0 = off | on (not set) | *Advanced.* With mouse capture on and MOUSE AND KEYBOARD off, the mouse moves the stand-in controller's right stick and its buttons pull the triggers. 0 turns that off. | None. |
 | `DARNER_MOUSE_WARP` | 1 = on | off (not set) | *Advanced.* With mouse capture (and MOUSE AND KEYBOARD off), puts the pointer back in the middle of the window after each move, so turning does not stop at the window's edge. | None. |
 | `DARNER_NATIVE_MOUSE` | 0 = off | on (with MOUSE AND KEYBOARD) | *Advanced.* With MOUSE AND KEYBOARD on, the mouse turns the camera directly (1:1 aiming) instead of through a stand-in stick. 0 turns that off. | None. |
+| `DARNER_WHEEL_HOLD` | 1 = on | off | *Advanced.* With MOUSE AND KEYBOARD and the native mouse on, in the driver seat: right mouse held after the radial wheel opened keeps the wheel open until the button is let go. Off: the wheel can open and close in a loop while right mouse is held. | None. |
 | `DARNER_ONE_PAD` | 0 = off | on (not set) | *Advanced.* The game sees one controller that is always there, fed by the keyboard and every real controller. This stops the controller-disconnected screen when a pad is switched on, and a pad listed twice counting as two players. 0 shows each pad separately. | None. |
 
 For logs and tests:
@@ -1337,7 +1407,7 @@ For logs and tests:
 | Setting | Values | Default | What it does |
 | --- | --- | --- | --- |
 | `DARNER_MENU_KEY_BINDINGS` | none (not a setting) | not set | The internal name of the KEY BINDINGS button in the F1 menu. It stores nothing; the keys are saved in bindings.ini. |
-| `DARNER_PROMPTS` | playstation, auto, xbox | Xbox pictures (not set) | `xbox`: the Xbox button pictures even with MOUSE AND KEYBOARD on or CONTROLS KEYBOARD (keys still work). `playstation`: PlayStation button prompts (cross, circle, square, triangle, L1/R1/L2/R2, touchpad) whatever pad is in use, for a PlayStation pad through a remapper. `auto`: PlayStation prompts when a DualSense, DualSense Edge or DualShock 4 is connected at the start (read from the HID device list; nothing is opened). Keyboard prompts (CONTROLS KEYBOARD, MOUSE AND KEYBOARD) come first. CONTROLS DUALSENSE gives PlayStation prompts too. | None. |
+| `DARNER_PROMPTS` | playstation, xbox, auto | auto (not set) | `auto`: PlayStation button prompts (cross, circle, square, triangle, L1/R1/L2/R2, touchpad) when a DualSense, DualSense Edge or DualShock 4 is connected at the start (read from the HID device list; nothing is opened), Xbox pictures otherwise. `playstation`: PlayStation prompts whatever pad is in use, for a PlayStation pad through a remapper that hides it. `xbox`: the Xbox button pictures whatever is connected, and even with MOUSE AND KEYBOARD on or CONTROLS KEYBOARD (keys still work). Otherwise keyboard prompts (CONTROLS KEYBOARD, MOUSE AND KEYBOARD) come first. CONTROLS DUALSENSE gives PlayStation prompts too. | None. |
 
 </details>
 
@@ -1363,7 +1433,7 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `DARNER_MENU_CONSOLE` | series-x, series-s | series-x | Which Xbox the game believes it runs on, as saved by the F1 menu. Series X has more detail, longer view distance and larger textures; Series S is the cut-down version. Also in F1: PICTURE > CONSOLE. | Series S is much lighter on GPU, CPU, RAM and VRAM; use it on 8 GB cards or slower PCs. |
 | `DARNER_SKIP_TITLE_ASSERTS` | 1 = on | off (not set) | *Under test.* When the game stops on one of its own checks ("unhandled exception 0x80000003 ... breakpoint" in the play log) at a place where its code would go on, the check is stepped over and logged once instead. Seen at start (+0x31f50, +0x1dac734) and in the intro movies (+0x1330a44, #360). A check that failed may still end the game later. | None while nothing stops. |
-| `DARNER_SKIP_BINK` | 1 = movies that play once, all = every movie | off (not set) | Skips the game's videos until the game world is first shown. 1 skips logos and intros; all also skips looping videos such as menu backgrounds, which then stay dark. Videos during play (mission cutscenes) always play: skipping one crashed the game (#211). | None. |
+| `DARNER_SKIP_BINK` | 1 = movies that play once, all = every movie | off (not set) | Skips the game's videos until the game world is first shown. 1 skips logos and intros; all also skips looping videos such as menu backgrounds, which then stay dark. Videos during play (mission cutscenes) always play: skipping one crashed the game (#211). Also in F1: DISPLAY AND INFO > SKIP INTRO VIDEOS (1). | None. |
 | `DARNER_ALLOW_MODDED` | 1 = on | off (not set) | *Advanced.* Lets the 1440p picture and the DLSS/FSR upscaling patches be applied to a game executable that is not the known retail build (for example a modded copy). Without it, such a copy is refused with a message instead of being patched. | None. |
 | `DARNER_CACHE_CORES` | 1 = on | off (not set) | *Advanced.* On processors with two parts, one with a larger cache (such as AMD X3D chips), keeps the whole game on the larger-cache part. Off: on a 9950X3D it lost about a third of the frame rate in cutscenes; only a boat scene gained about 9%. | Slower in most scenes in that test. |
 | `DARNER_CLZERO_ASK` | 1 = on | off (not set) | *Advanced.* When emulating console-only CPU instructions, ask Windows about the memory every time instead of remembering its answers. Remembering saved many seconds of CPU per frame. | 1 is much slower. |
@@ -1402,7 +1472,7 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `DARNER_CACHE_DIR` | a folder path | %LOCALAPPDATA%\darner\cache (or the cache folder under DARNER_HOME) | Where translated shaders, pipelines and the patched game images are kept. Move it to another drive if C: is full (DARNER_HOME moves everything at once). F1, TOOLS, SHADER CACHE FOLDER picks one on any fixed drive (kept in %LOCALAPPDATA%\darner\folders.txt); the next start moves the cache there. A variable set in Windows wins over F1's pick. With a folder named here, shaders of an older version are not deleted and the first-start preload runs only when its pipelines are missing. | None. |
 | `DARNER_DATA_DIR` | a folder path | %LOCALAPPDATA%\darner\data (or DARNER_HOME\data) | Where your game saves are kept. Set it to keep saves on another drive. Set it as a Windows environment variable. | None. |
-| `DARNER_FIDELITYFX_DIR` | a folder path | found automatically: %LOCALAPPDATA%\darner\amd-fidelityfx (where darner get-fsr puts them), or a fidelityfx folder beside darner.exe | The folder with AMD's FidelityFX files used for FSR 3 (and experimental FSR 4) frame generation. Only needed if you keep those files somewhere else; without them darner.exe offers once to download them (about 30 MB). | None. |
+| `DARNER_FIDELITYFX_DIR` | a folder path | found automatically: %LOCALAPPDATA%\darner\amd-fidelityfx (where darner get-fsr puts them), or a fidelityfx folder beside darner.exe | The folder with AMD's FidelityFX files used for FSR 3 (and experimental FSR 4) frame generation. Only needed if you keep those files somewhere else; without them darner.exe offers once to download them (about 85 MB). | None. |
 | `DARNER_GAME_DIR` | a folder path | not set | The folder of your own copy of the game, for Play-Darner.cmd and the developer tools (which otherwise read it from darner.toml). | None. |
 | `DARNER_HOME` | a folder path | %LOCALAPPDATA%\darner | The folder for everything of ours: settings, logs, shader caches, saves and downloads. Useful when C: is full (e.g. setx DARNER_HOME D:\darner). F1, TOOLS, DARNER FOLDER picks one too: the next start copies settings, saves and downloads there (the old folder is kept) and moves the shader cache. A variable set in Windows wins over F1's pick. Set it as a Windows environment variable, not in the settings file, which lives in this folder. | None. |
 | `DARNER_SHADER_CACHE_DAYS` | a number of days | off (not set: nothing removed) | Removes translated shaders not used for that many days from the shader cache. A cache kept across many versions reached 2.7 GB. | Saves disk space; removed shaders are built again if needed. |
@@ -2026,7 +2096,7 @@ close" after 4-20 minutes.
   something in testing were switched off again and listed by name in the
   notes.
 - **NVIDIA's and AMD's files come from NVIDIA and AMD**: the first start asks
-  once (about 70 MB from NVIDIA, about 30 MB from AMD), checks their
+  once (about 70 MB from NVIDIA, about 85 MB from AMD), checks their
   signatures, and the game still runs if you say no. Their licences don't let
   a repository carry them. `Get-NVIDIA-DLSS.cmd` does the same for a build of
   your own.
@@ -2180,7 +2250,10 @@ copy darner.example.toml darner.toml      # then set game_dir to your dump's fol
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets
+The first start builds the layer (a few minutes): the fast build, unless you
+add `-Build release` (see *Fast and release builds* near the top).
+`Get-D3D12.cmd` puts its runtime beside the release build; for the fast one
+the script fetches it itself when Windows needs it. `Get-NVIDIA-DLSS.cmd` gets
 NVIDIA's files from
 [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
 `nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
@@ -2192,7 +2265,7 @@ folder if you have the Streamline SDK already.
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| *(none)* | the fast build (`target\fast`), Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
@@ -2203,6 +2276,7 @@ folder if you have the Streamline SDK already.
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
+| `-Build release` | the fully optimised build in `target\release` (about 11 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 
 The script reads F1 settings from `darner-settings.txt` in `DARNER_HOME`
