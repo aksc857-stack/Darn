@@ -3906,7 +3906,6 @@ mod host {
                 crate::mousehook::sync_vehicle_auto_center_from_env();
                 crate::fptrace::sync_from_env();
             }
-            crate::fptrace::pad_combo(pads.iter().flatten().any(|p| p.buttons & (LEFT_STICK | RIGHT_STICK) == LEFT_STICK | RIGHT_STICK));
             let focused = focused_window();
             if let Some(hwnd) = focused {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);

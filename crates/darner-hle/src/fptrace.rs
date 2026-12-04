@@ -1,5 +1,5 @@
 //! First-person view toggle (build 1.0.2.1): `DARNER_FIRST_PERSON=1`, the F1
-//! menu row, F7, or both sticks clicked together on a pad.
+//! menu row, or F7.
 //!
 //! The title has a first-person view that no control reaches. Its own test
 //! (`0x140b79480`) is true when the view mode at `[0x145073c20() + 0x98]` is
@@ -32,14 +32,13 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
-static COMBO_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Re-reads `DARNER_FIRST_PERSON` (the F1 menu changed it).
 pub fn sync_from_env() {
     ON.store(std::env::var_os(VAR).is_some_and(|v| v == "1"), Ordering::Release);
 }
 
-/// F7 or the pad combo: flips the toggle and the variable the F1 menu shows.
+/// F7: flips the toggle and the variable the F1 menu shows.
 pub fn toggle() -> bool {
     let on = !ON.fetch_xor(true, Ordering::AcqRel);
     // SAFETY: std's lock guards the environment block; `menu.rs` and
@@ -53,17 +52,6 @@ pub fn toggle() -> bool {
     }
     tracing::info!(on, "first-person view toggled");
     on
-}
-
-/// Called every pad poll with "both sticks are clicked": toggles once per press.
-pub fn pad_combo(down: bool) {
-    if combo_pressed(&COMBO_DOWN, down) {
-        toggle();
-    }
-}
-
-fn combo_pressed(was: &AtomicBool, down: bool) -> bool {
-    !was.swap(down, Ordering::Relaxed) && down
 }
 
 unsafe extern "C" fn selecting(_regs: *mut Regs) {
@@ -99,22 +87,8 @@ pub unsafe fn install(base: usize) {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + SELECT),
             on = ON.load(Ordering::Relaxed),
-            "first-person view toggle installed (F7, both sticks clicked, or the F1 menu)"
+            "first-person view toggle installed (F7 or the F1 menu)"
         ),
         Err(e) => tracing::warn!(error = %e, "first-person view toggle skipped: camera selector differs (another title/build?)"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn combo_toggles_once_per_press() {
-        let was = AtomicBool::new(false);
-        assert!(combo_pressed(&was, true));
-        assert!(!combo_pressed(&was, true), "held: no second toggle");
-        assert!(!combo_pressed(&was, false));
-        assert!(combo_pressed(&was, true), "pressed again");
     }
 }

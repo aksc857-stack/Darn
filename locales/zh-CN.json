@@ -613,7 +613,7 @@
     "menu.setting.thin_lists.help.3": "或开启异步提交。",
     "menu.setting.first_person": "第一人称视角",
     "menu.setting.first_person.help.1": "开启后使用游戏自带的第一人称视角（步行和载具）。",
-    "menu.setting.first_person.help.2": "也可按 F7，或在手柄上同时按下两个摇杆。",
+    "menu.setting.first_person.help.2": "也可按 F7 切换。",
     "menu.setting.first_person.help.3": "仅限游戏版本 1.0.2.1。",
     "menu.setting.vehicle_auto_center": "驾驶视角自动回正",
     "menu.setting.vehicle_auto_center.help.1": "开启后，驾驶时视角自动回到载具后方。",
