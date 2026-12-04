@@ -1923,7 +1923,9 @@ fn lds_lane_private_with_rtn_atomic_executes_wave32_on_hardware() {
     }
 }
 
-/// A producer with an unused atomic result is an integer sum across both host waves.
+/// A producer with an unused atomic result is an integer sum across both host waves. The
+/// lowering is behind `DARNER_LDS_ISOLATED_ADD=1` (off by default): off, the program stays at
+/// `WaveSize(64)`; on, it lowers to 32 lanes and runs on hardware.
 #[test]
 fn lds_shared_atomic_add_producer_executes_wave32_on_hardware() {
     let seed = u32::MAX - 25;
@@ -1946,8 +1948,36 @@ fn lds_shared_atomic_add_producer_executes_wave32_on_hardware() {
     words.extend(buffer_store_uav(6, 2));
 
     let native = native_lds64(&words, 1);
+
+    // 1. Default (`DARNER_LDS_ISOLATED_ADD` off): stays Wave64.
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let low_default = lower::with_test_lds_isolated_add(false, || {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    assert_eq!(low_default.wave_size, Some(64), "the isolated add stays Wave64 with the switch off");
+
+    // 2. Opt-in (`DARNER_LDS_ISOLATED_ADD=1`): lowers to Wave32 and sums across both host waves.
     for active in [0u32, 1, 31, 32, 33, 63, 64] {
-        let Some(out) = run_wave32_lds_on_hardware("lds_shared_atomic_add_producer", &native, [active, 0], 64) else {
+        let out = lower::with_test_lds_isolated_add(true, || {
+            run_wave32_lds_on_hardware("lds_shared_atomic_add_producer", &native, [active, 0], 64)
+        });
+        let Some(out) = out else {
             return;
         };
         let expected = seed.wrapping_add(active * (active + 1) / 2);

@@ -1406,8 +1406,33 @@ pub(super) fn code_table_after() -> bool {
 /// Whether an isolated, non-returning LDS add in one console wave may run on host waves of 32
 /// (`DARNER_LDS_ISOLATED_ADD=1`; off by default until a run checks the picture, #187).
 pub(super) fn lds_isolated_add() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_LDS_ISOLATED_ADD.get() {
+        return enabled;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_LDS_ISOLATED_ADD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `DARNER_LDS_ISOLATED_ADD`, for its thread only: the switch is read once per
+    /// process, and a test cannot set the process's environment safely.
+    static TEST_LDS_ISOLATED_ADD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`lds_isolated_add`] as `enabled` on this thread, as
+/// `lds::with_test_write_only_ok` does for `DARNER_LDS_WRITE_ONLY_OK`.
+#[cfg(test)]
+pub(super) fn with_test_lds_isolated_add<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LDS_ISOLATED_ADD.set(self.0);
+        }
+    }
+    let _guard = Reset(TEST_LDS_ISOLATED_ADD.replace(Some(enabled)));
+    f()
 }
 
 /// A loop closed by a plain jump can return from an individual lane at the iteration limit.
