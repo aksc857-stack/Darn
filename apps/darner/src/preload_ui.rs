@@ -19,10 +19,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-/// Whether the window's Quit button (and closing the window) does anything. Off for now: both are ignored, so
-/// `Outcome::Quit` is never produced and the callers' Quit handling (`main.rs`, `play.rs`) is kept, not run.
-/// Set to `true` to bring Quit back.
-pub(crate) const QUIT_ENABLED: bool = false;
+/// Whether the window's Quit button does anything. Off for now: clicking it is ignored (and it has no hover
+/// highlight). Closing the window (X, Alt+F4) still quits, whatever this is, and gives `Outcome::Quit` as before.
+/// Set to `true` to bring the button back.
+pub(crate) const QUIT_BUTTON_ENABLED: bool = false;
 
 /// How the preload ended.
 pub(crate) enum Outcome {
@@ -210,7 +210,7 @@ pub(crate) fn run(program: &Path, folder: &Path, switches: &[String]) -> Outcome
 }
 
 mod window {
-    use super::{CHOICE, ENDED, HOVER, Ordering, QUIT_ENABLED, lines, progress};
+    use super::{CHOICE, ENDED, HOVER, Ordering, QUIT_BUTTON_ENABLED, lines, progress};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -379,8 +379,8 @@ mod window {
                 WM_MOUSEMOVE => {
                     let (x, y) = point();
                     let mut over = button_at(x, y);
-                    if over == 2 && !QUIT_ENABLED {
-                        over = 0; // Quit is off: no hover highlight on it either.
+                    if over == 2 && !QUIT_BUTTON_ENABLED {
+                        over = 0; // The Quit button is off: no hover highlight on it either.
                     }
                     if HOVER.swap(over, Ordering::Relaxed) != over {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -390,7 +390,7 @@ mod window {
                 WM_LBUTTONUP => {
                     let (x, y) = point();
                     let pressed = button_at(x, y);
-                    if pressed != 0 && (pressed != 2 || QUIT_ENABLED) {
+                    if pressed != 0 && (pressed != 2 || QUIT_BUTTON_ENABLED) {
                         CHOICE.store(pressed, Ordering::Relaxed);
                         DestroyWindow(hwnd);
                     }
@@ -402,9 +402,6 @@ mod window {
                     return 0;
                 }
                 WM_CLOSE => {
-                    if !QUIT_ENABLED {
-                        return 0; // Quit is off: closing the window is ignored too (Play now still works).
-                    }
                     CHOICE.store(2, Ordering::Relaxed);
                     DestroyWindow(hwnd);
                     return 0;
