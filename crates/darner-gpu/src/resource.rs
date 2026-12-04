@@ -452,6 +452,32 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// Stand-in DXGI format for R9G9B9E5 (67) render targets and UAVs, which PC
+/// GPUs do not support natively. `DARNER_E5_TARGETS=r11g11b10` selects
+/// R11G11B10_FLOAT (26: 32 bpp, unsigned, no alpha — halves VRAM and bandwidth
+/// compared to R16G16B16A16_FLOAT); unset or anything else keeps
+/// R16G16B16A16_FLOAT (10: 64 bpp).
+/// Ported from Keel62155/VIctoryUnified / Neptune-VE (GPL-3.0).
+fn parse_e5_stand_in(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("r11g11b10") => 26,
+        _ => 10,
+    }
+}
+
+pub(crate) fn e5_stand_in() -> u32 {
+    static STAND_IN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STAND_IN.get_or_init(|| {
+        let to = parse_e5_stand_in(std::env::var("DARNER_E5_TARGETS").ok().as_deref());
+        if to == 26 {
+            tracing::info!(
+                "R9G9B9E5 targets use R11G11B10_FLOAT (32 bpp) stand-in (DARNER_E5_TARGETS=r11g11b10)"
+            );
+        }
+        to
+    })
+}
+
 /// The format of a texture the host GPU renders to or writes as unordered
 /// access, for the title's `format`. The console's GPU does both with the
 /// 16-bit colour formats B5G5R5A1 (86) and B4G4R4A4 (115), and
@@ -460,15 +486,16 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
-/// float RGBA stands in, with at least R9G9B9E5's precision and range.
+/// float RGBA stands in by default (`DARNER_E5_TARGETS=r11g11b10` picks
+/// 32-bit R11G11B10_FLOAT).
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in())];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -476,7 +503,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -502,7 +529,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
@@ -11905,5 +11932,14 @@ mod alias_share_tests {
         assert!(!super::plausible_object(0xc000_0002_58a9_8ace));
         assert!(!super::plausible_object(0x0000_0258_aae7_2b04));
         assert!(super::plausible_object(0x0000_0258_aae7_2b00));
+    }
+
+    #[test]
+    fn parse_e5_stand_in_modes() {
+        assert_eq!(super::parse_e5_stand_in(None), 10);
+        assert_eq!(super::parse_e5_stand_in(Some("")), 10);
+        assert_eq!(super::parse_e5_stand_in(Some("r16g16b16a16")), 10);
+        assert_eq!(super::parse_e5_stand_in(Some("r11g11b10")), 26);
+        assert_eq!(super::parse_e5_stand_in(Some(" R11G11B10 ")), 26);
     }
 }
