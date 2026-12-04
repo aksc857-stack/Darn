@@ -12,6 +12,10 @@ const TILE: usize = 64 << 10;
 const TILES: usize = 8;
 const BYTES: usize = TILES * TILE;
 
+/// Serializes GPU tests in this module so process-global `STATS[..]` snapshots
+/// are not perturbed by sibling tests running concurrently.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The card's side of `shadow`, whole, as a copy out of it reads it after
 /// `record` put its commands on the list; the list is submitted the way a
 /// title's list is (the sends ahead of it, the compare and the landing
@@ -44,6 +48,7 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<(usize, u8, u8)> {
 #[test]
 #[ignore = "on the adapter: run it by name with --ignored --nocapture"]
 fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let host = crate::host::host().expect("D3D12 host required");
     if crate::pagebuf::tier(&host.device) < 2 || !super::cards() || !host.card_ready() {
         eprintln!("no tiled resources of tier 2, or no copies with two sides; skipped");
@@ -163,6 +168,7 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
 #[test]
 #[ignore = "on the adapter, with DARNER_PAGE_BUFFERS=2: run it by name with --ignored --nocapture"]
 fn a_window_held_page_by_page_round_trip_in_mode_two() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use crate::pagebuf::{Class, NO_CARD, STATS};
     use crate::memcalls::sys::MEM_DECOMMIT;
     let host = crate::host::host().expect("D3D12 host required");
@@ -317,6 +323,7 @@ fn a_window_held_page_by_page_round_trip_in_mode_two() {
 #[test]
 #[ignore = "on the card DARNER_ADAPTER names: run it by name with --ignored --nocapture"]
 fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use crate::pagebuf::STATS;
     let Some(host) = crate::pagebuf::test_card() else {
         return;
@@ -482,6 +489,7 @@ fn direct_window(host: &crate::host::Host) -> (usize, Arc<Shadow>, Arc<crate::pa
 #[test]
 #[ignore = "on the card DARNER_ADAPTER names, alone (it holds the pool back): run it by name with --ignored --nocapture"]
 fn a_window_written_straight_in_survives_failed_materialisation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use crate::pagebuf::{NO_CARD, NO_PC};
     let Some(host) = crate::pagebuf::test_card() else {
         return;
@@ -564,6 +572,7 @@ fn a_window_written_straight_in_survives_failed_materialisation() {
 #[test]
 #[ignore = "on the card DARNER_ADAPTER names: run it by name with --ignored --nocapture"]
 fn a_tile_mapped_behind_a_list_in_the_air_is_not_seen_by_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(host) = crate::pagebuf::test_card() else {
         return;
     };
@@ -639,6 +648,7 @@ fn read_card(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Re
 #[test]
 #[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=4: run it by name with --ignored --nocapture"]
 fn a_hot_page_moves_to_the_card_and_back_byte_exact_in_mode_four() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use crate::pagebuf::HOT;
     let Some(host) = crate::pagebuf::test_card() else {
         return;
