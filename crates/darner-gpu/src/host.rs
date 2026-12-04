@@ -3351,8 +3351,12 @@ fn prelude_worker_started() -> &'static PreludeWorker {
             .name("darner-prelude".into())
             .spawn(move || {
                 // The submitting thread waits for it at each submission
-                // (`AsyncPreludes::join`): at its priority, as the other
-                // threads it waits for (`DARNER_HELPERS_RAISED`).
+                // (`AsyncPreludes::join`): it follows the helpers' priority
+                // (`cores::Priority`: `DARNER_HELPERS_RAISED`, and the number
+                // in `DARNER_HELPER_PRIORITY` if one is given), as the other
+                // threads it waits for do. The submitting thread's own
+                // priority (`DARNER_SUBMIT_PRIORITY`, highest on a core of
+                // its own) is not copied.
                 let mut priority = crate::cores::Priority::new();
                 let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
