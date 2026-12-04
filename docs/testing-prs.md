@@ -44,19 +44,32 @@ if ($LASTEXITCODE) { 'Stopped: clone failed. Is there a darner-pr folder here al
 cd "darner-pr$pr" -ErrorAction Stop
 git fetch origin "refs/pull/$pr/head"
 if ($LASTEXITCODE) { 'Stopped: fetch failed.'; return }
+git merge-base --is-ancestor $commit FETCH_HEAD
+if ($LASTEXITCODE) { 'Stopped: commit is not in the fetched PR. Check the PR number and hash, or wait for a new verified commit.'; return }
 git checkout $commit
-if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $commit) { 'Stopped: the PR changed after review. Wait for a new verified commit.'; return }
+if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $commit) { 'Stopped: checkout failed or did not match the full 40-character commit hash.'; return }
 .\Get-NVIDIA-DLSS.cmd
 }
 ```
 
 The block stops at the first step that fails, so nothing runs on the wrong
-code. If it prints a line starting with **"Stopped:"**, don't go on to step 3:
+code. Before checkout, it checks that `<COMMIT>` is in the fetched pull
+request's history, then checks out `<COMMIT>` itself (so newer commits added on
+top of it are not built). That only checks that `<COMMIT>` belongs to the
+fetched pull request's history; it does not prove a reviewer approved it, so
+only use a hash given to you for testing.
+
+If it prints a line starting with **"Stopped:"**, don't go on to step 3:
 
 - "clone failed": a `darner-pr<N>` folder is already there. Delete it, or test
   in another folder.
-- "the PR changed after review": the verified commit is no longer in the pull
-  request. Wait for a new verified commit.
+- "commit is not in the fetched PR": `<COMMIT>` is not in pull request `<N>`'s
+  fetched history. It may be missing, mistyped, from another branch or pull
+  request, or no longer in the pull request after its history was rewritten.
+  Check `<N>` and `<COMMIT>`, or wait for a new verified commit.
+- "checkout failed or did not match the full 40-character commit hash": Git
+  could not check out `<COMMIT>`, or you pasted a short hash, branch, or tag
+  name instead of the full 40-character hash.
 
 Git prints a note about a "detached HEAD" after the checkout. That is expected.
 
