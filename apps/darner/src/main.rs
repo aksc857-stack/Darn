@@ -709,6 +709,9 @@ fn main() -> Result<()> {
             .and_then(|()| play::prepare(options))
             .inspect_err(play::record_startup_error)
             .and_then(|ready| {
+            // The launcher's window was closed: nothing is started.
+            let Some(ready) = ready else { return Ok(()) };
+            let (preload, clear) = (preload || ready.launcher_preload, clear || ready.launcher_clear);
             // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
             play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.

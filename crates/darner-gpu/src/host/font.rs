@@ -370,7 +370,7 @@ impl Canvas {
         }
     }
 
-    fn pixels_mut(&mut self) -> &mut [u8] {
+    pub(super) fn pixels_mut(&mut self) -> &mut [u8] {
         // SAFETY: as `pixels`, and ours alone.
         unsafe {
             GdiFlush();

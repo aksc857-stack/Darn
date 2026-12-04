@@ -642,6 +642,8 @@ pub(crate) struct Play {
     more: Vec<String>,
     #[arg(help = i18n::text("cli.play.preload"), long)]
     pub(crate) preload: bool,
+    #[arg(help = i18n::text("cli.play.launcher"), long)]
+    launcher: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -1776,20 +1778,71 @@ fn check_for_update(off: bool) {
         return;
     }
     std::thread::spawn(|| {
-        let mut curl = std::process::Command::new("curl.exe");
-        curl.args(["-s", "-f", "--max-time", "5", "-H", "Accept: application/json", LATEST_RELEASE_API]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            curl.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let Ok(out) = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return };
-        let json = String::from_utf8_lossy(&out.stdout);
-        let Some(newer) = tag_name(&json).and_then(|latest| newer_release(darner_hle::start_notice::BUILD, latest)) else { return };
+        let Some(latest) = latest_release() else { return };
+        let Some(newer) = newer_release(darner_hle::start_notice::BUILD, &latest) else { return };
         println!("A newer Darner is out: {newer} (this is {}). Get it from {DOWNLOAD_AT}", darner_hle::start_notice::BUILD);
         let line = format!("NEW VERSION {newer} IS OUT: {}", DOWNLOAD_AT.trim_start_matches("https://").to_ascii_uppercase());
         darner_hle::start_notice::add(&[&line]);
     });
+}
+
+/// Whether this start shows the launcher's window: always, unless the settings file hides it
+/// (`DARNER_MENU_LAUNCHER=0`, its "Show at start" box or F1's LAUNCHER AT START), or the start
+/// is F1's restart or its preload (the player has been through it), or one without anyone to
+/// click (`--preload`). `--launcher` shows it whatever the file says.
+#[cfg(windows)]
+fn launcher_due(o: &Play, menu_file: &Path) -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    if set("DARNER_MENU_RESTARTED") || set("DARNER_PRELOAD") || set("DARNER_CLEAR_SHADERS") || o.preload {
+        return false;
+    }
+    let saved = parse_menu(&std::fs::read_to_string(menu_file).unwrap_or_default());
+    o.launcher || saved.iter().rev().find(|(k, _)| k == "DARNER_MENU_LAUNCHER").is_none_or(|(_, v)| v != "0")
+}
+
+/// Shows the launcher's window (`darner_gpu`'s `launcher.rs`) with the settings this start
+/// would use, read again from the file each time it asks.
+#[cfg(windows)]
+fn show_launcher(o: &Play, menu_file: &Path, exe: &Path) -> darner_hle::LauncherChoice {
+    let (o, file) = (o.clone(), menu_file.to_path_buf());
+    let values = move || {
+        let menu = parse_menu(&std::fs::read_to_string(&file).unwrap_or_default());
+        settings(&o, &menu, None).0
+    };
+    darner_hle::launcher(darner_hle::LauncherSetup {
+        file: menu_file.to_path_buf(),
+        game_dir: exe.parent().map(Path::to_path_buf),
+        values: Box::new(values),
+        update: update_line,
+    })
+}
+
+/// The newest release's tag, asked of the repository host's API (one small request, 5 s at most).
+fn latest_release() -> Option<String> {
+    let mut curl = std::process::Command::new("curl.exe");
+    curl.args(["-s", "-f", "--max-time", "5", "-H", "Accept: application/json", LATEST_RELEASE_API]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        curl.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    tag_name(&String::from_utf8_lossy(&out.stdout)).map(str::to_owned)
+}
+
+/// The launcher's "Check for updates": what it says.
+fn update_line() -> String {
+    let build = darner_hle::start_notice::BUILD;
+    if release_of(build).is_none() {
+        return tr_format("launcher.update.not_release", &[&build]);
+    }
+    match latest_release() {
+        None => tr("launcher.update.failed").to_owned(),
+        Some(latest) => match newer_release(build, &latest) {
+            Some(newer) => tr_format("launcher.update.newer", &[&newer, &DOWNLOAD_AT.trim_start_matches("https://")]),
+            None => tr("launcher.update.current").to_owned(),
+        },
+    }
 }
 
 /// `darner get-dlss`.
@@ -2535,6 +2588,9 @@ pub(crate) struct Ready {
     /// That mark's path even when it is there (`None` with the warm-up restart):
     /// a cache without made pipelines is preloaded too ([`preload_needed`]).
     pub(crate) preload_mark: Option<PathBuf>,
+    /// The launcher's window asked for a preload, or for the shaders to be cleared, first.
+    pub(crate) launcher_preload: bool,
+    pub(crate) launcher_clear: bool,
     log: PathBuf,
 }
 
@@ -2632,8 +2688,9 @@ fn needs_pipelines(pipelines: &Path) -> bool {
 
 /// Finds the title, puts the settings into the environment and names the
 /// log file (`DARNER_LOG_FILE`). Called first thing, before any thread of
-/// ours is started and before logging is set up.
-pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+/// ours is started and before logging is set up. None: the launcher's window was closed, and
+/// nothing is started.
+pub(crate) fn prepare(o: &Play) -> Result<Option<Ready>> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
@@ -2660,6 +2717,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     #[cfg(windows)]
     offer_auto_detect(&home);
+    // The launcher's window, before the settings are read: what it saves is this start's.
+    let (mut launcher_preload, mut launcher_clear) = (false, false);
+    #[cfg(windows)]
+    if launcher_due(o, &menu_file) {
+        match show_launcher(o, &menu_file, &exe) {
+            darner_hle::LauncherChoice::Play => {}
+            darner_hle::LauncherChoice::Quit => return Ok(None),
+            darner_hle::LauncherChoice::Preload => launcher_preload = true,
+            darner_hle::LauncherChoice::ClearShaders => launcher_clear = true,
+        }
+    }
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
     let update_check = std::env::var(UPDATE_CHECK).ok();
@@ -2867,7 +2935,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, warmup_mark, preload_mark, log })
+    Ok(Some(Ready { exe, series_s, warmup_mark, preload_mark, launcher_preload, launcher_clear, log }))
 }
 
 /// `DARNER_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -3538,6 +3606,7 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            launcher: false,
         }
     }
 

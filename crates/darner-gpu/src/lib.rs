@@ -106,6 +106,9 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
+/// The window `darner play` shows before the game (`host/launcher.rs`).
+#[cfg(windows)]
+pub use host::{LauncherChoice, LauncherSetup, launcher};
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPadMode {

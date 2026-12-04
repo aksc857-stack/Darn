@@ -65,6 +65,9 @@ pub use darner_gpu::rig;
 /// The F1 menu's rows, presets and settings file, for a launcher.
 #[cfg(windows)]
 pub use darner_gpu::settings;
+/// The launcher's window, shown by `darner play` before the game.
+#[cfg(windows)]
+pub use darner_gpu::{LauncherChoice, LauncherSetup, launcher};
 pub use darner_gpu::save_share;
 /// The logs for a report in one zip (`darner zip-logs`).
 pub use darner_gpu::log_zip;

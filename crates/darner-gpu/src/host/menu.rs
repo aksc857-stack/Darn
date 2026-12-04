@@ -281,6 +281,8 @@ const RT: &str = "DARNER_MENU_RT";
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
+/// Whether `darner play` shows the launcher's window first (`launcher.rs`): "0" hides it.
+const LAUNCHER_ROW: &str = "DARNER_MENU_LAUNCHER";
 
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
@@ -296,7 +298,7 @@ fn page_of(var: &str) -> &'static str {
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
-        HOME_ROW | CACHE_ROW | PRELOAD_JOBS => "tools",
+        HOME_ROW | CACHE_ROW | PRELOAD_JOBS | LAUNCHER_ROW => "tools",
         _ => "advanced",
     }
 }
@@ -706,6 +708,7 @@ const ITEMS: &[Item] = &[
     // TOOLS: where our files are kept (`folder_choices`).
     Item { var: HOME_ROW, label: "menu.setting.data_folder", values: &[("", "menu.option.data_folder.default")], live: false },
     Item { var: CACHE_ROW, label: "menu.setting.shader_cache_folder", values: &[("", "menu.option.shader_cache_folder.default")], live: false },
+    Item { var: LAUNCHER_ROW, label: "menu.setting.launcher_at_start", values: SHOWN_HIDDEN, live: false },
 ];
 /// What the HDR row says about this display, and in which colour; none when
 /// Windows did not say (the row's own lines then).
@@ -751,6 +754,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.page.help.1",
             "menu.setting.page.help.2",
             "menu.setting.page.help.3",
+        ],
+        LAUNCHER_ROW => [
+            "menu.setting.launcher_at_start.help.1",
+            "menu.setting.launcher_at_start.help.2",
+            "",
         ],
         PRELOAD_JOBS => [
             "menu.setting.precompile_workers.help.1",
@@ -1409,12 +1417,14 @@ enum Then {
 }
 
 impl Then {
-    /// The PowerShell that sets the start's variable, before the launcher's command.
+    /// The PowerShell that sets the start's variable, before the launcher's command. Every
+    /// restart says it is one (`DARNER_MENU_RESTARTED`): `darner play` then skips its
+    /// launcher window, which the player has been through already.
     fn switch(self) -> &'static str {
         match self {
-            Then::Play => "",
-            Then::Preload => "$env:DARNER_PRELOAD='1'; ",
-            Then::ClearShaders => "$env:DARNER_CLEAR_SHADERS='1'; ",
+            Then::Play => "$env:DARNER_MENU_RESTARTED='1'; ",
+            Then::Preload => "$env:DARNER_MENU_RESTARTED='1'; $env:DARNER_PRELOAD='1'; ",
+            Then::ClearShaders => "$env:DARNER_MENU_RESTARTED='1'; $env:DARNER_CLEAR_SHADERS='1'; ",
         }
     }
 }
@@ -2689,6 +2699,27 @@ pub(super) struct Menu {
     hits: std::cell::RefCell<Option<(u32, View, Hits)>>,
     /// AUTO-DETECT: RUN AGAIN's state.
     auto: AutoRun,
+    /// Drawn in the launcher's window ([`launcher`]), at this scale in percent: changes are
+    /// held until PLAY or the way back saves them, and the actions that restart or close the
+    /// game end the window with a [`Leave`] instead.
+    launcher: Option<u32>,
+    /// The settings file this menu saves to, where it is not [`settings_file`]'s (the launcher's).
+    file: Option<std::path::PathBuf>,
+    /// What the launcher's window does next, set by an action.
+    leave: Option<Leave>,
+}
+
+/// What an action of the settings asks the launcher's window to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    Play,
+    Quit,
+    Preload,
+    ClearShaders,
+    /// The settings file was removed (RESET ALL): read the settings again.
+    Reload,
+    /// CLOSE: back to the launcher's first page.
+    Back,
 }
 
 #[derive(Default)]
@@ -2717,7 +2748,12 @@ impl Menu {
         if std::env::var_os("DARNER_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS
+        Menu::with_values(Self::read_values(get))
+    }
+
+    /// Every row's value as `get` gives the variable's, as the game's start set it.
+    fn read_values(get: impl Fn(&str) -> String) -> Vec<String> {
+        ITEMS
             .iter()
             .map(|i| {
                 let v = get(i.var);
@@ -2749,8 +2785,16 @@ impl Menu {
                     v
                 }
             })
-            .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() }
+            .collect()
+    }
+
+    fn with_values(values: Vec<String>) -> Menu {
+        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None }
+    }
+
+    /// The file this menu saves to.
+    fn file(&self) -> Option<std::path::PathBuf> {
+        self.file.clone().or_else(settings_file)
     }
 
     fn open() -> bool {
@@ -3342,7 +3386,7 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = settings_file() else {
+        let Some(path) = self.file() else {
             self.note = "menu.notice.settings_folder_unknown".to_owned();
             return false;
         };
@@ -3594,6 +3638,12 @@ impl Menu {
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
+        // In the launcher the game has not started: the staged save is put in place by this start.
+        if self.launcher.is_some() {
+            self.note.clear();
+            self.leave = Some(Leave::Play);
+            return;
+        }
         // At once, before an autosave of this run (the staged save replaces the live one at
         // the start, so the import itself is safe either way). Back here only if it failed.
         self.note.clear();
@@ -3605,7 +3655,7 @@ impl Menu {
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
-        if let Some(path) = settings_file() {
+        if let Some(path) = self.file() {
             self.reset_at(&path);
         } else {
             self.note = "menu.notice.settings_folder_unknown".to_owned();
@@ -3632,7 +3682,7 @@ impl Menu {
     /// registry and a display query, all local and quick; no D3D12 device, no Vulkan) and saves
     /// its picks.
     fn run_auto(&mut self) {
-        let Some(path) = settings_file() else {
+        let Some(path) = self.file() else {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return;
         };
@@ -3732,7 +3782,8 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if ITEMS[i].var == PRESET {
+        // The launcher saves at PLAY or on the way back (its question), not at each change.
+        if ITEMS[i].var == PRESET || self.launcher.is_some() {
             return;
         }
         if self.save() && live(&ITEMS[i]) {
@@ -3801,6 +3852,9 @@ impl Menu {
 
     /// The box's measures in the picture the last draw had.
     fn layout(&self) -> Layout {
+        if let Some(pct) = self.launcher {
+            return Layout::new(pct);
+        }
         Layout::new(ui_scale(self.backbuffer.1))
     }
 
@@ -3880,6 +3934,10 @@ impl Menu {
 
     /// Runs Enter / Left-Click logic for main-menu action index `action` (`0..ACTIONS.len()`).
     fn activate_action(&mut self, action: usize, confirmed: bool) {
+        if self.launcher.is_some() {
+            self.launcher_action(action, confirmed);
+            return;
+        }
         match action {
             SAVE_RESTART => {
                 if self.save() {
@@ -3926,6 +3984,42 @@ impl Menu {
                 self.picking = true;
             }
             _ => self.close_menu(),
+        }
+    }
+
+    /// [`Menu::activate_action`] in the launcher's window: no restart and no ending of the
+    /// process here; the window ends with what was asked ([`Leave`]) and `darner play` goes on.
+    fn launcher_action(&mut self, action: usize, confirmed: bool) {
+        let saved_then = |menu: &mut Menu, then: Leave| {
+            if menu.save() {
+                menu.leave = Some(then);
+            }
+        };
+        match action {
+            SAVE_RESTART => saved_then(self, Leave::Play),
+            SAVE_QUIT => saved_then(self, Leave::Quit),
+            SAVE_NEXT => {
+                self.save();
+            }
+            PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
+            PRELOAD => saved_then(self, Leave::Preload),
+            CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
+            CLEAR => saved_then(self, Leave::ClearShaders),
+            RESET => {
+                self.reset();
+                if self.note == "menu.notice.reset" {
+                    self.leave = Some(Leave::Reload);
+                }
+            }
+            AUTO => self.run_auto(),
+            EXPORT => self.export_save(),
+            IMPORT => {
+                self.read_imports();
+                self.import_at = 0;
+                self.picking = true;
+            }
+            // CLOSE: back to the launcher's first page (its window asks about unsaved changes).
+            _ => self.leave = Some(Leave::Back),
         }
     }
 
@@ -4116,148 +4210,7 @@ impl Menu {
                 MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
                 MenuKey::Pad(_) => continue,
             };
-            let open = Self::open();
-            // Esc in the key bindings: a wait for a key ends, else back to the settings.
-            if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
-                if b.waiting.take().is_none() {
-                    self.binds = None;
-                }
-                self.note.clear();
-                self.changed = true;
-                continue;
-            }
-            // Esc in AUTO-DETECT's list goes back to the settings (UNDO goes with it).
-            if open && vk == VK_ESCAPE && self.auto.done.take().is_some() {
-                self.note.clear();
-                self.changed = true;
-                continue;
-            }
-            // Esc in the list of saves goes back to the settings.
-            if open && self.picking && vk == VK_ESCAPE {
-                self.picking = false;
-                self.note.clear();
-                self.changed = true;
-                continue;
-            }
-            if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                if !open && vk == VK_F1 {
-                    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
-                    crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
-                    self.note.clear();
-                    self.picking = false;
-                    self.binds = None;
-                    self.auto.done = None;
-                    if let Some(path) = settings_file() {
-                        self.refresh_auto_status(&path);
-                    }
-                    self.read_imports();
-                    if let Some(i) = ITEMS.iter().position(|item| item.var == "DARNER_VEHICLE_AUTO_CENTER") {
-                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
-                    }
-                    self.last_cursor = self.cursor();
-                    self.changed = true;
-                } else {
-                    self.close_menu();
-                }
-                continue;
-            }
-            if !open {
-                continue;
-            }
-
-            // Only an Enter right after the first one starts a preload, a clearing or an import
-            // (any other key clears the note, so the line picked is the one the note is about).
-            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
-            if confirmed {
-                self.note.clear();
-            }
-            if self.picking {
-                let n = self.imports.len() + 1;
-                match vk {
-                    VK_UP => self.import_at = (self.import_at + n - 1) % n,
-                    VK_DOWN => self.import_at = (self.import_at + 1) % n,
-                    VK_RETURN => self.activate_pick(confirmed),
-                    _ => {}
-                }
-                self.changed = true;
-                continue;
-            }
-            if let Some(done) = self.auto.done.as_mut() {
-                match vk {
-                    VK_UP => done.step(-1),
-                    VK_DOWN => done.step(1),
-                    VK_RETURN => self.auto_enter(),
-                    _ => {}
-                }
-                self.changed = true;
-                continue;
-            }
-            if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
-                if b.waiting.is_none() {
-                    match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
-                        VK_LEFT | VK_RIGHT if sensitivity => {
-                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => darner_core::i18n::format("menu.bindings.sensitivity", &[&v]),
-                                None => "menu.bindings.save_failed".to_owned(),
-                            };
-                        }
-                        VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen();
-                            self.note = darner_core::i18n::format("menu.bindings.press_key", &[&tr(label)]);
-                        }
-                        _ => {}
-                    }
-                }
-                self.changed = true;
-                continue;
-            }
-            match vk {
-                VK_UP | VK_DOWN => {
-                    // A preset picked and left without Enter is dropped.
-                    if self.preset_pick.take().is_some() {
-                        self.note.clear();
-                    }
-                    self.at = self.step(if vk == VK_UP { -1 } else { 1 });
-                }
-                VK_Q | VK_E => self.turn_page(if vk == VK_Q { -1 } else { 1 }),
-                // The tabs: the page before or after (shown at once, never saved).
-                VK_LEFT | VK_RIGHT if ITEMS.get(self.at).is_some_and(|i| i.var == PAGE) => self.turn_page(if vk == VK_LEFT { -1 } else { 1 }),
-                VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
-                VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                // The buttons lie side by side: left and right go from one to the next.
-                VK_LEFT | VK_RIGHT => {
-                    let step = if vk == VK_LEFT { -1 } else { 1 };
-                    let next = self.step(step);
-                    if next >= ITEMS.len() {
-                        self.at = next;
-                    }
-                }
-                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
-                    Some(b) => {
-                        self.binds = Some(b);
-                        self.note.clear();
-                    }
-                    None => BINDS_OFF.clone_into(&mut self.note),
-                },
-                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == PRESET) => {
-                    if self.apply_picked_preset() {
-                        self.save();
-                        if self.value(PRESET) != "custom" {
-                            PRESET_DONE.clone_into(&mut self.note);
-                        }
-                    }
-                }
-                VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN => self.activate_action(self.at - ITEMS.len(), confirmed),
-                _ => {}
-            }
-            self.changed = true;
+            self.press(vk);
         }
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
@@ -4269,6 +4222,154 @@ impl Menu {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
+    }
+
+    /// One key (keyboard or pad) while the menu is open, or F1 while it is closed.
+    fn press(&mut self, vk: u16) {
+        let open = self.launcher.is_some() || Self::open();
+        // Esc in the key bindings: a wait for a key ends, else back to the settings.
+        if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
+            if b.waiting.take().is_none() {
+                self.binds = None;
+            }
+            self.note.clear();
+            self.changed = true;
+            return;
+        }
+        // Esc in AUTO-DETECT's list goes back to the settings (UNDO goes with it).
+        if open && vk == VK_ESCAPE && self.auto.done.take().is_some() {
+            self.note.clear();
+            self.changed = true;
+            return;
+        }
+        // Esc in the list of saves goes back to the settings.
+        if open && self.picking && vk == VK_ESCAPE {
+            self.picking = false;
+            self.note.clear();
+            self.changed = true;
+            return;
+        }
+        if vk == VK_F1 || (open && vk == VK_ESCAPE) {
+            if !open && vk == VK_F1 {
+                crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+                self.note.clear();
+                self.picking = false;
+                self.binds = None;
+                self.auto.done = None;
+                if let Some(path) = settings_file() {
+                    self.refresh_auto_status(&path);
+                }
+                self.read_imports();
+                if let Some(i) = ITEMS.iter().position(|item| item.var == "DARNER_VEHICLE_AUTO_CENTER") {
+                    self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                }
+                self.last_cursor = self.cursor();
+                self.changed = true;
+            } else {
+                self.close_menu();
+            }
+            return;
+        }
+        if !open {
+            return;
+        }
+
+        // Only an Enter right after the first one starts a preload, a clearing or an import
+        // (any other key clears the note, so the line picked is the one the note is about).
+        let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+        if confirmed {
+            self.note.clear();
+        }
+        if self.picking {
+            let n = self.imports.len() + 1;
+            match vk {
+                VK_UP => self.import_at = (self.import_at + n - 1) % n,
+                VK_DOWN => self.import_at = (self.import_at + 1) % n,
+                VK_RETURN => self.activate_pick(confirmed),
+                _ => {}
+            }
+            self.changed = true;
+            return;
+        }
+        if let Some(done) = self.auto.done.as_mut() {
+            match vk {
+                VK_UP => done.step(-1),
+                VK_DOWN => done.step(1),
+                VK_RETURN => self.auto_enter(),
+                _ => {}
+            }
+            self.changed = true;
+            return;
+        }
+        if let Some(b) = self.binds.as_mut() {
+            let n = binds::ROWS.len() + 1;
+            let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+            if b.waiting.is_none() {
+                match vk {
+                    VK_UP => b.at = (b.at + n - 1) % n,
+                    VK_DOWN => b.at = (b.at + 1) % n,
+                    VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
+                    VK_LEFT | VK_RIGHT if sensitivity => {
+                        self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
+                            Some(v) => darner_core::i18n::format("menu.bindings.sensitivity", &[&v]),
+                            None => "menu.bindings.save_failed".to_owned(),
+                        };
+                    }
+                    VK_RETURN if !sensitivity => {
+                        let label = binds::ROWS[b.at].1;
+                        b.listen();
+                        self.note = darner_core::i18n::format("menu.bindings.press_key", &[&tr(label)]);
+                    }
+                    _ => {}
+                }
+            }
+            self.changed = true;
+            return;
+        }
+        match vk {
+            VK_UP | VK_DOWN => {
+                // A preset picked and left without Enter is dropped.
+                if self.preset_pick.take().is_some() {
+                    self.note.clear();
+                }
+                self.at = self.step(if vk == VK_UP { -1 } else { 1 });
+            }
+            VK_Q | VK_E => self.turn_page(if vk == VK_Q { -1 } else { 1 }),
+            // The tabs: the page before or after (shown at once, never saved).
+            VK_LEFT | VK_RIGHT if ITEMS.get(self.at).is_some_and(|i| i.var == PAGE) => self.turn_page(if vk == VK_LEFT { -1 } else { 1 }),
+            VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
+            VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+            // The buttons lie side by side: left and right go from one to the next.
+            VK_LEFT | VK_RIGHT => {
+                let step = if vk == VK_LEFT { -1 } else { 1 };
+                let next = self.step(step);
+                if next >= ITEMS.len() {
+                    self.at = next;
+                }
+            }
+            VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
+                Some(b) => {
+                    self.binds = Some(b);
+                    self.note.clear();
+                }
+                None => BINDS_OFF.clone_into(&mut self.note),
+            },
+            VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == PRESET) => {
+                if self.apply_picked_preset() {
+                    if self.launcher.is_none() {
+                        self.save();
+                    }
+                    if self.value(PRESET) != "custom" {
+                        PRESET_DONE.clone_into(&mut self.note);
+                    }
+                }
+            }
+            VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+            VK_RETURN => self.activate_action(self.at - ITEMS.len(), confirmed),
+            _ => {}
+        }
+        self.changed = true;
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -4514,6 +4615,9 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     pending.as_file().sync_all()?;
     pending.persist(path).map(|_| ()).map_err(|error| error.error)
 }
+
+#[path = "launcher.rs"]
+pub(super) mod launcher;
 
 mod binds {
     use std::path::PathBuf;
@@ -4951,7 +5055,7 @@ mod tests {
         Menu {
             launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false,
-            binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None,
         }
     }
 
@@ -5051,7 +5155,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "DARNER_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         assert_eq!(setting_value(&ITEMS[row], "").1, "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -5107,7 +5211,7 @@ mod tests {
         assert_eq!(setting_value(&ITEMS[row], "").1, "OFF");
         assert!(live(&ITEMS[row]));
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         turn_to(&mut menu, "picture");
         assert!(menu.rows().contains(&row));
         for (value, expected) in [("0.05", 0.05), ("0.1", 0.1), ("0.15", 0.15), ("0.2", 0.2), ("0.25", 0.25), ("0.3", 0.3), ("0.35", 0.35), ("0.4", 0.4), ("0.45", 0.45), ("0.5", 0.5), ("0.55", 0.55), ("0.6", 0.6), ("0.65", 0.65), ("0.7", 0.7), ("0.75", 0.75), ("0.8", 0.8), ("0.85", 0.85), ("0.9", 0.9), ("0.95", 0.95), ("1", 1.0), ("1.1", 1.1), ("1.2", 1.2), ("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.6", 1.6), ("1.7", 1.7), ("1.8", 1.8), ("1.9", 1.9), ("2", 2.0), ("0", 0.0)] {
@@ -5236,7 +5340,7 @@ mod tests {
             std::env::remove_var("DARNER_MENU_FILE");
             std::env::set_var("DARNER_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "DARNER_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -5284,7 +5388,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -5392,7 +5496,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -5538,7 +5642,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(|line| menu_text(line).to_owned()).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {}", tr(l))));
@@ -5748,7 +5852,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         // (Not PRESETS, the row at 0: that one stops at its ends.)
         let row = ITEMS.iter().position(|i| i.var == "DARNER_PANEL_SEE").expect("in the menu");
@@ -5763,7 +5867,7 @@ mod tests {
 
     #[test]
     fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         let ambient = ITEMS.iter().position(|i| i.var == "DARNER_AMBIENT").expect("in the menu");
         let listed = ITEMS[ambient].values;
         for own in ["1.5", "constant:0.25"] {
@@ -5809,7 +5913,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -5853,9 +5957,10 @@ mod tests {
 
     #[test]
     fn a_restart_asks_its_start_for_what_it_was_picked_for() {
-        assert_eq!(Then::Play.switch(), "");
-        assert_eq!(Then::Preload.switch(), "$env:DARNER_PRELOAD='1'; ");
-        assert_eq!(Then::ClearShaders.switch(), "$env:DARNER_CLEAR_SHADERS='1'; ");
+        // Every one says it is a restart: the launcher's window is not shown again.
+        assert_eq!(Then::Play.switch(), "$env:DARNER_MENU_RESTARTED='1'; ");
+        assert_eq!(Then::Preload.switch(), "$env:DARNER_MENU_RESTARTED='1'; $env:DARNER_PRELOAD='1'; ");
+        assert_eq!(Then::ClearShaders.switch(), "$env:DARNER_MENU_RESTARTED='1'; $env:DARNER_CLEAR_SHADERS='1'; ");
     }
 
     fn blank_menu() -> Menu {
@@ -5876,7 +5981,7 @@ mod tests {
             picking: false,
             binds: None,
             backbuffer: (1920, 1080),
-            last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(), launcher: None, file: None, leave: None,
         }
     }
 
