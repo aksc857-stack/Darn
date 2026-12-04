@@ -128,7 +128,6 @@
     "launcher.home.add_image": "Click to add an image",
     "launcher.home.check_updates": "Check for updates",
     "launcher.home.edit_image": "Edit image",
-    "launcher.home.play": "PLAY",
     "launcher.home.preload": "Preload shaders",
     "launcher.home.show": "Show at start",
     "launcher.home.show_hint": "Unticked, the game starts at once. F1's LAUNCHER AT START, or darner --launcher, shows this again.",

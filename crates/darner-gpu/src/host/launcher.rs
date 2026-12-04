@@ -45,6 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::super::font::{Canvas, Face, Rgb, mix, theme};
+#[path = "launcher_shapes.rs"]
+mod shapes;
+
 use super::{BOX_H, ITEMS, LAUNCHER_ROW, Layout, Leave, Menu, followed, merged_settings, render_hits, shown_value, tr, write_whole};
 
 /// What the player picked in the launcher's window.
@@ -87,6 +90,8 @@ const ZOOM_MOST: f32 = 6.0;
 /// How strongly the banner's picture is tinted toward the menu's colours.
 const TINT: f32 = 0.35;
 const PLAY_BOX: (f32, f32, f32, f32) = (794.0, 801.0, 1358.0, 947.0);
+/// Where "PC" ([`shapes::PC_SHAPE`]) starts: the build's line is put left of it.
+const PC_LEFT: f32 = 1502.0;
 const BOTTOM_Y: f32 = 1196.0;
 /// The link and Preload shaders, one above the other, under PLAY.
 const LINK_Y: f32 = BOTTOM_Y - 30.0;
@@ -414,6 +419,63 @@ fn gear(c: &mut Canvas, (cx, cy, r): (f32, f32, f32), colour: Rgb, alpha: f32) {
     }
 }
 
+/// Outlines ([`shapes`], design units) filled (non-zero winding) with smoothed edges, at `s`
+/// pixels a unit, in the accents' gradient across them (`from` at their left, `to` at their right).
+fn fill_shape(c: &mut Canvas, s: f32, contours: &[&[[f32; 2]]], from: Rgb, to: Rgb) {
+    const SUB: usize = 4;
+    let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for p in contours.iter().flat_map(|c| c.iter()) {
+        (x_lo, x_hi, y_lo, y_hi) = (x_lo.min(p[0]), x_hi.max(p[0]), y_lo.min(p[1]), y_hi.max(p[1]));
+    }
+    let (px0, px1) = ((x_lo * s).floor() as i32, (x_hi * s).ceil() as i32 + 1);
+    let w = c.width;
+    let buf = c.pixels_mut();
+    let mut cover = vec![0f32; (px1 - px0).max(0) as usize];
+    let mut xs: Vec<(f32, i32)> = Vec::new();
+    for py in (y_lo * s).floor() as i32..=(y_hi * s).ceil() as i32 {
+        cover.iter_mut().for_each(|v| *v = 0.0);
+        for sub in 0..SUB {
+            let y = (py as f32 + (sub as f32 + 0.5) / SUB as f32) / s;
+            xs.clear();
+            for contour in contours {
+                for i in 0..contour.len() {
+                    let (a, b) = (contour[i], contour[(i + 1) % contour.len()]);
+                    if (a[1] <= y) != (b[1] <= y) {
+                        let winding = if b[1] > a[1] { 1 } else { -1 };
+                        xs.push(((a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])) * s, winding));
+                    }
+                }
+            }
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Inside where the outlines wind around (overlapping outlines stay filled).
+            let mut winding = 0;
+            let mut left = 0.0;
+            for &(x, turn) in &xs {
+                if winding == 0 {
+                    left = x;
+                }
+                winding += turn;
+                if winding == 0 {
+                    for px in left.floor() as i32..x.ceil() as i32 {
+                        let part = (x.min(px as f32 + 1.0) - left.max(px as f32)).clamp(0.0, 1.0);
+                        if let Some(v) = cover.get_mut((px - px0) as usize) {
+                            *v += part / SUB as f32;
+                        }
+                    }
+                }
+            }
+        }
+        let span = ((x_hi - x_lo) * s).max(1.0);
+        for (i, &a) in cover.iter().enumerate() {
+            if a > 0.0 {
+                let x = px0 + i as i32;
+                let rgb = mix(from, to, (x as f32 - x_lo * s) / span);
+                blend(buf, w, (x, py), rgb, a.min(1.0));
+            }
+        }
+    }
+}
+
 /// A line of round dots from `a` to `b` (pixels), `dot` in radius.
 fn stroke(c: &mut Canvas, a: (f32, f32), b: (f32, f32), dot: f32, colour: Rgb, alpha: f32) {
     let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / (dot * 0.6)).ceil().max(1.0) as usize;
@@ -666,11 +728,10 @@ impl State {
             say(&mut c, px(x0 + 18.0), px(y1 - 32.0), tr("launcher.home.edit_image"), small, ink, false, lift);
         }
 
-        // "PC" and the build, on the banner's line.
-        let pc = face(150.0, true);
-        let pc_w = say(&mut c, px(2110.0), px(BANNER_H - 86.0), "PC", pc, theme::TEXT, true, px(4.0).max(1));
+        // "PC" (the design's letters) and the build left of it, on the banner's line.
+        fill_shape(&mut c, s, shapes::PC_SHAPE, theme::TEXT, theme::TEXT);
         let build = format!("darner {}", crate::start_notice::BUILD);
-        say(&mut c, px(2110.0) - pc_w - px(26.0), px(BANNER_H - 40.0), &build, face(34.0, true), theme::TEXT, true, lift);
+        say(&mut c, px(PC_LEFT - 26.0), px(BANNER_H - 38.0), &build, face(38.0, true), theme::TEXT, true, lift);
         // Close.
         let close_alpha = if self.hover == Some(Spot::Close) { 1.0 } else { 0.7 };
         let (x0, y0, x1, y1) = CLOSE_BOX;
@@ -693,11 +754,9 @@ impl State {
         if self.hover == Some(Spot::Play) {
             c.round_rect((p(x0 - 12.0), p(y0 - 12.0), p(x1 + 12.0), p(y1 + 12.0)), p(46.0), theme::PINK, theme::CYAN, 0.3, None);
         }
-        c.round_rect((p(x0), p(y0), p(x1), p(y1)), p(34.0), theme::PINK, theme::CYAN, 1.0, None);
-        let play = face(92.0, true);
-        let word = tr("launcher.home.play");
-        let pw = c.text_size(word, play).0;
-        c.text_mid(px((x0 + x1) / 2.0) - pw / 2, px((y0 + y1) / 2.0), word, play, theme::BG, false);
+        // A light button with the design's letters in the accents' gradient.
+        c.round_rect((p(x0), p(y0), p(x1), p(y1)), p(34.0), theme::TEXT, theme::TEXT, 1.0, None);
+        fill_shape(&mut c, s, shapes::PLAY_SHAPE, theme::PINK, mix(theme::CYAN, theme::BG, 0.25));
 
         // The hint for the box, while the mouse is on it.
         if self.hover == Some(Spot::Show) {
