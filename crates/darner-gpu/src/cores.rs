@@ -168,7 +168,7 @@ pub(crate) fn place_process() {
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
-            carve_submit_core_alone();
+            carve_submit_core_alone(None);
             return;
         };
         let sets = cpu_sets();
@@ -186,6 +186,7 @@ pub(crate) fn place_process() {
         let on = format!("{lps:#x}");
         if std::env::var_os("DARNER_CACHE_CORES").is_none_or(|v| v != "1") {
             tracing::info!(on, "the process is not put on the logical processors under the larger cache (DARNER_CACHE_CORES=1: it is)");
+            carve_submit_core_alone(Some(big.as_slice()));
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -234,7 +235,13 @@ pub(crate) fn place_process() {
 /// (and never with `DARNER_SUBMIT_CORE=0`): on that laptop, median fps 19.0 with it against 19.6
 /// without (one run each, inside the run-to-run noise of about 1.5 fps), 20.2-20.5 with it and
 /// `DARNER_WAIT_SPIN=500`; not shown to help yet.
-fn carve_submit_core_alone() {
+///
+/// `among`: where the process was not put on the half with the larger cache ([`place_process`]
+/// with `DARNER_CACHE_CORES` off, the default on a 9950X3D), the core is that half's last
+/// (these CPU set ids), the process on all the others of both halves (a trial: the 9950X3D's
+/// prison-cell frames take turns at 17.7 and 25.6 ms, the slow ones while the title's next frame
+/// runs beside the submitting thread).
+fn carve_submit_core_alone(among: Option<&[u32]>) {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     if submit_core_mode() == SubmitCore::Off || std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
         return;
@@ -252,7 +259,15 @@ fn carve_submit_core_alone() {
         tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
         return;
     }
-    let core = *cores.last().expect("six cores or more");
+    let core = match among {
+        Some(ids) => {
+            let mut there: Vec<u8> = sets.iter().filter(|s| ids.contains(&s.0)).map(|s| s.3).collect();
+            there.sort_unstable();
+            let Some(&last) = there.last() else { return };
+            last
+        }
+        None => *cores.last().expect("six cores or more"),
+    };
     let Some(&(id, ..)) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2) else { return };
     let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
     let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
