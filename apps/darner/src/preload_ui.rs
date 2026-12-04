@@ -49,11 +49,13 @@ struct Progress {
     step: usize,
     done: u64,
     total: u64,
+    /// Step 1 only: how many shaders are in the cache so far (the number a progress line starts with).
+    shaders: u64,
     /// When the step's first count came, for the time left.
     since: Option<Instant>,
 }
 
-static PROGRESS: Mutex<Progress> = Mutex::new(Progress { step: 0, done: 0, total: 0, since: None });
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress { step: 0, done: 0, total: 0, shaders: 0, since: None });
 /// The preload's process ended by itself.
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// 0: nothing chosen; 1: play now; 2: quit.
@@ -98,6 +100,8 @@ fn note(line: &str, p: &mut Progress) {
         // files hold nearly all the shaders, so a file number can stand still for most of
         // the step.
         at(1, percent.min(100), 100, p);
+        // The count the line starts with: "23744 shaders in the cache, 94 % of bytes, 2 s".
+        p.shaders = number_before(line, " shaders in the cache, ").unwrap_or(p.shaders);
     } else if line.contains(" pipelines known, ") {
         at(2, 0, number_before(line, " to make").unwrap_or(0), p);
     } else if line.starts_with("host pipeline library: making ") || line.starts_with("into the pipeline library: ") {
@@ -147,7 +151,7 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
         return (step, tr("preload.progress.counting").to_owned());
     }
     let mut count = if p.step == 1 {
-        tr_format("preload.progress.shader_percent", &[&p.done])
+        tr_format("preload.progress.shader_count", &[&grouped(p.shaders), &p.done])
     } else {
         tr_format(
             "preload.progress.count",
@@ -164,7 +168,7 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
 /// Runs the preload of `folder` with `program` (and `switches`: the ones `darner preload` takes,
 /// such as `--all`, `--used`, `--jobs 4`) and shows its window until it ends or the player chooses. Without a window (none could be made) it runs to its end as before.
 pub(crate) fn run(program: &Path, folder: &Path, switches: &[String]) -> Outcome {
-    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress { step: 0, done: 0, total: 0, since: None };
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress { step: 0, done: 0, total: 0, shaders: 0, since: None };
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
     let child = Command::new(program)
@@ -484,7 +488,7 @@ mod tests {
     use super::*;
 
     fn after(lines_in: &[&str]) -> Progress {
-        let mut p = Progress { step: 0, done: 0, total: 0, since: None };
+        let mut p = Progress { step: 0, done: 0, total: 0, shaders: 0, since: None };
         for line in lines_in {
             note(line, &mut p);
         }
@@ -502,7 +506,10 @@ mod tests {
     #[test]
     fn the_preloads_lines_are_read_as_steps_and_counts() {
         let p = after(&["25000 shaders in the cache, 41 % of bytes, 173 s"]);
-        assert_eq!((p.step, p.done, p.total), (1, 41, 100));
+        assert_eq!((p.step, p.done, p.total, p.shaders), (1, 41, 100, 25000));
+        let (step, count) = lines(&p, Instant::now());
+        assert_eq!(step, "Step 1 of 3: Translating shaders");
+        assert_eq!(count, "25,000 shaders in cache (41%)");
         let known = "83559 pipelines known, 83559 to warm, named in 2.1 s (12 have no host pipeline here); 21000 made before by what is in them (marks, on RTX), 40 the same as another, 3 bad; 62500 to make, 10 processes";
         let p = after(&[known]);
         assert_eq!((p.step, p.done, p.total), (2, 0, 62500));
@@ -521,15 +528,15 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1000000), "1,000,000");
         let now = Instant::now();
-        let p = Progress { step: 0, done: 0, total: 0, since: None };
+        let p = Progress { step: 0, done: 0, total: 0, shaders: 0, since: None };
         assert_eq!(lines(&p, now).0, "Getting started");
         let since = now.checked_sub(std::time::Duration::from_secs(600));
-        let p = Progress { step: 2, done: 21000, total: 84000, since };
+        let p = Progress { step: 2, done: 21000, total: 84000, shaders: 0, since };
         let (step, count) = lines(&p, now);
         assert_eq!(step, "Step 2 of 3: Building pipelines");
         assert_eq!(count, "21,000 of 84,000 pipelines  (25 %)  about 30 min left");
         // too early to say
-        let p = Progress { step: 2, done: 100, total: 84000, since: now.checked_sub(std::time::Duration::from_secs(2)) };
+        let p = Progress { step: 2, done: 100, total: 84000, shaders: 0, since: now.checked_sub(std::time::Duration::from_secs(2)) };
         assert_eq!(lines(&p, now).1, "100 of 84,000 pipelines  (0 %)");
     }
 }
@@ -548,6 +555,7 @@ mod demo {
             step: 2,
             done: 21000,
             total: 83559,
+            shaders: 0,
             since: Instant::now().checked_sub(std::time::Duration::from_secs(640)),
         };
         std::thread::spawn(move || {

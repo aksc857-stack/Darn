@@ -754,7 +754,7 @@
     "preload.progress.minutes_left": "预计剩余约 {0} 分钟",
     "preload.progress.pipelines": "条管线",
     "preload.progress.reading_cache": "正在读取现有缓存",
-    "preload.progress.shader_percent": "已翻译着色器 {0}%",
+    "preload.progress.shader_count": "缓存中有 {0} 个着色器（{1}%）",
     "preload.progress.starting": "正在启动预编译",
     "preload.progress.step": "第 {0}／{1} 步：{2}",
     "preload.quit": "退出",
