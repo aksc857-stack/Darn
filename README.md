@@ -592,7 +592,9 @@ changing. Use these to try a fix someone suggested, or to test a problem.
 - Add a line `DARNER_NAME=value` to `%LOCALAPPDATA%\darner\darner-settings.txt` (the file
   the F1 menu saves to; create it if it isn't there). Remove the line to go back to the default.
 - Or start the game with `darner.exe --set DARNER_NAME=value` (repeat `--set` for more).
-- A setting already set in Windows' environment variables wins over both.
+- On Windows, `darner play` clears most inherited `DARNER_*` variables and applies `--set`
+  after reading the settings file. The standalone `shaders`, `warm`, and `preload` commands
+  keep values already set in the environment.
 - Settings are read when the game starts: restart after changing one.
 
 **Default** is what `darner.exe` starts with when you change nothing. *Not set* means the
