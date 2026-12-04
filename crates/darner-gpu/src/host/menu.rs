@@ -1935,6 +1935,9 @@ const CAPITALS: &[&str] = &[
     "ESC", "HDR", "BVH", "SSR", "LB", "RB", "LT", "RT", "LS", "RS", "DARNER", "NOT", "II",
 ];
 
+/// Names written with a capital first also inside a sentence ([`sentence`], and Spanish titles).
+const NAMES: &[&str] = &["REFLEX", "WINDOWS", "STREAMLINE", "DUALSENSE", "GITHUB", "MICROSOFT", "SERIES"];
+
 /// `text` (in capitals, as the menu's texts are) in ordinary letters: each word with a capital
 /// first (`title`) or only a sentence's first (else). The names in [`CAPITALS`], a letter
 /// before a digit (F1, L3) and a single letter (SERIES X) stay as they are; a letter after a
@@ -1953,7 +1956,8 @@ fn cased(text: &str, title: bool, spanish: bool) -> String {
     let mut i = 0;
     while i < chars.len() {
         if !letter(chars[i]) {
-            if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(|&c| c.is_ascii_digit() || letter(c)) {
+            // Spanish goes on in small letters after a colon.
+            if (chars[i] == '.' || (chars[i] == ':' && !spanish)) && !chars.get(i + 1).is_some_and(|&c| c.is_ascii_digit() || letter(c)) {
                 start_of_sentence = true;
             } else if chars[i].is_ascii_digit() {
                 start_of_sentence = false;
@@ -1980,7 +1984,7 @@ fn cased(text: &str, title: bool, spanish: bool) -> String {
             if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { lower }
         } else if before_digit || CAPITALS.contains(&upper.as_str()) || (one_letter && (title || !small_words.contains(&upper.as_str()))) {
             upper
-        } else if title || start_of_sentence {
+        } else if title || start_of_sentence || NAMES.contains(&upper.as_str()) {
             let mut letters = lower.chars();
             letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
         } else {
@@ -6115,6 +6119,10 @@ mod tests {
         assert_eq!(cased("GENERACIÓN DE FRAMES", true, true), "Generación de frames");
         assert_eq!(cased("ÚLTIMO AÑO", true, true), "Último año");
         assert_eq!(cased("PÁGINAS: Q Y E, O IZQUIERDA Y DERECHA", false, true), "Páginas: Q y E, o izquierda y derecha");
+        assert_eq!(cased("DE UNA VEZ: DE ULTRA RENDIMIENTO. IZQUIERDA", false, true), "De una vez: de ultra rendimiento. Izquierda");
+        assert_eq!(cased("NVIDIA REFLEX", true, true), "NVIDIA Reflex");
+        assert_eq!(cased("EL HDR ESTÁ APAGADO EN WINDOWS.", false, true), "El HDR está apagado en Windows.");
+        assert_eq!(cased("HDR IS OFF IN WINDOWS.", false, false), "HDR is off in Windows.");
         assert_eq!(cased("MOVERSE A LA IZQUIERDA", true, true), "Moverse a la izquierda");
         assert_eq!(cased("SERIES X O S", true, true), "Series X o S");
         assert_eq!(cased("A 1080P LOS VALORES", false, true), "A 1080p los valores");
