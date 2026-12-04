@@ -2958,6 +2958,16 @@ fn overlay_mouse_mapping(
     }
 }
 
+/// `bindings.ini`'s Mouse4, Mouse5, WheelUp and WheelDown on the native mouse path, which
+/// gives left, right and middle their fixed use ([`overlay_mouse_mapping`]): `held` those of
+/// them down now (`mnk::native_mouse_keys`), read against the file's buttons (`bound`) and
+/// trigger and stick keys (`axes`) as `DARNER_BINDINGS_ONLY=1` reads keys.
+fn mouse_key_pad(held: &[u8], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], driving: bool) -> PadState {
+    let keys: Vec<KeyState> =
+        held.iter().map(|&virtual_key| KeyState { virtual_key, ..Default::default() }).collect();
+    bound_only_pad(&keys, bound, axes, driving)
+}
+
 fn ui_phase_ready(start_us: u64, ctx: WheelStepCtx) -> bool {
     let elapsed_us = ctx.now_us.saturating_sub(start_us);
     if elapsed_us >= UI_PHASE_FALLBACK_US {
@@ -3982,6 +3992,11 @@ mod host {
             if drag_ended && let Some(hwnd) = focused {
                 super::notify_window_cursor(hwnd);
             }
+            // Out of play the wheel scrolls a menu, the map or the weapon wheel: its notches
+            // are not kept for `WheelUp` / `WheelDown` once play is back.
+            if wheel_active || !matches!(mode, super::InputMode::Gameplay) {
+                super::mnk::forget_wheel();
+            }
 
             match mode {
                 super::InputMode::F1Menu | super::InputMode::Idle => {
@@ -4079,15 +4094,27 @@ mod host {
                             super::RadialWheelOut::default()
                         }
                     };
+                    let mouse_keys = match (super::mnk::bound_buttons(), super::mnk::bound_axes()) {
+                        (Some(bound), Some(axes)) => super::mouse_key_pad(
+                            &super::mnk::native_mouse_keys(phys_xb1, phys_xb2),
+                            &bound,
+                            &axes,
+                            seat == crate::mousehook::VehicleSeat::Driver,
+                        ),
+                        _ => PadState::default(),
+                    };
                     PadOverlay {
-                        pad: PadState {
-                            buttons,
-                            left_trigger,
-                            right_trigger,
-                            right_x: wheel.right_x,
-                            right_y: wheel.right_y,
-                            ..Default::default()
-                        },
+                        pad: super::merged(
+                            PadState {
+                                buttons,
+                                left_trigger,
+                                right_trigger,
+                                right_x: wheel.right_x,
+                                right_y: wheel.right_y,
+                                ..Default::default()
+                            },
+                            mouse_keys,
+                        ),
                         lt_override: wheel.lt_override,
                         rt_override: wheel.rt_override,
                         seat,
@@ -5941,6 +5968,26 @@ mod tests {
         let step = take_map_drag_step().expect("drag step");
         assert_eq!((step.dx_px, step.dy_px), (50, 20));
         assert!(take_map_drag_step().is_none());
+    }
+
+    #[test]
+    fn mouse4_mouse5_and_the_wheel_press_their_bindings_on_the_native_path() {
+        // LB = Mouse4, RT = WheelUp, LT = Mouse1, MoveUp = Mouse5.
+        let bound = [(5, LEFT_SHOULDER)];
+        let mut axes: [Vec<u8>; 10] = Default::default();
+        axes[0] = vec![1];
+        axes[1] = vec![0x0E];
+        axes[5] = vec![6];
+        assert_eq!(mouse_key_pad(&[], &bound, &axes, false), PadState::default());
+        assert_eq!(mouse_key_pad(&[5], &bound, &axes, false).buttons, LEFT_SHOULDER);
+        assert_eq!(mouse_key_pad(&[0x0E], &bound, &axes, false).right_trigger, 1.0);
+        let up = mouse_key_pad(&[6], &bound, &axes, false);
+        assert_eq!((up.left_y, up.right_trigger), (1.0, 0.0));
+        // Driving, MoveUp is the right trigger, as W is.
+        let up = mouse_key_pad(&[6], &bound, &axes, true);
+        assert_eq!((up.left_y, up.right_trigger), (0.0, 1.0));
+        // Mouse1 keeps its fixed use: it is never among `held`, so its binding here adds nothing.
+        assert_eq!(mouse_key_pad(&[5, 6, 0x0E], &bound, &axes, false).left_trigger, 0.0);
     }
 
     #[test]

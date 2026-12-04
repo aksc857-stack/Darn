@@ -152,6 +152,20 @@ fn wheel() -> std::sync::MutexGuard<'static, Wheel> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// The wheel's clock: milliseconds since its first read. [`sample`] and the native mouse path
+/// ([`native_mouse_keys`]) poll the same wheel, so they keep the same time.
+fn clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Drops the notches waiting to be pressed: on the native mouse path the wheel scrolls a menu,
+/// the map or the weapon wheel there, and those notches must not press `WheelUp` or
+/// `WheelDown` once play is back.
+pub(crate) fn forget_wheel() {
+    *wheel() = Wheel::default();
+}
+
 /// A `WM_MOUSEWHEEL` delta from the window procedure. Only counted while mouse and keyboard
 /// are on, the game window has the focus and F1 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
@@ -356,6 +370,23 @@ pub(crate) fn bound_axes() -> Option<[Vec<u8>; 10]> {
     config().map(|b| b.axes.clone())
 }
 
+/// The mouse keys `bindings.ini` can bind that the native mouse path has no fixed use for, as
+/// the virtual keys the file names them by: Mouse4 (5) and Mouse5 (6) while held (`xb1`,
+/// `xb2`, or down in the message loop's record), and the wheel's notch being pressed
+/// (`WHEEL_UP`, `WHEEL_DOWN`). Only [`sample`] read them, and it is off while the native mouse
+/// is on: a binding to them did nothing, and the wheel's notches were queued and never pressed.
+pub(crate) fn native_mouse_keys(xb1: bool, xb2: bool) -> Vec<u8> {
+    let mut held = Vec::new();
+    if xb1 || latched(5) {
+        held.push(5);
+    }
+    if xb2 || latched(6) {
+        held.push(6);
+    }
+    held.extend(wheel().poll(clock_ms()));
+    held
+}
+
 pub(crate) fn enabled() -> bool {
     config().is_some()
 }
@@ -491,9 +522,7 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    static START: OnceLock<Instant> = OnceLock::new();
-    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
-    let wheel_key = wheel().poll(ms);
+    let wheel_key = wheel().poll(clock_ms());
     // Mouse buttons: the message pump's own record of them, beside the
     // asynchronous read. The poll runs on a worker that reads no messages,
     // so a queue-based read there proves nothing; the pump runs on the
