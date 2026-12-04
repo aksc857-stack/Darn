@@ -181,7 +181,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_EARLY_DEPTH", "1"),
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Left out: the face-relocation compute and the heat-haze pass, and the motion blur's first
+    // pass (the downsample, CS_MotionBlurDownSample*, four variants) so the later passes find no
+    // movement and blur nothing. The blur is by the movement of one frame: below the console's
+    // 30 fps its smears are longer than the console's and its tiles show as blocks of an older
+    // picture on camera turns - the "ghosting" and "blocky glitches" reported by players on
+    // 6-8 GB cards. Found and measured by eikkapine (jaxe), who credits voidopcode/vilocity
+    // a0aa988 (GPL-3.0): no smear in any turn and no stale blocks in 670 frames.
+    // Motion blur is still in the title's own settings (settings.xml, motionBlur); this only
+    // stops its passes from drawing.
+    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298,51e19585b4753814,aaabcd7a8ec90db8,9f3ecb8d133084bf,2a00e6082220d9a5"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -990,7 +999,7 @@ const ULTRA_OFF: &[&str] = &[
 /// memory arenas, which go to the PC's memory past that) ...
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: face relocation and heat haze (as the default does).
-const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298,51e19585b4753814,aaabcd7a8ec90db8,9f3ecb8d133084bf,2a00e6082220d9a5";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
 const SAFE_START_LEAVES_OUT: &[&str] = &[
