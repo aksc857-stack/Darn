@@ -169,6 +169,9 @@ public static class DarnerPreloadNative {
         function Get-Fraction {
             if ($sync.Phase -ne 'preload') { return -1 }
             $total = [double]$sync.Total
+            # Step 1 prints the share of the shader files' bytes read (`N shaders in the cache, P % of bytes, S s`):
+            # that, not the shader count (only an estimate from the last run), is what the bar follows.
+            if ([int]$sync.Step -eq 1 -and [int]$sync.Percent -ge 0) { return [Math]::Min(1.0, [double]$sync.Percent / 100) }
             if ($total -le 0) { return -1 }
             [Math]::Min(1.0, [double]$sync.Done / $total)
         }
@@ -366,7 +369,7 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile,
                 Splash = $Splash; Icon = $Icon; StateFile = $StateFile; HostPid = $PID
                 LocaleScript = Join-Path $PSScriptRoot 'locale.ps1'; Messages = $Messages
                 Began = $now; StepBegan = $now; Phase = 'preload'; Step = 1; Done = 0; Total = 0; Counted = $false
-                Failed = 0; Last = ''; Note = ''; Ok = $false; Skipped = $false; Close = $false; Error = ''
+                Failed = 0; Percent = -1; Last = ''; Note = ''; Ok = $false; Skipped = $false; Close = $false; Error = ''
             })
         if ($StateFile -and (Test-Path -LiteralPath $StateFile) -and (Get-Content -LiteralPath $StateFile -Raw) -match 'shaders=(\d+)') {
             $sync.Total = [int]$Matches[1]
@@ -394,12 +397,17 @@ function Update-PreloadWindow($sync, [string]$Line) {
     if (-not $t) { return }
     $step = {
         param([int]$n, [int]$total)
-        $sync.Step = $n; $sync.Done = 0; $sync.Total = $total; $sync.Counted = $true; $sync.StepBegan = [DateTime]::UtcNow
+        $sync.Step = $n; $sync.Done = 0; $sync.Total = $total; $sync.Percent = -1; $sync.Counted = $true; $sync.StepBegan = [DateTime]::UtcNow
     }
     switch -regex ($t) {
         '^(\d+) shaders in the cache, (\d+) do not translate' {
-            $n = [int]$Matches[1]; $sync.Done = $n; $sync.Total = $n
+            $n = [int]$Matches[1]; $sync.Done = $n; $sync.Total = $n; $sync.Percent = 100
             if ($sync.StateFile) { try { Set-Content -LiteralPath $sync.StateFile -Value "shaders=$n" -Encoding ascii } catch { } }
+            break
+        }
+        '^(\d+) shaders in the cache, (\d+) % of bytes, \d+ s' {
+            $n = [int]$Matches[1]; $sync.Done = $n; $sync.Percent = [Math]::Min(100, [int]$Matches[2])
+            if ($n -gt [int]$sync.Total) { $sync.Total = 0 }   # more than last time: no telling how many more
             break
         }
         '^(\d+) shaders in the cache, \d+ s$' {
