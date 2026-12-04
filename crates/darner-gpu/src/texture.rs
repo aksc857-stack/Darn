@@ -396,7 +396,7 @@ fn through_fits(
 
 #[cfg(test)]
 mod alias_layout_tests {
-    use super::{AliasPart, through_fits};
+    use super::{AliasPart, direct, through_fits};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -440,18 +440,20 @@ mod alias_layout_tests {
         let written = texture(DXGI_FORMAT_R32_UINT, 3);
         let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3);
         let parts = layouts(&written, &read);
-        assert!(through_fits(&parts, true, &written, &read));
+        // Made with the buffer unless `DARNER_ALIAS_DIRECT` (on unless 0) copies these directly.
+        let buffered = !direct(written.Format, read.Format);
+        assert!(through_fits(&parts, buffered, &written, &read));
         // Another target at the view's memory, of the same size and width.
         let other = texture(DXGI_FORMAT_R16G16_FLOAT, 3);
-        assert!(!through_fits(&parts, true, &other, &read));
+        assert!(!through_fits(&parts, buffered, &other, &read));
         // The same format with another level count, either side.
         let fewer = texture(DXGI_FORMAT_R32_UINT, 2);
-        assert!(!through_fits(&parts, true, &fewer, &read));
+        assert!(!through_fits(&parts, buffered, &fewer, &read));
         let held = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1);
-        assert!(!through_fits(&parts, true, &written, &held));
-        // Without the buffer they were made with (`DARNER_ALIAS_DIRECT` is off here).
-        assert!(!through_fits(&parts, false, &written, &read));
-        assert!(!through_fits(&[], true, &written, &read));
+        assert!(!through_fits(&parts, buffered, &written, &held));
+        // Made the other way (with or without the buffer).
+        assert!(!through_fits(&parts, !buffered, &written, &read));
+        assert!(!through_fits(&[], buffered, &written, &read));
     }
 }
 
@@ -469,7 +471,7 @@ unsafe impl Sync for Through {}
 
 /// Whether [`alias`] copies texture to texture, without the buffer, when
 /// the host may copy the written format into the read one as it is
-/// (`DARNER_ALIAS_DIRECT=1`; off by default).
+/// (on by default; `DARNER_ALIAS_DIRECT=0` turns it off).
 ///
 /// D3D12 copies the bits of R32_UINT and R32_SINT into R9G9B9E5_SHAREDEXP
 /// and back, so those need no buffer. They are every alias copy of a
@@ -481,8 +483,7 @@ fn direct(
     read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::*;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_DIRECT").is_some_and(|v| v == "1"));
+    let on = crate::toggled!("DARNER_ALIAS_DIRECT");
     let word = |f| f == DXGI_FORMAT_R32_UINT || f == DXGI_FORMAT_R32_SINT;
     let shared = |f| f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     on && (word(written) && shared(read) || shared(written) && word(read))
