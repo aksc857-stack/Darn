@@ -91,8 +91,11 @@ const ZOOM_MOST: f32 = 6.0;
 /// How strongly the banner's picture is tinted toward the menu's colours.
 const TINT: f32 = 0.35;
 const PLAY_BOX: (f32, f32, f32, f32) = (794.0, 801.0, 1358.0, 947.0);
-/// Where "PC" ([`shapes::PC_SHAPE`]) starts: the build's line is put left of it.
-const PC_LEFT: f32 = 1502.0;
+/// Darner's logo (the project owner's picture, `docs/darner-logo.png`, listed in
+/// `docs/asset-policy.md`): drawn on the banner's right, with its transparency.
+const LOGO: &[u8] = include_bytes!("../../../../docs/darner-logo.png");
+/// Where the logo goes (its height decides its width): the build's line is put left of it.
+const LOGO_BOX: (f32, f32, f32, f32) = (1500.0, 200.0, 1930.0, 452.0);
 const BOTTOM_Y: f32 = 1196.0;
 /// The link and Preload shaders, one above the other, under PLAY.
 const LINK_Y: f32 = BOTTOM_Y - 30.0;
@@ -166,6 +169,10 @@ struct State {
     /// The banner as drawn last, and for what height and framing.
     banner: Option<Vec<u32>>,
     banner_for: Option<(u32, Framing)>,
+    /// The logo as drawn last (width, height, premultiplied 0xAARRGGBB), and the box height in
+    /// pixels it was decoded for (0: not yet).
+    logo: Option<(u32, u32, Vec<u32>)>,
+    logo_for: u32,
     /// The banner's picture (looked for once: `picture_read`), and how it sits.
     picture: Option<Picture>,
     picture_read: bool,
@@ -258,6 +265,11 @@ fn banner_file(folder: &Path) -> Option<PathBuf> {
 
 /// The picture (JPEG, PNG, BMP, GIF) decoded at the size `size` gives for its own (0x00RRGGBB).
 fn decode(picture: &[u8], size: impl FnOnce(u32, u32) -> (u32, u32)) -> Option<(u32, u32, Vec<u32>)> {
+    decode_as(picture, size, false)
+}
+
+/// As [`decode`], with `alpha` keeping the picture's transparency: 0xAARRGGBB, premultiplied.
+fn decode_as(picture: &[u8], size: impl FnOnce(u32, u32) -> (u32, u32), alpha: bool) -> Option<(u32, u32, Vec<u32>)> {
     // SAFETY: COM on this thread, then WIC's own calls on a picture in memory that outlives them.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -275,10 +287,11 @@ fn decode(picture: &[u8], size: impl FnOnce(u32, u32) -> (u32, u32)) -> Option<(
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let converter = factory.CreateFormatConverter().ok()?;
-        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let format = if alpha { &GUID_WICPixelFormat32bppPBGRA } else { &GUID_WICPixelFormat32bppBGR };
+        converter.Initialize(&scaler, format, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut bytes = vec![0u8; (w * h * 4) as usize];
         converter.CopyPixels(std::ptr::null(), w * 4, &mut bytes).ok()?;
-        Some((w, h, bytes.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0])).collect()))
+        Some((w, h, bytes.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], if alpha { p[3] } else { 0 }])).collect()))
     }
 }
 
@@ -541,6 +554,46 @@ impl State {
         self.size.0 as f32 / DESIGN.0
     }
 
+    /// Darner's logo in [`LOGO_BOX`] at scale `s` (decoded again only when the size changes),
+    /// right-aligned in the box. Returns where its left edge is drawn, in pixels.
+    fn draw_logo(&mut self, c: &mut Canvas, s: f32) -> i32 {
+        let (x0, y0, x1, y1) = LOGO_BOX;
+        let fit_h = ((y1 - y0) * s).round().max(1.0) as u32;
+        let fit_w = ((x1 - x0) * s).round().max(1.0) as u32;
+        if self.logo_for != fit_h {
+            self.logo_for = fit_h;
+            self.logo = decode_as(LOGO, |iw, ih| {
+                let k = (fit_h as f32 / ih as f32).min(fit_w as f32 / iw as f32);
+                (((iw as f32 * k).round() as u32).max(1), ((ih as f32 * k).round() as u32).max(1))
+            }, true);
+        }
+        let right = (x1 * s).round() as i32;
+        let Some((lw, lh, pixels)) = &self.logo else { return right };
+        let (left, top) = (right - *lw as i32, ((y1 * s).round() as i32) - *lh as i32);
+        let w = c.width;
+        let buf = c.pixels_mut();
+        for y in 0..*lh as i32 {
+            for x in 0..*lw as i32 {
+                let q = pixels[(y as u32 * lw + x as u32) as usize];
+                let a = q >> 24;
+                let (cx, cy) = (left + x, top + y);
+                if a == 0 || cx < 0 || cy < 0 || cx as u32 >= w {
+                    continue;
+                }
+                let at = (cy as usize * w as usize + cx as usize) * 4;
+                let Some(px) = buf.get_mut(at..at + 4) else { continue };
+                // Premultiplied: the logo's colour plus what was there, by what it leaves through.
+                let keep = 255 - a;
+                let over = |old: u8, new: u32| (new + (u32::from(old) * keep + 127) / 255).min(255) as u8;
+                px[0] = over(px[0], q & 0xFF);
+                px[1] = over(px[1], (q >> 8) & 0xFF);
+                px[2] = over(px[2], (q >> 16) & 0xFF);
+                px[3] = 0xFF;
+            }
+        }
+        left
+    }
+
     /// The settings page's scale: pixels a unit of the settings box.
     fn settings_scale(&self) -> f32 {
         self.menu.layout().k()
@@ -716,10 +769,9 @@ impl State {
             say(&mut c, px(x0 + 18.0), px(y1 - 32.0), tr("launcher.home.edit_image"), small, ink, false, lift);
         }
 
-        // "PC" (the design's letters) and the build left of it, on the banner's line.
-        fill_shape(&mut c, s, shapes::PC_SHAPE, theme::TEXT, theme::TEXT);
-        let build = format!("darner {}", crate::start_notice::BUILD);
-        say(&mut c, px(PC_LEFT - 26.0), px(BANNER_H - 38.0), &build, face(38.0, true), theme::TEXT, true, lift);
+        // Darner's logo and the build left of it, on the banner's line.
+        let logo_x = self.draw_logo(&mut c, s);
+        say(&mut c, logo_x - px(26.0), px(BANNER_H - 38.0), crate::start_notice::BUILD, face(38.0, true), theme::TEXT, true, lift);
         // Close.
         let close_alpha = if self.hover == Some(Spot::Close) { 1.0 } else { 0.7 };
         let (x0, y0, x1, y1) = CLOSE_BOX;
@@ -1401,6 +1453,8 @@ fn show(setup: LauncherSetup) -> LauncherChoice {
             updates: Arc::new(Mutex::new(String::new())),
             banner: None,
             banner_for: None,
+            logo: None,
+            logo_for: 0,
             picture: None,
             picture_read: false,
             framing: Framing::default(),
@@ -1648,6 +1702,8 @@ mod tests {
             updates: Arc::new(Mutex::new("Up to date".to_owned())),
             banner: None,
             banner_for: None,
+            logo: None,
+            logo_for: 0,
             picture: None,
             picture_read: true,
             framing: Framing::default(),
