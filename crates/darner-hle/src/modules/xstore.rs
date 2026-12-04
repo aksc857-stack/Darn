@@ -1,12 +1,20 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons and no
-//! add-on licences; what needs the store service (catalog and product
-//! queries, licence checks for what is not installed, consumables, purchase
-//! and update pages, collection ids, update checks and downloads) fails
-//! with the documented store network error.
+//! local and active (a full, owned game); the user owns no add-ons unless
+//! `DARNER_OWNED` names them (Ultimate Edition content, pre-order bonuses
+//! and other store add-ons; `*` for all), and the add-on licence list stays
+//! empty; what needs the store service (catalog and product queries, licence
+//! checks for what is not installed, consumables, purchase and update pages,
+//! collection ids, update checks and downloads) fails with the documented
+//! store network error.
+//!
+//! Every store id or package the title asks about is logged once
+//! (`store id asked`), so the ids of add-ons and pre-order bonuses can be
+//! read off a run and put in `DARNER_OWNED`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
@@ -87,6 +95,56 @@ static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 static ADDON_LICENSES: u8 = 0;
 
+/// What `DARNER_OWNED` says the user owns: store ids or package
+/// identifiers, separated by commas or semicolons; `*` owns every one.
+enum Owned {
+    All,
+    Ids(HashSet<String>),
+}
+
+fn parse_owned(text: &str) -> Owned {
+    let ids: HashSet<String> = text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if ids.contains("*") { Owned::All } else { Owned::Ids(ids) }
+}
+
+fn owned_ids() -> &'static Owned {
+    static OWNED: OnceLock<Owned> = OnceLock::new();
+    OWNED.get_or_init(|| {
+        let owned = parse_owned(&std::env::var("DARNER_OWNED").unwrap_or_default());
+        match &owned {
+            Owned::All => tracing::info!("DARNER_OWNED: every add-on is owned"),
+            Owned::Ids(ids) if !ids.is_empty() => {
+                tracing::info!(ids = ?ids, "DARNER_OWNED: these add-ons are owned")
+            }
+            Owned::Ids(_) => {}
+        }
+        owned
+    })
+}
+
+/// Whether the user owns `id` (store ids are compared without case).
+fn owns(id: &str) -> bool {
+    match owned_ids() {
+        Owned::All => true,
+        Owned::Ids(ids) => ids.contains(&id.to_ascii_uppercase()),
+    }
+}
+
+/// Logs the first time the title asks `what` about `id`.
+fn asked(what: &'static str, id: Option<&str>, owned: bool) {
+    static SEEN: Mutex<Option<HashSet<(&'static str, String)>>> = Mutex::new(None);
+    let id = id.unwrap_or_default();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert((what, id.to_owned())) {
+        tracing::info!(what, id, owned, "store id asked");
+    }
+}
+
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
     tracing::info!(what, "store call: offline");
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
@@ -104,21 +162,24 @@ extern "system" fn close(_: This, _: Handle) {}
 extern "system" fn associated_products_async(
     _: This,
     _: Handle,
-    _kinds: u32,
+    kinds: u32,
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("associated products, kinds", Some(&format!("{kinds:#x}")), false);
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// An empty query, even with `DARNER_OWNED` (listing products needs
+/// their full store entries).
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
-    _kinds: u32,
+    kinds: u32,
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("entitled products, kinds", Some(&format!("{kinds:#x}")), false);
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
@@ -153,28 +214,32 @@ fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
         Ok(xasync::bytes(license)),
     )
 }
-/// Only the game's own package is installed, so only its licence is valid.
+/// The game's own package is licensed, and those `DARNER_OWNED` names.
 extern "system" fn license_for_package_async(
     _: This,
     _: Handle,
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
-    license_for(ours, block)
+    let package = text(package);
+    let ours = package.as_deref().is_some_and(|p| p == xpackage::identifier());
+    let owned = ours || package.as_deref().is_some_and(owns);
+    if !ours {
+        asked("package licence", package.as_deref(), owned);
+    }
+    license_for(owned, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Durables are licensed only when `DARNER_OWNED` names them.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let store_id = text(store_id);
+    let owned = store_id.as_deref().is_some_and(owns);
+    asked("durable licence", store_id.as_deref(), owned);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -283,19 +348,21 @@ extern "system" fn addon_licenses(_: This, block: *mut AsyncBlock, count: u32, _
 extern "system" fn consumable_balance_async(
     _: This,
     _: Handle,
-    _store_id: *const c_char,
+    store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("consumable balance", text(store_id).as_deref(), false);
     offline(block, "consumable balance")
 }
 extern "system" fn report_fulfillment_async(
     _: This,
     _: Handle,
-    _store_id: *const c_char,
+    store_id: *const c_char,
     _quantity: u32,
     _tracking_id: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("consumable fulfillment", text(store_id).as_deref(), false);
     offline(block, "consumable fulfillment")
 }
 /// Collections and purchase ids alike.
@@ -334,19 +401,21 @@ extern "system" fn array_status(
 extern "system" fn purchase_ui_async(
     _: This,
     _: Handle,
-    _store_id: *const c_char,
+    store_id: *const c_char,
     _name: *const c_char,
     _json: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("purchase page", text(store_id).as_deref(), false);
     offline(block, "purchase page")
 }
 extern "system" fn product_page_ui_async(
     _: This,
     _: Handle,
-    _store_id: *const c_char,
+    store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    asked("product page", text(store_id).as_deref(), false);
     offline(block, "product page")
 }
 extern "system" fn redeem_ui_async(
@@ -456,7 +525,10 @@ extern "system" fn package_identifier(
         Some(id) if !title.store_id.is_empty() && id == title.store_id => {
             put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
         }
-        _ => E_INVALIDARG,
+        id => {
+            asked("package for store id", id.as_deref(), false);
+            E_INVALIDARG
+        }
     }
 }
 
@@ -909,6 +981,17 @@ mod tests {
         let mut b = block();
         assert_eq!(method::<ForStoreId>(&OBJECT, 0x268)(this, handle(&CONTEXT), c"9X".as_ptr(), 0, 25, &mut b), S_OK);
         assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+    }
+
+    #[test]
+    fn owned_ids_are_listed_without_case_or_all_at_once() {
+        let Owned::Ids(ids) = parse_owned(" 9abc ,9DEF;; ") else {
+            panic!("a list is not everything");
+        };
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("9ABC") && ids.contains("9DEF"));
+        assert!(matches!(parse_owned("9ABC,*"), Owned::All));
+        assert!(matches!(parse_owned(""), Owned::Ids(ids) if ids.is_empty()));
     }
 
     #[test]
