@@ -441,7 +441,7 @@ fn fill_library(
         }
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
-    std::thread::scope(|s| -> Result<()> {
+    let workers = std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
             let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
@@ -466,8 +466,10 @@ fn fill_library(
             })?;
         }
         Ok(())
-    })?;
+    });
+    // Earlier workers may have completed before a later thread failed to start.
     flush();
+    workers?;
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
         stored.load(Ordering::Relaxed),
@@ -571,7 +573,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
-    std::thread::scope(|s| -> Result<()> {
+    let workers = std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
             let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
@@ -596,8 +598,9 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                 .context("spawning the library saver")?;
         }
         Ok(())
-    })?;
-    known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
+    });
+    let saved = known::keep_preloaded_library().context("saving the preloaded host pipeline library");
+    workers.and(saved)?;
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),
