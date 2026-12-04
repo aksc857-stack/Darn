@@ -1072,24 +1072,73 @@ fn hooked(
     }
     // The block's marks: for the sync; for the watch by an exchange (a full
     // barrier: the bytes are seen before the mark is), and if that was not
-    // set, the flag that some is.
+    // set, the flag that some is. A store that ends in the block after the
+    // one it starts in marks that one too: `darner-gpu`'s journal marks every
+    // block a write touches (`heap_hooks::note`), and the notes this stub
+    // leaves in the second block would wait for a later store there.
     let told = asm.label();
-    for table in [BLOCKS, TOLD] {
-        asm.put(&rr(MOV, a, d));
-        asm.put(&shift(SHR, d, 16));
-        asm.put(&shift(SHL, d, LINE.trailing_zeros() as u8));
-        asm.put(&rm(ADD_LOAD, d, c, table));
-        if table == BLOCKS {
-            asm.put(&[0xc6, d, 1]);
+    // The two marks of the block the offset `a` is in (`next`: of the one
+    // after it), `d` left at that block's `TOLD` cell for the exchange.
+    let mark = |asm: &mut Asm, next: bool| {
+        for table in [BLOCKS, TOLD] {
+            asm.put(&rr(MOV, a, d));
+            asm.put(&shift(SHR, d, 16));
+            asm.put(&shift(SHL, d, LINE.trailing_zeros() as u8));
+            asm.put(&rm(ADD_LOAD, d, c, table));
+            if next {
+                asm.put(&[0x48, 0x83, 0xc0 | d, LINE as u8]); // add d, LINE: the block after
+            }
+            if table == BLOCKS {
+                asm.put(&[0xc6, d, 1]);
+            }
         }
-    }
+    };
+    // The way to the watch, `d` at the block's `TOLD` cell: the exchange is a
+    // full barrier, so the bytes are seen before the mark is; the flag that
+    // some block was marked, when that byte was not set already.
     // (`a` is rax or rcx, whose low byte needs no prefix.)
-    asm.put(&[0xb8 | a, 1, 0, 0, 0]); // mov a32, 1
-    asm.put(&[0x86, a << 3 | d]); // xchg [d], a8
-    asm.put(&[0x84, 0xc0 | a << 3 | a]); // test a8, a8
-    asm.jcc(JNE, told);
-    asm.put(&[0xc6, 0x40 | c, ANY, 1]);
-    asm.here(told);
+    let exchange = |asm: &mut Asm, already: usize| {
+        asm.put(&[0xb8 | a, 1, 0, 0, 0]); // mov a32, 1
+        asm.put(&[0x86, a << 3 | d]); // xchg [d], a8
+        asm.put(&[0x84, 0xc0 | a << 3 | a]); // test a8, a8
+        asm.jcc(JNE, already);
+        asm.put(&[0xc6, 0x40 | c, ANY, 1]);
+    };
+    if store.size == 1 {
+        // A byte reaches no other block.
+        mark(asm, false);
+        exchange(asm, told);
+        asm.here(told);
+    } else {
+        // Whether the store's last byte is in the block after the one `a` is
+        // in: its offset is `a`'s low 16 bits plus the store's length, so it
+        // is when those reach the block's end. A store is 32 bytes at most,
+        // so there is at most one boundary; a store inside a block (the
+        // common case) pays a compare and a jump not taken, and the marks of
+        // the block after sit where only a crossing store goes.
+        let crossed = asm.label();
+        let marked = asm.label();
+        asm.put(&[0x0f, 0xb7, 0xc0 | d << 3 | a]); // movzx d32, a16
+        asm.put(&[0x48, 0x81, 0xf8 | d]); // cmp d, the block's end less the last byte
+        asm.put(&(0x1_0000 - (store.size as u32 - 1)).to_le_bytes());
+        asm.jcc(JAE, crossed);
+        mark(asm, false);
+        exchange(asm, told);
+        asm.here(told);
+        asm.jmp(marked);
+        // Both blocks: the first's marks and its exchange, the offset kept on
+        // the stack while the exchange takes the registers.
+        asm.here(crossed);
+        mark(asm, false);
+        asm.put(&[0x50 | a]); // push a: the offset, for the block after
+        let marked_here = asm.label();
+        exchange(asm, marked_here);
+        asm.here(marked_here);
+        asm.put(&[0x58 | a]); // pop a
+        mark(asm, true);
+        exchange(asm, marked);
+        asm.here(marked);
+    }
     pop(asm);
     pop_a(asm);
     asm.jmp(end);
@@ -2342,6 +2391,10 @@ mod stub_tests {
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     static ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// The executed tests make their heaps over the same memory and share the
+    /// answer `resolve` gives: one of them runs at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     extern "system" fn resolve(block: u64) -> u64 {
         ASKED.store(block, std::sync::atomic::Ordering::Relaxed);
         ANSWER.load(std::sync::atomic::Ordering::Relaxed)
@@ -2731,6 +2784,7 @@ mod stub_tests {
     }
 
     pub(super) fn run() {
+        let _serial = SERIAL.lock().unwrap();
         let code = alloc(0x40000, true);
         let slow_at = code + 0x20000;
         let body = slow(slow_at, resolve as *const () as usize).unwrap();
@@ -2878,5 +2932,65 @@ mod stub_tests {
             }
         }
         assert_eq!(missing, 0, "windows of the tables the private copy does not have");
+    }
+
+    /// A store that ends in the block after the one it starts in marks both,
+    /// for the sync and for the watch, as `darner-gpu`'s journal asks for
+    /// every block a write touches: the notes it leaves in the second block
+    /// would wait for a later store there otherwise. It needs no title and no
+    /// adapter, only `VirtualAlloc`.
+    #[test]
+    fn a_store_across_a_block_boundary_marks_both_blocks() {
+        let _serial = SERIAL.lock().unwrap();
+        // vmovups [rcx-48h], xmm0: sixteen bytes at +0xFFF8 of the heap, the
+        // last eight of them in block 1 (`Heap::state` has rcx at +0x10040).
+        const WINDOW: [u8; 5] = [0xc5, 0xf8, 0x11, 0x41, 0xb8];
+        const INSNS: &[Insn] = &[Insn::Store(5, Note::Other)];
+        let site = Site {
+            name: "a store across a block boundary",
+            window: 0x1000,
+            len: WINDOW.len() as u16,
+            digest: Site::tag(&WINDOW),
+            tls: &[],
+            span: 0,
+            insns: INSNS,
+            flags_live: false,
+        };
+        let code = alloc(0x40000, true);
+        let slow_at = code + 0x20000;
+        let body = slow(slow_at, resolve as *const () as usize).unwrap();
+        // SAFETY: the test's code memory, written before it runs.
+        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), slow_at as *mut u8, body.len()) };
+        let [(plain, title_plain, _, _), (hooked, title_hooked, ours_hooked, heap), _] =
+            runs(&site, &WINDOW, code, slow_at);
+        let initial = Heap::bytes(Heap::new(0, false).title);
+        // The flags are not kept for this span, so only what it leaves them as
+        // is compared (`run`'s own test does the same, through `status`).
+        let status = |s: &State| State { flags: 0, ..*s };
+        assert_eq!(status(&hooked), status(&plain), "the registers come out the same");
+        same(&title_hooked, &initial, "the title's memory is not written");
+        same(&ours_hooked, &title_plain, "our view has what the title's would");
+        assert_ne!(
+            &title_plain[0xfff8..0x10008],
+            &initial[0xfff8..0x10008],
+            "the store's sixteen bytes, eight of them in each block"
+        );
+        // The marks: the second block's is the one a store that ends there
+        // must leave, for the sync and for the watch.
+        assert_eq!(
+            (
+                heap.blocks[0],
+                heap.told[0],
+                heap.blocks[LINE],
+                heap.told[LINE]
+            ),
+            (1, 1, 1, 1),
+            "both blocks marked"
+        );
+        assert_eq!(
+            (heap.slots[0x7ff], heap.slots[0x800], heap.cells.any),
+            (Note::Other as u8, Note::Other as u8, 1),
+            "both slots noted, and the flag that some block was told"
+        );
     }
 }
