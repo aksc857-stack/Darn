@@ -2562,12 +2562,11 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
     ]
 }
 
-/// Builds a compute shader whose descriptors live in a `RootType::Table` at
-/// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
-fn build_table_typed_cs(
+/// Lowers a compute shader whose descriptors live in a `RootType::Table` at `s4`.
+fn lower_table_typed_cs(
     body: &[u32],
     used: Vec<UsedResource>,
-) -> Result<HostShader, crate::ShaderError> {
+) -> Result<(lower::Lowered, Vec<resource::RootIndexedView>), crate::ShaderError> {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
     words.extend_from_slice(body);
@@ -2608,6 +2607,16 @@ fn build_table_typed_cs(
         prims: Vec::new(),
         mesh_stride: 0,
     })?;
+    Ok((lowered, res.root_indexed_views))
+}
+
+/// Builds a compute shader whose descriptors live in a `RootType::Table` at
+/// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
+fn build_table_typed_cs(
+    body: &[u32],
+    used: Vec<UsedResource>,
+) -> Result<HostShader, crate::ShaderError> {
+    let (lowered, root_indexed_views) = lower_table_typed_cs(body, used)?;
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -2618,7 +2627,7 @@ fn build_table_typed_cs(
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
-        root_indexed_views: res.root_indexed_views,
+        root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2758,6 +2767,17 @@ fn cbv_dynamic_oob_load_returns_zero_without_faulting() {
         table_buffer(ResourceType::Srv, 1),
         table_buffer(ResourceType::Uav, 2),
     ];
+    let (lowered, _) = lower_table_typed_cs(&body, used.clone()).expect("lower");
+    assert!(
+        lowered.cmp_preds.contains(&super::bitcode::pred::IULT),
+        "dynamic cbuffer_dword must emit IULT 4096 bounds check"
+    );
+    assert_eq!(lowered.cbv_loads, 1, "expected dynamic cbufferLoadLegacy call");
+    assert!(
+        lowered.selects >= 5,
+        "expected row-clamp and result-mask selects alongside component selects, got {}",
+        lowered.selects
+    );
     let shader = build_table_typed_cs(&body, used).expect("lower");
     let results = super::waterfall_tests::run(
         &shader,
@@ -2770,6 +2790,51 @@ fn cbv_dynamic_oob_load_returns_zero_without_faulting() {
     assert!(!results.is_empty(), "no SM 6.6 device available");
     for (backend, words) in results {
         assert_eq!(words, [0x1122_3344, 0x5566_7788, 0, 0], "{backend} CBV OOB readback");
+    }
+}
+
+/// Static `s_buffer_load_dword*` past the 64 KiB CBV limit — including negative
+/// signed offsets near `u32::MAX` (`-4` = `0xFFFF_FFFC`) that would wrap into
+/// row 0 for `k = 1..3` under `wrapping_add` — must emit zero
+/// `dx.op.cbufferLoadLegacy` calls and return zero.
+#[test]
+fn cbv_static_oob_and_wraparound_loads_emit_no_cbuffer_load() {
+    // SMEM `s_buffer_load_dword` (op 0x08) / `s_buffer_load_dwordx4` (op 0x0a), soffset = null (125).
+    let s_buf_load = |op: u32, dst: u8, base: u8, off: i32| -> [u32; 2] {
+        [
+            0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (125 << 25) | ((off as u32) & 0x1F_FFFF),
+        ]
+    };
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // CBV at table[0]
+    body.extend(s_load_dwordx4_off(16, 4, 32)); // raw UAV at table[1]
+    // Static OOB >= 64 KiB: s_buffer_load_dword s20, s[8:11], 0x1_0000
+    body.extend(s_buf_load(0x08, 20, 8, 0x1_0000));
+    // Static wrap-around: s_buffer_load_dwordx4 s[24:27], s[8:11], -4
+    // k=0 is 0xFFFF_FFFC, k=1..3 would wrap to 0, 4, 8 without checked_add.
+    body.extend(s_buf_load(0x0a, 24, 8, -4));
+    // Store s20 and s25 (k=1 of the -4 load) into UAV[0] and UAV[1] (lane 0).
+    body.push(0x7e02_0214); // v_mov_b32 v1, s20
+    body.push(0x7e04_0219); // v_mov_b32 v2, s25
+    body.extend([0xe070_0000, 0x8004_0100]); // buffer_store_dword v1, off, s[16:19], 0
+    body.extend([0xe070_0004, 0x8004_0200]); // buffer_store_dword v2, off, s[16:19], 0 offset:4
+    let used = vec![
+        table_buffer(ResourceType::Cbv, 0),
+        table_buffer(ResourceType::Uav, 1),
+    ];
+    let (lowered, _) = lower_table_typed_cs(&body, used.clone()).expect("lower");
+    assert_eq!(
+        lowered.cbv_loads, 0,
+        "static OOB / wrap-around CBV loads must not emit cbufferLoadLegacy"
+    );
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let mut cbv = [0u32; 64];
+    cbv[0] = 0x1122_3344;
+    cbv[1] = 0x5566_7788;
+    let results = super::waterfall_tests::run(&shader, &[View::Cbv(&cbv), View::RawUav(2)]);
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    for (backend, words) in results {
+        assert_eq!(words, [0, 0], "{backend} static OOB/wrap CBV readback");
     }
 }
 

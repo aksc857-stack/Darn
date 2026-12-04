@@ -115,6 +115,8 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
+    #[cfg(test)]
+    pub cbv_loads: usize,
     /// Each loop's iteration limit, by header in block order.
     #[cfg(test)]
     #[allow(dead_code, reason = "kept for tests that check loop caps; none reads it yet")]
@@ -687,6 +689,8 @@ struct Lower<'a> {
     cube_arrays: HashSet<Site>,
     #[cfg(test)]
     group_barriers: u32,
+    #[cfg(test)]
+    cbv_loads: usize,
     #[cfg(test)]
     half_meet_count: u32,
     #[cfg(test)]
@@ -1983,6 +1987,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             group_barriers: 0,
             #[cfg(test)]
+            cbv_loads: 0,
+            #[cfg(test)]
             half_meet_count: 0,
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
@@ -2866,6 +2872,8 @@ impl<'a> Lower<'a> {
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
+            #[cfg(test)]
+            cbv_loads: self.cbv_loads,
             #[cfg(test)]
             loop_caps: self.loop_caps,
             dxil: self.s.finish(),
@@ -8157,11 +8165,9 @@ impl<'a> Lower<'a> {
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
-                Some(base) => {
-                    let byte = base.wrapping_add(4 * k);
-                    if (byte >> 4) >= 4096 {
-                        self.s.m.i32(0)
-                    } else {
+                Some(base) => match base.checked_add(4 * k).filter(|&b| (b >> 4) < 4096) {
+                    None => self.s.m.i32(0),
+                    Some(byte) => {
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
@@ -8174,13 +8180,17 @@ impl<'a> Lower<'a> {
                                     59,
                                     &[h, ri],
                                 );
+                                #[cfg(test)]
+                                {
+                                    self.cbv_loads += 1;
+                                }
                                 rows.insert(byte >> 4, r);
                                 r
                             }
                         };
                         self.s.m.extract(c, row, (byte >> 2) & 3)
                     }
-                }
+                },
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -8329,6 +8339,10 @@ impl<'a> Lower<'a> {
             59,
             &[h, safe_ri],
         );
+        #[cfg(test)]
+        {
+            self.cbv_loads += 1;
+        }
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
         let comp = self.s.m.bin(c, Bin::LShr, a, two);
