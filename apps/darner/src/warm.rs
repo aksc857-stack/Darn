@@ -475,7 +475,7 @@ fn fill_library(
     });
     // Earlier workers may have completed before a later thread failed to start.
     let saved = flush().context("saving shared warm pipeline library and done marks");
-    workers.and(saved)?;
+    finish_library_workers(workers, saved)?;
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
         stored.load(Ordering::Relaxed),
@@ -524,7 +524,15 @@ fn save_every_from(value: Option<&str>) -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
 }
 
-/// Counts a library worker out when its thread ends, however it ends.
+/// Retains the startup error while reporting a failed save of completed work.
+fn finish_library_workers(workers: Result<()>, saved: Result<()>) -> Result<()> {
+    if workers.is_err() && let Err(error) = &saved {
+        eprintln!("could not save completed pipeline work: {error:#}");
+    }
+    workers.and(saved)
+}
+
+/// Counts a library worker out when it ends or fails to start.
 struct WorkerGone<'a>(&'a AtomicUsize);
 
 impl Drop for WorkerGone<'_> {
@@ -584,8 +592,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
             let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
             alive.fetch_add(1, Ordering::AcqRel);
+            // A failed spawn drops the closure and balances the worker count.
+            let gone = WorkerGone(alive);
             spawn_library_worker(s, t, move || {
-                let _gone = WorkerGone(alive);
+                let _gone = gone;
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
@@ -606,7 +616,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         Ok(())
     });
     let saved = known::keep_preloaded_library().context("saving the preloaded host pipeline library");
-    workers.and(saved)?;
+    finish_library_workers(workers, saved)?;
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),
@@ -890,6 +900,14 @@ mod tests {
         // A fingerprint is compared without case; a word that is not one is a reason.
         assert!(bad_keys(&format!("{current} fp=1234567890ABCDEF x"), fp).contains(current.as_str()));
         assert!(bad_keys(&format!("{current} fp=nothex x"), other).contains(current.as_str()));
+    }
+
+    #[test]
+    fn partial_preload_keeps_the_worker_error_and_reports_a_save_only_error() {
+        let both_failed = finish_library_workers(Err(anyhow::anyhow!("worker failure")), Err(anyhow::anyhow!("save failure")));
+        assert_eq!(both_failed.unwrap_err().to_string(), "worker failure");
+        let save_failed = finish_library_workers(Ok(()), Err(anyhow::anyhow!("save failure")));
+        assert_eq!(save_failed.unwrap_err().to_string(), "save failure");
     }
 
     #[test]
