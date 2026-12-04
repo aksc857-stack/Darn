@@ -537,7 +537,8 @@ fn select_fast_cores(what: &str, from: u32) {
 /// the title runs): above normal, ahead of the title's threads and of the
 /// threads that translate lists. They are the threads that spread its work
 /// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
-/// records and the one that passes over the heap's views beside the lists.
+/// records, the one that passes over the heap's views beside the lists and
+/// the one that records a submission's preludes beside it (`darner-prelude`).
 ///
 /// On a processor with six cores (i5-12400F, 12 threads) the title's threads
 /// and eight translating lists kept every core busy, and the submitting
@@ -548,6 +549,18 @@ fn select_fast_cores(what: &str, from: u32) {
 /// the heaps' records 6.2 / 2.5 ms, the card idle behind the submitting
 /// thread 24.7 / 13.2 ms. Lowering the translating threads below normal as
 /// well made each list call about 5 % slower, with no clear gain of its own.
+///
+/// The prelude worker joined them later (2026-12-04). On a processor with
+/// eight cores (Ryzen 7 5800X3D, 16 threads, RTX 5080; Series X, DLSS ultra
+/// performance, no ray tracing, standing still in the open world, 23 fps) a
+/// timeline showed the submitting thread waiting 7.7 ms a frame for it in
+/// ten waits, and the worker "woken, not running yet" for 3.9 ms of each
+/// frame's chain; it ran 4.4 ms a frame. (The launcher's
+/// `DARNER_HELPER_PRIORITY=1` has the translating threads and the other
+/// helpers at 1: the worker alone was below them all.) With a switch for
+/// that thread alone flipped by `DARNER_AB` every 7 s, the phases' mean frame
+/// times fitted at equal draws: -1.9 ms a frame +-0.2 of 42.1 (-4.5 %, 79
+/// phases); four runs before it, -1.4 to -2.7 ms.
 ///
 /// The switch had the name `DARNER_HELPER_PRIORITY`, which [`helper_priority`]
 /// also reads, as a priority from -2 to 2. Read as on/off, any value but `0`

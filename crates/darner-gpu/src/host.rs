@@ -3350,6 +3350,10 @@ fn prelude_worker_started() -> &'static PreludeWorker {
         std::thread::Builder::new()
             .name("darner-prelude".into())
             .spawn(move || {
+                // The submitting thread waits for it at each submission
+                // (`AsyncPreludes::join`): at its priority, as the other
+                // threads it waits for (`DARNER_HELPERS_RAISED`).
+                let mut priority = crate::cores::Priority::new();
                 let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     while guard.pending.is_none() {
@@ -3357,6 +3361,7 @@ fn prelude_worker_started() -> &'static PreludeWorker {
                     }
                     let jobs = guard.pending.take().unwrap();
                     drop(guard);
+                    priority.keep();
                     let res = record_preludes(&jobs);
                     guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.done = Some(res);
