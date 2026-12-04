@@ -3224,6 +3224,16 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
+                    if srv && matches!(slot, darner_shader::emit::SLOT_CODE_TABLE | darner_shader::emit::SLOT_CODE_TABLE_PS) {
+                        // Ours: the program's constant table, in the card's
+                        // memory for the life of the process (#298).
+                        if stage.code_table != 0 {
+                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, stage.code_table);
+                        } else {
+                            once!("a shader reads a constant table its pipeline has none of");
+                        }
+                        continue;
+                    }
                     if srv && slot == darner_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         // (The directory lives as long as the process and
@@ -7284,6 +7294,10 @@ impl State {
             for (views, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
                 for &RootViewBinding { slot, .. } in views {
                     if slot == darner_shader::emit::SLOT_FAULTS || slot == darner_shader::emit::SLOT_TABLE_STRIDES {
+                        continue;
+                    }
+                    // (the program's constant table: ours, written once, never by the title)
+                    if slot == darner_shader::emit::SLOT_CODE_TABLE || slot == darner_shader::emit::SLOT_CODE_TABLE_PS {
                         continue;
                     }
                     let Some(&Root::View(address)) = roots.get(usize::from(slot)) else {

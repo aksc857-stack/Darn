@@ -436,6 +436,87 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `DARNER_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// GPU address of the card's copy of its program's constant table
+    /// (`SLOT_CODE_TABLE` or `SLOT_CODE_TABLE_PS`), 0 when it reads none.
+    pub(crate) code_table: u64,
+}
+
+/// The card's copy of a translated program's constant table
+/// ([`darner_shader::emit::SLOT_CODE_TABLE`]), written once per distinct table
+/// and kept for the life of the process: its GPU address.
+///
+/// The tables live in the card's memory (a default heap), filled by a copy
+/// that is waited for. VictoryArch first had them in an upload heap, where
+/// every shader thread read them over the bus, and an RTX 5090 under Proton
+/// hung there too (Xid 109); in the card's memory it does not (#298).
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    code_table_on(&host.device, words).map(|t| t.0)
+}
+
+/// [`code_table_address`] on `device`, one pool for the process: the table's
+/// GPU address, the buffer holding it and its offset there.
+fn code_table_on(device: &ID3D12Device, words: &[u32]) -> Option<(u64, ID3D12Resource, u64)> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    /// The size of each buffer the tables are packed into.
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        chunks: Vec<ID3D12Resource>,
+        /// The tables made: GPU address, chunk, offset in it.
+        by: HashMap<Vec<u32>, (u64, usize, u64)>,
+        /// Bytes of the last chunk in use, and left.
+        used: u64,
+        left: u64,
+        /// The copies into the chunks, one at a time, each waited for.
+        rig: Option<crate::inplace::Rig>,
+    }
+    // SAFETY: the pool (its queue, list, fence and event) is used only under the `POOL` lock.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool { chunks: Vec::new(), by: HashMap::new(), used: 0, left: 0, rig: None });
+    if let Some(&(gpu, c, offset)) = pool.by.get(words) {
+        return Some((gpu, pool.chunks[c].clone(), offset));
+    }
+    // (256-byte steps, the alignment of a root SRV's address that is safe everywhere.)
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = crate::inplace::buffer_desc(size, D3D12_RESOURCE_FLAG_NONE);
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; the out pointer is ours. It lives for the process.
+        if let Err(e) = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        } {
+            tracing::warn!(error = %e, size, "constant tables: no buffer in the card's memory");
+            return None;
+        }
+        pool.chunks.push(made?);
+        pool.used = 0;
+        pool.left = size;
+        tracing::debug!(chunks = pool.chunks.len(), "constant tables: a buffer made in the card's memory");
+    }
+    if pool.rig.is_none() {
+        pool.rig = Some(crate::inplace::Rig::new(device).ok()?);
+    }
+    let mut data = vec![0u8; bytes as usize];
+    for (d, w) in data.chunks_exact_mut(4).zip(words) {
+        d.copy_from_slice(&w.to_le_bytes());
+    }
+    let c = pool.chunks.len() - 1;
+    let chunk = pool.chunks[c].clone();
+    if let Err(e) = pool.rig.as_mut()?.store(&chunk, pool.used, &data) {
+        tracing::warn!(error = %e, bytes, "constant tables: the copy into the card's memory failed");
+        return None;
+    }
+    let offset = pool.used;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { chunk.GetGPUVirtualAddress() } + offset;
+    pool.used += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), (gpu, c, offset));
+    Some((gpu, chunk, offset))
 }
 
 impl Stage {
@@ -551,7 +632,14 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                code_table: 0,
             };
+            if !t.code_table.is_empty() {
+                let Some(gpu) = code_table_address(host, &t.code_table) else {
+                    return refuse("no room for a constant table in the card's memory", shaders);
+                };
+                stage.code_table = gpu;
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -601,6 +689,9 @@ impl HostPipeline {
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES
                             || slot == darner_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == darner_shader::emit::SLOT_MEMORY
+                            // (the program's constant table, `code_table_address`)
+                            || slot == darner_shader::emit::SLOT_CODE_TABLE
+                            || slot == darner_shader::emit::SLOT_CODE_TABLE_PS
                             // (a hardware ray tracing structure, `DARNER_HW_RT`)
                             || (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
@@ -1431,6 +1522,42 @@ mod tests {
 
     use super::*;
 
+    /// Constant tables are in the card's memory and read back as written, at
+    /// 256-byte steps, and the same table again is the same copy. Needs a
+    /// D3D12 card; passes without checking anything where there is none.
+    #[test]
+    fn constant_tables_live_in_the_cards_memory() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter; the out pointer is ours.
+        if unsafe { D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        // (Values of their own: the pool is the process's, other tests' tables may be in it.)
+        let a: Vec<u32> = (0..100).map(|i| 0xC0DE_7100 | i).collect();
+        let b: Vec<u32> = (0..7).map(|i| 0xBEEF_7100 | i).collect();
+        let (ga, ca, oa) = code_table_on(&device, &a).expect("table a");
+        let (gb, cb, ob) = code_table_on(&device, &b).expect("table b");
+        assert_eq!(oa % 256, 0);
+        assert_eq!(ob % 256, 0);
+        assert_eq!(code_table_on(&device, &a).map(|t| (t.0, t.2)), Some((ga, oa)), "the same table, the same copy");
+        assert_ne!(ga, gb);
+        let mut rig = crate::inplace::Rig::new(&device).unwrap();
+        let mut read = |c: &ID3D12Resource, o: u64, n: usize| -> Vec<u32> {
+            let bytes = rig.fetch(c, o, n * 4).unwrap();
+            bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+        };
+        assert_eq!(read(&ca, oa, a.len()), a);
+        assert_eq!(read(&cb, ob, b.len()), b);
+        // SAFETY: a live buffer.
+        assert_eq!(unsafe { ca.GetGPUVirtualAddress() } + oa, ga);
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live committed buffer; the out pointer is ours.
+        unsafe { ca.GetHeapProperties(Some(&mut props), None) }.unwrap();
+        assert_eq!(props.Type, D3D12_HEAP_TYPE_DEFAULT, "in the card's memory, not an upload heap");
+    }
+
     #[test]
     fn root_view_bias_is_specific_to_the_srv_and_its_title_slot() {
         use darner_shader::emit::USER_VIEW_ADDRESS;
@@ -1957,6 +2084,7 @@ mod tests {
         let translated = std::sync::OnceLock::new();
         let _ = translated.set(Some(Translated {
             host: darner_shader::emit::HostShader {
+                code_table: Vec::new(),
                 ray_queries: Default::default(),
                 stage: hw,
                 dxil,

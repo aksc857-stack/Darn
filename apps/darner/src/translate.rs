@@ -287,6 +287,9 @@ pub fn run(
     }
     // `DARNER_HOST_RDNA=1`: as for an AMD RDNA card (`DARNER_RDNA_FLOAT`).
     darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1"));
+    // Under Wine, constant tables in root SRVs as in play (`DARNER_CODE_TABLE_ROOT`, #298).
+    #[cfg(windows)]
+    darner_shader::emit::set_host_wine(crate::on_wine());
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

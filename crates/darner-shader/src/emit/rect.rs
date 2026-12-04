@@ -406,6 +406,7 @@ mod tests {
             s.m.terminate(b, Term::Ret);
         }
         let host = |stage, s: Shader| super::super::HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage,
             dxil: s.finish(),

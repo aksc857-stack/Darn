@@ -20,7 +20,7 @@ use darner_shader::{HwStage, RootType};
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -544,9 +544,9 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+/// Exact VSH1 serialized size: eleven fixed words, byte payloads and records.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    44 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
@@ -554,6 +554,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + 4 * s.code_table.len()
         + ray_queries_len(&s.ray_queries)
 }
 
@@ -623,6 +624,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    // (FORMAT 2: the program's constant table, its count first; 0 for none.)
+    word(&mut out, s.code_table.len() as u32);
+    for &v in &s.code_table {
+        word(&mut out, v);
     }
     let q = &s.ray_queries;
     if ray_queries_len(q) > 0 {
@@ -712,6 +718,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.count(4)?;
+    let mut code_table = Vec::with_capacity(n);
+    for _ in 0..n {
+        code_table.push(r.word()?);
+    }
     let mut ray_queries = darner_shader::emit::RayQueries::default();
     if !r.0.is_empty() {
         let n = r.count(12)?;
@@ -740,6 +751,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        code_table,
         ray_queries,
     })
 }
@@ -750,6 +762,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            code_table: vec![7, 0xdead_beef],
             ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
@@ -981,7 +994,8 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        empty.code_table.clear();
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -1081,6 +1095,8 @@ mod tests {
             "DARNER_BVH_NO_HIT",
             "DARNER_BVH_BUILDER",
             "DARNER_RDNA_FLOAT",
+            // #298: in `host_settings` (`code_table_root`), with whether the host is Wine.
+            "DARNER_CODE_TABLE_ROOT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).

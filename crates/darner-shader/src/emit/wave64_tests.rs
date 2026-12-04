@@ -133,6 +133,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -404,6 +405,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -937,6 +939,7 @@ fn lowered_with_wave(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -1901,6 +1904,7 @@ fn run_wave32_lds_on_hardware(
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let shader = HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: low.dxil,
@@ -2833,6 +2837,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             "waves of {host_wave}: the program does not take the thread count of x"
         );
         let shader = HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
@@ -3022,6 +3027,7 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
+            code_table: Vec::new(),
             ray_queries: Default::default(),
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -3985,6 +3991,7 @@ fn lower_uav_order_case(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
         ray_queries: Default::default(),
     };
     (wave_size, shader)

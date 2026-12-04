@@ -79,6 +79,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::code_table`].
+    pub code_table: Vec<u32>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// See [`super::HostShader::tlas_srvs`].
@@ -637,6 +639,10 @@ struct Lower<'a> {
     /// The program's constant table, its first byte from
     /// [`code_table_start`]: global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// The table's dwords when it is read from [`super::shader::SLOT_CODE_TABLE`]
+    /// or [`super::shader::SLOT_CODE_TABLE_PS`] ([`code_table_root`]); empty
+    /// when it is an internal constant array.
+    code_words: Vec<u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1073,9 +1079,44 @@ pub fn sampled_marks_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// what it writes for the console's own hardware, and where programs' constant
+/// tables are read from ([`code_table_root`]).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(code_table_root()),
+    ]
+}
+
+static HOST_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host runs under Wine (Proton included), where
+/// programs' constant tables are read from root SRVs ([`code_table_root`]).
+pub fn set_host_wine(on: bool) {
+    HOST_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a program's constant table is read from a root SRV the host fills
+/// ([`super::shader::SLOT_CODE_TABLE`], [`super::shader::SLOT_CODE_TABLE_PS`])
+/// instead of an internal constant array in the shader. vkd3d-proton makes
+/// such an array a SPIR-V `Private` per-thread array, which NVIDIA's Linux
+/// driver keeps in per-thread scratch memory: an RTX 5090 under Proton hung a
+/// few seconds after the world started rendering (Xid 13 on driver 620.73,
+/// Xid 109 on 615.78), 2 of 2 runs with the array and none with the SRV (#298).
+/// The same card under Windows 11 runs the array fine, so the default is on
+/// under Wine ([`set_host_wine`]) and off elsewhere. `DARNER_CODE_TABLE_ROOT=1`
+/// turns it on anywhere, `=0` off anywhere. Keyed through [`host_settings`].
+pub(super) fn code_table_root() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var_os("DARNER_CODE_TABLE_ROOT") {
+        Some(v) if v == "1" => Some(true),
+        Some(v) if v == "0" => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_WINE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1957,6 +1998,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
+            code_words: Vec::new(),
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
@@ -2002,7 +2044,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword of the program's code at byte `byte` (a constant table
-    /// the compiler appends to the code), as an internal constant array.
+    /// the compiler appends to the code), as an internal constant array, or
+    /// from a root SRV the host fills with it ([`code_table_root`]).
     // shortcut: an index outside the table reads its last dword (the
     // console would read whatever memory follows the code).
     fn code_dword(&mut self, byte: V) -> Result<V, Why> {
@@ -2041,11 +2084,23 @@ impl<'a> Lower<'a> {
                 if words.is_empty() {
                     return Err("a code table past the code");
                 }
-                let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
-                let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
-                let init = self.s.m.aggregate(arr, &elems);
-                let g = self.s.m.constant_global("code", init);
-                let t = (g, first, words.len() as u32);
+                let count = words.len() as u32;
+                let g = if code_table_root() {
+                    let slot = if self.x.native.stage == HwStage::Ps {
+                        super::shader::SLOT_CODE_TABLE_PS
+                    } else {
+                        super::shader::SLOT_CODE_TABLE
+                    };
+                    let h = self.s.root_srv_handle(slot);
+                    self.code_words = words;
+                    h
+                } else {
+                    let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
+                    let arr = self.s.m.array(count, self.s.t.i32);
+                    let init = self.s.m.aggregate(arr, &elems);
+                    self.s.m.constant_global("code", init)
+                };
+                let t = (g, first, count);
                 self.code_table = Some(t);
                 t
             }
@@ -2058,6 +2113,15 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(len - 1);
         let over = self.s.m.cmp(c, pred::IUGT, index, last);
         let index = self.s.m.select(c, over, last, index);
+        if !self.code_words.is_empty() {
+            // (`g` is the table's root SRV: its dword at `index`.)
+            let at = self.s.m.bin(c, Bin::Shl, index, two);
+            let (iu, one, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[g, at, iu, one, align]);
+            let x = self.s.m.extract(c, r, 0);
+            return Ok(self.as_int(x));
+        }
         let at = self.s.m.element(c, g, index);
         Ok(self.s.m.load(c, at))
     }
@@ -2802,6 +2866,7 @@ impl<'a> Lower<'a> {
         // (the lifted queries' structures are root SRVs too, [`SLOT_TLAS_BASE`])
         let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let code_table = std::mem::take(&mut self.code_words);
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -2848,6 +2913,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            code_table,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]

@@ -33,6 +33,19 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The program's constant table ([`super::HostShader::code_table`]) when it is
+/// read from memory ([`super::lower::code_table_root`]): a raw root SRV in
+/// [`ROOT_CBV_SPACE`] the host fills once per table. Kept in the shader as an
+/// internal constant array, the table becomes a SPIR-V `Private` per-thread
+/// array under vkd3d-proton, which NVIDIA's Linux driver keeps in per-thread
+/// scratch memory (about 125 MB per KB of table): an RTX 5090 under Proton
+/// hung a few seconds after the world started rendering (Xid 13 or Xid 109,
+/// #298; from VictoryArch's "M16a", 7bc606d). Non-pixel stages bind
+/// [`SLOT_CODE_TABLE`]; pixel shaders bind [`SLOT_CODE_TABLE_PS`], so both
+/// stages of a pipeline can carry a table.
+pub const SLOT_CODE_TABLE: u8 = 249;
+/// The pixel stage's [`SLOT_CODE_TABLE`].
+pub const SLOT_CODE_TABLE_PS: u8 = 248;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_START_SHIFT) - 1;
 /// Byte remainder of a structured view made raw from the preceding 16-byte boundary.

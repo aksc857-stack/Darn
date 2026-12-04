@@ -75,6 +75,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     assert_eq!(lowered.nonuniform_handles, 1);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -455,6 +456,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             .map(|&w| super::StaticSampler::from_words(w))
             .collect();
         let shader = HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
@@ -824,6 +826,7 @@ fn sampled_marks_batch_uniform_slots_and_mark_every_slot_on_gpu() {
             .map(|&words| super::sampler::StaticSampler::from_words(words))
             .collect();
         let shader = HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
@@ -1064,6 +1067,7 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
             .map(|&words| super::sampler::StaticSampler::from_words(words))
             .collect();
         let shader = HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: lowered.dxil,

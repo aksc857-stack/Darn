@@ -2495,6 +2495,12 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1");
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Under Wine, programs' constant tables are read from root SRVs, not kept in the
+        // shader, where NVIDIA's Linux driver gives them per-thread scratch (#298).
+        darner_shader::emit::set_host_wine(crate::resource::on_wine());
+        if darner_shader::emit::host_settings()[4] != 0 {
+            tracing::info!("constant tables read from root SRVs (DARNER_CODE_TABLE_ROOT=0 keeps them in the shaders)");
+        }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

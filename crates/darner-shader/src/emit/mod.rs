@@ -144,10 +144,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, set_host_wine, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -698,6 +698,12 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The program's constant table in dwords (its code from the first byte
+    /// it reads through `s_getpc_b64` on), when the shader reads it from
+    /// root SRV `t<SLOT_CODE_TABLE>` or `t<SLOT_CODE_TABLE_PS>` in
+    /// [`ROOT_CBV_SPACE`] ([`lower::code_table_root`]). Empty when it has
+    /// none or keeps it inside the shader.
+    pub code_table: Vec<u32>,
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
@@ -2185,6 +2191,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: l.code_table,
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
@@ -3277,6 +3284,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
@@ -3290,6 +3298,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                code_table: Vec::new(),
                 ray_queries: Default::default(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
@@ -4316,6 +4325,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
@@ -4458,6 +4468,7 @@ mod tests {
         let dxil = l.dxil;
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
@@ -4607,6 +4618,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                code_table: Vec::new(),
                 ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
@@ -4770,6 +4782,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                code_table: Vec::new(),
                 ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
@@ -4912,6 +4925,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                code_table: Vec::new(),
                 ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
@@ -5357,6 +5371,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            code_table: Vec::new(),
             ray_queries: Default::default(),
             stage: HwStage::Vs,
             dxil: s.finish(),

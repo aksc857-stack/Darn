@@ -864,6 +864,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         .collect();
     s.m.terminate(b, Term::Ret);
     HostShader {
+        code_table: Vec::new(),
         ray_queries: Default::default(),
         stage: if pixel {
             crate::native::HwStage::Ps
@@ -1976,6 +1977,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             ray_queries: Default::default(),
         };
         let ps = stub_ps();
