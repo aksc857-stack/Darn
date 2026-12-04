@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use darner_pipeline::{Cache, CacheKey, Converter};
 use darner_shader::emit::{HostShader, StaticSampler, UserData};
@@ -35,10 +36,9 @@ pub fn use_shader_cache(dir: PathBuf) {
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
-            let days = std::env::var("DARNER_SHADER_CACHE_DAYS").ok().and_then(|v| v.parse::<u64>().ok());
-            if let Some(days) = days.filter(|&d| d > 0) {
+            let max_age = std::env::var("DARNER_SHADER_CACHE_DAYS").ok().as_deref().and_then(cache_max_age);
+            if let Some(max_age) = max_age {
                 let cache = cache.clone();
-                let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
                 let _ = std::thread::Builder::new()
                     .name("shader cache prune".into())
                     .spawn(move || {
@@ -61,6 +61,11 @@ pub fn translator_id() -> String {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+fn cache_max_age(value: &str) -> Option<Duration> {
+    let days = value.parse::<std::num::NonZeroU64>().ok()?.get();
+    days.checked_mul(86_400).map(Duration::from_secs)
 }
 
 /// The switches that pick the form of a translation, by name and value in its
@@ -747,6 +752,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_retention_ignores_invalid_or_overflowing_days() {
+        let max_days = u64::MAX / 86_400;
+        assert_eq!(cache_max_age("2"), Some(Duration::from_secs(172_800)));
+        assert_eq!(cache_max_age(&max_days.to_string()), Some(Duration::from_secs(max_days * 86_400)));
+        assert_eq!(cache_max_age(&(max_days + 1).to_string()), None);
+        for value in ["0", "-1", "invalid"] {
+            assert_eq!(cache_max_age(value), None);
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {
