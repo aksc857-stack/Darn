@@ -57,8 +57,8 @@ use crate::object::Object;
 pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
-const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
-const ENGINE_VERSION: &CStr = c"Darner 0.1";
+pub(crate) const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
+pub(crate) const ENGINE_VERSION: &CStr = c"Darner 0.1";
 /// The viewport of the upscaling; frame generation wants 0.
 const VIEWPORT_DLSS: u32 = 1;
 const VIEWPORT_FG: u32 = 0;
@@ -372,6 +372,10 @@ pub(crate) fn swap_chain_proxied() -> bool {
 }
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn present_hook_asked() -> bool {
+    PLAN.get().is_some_and(|plan| plan.asked.present_hook)
+}
 
 /// Library calls that are not thread safe, and what the upscaling keeps
 /// between frames, one caller at a time.
@@ -769,7 +773,12 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
-    let paths = [dir_wide.as_ptr()];
+    let nr_dir = crate::neural::gpu::enabled().then(crate::neural::gpu::runtime_dir).flatten()
+        .filter(|dir| *dir != asked.dir.as_path()).map(wide);
+    let mut paths = vec![dir_wide.as_ptr()];
+    if let Some(path) = &nr_dir {
+        paths.push(path.as_ptr());
+    }
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
@@ -795,7 +804,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         show_console: false,
         log_level: if asked.log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
-        num_paths_to_plugins: 1,
+        num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),

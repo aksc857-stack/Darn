@@ -388,8 +388,8 @@ const KEPT: &[&str] = &[
     "DARNER_NR_TONE",
     "DARNER_NR_STRUCTURE",
     "DARNER_NR_SKIN",
-    // Measurement only: `DARNER_NR_FLIP` alternates the pass in one run.
-    "DARNER_NR_FLIP",
+    "DARNER_NR_GPU",
+    "DARNER_NR_GPU_ASYNC",
 ];
 
 /// The switch that turns [`auto_switches`] on (`DARNER_AUTO_SWITCHES=1`, in the settings file or

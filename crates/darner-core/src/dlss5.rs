@@ -9,7 +9,7 @@ pub const FILES: [&str; 2] = ["dlssnr_host.dll", "nvngx_dlssnr.dll"];
 
 pub fn strength(value: &str) -> u32 {
     let value = value.trim();
-    value.parse::<u32>().map(|n| n.min(4)).unwrap_or_else(|_| {
+    value.parse::<u32>().map(|n| n.min(6)).unwrap_or_else(|_| {
         u32::from(value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on"))
     })
 }
@@ -49,6 +49,13 @@ pub fn find(named: &[Option<PathBuf>; 2]) -> Option<[PathBuf; 2]> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn strength_accepts_the_new_levels_and_caps_at_six() {
+        for (input, expected) in [("", 0), ("0", 0), ("on", 1), ("TRUE", 1), ("4", 4), ("5", 5), (" 6 ", 6), ("7", 6)] {
+            assert_eq!(strength(input), expected, "{input}");
+        }
+    }
 
     #[test]
     fn explicit_paths_may_be_split_but_not_replaced_by_defaults() {

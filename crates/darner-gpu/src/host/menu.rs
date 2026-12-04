@@ -465,15 +465,15 @@ const NR_INTENSITY: &str = crate::neural::INTENSITY;
 const NR_TONE: &str = crate::neural::TONE;
 const NR_STRUCTURE: &str = crate::neural::STRUCTURE;
 const NR_SKIN: &str = crate::neural::SKIN_STRUCTURE;
-/// The pass's own row: off, or the strength it is asked for, 1X to 4X. One pass of the
-/// network either way: a layer multiplies its strength numbers, it is not another pass (a
-/// second pass over the same frame costs ten times what the first did: 341 ms against 27).
-const NR_LAYERS: &[(&str, &str)] = &[
+/// Off, or the strength of the single neural evaluation.
+const NR_STRENGTHS: &[(&str, &str)] = &[
     ("", "menu.value.off"),
     ("1", "1X"),
     ("2", "2X"),
     ("3", "3X"),
-    ("4", "menu.option.neural_layers.4"),
+    ("4", "4X"),
+    ("5", "5X"),
+    ("6", "6X"),
 ];
 /// The four strength numbers. The unset value is the build's own, which is the one marked
 /// as such here, so a row never has to be set to mean its default.
@@ -619,10 +619,8 @@ const ITEMS: &[Item] = &[
     // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "menu.setting.sharpen_amount", values: &[("0", "menu.value.off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "menu.option.sharpen_amount.2")], live: true },
     Item { var: SHARPENER, label: "menu.setting.sharpener", values: &[("", "NIS"), ("cas", "CAS")], live: true },
-    // DLSS 5 neural rendering (crate::neural): a pass over the finished frame, so it asks
-    // nothing of the card's NGX features and runs on any RTX. Off unless asked for; the
-    // launcher's DARNER_NR=1 or these rows turn it on.
-    Item { var: NR_ON, label: "menu.setting.neural_render", values: NR_LAYERS, live: true },
+    // DLSS 5 neural rendering (crate::neural) enhances the finished scene.
+    Item { var: NR_ON, label: "menu.setting.neural_render", values: NR_STRENGTHS, live: true },
     Item { var: NR_INTENSITY, label: "menu.setting.neural_intensity", values: NR_AMOUNTS, live: true },
     Item { var: NR_STRUCTURE, label: "menu.setting.neural_structure", values: NR_AMOUNTS, live: true },
     Item { var: NR_SKIN, label: "menu.setting.neural_skin", values: NR_SKINS, live: true },
@@ -1998,7 +1996,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
         return theme::PINK;
     }
     match shown {
-        "menu.value.on" | "menu.value.shown" | "menu.option.reflex.boost" | "2X" | "3X" | "4X" | "5X" | "menu.option.frame_generation.6" => theme::MINT,
+        "menu.value.on" | "menu.value.shown" | "menu.option.reflex.boost" | "2X" | "3X" | "4X" | "5X" | "6X" | "menu.option.frame_generation.6" => theme::MINT,
         "menu.value.off" | "menu.value.hidden" | "menu.value.none" | "menu.option.gray_shadow_lift.0"
         | "menu.option.stats_transparency.default" | "menu.value.stage_off" | "menu.option.join_parts.default" | "menu.value.not_set" => theme::MUTED,
         _ if matches!(var, PRESET | DLSS | X_RES | S_RES | CONSOLE | BINDS) => theme::CYAN,

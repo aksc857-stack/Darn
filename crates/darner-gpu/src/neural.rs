@@ -1,35 +1,13 @@
 //! DLSS 5 neural rendering, on the frame about to be shown (`DARNER_NR=1`).
 //!
-//! NVIDIA's feature 18 ("DLSSNR") is a post-process over the finished image:
-//! colour in, colour out, with optional depth and motion vectors. It does not
-//! trace rays — it reconstructs local tone and detail. The runtime
-//! (`nvngx_dlssnr.dll`) does not export the NGX allocator or capability
-//! parameters here, so the only way in is a host bridge
-//! (`dlssnr_host.dll`, the community DLSS5-Neural-Render build), which owns
-//! its own device and takes plain CPU buffers: 8-bit RGBA in and out, plus
-//! float depth and motion.
+//! NVIDIA's feature 18 ("DLSSNR") reconstructs local tone and detail on the
+//! finished scene. [`gpu`] records it on Darner's device. The community host
+//! bridge (`dlssnr_host.dll`) is the fallback and takes 8-bit CPU buffers.
 //!
-//! That shapes the whole design. A frame is read back from the card, handed
-//! to the bridge, and uploaded again. It is off unless asked for, and a failed
-//! or incompatible frame falls back to the title's normal present path.
-//!
-//! Switches:
-//!
-//! - `DARNER_NR` is the strength level, 0 to 4. The network runs **once per
-//!   frame** regardless of this value: 2, 3, and 4 multiply the network's own
-//!   intensity, tone, structure and skin parameters rather than calling it
-//!   again. `1`, `true` and `on` mean one layer (the network at its own
-//!   defaults). A second call over the same frame costs roughly ten times the
-//!   first on this bridge (measured: 27 ms vs 341 ms), so extra passes are
-//!   not an option.
-//! - `DARNER_NR_HOST` / `DARNER_NR_RUNTIME` say where the bridge and the
-//!   runtime live.
-//! - `DARNER_NR_STYLE` (0..3), `DARNER_NR_INTENSITY` (0..1),
-//!   `DARNER_NR_TONE` (-1..1), `DARNER_NR_STRUCTURE` (0..1),
-//!   `DARNER_NR_SKIN` (0..1) tune it.
-//! - `DARNER_NR_LOG` names the bridge's log file.
-//! - `DARNER_NR_FLIP=<seconds>` is a measurement only: off that long, on that
-//!   long, so both sides of its cost are seen in one scene.
+//! `DARNER_NR` selects the strength of one evaluation per frame. The
+//! bridge took 341 ms for a second evaluation over the same image after
+//! 27 ms for the first on an RTX 5070 Ti at 1440p. Scaling the tuning
+//! parameters keeps every setting from 1X to 6X on a single evaluation.
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -45,6 +23,8 @@ use windows::Win32::System::LibraryLoader::{
 
 use crate::host::Host;
 
+pub(crate) mod gpu;
+
 /// The bridge's exports, as `dlssnr_host.dll` declares them.
 type InitFn = unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16) -> i32;
 type CreateFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
@@ -52,7 +32,7 @@ type ProcessFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mu
 type OptionsFn = unsafe extern "C" fn(i32, i32, f32, f32, f32, f32, i32, i32, i32, i32, f32, f32);
 type ResizeFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
 
-/// The switch: absent or `0` is off, `1`..`4` the strength the pass is asked for (see
+/// The switch: absent or `0` is off, `1`..`6` the strength the pass is asked for (see
 /// [`layers`]). F1's DLSS 5 NEURAL RENDER row writes it.
 pub(crate) const SWITCH: &str = "DARNER_NR";
 /// The network's look, 0..3.
@@ -152,38 +132,14 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Whether the pass is on now, in order: `DARNER_NR_FLIP` (a measurement run
-/// flipping it mid-scene), `DARNER_NR` (F1's row, read every frame, so a
-/// change takes effect on the next present), then off.
+/// F1's row is read every frame so a change takes effect on the next present.
 pub(crate) fn asked() -> bool {
-    if let Some(on) = flipping() {
-        return on;
-    }
     layers() > 0
 }
 
-/// How many layers F1's row asks for: 0 is off, 1..4 multiplies the network's
-/// strength by that many. One pass, not that many passes: a second pass over
-/// the same frame costs ten times what the first did on this bridge (measured:
-/// 27 ms against 341), and the upstream tool notes that extra passes add
-/// noise. `DARNER_NR=1` is one layer, so the older on/off words still mean
-/// what they did.
+/// The multiplier of the network's strength parameters.
 pub(crate) fn layers() -> u32 {
     std::env::var(SWITCH).map_or(0, |v| dlss5::strength(&v))
-}
-
-/// Measurement only: `DARNER_NR_FLIP=<seconds>` runs the pass off for that
-/// many seconds, then on for as many, again and again, so both sides of its
-/// cost are measured in one run and in the same scene.
-fn flipping() -> Option<bool> {
-    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
-    let seconds: f64 = std::env::var("DARNER_NR_FLIP").ok()?.trim().parse().ok()?;
-    if seconds <= 0.0 {
-        return None;
-    }
-    let started = STARTED.get_or_init(std::time::Instant::now);
-    let phase = (started.elapsed().as_secs_f64() / seconds) as u64;
-    Some(phase % 2 == 1)
 }
 
 fn number<T: std::str::FromStr>(name: &str, fallback: T) -> T {
@@ -427,7 +383,7 @@ impl Nr {
         }
     }
 
-    fn interrupt(&mut self) {
+    pub(crate) fn interrupt(&mut self) {
         self.reset = true;
         self.seen = None;
         self.cost_ms = 0.0;

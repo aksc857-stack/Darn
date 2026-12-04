@@ -11575,7 +11575,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    pub(crate) fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
             return 0;
@@ -18862,6 +18862,18 @@ mod present_aside {
                 scene: false,
             });
         }
+
+        /// After the present thread's [`wait`], its last copy may still be on the card.
+        pub(super) fn drain(&self) {
+            // SAFETY: the worker signalled this fence before returning. A null event waits here.
+            unsafe {
+                if self.ran.GetCompletedValue() < self.at
+                    && let Err(err) = self.ran.SetEventOnCompletion(self.at, HANDLE::default())
+                {
+                    super::fail(format_args!("could not wait for the swap chain's queue: {err}"));
+                }
+            }
+        }
     }
 }
 
@@ -18966,6 +18978,9 @@ impl SwapChainRetry {
 }
 
 struct Presenter {
+    // Drop the queued work before releasing the swap chain and composer it uses.
+    neural_queue: crate::neural::gpu::Queued,
+    neural_display_active: bool,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -19013,6 +19028,8 @@ struct Presenter {
     /// The frame's neural rendering (`crate::neural`, `DARNER_NR=1`): off
     /// unless it was asked for.
     neural: Option<crate::neural::Nr>,
+    neural_gpu: crate::neural::gpu::Pass,
+    neural_queued_pass: crate::neural::gpu::Pass,
 }
 
 impl Presenter {
@@ -19050,6 +19067,10 @@ impl Presenter {
         let shown = match (self.own.as_mut(), own) {
             (Some(theirs), Some((queue, back))) => {
                 theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
+                windows::core::HRESULT(0)
+            }
+            (Some(_), None) => {
+                present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
                 windows::core::HRESULT(0)
             }
             _ if present_aside::on() => {
@@ -20161,10 +20182,11 @@ impl Host {
             p.show(held, None, None);
         }
         // The present handed to its own thread has returned before the swap chain is touched again.
-        if present_aside::on() && present_aside::wait() {
+        if (p.own.is_some() || present_aside::on()) && present_aside::wait() {
             p.presents_tearing = false;
         }
         if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
+            p.neural_queue.drain();
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
@@ -20187,6 +20209,10 @@ impl Host {
         let buffers = swap_buffers_for(swap_buffers_switch(), crate::streamline::fsr::live_swap_chain(), crate::streamline::framegen_asked());
         if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             // Presents sent ahead hold back buffers until they have run.
+            p.neural_queue.drain();
+            if let Some(own) = &p.own {
+                own.drain();
+            }
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
             crate::streamline::fsr::resizing();
@@ -20243,25 +20269,48 @@ impl Host {
                 }
             }
         }
-        // The frame's neural rendering (`DARNER_NR=1`): read back, enhanced
-        // by the DLSS 5 runtime's host bridge, and shown from its enhanced
-        // copy. `None` — the pass unused, off, or failed — means the title's
-        // own texture is copied to the back buffer exactly as before.
-        let neural = crate::neural::enhance(
-            self,
-            &mut p.neural,
-            texture,
-            state_u32,
-            &desc,
-            format,
-            !video && crate::world_started(frame),
-        );
+        // The bridge reads the frame back before recording; the GPU backend
+        // reads the scene texture and leaves it on the card.
+        let neural_gameplay = !video && crate::world_started(frame);
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        let original = (texture, state);
+        let source_overlay = planes.and_then(|(_, over)| over);
+        let gpu_scene = crate::neural::gpu::Scene {
+            texture, desc: &desc, state, format, gameplay: neural_gameplay,
+        };
+        let queued_enabled = p.own.is_some() && crate::neural::gpu::queued() && late_free_present();
+        let can_queue = queued_enabled && p.neural_queued_pass.available() && !crate::streamline::reflex_ready();
+        #[cfg(feature = "diagnostics")]
+        let can_queue = can_queue && p.flicker.is_none() && !crate::popwatch::on();
+        let queued_slot = if can_queue {
+            p.neural_queue.prepare(self, gpu_scene, source_overlay)
+        } else {
+            None
+        };
+        let display_queued = queued_slot.is_some();
+        if std::mem::replace(&mut p.neural_display_active, display_queued) != display_queued {
+            // The two display paths share the menu and panel resources.
+            if display_queued {
+                settle_now(WHY_SYNC);
+            } else {
+                p.neural_queue.drain();
+            }
+        }
+        let neural_gpu = display_queued || (crate::neural::gpu::enabled() && gpu_scene.supported() && p.neural_gpu.available());
+        let neural = if neural_gpu {
+            if let Some(bridge) = &mut p.neural {
+                bridge.interrupt();
+            }
+            None
+        } else {
+            crate::neural::enhance(self, &mut p.neural, texture, state_u32, &desc, format, neural_gameplay)
+        };
+        let mut queued = queued_slot.and_then(|index| p.neural_queue.recording(index));
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
-            // (With a queue of the swap chain's own: the frame's stand-in, copied to the back
-            // buffer on that queue.)
-            let back = match p.own.as_mut() {
+            // The neural display list draws directly into the swap chain.
+            // Work on the main queue still goes through the stand-in.
+            let back = match p.own.as_mut().filter(|_| !display_queued) {
                 Some(own) => own.stand_in(&self.device, width, height, format)?,
                 None => {
                     let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -20275,7 +20324,8 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = (crate::capture::wanted(frame) && !crate::capture::ahead()) || crate::capture::listed(frame);
+            let read_now = (crate::capture::wanted(frame) && (display_queued || !crate::capture::ahead()))
+                || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             #[cfg(test)]
@@ -20284,7 +20334,7 @@ impl Host {
             // back at once too.
             let shot = crate::screenshot::take();
             let read_now = read_now || shot.is_some();
-            let slot = if late_free_present() && !read_now {
+            let slot = if !display_queued && late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -20295,21 +20345,65 @@ impl Host {
             } else {
                 None
             };
-            let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
+            let scene_snapshot = queued.as_ref().map(|frame| {
+                let (texture, desc) = frame.scene();
+                (texture.clone(), desc)
+            });
+            let hud_snapshot = queued.as_ref().and_then(|frame| frame.overlay())
+                .map(|(texture, state, format)| (texture.clone(), state, format));
+            let (texture, desc, state) = scene_snapshot.as_ref()
+                .map_or((texture, &desc, state), |(texture, desc)| (texture, desc, D3D12_RESOURCE_STATE_COMMON));
+            let planes = if display_queued {
+                planes.map(|(format, _)| (format, hud_snapshot.as_ref().map(|(r, s, f)| (r, *s, *f))))
+            } else {
+                planes
             };
+            let pass = if display_queued {
+                p.neural_gpu.interrupt();
+                &mut p.neural_queued_pass
+            } else {
+                p.neural_queued_pass.interrupt();
+                &mut p.neural_gpu
+            };
+            let frame_scene = crate::neural::gpu::Scene { texture, desc, state, ..gpu_scene };
+            let computed = queued.as_mut().map(|frame| frame.record_compute(self, pass, frame_scene));
+            let main_copy = slot.map_or(&p.copy, |i| &p.ahead[i].0);
+            let copy = queued.as_ref().map_or(main_copy, |frame| frame.display());
             copy.reset();
             copy.keep(texture);
+            let neural = if neural_gpu && pass.available() && frame_scene.supported() {
+                computed.unwrap_or_else(|| {
+                    let output = pass.record(self, copy, frame_scene);
+                    if !pass.available() {
+                        // An NGX failure can leave work in the open list.
+                        copy.close();
+                        copy.reset();
+                        copy.keep(texture);
+                    }
+                    output
+                })
+            } else {
+                pass.interrupt();
+                neural
+            };
             if let Some(shown) = &neural {
                 copy.keep(shown);
             }
             let list = &copy.list;
+            let compose_slot = match &queued {
+                Some(frame) => frame.index + 1,
+                None => {
+                    let reserved = if queued_enabled { crate::neural::gpu::SLOT_COUNT } else { 0 };
+                    slot.map_or(0, |i| i + 1 + reserved)
+                }
+            };
             // `DARNER_SHARPEN` with two planes: the scene sharpened before the
             // interface goes over it; what is composed, and what frame
             // generation is given as the colour without the interface.
             let sharpened = match planes {
-                Some((_, Some(_))) if p.composer.is_some() => crate::sharpen::at_present(self, copy, texture, state, video),
+                Some((_, Some(_))) if !display_queued && p.composer.is_some() => {
+                    crate::sharpen::at_present(self, copy, texture, state, video)
+                }
                 _ => None,
             };
             // What is drawn: the pass's enhanced copy when it ran (its own list
@@ -20347,7 +20441,6 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -20357,6 +20450,7 @@ impl Host {
                         &back,
                         (width, height),
                     ) {
+                        pass.discard_recording();
                         copy.close();
                         drop(back);
                         // The mutex goes back first: the fallback present locks it again.
@@ -20405,13 +20499,14 @@ impl Host {
                 list.ResourceBarrier(&pre);
                 if let Err(err) = composer.record(
                     self,
-                    slot.map_or(0, |i| i + 1),
+                    compose_slot,
                     list,
                     (texture, view, crate::compose::Placement::WHOLE),
                     None,
                     &back,
                     (width, height),
                 ) {
+                    pass.discard_recording();
                     copy.close();
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
                     return None;
@@ -20428,8 +20523,8 @@ impl Host {
             };
             if !composed {
                 let mut pre = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                    pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                if scene_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    pre.push(transition(scene, scene_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
                 pre.push(transition(
                     &back,
@@ -20437,13 +20532,9 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 crate::barstat::rb(list, &pre);
-                // (The enhanced copy when the pass ran: its own texture, the
-                // same size and format, left in `COMMON` for this copy's
-                // promotion.)
-                let shown = neural.as_ref().unwrap_or(texture);
                 {
                     let _m = crate::marks::copy(list, "ours: present placed");
-                    list.CopyResource(&back, shown);
+                    list.CopyResource(&back, scene);
                 }
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks
@@ -20451,7 +20542,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let capture = read_now
                 .then(|| {
-                    if composed {
+                    if composed || neural.is_some() {
                         crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -20472,7 +20563,7 @@ impl Host {
             // What is shown: the composed back buffer, or the texture just
             // copied into it whole.
             let shot = shot.and_then(|path| {
-                let read = if composed {
+                let read = if composed || neural.is_some() {
                     list.ResourceBarrier(&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -20494,13 +20585,13 @@ impl Host {
                 read.map(|(buffer, footprint)| (path, buffer, footprint))
             });
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() || composed {
+            let probe = if slot.is_some() || composed || neural.is_some() || (display_queued && !read_now) {
                 None
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
-            let watched = if composed {
+            let watched = if composed || neural.is_some() || display_queued {
                 None
             } else {
                 crate::popwatch::take(&self.device, list, texture)
@@ -20530,8 +20621,8 @@ impl Host {
                 )]);
             } else {
                 let mut post = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                    post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+                if scene_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    post.push(transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, scene_state));
                 }
                 post.push(transition(
                     &back,
@@ -20540,11 +20631,12 @@ impl Host {
                 ));
                 crate::barstat::rb(list, &post);
             }
+            let main = queued.as_ref().map_or(copy, |queued| queued.snapshot(original, source_overlay));
             // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
-            let sampled_copied = crate::sampled::on_present(self, list, frame);
+            let sampled_copied = crate::sampled::on_present(self, &main.list, frame);
             // Texture blocks compacted (`DARNER_TEX_DEFRAG=1`): this frame's
             // moves, copied on the card in this list.
-            let defrag_copied = crate::resource::tex_defrag_on_present(self, list, frame);
+            let defrag_copied = crate::resource::tex_defrag_on_present(self, &main.list, frame);
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps). `video`
             // is the class decided at this title present, not one sampled
@@ -20560,16 +20652,18 @@ impl Host {
                 video,
             );
             copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
+            let flown = match (queued, p.own.as_ref(), slot) {
+                (Some(queued), Some(own), _) => queued.submit(self, &own.queue, read_now),
+                (None, _, Some(i)) => {
+                    let flown = self.execute_own(main_copy);
                     p.ahead[i].1 = flown;
                     flown
                 }
-                None => {
-                    self.execute(&[copy]);
+                (None, _, None) => {
+                    self.execute(&[main_copy]);
                     0
                 }
+                (Some(_), None, _) => fail(format_args!("no swap chain queue for the neural display list")),
             };
             if sampled_copied {
                 crate::sampled::sent(flown, frame);
@@ -20600,7 +20694,7 @@ impl Host {
                 }
             }
             #[cfg(any(feature = "diagnostics", feature = "record"))]
-            crate::replay::record::present(texture, state);
+            crate::replay::record::present(original.0, original.1);
             let showing = crate::timeline::span("the host's Present");
             // Diagnostics: where this thread is inside the Present (frame
             // generation's pacing, the swap chain) is sampled too.
@@ -20632,7 +20726,7 @@ impl Host {
             });
             match due {
                 Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
-                _ => p.show(frame, presenting, Some((&self.queue, &back))),
+                _ => p.show(frame, presenting, (!display_queued).then_some((&self.queue, &back))),
             }
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -20666,10 +20760,14 @@ impl Host {
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
-        if present_aside::on() {
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if present_aside::on() || presentation.presenter.as_ref().is_some_and(|p| p.own.is_some()) {
             present_aside::wait();
         }
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
+        if let Some(own) = presentation.presenter.as_ref().and_then(|p| p.own.as_ref()) {
+            own.drain();
+        }
+        *presentation = Presentation::default();
     }
 
     /// DXGI's own present counters for the live swap chain (`darner
@@ -20790,14 +20888,24 @@ impl Host {
                 // (`DARNER_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
                 None => {
-                    if present_aside::own_queue() {
-                        match present_aside::Own::new(&self.device) {
-                            Ok(made) => own = Some(made),
-                            Err(e) => tracing::warn!(error = %e, "no queue of the swap chain's own (DARNER_PRESENT_QUEUE=1): it is made on the main queue"),
-                        }
-                    }
-                    match &own {
-                        Some(own) => factory.CreateSwapChainForHwnd(&own.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    let neural_queue = crate::neural::asked() && crate::neural::gpu::queued()
+                        && late_free_present() && !crate::streamline::reflex_ready()
+                        && !crate::streamline::present_hook_asked()
+                        && crate::neural::gpu::runtime_dir().is_some();
+                    let separate = if present_aside::own_queue() || neural_queue {
+                        present_aside::Own::new(&self.device).and_then(|queue| {
+                            let chain = factory.CreateSwapChainForHwnd(&queue.queue, hwnd, &desc, None, None)?
+                                .cast::<IDXGISwapChain3>()?;
+                            own = Some(queue);
+                            Ok(chain)
+                        }).inspect_err(|e| {
+                            tracing::warn!(error = %e, "no swap chain on its own queue: it is made on the main queue");
+                        }).ok()
+                    } else {
+                        None
+                    };
+                    match separate {
+                        Some(chain) => chain,
                         None => crate::streamline::present_hooked(
                             factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                         ),
@@ -20841,7 +20949,11 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 flicker: flicker::Detector::asked(),
                 pace: pace::Pace::default(),
+                neural_queue: crate::neural::gpu::Queued::default(),
+                neural_display_active: false,
                 neural: None,
+                neural_gpu: crate::neural::gpu::Pass::default(),
+                neural_queued_pass: crate::neural::gpu::Pass::default(),
             })
         }
     }

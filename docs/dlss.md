@@ -412,23 +412,29 @@ FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
 
 ## DLSS 5 Neural Rendering (`DARNER_NR`)
 
-A community post-process pass using `dlssnr_host.dll` (the DLSS 5 Neural
-Render bridge). It runs **after** the title's own frame is finished: the frame
-is read back from the GPU, handed to the bridge, and uploaded again. The pass
-is off unless asked for, and every failure falls back to showing the title's
-own frame.
+DLSS 5 neural rendering uses the community runtime for NGX feature 18 to
+enhance the finished SDR scene. It is off by default. F1 > PICTURE >
+DLSS 5 NEURAL RENDER selects OFF or 1X through 6X. The multiplier scales
+intensity, local tone, structure, and skin structure in a single evaluation.
 
-### Single-call architecture
+### GPU path
 
-The bridge accepts **one `dlssnr_process` call per frame**. A second call over
-the same frame invalidates the bridge's internal staging cache and costs roughly
-ten times the first (measured: 27 ms for the first call, ~341 ms for a second
-call on the same frame). There is no way to stack passes cheaply.
+The scene stays on Darner's D3D12 device. On a compatible plain swap chain
+created with neural rendering enabled, the gameplay queue copies the scene
+and HUD into three reusable slots. A compute queue evaluates the full-size
+scene once. The display queue draws its result with the matching HUD and
+hands the present to the usual presentation thread. Fences protect slot
+reuse and the output shared between evaluations.
 
-`DARNER_NR=2` (and `3`, `4`) does **not** call the network twice. Instead, it
-multiplies the network's own strength parameters — intensity, local tone,
-structure, and skin structure — by the layer count, then makes a single call.
-The cost is the same as `DARNER_NR=1`; only the effect strength changes.
+Enabling the pass live on a swap chain created with it off uses the main
+queue until restart. Frame-generation swap chains and Streamline present
+hooks, including Reflex, also use the main queue. The host bridge handles
+8-bit BGRA and provides a fallback when the GPU path is unavailable.
+
+Opening screens and video use the title's original picture. The first
+inference after starting, changing size, or resuming primes the model
+while the original frame is shown. If the bridge refuses a resize, its
+old resources stay intact and the title keeps presenting normally.
 
 ### Setup
 
@@ -458,59 +464,21 @@ GitHub. The same SHA-256 checks apply to both sources.
 Neither file is part of this repository and nothing of them ships here: they are
 community builds published at `github.com/JDui/GUI-DLSS5`, fetched at your
 request from that project, which sets their terms. `SOURCE.txt` beside them
-records the commit fetched and each file's SHA-256. Without them the pass stays
-off and one line says what it looked for. Only an 8-bit back buffer
-(`R8G8B8A8` or `B8G8R8A8`) can be handed over; on any other format the pass
-stays off rather than guess.
+records the commit fetched and each file's SHA-256. The pass accepts 8-bit
+`R8G8B8A8` or `B8G8R8A8` frames.
 
 ### Switches
 
 | Variable | Values | Default | What |
 |---|---|---|---|
-| `DARNER_NR` | `0`..`4`, `true`, `on` | off | Strength level. `0` / unset is off. `1`–`4` runs the network once at 1×–4× strength. `true` and `on` mean `1`. |
+| `DARNER_NR` | `0`..`6`, `true`, `on` | off | `0` or unset is off. `1`–`6` runs the network once at 1×–6× strength. `true` and `on` mean `1`. |
+| `DARNER_NR_GPU` | `0` | on | Use the host bridge for compatibility. |
+| `DARNER_NR_GPU_ASYNC` | `0` | on | Keep GPU evaluation on the main queue. |
 | `DARNER_NR_HOST` | path | beside `darner.exe` or in `dlss5/` | Path to `dlssnr_host.dll`. |
 | `DARNER_NR_RUNTIME` | path | beside `darner.exe` or in `dlss5/` | Path to `nvngx_dlssnr.dll`. |
 | `DARNER_NR_LOG` | path | none | Bridge log file. |
 | `DARNER_NR_STYLE` | `0`..`3` | `0` | Network style preset (0 = default, 3 = most detail). |
-| `DARNER_NR_INTENSITY` | `0.0`..`1.0` | `1.0` | Reconstruction intensity, multiplied by the layer count. |
-| `DARNER_NR_TONE` | `-1.0`..`1.0` | `0.0` | Local tone adjustment, multiplied by the layer count. |
-| `DARNER_NR_STRUCTURE` | `0.0`..`1.0` | `1.0` | Local structure strength, multiplied by the layer count. |
-| `DARNER_NR_SKIN` | `0.0`..`1.0` | `0.5` | Skin structure strength, multiplied by the layer count (capped at 1.6). |
-| `DARNER_NR_FLIP` | seconds | off | Measurement only: alternates the pass on/off every N seconds in one run. |
-
-### Typical cost (RTX 5070 Ti, 2560×1440, Series S scene upscaled)
-
-| Phase | Time |
-|---|---|
-| GPU read-back | 1–15 ms (a wait for the card, so it grows with the scene) |
-| Bridge network call | 31–33 ms |
-| GPU upload | ~1 ms |
-| **Total per frame** | **~33 ms light, ~48 ms in a heavy district** |
-
-Measured over one run: `layers=1` held 32.5 ms in the network and `layers=4`
-held 31.6 ms, which is the same figure within noise. The cost is the one call;
-what a layer changes is the numbers handed to it. At 4K the read-back roughly
-doubles and the network itself scales modestly.
-
-That is why the pass is off by default: it is a large share of a 30 ms frame.
-Turn it on where the picture matters more than the rate.
-
-### Standing aside
-
-Opening screens and video are shown without neural rendering. The pass starts
-once the title reaches the world and only accepts compatible 8-bit color
-textures. The first inference after an interruption or a size/format change
-resets the network without replacing that frame. If the bridge rejects a
-resize, the pass stops and the game keeps presenting normally.
-
-At the start of a run — district loading, a shader storm — the title's own
-frame is already far behind, and the pass would only deepen it. So the pass
-measures the title's own frame time (the gap between presents less what the
-pass itself took) and, above 150 ms, steps out of the way until the title is on
-its feet again. The log says when it does:
-
-```
-neural rendering: standing aside while the title is this far behind title_ms=489 held=1
-neural rendering: back on as the title caught up held=7
-```
-
+| `DARNER_NR_INTENSITY` | `0.0`..`1.0` | `1.0` | Reconstruction intensity before the multiplier. |
+| `DARNER_NR_TONE` | `-1.0`..`1.0` | `0.0` | Local tone before the multiplier. |
+| `DARNER_NR_STRUCTURE` | `0.0`..`1.0` | `1.0` | Local structure before the multiplier. |
+| `DARNER_NR_SKIN` | `0.0`..`1.0` | `0.5` | Skin structure before the multiplier. The result is capped at 1.6. |
