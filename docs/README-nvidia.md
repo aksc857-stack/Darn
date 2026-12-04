@@ -9,7 +9,7 @@ stalls at scene cuts.
 > **This repository contains no game files, code or assets.** You need a game you own, dumped by you from your
 > own console, and we only give help for legally obtained and dumped games. Darner is not affiliated with or
 > endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA.
-> See [docs/asset-policy.md](docs/asset-policy.md).
+> See [docs/asset-policy.md](asset-policy.md).
 
 ## Where it stands
 
@@ -86,7 +86,7 @@ in a run of yours (`scripts\pgo.ps1`; its header has the three steps and how lon
    ```
 
    Check it without the title: `target\release\darner.exe upscaler-check --device` (and `--present` for Frame
-   Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
+   Generation). Details: [docs/dlss.md](dlss.md). Without Streamline the launcher runs without DLSS.
 
 3. **Translate the shaders ahead** (a few minutes, once per new build of Darner):
 
@@ -153,12 +153,12 @@ Every `DARNER_...` switch is described in a comment where the code reads it. The
 
 ## How it works, and the findings
 
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing and the light estimate.
-- [docs/replay.md](docs/replay.md): recording a frame and replaying it.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this repository.
+- [docs/architecture.md](architecture.md): the layer's parts.
+- [docs/findings.md](findings.md): measurements behind the choices.
+- [docs/dlss.md](dlss.md): DLSS and Frame Generation.
+- [docs/fork-ray-tracing.md](fork-ray-tracing.md): the title's ray tracing and the light estimate.
+- [docs/replay.md](replay.md): recording a frame and replaying it.
+- [docs/asset-policy.md](asset-policy.md): what may and may not be in this repository.
 
 ## Contributing
 
@@ -193,5 +193,5 @@ commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as Darner. See [LICENSE](LICENSE); the one file that is not covered is named in
-[docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as Darner. See [LICENSE](../LICENSE); the one file that is not covered is named in
+[docs/asset-policy.md](asset-policy.md).
