@@ -21,23 +21,82 @@ $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot 
 New-Item -ItemType Directory -Force $sdk | Out-Null
 $repo = 'JDui/GUI-DLSS5'
 # The files are kept out of the tree (Git LFS): this address serves their bytes, the tree's does not.
+$pinned = '68415a9b9d2b3cafa45b970af81872058dffb614'
 $commit = $Tag
+$mirror = $null
+if ($env:DARNER_NVIDIA_MIRROR) {
+    if (![Uri]::TryCreate($env:DARNER_NVIDIA_MIRROR, [UriKind]::Absolute, [ref]$mirror) -or
+        $mirror.Scheme -ne 'https' -or !$mirror.Host -or $mirror.UserInfo -or $mirror.Query -or $mirror.Fragment) {
+        throw 'DARNER_NVIDIA_MIRROR must be an HTTPS base URL without credentials, a query or a fragment.'
+    }
+    if ($Tag -ne $pinned -or $SkipCheck) {
+        throw 'DARNER_NVIDIA_MIRROR requires the bundled DLSS 5 version and SHA-256 verification.'
+    }
+}
 if ($commit -notmatch '^[a-fA-F0-9]{40}$') {
     $commit = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/commits/$Tag").sha
 }
-$base = "https://media.githubusercontent.com/media/$repo/$commit"
+$base = if ($mirror) {
+    Write-Host "  Downloading from mirror $($mirror.Authority). Clear DARNER_NVIDIA_MIRROR to use GitHub."
+    "$($mirror.AbsoluteUri.TrimEnd('/'))/dlss5/$commit"
+} else {
+    "https://media.githubusercontent.com/media/$repo/$commit"
+}
+
+# Add only complete, contiguous ranges to the existing partial file.
+function Add-FileRanges([string]$Url, [string]$Part, [long]$Length) {
+    $start = if ([IO.File]::Exists($Part)) { (Get-Item -LiteralPath $Part).Length } else { 0 }
+    if ($Length - $start -lt 32MB) { return }
+    $count = 8
+    $span = [long][Math]::Ceiling(($Length - $start) / $count)
+    $pieces = @()
+    $argsForCurl = @('--parallel', '--parallel-immediate', '--parallel-max', "$count", '--fail-early')
+    for ($i = 0; $start -lt $Length; $i++) {
+        $end = [Math]::Min($start + $span, $Length) - 1
+        $file = "$Part.range-$i"
+        $bytes = $end + 1 - $start
+        $pieces += @{ Index = $i; File = $file; Bytes = $bytes }
+        if ($i -gt 0) { $argsForCurl += '--next' }
+        $argsForCurl += @('--location', '--globoff', '--proto', '=https', '--proto-redir', '=https', '--fail',
+            '--connect-timeout', '20', '--max-time', '1200', '--speed-limit', '1024', '--speed-time', '90',
+            '--max-filesize', "$bytes", '--range', "$start-$end", '--output', $file, '--write-out', "$i %{http_code}\n", $Url)
+        $start = $end + 1
+    }
+    try {
+        Write-Host "  Downloading on $($pieces.Count) connections ..."
+        $codes = @(& curl.exe @argsForCurl)
+        foreach ($piece in $pieces) {
+            if ($codes -notcontains "$($piece.Index) 206" -or !(Test-Path -LiteralPath $piece.File -PathType Leaf) -or
+                (Get-Item -LiteralPath $piece.File).Length -ne $piece.Bytes) {
+                Write-Host '  Parallel download ended before completion. Continuing on one connection.'
+                break
+            }
+            $out = [IO.File]::Open($Part, 'Append', 'Write', 'None')
+            try {
+                $in = [IO.File]::OpenRead($piece.File)
+                try { $in.CopyTo($out) } finally { $in.Dispose() }
+            } finally { $out.Dispose() }
+        }
+    } finally {
+        foreach ($piece in $pieces) {
+            Remove-Item -LiteralPath $piece.File -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To, [long]$Length) {
     if (Test-Path -LiteralPath $To -PathType Leaf) { return }
     $part = "$To.part"
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) { Add-FileRanges $Url $part $Length }
     # A transfer can stop after writing its last byte. Verify that part below.
     if ($Length -gt 0 -and [IO.File]::Exists($part) -and (Get-Item -LiteralPath $part).Length -eq $Length) {
         Move-Item -LiteralPath $part -Destination $To
         return
     }
-    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --progress-bar --show-error --connect-timeout 20 --max-time 1200 --speed-limit 1024 --speed-time 90 --continue-at - --output $part $Url
+    if ($curl) {
+        & curl.exe --location --globoff --proto '=https' --proto-redir '=https' --fail --progress-bar --show-error --connect-timeout 20 --max-time 1200 --speed-limit 1024 --speed-time 90 --continue-at - --output $part -- $Url
         if ($LASTEXITCODE -in 33, 36) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
         if ($LASTEXITCODE -ne 0) { throw "could not get $Url; retry the launch to continue" }
     } else {
@@ -82,10 +141,10 @@ try {
     [void][IO.Directory]::CreateDirectory($stage)
     foreach ($name in @('dlssnr_host.dll', $runtime)) {
         $file = Join-Path $stage $name
-        $length = if ($commit -ne '68415a9b9d2b3cafa45b970af81872058dffb614') { 0 } elseif ($name -eq 'dlssnr_host.dll') { 54272 } else { 165840496 }
+        $length = if ($commit -ne $pinned) { 0 } elseif ($name -eq 'dlssnr_host.dll') { 54272 } else { 165840496 }
         Get-File "$base/$name" $file $length
         if (-not $SkipCheck) {
-            if ($commit -ne '68415a9b9d2b3cafa45b970af81872058dffb614') {
+            if ($commit -ne $pinned) {
                 $meta = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/contents/${name}?ref=$commit"
                 $blob = Invoke-RestMethod -UseBasicParsing $meta.git_url
                 $pointer = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($blob.content))

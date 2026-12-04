@@ -359,6 +359,7 @@ const KEPT: &[&str] = &[
     "DARNER_CACHE_DIR",
     "DARNER_DATA_DIR",
     "DARNER_STREAMLINE_DIR",
+    "DARNER_NVIDIA_MIRROR",
     "DARNER_FIDELITYFX_DIR",
     "DARNER_LOG",
     PRELOAD_JOBS,
@@ -3157,6 +3158,7 @@ mod tests {
             "darner_framegen",
             "Darner_Fps",
             "DARNER_GAME_DIR",
+            "darner_nvidia_mirror",
             "OTHER_DARNER",
             "darner_lowercase",
         ];

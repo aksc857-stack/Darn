@@ -448,6 +448,13 @@ The cost is the same as `DARNER_NR=1`; only the effect strength changes.
    A failed download or invalid explicit path stops that requested launch; fix
    the path, retry, or turn NR off. A normal start with NR off never fetches it.
 
+The Windows downloader tries up to eight simultaneous ranges for the pinned
+runtime. If that fails, it resumes on one connection. Set
+`DARNER_NVIDIA_MIRROR` to an authorised HTTPS mirror's base URL to use the
+same files at `dlss5/<pinned-commit>/<original-filename>`. The filenames and
+commit are in `scripts/get-dlss5.ps1`. With the variable unset, the source is
+GitHub. The same SHA-256 checks apply to both sources.
+
 Neither file is part of this repository and nothing of them ships here: they are
 community builds published at `github.com/JDui/GUI-DLSS5`, fetched at your
 request from that project, which sets their terms. `SOURCE.txt` beside them
