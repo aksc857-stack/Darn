@@ -5,14 +5,17 @@
 //! With HDR on, the title passes its interface as an SDR plane (colour space
 //! 0) and the scene as an HDR10 plane (colour space 12); the queue shows the
 //! scene under the interface, and the composer blends them in PQ.
+//!
+//! The display can be on another card: issue #129 has a headless rendering
+//! dGPU and the monitor on the iGPU. Match the window's monitor across all
+//! adapters; the rendering adapter's first output need not exist.
 
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
 use windows::core::Interface;
-
-use super::host;
 
 /// Whether HDR presentation is opted in (`DARNER_HDR=1`).
 pub(crate) fn hdr_enabled() -> bool {
@@ -96,6 +99,7 @@ pub fn hdr_display_info() -> Option<[f32; 3]> {
             return None;
         };
         tracing::info!(
+            display = %String::from_utf16_lossy(&d.DeviceName).trim_end_matches('\0'),
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
@@ -128,20 +132,29 @@ pub fn hdr_display_info() -> Option<[f32; 3]> {
     })
 }
 
-/// The first output's DXGI description: of the card we run on, or before
-/// there is one, of the first card.
+/// The output on the title window's monitor, or the primary monitor before
+/// the window exists. Enumerate every card, independently of DARNER_ADAPTER:
+/// on a hybrid system the rendering card can have no display outputs.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
-    // SAFETY: DXGI calls on interfaces we own.
+    // SAFETY: a window of this process, or null to select the primary monitor.
+    let monitor = unsafe { MonitorFromWindow(super::title_window().unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY) };
+    // SAFETY: DXGI calls on interfaces we own. A fresh factory also sees
+    // changes in Windows' display configuration when the menu queries again.
     unsafe {
-        let output: IDXGIOutput = match host().and_then(|h| h.adapter.as_ref()) {
-            Some(adapter) => adapter.EnumOutputs(0).ok()?,
-            None => {
-                let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-                factory.EnumAdapters1(0).ok()?.EnumOutputs(0).ok()?
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else { break };
+                let Ok(output) = output.cast::<IDXGIOutput6>() else { continue };
+                let Ok(desc) = output.GetDesc1() else { continue };
+                if desc.AttachedToDesktop.as_bool() && desc.Monitor == monitor {
+                    return Some(desc);
+                }
             }
-        };
-        output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()
+        }
     }
+    None
 }
 
 /// What the display can do and does about HDR, for the F1 menu.
@@ -157,7 +170,7 @@ pub(crate) enum DisplayHdr {
     Unknown,
 }
 
-/// What the first output's display can do and does about HDR: Windows'
+/// What the title window's display can do and does about HDR: Windows'
 /// advanced colour state of the display (`DisplayConfigGetDeviceInfo`, live,
 /// where DXGI's colour space keeps what it was when it was first asked), and
 /// its peak from DXGI. Asked again at most every 2 seconds, so a change in
