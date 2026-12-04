@@ -1,6 +1,15 @@
-<p align="center"><img src="docs/darner-logo.png" alt="Darner" width="260"></p>
+<p align="center">
+  <img src="docs/darner-logo.png" alt="Darner" width="300">
+</p>
 
 # Darner
+
+<p align="center">
+  <a href="https://git.gtahub.st/TrustNo1/Darner/releases/latest"><img src="https://img.shields.io/badge/Download%20Darner-39752E?style=for-the-badge" alt="Download Darner"></a>
+  <a href="#quick-start-how-to-run-it"><img src="https://img.shields.io/badge/Quick%20start-29342C?style=for-the-badge" alt="Quick start"></a>
+  <a href="#help-test"><img src="https://img.shields.io/badge/Help%20test-29342C?style=for-the-badge" alt="Help test"></a>
+  <a href="#report-a-problem"><img src="https://img.shields.io/badge/Report%20a%20problem-29342C?style=for-the-badge" alt="Report a problem"></a>
+</p>
 
 **Darner is an emulator for Xbox Series X|S games on Windows PCs.** It runs a game's own code
 natively and emulates the console's system and graphics, from files **you** supply. It is in
@@ -12,23 +21,42 @@ early development: one game runs so far, and compatibility with others varies.
 > or endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `DARNER_HOME` set,
-> look for `logs` there. `darner.exe config` shows the active `data_dir` for crash logs.
->
-> 1. **The play log**, in `%LOCALAPPDATA%\darner\logs\`: the newest
->    `darner-play-<date>-<time>-<number>.log` (from `darner.exe`) or
->    `darner-nvidia-<date>-<time>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and,
->    if there is one from that run, the newest `darner-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\Darner\data\<title id>\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
->
-> Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+The documented testing baseline is Windows 10 or 11 (x64), an AVX2 CPU, 32 GB of RAM or more,
+an SSD and a GeForce RTX 20 series or newer with a recent driver. Windows 10 may offer to
+install the Direct3D 12 Agility SDK.
+
+DLSS frame generation needs an RTX 40 series or newer and hardware-accelerated GPU scheduling.
+On supported AMD cards, `main` can select FSR 4 automatically. Check the
+[release notes](https://git.gtahub.st/TrustNo1/Darner/releases) for your downloaded build.
+
+## Help test
+
+1. Record your release tag or exact commit. For a route to build from source, see [How to run it](#how-to-run-it).
+2. Give the build time to preload shaders before measuring steady-state play. To preload from the game,
+   use **F1 → TOOLS → PRELOAD SHADERS**.
+3. Compare the same scene on the same hardware, resolution, quality and cache state. Change one
+   thing per comparison. For a ray-tracing comparison, use **F1 → PICTURE → RAY TRACING**.
+4. **F3** shows live statistics. Save measurements using the play log or
+   [`DARNER_BENCH_CSV`](crates/darner-gpu/src/bench.rs). With frame generation enabled, distinguish
+   rendered FPS from displayed FPS.
+
+## Report a problem
+
+Read [Troubleshooting](docs/troubleshooting.md) and the pinned known issues on the
+[issue list](https://git.gtahub.st/TrustNo1/Darner/issues). If the problem is already reported,
+add your findings there. Otherwise, open one issue per problem.
+
+- Give the release or commit, GPU and VRAM, driver version, system RAM and Windows build.
+- List the steps, the approximate time of the problem, what you expected and what you saw.
+  Include the console profile, resolution, texture quality, frame generation and ray tracing settings.
+- Attach the play log and any crash logs from that run, and list the attachment file names in the report.
+  The startup window prints the play log path on the `Log:` line. By default, play logs are under
+  `%LOCALAPPDATA%\darner\logs\`; with `DARNER_HOME` set, check `logs` there.
+  Run `darner.exe config` to find the active `data_dir` and look for `<title id>\crashes.log` and the
+  matching `<title id>\temp\*.crash.log`. If the run did not crash, say so.
+
+Check logs for private data and describe visual faults in words. Follow the
+[contribution guide](CONTRIBUTING.md) and [asset policy](docs/asset-policy.md) when sharing evidence.
 
 ## Frame generation: what your card supports
 
