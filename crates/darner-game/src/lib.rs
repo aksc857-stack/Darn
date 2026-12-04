@@ -15,6 +15,10 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
+    /// `DARNER_TITLE_DENOISERS=0`: the title's own denoisers for its ray
+    /// traced reflections, shadows and GI left out, through its own paths.
+    /// All or none.
+    pub denoisers_off: &'static [CodePatch],
     /// The RPF9 archive the title opens first during its start, beside the executable.
     pub startup_archive: &'static str,
     /// The archives beside the executable, by name.
@@ -136,6 +140,77 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             rva: 0x540_0190,
             expect: &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b],
             write: UPSCALER_6,
+        },
+    ],
+    // Each is a path the title has: the reflections' settings switches and
+    // its camera-cut state, the shadow mask's denoise stage not called, the
+    // GI's camera-cut state. Dispatch capture with them (night lot): no
+    // `SpatialFilter_Std`, `SpatialFilter`, `TemporalResolve2`,
+    // `TemporalResolve1_Alpha`, `BilateralBlur`, `UpdateHistory` or
+    // `DenoiseShadowMaskLDSPacked`; `TemporalResolveOpaque`, `Alpha` and
+    // `Water` resolve without history in their place, and the GI's resolve
+    // binds a default texture for its history. The traces run as before.
+    // None of the passes left out is among the 60 most costly pipelines
+    // (0.06 ms a frame each at most); the card's time a frame is the same
+    // within run-to-run spread.
+    denoisers_off: &[
+        // `seta` -> `mov byte, 0` in the settings loader: the reflections
+        // take the plain resolve in place of the spatial filter path.
+        CodePatch {
+            name: "reflections: spatial filter off",
+            rva: 0x15e_b674,
+            expect: &[0x0f, 0x97, 0x05, 0xdd, 0x28, 0x56, 0x05],
+            write: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x00],
+        },
+        // The profile's blur count -> 0: no bilateral blur, no history update.
+        CodePatch {
+            name: "reflections: blur count 0",
+            rva: 0x1ee_d726,
+            expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
+            write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
+        },
+        // The two history lengths in the reflections' constants (8 frames) -> 1.
+        CodePatch {
+            name: "reflections: history length 1",
+            rva: 0x358_e470,
+            expect: &[0x8b, 0x0d, 0xd6, 0xfa, 0x5b, 0x03],
+            write: &[0xb9, 0x01, 0x00, 0x00, 0x00, 0x90],
+        },
+        CodePatch {
+            name: "reflections: history length 1 (second)",
+            rva: 0x358_e486,
+            expect: &[0x8b, 0x35, 0xc4, 0xfa, 0x5b, 0x03],
+            write: &[0xbe, 0x01, 0x00, 0x00, 0x00, 0x90],
+        },
+        // The `je` past the camera-cut branch of the reflections' frame setup:
+        // their history is invalid every frame.
+        CodePatch {
+            name: "reflections: camera cut each frame",
+            rva: 0x22_af09,
+            expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
+            write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        },
+        // The two calls of the shadow mask's denoise stage (its passes 12 to
+        // 21, in place): the lighting reads the traced mask.
+        CodePatch {
+            name: "shadows: denoise stage not called",
+            rva: 0x142_8187,
+            expect: &[0xe8, 0xa4, 0x22, 0x00, 0x00],
+            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        },
+        CodePatch {
+            name: "shadows: denoise stage not called (second mask)",
+            rva: 0x142_81d4,
+            expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
+            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        },
+        // The `cmove` that sets the GI's history-valid flag: the camera-cut
+        // path every frame (history lengths 16 -> 1, a default history texture).
+        CodePatch {
+            name: "GI: camera cut each frame",
+            rva: 0x22_a3e9,
+            expect: &[0x0f, 0x44, 0xd1],
+            write: &[0x0f, 0x1f, 0x00],
         },
     ],
     startup_archive: "appdata0.rpf",
@@ -277,7 +352,7 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches {
+            for patch in build.patches.iter().chain(build.denoisers_off) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }

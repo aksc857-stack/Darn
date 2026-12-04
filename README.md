@@ -677,7 +677,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Lighting and ray tracing</b> (38 settings)</summary>
+<details><summary><b>Lighting and ray tracing</b> (39 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -691,6 +691,7 @@ For logs and tests:
 | `DARNER_LEAVE_OUT` | a comma list of 16-digit shader hashes, or empty | 02384a60fda6f2d0,731a39171b568298 in darner.exe (face relocation and heat haze left out); empty otherwise | Shaders the program skips. The default skips two passes of the game, face relocation and heat shimmer, which smeared the picture on some cards. Empty runs them. Also in F1: LIGHTING > FACE RELOCATION AND HEAT HAZE. | Leaving them out is faster: the face relocation pass alone took 11.85 ms of GPU time a frame. |
 | `DARNER_MIRROR_AMBIENT` | a number from 0 to 16 (0 = off) | 1 | Without ray tracing, rooms seen in mirrors would be black except for sunlight. This adds stand-in light to what mirrors show; higher is brighter, 0 turns it off. | One extra pass when a mirror is on screen; not measured. |
 | `DARNER_PROBE_NEUTRAL` | a light level above 0, at most 2 (the F1 menu uses 0.3); 0 = off | off (not set); the F1 menu's ON sets 0.3 | Where the light estimate finds no light, uses plain gray light instead of a coloured tint or stale flashing colour. Needs LIGHT ESTIMATE on; no effect with ray tracing on. Also in F1: LIGHTING > NEUTRAL PROBE LIGHT. | None. |
+| `DARNER_TITLE_DENOISERS` | 0 = off | on (not set) | With ray tracing on: 0 leaves out the game's own denoisers for its ray-traced shadows, reflections and GI, through paths the game has (its own camera-cut state, its settings switches). Shadows are sharper and grainier, reflections lose the blocks of the game's spatial filter, and some glass that the game's denoiser leaves dark (the cafe's notice board in the police cutscene) shows again. Applied at the start, so a change needs a restart. Also in F1: PICTURE > RT DENOISERS. | None measured: the passes left out take under 0.06 ms a frame each (RTX 5070 Ti, 4K output, DLSS Performance). |
 | `DARNER_WATER_LIGHT` | 1 = on | off (not set) | ON lights the water by its depth. OFF makes the water darker and bluer. Off by default because on 32-lane cards (NVIDIA) it showed dark blocks on the sea and cost about 15 ms of card time a frame. Also in F1: LIGHTING > WATER LIGHT. | OFF is faster (30 fps instead of 25 on the first boat ride, RTX 5070). |
 | `DARNER_ACTIVATE_RAYS` | 0 = leave the pass out | on (not set: the pass runs) | *Advanced.* The game's light-probe ray activation pass runs even without ray tracing. 0 leaves it out, as older builds did; then surfaces lit mostly by the probes (papers on walls, eyes) took a magenta or violet cast. | None: leaving it out gave no frame-rate gain in a tester's measurement. |
 | `DARNER_AMBIENT` | a number (share of the estimate, e.g. 0.5, 0.8, 1), 0 or off, constant:&lt;level> | 0.8 in darner.exe, off otherwise | *Advanced.* The light estimate: light for places the game normally lights with ray tracing, worked out from what is on screen when ray tracing is off. Higher is brighter in shade and indoors; off leaves rooms and shadows much darker. Also in F1: LIGHTING > LIGHT ESTIMATE. | Very small GPU cost. |
