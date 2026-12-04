@@ -85,10 +85,14 @@ fn note(line: &str, p: &mut Progress) {
         }
         (p.step, p.done, p.total) = (step, done, total);
     };
-    if let Some(rest) = line.split_once(" shaders in the cache, file ").map(|(_, r)| r) {
-        if let Some((file, files)) = count_of(rest) {
-            at(1, file, files, p);
-        }
+    if let Some(percent) = line
+        .split_once(" shaders in the cache, ")
+        .and_then(|(_, rest)| number_before(rest, " % of bytes"))
+    {
+        // The share of the shader files' bytes read, not a file's place in the list: a few
+        // files hold nearly all the shaders, so a file number can stand still for most of
+        // the step.
+        at(1, percent.min(100), 100, p);
     } else if line.contains(" pipelines known, ") {
         at(2, 0, number_before(line, " to make").unwrap_or(0), p);
     } else if line.starts_with("host pipeline library: making ") || line.starts_with("into the pipeline library: ") {
@@ -137,11 +141,14 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
     if p.total == 0 {
         return (step, tr("preload.progress.counting").to_owned());
     }
-    let what = if p.step == 1 { "preload.progress.files" } else { "preload.progress.pipelines" };
-    let mut count = tr_format(
-        "preload.progress.count",
-        &[&grouped(p.done), &grouped(p.total), &tr(what), &(p.done * 100 / p.total)],
-    );
+    let mut count = if p.step == 1 {
+        tr_format("preload.progress.shader_percent", &[&p.done])
+    } else {
+        tr_format(
+            "preload.progress.count",
+            &[&grouped(p.done), &grouped(p.total), &tr("preload.progress.pipelines"), &(p.done * 100 / p.total)],
+        )
+    };
     if let Some(left) = time_left(p, now) {
         count.push_str("  ");
         count.push_str(&left);
@@ -477,16 +484,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_start_line_with_no_shaders_yet_moves_the_window_to_step_one() {
-        let line = crate::translate::progress_line(0, (19, 35, 1_000, 3_760), 9.0);
+    fn a_progress_line_with_no_shaders_yet_moves_the_window_to_step_one() {
+        // 1,880 of 3,760 bytes read is half the step, whatever the number of files.
+        let line = crate::translate::progress_line(0, 1_880, 3_760, 9.0);
         let p = after(&[&line]);
-        assert_eq!((p.step, p.done, p.total), (1, 19, 35));
+        assert_eq!((p.step, p.done, p.total), (1, 50, 100));
     }
 
     #[test]
     fn the_preloads_lines_are_read_as_steps_and_counts() {
-        let p = after(&["25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s"]);
-        assert_eq!((p.step, p.done, p.total), (1, 812, 2410));
+        let p = after(&["25000 shaders in the cache, 41 % of bytes, 173 s"]);
+        assert_eq!((p.step, p.done, p.total), (1, 41, 100));
         let known = "83559 pipelines known, 83559 to warm, named in 2.1 s (12 have no host pipeline here); 21000 made before by what is in them (marks, on RTX), 40 the same as another, 3 bad; 62500 to make, 10 processes";
         let p = after(&[known]);
         assert_eq!((p.step, p.done, p.total), (2, 0, 62500));
