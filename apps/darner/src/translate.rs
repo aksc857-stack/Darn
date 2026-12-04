@@ -552,14 +552,11 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
     }
 }
 
-/// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
-/// the files before it out of all their bytes.
-pub(crate) fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
-    let (file, files, bytes_before, total_bytes) = at;
+/// `precompile`'s progress: the bytes of the files read so far out of all their bytes.
+pub(crate) fn progress_line(shaders: usize, bytes_done: u64, total_bytes: u64, secs: f64) -> String {
     format!(
-        "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
-        file * 100 / files.max(1),
-        bytes_before * 100 / total_bytes.max(1),
+        "{shaders} shaders in the cache, {} % of bytes, {secs:.0} s",
+        bytes_done * 100 / total_bytes.max(1),
     )
 }
 
@@ -589,18 +586,22 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    let mut bytes_before = 0;
-    for (index, (path, len)) in files.iter().enumerate() {
-        let at = (index + 1, files.len(), bytes_before, total_bytes);
+    // A progress line is printed each time the share of bytes read passes the next half
+    // percent (counting the shaders of the file being worked on as they finish), not
+    // only when the count of new shaders reaches a multiple of 1000: duplicates and
+    // shaders that do not translate never moved that count, so the last lines could be
+    // printed long before the end and the window looked stuck on one file.
+    let last_step = std::sync::atomic::AtomicU64::new(0);
+    let mut bytes_before = 0u64;
+    for (path, len) in &files {
+        let file_start = bytes_before;
         bytes_before += len;
-        // Before the read: the first files hold no shaders, so the count of shaders alone
-        // printed nothing for the first 15 to 20 s and the preload window looked stuck.
-        println!("{}", progress_line(done.load(Ordering::Relaxed), at, started.elapsed().as_secs_f64()));
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
         let jobs = sources(&data);
-        for_sources(&jobs, threads, |job| {
+        let in_file = AtomicUsize::new(0);
+        let work = |job: &Source<'_>| {
             let Some(bytes) = job.bytes() else { return };
             let hash = blake3::hash(&bytes);
             if !lock(&seen).insert(hash) {
@@ -608,15 +609,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
             match contain_panic(|| darner_hle::modules::d3d12x::precompile(&bytes)) {
                 Ok(_) => {
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(1000) {
-                        println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
-                    }
+                    done.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(why) => {
                     let mut failed = lock(&failed);
                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                 }
+            }
+        };
+        for_sources(&jobs, threads, |job| {
+            work(job);
+            let k = in_file.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+            let so_far = file_start + *len * k / (jobs.len() as u64).max(1);
+            let step = so_far * 200 / total_bytes.max(1);
+            if step > last_step.fetch_max(step, Ordering::Relaxed) {
+                println!("{}", progress_line(done.load(Ordering::Relaxed), so_far, total_bytes, started.elapsed().as_secs_f64()));
             }
         });
     }
@@ -1175,12 +1182,12 @@ mod tests {
     #[test]
     fn progress_line_prints_against_the_totals() {
         assert_eq!(
-            super::progress_line(25000, (812, 2410, 41, 100), 173.2),
-            "25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s"
+            super::progress_line(25000, 41, 100, 173.2),
+            "25000 shaders in the cache, 41 % of bytes, 173 s"
         );
         assert_eq!(
-            super::progress_line(1000, (1, 1, 0, 0), 0.0),
-            "1000 shaders in the cache, file 1 of 1 (100 %, 0 % of bytes), 0 s"
+            super::progress_line(1000, 0, 0, 0.0),
+            "1000 shaders in the cache, 0 % of bytes, 0 s"
         );
     }
 

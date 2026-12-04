@@ -433,6 +433,9 @@ enum Command {
         used: bool,
         #[arg(help = i18n::text("cli.preload.all"), long)]
         all: bool,
+        /// (The launcher's preload: shown in the green progress window `play` uses.)
+        #[arg(long, hide = true)]
+        window: bool,
     },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.clear_shaders"))]
@@ -791,7 +794,27 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs, used, all } => {
+        Command::Preload { paths, jobs, used, all, window } => {
+            // The launcher's start: the same progress window as `play`'s, which runs the preload
+            // below in a process of its own. Exit code: 10 "Play now", 11 "Quit", else the preload's.
+            if window && let Some(folder) = paths.first() {
+                // The preload in the window is the one it would be without it: the same switches.
+                let mut switches = Vec::new();
+                if used {
+                    switches.push("--used".to_owned());
+                }
+                if all {
+                    switches.push("--all".to_owned());
+                }
+                if let Some(n) = jobs.filter(|&n| n > 0) {
+                    switches.extend(["--jobs".to_owned(), n.to_string()]);
+                }
+                return match preload_ui::run(&std::env::current_exe()?, folder, &switches) {
+                    preload_ui::Outcome::Finished(done) => std::process::exit(done?.code().unwrap_or(1)),
+                    preload_ui::Outcome::PlayNow => std::process::exit(10),
+                    preload_ui::Outcome::Quit => std::process::exit(11),
+                };
+            }
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("DARNER_PRELOAD_JOBS").ok()?.trim().parse().ok())

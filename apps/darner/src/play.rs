@@ -758,7 +758,7 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     // In a window of its own (`preload_ui`): how far it is, and a button to play now.
-    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
+    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder, &["--all".to_owned()])) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
         Ok(crate::preload_ui::Outcome::PlayNow) => {
             let minutes = format!("{:.1}", began.elapsed().as_secs_f64() / 60.0);
