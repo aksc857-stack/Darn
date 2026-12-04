@@ -85,21 +85,23 @@ Every setting of the in-game **F1** menu, what it does and what it costs, is exp
 [The F1 menu: every setting explained](#the-f1-menu-every-setting-explained).
 
 Use **F1 > Display and Info > Interface Language** to select a language, then save and
-restart. The menu includes System Language and every bundled language. For a single CLI
-session, use `--language zh-CN`
-or set `DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
+restart. Choose System Language or a bundled language: English (`en`), Simplified Chinese
+(`zh-CN`), Traditional Chinese (`zh-TW`), French (`fr`), German (`de`), Polish (`pl`), or
+Turkish (`tr`). For a single CLI session, use `--language` with one of these tags, or set
+`DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
 the saved setting and the system language. Untranslated messages use English.
 
 To add a language, copy `locales/en.json` to a new JSON file under `locales/`. Set its
-`tag` (for example, `fr-FR`) and `name` (for example, `Français`), and replace the message
-values. Keep the keys and numbered placeholders as written. Remove entries you want to leave
-in English. Rebuild Darner to include the catalog in the executable and the F1 language list.
-The PowerShell and batch launchers load the same language files directly.
+`tag` and the language's own `name`, then translate the message values. Set `keep_menu_case`
+to `true` to use the capitalization from the catalog in F1. Keep the keys, placeholders and
+input keys such as `[Y/n]` as written. Remove entries you want to leave in English. Rebuild
+Darner to include the catalog in the executable and the F1 language list. The PowerShell
+and batch launchers load the same language files directly.
 
 **F1 > Tools > Precompile Workers** saves the worker count for the next shader and pipeline
 preload. Auto uses each step's usual default. To set the count from the command line, use
 `darner preload --jobs 6` or `darner play --preload --set DARNER_PRELOAD_JOBS=6`.
-The PowerShell launcher accepts `-PrecompileJobs 6` and `-Language zh-CN`.
+Play-Darner accepts `-PrecompileJobs 6`. Play-Darner and Play-MyRig both accept `-Language zh-CN`.
 
 Prompts follow the F1 settings: Xbox button prompts by default, keyboard keys
 when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, PlayStation buttons when

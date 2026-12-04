@@ -343,7 +343,8 @@ fn check_d3d12_beside() {
 #[command(
     name = "darner",
     version,
-    about = i18n::text("cli.about")
+    about = i18n::text("cli.about"),
+    help_template = i18n::text("cli.help.template")
 )]
 struct Cli {
     #[arg(long = "language", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
@@ -398,12 +399,7 @@ enum Command {
         list: bool,
         #[arg(help = i18n::text("cli.translate.jobs"), long)]
         jobs: Option<NonZeroUsize>,
-        /// Warm the run's shader cache: a file of shader hashes (the 16
-        /// hex digits a run's log names a shader by, anywhere in a line);
-        /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `DARNER_HOST_WAVE` and
-        /// `DARNER_VIEW_LIMIT` to what the run's log says of the host.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.warm"), long)]
         warm: Option<PathBuf>,
     },
     #[command(about = i18n::text("cli.command.shaders"))]
@@ -460,24 +456,19 @@ enum Command {
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.nv_profile"))]
     NvProfile {
-        /// The shader heap's size, MiB: 1024 or 2048.
-        #[arg(long, default_value_t = 2048)]
+        #[arg(help = i18n::text("cli.nv_profile.mb"), long, default_value_t = 2048)]
         mb: u32,
-        /// Delete the profile this made instead.
-        #[arg(long, conflicts_with = "status")]
+        #[arg(help = i18n::text("cli.nv_profile.remove"), long, conflicts_with = "status")]
         remove: bool,
-        /// Only show what the driver applies now (no administrator needed).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.nv_profile.status"), long)]
         status: bool,
-        /// Another exe name the game runs as (a renamed darner.exe); may be given again.
-        #[arg(long = "exe", value_name = "NAME")]
+        #[arg(help = i18n::text("cli.nv_profile.exes"), long = "exe", value_name = "NAME")]
         exes: Vec<String>,
     },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
-        /// How long to watch, in seconds.
-        #[arg(long, default_value_t = 60)]
+        #[arg(help = i18n::text("cli.pads.seconds"), long, default_value_t = 60)]
         seconds: u64,
     },
     /// Print the highest shader model the card the game runs on runs here
@@ -495,46 +486,32 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     HardwareRt,
-    /// Show the PC as the game sees it (card, video memory budget, memory, monitor), the
-    /// F1 preset and rows picked for it and why. Nothing is written without --write.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.rig"))]
     Rig {
-        /// The Darner folder whose darner-settings.txt to write (default: DARNER_HOME, else
-        /// %LOCALAPPDATA%\darner).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.rig.home"), long)]
         home: Option<PathBuf>,
-        /// Write the picks into darner-settings.txt as your base settings, once: only rows you
-        /// have not set, and nothing when auto-detect wrote there before.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.rig.write"), long)]
         write: bool,
-        /// Run auto-detect again: every pick replaces the file's value, your own included, and
-        /// each change is shown.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.rig.apply"), long)]
         apply: bool,
     },
     #[command(about = i18n::text("cli.command.run"))]
     Run {
         exe: PathBuf,
-        /// What unimplemented imports do when called.
-        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
+        #[arg(help = i18n::text("cli.run.unimplemented"), long, value_enum, default_value_t = Unimplemented::Trap)]
         unimplemented: Unimplemented,
-        /// Disable host pass-through (everything must be implemented by us).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.run.strict"), long)]
         strict: bool,
-        /// Actually start the title. Without it, stop after binding.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.run.execute"), long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        #[arg(help = i18n::text("cli.run.console"), long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
-        /// Arguments for the title, after `--` (it reads the whole command
-        /// line; a title that relaunches itself passes some).
-        #[arg(last = true)]
+        #[arg(help = i18n::text("cli.run.title_args"), last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
+    #[command(about = i18n::text("cli.command.replay"))]
     Replay(replay::Replay),
     #[command(about = i18n::text("cli.command.config"))]
     Config,
@@ -548,36 +525,25 @@ enum Command {
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.upscaler_check"))]
     UpscalerCheck {
-        /// Validate deterministic SR input/output and measure synchronized host latency.
-        #[arg(long, conflicts_with_all = ["present", "validate_framegen"])]
+        #[arg(help = i18n::text("cli.upscaler_check.validate"), long, conflicts_with_all = ["present", "validate_framegen"])]
         validate: bool,
-        /// Strict initialized FG probe; checks SDK frame counts, not physical scanout.
-        #[arg(long, conflicts_with = "present")]
+        #[arg(help = i18n::text("cli.upscaler_check.validate_framegen"), long, conflicts_with = "present")]
         validate_framegen: bool,
-        /// Feed actual SR output into the FG probe (static synthetic fixture).
-        #[arg(long, requires = "validate_framegen")]
+        #[arg(help = i18n::text("cli.upscaler_check.combined"), long, requires = "validate_framegen")]
         combined: bool,
-        /// Exercise off/on, resize and swap-chain recreation in the FG probe.
-        #[arg(long, requires = "validate_framegen")]
+        #[arg(help = i18n::text("cli.upscaler_check.lifecycle"), long, requires = "validate_framegen")]
         lifecycle: bool,
-        /// Base presents per FG phase, including 10 warm-up frames.
-        #[arg(long, default_value_t = 90, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(30..=18000))]
+        #[arg(help = i18n::text("cli.upscaler_check.frames"), long, default_value_t = 90, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(30..=18000))]
         frames: u32,
-        /// Seconds the FG probe keeps warming up for its window to be focused
-        /// (DLSS-G makes no frames otherwise; click the window if Windows keeps it behind).
-        #[arg(long, default_value_t = 20, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(0..=300))]
+        #[arg(help = i18n::text("cli.upscaler_check.focus_wait"), long, default_value_t = 20, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(0..=300))]
         focus_wait: u32,
-        /// Evaluation count for --validate (3 warm-up evaluations, then measurements).
-        #[arg(long, default_value_t = 12, requires = "validate", value_parser = clap::value_parser!(u32).range(4..=48))]
+        #[arg(help = i18n::text("cli.upscaler_check.iterations"), long, default_value_t = 12, requires = "validate", value_parser = clap::value_parser!(u32).range(4..=48))]
         iterations: u32,
-        /// The output size, `<width>x<height>`.
-        #[arg(long, default_value = "2560x1440")]
+        #[arg(help = i18n::text("cli.upscaler_check.output"), long, default_value = "2560x1440")]
         output: String,
-        /// Make the host device and run DLSS on it.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.upscaler_check.device"), long)]
         device: bool,
-        /// Present for three seconds with frame generation (with --device).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.upscaler_check.present"), long)]
         present: bool,
     },
 }

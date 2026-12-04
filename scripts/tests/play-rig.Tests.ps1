@@ -38,8 +38,14 @@ public static class Program {
         }
         Console.WriteLine("args: " + string.Join(" | ", args));
         if (Array.IndexOf(args, "--preload") >= 0) {
-            Process child = Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "preload C:\\game") { UseShellExecute = false });
-            child.WaitForExit();
+            string line = Environment.GetEnvironmentVariable("FAKE_PRELOAD_LINE");
+            if (line == null) {
+                Process child = Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "preload C:\\game") { UseShellExecute = false });
+                child.WaitForExit();
+            } else {
+                Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+                Console.WriteLine(line);
+            }
         }
         int pid = Process.GetCurrentProcess().Id;
         string log = Path.Combine(home, "logs", "darner-play-20261128-000000-" + pid + ".log");
@@ -59,7 +65,11 @@ public static class Program {
 function Invoke-Launcher([string[]]$more) {
     $env:DARNER_HOME = $home_
     $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-Exe', $game, '-Darner', $fake, '-NoFullscreen', '-Yes') + $more
-    $out = & powershell @all 2>&1 | ForEach-Object { "$_" }
+    $oldLanguage = $env:DARNER_MENU_LANGUAGE
+    try {
+        $env:DARNER_MENU_LANGUAGE = 'en'
+        $out = & powershell @all 2>&1 | ForEach-Object { "$_" }
+    } finally { $env:DARNER_MENU_LANGUAGE = $oldLanguage }
     return ($out -join "`n")
 }
 
@@ -231,6 +241,16 @@ try {
             $out = Invoke-Launcher @('-Check')
             $out | Should Match 'shader preload skipped for this darner.exe and driver'
             $out | Should Not Match '--preload'
+        }
+        It 'records a translated completion line when the watcher sees no preload child' {
+            $state = Join-Path $home_ 'rig-launcher.json'
+            Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue
+            $locale = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $scripts) 'locales\zh-CN.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $env:FAKE_PRELOAD_LINE = $locale.messages.'play.preload.finished' -f '2.5'
+            try {
+                (Invoke-Launcher @('-Preload', 'yes')) | Should Match 'shader preload complete'
+                (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).preloaded | Should Not BeNullOrEmpty
+            } finally { $env:FAKE_PRELOAD_LINE = $null }
         }
         It 'records the run with its memory columns, keeping older rows' {
             New-Runs @((Row '' 29))

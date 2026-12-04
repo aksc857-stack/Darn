@@ -16,6 +16,7 @@ pub(super) type Rgb = (u8, u8, u8);
 /// The faces: the rows and numbers that line up.
 pub(super) const MONO: &str = "Consolas";
 const CJK: &str = "Microsoft YaHei UI";
+const CJK_TRADITIONAL: &str = "Microsoft JhengHei UI";
 /// The settings menu's face (Windows' own; GDI falls back to another where it is missing).
 pub(super) const UI: &str = "Bahnschrift";
 
@@ -196,8 +197,10 @@ fn host_face(name: &'static str) -> &'static (Vec<u16>, bool) {
     static MONO_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     static UI_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     static CJK_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    static CJK_TRADITIONAL_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     match name {
         CJK => CJK_FACE.get_or_init(|| installed(&[CJK, "Microsoft YaHei"])),
+        CJK_TRADITIONAL => CJK_TRADITIONAL_FACE.get_or_init(|| installed(&[CJK_TRADITIONAL, "Microsoft JhengHei", CJK, "Microsoft YaHei"])),
         UI => UI_FACE.get_or_init(|| installed(&[UI, "Tahoma"])),
         _ => MONO_FACE.get_or_init(|| installed(&[MONO, "Courier New", "Lucida Console"])),
     }
@@ -268,7 +271,8 @@ impl Face {
 
     fn for_text(self, text: &str) -> Face {
         if !text.is_ascii() && text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)) {
-            Face { name: CJK, ..self }
+            let name = if darner_core::i18n::language() == "zh-TW" { CJK_TRADITIONAL } else { CJK };
+            Face { name, ..self }
         } else {
             self
         }
@@ -502,7 +506,11 @@ impl Canvas {
     /// Runs `drawn` with `face` picked into the picture's device context.
     fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
         let (name, stand_in) = host_face(face.name);
-        let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
+        let charset = match face.name {
+            CJK => 134,             // GB2312_CHARSET
+            CJK_TRADITIONAL => 136, // CHINESEBIG5_CHARSET
+            _ => 0,
+        };
         let px = face.px.max(SMALLEST);
         let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
         // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a

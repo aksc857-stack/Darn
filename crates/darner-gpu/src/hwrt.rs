@@ -125,11 +125,11 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label_key(self) -> &'static str {
         match self {
-            Self::Off => "OFF",
-            Self::Software => "SOFTWARE",
-            Self::Hardware => "HARDWARE",
+            Self::Off => "menu.value.off",
+            Self::Software => "menu.option.ray_tracing.software",
+            Self::Hardware => "menu.option.ray_tracing.hardware",
         }
     }
 }

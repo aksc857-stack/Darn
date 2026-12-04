@@ -820,10 +820,13 @@ pub fn summary(rec: &Recommendation) -> String {
 }
 
 /// The same as one short line for F1's box, without the reasons (`darner rig` has those):
-/// "Preset low for 7.2 GB video memory, RTX 20 series".
-pub fn short_summary(rec: &Recommendation) -> String {
-    let card = rec.rtx_series.map_or_else(String::new, |s| format!(", RTX {s} series"));
-    format!("Preset {} for {} video memory{card}", rec.preset, gb(rec.budget_mb))
+/// "PRESET LOW FOR 7.2 GB VIDEO MEMORY, RTX 20 SERIES".
+pub(crate) fn short_summary(rec: &Recommendation, preset: &str) -> String {
+    let budget = gb(rec.budget_mb);
+    match rec.rtx_series {
+        Some(series) => darner_core::i18n::format("menu.auto_detect.summary_rtx", &[&preset, &budget, &series]),
+        None => darner_core::i18n::format("menu.auto_detect.summary", &[&preset, &budget]),
+    }
 }
 
 /// What [`apply`] did.
@@ -1727,7 +1730,8 @@ DARNER_PANEL=1
         assert!(summary(&rec).starts_with("Auto-detected base settings for your PC: tier 1"));
         assert!(summary(&rec).ends_with("You can change any of them, or run auto-detect again."));
         // F1's one line: no tier, no reasons, no jargon.
-        assert_eq!(short_summary(&rec), format!("Preset {} for 7.2 GB video memory, RTX 20 series", rec.preset));
+        let preset = rec.preset.to_ascii_uppercase();
+        assert_eq!(short_summary(&rec, &preset), format!("PRESET {preset} FOR 7.2 GB VIDEO MEMORY, RTX 20 SERIES"));
     }
 
     /// Resizable BAR from Vulkan's memory types: a CPU-writable video memory heap over 256 MB

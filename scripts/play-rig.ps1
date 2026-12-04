@@ -31,6 +31,7 @@ param(
     [string]$Exe,
     # darner.exe. Not given: the last one used, the one beside the title, else target\release here.
     [string]$Darner,
+    [string]$Language,
     # Only the checks, the settings and the command; nothing is started.
     [switch]$Check,
     # Only the summary of the newest run's log (or of -Log).
@@ -65,6 +66,8 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'locale.ps1')
+$darnerMessages = Get-DarnerMessages (Get-DarnerLanguage -Language $Language -SettingsFile $env:DARNER_MENU_FILE)
 $vhome = if ($env:DARNER_HOME) { $env:DARNER_HOME } else { Join-Path $env:LOCALAPPDATA 'darner' }
 New-Item -ItemType Directory -Force $vhome | Out-Null
 $stateFile = Join-Path $vhome 'rig-launcher.json'
@@ -332,22 +335,25 @@ function Get-DarnerProcesses {
 
 function Show-Rig($rig) {
     Write-Host ''
-    Write-Host 'This PC' -ForegroundColor Cyan
+    Write-Host (Get-DarnerText 'launcher.rig.this_pc') -ForegroundColor Cyan
     $cores = if ($rig.Hybrid) {
-        "{0} fast cores ({1} threads) + {2} slow cores ({3} threads)" -f $rig.FastCores, $rig.FastLogical, $rig.SlowCores, $rig.SlowLogical
-    } else { "{0} threads, all alike" -f $rig.Logical }
+        (Get-DarnerText 'launcher.rig.cpu_hybrid') -f $rig.FastCores, $rig.FastLogical, $rig.SlowCores, $rig.SlowLogical
+    } else { (Get-DarnerText 'launcher.rig.cpu_uniform') -f $rig.Logical }
     Write-Host ("  CPU      {0}: {1}" -f $rig.CpuName, $cores)
-    $vram = if ($rig.Gpu.VramMB) { '{0:N0} GB' -f ($rig.Gpu.VramMB / 1024) } else { 'memory unknown' }
-    Write-Host ("  GPU      {0}, {1}, driver {2}" -f $rig.Gpu.Name, $vram, $rig.Gpu.Driver)
-    $rated = if ($rig.RamRated -gt $rig.RamSpeed) { " (sticks rated {0})" -f $rig.RamRated } else { '' }
-    Write-Host ("  RAM      {0} GB at {1} MT/s{2}" -f [math]::Round($rig.RamGB), $rig.RamSpeed, $rated)
-    $pf = if ($rig.PageAuto) { 'page file managed by Windows' } elseif ($rig.PageFiles.Count) { 'page file ' + (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ') } else { 'no page file' }
-    Write-Host ("  Commit   {0:N1} GB free of {1:N1} GB ({2})" -f $rig.CommitFreeGB, $rig.CommitLimitGB, $pf)
-    if ($rig.Disk) { Write-Host ("  Disk     game on {0}: {1} {2} ({3})" -f $rig.Disk.Letter, $rig.Disk.Bus, $rig.Disk.Media, $rig.Disk.Name) }
-    $win = if ($rig.Windows10) { "Windows 10 build $($rig.Build)" } else { "Windows 11 build $($rig.Build)" }
-    if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside darner.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside darner.exe yet' } }
+    $vram = if ($rig.Gpu.VramMB) { '{0:N0} GB' -f ($rig.Gpu.VramMB / 1024) } else { (Get-DarnerText 'launcher.rig.vram_unknown') }
+    Write-Host ((Get-DarnerText 'launcher.rig.pc_gpu') -f $rig.Gpu.Name, $vram, $rig.Gpu.Driver)
+    $rated = if ($rig.RamRated -gt $rig.RamSpeed) { (Get-DarnerText 'launcher.rig.memory_rating') -f $rig.RamRated } else { '' }
+    Write-Host ((Get-DarnerText 'launcher.rig.pc_ram') -f [math]::Round($rig.RamGB), $rig.RamSpeed, $rated)
+    $pf = if ($rig.PageAuto) { Get-DarnerText 'launcher.rig.page_auto' } elseif ($rig.PageFiles.Count) {
+        (Get-DarnerText 'launcher.rig.page_files') -f (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ')
+    } else { Get-DarnerText 'launcher.rig.page_none' }
+    Write-Host ((Get-DarnerText 'launcher.rig.pc_commit') -f $rig.CommitFreeGB, $rig.CommitLimitGB, $pf)
+    if ($rig.Disk) { Write-Host ((Get-DarnerText 'launcher.rig.pc_disk') -f $rig.Disk.Letter, $rig.Disk.Bus, $rig.Disk.Media, $rig.Disk.Name) }
+    $win = (Get-DarnerText 'launcher.rig.windows_build') -f $(if ($rig.Windows10) { '10' } else { '11' }), $rig.Build
+    if ($rig.Windows10) { $win += if ($rig.Agility) { (Get-DarnerText 'launcher.rig.agility_found') -f $rig.Agility } else { Get-DarnerText 'launcher.rig.agility_absent' } }
     Write-Host ("  Windows  {0}" -f $win)
-    Write-Host ("  Display  {0}x{1} at {2} Hz; GPU scheduling {3}; power plan {4}" -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $(if ($rig.Hags) { 'on' } else { 'off' }), $rig.Plan)
+    $hagsText = if ($rig.Hags) { Get-DarnerText 'launcher.rig.ui_on' } else { Get-DarnerText 'launcher.rig.ui_off' }
+    Write-Host ((Get-DarnerText 'launcher.rig.pc_display') -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $hagsText, $rig.Plan)
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -355,7 +361,7 @@ function Show-Rig($rig) {
 # ---------------------------------------------------------------------------------------------------------------
 function Test-Rig($rig, [string]$darnerExe) {
     Write-Host ''
-    Write-Host 'Checks' -ForegroundColor Cyan
+    Write-Host (Get-DarnerText 'launcher.rig.checks') -ForegroundColor Cyan
 
     # A game process left behind (the F1 menu's SAVE AND RESTART can leave one without a window) holds its memory.
     # So can the shader preload's pipeline workers (`darner warm`) when their parent was closed or killed. Only
@@ -365,80 +371,80 @@ function Test-Rig($rig, [string]$darnerExe) {
     if ($left.Count) {
         foreach ($v in $left) {
             $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
-            Write-Line $tag ("darner.exe already running: pid {0}, {1}, {2:N1} GB committed, {3}" -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
+            Write-Line $tag ((Get-DarnerText 'launcher.rig.active_process') -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
         }
         $stale = @($left | Where-Object LeftBehind)
-        if ($stale.Count -and (Read-YesNo ("         End the {0} left behind (and anything they started)? Their memory counts against this run." -f $stale.Count) $false)) {
+        if ($stale.Count -and (Read-YesNo ((Get-DarnerText 'launcher.rig.end_left_behind') -f $stale.Count) $false)) {
             foreach ($v in $stale) { & taskkill.exe /PID $v.Id /T /F 2>&1 | Out-Null }
             Start-Sleep -Seconds 2
             $os = Get-CimInstance Win32_OperatingSystem
             $rig.CommitFreeGB = [math]::Round($os.FreeVirtualMemory / 1MB, 1)
-            Write-Line 'OK' ("ended; commit free now {0:N1} GB" -f $rig.CommitFreeGB)
+            Write-Line 'OK' ((Get-DarnerText 'launcher.rig.process_ended') -f $rig.CommitFreeGB)
         }
         if (@($left | Where-Object { -not $_.LeftBehind }).Count) {
-            Write-Host '         The others look like work in progress (a running game, or a preload or warm run whose parent is'
-            Write-Host '         still there); close them yourself if they are yours and not needed.'
+            Write-Host (Get-DarnerText 'launcher.rig.left_behind_tip')
+            Write-Host (Get-DarnerText 'launcher.rig.left_behind_close')
         }
     } else {
-        Write-Line 'OK' 'no darner.exe left running'
+        Write-Line 'OK' (Get-DarnerText 'launcher.rig.no_residue')
     }
 
     # Room to commit memory: what ended a run on this PC (E_OUTOFMEMORY, "no shared buffer").
     if ($rig.CommitFreeGB -ge $CommitComfortGB) {
-        Write-Line 'OK' ("{0:N1} GB of commit free (the game wants about {1} GB)" -f $rig.CommitFreeGB, $CommitComfortGB)
+        Write-Line 'OK' ((Get-DarnerText 'launcher.rig.memory_ok') -f $rig.CommitFreeGB, $CommitComfortGB)
     } else {
         $tag = if ($rig.CommitFreeGB -lt $CommitTightGB) { 'FIX' } else { 'WARN' }
-        Write-Line $tag ("only {0:N1} GB of commit free of {1:N1} GB; the game wants about {2} GB. Runs ended with E_OUTOFMEMORY" -f $rig.CommitFreeGB, $rig.CommitLimitGB, $CommitComfortGB)
-        Write-Host  '         ("no shared buffer") when it ran out. What holds the most now:'
+        Write-Line $tag ((Get-DarnerText 'launcher.rig.memory_low') -f $rig.CommitFreeGB, $rig.CommitLimitGB, $CommitComfortGB)
+        Write-Host  (Get-DarnerText 'launcher.rig.memory_low_note')
         Get-Process | Group-Object Name | ForEach-Object {
             [pscustomobject]@{ Name = $_.Name; GB = ($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum / 1GB; Count = $_.Count }
         } | Sort-Object GB -Descending | Select-Object -First 6 | ForEach-Object {
             Write-Host ("           {0,-22} {1,5:N1} GB{2}" -f $_.Name, $_.GB, $(if ($_.Count -gt 1) { "  ($($_.Count) processes)" } else { '' }))
         }
-        Write-Host  '         Closing browsers and chat apps before playing gives it back. This launcher also'
-        Write-Host  '         makes fewer pipelines at a time (DARNER_PIPELINE_WORKERS) while room is short.'
+        Write-Host  (Get-DarnerText 'launcher.rig.memory_apps')
+        Write-Host  (Get-DarnerText 'launcher.rig.memory_workers')
     }
     $wantLimit = $rig.RamGB + 32
     if ($rig.CommitLimitGB -lt $wantLimit) {
-        Write-Line 'WARN' ("the commit limit is {0:N1} GB (RAM + page file). A page file that lets it reach {1:N0} GB or more" -f $rig.CommitLimitGB, $wantLimit)
-        Write-Host  '         keeps the game from running out (docs/windows-memory.md): sysdm.cpl > Advanced > Performance'
-        Write-Host  '         Settings > Advanced > Virtual memory > Change: "System managed size" on the NVMe drive, or a'
-        Write-Host ("         custom size of at least {0:N0} MB, then restart Windows." -f (($wantLimit - $rig.RamGB) * 1024))
+        Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.page_tune_limit') -f $rig.CommitLimitGB, $wantLimit)
+        Write-Host  (Get-DarnerText 'launcher.rig.page_tune_path')
+        Write-Host  (Get-DarnerText 'launcher.rig.page_tune_control')
+        Write-Host ((Get-DarnerText 'launcher.rig.page_tune_size') -f (($wantLimit - $rig.RamGB) * 1024))
     }
 
     # The card.
     if (-not $rig.Gpu.Nvidia) {
-        Write-Line 'WARN' "$($rig.Gpu.Name): not an NVIDIA card; DLSS is left off (README: FSR 3 on the Series S profile)"
+        Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.nvidia_not_found') -f $rig.Gpu.Name)
     } elseif ($rig.RtxGeneration -ge 40) {
-        if ($rig.Hags) { Write-Line 'OK' ("RTX {0}: DLSS and DLSS frame generation; GPU scheduling is on, as frame generation needs" -f $rig.RtxGeneration) }
-        else { Write-Line 'FIX' 'GPU scheduling is off: DLSS frame generation needs it (Settings > Display > Graphics settings > Hardware-accelerated GPU scheduling, then restart)' }
+        if ($rig.Hags) { Write-Line 'OK' ((Get-DarnerText 'launcher.rig.nvidia_fg') -f $rig.RtxGeneration) }
+        else { Write-Line 'FIX' (Get-DarnerText 'launcher.rig.hags_enable') }
     } elseif ($rig.RtxGeneration -ge 20) {
-        Write-Line 'OK' ("RTX {0}: DLSS; frame generation only through FSR 3 or the MFG Unlocker mod (README)" -f $rig.RtxGeneration)
+        Write-Line 'OK' ((Get-DarnerText 'launcher.rig.nvidia_fsr') -f $rig.RtxGeneration)
     }
 
     # Windows 10's own Direct3D 12 stops at shader model 6.5; darner.exe offers Microsoft's newer one when it is missing.
     if ($rig.Windows10) {
-        if ($rig.Agility) { Write-Line 'OK' "Windows 10: Microsoft's D3D12 Agility runtime is beside darner.exe ($($rig.Agility)), for shader model 6.6" }
-        else { Write-Line 'WARN' "Windows 10 without D3D12\D3D12Core.dll beside darner.exe: darner.exe will offer to fetch it (darner.exe get-d3d12)" }
+        if ($rig.Agility) { Write-Line 'OK' ((Get-DarnerText 'launcher.rig.windows_agility_ready') -f $rig.Agility) }
+        else { Write-Line 'WARN' (Get-DarnerText 'launcher.rig.windows_agility_missing') }
     }
 
     # The disk: the title streams from it all the time.
     if ($rig.Disk) {
-        if ($rig.Disk.Bus -eq 'NVMe') { Write-Line 'OK' ("the game is on an NVMe drive ({0}:)" -f $rig.Disk.Letter) }
-        elseif ($rig.Disk.Media -eq 'HDD') { Write-Line 'FIX' ("the game is on a hard disk ({0}:): streaming will stall; move it to an SSD, NVMe best" -f $rig.Disk.Letter) }
-        else { Write-Line 'WARN' ("the game is on a {0} drive ({1}:); an NVMe drive streams faster" -f $rig.Disk.Bus, $rig.Disk.Letter) }
+        if ($rig.Disk.Bus -eq 'NVMe') { Write-Line 'OK' ((Get-DarnerText 'launcher.rig.disk_nvme') -f $rig.Disk.Letter) }
+        elseif ($rig.Disk.Media -eq 'HDD') { Write-Line 'FIX' ((Get-DarnerText 'launcher.rig.disk_hdd') -f $rig.Disk.Letter) }
+        else { Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.disk_other') -f $rig.Disk.Bus, $rig.Disk.Letter) }
     }
 
     # Memory speed: the layer leans on the CPU and its memory more than on the card.
     if ($rig.RamRated -gt $rig.RamSpeed + 200) {
-        Write-Line 'WARN' ("RAM runs at {0} MT/s, the sticks are rated {1}: turning on XMP/EXPO in the BIOS speeds up the CPU-bound layer" -f $rig.RamSpeed, $rig.RamRated)
+        Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.memory_speed') -f $rig.RamSpeed, $rig.RamRated)
     }
     if ($rig.Plan -and $rig.Plan -match 'saver|Energiebesparing|Economie') {
-        Write-Line 'WARN' "power plan '$($rig.Plan)': the CPU is held back; High performance or Balanced is better"
+        Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.power_saver') -f $rig.Plan)
     }
     if ($rig.Hybrid -and $rig.Windows10) {
-        Write-Line 'INFO' ("Windows 10 places threads on fast and slow cores without Intel's Thread Director. The layer keeps its own frame threads on the {0} fast" -f $rig.FastLogical)
-        Write-Host  '         threads already; -Cores pcores asks the same for the title''s threads (compare runs with -Summary).'
+        Write-Line 'INFO' ((Get-DarnerText 'launcher.rig.thread_director') -f $rig.FastLogical)
+        Write-Host  (Get-DarnerText 'launcher.rig.thread_director_note')
     }
 }
 
@@ -454,14 +460,14 @@ function Get-RigSettings($rig) {
     # The picture: native 1440p where the monitor has the lines for it.
     if ($Res -ne 'auto') { $o.Res = $Res }
     elseif ($rig.Gpu.Height -ge 1440 -or $rig.Gpu.Height -eq 0) { $o.Res = '1440' }
-    else { $o.Res = '1080to1440'; $why.Add("res 1080to1440: the monitor has $($rig.Gpu.Height) lines") }
-    if ($o.Console -eq 'series-x' -and $o.Res -eq '1440') { $why.Add("Series X at a native 2560x1440: the monitor is $($rig.Gpu.Width)x$($rig.Gpu.Height)") }
+    else { $o.Res = '1080to1440'; $why.Add(((Get-DarnerText 'launcher.rig.res_monitor_lines') -f $rig.Gpu.Height)) }
+    if ($o.Console -eq 'series-x' -and $o.Res -eq '1440') { $why.Add(((Get-DarnerText 'launcher.rig.res_native') -f $rig.Gpu.Width, $rig.Gpu.Height)) }
 
     # DLSS: on any RTX card; Quality, as tested. The card is rarely the limit on this layer (the run's log: about
     # 9 % busy while the CPU side worked), so -Dlss dlaa is the picture to try next.
     if ($Dlss -ne 'auto') { $o.Dlss = $Dlss }
     elseif ($rig.Gpu.Nvidia -and $rig.RtxGeneration -ge 20) { $o.Dlss = 'quality' }
-    else { $o.Dlss = 'off'; $why.Add('DLSS off: no RTX card') }
+    else { $o.Dlss = 'off'; $why.Add((Get-DarnerText 'launcher.rig.dlss_no_rtx')) }
 
     # Frame generation: DLSS's on an RTX 40/50 with GPU scheduling on. 2x: what an RTX 40 does, and the least
     # latency on an RTX 50. The layer is CPU-bound near 30 frames a second, so this is where smoothness comes from.
@@ -469,7 +475,8 @@ function Get-RigSettings($rig) {
     elseif ($FrameGen -ge 0) { $o.FrameGen = if ($FrameGen -eq 1) { 2 } else { $FrameGen } }
     elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags) { $o.FrameGen = 2 }
     if ($o.FrameGen -ge 2) {
-        $why.Add(("DLSS frame generation {0}x: RTX {1} with GPU scheduling on; the layer renders near 30 fps, shown {2}" -f $o.FrameGen, $rig.RtxGeneration, $(if ($o.FrameGen -eq 2) { 'near 60' } else { 'more' })))
+        $shown = if ($o.FrameGen -eq 2) { Get-DarnerText 'launcher.rig.fps_near_60' } else { Get-DarnerText 'launcher.rig.fps_more' }
+        $why.Add(((Get-DarnerText 'launcher.rig.dlss_framegen') -f $o.FrameGen, $rig.RtxGeneration, $shown))
         # The launcher keeps a fifth of the card's budget out of the texture pool for frame generation, sized for a
         # 12 GB card. Frame generation itself takes about 2 GB; on a bigger card the rest can hold textures.
         if ($rig.Gpu.VramMB -gt 0) {
@@ -478,34 +485,34 @@ function Get-RigSettings($rig) {
             $percent = [math]::Max(80, [math]::Min(90, $percent))
             if ($percent -gt 80) {
                 $switchSet.DARNER_TEXTURE_ROOM_PERCENT = [string]$percent
-                $why.Add(("DARNER_TEXTURE_ROOM_PERCENT=$percent : {0:N0} GB card, about {1:N1} GB kept for frame generation instead of the 12 GB card's fifth" -f ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
+                $why.Add(((Get-DarnerText 'launcher.rig.texture_room') -f $percent, ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
             }
         }
     }
 
-    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
-    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
+    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add(((Get-DarnerText 'launcher.rig.frame_cap') -f $Fps)) }
+    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add(((Get-DarnerText 'launcher.rig.frame_uncapped') -f $rig.Gpu.Refresh)) }
 
     # Commit room: fewer pipelines made at a time while it is short (docs/windows-memory.md: the 32 GB reports that
     # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
     # choice on a 32 GB PC is 8. A preload makes most of them before the game, so few are left to make in play.
     if ($rig.CommitFreeGB -lt $CommitTightGB) {
         $switchSet.DARNER_PIPELINE_WORKERS = '2'
-        $why.Add(("DARNER_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
+        $why.Add(((Get-DarnerText 'launcher.rig.workers_two') -f $rig.CommitFreeGB))
     } elseif ($rig.CommitFreeGB -lt $CommitComfortGB) {
         $switchSet.DARNER_PIPELINE_WORKERS = '4'
-        $why.Add(("DARNER_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
+        $why.Add(((Get-DarnerText 'launcher.rig.workers_four') -f $rig.CommitFreeGB, $CommitComfortGB))
     }
 
     if ($Cores -eq 'pcores' -and $rig.Hybrid) {
-        $why.Add("-Cores pcores: the title's threads prefer the $($rig.FastLogical) fast threads too")
+        $why.Add(((Get-DarnerText 'launcher.rig.prefer_pcores') -f $rig.FastLogical))
     }
 
     foreach ($pair in $Set) {
         # Split before each further DARNER_ name only: a value can hold commas (DARNER_LEAVE_OUT).
         foreach ($item in ($pair -split ',(?=\s*DARNER_)')) {
-            if ($item -match '^\s*(DARNER_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
-            elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not DARNER_NAME=value; left out" }
+            if ($item -match '^\s*(DARNER_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add(((Get-DarnerText 'launcher.rig.switch_set') -f $Matches[1], $Matches[2].Trim())) }
+            elseif ($item.Trim()) { Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.switch_invalid') -f $item) }
         }
     }
     [pscustomobject]@{ Options = $o; Set = $switchSet; Why = $why }
@@ -515,6 +522,7 @@ function Get-PlayArgs([string]$gameExe, $settings, [bool]$preload) {
     $o = $settings.Options
     $list = New-Object System.Collections.Generic.List[string]
     foreach ($a in @('play', $gameExe, '--res', $o.Res, '--dlss', $o.Dlss, '--fg-type', 'auto', '--fps', [string]$o.Fps)) { $list.Add($a) }
+    if ($Language -and $Language.Trim()) { $list.Add('--language'); $list.Add($Language.Trim()) }
     if ($o.Console -eq 'series-s') { $list.Add('--series-s') }
     if ($o.FrameGen -ge 2) { $list.Add('--framegen'); $list.Add([string]$o.FrameGen) }
     if ($preload) { $list.Add('--preload') }
@@ -590,21 +598,23 @@ function Get-RunSummary([string]$path) {
 
 function Show-RunSummary($s) {
     Write-Host ''
-    Write-Host "Run: $($s.Log)" -ForegroundColor Cyan
-    Write-Host ("  settings  {0} {1}, DLSS {2}, frame generation {3}, pipeline workers {4}, texture room {5}" -f $s.Console, $s.Res, $s.Dlss, $(if ($s.FrameGen -and $s.FrameGen -ne '0') { "$($s.FrameGen)x" } else { 'off' }), $(if ($s.Workers) { $s.Workers } else { "layer's" }), $(if ($s.Room) { "$($s.Room) %" } else { "layer's" }))
-    Write-Host ("  length    {0}:{1:00}, of it {2} s in the game (not menus or loading screens)" -f [math]::Floor($s.Seconds / 60), ($s.Seconds % 60), $s.GameSeconds)
+    Write-Host ((Get-DarnerText 'launcher.rig.summary_log') -f $s.Log) -ForegroundColor Cyan
+    $defaultValue = Get-DarnerText 'launcher.rig.ui_default'
+    $frameGenText = if ($s.FrameGen -and $s.FrameGen -ne '0') { "$($s.FrameGen)x" } else { Get-DarnerText 'launcher.rig.ui_off' }
+    Write-Host ((Get-DarnerText 'launcher.rig.summary_options') -f $s.Console, $s.Res, $s.Dlss, $frameGenText, $(if ($s.Workers) { $s.Workers } else { $defaultValue }), $(if ($s.Room) { "$($s.Room) %" } else { $defaultValue }))
+    Write-Host ((Get-DarnerText 'launcher.rig.summary_duration') -f [math]::Floor($s.Seconds / 60), ($s.Seconds % 60), $s.GameSeconds)
     if ($s.GameSeconds) {
-        Write-Host ("  rendered  median {0:N1} fps, slowest 5 % {1:N1} fps, {2} s under 10 fps (pipelines being made or streaming)" -f $s.FpsMedian, $s.FpsLow, $s.Stalls)
+        Write-Host ((Get-DarnerText 'launcher.rig.summary_render') -f $s.FpsMedian, $s.FpsLow, $s.Stalls)
     }
-    $commit = if ($null -ne $s.MinCommitMB) { ', lowest commit free {0:N1} GB' -f ($s.MinCommitMB / 1024) } else { '' }
-    Write-Host ("  memory    {0} memory-pressure warnings, {1} out-of-memory errors{2}" -f $s.Pressure, $s.OutOfMemory, $commit)
+    $commit = if ($null -ne $s.MinCommitMB) { (Get-DarnerText 'launcher.rig.summary_commit') -f ($s.MinCommitMB / 1024) } else { '' }
+    Write-Host ((Get-DarnerText 'launcher.rig.summary_memory') -f $s.Pressure, $s.OutOfMemory, $commit)
     $tag = if ($s.Ended -eq 'crashed') { 'FIX' } elseif ($s.Ended -eq 'closed') { 'OK' } else { 'WARN' }
-    $end = switch ($s.Ended) { 'crashed' { 'it crashed' } 'closed' { 'it was closed' } default { 'its end is not in the log' } }
+    $end = switch ($s.Ended) { 'crashed' { (Get-DarnerText 'launcher.rig.crashed') } 'closed' { (Get-DarnerText 'launcher.rig.closed') } default { (Get-DarnerText 'launcher.rig.end_unknown') } }
     Write-Line $tag $end
     if ($s.Crash) { Write-Host "         $($s.Crash)" }
-    elseif ($s.FirstError) { Write-Host ("         first error: " + $s.FirstError.Substring(0, [math]::Min(200, $s.FirstError.Length))) }
-    if ($s.OutOfMemory -gt 0) { Write-Host '         Out of memory: close other programs and give Windows a bigger page file (the checks say how).' }
-    if ($s.Stalls -gt 5) { Write-Host '         Many seconds under 10 fps: a shader preload (-Preload yes) makes those pipelines ahead.' }
+    elseif ($s.FirstError) { Write-Host ((Get-DarnerText 'launcher.rig.summary_first_error') -f $s.FirstError.Substring(0, [math]::Min(200, $s.FirstError.Length))) }
+    if ($s.OutOfMemory -gt 0) { Write-Host (Get-DarnerText 'launcher.rig.summary_out_of_memory') }
+    if ($s.Stalls -gt 5) { Write-Host (Get-DarnerText 'launcher.rig.summary_stalls') }
 }
 
 function Add-RunRow($s, [string]$cores, [hashtable]$extra) {
@@ -657,10 +667,11 @@ function Get-TryVariant([string]$kind, [string[]]$options) {
 }
 
 function Show-Compare {
-    if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host "No runs recorded yet ($runsFile): play through this launcher first."; return }
+    if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host ((Get-DarnerText 'launcher.rig.compare_no_runs') -f $runsFile); return }
     $rows = @(Import-Csv -LiteralPath $runsFile)
     Write-Host ''
-    Write-Host "Runs in $runsFile : $($rows.Count) ($(@($rows | Where-Object { [int]("0$($_.GameSeconds)") -ge $MinGameSeconds }).Count) with a minute or more in the game)" -ForegroundColor Cyan
+    $longRuns = @($rows | Where-Object { [int]("0$($_.GameSeconds)") -ge $MinGameSeconds }).Count
+    Write-Host ((Get-DarnerText 'launcher.rig.compare_runs') -f $runsFile, $rows.Count, $longRuns) -ForegroundColor Cyan
     $key = { param($r) if ($r.PSObject.Properties['Variant'] -and $r.Variant) { $r.Variant } else { "cores=$($r.Cores) room=$(if ($r.Room) { $r.Room } else { 'layer' }) workers=$(if ($r.Workers) { $r.Workers } else { 'layer' }) fg=$($r.FrameGen)" } }
     $groups = $rows | Group-Object { & $key $_ }
     $table = foreach ($g in $groups) {
@@ -681,14 +692,14 @@ function Show-Compare {
     foreach ($kind in 'cores', 'room') {
         # Only rows an A/B start tagged ("cores=pcores"), not the settings key of untagged runs.
         $pair = @($table | Where-Object { $_.Settings -match "^$kind=\S+$" })
-        if ($pair.Count -lt 2) { if ($pair.Count) { Write-Host "  -Try ${kind}: only $($pair[0].Settings) so far; the next -Try $kind start takes the other." }; continue }
+        if ($pair.Count -lt 2) { if ($pair.Count) { Write-Host ((Get-DarnerText 'launcher.rig.try_single') -f $kind, $pair[0].Settings) }; continue }
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
-        if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
+        if ($few.Count) { Write-Host ((Get-DarnerText 'launcher.rig.try_few') -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
         $a = $pair[0]; $b = $pair[1]
         $fa = ConvertTo-Number $a.'Fps median'; $fb = ConvertTo-Number $b.'Fps median'
         $diff = 100.0 * ($fb - $fa) / $fa
-        if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
-        else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }
+        if ([math]::Abs($diff) -lt 3) { Write-Host ((Get-DarnerText 'launcher.rig.try_noise') -f $kind, $b.Settings, $a.Settings, $diff) }
+        else { Write-Host ((Get-DarnerText 'launcher.rig.try_diff') -f $kind, $b.Settings, $a.Settings, $diff) }
     }
     # What the runs used of Windows' commit: the launcher's thresholds (want $CommitComfortGB GB free, fewer workers under
     # $CommitTightGB) came from one crashed run; these replace guesswork once there are a few runs.
@@ -697,11 +708,11 @@ function Show-Compare {
         $used = @($mem | ForEach-Object { (ConvertTo-Number $_.CommitStartGB) - (ConvertTo-Number $_.MinCommitFreeGB) })
         $peak = ($used | Measure-Object -Maximum).Maximum
         $low = ($mem | ForEach-Object { ConvertTo-Number $_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
-        Write-Host ("  Memory: the game took up to {0:N1} GB of commit in {1} run(s) (median {2:N1}); the least left free was {3:N1} GB." -f $peak, $mem.Count, (Get-Median $used), $low)
-        Write-Host ("          The launcher wants {0} GB free; from these runs {1} GB would be enough (the most used plus 15 %)." -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
-        if ($mem.Count -lt 3) { Write-Host '          (Fewer than three runs: keep the current threshold until there are more.)' }
+        Write-Host ((Get-DarnerText 'launcher.rig.compare_memory') -f $peak, $mem.Count, (Get-Median $used), $low)
+        Write-Host ((Get-DarnerText 'launcher.rig.compare_memory_target') -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
+        if ($mem.Count -lt 3) { Write-Host (Get-DarnerText 'launcher.rig.render_need_runs') }
     } else {
-        Write-Host '  Memory: no runs with commit measurements yet (they are recorded from now on).'
+        Write-Host (Get-DarnerText 'launcher.rig.render_no_logs')
     }
 }
 
@@ -717,7 +728,7 @@ function Get-PreloadDoneCount {
 
 function Read-PreloadChoice([string]$question) {
     if (-not $interactive) { return 'yes' }
-    $answer = [string](Read-Host "$question [Y]es / [n]o, not this time / [s]kip for this version")
+    $answer = [string](Read-Host "$question $(Get-DarnerText 'launcher.rig.preload_ask_hint')")
     switch -regex ($answer.Trim().ToLowerInvariant()) { '^n' { 'no' } '^s' { 'skip' } default { 'yes' } }
 }
 
@@ -726,9 +737,9 @@ function Read-PreloadChoice([string]$question) {
 # ---------------------------------------------------------------------------------------------------------------
 if ($Summary) {
     $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'darner-play-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
-    if (-not $path) { Write-Host "No run logs in $(Join-Path $vhome 'logs')."; return }
+    if (-not $path) { Write-Host ((Get-DarnerText 'launcher.rig.summary_no_logs') -f (Join-Path $vhome 'logs')); return }
     Show-RunSummary (Get-RunSummary $path)
-    if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host "Earlier runs: $runsFile (-Compare compares them)" }
+    if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host ((Get-DarnerText 'launcher.rig.summary_earlier') -f $runsFile) }
     return
 }
 if ($Compare) { Show-Compare; return }
@@ -749,25 +760,25 @@ foreach ($c in $candidates) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $c).Path; break }
 }
 if (-not $game -and $interactive) {
-    $typed = (Read-Host 'Path to your own dump''s game_scarlett_master.exe (or its folder)').Trim('"', ' ')
+    $typed = (Read-Host (Get-DarnerText 'launcher.rig.exe_prompt')).Trim('"', ' ')
     if ($typed -and (Test-Path -LiteralPath $typed -PathType Container)) { $typed = Join-Path $typed 'game_scarlett_master.exe' }
     if ($typed -and (Test-Path -LiteralPath $typed -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $typed).Path }
 }
-if (-not $game) { Write-Host 'No game_scarlett_master.exe: give it with -Exe (it is remembered), or set DARNER_GAME_DIR.'; exit 2 }
+if (-not $game) { Write-Host (Get-DarnerText 'launcher.rig.exe_missing'); exit 2 }
 
 $runner = $null
 foreach ($c in @($Darner, $(if ($state.PSObject.Properties['darner']) { $state.darner }), (Join-Path (Split-Path $game -Parent) 'darner.exe'), (Join-Path $repo 'target\release\darner.exe'))) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $runner = (Resolve-Path -LiteralPath $c).Path; break }
 }
-if (-not $runner) { Write-Host "No darner.exe: put the release's darner.exe beside $game, or build it (cargo build --release --locked -p darner)."; exit 2 }
+if (-not $runner) { Write-Host ((Get-DarnerText 'launcher.rig.runner_missing') -f $game); exit 2 }
 Set-StateValue $state 'exe' $game
 Set-StateValue $state 'darner' $runner
 
 $rig = Get-Rig $game $runner
 Show-Rig $rig
 Write-Host ''
-Write-Host "  Game     $game"
-Write-Host "  Runner   $runner"
+Write-Host ((Get-DarnerText 'launcher.rig.game_path') -f $game)
+Write-Host ((Get-DarnerText 'launcher.rig.runner_path') -f $runner)
 Test-Rig $rig $runner
 
 # An A/B test: the variant with the fewer long runs so far.
@@ -776,7 +787,7 @@ if ($Try -eq 'cores') {
     if ($rig.Hybrid) {
         $t = Get-TryVariant 'cores' @('layer', 'pcores')
         $Cores = $t.Pick; $variant = "cores=$Cores"
-    } else { Write-Line 'WARN' '-Try cores: this CPU has one kind of core; nothing to compare' }
+    } else { Write-Line 'WARN' (Get-DarnerText 'launcher.rig.try_cores_unavailable') }
 }
 $settings = Get-RigSettings $rig
 if ($Try -eq 'room') {
@@ -784,10 +795,10 @@ if ($Try -eq 'room') {
     if ($settings.Options.FrameGen -ge 2 -and $ours) {
         $t = Get-TryVariant 'room' @('80', [string]$ours)
         $settings.Set['DARNER_TEXTURE_ROOM_PERCENT'] = $t.Pick; $variant = "room=$($t.Pick)"
-    } else { Write-Line 'WARN' '-Try room: needs frame generation on and a card with more than 12 GB; nothing to compare' }
+    } else { Write-Line 'WARN' (Get-DarnerText 'launcher.rig.try_room_unavailable') }
 }
 if ($variant) {
-    $settings.Why.Add(("A/B test {0} this start (long runs so far: {1}); play the same part of the game as in the other runs" -f $variant, (($t.Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')))
+    $settings.Why.Add(((Get-DarnerText 'launcher.rig.try_variant') -f $variant, (($t.Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')))
 }
 
 # A preload for each darner.exe (its bytes) and graphics driver: both change what the pipelines are.
@@ -799,33 +810,33 @@ $doPreload = switch ($Preload) { 'yes' { $true } 'no' { $false } default { -not 
 $builtBefore = Get-PreloadDoneCount
 
 Write-Host ''
-Write-Host 'Settings for this PC' -ForegroundColor Cyan
+Write-Host (Get-DarnerText 'launcher.rig.rig_settings') -ForegroundColor Cyan
 foreach ($w in $settings.Why) { Write-Host "  - $w" }
 if ($Preload -eq 'auto') {
-    if ($done) { Write-Host '  - shaders already preloaded for this darner.exe and driver' }
-    elseif ($skipped) { Write-Host '  - shader preload skipped for this darner.exe and driver, as you chose (-Preload yes runs it)' }
-    elseif ($builtBefore) { Write-Host ("  - shader preload: partly done ({0:N0} pipelines built so far); it goes on from there" -f $builtBefore) }
-    else { Write-Host "  - shader preload: not done yet for this darner.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
+    if ($done) { Write-Host (Get-DarnerText 'launcher.rig.preload_already') }
+    elseif ($skipped) { Write-Host (Get-DarnerText 'launcher.rig.preload_skipped') }
+    elseif ($builtBefore) { Write-Host ((Get-DarnerText 'launcher.rig.preload_resume') -f $builtBefore) }
+    else { Write-Host ((Get-DarnerText 'launcher.rig.preload_not_done') -f $rig.Gpu.Driver) }
 }
-if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once frames are being shown (15 s after the first; the layer fits a window inside the screen, scaling the picture)' }
+if (-not $NoFullscreen) { Write-Host (Get-DarnerText 'launcher.rig.borderless') }
 
 $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
-Write-Host 'Command' -ForegroundColor Cyan
+Write-Host (Get-DarnerText 'launcher.rig.command') -ForegroundColor Cyan
 Write-Host ("  & '{0}' {1}" -f $runner, (($playArgs | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '))
-Write-Host '  (What the F1 menu saved in darner-settings.txt still goes over these options, as at every start.)'
+Write-Host (Get-DarnerText 'launcher.rig.saved_overrides')
 
 if ($Check) { Save-State $state; return }
 
 if ($Preload -eq 'auto' -and $doPreload) {
-    $choice = Read-PreloadChoice 'Preload shaders before the game starts? A while (more on a first time); what is done is kept.'
+    $choice = Read-PreloadChoice (Get-DarnerText 'launcher.rig.preload_ask')
     if ($choice -ne 'yes') { $doPreload = $false; $playArgs = Get-PlayArgs $game $settings $false }
     if ($choice -eq 'skip') {
         Set-StateValue $state 'preloadSkip' $preloadKey
-        Write-Host '  Not asked again for this darner.exe and driver; -Preload yes runs it.'
+        Write-Host (Get-DarnerText 'launcher.rig.preload_ask_later')
     }
 }
-if ($rig.CommitFreeGB -lt $CommitTightGB -and -not (Read-YesNo 'Commit room is short and the game may run out of memory. Start anyway?' $true)) { Save-State $state; return }
+if ($rig.CommitFreeGB -lt $CommitTightGB -and -not (Read-YesNo (Get-DarnerText 'launcher.rig.low_commit_ask') $true)) { Save-State $state; return }
 Save-State $state
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -906,23 +917,40 @@ $handle = $ps.BeginInvoke()
 # The run
 # ---------------------------------------------------------------------------------------------------------------
 $preloadOk = $false
+$completionPattern = '^Shaders preloaded in'
+if ($doPreload) {
+    # The runner can pick a different language from the launcher's UI culture.
+    $completionPattern = @(
+        $completionPattern
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $repo 'locales') -Filter '*.json' -File) {
+            $template = (Read-DarnerCatalog $file.FullName).messages.'play.preload.finished'
+            if ($template) { '^' + [regex]::Escape($template).Replace('\{0}', '[0-9]+(?:\.[0-9]+)?') + '$' }
+        }
+    ) -join '|'
+}
 if ($Watch) {
     $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
     if (Test-Path -LiteralPath $watcher) {
         Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$watcher`"") | Out-Null
-        Write-Host '  live watch: a second window (fps, memory and GPU every minute; it stays open after the game ends)'
-    } else { Write-Line 'WARN' "no $watcher" }
+        Write-Host (Get-DarnerText 'launcher.rig.watch_banner')
+    } else { Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.watcher_missing') -f $watcher) }
 }
 Write-Host ''
-Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
+Write-Host (Get-DarnerText 'launcher.rig.starting') -ForegroundColor Cyan
 $began = Get-Date
 $sync.Began = $began
-& $runner @playArgs 2>&1 | ForEach-Object {
-    $line = "$_"
-    if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
-    $line
+$oldEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    & $runner @playArgs 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($doPreload -and $line -match $completionPattern) { $preloadOk = $true }
+        $line
+    }
+    $code = $LASTEXITCODE
+} finally {
+    [Console]::OutputEncoding = $oldEncoding
 }
-$code = $LASTEXITCODE
 # Wait for this launch's F1 and warm-up restarts without attaching to older runs.
 while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner -and $_.StartTime -ge $began } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
@@ -930,13 +958,13 @@ $sync.Stop = $true
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
 if ($ps.Streams.Error.Count) {
     $first = $ps.Streams.Error[0]
-    Write-Line 'WARN' ("the watcher stopped on an error ({0} in all): {1} (line {2})" -f $ps.Streams.Error.Count, $first.Exception.Message, $first.InvocationInfo.ScriptLineNumber)
+    Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.watch_error') -f $ps.Streams.Error.Count, $first.Exception.Message, $first.InvocationInfo.ScriptLineNumber)
 }
 $ps.Dispose()
 foreach ($n in $sync.Notes) { Write-Host "  $n" }
 
-# The preload counts as done when its process ended with 0 (every step ran to the end); its closing line
-# ("Shaders preloaded in ...") is only a fallback, for a start whose preload process the watcher did not see.
+# The preload counts as done when its process ended with 0 (every step ran to the end); the localized closing
+# line is only a fallback for a start whose preload process the watcher did not see.
 $builtAfter = Get-PreloadDoneCount
 if ($doPreload) {
     $complete = if ($null -ne $sync.PreloadExit) { $sync.PreloadExit -eq 0 } else { $preloadOk }
@@ -944,16 +972,16 @@ if ($doPreload) {
         $state = Read-State
         Set-StateValue $state 'preloaded' $preloadKey
         Save-State $state
-        Write-Line 'OK' ("shader preload complete ({0:N0} pipelines built in all); not asked again for this darner.exe and driver" -f $builtAfter)
+        Write-Line 'OK' ((Get-DarnerText 'launcher.rig.preload_complete') -f $builtAfter)
     } else {
-        $why = if ($null -ne $sync.PreloadExit) { "ended with code $($sync.PreloadExit)" } else { 'did not report its end' }
-        Write-Line 'WARN' ("shader preload stopped early ({0}): {1:N0} pipelines built so far, {2:N0} of them this time. The next start offers to go on." -f $why, $builtAfter, ($builtAfter - $builtBefore))
+        $why = if ($null -ne $sync.PreloadExit) { (Get-DarnerText 'launcher.rig.preload_exit_code') -f $sync.PreloadExit } else { Get-DarnerText 'launcher.rig.preload_exit_unknown' }
+        Write-Line 'WARN' ((Get-DarnerText 'launcher.rig.preload_stopped') -f $why, $builtAfter, ($builtAfter - $builtBefore))
     }
 }
 
 $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB = $rig.CommitLimitGB; MinCommitFreeMB = $sync.MinCommitMB; PeakGameMB = $(if ($sync.PeakGameMB) { $sync.PeakGameMB } else { $null }) }
 if ($null -ne $sync.MinCommitMB) {
-    Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
+    Write-Host ((Get-DarnerText 'launcher.rig.memory_after_run') -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
 $logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'darner-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
@@ -961,8 +989,8 @@ foreach ($l in $logs) {
     Show-RunSummary $s
     Add-RunRow $s $Cores $extra
 }
-if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
-else { Write-Host "darner.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+if ($logs.Count) { Write-Host ''; Write-Host ((Get-DarnerText 'launcher.rig.summary_recorded') -f $runsFile) }
+else { Write-Host ((Get-DarnerText 'launcher.rig.summary_no_new_log') -f $code, (Join-Path $vhome 'logs')) }
 
 # Pass the runner result to callers after the run summary.
 exit $code

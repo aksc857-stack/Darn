@@ -1,4 +1,4 @@
-# This script allows you to build your own darner.exe
+﻿# This script allows you to build your own darner.exe
 #
 #   .\scripts\build-darner.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
 #   .\scripts\build-darner.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
@@ -369,9 +369,8 @@ if ($SeriesS -and $sOut -in '1440', '4k') {
         if (-not $asked.Contains('DARNER_NATIVE_1440P')) { $settings.DARNER_NATIVE_1440P = '1' }
         if ($sOut -eq '4k' -and -not $asked.Contains('DARNER_NATIVE_SIZE')) { $settings.DARNER_NATIVE_SIZE = '3840x2160' }
         $settings.DARNER_MENU_S_OUT = $sOut
-    }
-    else {
-        Write-Host "PICTURE SIZE $sOut needs DLSS on: the game's 1920x1080 this start"
+    } else {
+        Write-Host ((Get-DarnerText 'launcher.series_s.needs_dlss') -f $sOut)
         $settings.DARNER_MENU_S_OUT = ''
     }
 }
@@ -399,12 +398,7 @@ $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloa
 if ($Build -eq 'fast') {
     # Said at every start, so a frame rate or a report from this build is not taken for a release build's;
     # before the build, so it is read while cargo works and not lost above its output.
-    Write-Host ('This is not a release build: This is a fast build (target/fast), which makes' + "`n" +
-        'compiling much faster, at the cost of a slight performance penalty. If you are' + "`n" +
-        'testing performance, or creating a release build, generate a fully optimized' + "`n" +
-        'build using the -Build release parameter (10-15 minutes).' + "`n" +
-        'If this is a release for public consumption, use the ''fullrelease'' build type,' + "`n" +
-        'which can take over 1 hour to run') -ForegroundColor Yellow
+    Write-Host (Get-DarnerText 'launcher.build.fast_notice') -ForegroundColor Yellow
 } elseif ($Build -eq 'fullrelease') {
     # Said before the build, as its first start alone can be an hour of building and recording.
     Write-Host ('This is a fullrelease build (target/fullrelease): it generates a completely optimized' + "`n" +

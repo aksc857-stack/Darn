@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
-use darner_core::i18n::{LANGUAGE, saved_language, text as tr};
+use darner_core::i18n::{LANGUAGE, format as tr_format, saved_language, text as tr};
 use super::{Host, HostList, transition};
 
 /// The longest line of text in the box, in characters: what a row does, a note.
@@ -166,22 +166,22 @@ fn zip_note(outcome: &std::io::Result<(PathBuf, Vec<String>)>) -> (String, bool)
         }
     }
 }
-const AUTO_TITLE: &str = "AUTO-DETECT";
-const AUTO_HELP: &str = "UP/DOWN PICK  ENTER SELECTS";
+const AUTO_TITLE: &str = "menu.auto_detect.title";
+const AUTO_HELP: &str = "menu.auto_detect.keys";
 /// With a pad driving F1 (as IMPORT SAVE's list does).
-const AUTO_HINT_PAD: &str = "ESC OR B/CIRCLE GOES BACK";
-const AUTO_HELP_PAD: &str = "UP/DOWN PICK   ENTER OR A/CROSS SELECTS";
-const AUTO_UNDO: &str = "UNDO: PUT MY OLD SETTINGS BACK";
-const AUTO_SAME: &str = "NO SETTING CHANGED";
+const AUTO_HINT_PAD: &str = "menu.auto_detect.pad_back";
+const AUTO_HELP_PAD: &str = "menu.auto_detect.pad_keys";
+const AUTO_UNDO: &str = "menu.auto_detect.undo";
+const AUTO_SAME: &str = "menu.auto_detect.unchanged";
 const ABOUT_AUTO: [&str; 3] = [
-    "SETS EVERY SETTING AGAIN FROM THIS PC: ITS CARD, VIDEO",
-    "MEMORY, RAM AND MONITOR. EACH CHANGE IS SHOWN, WITH UNDO.",
+    "menu.auto_detect.help.1",
+    "menu.auto_detect.help.2",
     "",
 ];
 const ABOUT_AUTO_DONE: [&str; 3] = [
-    "AMBER (YOURS): YOUR OWN VALUE WAS REPLACED.",
-    "(AUTO): AUTO-DETECT SET THE OLD VALUE.",
-    "UNDO WORKS UNTIL YOU LEAVE THIS LIST OR CLOSE F1.",
+    "menu.auto_detect.result_help.1",
+    "menu.auto_detect.result_help.2",
+    "menu.auto_detect.result_help.3",
 ];
 const ABOUT_EXPORT: [&str; 3] = [
     "menu.help.export.1",
@@ -209,11 +209,11 @@ const CONFIRM_IMPORT: &str = "menu.confirm.import";
 /// The longest save name shown in the list.
 const IMPORT_NAME: usize = 56;
 
-/// A save's file name as the menu's letters can show it.
+/// A save's file name with Unicode preserved and unsupported ASCII replaced.
 fn shown_name(name: &str) -> String {
     name.chars()
         .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
+        .map(|c| if c.is_control() || (c.is_ascii() && glyph(c as u8) == glyph(b'#')) { '-' } else { c })
         .take(IMPORT_NAME)
         .collect()
 }
@@ -380,9 +380,9 @@ fn folders_in_use() -> (std::path::PathBuf, Option<std::path::PathBuf>) {
     (home, crate::pipeline::cache_root())
 }
 
-/// A folder as the menu's letters can show it (they have no backslash).
+/// A folder's display name with forward slashes.
 fn shown_folder(path: &str) -> String {
-    path.replace('\\', "/").chars().map(|c| if c.is_ascii() { c.to_ascii_uppercase() } else { '?' }).collect()
+    path.replace('\\', "/").to_ascii_uppercase()
 }
 
 /// The choices of a folder row: the default, then a folder on each fixed drive with its free
@@ -658,7 +658,7 @@ const ITEMS: &[Item] = &[
     Item { var: SHARPEN, label: "menu.setting.sharpen_amount", values: &[("0", "menu.value.off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "menu.option.sharpen_amount.2")], live: true },
     Item { var: SHARPENER, label: "menu.setting.sharpener", values: &[("", "NIS"), ("cas", "CAS")], live: true },
     // Texture LOD bias for the samplers the title makes (crate::mip_bias): OFF is the title's own.
-    Item { var: MIP_BIAS, label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS)"), ("auto-soft", "AUTO SOFT"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
+    Item { var: MIP_BIAS, label: "menu.setting.texture_lod_bias", values: &[("", "menu.value.off"), ("auto", "menu.option.texture_lod_bias.auto"), ("auto-soft", "menu.option.texture_lod_bias.soft"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "menu.setting.gray_shadow_lift", values: &[("0", "menu.option.gray_shadow_lift.0"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "menu.option.gray_shadow_lift.0_3")], live: true },
     Item { var: "DARNER_EXPOSURE", label: "menu.setting.exposure", values: &[("-1", "-1 EV"), ("-0.5", "-0.5 EV"), ("0", "menu.option.exposure.0"), ("0.5", "+0.5 EV"), ("1", "+1 EV")], live: true },
@@ -1123,9 +1123,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.sharpen_amount.help.3",
         ],
         MIP_BIAS => [
-            "ADDS TO THE GAME LOD BIAS. MINUS = SHARPER, MAY SHIMMER,",
-            "MAY COST FPS (AUTO MOST). SOFT: 1 LESS.",
-            "NEW SAMPLERS FOLLOW AT ONCE; FULL EFFECT AT NEXT START.",
+            "menu.setting.texture_lod_bias.help.1",
+            "menu.setting.texture_lod_bias.help.2",
+            "menu.setting.texture_lod_bias.help.3",
         ],
         SHARPENER => [
             "menu.setting.sharpener.help.1",
@@ -1169,7 +1169,7 @@ const ACTIONS: [&str; 11] = [
     "menu.action.reset",
     "menu.action.export_save",
     "menu.action.import_save",
-    "AUTO-DETECT: RUN AGAIN",
+    "menu.action.auto_detect_again",
     "ZIP LOGS FOR A BUG REPORT",
     "menu.action.close",
     "menu.action.save_and_quit",
@@ -1223,7 +1223,7 @@ impl AutoDone {
         let done = only_shown_changes(done.clone());
         let mut done = AutoDone {
             changes: done.changes.clone(),
-            summary: drawn_text(&crate::rig::short_summary(rec)).chars().take(COLUMNS as usize - 2).collect(),
+            summary: crate::rig::short_summary(rec, &shown_for(PRESET, rec.preset)).chars().take(COLUMNS as usize - 2).collect(),
             undo: AutoUndo { file: done.undo(), values, started },
             at: 0,
         };
@@ -1257,10 +1257,10 @@ impl AutoDone {
     /// player's own value in a warning's (the help line says so).
     fn line(&self, row: usize) -> (String, Rgb) {
         if row == Self::UNDO {
-            return (AUTO_UNDO.to_owned(), theme::CYAN);
+            return (tr(AUTO_UNDO).to_owned(), theme::CYAN);
         }
         if row == self.back() {
-            return (BINDS_BACK.to_owned(), theme::PINK);
+            return (tr(BINDS_BACK).to_owned(), theme::PINK);
         }
         if row == self.back() - 1 {
             return (self.summary.clone(), theme::TEXT);
@@ -1270,7 +1270,7 @@ impl AutoDone {
                 let colour = if change.was == crate::rig::Origin::Player { theme::AMBER } else { theme::TEXT };
                 (change_line(change), colour)
             }
-            None => (AUTO_SAME.to_owned(), theme::TEXT),
+            None => (tr(AUTO_SAME).to_owned(), theme::TEXT),
         }
     }
 }
@@ -1304,15 +1304,15 @@ fn change_line(change: &crate::rig::Change) -> String {
     let shown = |v: &str| shown_for(change.key, v);
     // Both resolution rows are called RESOLUTION in the list: say which console's.
     let label = match change.key {
-        X_RES => "RESOLUTION (SERIES X)",
-        S_RES => "RESOLUTION (SERIES S)",
+        X_RES => "menu.auto_detect.resolution_series_x",
+        S_RES => "menu.auto_detect.resolution_series_s",
         key => item.map_or(key, |i| i.label),
     };
-    let label = drawn_text(label);
+    let label = drawn_text(menu_text(label));
     let old = shown(change.old.as_deref().unwrap_or(""));
     let was = match change.was {
-        crate::rig::Origin::Player => " (YOURS)",
-        crate::rig::Origin::Auto => " (AUTO)",
+        crate::rig::Origin::Player => tr("menu.auto_detect.old_player_value"),
+        crate::rig::Origin::Auto => tr("menu.auto_detect.old_automatic_value"),
         crate::rig::Origin::Unset => "",
     };
     let new = format!(" -> {}", shown(change.new));
@@ -1355,12 +1355,15 @@ fn only_shown_changes(mut done: crate::rig::Written) -> crate::rig::Written {
     done
 }
 
-/// `text` in the box's letters: upper case, `;` as `,`, and anything the font lacks as a space.
+/// Keep translated glyphs when shortening a line of the auto-detect results.
 fn drawn_text(text: &str) -> String {
+    if darner_core::i18n::keep_menu_case() {
+        return text.to_owned();
+    }
     text.chars()
         .map(|c| match c.to_ascii_uppercase() {
             ';' => ',',
-            c if c.is_ascii_alphanumeric() || "./%-><*:_=()+,!? ".contains(c) => c,
+            c if !c.is_ascii() || c.is_ascii_alphanumeric() || "./%-><*:_=()+,!? ".contains(c) => c,
             _ => ' ',
         })
         .collect()
@@ -1370,14 +1373,13 @@ fn drawn_text(text: &str) -> String {
 /// them, from the file's `lines` ([`crate::rig::origin`]).
 fn auto_status(lines: &[(String, String)]) -> String {
     let Some(mark) = crate::rig::auto_mark(lines) else {
-        return "AUTO-DETECT HAS NOT SET THESE SETTINGS".to_owned();
+        return tr("menu.auto_detect.no_saved_picks").to_owned();
     };
     let changed = mark.picks.iter().filter(|(k, _)| crate::rig::origin(k, lines) == crate::rig::Origin::Player).count();
     if changed == 0 {
-        "ALL STILL AS AUTO-DETECT SET THEM".to_owned()
+        tr("menu.auto_detect.picks_unchanged").to_owned()
     } else {
-        // (No apostrophe: the font has none.)
-        format!("YOU CHANGED {changed} OF THE {} AUTO-DETECT SETTINGS", mark.picks.len())
+        tr_format("menu.auto_detect.picks_changed", &[&changed, &mark.picks.len()])
     }
 }
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
@@ -2154,7 +2156,7 @@ fn action_colour(action: usize, picked: bool) -> Rgb {
 
 /// Words kept in capitals when a text is shown in ordinary letters ([`nice`], [`sentence`]).
 const CAPITALS: &[&str] = &[
-    "DLSS", "DLAA", "NIS", "FPS", "GPU", "CPU", "RAM", "VRAM", "RTX", "MFG", "FSR", "HUD", "KB", "MB", "GB", "PC", "UI", "NVIDIA", "AMD", "IME",
+    "DLSS", "DLAA", "NIS", "CAS", "FPS", "GPU", "CPU", "RAM", "VRAM", "RTX", "MFG", "FSR", "HUD", "KB", "MB", "GB", "PC", "UI", "NVIDIA", "AMD", "IME",
     "ESC", "HDR", "BVH", "SSR", "LB", "RB", "LT", "RT", "LS", "RS", "DARNER", "NOT", "II",
 ];
 
@@ -2163,6 +2165,9 @@ const CAPITALS: &[&str] = &[
 /// before a digit (F1, L3) and a single letter (SERIES X) stay as they are; a letter after a
 /// digit (2X, 2560X1440) is made small, but not the K of 4K.
 fn cased(text: &str, title: bool) -> String {
+    if darner_core::i18n::keep_menu_case() {
+        return text.to_owned();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut start_of_sentence = true;
@@ -2209,6 +2214,10 @@ fn cased(text: &str, title: bool) -> String {
 
 fn nice(text: &str) -> String {
     cased(menu_text(text), true)
+}
+
+fn nice_value(var: &str, value: &str) -> String {
+    if var == LANGUAGE && value != tr("menu.language.system") { value.to_owned() } else { nice(value) }
 }
 
 fn sentence(text: &str) -> String {
@@ -2328,21 +2337,22 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         let face = font(15.0, true);
         for (i, name) in TABS.iter().map(|t| tr(t)).enumerate() {
             let (x0, x1) = (first + i as f32 * each, first + (i + 1) as f32 * each);
-            let tw = c.text_size(name, face).0;
+            let name = c.fitted(name, face, px(each - 8.0)).to_owned();
+            let tw = c.text_size(&name, face).0;
             let centre = px((x0 + x1) / 2.0) - tw / 2;
             if i == tab {
                 c.round_rect((p(x0 + 2.0), p(tab_top), p(x1 - 2.0), p(tab_bottom)), p(7.0), theme::PINK, theme::CYAN, 1.0, None);
                 if focused {
                     c.round_rect((p(x0 - 1.0), p(tab_top - 3.0), p(x1 + 1.0), p(tab_bottom + 3.0)), p(9.0), theme::TEXT, theme::TEXT, 1.0, Some(p(2.0)));
                 }
-                c.text_mid(centre, tab_mid, name, face, theme::BG, false);
+                c.text_mid(centre, tab_mid, &name, face, theme::BG, false);
             } else {
                 // Under the mouse: a soft pill inside the dividers, and the name lit.
                 let lit = view.hover_tab == Some(2 + i);
                 if lit {
                     c.round_rect((p(x0 + 8.0), p(tab_top + 5.0), p(x1 - 8.0), p(tab_bottom - 5.0)), p(6.0), theme::MUTED, theme::MUTED, 0.3, None);
                 }
-                c.text_mid(centre, tab_mid, name, face, if lit { theme::TEXT } else { theme::LABEL }, false);
+                c.text_mid(centre, tab_mid, &name, face, if lit { theme::TEXT } else { theme::LABEL }, false);
                 if i + 1 < n && i + 1 != tab {
                     c.shade((p(x1) - hair / 2.0, p(tab_top + 9.0), p(x1) + hair / 2.0, p(tab_bottom - 9.0)), theme::MUTED, theme::MUTED, 0.6, 0.6);
                 }
@@ -2404,7 +2414,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
                 let shown = nice(value);
                 px(x0 - 14.0) - c.text_mid(px(x0 - 14.0), mid, &shown, face, *colour, true)
             }
-            Row::Setting { value, colour, place, .. } => {
+            Row::Setting { var, value, colour, place, .. } => {
                 c.text_mid(px(right), mid, ">", face, *colour, true);
                 c.text_mid(px(right - 26.0), mid, "<", face, *colour, true);
                 back = Some((p(right - 40.0) as u32, p(right - 14.0) as u32));
@@ -2413,7 +2423,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
                     let count = format!("{at}/{of}");
                     end -= c.text_mid(end, mid, &count, font(13.0, false), if picked { theme::LABEL } else { theme::MUTED }, true) + px(12.0);
                 }
-                let shown = nice(value);
+                let shown = nice_value(var, value);
                 let shown = c.fitted(&shown, face, px(330.0)).to_owned();
                 end - c.text_mid(end, mid, &shown, face, *colour, true)
             }
@@ -2479,8 +2489,8 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     let picked = view.picked.and_then(|i| view.rows.get(i));
     let (heading, now, live) = match picked {
         Some(Row::Setting { var: PAGE, .. }) => (sentence("menu.look.pages"), None, None),
-        Some(Row::Setting { label, value, mark, .. }) => (nice(label), Some(value.clone()), Some(matches!(*mark, "menu.mark.live" | "menu.mark.changed_live"))),
-        Some(Row::Bind { label, value }) => (nice(label), Some(value.clone()), None),
+        Some(Row::Setting { var, label, value, mark, .. }) => (nice(label), Some(nice_value(var, value)), Some(matches!(*mark, "menu.mark.live" | "menu.mark.changed_live"))),
+        Some(Row::Bind { label, value }) => (nice(label), Some(nice(value)), None),
         Some(Row::Line { text, .. }) => (sentence(text), None, None),
         None => (nice(view.title), None, None),
     };
@@ -2520,7 +2530,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         // "Now: X"; no space after a full-width colon ("当前：X").
         let label = sentence("menu.look.now");
         let space = if label.ends_with('\u{ff1a}') { "" } else { " " };
-        let said = format!("{label}{space}{}", nice(&now));
+        let said = format!("{label}{space}{now}");
         let said = c.fitted(&said, body, right - left).to_owned();
         let lh = c.text_size(&said, body).1;
         c.text_mid(left, top + lh / 2, &said, body, theme::CYAN, false);
@@ -3013,9 +3023,9 @@ impl Menu {
                     if item.var == RT {
                         // Keep the editable choice for the next start. The launcher can
                         // promote SOFTWARE to DXR, and a pending edit can differ as well.
-                        let running = ray_mode().label();
-                        if shown != running {
-                            shown = format!("{shown} (NOW: {running})");
+                        let running = ray_mode().label_key();
+                        if label != running {
+                            shown = tr_format("menu.ray_tracing.running_mode", &[&shown, &tr(running)]);
                         }
                     }
                     let mark = if item.var == PAGE {
@@ -3633,7 +3643,7 @@ impl Menu {
     /// its picks.
     fn run_auto(&mut self) {
         let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            self.note = "menu.notice.settings_folder_unknown".to_owned();
             return;
         };
         let rec = crate::rig::recommend(&crate::rig::detect_in_game());
@@ -3649,7 +3659,7 @@ impl Menu {
             Ok(done) => done,
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "settings menu: auto-detect not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                self.note = "menu.notice.settings_save_failed".to_owned();
                 return;
             }
         };
@@ -3658,7 +3668,7 @@ impl Menu {
         let restart = self.set_values(done.written.iter().map(|(k, v)| (*k, *v)));
         self.preset_pick = None;
         self.refresh_auto_status(path);
-        self.note = if restart { "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW" } else { "SAVED. ON NOW" }.to_owned();
+        self.note = if restart { "menu.auto_detect.saved_restart_needed" } else { "menu.notice.saved_live" }.to_owned();
         self.auto.done = Some(list);
     }
 
@@ -3691,7 +3701,7 @@ impl Menu {
             }
             AutoPick::Undo => match settings_file() {
                 Some(path) => self.undo_auto_at(&path),
-                None => self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned(),
+                None => self.note = "menu.notice.settings_folder_unknown".to_owned(),
             },
             AutoPick::Nothing => {}
         }
@@ -3705,7 +3715,7 @@ impl Menu {
         let pairs: Vec<(&str, &str)> = undo.file.iter().map(|(k, v)| (*k, v.as_str())).collect();
         if let Err(error) = crate::settings::write(path, &pairs) {
             tracing::warn!(path = %path.display(), %error, "settings menu: auto-detect not undone");
-            self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+            self.note = "menu.notice.settings_save_failed".to_owned();
             self.auto.done = Some(AutoDone { undo, ..done });
             return;
         }
@@ -3720,7 +3730,7 @@ impl Menu {
         }
         self.started = undo.started;
         self.refresh_auto_status(path);
-        self.note = "UNDONE: YOUR OLD SETTINGS ARE BACK".to_owned();
+        self.note = "menu.auto_detect.undone".to_owned();
     }
 
     /// Reads [`auto_status`] from the file at `path` (nothing shown if it cannot be read).
@@ -4771,9 +4781,10 @@ mod tests {
         for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, super::ABOUT_AUTO, super::ABOUT_AUTO_DONE, super::ABOUT_FRAMEGEN_RESTART, super::ABOUT_REFLEX_RESTART] {
             about.map(tr).iter().for_each(|l| fits(l));
         }
-        for line in [super::AUTO_TITLE, super::AUTO_HELP, super::AUTO_HINT_PAD, super::AUTO_HELP_PAD, super::AUTO_UNDO, super::AUTO_SAME, "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW", "YOU CHANGED 12 OF THE 12 AUTO-DETECT SETTINGS", "AUTO-DETECT HAS NOT SET THESE SETTINGS"] {
-            fits(line);
+        for key in [super::AUTO_TITLE, super::AUTO_HELP, super::AUTO_HINT_PAD, super::AUTO_HELP_PAD, super::AUTO_UNDO, super::AUTO_SAME, "menu.auto_detect.saved_restart_needed", "menu.auto_detect.no_saved_picks"] {
+            fits(tr(key));
         }
+        fits(&tr_format("menu.auto_detect.picks_changed", &[&12, &12]));
     }
 
     /// A made-up 8 GB RTX 20 PC's picks, without the rows that apply at once (a test must not
@@ -4812,10 +4823,10 @@ mod tests {
         let mut done = AutoDone::new(&rec, &written, Vec::new(), Vec::new());
         assert_eq!(done.len(), 5);
         assert_eq!((done.at, done.enter()), (done.back(), AutoPick::Back));
-        assert_eq!(done.line(done.back()).0, BINDS_BACK);
+        assert_eq!(done.line(done.back()).0, tr(BINDS_BACK));
         done.step(1);
         assert_eq!((done.at, done.enter()), (AutoDone::UNDO, AutoPick::Undo));
-        assert_eq!(done.line(AutoDone::UNDO), (AUTO_UNDO.to_owned(), theme::CYAN));
+        assert_eq!(done.line(AutoDone::UNDO), (tr(AUTO_UNDO).to_owned(), theme::CYAN));
         done.step(1);
         assert_eq!(done.enter(), AutoPick::Nothing);
         let lines: Vec<(String, Rgb)> = (0..done.len()).map(|r| done.line(r)).collect();
@@ -4827,11 +4838,11 @@ mod tests {
         assert_eq!(*colour, theme::AMBER);
         assert!(lines[2].0.contains("NOT SET -> "), "{:?}", lines);
         assert_eq!(lines[3].0, "PRESET LOW FOR 7.1 GB VIDEO MEMORY, RTX 20 SERIES");
-        assert_eq!(lines[4].0, BINDS_BACK);
+        assert_eq!(lines[4].0, tr(BINDS_BACK));
         // None changed: one line says so, between UNDO and the summary.
         let none = Written { changes: Vec::new(), ..written };
         let done = AutoDone::new(&rec, &none, Vec::new(), Vec::new());
-        assert_eq!(done.line(1).0, AUTO_SAME);
+        assert_eq!(done.line(1).0, tr(AUTO_SAME));
         assert_eq!(done.len(), 4);
     }
 
@@ -4856,7 +4867,7 @@ mod tests {
 
     #[test]
     fn drawn_text_keeps_the_fonts_letters() {
-        assert_eq!(drawn_text("a; b'c"), "A, B C");
+        assert_eq!(drawn_text("a; b'c 中文"), "A, B C 中文");
     }
 
     /// `DARNER_PORT_CONSTANTS` unset is neither on nor off: the card side follows `port.rs` (on except
@@ -4906,7 +4917,7 @@ mod tests {
         assert!(saved(&now, AUTO_KEY).is_some_and(|m| m.starts_with("tier=1;")));
         assert_eq!(saved(&now, "DARNER_EXTRA_SWITCH"), Some("keep"));
         assert!(menu.auto.done.is_some());
-        assert!(menu.note.starts_with("SAVED."), "{}", menu.note);
+        assert!(menu_text(&menu.note).starts_with("SAVED."), "{}", menu.note);
         assert_eq!(menu.auto.status, "ALL STILL AS AUTO-DETECT SET THEM");
 
         menu.auto.done.as_mut().unwrap().at = AutoDone::UNDO;
@@ -5128,8 +5139,8 @@ mod tests {
         let item = ITEMS.iter().find(|i| i.var == MIP_BIAS).unwrap();
         assert_eq!(page_of(MIP_BIAS), "picture");
         assert!(live(item));
-        assert_eq!(item.label, "TEXTURE LOD BIAS");
-        assert_eq!(item.values[0], ("", "OFF"));
+        assert_eq!(tr(item.label), "TEXTURE LOD BIAS");
+        assert_eq!(item.values[0], ("", "menu.value.off"));
         assert_eq!(shown_value(item, ""), "OFF");
         assert_eq!(item.values.len(), 3 + 17);
         assert_eq!(crate::mip_bias::parse(item.values[1].0), crate::mip_bias::Mode::Auto);
@@ -5808,8 +5819,8 @@ mod tests {
 
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
-        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned(), "中文存档.zip".to_owned()];
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -5817,8 +5828,8 @@ mod tests {
             assert_eq!(lines[lines.len() - 1], REPO);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK.map(tr));
             for line in &lines {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                assert!(drawable(line), "{line}");
+                assert!(line.chars().count() <= COLUMNS as usize, "{line}");
+                assert!(!line.chars().any(char::is_control), "{line}");
             }
             // The list fits its box at every scale, the longest name too.
             let mut measure = Measure::new();
@@ -5835,6 +5846,9 @@ mod tests {
         menu.import_at = 1;
         check(&menu);
         menu.import_at = 2;
+        assert!(check(&menu).iter().any(|l| l == "> 中文存档.ZIP"));
+        assert_eq!(shown_folder(r"E:\玩家\存档"), "E:/玩家/存档");
+        menu.import_at = 3;
         assert!(check(&menu).iter().any(|l| l == &format!("> {}", tr(PICK_BACK))));
         // Many saves: the list scrolls and the box keeps its size.
         menu.imports = (0..50).map(|i| format!("save {i}.zip")).collect();

@@ -476,29 +476,22 @@ fn offer_auto_detect(home: &Path) {
         return;
     }
     let rec = darner_hle::rig::recommend(&darner_hle::rig::detect());
-    println!(
-        "Recommended settings for this PC: preset {} ({}).",
-        rec.preset.to_uppercase(),
-        rec.reasons.join("; ")
-    );
-    print!(
-        "Apply them now? Only settings you have not changed are set; this is asked once. [Y/n] \
-         (no answer in {} s: not applied) ",
-        OFFER_WAIT.as_secs()
-    );
+    let preset = format!("menu.option.presets.{}", rec.preset);
+    println!("{}", tr_format("play.auto_detect.recommended", &[&tr(&preset), &rec.reasons.join("; ")]));
+    print!("{}", tr_format("play.auto_detect.prompt", &[&OFFER_WAIT.as_secs()]));
     let _ = std::io::stdout().flush();
     // A start nobody watches (a launcher or script with a console of its own) must not wait
     // here for ever: the answer is read on a thread of its own and given up on after a while.
     let Some(answer) = answer(Some(OFFER_WAIT)) else {
         println!();
-        println!("No answer: not applied. `darner rig --write` or F1 AUTO-DETECT applies them later.");
+        println!("{}", tr("play.auto_detect.no_answer"));
         if let Err(e) = darner_hle::settings::write(&file, &offered_note(&file)) {
             println!("could not note the offer in {}: {e}", file.display());
         }
         return;
     };
     if answer.trim().to_ascii_lowercase().starts_with('n') {
-        println!("Not applied. `darner rig --write` applies them later; F1 changes any setting.");
+        println!("{}", tr("play.auto_detect.declined"));
     } else {
         match crate::rig::base_once(home, &rec) {
             Ok(Some(_)) => println!("{}", darner_hle::rig::summary(&rec)),
@@ -682,10 +675,10 @@ const SHADER_FOLDERS: [&str; 2] = ["shaders", "pipelines"];
 /// cache, which Windows' Disk Cleanup (DirectX Shader Cache) clears.
 pub(crate) fn clear_shaders() -> Result<()> {
     let cfg = darner_core::Config::load()?;
-    println!("Clearing the shader cache in {} ...", cfg.cache_dir.display());
+    println!("{}", tr_format("play.cache_clearing", &[&cfg.cache_dir.display()]));
     let freed = clear_shaders_in(&cfg.cache_dir)
         .with_context(|| format!("clearing the shader cache in {} (is the game still running?)", cfg.cache_dir.display()))?;
-    println!("Shader cache cleared: {:.0} MB freed. Shaders are made again as you play, or all at once with a preload.", freed as f64 / 1e6);
+    println!("{}", tr_format("play.cache_cleared", &[&format_args!("{:.0}", freed as f64 / 1e6)]));
     Ok(())
 }
 
@@ -711,12 +704,9 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     let Ok(cfg) = darner_core::Config::load() else { return };
     let env_is_1 = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     match clear_stale_in(&cfg.cache_dir, &id, keeps_marks(env_is_1(KEEP_MARKS), env_is_1("DARNER_WARM_SHARED"))) {
-        Ok(Some(freed)) => println!(
-            "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
-            freed as f64 / 1e6
-        ),
+        Ok(Some(freed)) => println!("{}", tr_format("play.cache_old_removed", &[&format_args!("{:.0}", freed as f64 / 1e6)])),
         Ok(None) => {}
-        Err(e) => println!("The old shader cache was not deleted: {e}. Starting the game."),
+        Err(e) => println!("{}", tr_format("play.cache_old_kept", &[&e])),
     }
 }
 
@@ -1786,7 +1776,7 @@ fn check_for_update(off: bool) {
         let Ok(out) = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return };
         let json = String::from_utf8_lossy(&out.stdout);
         let Some(newer) = tag_name(&json).and_then(|latest| newer_release(darner_hle::start_notice::BUILD, latest)) else { return };
-        println!("A newer Darner is out: {newer} (this is {}). Get it from {DOWNLOAD_AT}", darner_hle::start_notice::BUILD);
+        println!("{}", tr_format("play.update_available", &[&newer, &darner_hle::start_notice::BUILD, &DOWNLOAD_AT]));
         let line = format!("NEW VERSION {newer} IS OUT: {}", DOWNLOAD_AT.trim_start_matches("https://").to_ascii_uppercase());
         darner_hle::start_notice::add(&[&line]);
     });
@@ -2009,7 +1999,7 @@ pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_mfg(&to)?;
-    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `darner play --set DARNER_MFG_UNLOCKER=1`).");
+    println!("{}", tr("play.mfg.how_to_enable"));
     Ok(())
 }
 
@@ -2022,12 +2012,9 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     if declined.exists() || !can_ask() {
         return false;
     }
-    println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
-    println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
-    println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and loaded by darner.exe at every start with DLSS frame");
-    println!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
-    println!("frame generation (2x) on this card.");
+    println!("{}", tr_format("play.mfg.card", &[&card]));
+    println!("{}", tr("play.mfg.offer"));
+    println!("{}", tr("play.mfg.fallback"));
     print!("{}", tr("play.mfg.enable_prompt"));
     let _ = std::io::stdout().flush();
     let answer = answer(None).unwrap_or_default();
@@ -2043,7 +2030,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     }
     text.push_str("DARNER_MFG_UNLOCKER=1\r\n");
     if let Err(e) = write_whole(menu_file, &text) {
-        println!("Could not save the choice ({e}); on for this start only.");
+        println!("{}", tr_format("play.mfg.save_failed", &[&e]));
     }
     true
 }
@@ -2064,7 +2051,7 @@ fn mfg_dll() -> Option<PathBuf> {
     let to = mfg_home().ok()?;
     let dll = to.join(MFG_DLL);
     if !dll.is_file() {
-        println!("MFG UNLOCKER is on and not on this PC yet: downloading it.");
+        println!("{}", tr("play.mfg.downloading"));
         if let Err(e) = fetch_mfg(&to) {
             println!("{e:#}");
             return None;
@@ -2115,8 +2102,7 @@ pub(crate) fn load_mfg_from_menu() {
         return;
     }
     if !on("DARNER_FRAMEGEN") {
-        println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
-        println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+        println!("{}", tr("play.mfg.not_loaded"));
         return;
     }
     if let Some(dll) = mfg_dll() {
@@ -2281,8 +2267,8 @@ fn check_shader_model() -> Result<()> {
     // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
     // D3D12\ beside darner.exe), so there is no shader model to answer: fetch as below 6.6.
     let asked = shader_model();
-    let on = asked.as_ref().and_then(|(_, card)| card.as_deref()).map(|c| format!(" on {c}")).unwrap_or_default();
-    let found = asked.map(|(model, _)| model);
+    let card = asked.as_ref().and_then(|(_, card)| card.as_deref());
+    let found = asked.as_ref().map(|(model, _)| *model);
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
@@ -2292,22 +2278,18 @@ fn check_shader_model() -> Result<()> {
     if !had {
         match found {
             Some(found) if found < needed => {
-                println!("This PC's Direct3D 12 runs shader model {}.{}{on}, and the game's translated shaders need 6.6.", found.0, found.1);
-                println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
-                println!("runs 6.6.");
+                let on = card.map(|c| tr_format("play.d3d12.on_adapter", &[&c])).unwrap_or_default();
+                println!("{}", tr_format("play.d3d12.model_too_old", &[&found.0, &found.1, &on]));
+                println!("{}", tr("play.d3d12.windows_10_limit"));
             }
             Some(_) => {
-                println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
-                println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
-                println!("takes them.");
+                println!("{}", tr("play.d3d12.windows_10_root_signatures"));
             }
             None => {
-                println!("No Direct3D 12 device could be made with this PC's own runtime, and the game's translated");
-                println!("shaders need shader model 6.6. Microsoft's newer runtime (the D3D12 Agility SDK) runs 6.6.");
+                println!("{}", tr("play.d3d12.device_unavailable"));
             }
         }
-        println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
-        println!("and goes into {}.", to.display());
+        println!("{}", tr_format("play.d3d12.download_info", &[&to.display()]));
         let yes = if can_ask() {
             print!("{}", tr("play.download_single"));
             let _ = std::io::stdout().flush();
@@ -2323,13 +2305,14 @@ fn check_shader_model() -> Result<()> {
                     crate::match_d3d12_core();
                     match shader_model().map(|(model, _)| model) {
                         Some(now) if now >= needed => {
-                            println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
+                            println!("{}", tr_format("play.d3d12.ready", &[&now.0, &now.1]));
                             return Ok(());
                         }
                         Some(now) => {
-                            println!("With Microsoft's runtime the GPU{on} still runs shader model {}.{}.", now.0, now.1);
+                            let on = card.map(|c| tr_format("play.d3d12.on_adapter", &[&c])).unwrap_or_default();
+                            println!("{}", tr_format("play.d3d12.model_still_too_old", &[&on, &now.0, &now.1]));
                         }
-                        None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
+                        None => println!("{}", tr("play.d3d12.device_still_unavailable")),
                     }
                 }
                 Err(e) => println!("{e:#}"),
@@ -2337,8 +2320,7 @@ fn check_shader_model() -> Result<()> {
         }
     }
     if found.is_some_and(|found| found >= needed) {
-        println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`darner get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("{}", tr("play.d3d12.start_without_agility"));
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
@@ -2346,6 +2328,7 @@ fn check_shader_model() -> Result<()> {
     if now >= needed {
         return Ok(());
     }
+    let on = card.map(|c| format!(" on {c}")).unwrap_or_default();
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
@@ -2804,8 +2787,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         if mfg_loaded(&s) {
             s.insert("DARNER_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
         } else {
-            println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
-            println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+            println!("{}", tr("play.mfg.not_loaded"));
         }
     }
     // The first start of this darner.exe (no mark for its bytes yet): every shader is made

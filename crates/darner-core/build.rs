@@ -8,6 +8,8 @@ struct Locale {
     name: String,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default)]
+    keep_menu_case: bool,
     messages: BTreeMap<String, String>,
 }
 
@@ -33,8 +35,8 @@ fn main() {
             "{}: duplicate language tag {:?}", path.display(), locale.tag,
         );
         writeln!(
-            output, "Catalog {{ tag: {:?}, name: {:?}, aliases: &{:?}, messages: &[",
-            locale.tag, locale.name, locale.aliases
+            output, "Catalog {{ tag: {:?}, name: {:?}, aliases: &{:?}, keep_menu_case: {}, messages: &[",
+            locale.tag, locale.name, locale.aliases, locale.keep_menu_case
         ).unwrap();
         for (key, text) in &locale.messages {
             assert!(

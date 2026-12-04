@@ -10,6 +10,7 @@ struct Catalog {
     tag: &'static str,
     name: &'static str,
     aliases: &'static [&'static str],
+    keep_menu_case: bool,
     messages: &'static [(&'static str, &'static str)],
 }
 
@@ -121,8 +122,12 @@ fn system_languages() -> Vec<String> {
         .into_iter().collect()
 }
 
-pub fn chinese() -> bool {
-    SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
+pub fn language() -> &'static str {
+    SELECTED.get().copied().flatten().unwrap_or(&CATALOGS[ENGLISH]).tag
+}
+
+pub fn keep_menu_case() -> bool {
+    SELECTED.get().copied().flatten().is_some_and(|locale| locale.keep_menu_case)
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {

@@ -605,7 +605,11 @@ mod window {
     /// `dc` is a device context to draw into.
     unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
         unsafe {
-            let face = wide(if darner_core::i18n::chinese() { "Microsoft YaHei UI" } else { "Segoe UI" });
+            let face = wide(match darner_core::i18n::language() {
+                "zh-CN" => "Microsoft YaHei UI",
+                "zh-TW" => "Microsoft JhengHei UI",
+                _ => "Segoe UI",
+            });
             let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
             let old = SelectObject(dc, font);
             SetTextColor(dc, colour);
@@ -795,7 +799,7 @@ mod window {
                 std::ptr::null(),
             );
             if hwnd.is_null() {
-                println!("(The preload's window could not be made: {}. It goes on here.)", std::io::Error::last_os_error());
+                println!("{}", super::tr_format("preload.window_unavailable", &[&std::io::Error::last_os_error()]));
             }
             if !hwnd.is_null() {
                 SetTimer(hwnd, 1, 250, None);
