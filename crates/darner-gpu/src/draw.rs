@@ -28,25 +28,31 @@ pub(crate) fn defrag_counts() -> (u64, u64, u64) {
     )
 }
 
-/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off): asynchronously read back
+/// `DARNER_RT_RESOLVE_CULL=1` (opt-in, NVIDIA-only): asynchronously read back
 /// the 12-byte `[x, y, z]` indirect dispatch arguments of `CS_RaytracingResolve`
 /// dispatches and skip `SetPipelineState` + `ExecuteIndirect` for material
 /// buckets that had zero thread groups recently.
 ///
-/// The title records ~220–586 `CS_RaytracingResolve` ExecuteIndirect calls per
+/// The title records ~220–1,100 `CS_RaytracingResolve` ExecuteIndirect calls per
 /// frame, most of which have `ThreadGroupCount = (0, 0, 0)` in any given scene.
 /// Calling `SetPipelineState` on all 220+ giant resolve PSOs (58–79 KiB each)
-/// overflows NVIDIA's ~512 MB per-device shader-code heap and triggers a
-/// process-local `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`, no page fault,
-/// empty DRED breadcrumbs) even when `ExecuteIndirect` itself is skipped.
+/// commits their compiled SASS into NVIDIA's per-device shader-code heap and
+/// triggers a process-local `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`, no page
+/// fault, empty DRED breadcrumbs) even when `ExecuteIndirect` itself is skipped.
 pub(crate) fn rt_resolve_cull_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"))
+    static REQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let requested = *REQ.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_some_and(|v| v == "1"));
+    requested && crate::host::host().is_none_or(|h| h.is_nvidia())
+}
+
+pub(crate) fn rt_resolve_cull_release(pipeline: usize) {
+    rt_resolve_cull::release(pipeline);
 }
 
 mod rt_resolve_cull {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -61,19 +67,36 @@ mod rt_resolve_cull {
     /// non-zero indirect dispatch so transient/glancing hits never flicker.
     const KEEP_ALIVE_FRAMES: u64 = 60;
 
+    /// Held by each `HostList` that records a `CopyBufferRegion` into a
+    /// `ReadbackSlot`. Dropped automatically when that `HostList`'s GPU
+    /// submission finishes, giving exact fence synchronization across relay,
+    /// thin lists, and cut lists.
+    pub(super) struct SlotInFlight(pub(super) Arc<AtomicUsize>);
+
+    impl Drop for SlotInFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
     struct ReadbackSlot {
         resource: ID3D12Resource,
         mapped: *const u32,
-        frame: u64,
-        /// Submission number that must finish (`submissions().1 >= done_at`)
-        /// before reading `mapped`. `0` = idle/harvested.
-        done_at: u64,
+        /// `true` once the frame that wrote this slot has ended and we are
+        /// waiting for all `HostList`s that copied into it to land on the GPU.
+        sealed: bool,
+        /// Number of in-flight `HostList`s holding a `SlotInFlight` guard for
+        /// this slot. Harvestable when `sealed && in_flight == 0`.
+        in_flight: Arc<AtomicUsize>,
+        /// Last `HostList` raw pointer that already received a `SlotInFlight`
+        /// guard for this slot, so we attach at most one guard per list.
+        last_list: usize,
         pipelines: Vec<usize>,
     }
 
     // SAFETY: `resource` is a free-threaded D3D12 COM handle and `mapped`
     // points to its persistently mapped readback memory, synchronized by
-    // `State`'s mutex and GPU fence checks.
+    // `State`'s mutex and `in_flight` `HostList` completion guards.
     unsafe impl Send for ReadbackSlot {}
 
     struct State {
@@ -114,6 +137,10 @@ mod rt_resolve_cull {
             let Some(host) = crate::host::host() else {
                 return false;
             };
+            if !host.is_nvidia() {
+                self.init_failed = true;
+                return false;
+            }
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_READBACK,
                 ..Default::default()
@@ -157,8 +184,9 @@ mod rt_resolve_cull {
                 made.push(ReadbackSlot {
                     resource,
                     mapped: ptr.cast::<u32>(),
-                    frame: 0,
-                    done_at: 0,
+                    sealed: false,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    last_list: 0,
                     pipelines: Vec::with_capacity(512),
                 });
             }
@@ -167,16 +195,16 @@ mod rt_resolve_cull {
         }
 
         fn harvest_completed(&mut self, cur_frame: u64) {
-            let (_, finished) = crate::host::submissions();
             let Some(slots) = self.slots.as_mut() else { return };
             for (idx, slot) in slots.iter_mut().enumerate() {
-                if idx == self.cur || slot.done_at == 0 || finished < slot.done_at {
+                if idx == self.cur || !slot.sealed || slot.in_flight.load(Ordering::Acquire) != 0 {
                     continue;
                 }
                 let count = slot.pipelines.len();
                 let mut nonzero = 0u64;
                 for (i, &pipeline) in slot.pipelines.iter().enumerate() {
-                    // SAFETY: `i < MAX_SLOTS`, GPU fence `done_at` has completed.
+                    // SAFETY: `i < MAX_SLOTS` and all `HostList`s that wrote to
+                    // this slot have landed (`in_flight == 0`).
                     let (x, y, z) = unsafe {
                         let p = slot.mapped.add(i * 3);
                         (p.read(), p.add(1).read(), p.add(2).read())
@@ -187,26 +215,24 @@ mod rt_resolve_cull {
                     }
                 }
                 slot.pipelines.clear();
-                slot.done_at = 0;
+                slot.sealed = false;
+                slot.last_list = 0;
                 self.harvests += 1;
                 self.probed_total += count as u64;
                 self.nonzero_total += nonzero;
                 if self.harvests == 1 || self.harvests % 300 == 0 {
-                    let live_active = self
-                        .active
-                        .as_ref()
-                        .map_or(0, |m| {
-                            m.values()
-                                .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
-                                .count()
-                        });
+                    let live_active = self.active.as_ref().map_or(0, |m| {
+                        m.values()
+                            .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
+                            .count()
+                    });
                     tracing::info!(
                         harvests = self.harvests,
                         last_probed = count,
                         last_nonzero = nonzero,
                         active_pipelines = live_active,
                         culled_total = self.culled_total,
-                        "CS_RaytracingResolve zero-group culling (DARNER_RT_RESOLVE_CULL=0: off)"
+                        "CS_RaytracingResolve zero-group culling (DARNER_RT_RESOLVE_CULL=1)"
                     );
                 }
             }
@@ -223,6 +249,18 @@ mod rt_resolve_cull {
 
     static STATE: Mutex<State> = Mutex::new(State::new());
 
+    /// Removes a released title pipeline from the active set so a recycled
+    /// allocation at the same address cannot inherit stale state.
+    pub(super) fn release(pipeline: usize) {
+        if pipeline == 0 {
+            return;
+        }
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = st.active.as_mut() {
+            active.remove(&pipeline);
+        }
+    }
+
     /// Records a 12-byte async readback of the `CS_RaytracingResolve` indirect
     /// dispatch arguments and returns whether this resolve pipeline should be
     /// bound and executed on this frame.
@@ -234,26 +272,24 @@ mod rt_resolve_cull {
             return true;
         };
         let cur_frame = crate::frame::current();
+        let list_id = std::ptr::from_ref(list) as usize;
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !st.ensure_slots() {
             return true;
         }
         if cur_frame != st.cur_frame {
-            // Seal the previous frame's slot with a submission watermark past
-            // any currently queued work, then harvest any landed slots.
-            let (started, _) = crate::host::submissions();
+            // Seal the previous frame's slot and harvest any sealed slots whose
+            // `HostList`s have all landed on the GPU (`in_flight == 0`).
             let prev_idx = st.cur;
             if let Some(slots) = st.slots.as_mut()
                 && !slots[prev_idx].pipelines.is_empty()
             {
-                slots[prev_idx].done_at = started.saturating_add(crate::queue::queued()).saturating_add(2);
+                slots[prev_idx].sealed = true;
             }
             st.cur_frame = cur_frame;
             st.harvest_completed(cur_frame);
-            // Pick a free slot for the new frame; if all are still in flight,
-            // fall back to probing without overwriting an unharvested slot.
             if let Some(slots) = st.slots.as_ref()
-                && let Some(free) = (0..RING).find(|&i| slots[i].done_at == 0 && slots[i].pipelines.is_empty())
+                && let Some(free) = (0..RING).find(|&i| !slots[i].sealed && slots[i].pipelines.is_empty())
             {
                 st.cur = free;
             }
@@ -261,11 +297,17 @@ mod rt_resolve_cull {
         let cur_idx = st.cur;
         let probe = if let Some(slots) = st.slots.as_mut() {
             let slot = &mut slots[cur_idx];
-            if slot.done_at == 0 && slot.pipelines.len() < MAX_SLOTS {
+            if !slot.sealed && slot.pipelines.len() < MAX_SLOTS {
                 let idx = slot.pipelines.len();
                 slot.pipelines.push(pipeline);
-                slot.frame = cur_frame;
-                Some((slot.resource.clone(), (idx * RECORD_BYTES) as u64))
+                let guard = if slot.last_list != list_id {
+                    slot.last_list = list_id;
+                    slot.in_flight.fetch_add(1, Ordering::Release);
+                    Some(SlotInFlight(slot.in_flight.clone()))
+                } else {
+                    None
+                };
+                Some((slot.resource.clone(), (idx * RECORD_BYTES) as u64, guard))
             } else {
                 None
             }
@@ -282,10 +324,13 @@ mod rt_resolve_cull {
         }
         drop(st);
 
-        if let Some((rb, dst_offset)) = probe {
+        if let Some((rb, dst_offset, guard)) = probe {
             args.refresh(list, arguments, 12);
             list.keep(&rb);
             list.keep(&args.buffer);
+            if let Some(g) = guard {
+                list.hold(Box::new(g));
+            }
             // SAFETY: open command list, valid buffers, 12-byte bounds checked.
             unsafe {
                 list.list.CopyBufferRegion(&rb, dst_offset, &args.buffer, args.offset(arguments), 12);
@@ -10787,6 +10832,9 @@ void cs(uint3 tid : SV_DispatchThreadID) {
 
     #[test]
     fn rt_resolve_cull_nonzero_and_keep_alive_window() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(0, 1, 1));
         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 0, 1));
         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 1, 0));
@@ -10796,5 +10844,13 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         assert!(super::rt_resolve_cull::is_active_in_window(100, 100, 60));
         assert!(super::rt_resolve_cull::is_active_in_window(100, 160, 60));
         assert!(!super::rt_resolve_cull::is_active_in_window(100, 161, 60));
+
+        let in_flight = Arc::new(AtomicUsize::new(2));
+        {
+            let _g1 = super::rt_resolve_cull::SlotInFlight(in_flight.clone());
+            let _g2 = super::rt_resolve_cull::SlotInFlight(in_flight.clone());
+            assert_eq!(in_flight.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
     }
 }

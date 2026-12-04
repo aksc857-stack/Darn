@@ -540,6 +540,10 @@ struct Pipeline {
     /// A draw asked for the masked variant (noted for the next run once).
     #[cfg(windows)]
     masked_noted: std::sync::atomic::AtomicBool,
+    /// Whether this pipeline is one of the title's `CS_RaytracingResolve`
+    /// compute permutations (cached once at creation).
+    #[cfg(windows)]
+    rt_resolve: bool,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -645,9 +649,7 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn is_rt_resolve(this: This) -> bool {
-    shaders_any(this, |s| {
-        s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve")
-    })
+    !this.is_null() && pipeline(this).rt_resolve
 }
 
 /// A frame reached our window (`DARNER_HELD_FRAME_MS`).
@@ -805,6 +807,10 @@ fn hand_out(
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
+    let rt_resolve = shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve"));
+    #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
@@ -822,6 +828,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         masked_noted: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        rt_resolve,
         #[cfg(windows)]
         builder,
         shaders,
@@ -1252,7 +1260,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    let left = object::release_boxed::<Pipeline>(this);
+    #[cfg(windows)]
+    if left == 0 {
+        crate::draw::rt_resolve_cull_release(this as usize);
+    }
+    left
 }
 
 /// `GetInformationX(type, options, blob)` (0x58): the console
