@@ -686,13 +686,8 @@ const LOCK_FILE: &str = "host-pipelines.lock";
 /// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
 const TRANSLATOR_FILE: &str = "host-pipelines.translator";
 
-/// Whether the library in `dir` was written by another build's translator (or
-/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
-/// never asked for again, but stay in it and slow every load from it (#188: a
-/// preload of 80 minutes with an old library, 10 from none; a player's 1.6 GB
-/// library from older builds ran 29.8 fps where a new one held the 30 cap).
-/// `DARNER_LIBRARY_KEEP_OLD=1` keeps it, as before.
-fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
+/// Whether `dir` holds a library written by another build's translator (silent check).
+fn is_from_another_build(dir: &Path, keep_old: bool) -> bool {
     if keep_old {
         return false;
     }
@@ -701,12 +696,22 @@ fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
     }
     let ours = crate::shader_cache::translator_id();
     let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
-    if theirs.trim() == ours.trim() {
+    theirs.trim() != ours.trim()
+}
+
+/// Whether the library in `dir` was written by another build's translator (or
+/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
+/// never asked for again, but stay in it and slow every load from it (#188: a
+/// preload of 80 minutes with an old library, 10 from none; a player's 1.6 GB
+/// library from older builds ran 29.8 fps where a new one held the 30 cap).
+/// `DARNER_LIBRARY_KEEP_OLD=1` keeps it, as before.
+fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
+    if !is_from_another_build(dir, keep_old) {
         return false;
     }
     tracing::info!(
         path = %dir.display(),
-        "host pipeline library made by another build's translator: starting an empty one (DARNER_LIBRARY_KEEP_OLD=1 keeps it)"
+        "host pipeline library made by another build's translator: skipping it (DARNER_LIBRARY_KEEP_OLD=1 keeps it)"
     );
     true
 }
@@ -743,6 +748,126 @@ fn read_pending_or_primary(pending: &Path, primary: &Path) -> std::io::Result<Op
     }
 }
 
+/// Split a hardware adapter cache folder name (`hardware-{vendor:04x}-{device:04x}-{subsys:08x}-{rev:02x}`)
+/// into `(vendor, device, subsys, rev)`. Software adapters and non-matching names return `None`.
+fn parse_hardware_adapter_dir(name: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut parts = name.split('-');
+    let kind = parts.next()?;
+    let vendor = parts.next()?;
+    let device = parts.next()?;
+    let subsys = parts.next()?;
+    let rev = parts.next()?;
+    if parts.next().is_some() || kind != "hardware" {
+        return None;
+    }
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(vendor, 4) && hex(device, 4) && hex(subsys, 8) && hex(rev, 2)).then_some((vendor, device, subsys, rev))
+}
+
+/// Read an existing library in `dir` without promoting `host-pipelines.next` or modifying files.
+/// If `NEXT_FILE` is unreadable or not a regular file, falls back to `LIBRARY_FILE`.
+fn read_readonly(dir: &Path) -> std::io::Result<Option<Blob>> {
+    let mut last_err = None;
+    for file in [NEXT_FILE, LIBRARY_FILE] {
+        let path = dir.join(file);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        match Blob::read(&path) {
+            Ok(Some(blob)) if !blob.bytes().is_empty() => return Ok(Some(blob)),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "sibling host pipeline cache file could not be read");
+                last_err = Some(error);
+            }
+        }
+    }
+    match last_err {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// Size of the readable library file in `dir` (`NEXT_FILE` if non-empty, else `LIBRARY_FILE`), for ranking candidates.
+fn readonly_library_len(dir: &Path) -> u64 {
+    for file in [NEXT_FILE, LIBRARY_FILE] {
+        if let Ok(meta) = std::fs::metadata(dir.join(file))
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return meta.len();
+        }
+    }
+    0
+}
+
+/// Sibling hardware adapter directories under `<root>/adapters` that share the same
+/// `(vendor, subsys, rev)` as `scoped` but carry a different `device` ID — e.g. when a
+/// third-party DXGI spoofer such as MFG Unlocker rewrites `DXGI_ADAPTER_DESC1::DeviceId`
+/// while `darner preload` (or an earlier un-spoofed run) built the library under the real ID.
+///
+/// Ordered largest readable library first, then by directory name for determinism.
+fn sibling_adapter_dirs(scoped: &Path) -> Vec<PathBuf> {
+    let Some(target_name) = scoped.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let Some((vendor, device, subsys, rev)) = parse_hardware_adapter_dir(target_name) else {
+        return Vec::new();
+    };
+    let Some(adapters_dir) = scoped.parent() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, String, PathBuf)> = std::fs::read_dir(adapters_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let (v, d, s, r) = parse_hardware_adapter_dir(&name)?;
+            if !v.eq_ignore_ascii_case(vendor)
+                || !s.eq_ignore_ascii_case(subsys)
+                || !r.eq_ignore_ascii_case(rev)
+                || d.eq_ignore_ascii_case(device)
+            {
+                return None;
+            }
+            let len = readonly_library_len(&path);
+            (len > 0).then_some((len, name, path))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// Try sibling adapter caches in priority order, passing each readable blob to `accept`
+/// (which validates it with `CreatePipelineLibrary` at runtime). Returns the first accepted result.
+fn try_siblings<T>(scoped: &Path, keep_old: bool, mut accept: impl FnMut(&Path, Blob) -> Option<T>) -> Option<T> {
+    for sibling in sibling_adapter_dirs(scoped) {
+        if is_from_another_build(&sibling, keep_old) {
+            continue;
+        }
+        match read_readonly(&sibling) {
+            Ok(Some(blob)) => {
+                if let Some(accepted) = accept(&sibling, blob) {
+                    return Some(accepted);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %sibling.display(), "sibling host pipeline cache could not be read");
+            }
+        }
+    }
+    None
+}
+
 fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let path = dir.join(LIBRARY_FILE);
     let next = dir.join(NEXT_FILE);
@@ -770,14 +895,40 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     Blob::read(&path)
 }
 
+fn read_legacy(root: &Path, keep_old: bool) -> Blob {
+    if made_by_another_build(root, keep_old) {
+        return Blob::None;
+    }
+    // The old cache may hold a pending save. Read it without promoting it:
+    // an older executable or another adapter may still use these files.
+    let legacy = read_pending_or_primary(&root.join(NEXT_FILE), &root.join(LIBRARY_FILE));
+    match legacy {
+        Ok(blob) => blob.unwrap_or(Blob::None),
+        Err(error) => {
+            tracing::warn!(%error, "legacy host pipeline cache could not be read");
+            Blob::None
+        }
+    }
+}
+
+#[cfg(test)]
 fn load_cache(root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Blob, Option<PathBuf>, bool) {
     if let Some(dir) = &scoped {
         if made_by_another_build(dir, keep_old) {
+            // Even when this adapter directory's cache is stale (e.g. a spoofed device ID left over
+            // from an earlier build), a fresh preload may have updated the real device ID's sibling.
+            if let Some(blob) = try_siblings(dir, false, |_, b| Some(b)) {
+                return (blob, scoped, false);
+            }
             return (Blob::None, scoped, false);
         }
         match read_scoped(dir) {
             Ok(Some(blob)) => return (blob, scoped, true),
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(blob) = try_siblings(dir, keep_old, |_, b| Some(b)) {
+                    return (blob, scoped, false);
+                }
+            }
             Err(error) => {
                 // Leave this adapter's cache intact even if it becomes readable later.
                 tracing::warn!(%error, path = %dir.display(), "host pipeline cache could not be read");
@@ -786,19 +937,71 @@ fn load_cache(root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Blob, Op
             }
         }
     }
-    if made_by_another_build(root, keep_old) {
-        return (Blob::None, scoped, false);
-    }
-    // The old cache may hold a pending save. Read it without promoting it:
-    // an older executable or another adapter may still use these files.
-    let legacy = read_pending_or_primary(&root.join(NEXT_FILE), &root.join(LIBRARY_FILE));
-    match legacy {
-        Ok(blob) => (blob.unwrap_or(Blob::None), scoped, false),
-        Err(error) => {
-            tracing::warn!(%error, "legacy host pipeline cache could not be read");
-            (Blob::None, scoped, false)
+    (read_legacy(root, keep_old), scoped, false)
+}
+
+/// Open a library from `root`/`scoped`, trying every fresh sibling adapter cache if the primary
+/// scope is absent or stale and a larger sibling blob is rejected by D3D12 `CreatePipelineLibrary`
+/// (e.g. older driver version or another board sharing `SubSysId == 0`).
+fn open_from_cache(device: &ID3D12Device1, root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Option<Library>, Option<PathBuf>, bool) {
+    let try_sibling_dirs = |dir: &Path, sib_keep_old: bool| -> Option<Library> {
+        try_siblings(dir, sib_keep_old, |sibling, blob| {
+            let bytes = blob.bytes().len();
+            let mapped = matches!(blob, Blob::Mapped(_));
+            match make(device, blob.bytes()) {
+                Ok(library) => {
+                    BLOB.store(bytes as u64, Ordering::Relaxed);
+                    tracing::info!(
+                        from = %sibling.display(),
+                        for_adapter = %dir.display(),
+                        bytes,
+                        mapped,
+                        "host pipeline library loaded from sibling adapter cache (same vendor/subsystem/revision, different device ID)"
+                    );
+                    Some(Library {
+                        library,
+                        _blob: blob,
+                        cache: None,
+                        mapped_scoped: false,
+                        added: AtomicU64::new(0),
+                        saving: RwLock::new(()),
+                        warm: true,
+                    })
+                }
+                Err(error) => {
+                    tracing::info!(
+                        %error,
+                        from = %sibling.display(),
+                        "sibling host pipeline library rejected; trying next candidate"
+                    );
+                    None
+                }
+            }
+        })
+    };
+
+    if let Some(dir) = &scoped {
+        if made_by_another_build(dir, keep_old) {
+            if let Some(lib) = try_sibling_dirs(dir, false) {
+                return (Some(lib), scoped, false);
+            }
+            return (open(device, Blob::None), scoped, false);
+        }
+        match read_scoped(dir) {
+            Ok(Some(blob)) => return (open(device, blob), scoped, true),
+            Ok(None) => {
+                if let Some(lib) = try_sibling_dirs(dir, keep_old) {
+                    return (Some(lib), scoped, false);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %dir.display(), "host pipeline cache could not be read");
+                let blob = Blob::read(&dir.join(LIBRARY_FILE)).ok().flatten().unwrap_or(Blob::None);
+                return (open(device, blob), None, false);
+            }
         }
     }
+    (open(device, read_legacy(root, keep_old)), scoped, false)
 }
 
 fn library() -> Option<&'static Library> {
@@ -807,15 +1010,18 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let device = &crate::host::host()?.device;
             let pipeline_device = device.cast::<ID3D12Device1>().ok()?;
-            let (blob, cache, loaded_scoped) = library_dir().as_deref().map_or((Blob::None, None, false), |root| {
-                let scoped = device_adapter(device).map(|adapter| adapter_dir(root, &adapter));
-                if scoped.is_none() {
-                    tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
+            let (library, cache, loaded_scoped) = match library_dir().as_deref() {
+                Some(root) => {
+                    let scoped = device_adapter(device).map(|adapter| adapter_dir(root, &adapter));
+                    if scoped.is_none() {
+                        tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
+                    }
+                    let keep_old = std::env::var_os("DARNER_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+                    open_from_cache(&pipeline_device, root, scoped, keep_old)
                 }
-                let keep_old = std::env::var_os("DARNER_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
-                load_cache(root, scoped, keep_old)
-            });
-            let library = open(&pipeline_device, blob).map(|mut library| {
+                None => (open(&pipeline_device, Blob::None), None, false),
+            };
+            let library = library.map(|mut library| {
                 library.cache = cache;
                 if library.warm {
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -2778,5 +2984,150 @@ mod tests {
         assert!(note_used("a-used-key-is-new-once"));
         assert!(!note_used("a-used-key-is-new-once"));
         assert!(wanted_early("a-used-key-is-new-once"));
+    }
+
+    #[test]
+    fn sibling_adapter_cache_is_loaded_read_only_when_device_id_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let translator = crate::shader_cache::translator_id();
+        let real = root.path().join("adapters/hardware-10de-1e07-37ab1458-a1");
+        let spoofed = root.path().join("adapters/hardware-10de-2684-37ab1458-a1");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(LIBRARY_FILE), b"real-base").unwrap();
+        std::fs::write(real.join(NEXT_FILE), b"real-pending").unwrap();
+        std::fs::write(real.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+
+        let (blob, save_to, loaded_scoped) = load_cache(root.path(), Some(spoofed.clone()), false);
+        assert_eq!(blob.bytes(), b"real-pending");
+        assert_eq!(save_to.as_ref(), Some(&spoofed));
+        assert!(!loaded_scoped);
+        drop(blob);
+        // Sibling directory is untouched (NEXT_FILE is not promoted or removed).
+        assert_eq!(std::fs::read(real.join(LIBRARY_FILE)).unwrap(), b"real-base");
+        assert_eq!(std::fs::read(real.join(NEXT_FILE)).unwrap(), b"real-pending");
+    }
+
+    #[test]
+    fn sibling_adapter_fallback_skips_software_mismatched_ids_and_stale_translator() {
+        let root = tempfile::tempdir().unwrap();
+        let translator = crate::shader_cache::translator_id();
+        let spoofed = root.path().join("adapters/hardware-10de-2684-37ab1458-a1");
+        for (name, marker) in [
+            ("software-10de-1e07-37ab1458-a1", Some(translator.as_str())),
+            ("hardware-1002-1e07-37ab1458-a1", Some(translator.as_str())),
+            ("hardware-10de-1e07-99999999-a1", Some(translator.as_str())),
+            ("hardware-10de-1e07-37ab1458-a2", Some(translator.as_str())),
+            ("hardware-10de-1e07-37ab1458-a1", Some("older translator")),
+            ("hardware-10de-1e04-37ab1458-a1", None),
+        ] {
+            let dir = root.path().join("adapters").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(LIBRARY_FILE), b"ignored").unwrap();
+            if let Some(m) = marker {
+                std::fs::write(dir.join(TRANSLATOR_FILE), m.as_bytes()).unwrap();
+            }
+        }
+        let (blob, save_to, loaded_scoped) = load_cache(root.path(), Some(spoofed.clone()), false);
+        assert!(matches!(blob, Blob::None));
+        assert_eq!(save_to.as_ref(), Some(&spoofed));
+        assert!(!loaded_scoped);
+    }
+
+    #[test]
+    fn fresh_sibling_is_used_when_spoofed_scope_is_from_an_older_translator() {
+        let root = tempfile::tempdir().unwrap();
+        let translator = crate::shader_cache::translator_id();
+        let real = root.path().join("adapters/hardware-10de-1e07-37ab1458-a1");
+        let spoofed = root.path().join("adapters/hardware-10de-2684-37ab1458-a1");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&spoofed).unwrap();
+        // Spoofed scope still holds a stale library from an earlier build.
+        std::fs::write(spoofed.join(LIBRARY_FILE), b"stale-spoofed").unwrap();
+        std::fs::write(spoofed.join(TRANSLATOR_FILE), b"older translator").unwrap();
+        // Real adapter scope was freshly preloaded with the current translator.
+        std::fs::write(real.join(LIBRARY_FILE), b"fresh-preloaded").unwrap();
+        std::fs::write(real.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+
+        let (blob, save_to, loaded_scoped) = load_cache(root.path(), Some(spoofed.clone()), false);
+        assert_eq!(blob.bytes(), b"fresh-preloaded");
+        assert_eq!(save_to.as_ref(), Some(&spoofed));
+        assert!(!loaded_scoped);
+    }
+
+    #[test]
+    fn largest_fresh_sibling_wins_deterministically() {
+        let root = tempfile::tempdir().unwrap();
+        let translator = crate::shader_cache::translator_id();
+        let spoofed = root.path().join("adapters/hardware-10de-2684-37ab1458-a1");
+        let small = root.path().join("adapters/hardware-10de-1e04-37ab1458-a1");
+        let large = root.path().join("adapters/hardware-10de-1e07-37ab1458-a1");
+        for (dir, bytes) in [(&small, b"tiny".as_slice()), (&large, b"much-larger-preloaded-library".as_slice())] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(LIBRARY_FILE), bytes).unwrap();
+            std::fs::write(dir.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+        }
+        let (blob, _, loaded_scoped) = load_cache(root.path(), Some(spoofed), false);
+        assert_eq!(blob.bytes(), b"much-larger-preloaded-library");
+        assert!(!loaded_scoped);
+    }
+
+    #[test]
+    fn hardware_library_reopens_from_sibling_device_id_on_live_device() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut adapter) = device_adapter(&host.device) else {
+            return;
+        };
+        if adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let real_path = adapter_dir(root.path(), &adapter);
+        let device: ID3D12Device1 = host.device.cast().unwrap();
+        let mut library = open(&device, Blob::None).expect("empty library");
+        library.cache = Some(real_path.clone());
+        library.added.store(1, Ordering::Relaxed);
+        assert!(save_library(&library, false).unwrap() > 0);
+        let saved = std::fs::read(real_path.join(LIBRARY_FILE)).unwrap();
+
+        // Simulate a DXGI spoofer changing only DeviceId while keeping VendorId/SubSysId/Revision.
+        let mut larger_bad = adapter;
+        larger_bad.DeviceId ^= 0x0002;
+        let bad_path = adapter_dir(root.path(), &larger_bad);
+        std::fs::create_dir_all(&bad_path).unwrap();
+        // A larger corrupted sibling must be rejected by D3D12 and fall through to the valid sibling.
+        std::fs::write(bad_path.join(LIBRARY_FILE), vec![0xFFu8; saved.len() + 4096]).unwrap();
+        std::fs::write(bad_path.join(TRANSLATOR_FILE), crate::shader_cache::translator_id().as_bytes()).unwrap();
+
+        adapter.DeviceId ^= 0x0001;
+        let spoofed_path = adapter_dir(root.path(), &adapter);
+        assert_ne!(real_path, spoofed_path);
+        let (reopened, save_to, loaded_scoped) = open_from_cache(&device, root.path(), Some(spoofed_path.clone()), false);
+        let reopened = reopened.expect("reopen from sibling");
+        assert!(reopened.warm, "D3D12 should reject the corrupted larger sibling and load the valid sibling");
+        assert_eq!(reopened._blob.bytes(), saved.as_slice());
+        assert_eq!(save_to.as_ref(), Some(&spoofed_path));
+        assert!(!loaded_scoped);
+    }
+
+    #[test]
+    fn sibling_matching_handles_ntfs_hex_case_and_directory_in_next_file() {
+        let root = tempfile::tempdir().unwrap();
+        let translator = crate::shader_cache::translator_id();
+        // Uppercase hex on disk matching our own device ID must NOT be treated as a sibling.
+        let self_upper = root.path().join("adapters/hardware-10de-2684-37ab1458-a1");
+        std::fs::create_dir_all(&self_upper).unwrap();
+        std::fs::write(self_upper.join(LIBRARY_FILE), b"self").unwrap();
+        let query_upper = root.path().join("adapters/hardware-10DE-2684-37AB1458-A1");
+        assert!(sibling_adapter_dirs(&query_upper).is_empty());
+
+        // A sibling whose NEXT_FILE is a directory still falls back cleanly to LIBRARY_FILE.
+        let real = root.path().join("adapters/hardware-10de-1e07-37ab1458-a1");
+        std::fs::create_dir_all(real.join(NEXT_FILE)).unwrap();
+        std::fs::write(real.join(LIBRARY_FILE), b"real-valid").unwrap();
+        std::fs::write(real.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+        let picked = try_siblings(&query_upper, false, |_, b| Some(b.bytes().to_vec()));
+        assert_eq!(picked.as_deref(), Some(b"real-valid".as_slice()));
     }
 }
