@@ -115,11 +115,11 @@ if exist "%~dp0darner.toml" (
 )
 if defined GAME_EXE exit /b 0
 
+set "TXT_DIR="
 if exist "%~dp0game_dir.txt" (
-  set "TXT_DIR="
   set /p TXT_DIR=<"%~dp0game_dir.txt"
-  call :try_game_path "%TXT_DIR%"
 )
+if defined TXT_DIR call :try_game_path "%TXT_DIR%"
 if defined GAME_EXE exit /b 0
 
 call :try_game_path "%~dp0target\%PROFILE%\game_scarlett_master.exe"
@@ -140,14 +140,25 @@ if not defined GAME_EXE (
   exit /b 1
 )
 
-if not exist "%~dp0darner.toml" (
-  > "%~dp0darner.toml" (
-    echo [paths]
-    echo game_dir = '%GAME_DIR%'
-    echo test_titles = []
-  )
-  echo Saved game_dir to darner.toml for future launches.
+set "GAME_DIR_CHECK=%GAME_DIR:'=%"
+if not "%GAME_DIR_CHECK%"=="%GAME_DIR%" (
+  echo.
+  echo Note: path contains a single quote, so it was not saved to darner.toml.
+  echo Set DARNER_GAME_DIR or add a double-quoted game_dir in darner.toml to skip this prompt.
+  exit /b 0
 )
+if exist "%~dp0darner.toml" (
+  echo.
+  echo Note: darner.toml already exists without a valid game_dir, so this path was not saved.
+  echo Add game_dir = '%GAME_DIR%' under [paths] in darner.toml or set DARNER_GAME_DIR to skip this prompt.
+  exit /b 0
+)
+> "%~dp0darner.toml" (
+  echo [paths]
+  echo game_dir = '%GAME_DIR%'
+  echo test_titles = []
+)
+echo Saved game_dir to darner.toml for future launches.
 exit /b 0
 
 :check_toml_line

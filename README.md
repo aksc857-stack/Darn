@@ -321,6 +321,7 @@ they share the shader cache. The script builds only when that build's
 `darner.exe` is missing: after a `git pull` or a change of branch, run the
 build's `cargo` command above (or delete its `darner.exe`) before starting.
 `PLAY_FRAMEGEN.cmd` and `PLAY_FACES_FIX.cmd` still use the release build.
+For a one-click build and launch, run `Build-Darner.cmd` (defaults to the full release build, about 11 minutes; pass `fast` for a 2 to 3 minute build, `build` to compile only, `diag` for diagnostics, or `check` for the CI gates).
 
 **Starting it through Steam (controller support)**
 
