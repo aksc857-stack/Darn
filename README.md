@@ -2054,7 +2054,7 @@ close" after 4-20 minutes.
 <summary><b>Startup, shaders and caches</b></summary>
 
 - **PRELOAD SHADERS** (F1, or `darner.exe preload`), with a progress window
-  over the game's splash and a real total. It no longer needs two or three
+  and a real total. It no longer needs two or three
   runs: helpers that ended early are retried, up to 5 rounds.
 - **The preload builds everything it should.** A short list left by a crashed
   run made it build 4 pipelines instead of 88,563; fixed. It runs at the first
@@ -2273,8 +2273,8 @@ folder if you have the Streamline SDK already.
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `DARNER_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
-| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
-| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\darner\splash`) / the preload's progress in the console only |
+| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with darner.exe's progress window: the step, how far it is, about how long is left, and Play now to start the game at once |
+| `-NoPreloadWindow` | the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-Build release` | the fully optimised build in `target\release` (about 11 minutes to build instead of 2 to 3; for frame rates and performance reports; see *Fast and release builds*) |
 | `-More @{DARNER_X='1'}`, `-More DARNER_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
