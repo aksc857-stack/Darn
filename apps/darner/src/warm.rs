@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use darner_hle::known_pipelines as known;
+use known::{bad_keys, program, warm_fingerprint as fingerprint};
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
@@ -70,27 +71,6 @@ fn pipeline_keys(dir: &Path) -> Result<Vec<String>> {
     known::try_keys(dir).with_context(|| format!("reading {}", dir.join("known-pipelines.bin").display()))
 }
 
-/// What the pipelines made here are made for (`known::fingerprint`'s translator
-/// and driver, this program's path and the card), as 16 hex digits, and the
-/// card's name. The driver keeps what is made here by program path and card:
-/// made by another copy of this program, or on the other card of a PC with
-/// two, a pipeline is not made for this one (v2026.11.27.8 made them all on an
-/// RTX 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
-/// the picture where the 5070 had not made a pipeline yet).
-fn fingerprint() -> (String, String) {
-    let card = darner_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-    let mut h = blake3::Hasher::new();
-    h.update(known::fingerprint().as_bytes());
-    h.update(program().as_bytes());
-    h.update(card.as_bytes());
-    (h.finalize().to_hex()[..16].to_owned(), card)
-}
-
-/// This program's path, lowercased: the driver keeps what it makes by it.
-fn program() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default()
-}
-
 /// The names `warm-done.txt` (`text`) marks done under `marks`: lines
 /// `<marks> <name>`. Lines of builds that marked by the title's key under a
 /// fingerprint holding the translator are under other fingerprints.
@@ -114,30 +94,6 @@ fn to_make(candidates: &[usize], names: &[Option<String>], done: &HashSet<&str>,
         }
     }
     (all, reused, twins)
-}
-
-/// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: a pipeline
-/// that ended a process stays out until the translator, the driver, this
-/// program's path or the card changes, then it is tried again. Lines are
-/// `<key> fp=<fingerprint> <why>` (the key first, as the older readers of the
-/// journal take it), `<fingerprint> <key>` from builds that put it first, or
-/// `<key> <why>` without one from builds before: those stay out whatever
-/// the fingerprint. From TaynanGT's Vice-Tay#316, adapting BlueCatsz's
-/// Belobug#294.
-fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
-    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
-            };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
-        })
-        .collect()
 }
 
 /// The fewest pipelines an earlier run's list must hold for `preload` to warm
@@ -864,24 +820,6 @@ mod tests {
         assert_eq!(result, (0, Some("hung for 2 s".into()), None));
     }
 
-
-    /// A pipeline that ended a process stays out under the fingerprint it did
-    /// so under, and is tried again under another; lines without one stay out
-    /// whatever the fingerprint, and those with the fingerprint first are read.
-    #[test]
-    fn the_quarantine_follows_the_fingerprint_and_keeps_older_lines() {
-        let [current, stale, legacy, first] = ['1', '2', '3', '4'].map(|c| c.to_string().repeat(32));
-        let fp = "1234567890abcdef";
-        let other = "ffffffffffffffff";
-        let listed = format!(
-            "# not a key\n\n{current} fp={fp} timed out\n{stale} fp={other} ended the process\n{legacy} timed out\n{fp} {first}\n"
-        );
-        assert_eq!(bad_keys(&listed, fp), HashSet::from([current.as_str(), legacy.as_str(), first.as_str()]));
-        assert_eq!(bad_keys(&listed, other), HashSet::from([stale.as_str(), legacy.as_str()]));
-        // A fingerprint is compared without case; a word that is not one is a reason.
-        assert!(bad_keys(&format!("{current} fp=1234567890ABCDEF x"), fp).contains(current.as_str()));
-        assert!(bad_keys(&format!("{current} fp=nothex x"), other).contains(current.as_str()));
-    }
 
     #[test]
     fn library_workers_each_have_a_pipeline() {
