@@ -15,10 +15,9 @@
 //! one as in the game.
 //!
 //! Drawn with the F1 menu's canvas and colours (`font.rs`: GDI text, shapes with smoothed
-//! edges, the PINK to CYAN gradient). The banner at the top shows the game's own Xbox splash
-//! screen (the `SplashScreenImage` its `MicrosoftGame.config` names, read from the game's
-//! folder, never kept) until a picture is picked for it, and a gradient where there is
-//! neither: a picked one is copied beside the settings file (`launcher-banner.*`, in
+//! edges, the PINK to CYAN gradient). The banner at the top is empty (a gradient and "Click
+//! to add an image") until the player picks a picture of their own: the game's art is not
+//! used. A picked one is copied beside the settings file (`launcher-banner.*`, in
 //! `%LOCALAPPDATA%\darner`, never in the repository) and decoded by Windows' own WIC. "Edit
 //! image" moves it (drag) and zooms it (wheel); the framing is kept beside it.
 //!
@@ -65,8 +64,6 @@ pub enum LauncherChoice {
 pub struct LauncherSetup {
     /// The settings file (`darner-settings.txt`) the window saves to.
     pub file: PathBuf,
-    /// The game's folder, for its splash screen.
-    pub game_dir: Option<PathBuf>,
     /// Every switch the next start would set (play's defaults, the settings file over them),
     /// read again after RESET ALL.
     pub values: Box<dyn Fn() -> BTreeMap<String, String>>,
@@ -257,19 +254,6 @@ fn banner_file(folder: &Path) -> Option<PathBuf> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .find(|p| p.file_stem().is_some_and(|n| n == BANNER_NAME) && p.is_file())
-}
-
-/// The game's own Xbox splash screen: the `SplashScreenImage` its `MicrosoftGame.config` names.
-fn game_splash(folder: &Path) -> Option<PathBuf> {
-    let config = std::fs::read_to_string(folder.join("MicrosoftGame.config")).ok()?;
-    let at = config.find("SplashScreenImage=\"")? + "SplashScreenImage=\"".len();
-    let name = &config[at..at + config[at..].find('"')?];
-    // A name in the game's folder only.
-    if name.is_empty() || name.contains("..") || name.contains(':') {
-        return None;
-    }
-    let file = folder.join(name);
-    file.is_file().then_some(file)
 }
 
 /// The picture (JPEG, PNG, BMP, GIF) decoded at the size `size` gives for its own (0x00RRGGBB).
@@ -636,7 +620,7 @@ impl State {
         let banner_px = self.banner_px().min(h);
         if !self.picture_read {
             let folder = self.folder();
-            let file = banner_file(&folder).or_else(|| self.setup.game_dir.as_deref().and_then(game_splash));
+            let file = banner_file(&folder);
             self.picture = file.and_then(|f| std::fs::read(f).ok()).and_then(|bytes| {
                 decode(&bytes, |iw, ih| {
                     // At up to three times the size that covers the banner (zoom keeps it sharp).
@@ -1053,7 +1037,7 @@ impl State {
             }
             1 => {
                 remove_banner(&self.folder());
-                // The game's splash screen, if it has one, comes back.
+                // The empty banner comes back.
                 (self.picture_read, self.edit, self.framing) = (false, None, Framing::default());
             }
             2 => self.framing = Framing::default(),
@@ -1597,20 +1581,6 @@ mod tests {
         assert_eq!((f.zoom, f.cx), (1.0, 0.5));
     }
 
-    /// Only a splash screen in the game's own folder is read.
-    #[test]
-    fn splash_stays_in_the_game_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("splash.png"), b"x").unwrap();
-        let config = |name: &str| std::fs::write(dir.path().join("MicrosoftGame.config"), format!("<Game><ShellVisuals SplashScreenImage=\"{name}\" /></Game>")).unwrap();
-        config("splash.png");
-        assert_eq!(game_splash(dir.path()), Some(dir.path().join("splash.png")));
-        config("..\\splash.png");
-        assert_eq!(game_splash(dir.path()), None);
-        config("C:\\splash.png");
-        assert_eq!(game_splash(dir.path()), None);
-    }
-
     /// The show box writes the row F1 shows, and only that row.
     #[test]
     fn show_box_writes_its_row() {
@@ -1631,7 +1601,7 @@ mod tests {
     fn actions_end_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("darner-settings.txt");
-        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
+        let setup = LauncherSetup { file: file.clone(), values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let mut menu = launcher_menu(&setup, 117);
         menu.activate_action(super::super::SAVE_RESTART, false);
         assert_eq!(menu.leave, Some(Leave::Play));
@@ -1649,7 +1619,7 @@ mod tests {
     fn changes_wait_for_play() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("darner-settings.txt");
-        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
+        let setup = LauncherSetup { file: file.clone(), values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let mut menu = launcher_menu(&setup, 117);
         let i = ITEMS.iter().position(|item| item.var == "DARNER_MENU_DLSS").unwrap();
         menu.change_and_save(i, 1);
@@ -1664,7 +1634,7 @@ mod tests {
     fn preview() {
         let Some(path) = std::env::var_os("DARNER_LAUNCHER_PREVIEW") else { return };
         let dir = tempfile::tempdir().unwrap();
-        let setup = LauncherSetup { file: dir.path().join("darner-settings.txt"), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
+        let setup = LauncherSetup { file: dir.path().join("darner-settings.txt"), values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let pct = 150;
         let layout = Layout::new(pct);
         let mut st = State {

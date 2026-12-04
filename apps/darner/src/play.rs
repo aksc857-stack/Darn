@@ -1804,7 +1804,7 @@ fn launcher_due(o: &Play, menu_file: &Path) -> bool {
 /// Shows the launcher's window (`darner_gpu`'s `launcher.rs`) with the settings this start
 /// would use, read again from the file each time it asks.
 #[cfg(windows)]
-fn show_launcher(o: &Play, menu_file: &Path, exe: &Path) -> darner_hle::LauncherChoice {
+fn show_launcher(o: &Play, menu_file: &Path) -> darner_hle::LauncherChoice {
     let (o, file) = (o.clone(), menu_file.to_path_buf());
     let values = move || {
         let menu = parse_menu(&std::fs::read_to_string(&file).unwrap_or_default());
@@ -1817,7 +1817,6 @@ fn show_launcher(o: &Play, menu_file: &Path, exe: &Path) -> darner_hle::Launcher
     let pad = (start.get("DARNER_DUALSENSE").map(String::as_str) != Some("0")).then_some(darner_hle::launcher_pad_buttons as fn() -> u16);
     darner_hle::launcher(darner_hle::LauncherSetup {
         file: menu_file.to_path_buf(),
-        game_dir: exe.parent().map(Path::to_path_buf),
         values: Box::new(values),
         update: update_line,
         pad,
@@ -2733,7 +2732,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Option<Ready>> {
     let mut launcher_preload = false;
     #[cfg(windows)]
     if launcher_due(o, &menu_file) {
-        match show_launcher(o, &menu_file, &exe) {
+        match show_launcher(o, &menu_file) {
             darner_hle::LauncherChoice::Play => {}
             darner_hle::LauncherChoice::Quit => return Ok(None),
             darner_hle::LauncherChoice::Preload => launcher_preload = true,
