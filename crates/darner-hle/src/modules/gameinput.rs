@@ -144,8 +144,8 @@ const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
-/// where a US keyboard has them ([`pad_key`]): the same keys under the
-/// fingers on every layout (Z/Q/S/D on AZERTY).
+/// as the layout prints them ([`pad_key`]), as are `bindings.ini`'s, whose
+/// defaults are written for the player's layout (Z/Q/S/D on AZERTY).
 /// Extra shooter bindings append Space (A), R (B), LShift/RShift (L3), LCtrl/RCtrl (R3).
 const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (fallback_key(PadControl::Menu), MENU),
@@ -170,19 +170,13 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (0xA3, RIGHT_STICK), // RCtrl
 ];
 
-use darner_core::pad::{LETTER_POSITIONS, letter_in_layout, letter_position};
+use darner_core::pad::letter_position;
 
-/// Which of the stand-in pad's keys `key` is. A letter key counts by where
-/// it is, not by what the layout prints on it: with the virtual key, an
-/// AZERTY keyboard had forward on the key marked W, in the bottom row. Other
-/// keys (Esc, Enter, the arrows) are the same key on every layout. 0: a
-/// letter key in none of the pad's places.
+/// Which of the stand-in pad's keys `key` is: its virtual key, so a letter as
+/// the layout prints it, the way `bindings.ini` names keys (read by place, the
+/// file's Q was the key marked A on AZERTY).
 fn pad_key(key: &KeyState) -> u8 {
-    match LETTER_POSITIONS.iter().find(|(scan, _)| *scan == key.scan_code) {
-        Some(&(_, letter)) => letter,
-        None if key.virtual_key.is_ascii_uppercase() => 0,
-        None => key.virtual_key,
-    }
+    key.virtual_key
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -535,6 +529,22 @@ fn same_key(bound: u8, held: u8) -> bool {
     bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
 }
 
+/// `keys` without the ones `bindings.ini` binds, so a bound key drives only its binding.
+fn unbound(keys: Vec<KeyState>) -> Vec<KeyState> {
+    #[cfg(windows)]
+    if let (Some(buttons), Some(axes)) = (mnk::bound_buttons(), mnk::bound_axes()) {
+        let bound: Vec<u8> = buttons.iter().map(|&(vk, _)| vk).chain(axes.into_iter().flatten()).collect();
+        return without(keys, &bound);
+    }
+    keys
+}
+
+/// `keys` without any that is one of `bound` ([`same_key`]).
+fn without(mut keys: Vec<KeyState>, bound: &[u8]) -> Vec<KeyState> {
+    keys.retain(|k| !bound.iter().any(|&vk| same_key(vk, k.virtual_key)));
+    keys
+}
+
 /// Whether `bindings.ini` replaces the stand-in pad's own keys instead of adding to them
 /// (`DARNER_BINDINGS_ONLY=1`; off by default: players used to the table's extra keys keep them).
 fn bindings_only() -> bool {
@@ -547,8 +557,8 @@ fn bindings_only() -> bool {
 /// LookRight, LookDown, LookUp; the mouse's look is merged in after). Driving,
 /// MoveUp and MoveDown also press the right and left triggers, as the table's W and S do.
 fn bound_only_pad(keys: &[KeyState], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], driving: bool) -> PadState {
-    // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys by
-    // their virtual key.
+    // A bound letter counts as printed, as the table's do ([`pad_key`]); Shift, Ctrl and
+    // Alt on either side ([`same_key`]).
     let held = |vk: u8| keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key));
     let axis = |i: usize| -> f32 { if axes[i].iter().any(|&vk| held(vk)) { 1.0 } else { 0.0 } };
     let buttons = bound.iter().fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
@@ -565,18 +575,25 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         return scale_key_sticks_live(state, false);
     }
     #[cfg(windows)]
-    let bound = mnk::bound_buttons();
+    let (bound, axes) = (mnk::bound_buttons(), mnk::bound_axes());
     #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    stand_in_pad(keys, seat, bound.as_deref())
+    let (bound, axes): (Option<Vec<(u8, u32)>>, Option<[Vec<u8>; 10]>) = (None, None);
+    stand_in_pad(keys, seat, bound.as_deref(), axes.as_ref())
 }
 
 /// The keys' stand-in pad. With mouse and keyboard on, `bindings.ini`'s buttons (`bound`)
 /// count, and a key it binds to a button drives only that, not also what the table has
 /// on it: a button (F was the left stick's click in the table and the Y button, get in a
 /// vehicle, in the file), a trigger or a stick (C is the right trigger in the table:
-/// bound to the B button, it pressed both).
-fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]>) -> PadState {
+/// bound to the B button, it pressed both). Its trigger and stick keys (`axes`) count too,
+/// beside the table's, and a key it binds to one of those leaves the table as well (Q to
+/// move left on AZERTY is no left shoulder).
+fn stand_in_pad(
+    keys: &[KeyState],
+    seat: VehicleSeat,
+    bound: Option<&[(u8, u32)]>,
+    axes: Option<&[Vec<u8>; 10]>,
+) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -584,18 +601,22 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
             0.0
         }
     };
-    let rebound = |vk: u8| bound.is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
+    let rebound = |vk: u8| {
+        bound.is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)))
+            || axes.is_some_and(|a| a.iter().flatten().any(|&key| same_key(key, vk)))
+    };
     let on = |control| {
         let vk = fallback_key(control);
         if rebound(vk) { 0.0 } else { on_key(vk) }
     };
     let driving = seat == VehicleSeat::Driver;
+    let no_axes: [Vec<u8>; 10] = Default::default();
+    let file = bound.map(|bound| bound_only_pad(keys, bound, axes.unwrap_or(&no_axes), driving));
     // `DARNER_BINDINGS_ONLY=1`: the file's keys replace the table's, buttons, triggers and the
     // left stick alike, and the table's look keys (I/J/K/L) are off (the mouse looks); a key the
     // file does not list does nothing (codeberg #312: View = M still fired on Tab).
-    #[cfg(windows)]
-    if bindings_only() && let (Some(bound), Some(axes)) = (bound, mnk::bound_axes()) {
-        return scale_key_sticks_live(bound_only_pad(keys, bound, &axes, driving), true);
+    if bindings_only() && axes.is_some() && let Some(file) = file {
+        return scale_key_sticks_live(file, true);
     }
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -603,11 +624,6 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
             !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.into_iter().flatten().fold(buttons, |all, &(vk, bit)| {
-        // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
-        // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)) { all | bit } else { all }
-    });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
@@ -621,18 +637,16 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
             on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
         )
     };
-    scale_key_sticks_live(
-        PadState {
-            buttons,
-            left_trigger,
-            right_trigger,
-            left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
-            left_y,
-            right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
-            right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
-        },
-        true,
-    )
+    let table = PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+        left_y,
+        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+    };
+    scale_key_sticks_live(file.map_or(table, |file| merged(table, file)), true)
 }
 
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
@@ -1172,6 +1186,7 @@ impl State {
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let keys = unbound(keys);
         if routing.one_pad {
             let pad = pads
                 .into_iter()
@@ -1363,20 +1378,28 @@ pub fn prompt_keys() -> Option<Vec<(darner_core::pad::PadControl, Vec<u8>)>> {
     None
 }
 
-/// For the keyboard prompts: the letter the player's keyboard layout prints where the US
-/// layout has each of A to Z, for the letters read by their place ([`letter_in_layout`]; Z
-/// for W on AZERTY), the letter itself for the others. Read from this thread's layout: at
-/// the start, the player's own one (F1's ENGLISH KEYBOARD switches only the game window's
-/// thread, and the keys still print what they print).
+/// For `bindings.ini`'s defaults: the letter the game window will read where the US layout
+/// has each of A to Z ([`darner_core::pad::letter_in_layout`]; Z for W on AZERTY), the
+/// letter itself for the others. Read from this thread's layout: at the start, the player's
+/// own one; with `english` (F1's ENGLISH KEYBOARD) and the US layout loaded, the window
+/// reads US letters.
 #[cfg(windows)]
-pub fn printed_letters() -> [u8; 26] {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+pub fn printed_letters(english: bool) -> [u8; 26] {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, GetKeyboardLayoutList, MAPVK_VSC_TO_VK, MapVirtualKeyExW,
+    };
+    let mut loaded = [std::ptr::null_mut(); 32];
+    // SAFETY: plain queries of the calling thread's layouts; the list is filled up to its length.
+    let count = unsafe { GetKeyboardLayoutList(loaded.len() as i32, loaded.as_mut_ptr()) }.max(0) as usize;
+    if english && loaded.iter().take(count).any(|&h| h as usize & 0xffff_ffff == 0x0409_0409) {
+        return std::array::from_fn(|i| b'A' + i as u8);
+    }
     // SAFETY: plain queries of the calling thread's layout; no pointers.
     let layout = unsafe { GetKeyboardLayout(0) };
-    std::array::from_fn(|i| letter_in_layout(b'A' + i as u8, |scan| unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout) }))
+    std::array::from_fn(|i| darner_core::pad::letter_in_layout(b'A' + i as u8, |scan| unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout) }))
 }
 #[cfg(not(windows))]
-pub fn printed_letters() -> [u8; 26] {
+pub fn printed_letters(_english: bool) -> [u8; 26] {
     std::array::from_fn(|i| b'A' + i as u8)
 }
 
@@ -5260,20 +5283,22 @@ mod tests {
     }
 
     #[test]
-    fn the_stand_in_pad_reads_letters_by_their_place() {
-        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q.
+    fn the_stand_in_pad_reads_letters_as_printed() {
         let at = |scan_code, virtual_key| KeyState { scan_code, virtual_key, ..Default::default() };
         let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
-        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
-        // Its key marked W is in the bottom row, where the left trigger is; the one marked A is
-        // the left shoulder's.
-        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
         assert_eq!(pad.buttons, LEFT_SHOULDER);
-        // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
-        assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
-        // Keys that are no letters are the same on every layout.
+        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
+        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
+        assert_eq!(fallback(&[at(0x27, b'S')]).left_y, -1.0);
         assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
+    }
+
+    #[test]
+    fn bound_keys_are_kept_from_the_title() {
+        let keys = [0xA0, b'W', b'E'].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+        let left = without(keys.to_vec(), &[0x10, b'W']);
+        assert_eq!(left.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [b'E']);
     }
 
     #[test]
@@ -5687,22 +5712,40 @@ mod tests {
     #[test]
     fn a_key_bound_to_a_button_does_not_also_drive_its_trigger_or_stick() {
         let keys = vec![key(b'C'), key(b'Z'), key(b'W'), key(b'I')];
-        let stock = stand_in_pad(&keys, VehicleSeat::None, None);
+        let stock = stand_in_pad(&keys, VehicleSeat::None, None, None);
         assert_eq!((stock.left_trigger, stock.right_trigger), (1.0, 1.0));
         assert_eq!((stock.left_y, stock.right_y), (1.0, 1.0));
         // C and I bound to buttons: their trigger and stick are let go, Z and W stay.
         let bound = [(b'C', B), (b'I', X)];
         for seat in [VehicleSeat::None, VehicleSeat::Passenger] {
-            let pad = stand_in_pad(&keys, seat, Some(&bound));
+            let pad = stand_in_pad(&keys, seat, Some(&bound), None);
             assert_eq!(pad.buttons & (B | X), B | X);
             assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
             assert_eq!((pad.left_y, pad.right_y), (1.0, 0.0));
         }
         // At the wheel W is the gas, whatever C is bound to.
-        let pad = stand_in_pad(&[key(b'C'), key(b'W')], VehicleSeat::Driver, Some(&bound));
+        let pad = stand_in_pad(&[key(b'C'), key(b'W')], VehicleSeat::Driver, Some(&bound), None);
         assert_eq!(pad.right_trigger, 1.0);
-        let pad = stand_in_pad(&[key(b'C')], VehicleSeat::Driver, Some(&bound));
+        let pad = stand_in_pad(&[key(b'C')], VehicleSeat::Driver, Some(&bound), None);
         assert_eq!((pad.right_trigger, pad.buttons), (0.0, B));
+    }
+
+    #[test]
+    fn the_files_move_keys_count_beside_the_tables() {
+        // AZERTY's defaults: Z forward, Q left, A the right shoulder.
+        let axes: [Vec<u8>; 10] = std::array::from_fn(|i| match i {
+            2 => vec![b'Q'],
+            5 => vec![b'Z'],
+            _ => Vec::new(),
+        });
+        let bound = [(b'A', RIGHT_SHOULDER)];
+        let pad = stand_in_pad(&[key(b'Q'), key(b'Z')], VehicleSeat::None, Some(&bound), Some(&axes));
+        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger, pad.buttons), (-1.0, 1.0, 0.0, 0));
+        // The table's keys the file leaves alone still work: E is the right shoulder.
+        let pad = stand_in_pad(&[key(b'E')], VehicleSeat::None, Some(&bound), Some(&axes));
+        assert_eq!(pad.buttons, RIGHT_SHOULDER);
+        let pad = stand_in_pad(&[key(b'A')], VehicleSeat::None, Some(&bound), Some(&axes));
+        assert_eq!((pad.left_x, pad.buttons), (0.0, RIGHT_SHOULDER));
     }
 
     #[test]

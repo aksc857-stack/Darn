@@ -593,13 +593,36 @@ const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 /// that is taken as done. It was "not a file? then write", two steps: a `bindings.ini` the
 /// first could not see (a file the system would not answer for just then, or one made in
 /// between by a second start or by the player) was emptied and written over by the second,
-/// and the keys the player had set were gone.
-fn default_bindings(file: &Path) -> std::io::Result<()> {
+/// and the keys the player had set were gone. The letters are `letters`' (the player's
+/// layout, `gameinput::printed_letters`: Z/Q/S/D on AZERTY); a file still exactly as shipped
+/// holds no key of the player's and is the defaults, written again for that layout.
+fn default_bindings(file: &Path, letters: &[u8; 26]) -> std::io::Result<()> {
+    let laid_out = laid_out(MNK_BINDINGS, letters);
+    if std::fs::read_to_string(file).is_ok_and(|old| old == MNK_BINDINGS && old != laid_out) {
+        return std::fs::write(file, laid_out);
+    }
     match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
-        Ok(mut new) => new.write_all(MNK_BINDINGS.as_bytes()),
+        Ok(mut new) => new.write_all(laid_out.as_bytes()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// `text`, a `bindings.ini`, with each key that is one letter (`W`, not `Mouse1`) as
+/// `letters` has it.
+fn laid_out(text: &str, letters: &[u8; 26]) -> String {
+    let letter = |key: &str| match key.trim().as_bytes() {
+        &[c] if c.is_ascii_uppercase() => key.replace(char::from(c), &char::from(letters[usize::from(c - b'A')]).to_string()),
+        _ => key.to_owned(),
+    };
+    text.split_inclusive('\n')
+        .map(|line| match line.split_once('=') {
+            Some((name, keys)) if !line.trim_start().starts_with('#') => {
+                format!("{name}={}", keys.split(',').map(letter).collect::<Vec<_>>().join(","))
+            }
+            _ => line.to_owned(),
+        })
+        .collect()
 }
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
@@ -2715,7 +2738,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // DARNER_MNK_BINDINGS already set (--set) names another file.
     if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
-        let _ = default_bindings(&file);
+        let english = s.get("DARNER_IME_ENGLISH").is_some_and(|v| v == "1");
+        let _ = default_bindings(&file, &darner_hle::modules::gameinput::printed_letters(english));
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
@@ -3510,16 +3534,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let file = home.join("bindings.ini");
-        default_bindings(&file).unwrap();
+        let us: [u8; 26] = std::array::from_fn(|i| b'A' + i as u8);
+        default_bindings(&file, &us).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), MNK_BINDINGS);
+        // A layout with another letter where the US one has W: the shipped file is written again.
+        let mut other = us;
+        other[usize::from(b'W' - b'A')] = b'Z';
+        default_bindings(&file, &other).unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.lines().any(|l| l == "MoveUp = Z") && written.lines().any(|l| l == "RT = Mouse1"));
         for own in ["Y = E\nSensitivity = 0.3\n", ""] {
             std::fs::write(&file, own).unwrap();
-            default_bindings(&file).expect("a file already there is not an error");
+            default_bindings(&file, &other).expect("a file already there is not an error");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
         }
         // no folder to write in: an error, and nothing made
         let nowhere = home.join("gone").join("bindings.ini");
-        assert!(default_bindings(&nowhere).is_err());
+        assert!(default_bindings(&nowhere, &us).is_err());
         assert!(!nowhere.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
