@@ -517,7 +517,23 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("DARNER_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_set(value.as_deref(), rdna::EXACT_ALL, rdna::ALL)
+    })
+}
+
+/// On other hosts: which of [`rdna`]'s simpler forms are used anyway
+/// (`DARNER_FLOAT_FAST`, a set of its bits; none when unset). [`rdna::LEGACY`],
+/// [`rdna::MAX_MIN`] and [`rdna::MED3`] (of a value between two constants) give the
+/// same numbers on any host but for the sign of a zero: a plain product only where
+/// the analysis finds both factors finite, one comparison where it does not; a
+/// maximum or minimum of zeros of both signs gives either; the host's maximum of a
+/// NaN and the lower constant is that constant, as the hardware's median.
+/// [`rdna::FRACT`] differs (some hosts give 1.0 for a tiny negative value).
+pub fn float_fast() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("DARNER_FLOAT_FAST").ok();
+        parse_set(value.as_deref(), 0, rdna::ALL)
     })
 }
 
@@ -535,7 +551,13 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
-    pub const ALL: u32 = 15;
+    /// Experiment (`DARNER_FLOAT_FAST` only, not exact): `v_mul_legacy_f32` and the like as a
+    /// plain product. 0 times an infinity or no number gives no number instead of 0 (the
+    /// console's `pow` of 0 to the 0th, for one).
+    pub const LEGACY_PLAIN: u32 = 16;
+    /// The forms that give the console's numbers (but for a zero's sign): AMD's default.
+    pub const EXACT_ALL: u32 = 15;
+    pub const ALL: u32 = 31;
 }
 
 /// Loop limits of single programs (`DARNER_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any

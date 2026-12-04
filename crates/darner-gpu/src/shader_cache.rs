@@ -1081,6 +1081,8 @@ mod tests {
             "DARNER_BVH_NO_HIT",
             "DARNER_BVH_BUILDER",
             "DARNER_RDNA_FLOAT",
+            // victory-3060: keyed through host_rdna too.
+            "DARNER_FLOAT_FAST",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
