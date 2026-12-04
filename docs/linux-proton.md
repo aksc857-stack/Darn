@@ -216,6 +216,116 @@ So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
 generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
 under Proton was not found.
 
+## Changes to Wine
+
+Wine itself had to change in three places for Darner, checked on an RTX 4080 with
+Proton-CachyOS (nightly `cachyos-11.0-20261201`, wine-cachyos `27c65a79`) on
+2026-12-04. Each patch below is against `dlls/ntdll/unix/virtual.c` and applies
+to that Wine and to Proton Experimental's (`ValveSoftware/wine`
+`experimental_11.0` at `4c5e47d`, 2026-11-23). To use one, build Wine at the
+commit your Proton was made from, with the patch applied, and replace the
+Proton's `files/lib/wine/x86_64-unix/ntdll.so` with the one you built. Keep the
+old file, and keep a copy of the Proton you play with.
+
+| Change | Needed for | Fixed in |
+|---|---|---|
+| Section views replace a placeholder in one step | writes of the title that are lost under load | not fixed: Wine `master` at `4e9b98f1` (2026-12-03), Proton Experimental and Proton-CachyOS still have it |
+| `NtQueryVirtualMemory` answers `MemoryRegionInformationEx` | telling placeholders apart; Darner works without it | not fixed anywhere |
+| The Wine server keeps memory views in a tree | the frame rate (see [below](#wine-server-memory-views-in-a-tree)) | Wine 11.23 (`3217449b`, 2026-11-25); Proton-CachyOS from nightly `cachyos-11.0-20261201`; not in Proton Experimental at `4c5e47d` or Proton-CachyOS 11.0-20261015 |
+
+### Section views over a placeholder
+
+To take one page out of a view, Darner unmaps the whole view and maps the rest
+again over the placeholder it leaves (`xmem.rs`, `unmap`). On Windows that swap
+happens in one step. Wine's `map_view` first makes the placeholder's anonymous
+pages readable and writable (`set_vprot`), and only then maps the section's file
+over them with `mmap`. A thread that touches the page in between reads zeros, or
+writes into a page that the `mmap` then throws away. In the game, that is a
+write of the title's that would be lost.
+
+`xmem::tests::a_title_thread_goes_on_using_the_rest_of_a_view` shows it. It
+passes alone and fails when the machine is busy: in every iteration of
+`cargo nextest run -p darner-hle -p darner-loader --stress-count 5`. A test of
+plain Win32 calls, with nothing of Darner's in it, lost writes the same way:
+4 times in 3 iterations of that load, and in 2 to 6 of 20 runs with 24
+processes spinning beside it. With the patch, both lost none under the same
+loads. Mapping the view with `PAGE_NOACCESS` and making it writable afterwards
+does not work around it, because Wine keeps the protection a view was mapped
+with as its ceiling and refuses the `VirtualProtect`.
+
+With the patch, a section's placeholder only has its protection noted, and the
+`mmap` replaces the page in one step. Placeholders that `VirtualAlloc2` fills
+are made accessible as before.
+
+```diff
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2503,7 +2503,11 @@
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
+         view->protect = vprot | VPROT_PLACEHOLDER;
+-        set_vprot( view, base, size, vprot );
++        /* A section's pages come from the file mapped over the placeholder next, in one
++         * mmap: making the placeholder accessible first would let other threads read and
++         * write anonymous pages that the mapping then throws away. */
++        if (vprot & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) set_page_vprot( base, size, vprot );
++        else set_vprot( view, base, size, vprot );
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+```
+
+### Placeholders in `NtQueryVirtualMemory`
+
+Darner asks `NtQueryVirtualMemory` with `MemoryRegionInformationEx` (class 7)
+whether a block is a reserved placeholder (`watch.rs`). Wine does not know the
+class and answers `STATUS_INVALID_INFO_CLASS`. Darner then counts only the
+placeholders the runtime made itself, and logs `the host does not tell
+placeholders (MemoryRegionInformationEx)` once. Before that fallback existed,
+the same question went to the host for every block: `watch.rs` notes 16,000 a frame under
+the guards' lock. The patch makes Wine answer class 7 like class 3 (`MemoryRegionInformation`)
+and set the placeholder bit (`0x100`) in `RegionType` for a free placeholder.
+It is not needed to play.
+
+```diff
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3efac71..aea84b3 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6119,8 +6119,10 @@ static unsigned int get_basic_memory_info( HANDLE process, LPCVOID addr,
+     return STATUS_SUCCESS;
+ }
+ 
++#define MEM_REGION_PLACEHOLDER 0x100
++
+ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY_REGION_INFORMATION *info,
+-                                            SIZE_T len, SIZE_T *res_len )
++                                            SIZE_T len, SIZE_T *res_len, MEMORY_INFORMATION_CLASS info_class )
+ {
+     char *base, *region_start, *region_end;
+     struct file_view *view;
+@@ -6148,7 +6150,8 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
+     {
+         info->AllocationBase = view->base;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+-        info->RegionType = 0; /* FIXME */
++        info->RegionType = info_class == MemoryRegionInformationEx && (view->protect & VPROT_FREE_PLACEHOLDER)
++                           ? MEM_REGION_PLACEHOLDER : 0;
+         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
+             info->RegionSize = view->size;
+         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
+@@ -6581,7 +6584,8 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+             return get_memory_section_name( process, addr, buffer, len, res_len );
+ 
+         case MemoryRegionInformation:
+-            return get_memory_region_info( process, addr, buffer, len, res_len );
++        case MemoryRegionInformationEx:
++            return get_memory_region_info( process, addr, buffer, len, res_len, info_class );
+ 
+         case MemoryImageInformation:
+             return get_memory_image_info( process, addr, buffer, len, res_len );
+```
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and
@@ -319,7 +429,9 @@ in the cache folder. `--set DARNER_MIRRORS_TMPFS=0` keeps them there always.
 
 The stock Wine server finds a memory view by walking a list of all of the
 process's views, on every map and unmap (Wine bug 60868, fixed upstream in
-`3217449b1f`, not in Proton Experimental 11.0-20261112). The title keeps
+`3217449b1f`, which is in Wine 11.23 and in Proton-CachyOS from nightly
+`cachyos-11.0-20261201`. It is not in Proton Experimental 11.0-20261112, nor in its
+Wine at `4c5e47d` of 2026-11-23). The title keeps
 tens of thousands. A server built from Proton's own Wine commit with
 BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
@@ -353,8 +465,9 @@ ENABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_ENABLE=VK_LAYER_FROG_gamescope_wsi_x86_6
 
 After the first start of a new build the layer restarts the game once. The
 restart is a PowerShell command (`Start-Sleep 3; & darner.exe play ...`); here
-it never started the game again (Wine's `powershell.exe` is likely the reason,
-not checked), so to the player the game just ended. `--set
+it never started the game again, so to the player the game just ended. Wine's
+`powershell.exe` is a stub (`programs/powershell/main.c`): it logs its arguments
+and exits without running the command. `--set
 DARNER_WARMUP_RESTART=0` starts it without the restart; the frame rate after
 that was the same as after one.
 
