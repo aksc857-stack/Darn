@@ -81,12 +81,18 @@ This fork is built and tested on NVIDIA cards only. On AMD and Intel GPUs it
 may crash where an NVIDIA card doesn't, often inside the GPU driver. Reports
 with logs are still welcome.
 
-### The game closes after about 20 seconds on the first start
+### The first start of a new version takes a long time
 
-That is on purpose. The first start of each new version runs the game for
-about 20 seconds to warm up, says so at the top of the picture, and restarts
-it. If it closes and doesn't come back, start `darner.exe` again by hand: the
-second start goes straight in.
+That is on purpose. The first start of each new version builds every shader
+before the game's first frame, and a window shows the progress. It takes a
+while, and it doesn't happen again for that version. **Play now** in that
+window starts the game at once and keeps what was built; the rest is then
+built as the game needs it, which stutters, and the next start offers the
+preload again.
+
+Older releases ran the game for a short time and restarted it instead. That
+way is still there (`--set DARNER_WARMUP_RESTART=10`). If the game closes
+that way and doesn't come back, start `darner.exe` again by hand.
 
 ### Microsoft Defender reports `darner.exe` as a trojan
 
@@ -110,9 +116,14 @@ mouse after that.
 
 ### The controller doesn't work
 
-The game reads Xbox-style (XInput) controllers. A PlayStation or other
-controller needs Steam Input or DS4Windows to show up as one. If an Xbox
-controller doesn't work, open an issue with the play log.
+The game reads Xbox (XInput) controllers, PlayStation 4 and 5 controllers,
+and generic USB and Bluetooth controllers directly, so these need no Steam
+Input or DS4Windows. While an Xbox-style controller is connected, it is read
+instead of the others. To use a DualSense even then, press **F1** and set
+**CONTROLS** to **DUALSENSE (NATIVE)**, then save and restart. A controller
+that still isn't read can go through Steam Input ("Starting it through
+Steam" in the [README](../README.md)). If that doesn't help, open an issue
+with the play log.
 
 ### Stuck at the account picker
 
@@ -158,7 +169,10 @@ still there with DLSS off (F1 menu).
 The 1440p setting patches the game for a 1440p output. It only works with the
 unmodified retail `game_scarlett_master.exe`. Copying a file
 doesn't change it, but a modified exe does not match. Use the original exe
-from your own copy of the game.
+from your own copy of the game. A modified copy is refused with a message;
+`DARNER_ALLOW_MODDED=1` (see
+[Every DARNER_ setting](../README.md#every-darner_-setting)) lets the patch
+be applied to it anyway.
 
 ### Black areas, freezes or low-resolution textures on an 8 GB card
 
@@ -207,6 +221,7 @@ you have, move that folder's contents there first.
 
 ## Not supported
 
-- **Linux** (Wine or Proton): not supported, and not planned for this fork
-  right now.
+- **Linux** (Wine or Proton): experimental. Windows is what the project is
+  written for; [linux-proton.md](linux-proton.md) has what was run and what
+  is known.
 - **GTX 10 and 16 series cards**: see above.
