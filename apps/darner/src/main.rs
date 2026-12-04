@@ -710,7 +710,12 @@ fn main() -> Result<()> {
                 // F1's PRELOAD SHADERS records a completed preload too: the next start does not ask again.
                 play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()));
             }
-            darner_core::logging::init("info");
+            let default_log = if cfg!(feature = "diagnostics") {
+                "info"
+            } else {
+                "info,darner_gpu::host::frame_detail=warn"
+            };
+            darner_core::logging::init(default_log);
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.

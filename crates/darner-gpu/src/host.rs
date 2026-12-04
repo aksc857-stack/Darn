@@ -8812,6 +8812,7 @@ fn late_line(frames: f64) {
     let s: Vec<f64> =
         LATE_STATS.iter().zip(&LATE_STATS_TAKEN).map(|(s, t)| take(s, t) as f64 / frames).collect();
     tracing::info!(
+        target: "darner_gpu::host::frame_detail",
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}), the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
@@ -8854,6 +8855,7 @@ fn late_line(frames: f64) {
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         tracing::info!(
+            target: "darner_gpu::host::frame_detail",
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              the card had run them {:.1}, a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}, \
@@ -8874,6 +8876,7 @@ fn late_line(frames: f64) {
         let reads: Vec<f64> = READ_WAITED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         let named: f64 = reads.iter().sum();
         tracing::info!(
+            target: "darner_gpu::host::frame_detail",
             "of the title memory read wait, per frame, by what was read: {} ({} in all, against {:.1} ms for why read)",
             READ_KINDS
                 .iter()
@@ -8888,6 +8891,7 @@ fn late_line(frames: f64) {
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
+            target: "darner_gpu::host::frame_detail",
             "the relay per frame (DARNER_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
@@ -8947,6 +8951,7 @@ fn late_line(frames: f64) {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let constants = place::CONSTANTS.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
+            target: "darner_gpu::host::frame_detail",
             "title buffer copies at their place in the lists, per frame (DARNER_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out \
              of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} constants read in place; {:.2} fills \
              that took a copy's bytes (DARNER_FORWARD_PLACED={})",
@@ -17560,6 +17565,7 @@ fn scoped_line(frames: f64) {
         return;
     }
     tracing::info!(
+        target: "darner_gpu::host::frame_detail",
         "title writes among the steps per frame (DARNER_SCOPED_WRITES is on): {:.1}; before them {:.1} pending refreshes done \
          as they read what is written, {:.1} left for a later flush; past them {:.1} copies refreshed ahead stood ({:.1} \
          forgotten), {:.1} textures checked stood ({:.1} forgotten), {:.1} textures due left for a later flush",
@@ -19505,6 +19511,7 @@ impl Meter {
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + wc_left + gpu_ro_left > 0.0 {
                 tracing::info!(
+                    target: "darner_gpu::host::frame_detail",
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (DARNER_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (DARNER_WC_NO_BACK); \
@@ -19538,6 +19545,7 @@ impl Meter {
                 .collect();
             if cpu_bytes + card_bytes > 0.0 {
                 tracing::info!(
+                    target: "darner_gpu::host::frame_detail",
                     "texture detiling per frame: on the PC {:.2} ms for {:.1} MB ({cpu_textures:.1} textures); on the card \
                      (DARNER_GPU_DETILE={}) {card_textures:.1} textures in {card_dispatches:.0} dispatches, the PC copying \
                      {:.1} MB as laid out in {:.2} ms, {card_made:.1} stagings made for the card, {card_refused:.1} refused; \
