@@ -643,6 +643,13 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
+#[cfg(windows)]
+pub(crate) fn is_rt_resolve(this: This) -> bool {
+    shaders_any(this, |s| {
+        s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve")
+    })
+}
+
 /// A frame reached our window (`DARNER_HELD_FRAME_MS`).
 #[cfg(windows)]
 pub(crate) fn presented() {
