@@ -517,7 +517,7 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("DARNER_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::EXACT_ALL, rdna::ALL)
+        parse_set(value.as_deref(), rdna::EXACT_ALL, rdna::EXACT_ALL)
     })
 }
 
