@@ -220,7 +220,7 @@ mod rt_resolve_cull {
                 self.harvests += 1;
                 self.probed_total += count as u64;
                 self.nonzero_total += nonzero;
-                if self.harvests == 1 || self.harvests % 300 == 0 {
+                if self.harvests == 1 || self.harvests.is_multiple_of(300) {
                     let live_active = self.active.as_ref().map_or(0, |m| {
                         m.values()
                             .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
@@ -314,11 +314,15 @@ mod rt_resolve_cull {
         } else {
             None
         };
-        let allow = st
-            .active
-            .as_ref()
-            .and_then(|m| m.get(&pipeline))
-            .is_some_and(|&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES));
+        // When the readback ring is full (`probe.is_none()`), allow rather than
+        // cull so a bucket that turns non-zero during a ring-full frame is never
+        // left culled while unprobed.
+        let allow = probe.is_none()
+            || st
+                .active
+                .as_ref()
+                .and_then(|m| m.get(&pipeline))
+                .is_some_and(|&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES));
         if !allow {
             st.culled_total += 1;
         }

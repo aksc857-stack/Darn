@@ -1110,10 +1110,11 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    // With zero-group culling active (`DARNER_RT_RESOLVE_CULL`, on by default),
+    // With zero-group culling active (`DARNER_RT_RESOLVE_CULL=1`, opt-in),
     // most of the ~220–1,000 `CS_RaytracingResolve` permutations have zero ray
     // hits in any given scene. Avoid pre-loading all of them at boot; active
-    // ones load from the mapped `ID3D12PipelineLibrary` (~4–5 ms) on first hit.
+    // ones load from the mapped `ID3D12PipelineLibrary` (~4–5 ms) on first hit
+    // (moving those builds into play).
     if crate::draw::rt_resolve_cull_on() && named(&p.shaders, b"CS_RaytracingResolve") {
         return;
     }
