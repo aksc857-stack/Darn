@@ -3775,7 +3775,7 @@ impl Menu {
         let restart = self.set_values(done.written.iter().map(|(k, v)| (*k, *v)));
         self.preset_pick = None;
         self.refresh_auto_status(path);
-        self.note = if self.launcher.is_some() { "SAVED. PLAY STARTS WITH IT" } else if restart { "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW" } else { "SAVED. ON NOW" }.to_owned();
+        self.note = if self.launcher.is_some() { "menu.notice.saved_play_starts_with_it" } else if restart { "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW" } else { "SAVED. ON NOW" }.to_owned();
         self.auto.done = Some(list);
     }
 

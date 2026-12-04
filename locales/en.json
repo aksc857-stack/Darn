@@ -369,6 +369,7 @@
     "menu.notice.save_folders_unknown": "SAVE FOLDERS NOT KNOWN IN THIS START",
     "menu.notice.saved_for_darner_start": "SAVED. APPLIES WHEN DARNER.EXE STARTS THE GAME",
     "menu.notice.saved_for_next_start": "SAVED. APPLIES AT THE NEXT START",
+    "menu.notice.saved_play_starts_with_it": "SAVED. PLAY STARTS WITH IT",
     "menu.notice.saved_live": "SAVED. ON NOW",
     "menu.notice.series_s_4k": "UNDER 10 GB OF VIDEO MEMORY 4K MAY STRUGGLE OR CRASH",
     "menu.notice.settings_folder_unknown": "NO FOLDER FOR THE SETTINGS FILE",
