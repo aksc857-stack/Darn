@@ -8140,6 +8140,10 @@ impl<'a> Lower<'a> {
     }
 
     fn view_dwords(&mut self, h: V, addr: V, count: u32, bounds: Option<(V, V)>) -> Vec<V> {
+        self.view_dwords_as(h, addr, count, bounds, false)
+    }
+
+    fn view_dwords_as(&mut self, h: V, addr: V, count: u32, bounds: Option<(V, V)>, pure: bool) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
@@ -8155,6 +8159,9 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, a, u, mask, al],
             );
+            if pure && let V::Inst(id) = r {
+                self.s.m.pure_reads.insert(id);
+            }
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
                 out.push(self.as_int(x));
@@ -8356,7 +8363,7 @@ impl<'a> Lower<'a> {
         }
         if let Some(h) = self.constants_raw(site, src)? {
             let bounds = self.view_bounds(h, src);
-            for (k, x) in self.view_dwords(h, addr, count, bounds).into_iter().enumerate() {
+            for (k, x) in self.view_dwords_as(h, addr, count, bounds, true).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());

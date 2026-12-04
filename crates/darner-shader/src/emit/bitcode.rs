@@ -231,6 +231,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// `rawBufferLoad` instructions that read immutable constant buffers:
+    /// treated as `Effect::Pure` by the optimiser so constant loads CSE across
+    /// UAV stores and loops just like `cbufferLoadLegacy`.
+    pub(crate) pure_reads: std::collections::HashSet<u32>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
 }

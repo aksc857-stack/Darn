@@ -1432,6 +1432,141 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Pack/unpack peepholes for 16-bit half-word pairs packed in i32:
+                        // 1) `Trunc(Or(lo, Shl(hi, 16)), i16)` -> `Trunc(lo, i16)`
+                        // 2) `Trunc(LShr(Or(lo16, Shl(ZExt(hi: i16), 16)), 16), i16)` -> `hi`
+                        if op == Cast::Trunc
+                            && to == 16
+                            && let V::Inst(xi) = x
+                        {
+                            match self.insts[xi as usize].op {
+                                Op::Bin(Bin::Or, a, b) => {
+                                    let is_hi_shift = |v: V| {
+                                        matches!(v, V::Inst(s) if matches!(self.insts[s as usize].op, Op::Bin(Bin::Shl, _, sh) if self.int_k(sh).is_some_and(|k| k.1 >= 16)))
+                                    };
+                                    if is_hi_shift(b) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    if is_hi_shift(a) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, b);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                }
+                                Op::Bin(Bin::LShr, src, sh) if self.int_k(sh).is_some_and(|k| k.1 == 16) => {
+                                    if let V::Inst(oi) = src
+                                        && let Op::Bin(Bin::Or, a, b) = self.insts[oi as usize].op
+                                    {
+                                        let is_lo16 = |v: V| {
+                                            if let Some((_, k)) = self.int_k(v) {
+                                                return (k >> 16) == 0;
+                                            }
+                                            let V::Inst(vi) = v else { return false };
+                                            match self.insts[vi as usize].op {
+                                                Op::Cast(Cast::ZExt, inner) => {
+                                                    self.int_bits(self.type_of(inner)).is_some_and(|b| b <= 16)
+                                                }
+                                                Op::Bin(Bin::And, x, y) => self
+                                                    .int_k(x)
+                                                    .or_else(|| self.int_k(y))
+                                                    .is_some_and(|k| (k.1 >> 16) == 0),
+                                                _ => false,
+                                            }
+                                        };
+                                        let shl16_of_i16 = |v: V| -> Option<V> {
+                                            let V::Inst(si) = v else { return None };
+                                            let Op::Bin(Bin::Shl, val, s) = self.insts[si as usize].op else {
+                                                return None;
+                                            };
+                                            if !self.int_k(s).is_some_and(|k| k.1 == 16) {
+                                                return None;
+                                            }
+                                            let V::Inst(zi) = val else { return None };
+                                            if let Op::Cast(Cast::ZExt | Cast::SExt, inner) = self.insts[zi as usize].op
+                                                && self.type_of(inner) == ty
+                                            {
+                                                return Some(inner);
+                                            }
+                                            None
+                                        };
+                                        if is_lo16(a)
+                                            && let Some(hi) = shl16_of_i16(b)
+                                        {
+                                            return Some(hi);
+                                        }
+                                        if is_lo16(b)
+                                            && let Some(hi) = shl16_of_i16(a)
+                                        {
+                                            return Some(hi);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Op::Call(_, ref args) if !args.is_empty() => {
+                let code = self.int_k(args[0])?.1;
+                match (code, &args[1..]) {
+                    // `Saturate(Saturate(x)) -> Saturate(x)` (op 7).
+                    (7, &[x]) => {
+                        if let V::Inst(xi) = x
+                            && let Op::Call(_, ref inner) = self.insts[xi as usize].op
+                            && inner.first().and_then(|v| self.int_k(*v)).is_some_and(|k| k.1 == 7)
+                        {
+                            return Some(x);
+                        }
+                        None
+                    }
+                    // `FAbs(FAbs(x)) -> FAbs(x)`, `FAbs(Saturate(x)) -> Saturate(x)` (op 6).
+                    (6, &[x]) => {
+                        if let V::Inst(xi) = x
+                            && let Op::Call(_, ref inner) = self.insts[xi as usize].op
+                            && inner.first().and_then(|v| self.int_k(*v)).is_some_and(|k| matches!(k.1, 6 | 7))
+                        {
+                            return Some(x);
+                        }
+                        None
+                    }
+                    // `UMin(k1, k2) -> min(k1, k2)` & `UMin(UMin(x, k1), k2) -> UMin(x, min(k1, k2))` (op 40).
+                    (40, &[a, b]) => {
+                        if let (Some((bits, x)), Some((_, y))) = (self.int_k(a), self.int_k(b)) {
+                            return Some(self.k(ty, bits, x.min(y)));
+                        }
+                        if a == b {
+                            return Some(a);
+                        }
+                        let (non_k, bits, k2) = match (self.int_k(a), self.int_k(b)) {
+                            (None, Some((bits, k))) => (a, bits, k),
+                            (Some((bits, k)), None) => (b, bits, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(ui) = non_k
+                            && let Op::Call(_, ref inner) = self.insts[ui as usize].op
+                            && inner.len() == 3
+                            && inner.first().and_then(|v| self.int_k(*v)).is_some_and(|k| k.1 == 40)
+                        {
+                            let (ia, ib) = (inner[1], inner[2]);
+                            let inner_k = match (self.int_k(ia), self.int_k(ib)) {
+                                (None, Some((_, k1))) => Some((ia, k1)),
+                                (Some((_, k1)), None) => Some((ib, k1)),
+                                _ => None,
+                            };
+                            if let Some((base, k1)) = inner_k {
+                                let kmin = self.k(ty, bits, k1.min(k2));
+                                if let Op::Call(_, ref mut cur_args) = self.insts[i as usize].op {
+                                    cur_args[1] = base;
+                                    cur_args[2] = kmin;
+                                    *changed = true;
+                                }
+                            }
+                        }
                         None
                     }
                     _ => None,
@@ -1663,7 +1798,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_reads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
