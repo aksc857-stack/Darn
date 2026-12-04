@@ -19,13 +19,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-/// Whether the window's Quit button does anything: off unless `DARNER_PRELOAD_QUIT_BUTTON` is set to
-/// something other than `0` (no rebuild; read at the start). Off, clicking it is ignored and it has no hover
-/// highlight. Closing the window (X, Alt+F4) quits whatever this is, and gives `Outcome::Quit` as before.
-pub(crate) fn quit_button_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_PRELOAD_QUIT_BUTTON").is_some_and(|v| v != "0"))
-}
+/// Whether the window's Quit button does anything. Off for now: clicking it is ignored (and it has no hover
+/// highlight). Closing the window (X, Alt+F4) still quits, whatever this is, and gives `Outcome::Quit` as before.
+/// Set to `true` to bring the button back.
+pub(crate) const QUIT_BUTTON_ENABLED: bool = false;
 
 /// How the preload ended.
 pub(crate) enum Outcome {
@@ -213,7 +210,7 @@ pub(crate) fn run(program: &Path, folder: &Path, switches: &[String]) -> Outcome
 }
 
 mod window {
-    use super::{CHOICE, ENDED, HOVER, Ordering, lines, progress, quit_button_enabled};
+    use super::{CHOICE, ENDED, HOVER, Ordering, QUIT_BUTTON_ENABLED, lines, progress};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -382,7 +379,7 @@ mod window {
                 WM_MOUSEMOVE => {
                     let (x, y) = point();
                     let mut over = button_at(x, y);
-                    if over == 2 && !quit_button_enabled() {
+                    if over == 2 && !QUIT_BUTTON_ENABLED {
                         over = 0; // The Quit button is off: no hover highlight on it either.
                     }
                     if HOVER.swap(over, Ordering::Relaxed) != over {
@@ -393,7 +390,7 @@ mod window {
                 WM_LBUTTONUP => {
                     let (x, y) = point();
                     let pressed = button_at(x, y);
-                    if pressed != 0 && (pressed != 2 || quit_button_enabled()) {
+                    if pressed != 0 && (pressed != 2 || QUIT_BUTTON_ENABLED) {
                         CHOICE.store(pressed, Ordering::Relaxed);
                         DestroyWindow(hwnd);
                     }
