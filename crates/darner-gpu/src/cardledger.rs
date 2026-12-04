@@ -934,10 +934,27 @@ mod object {
     /// a resource of its description takes, until it goes.
     #[track_caller]
     pub(crate) fn made(device: &ID3D12Device, resource: &ID3D12Resource, kind: Kind) {
+        made_inner(device, resource, kind, false, std::panic::Location::caller());
+    }
+
+    /// Like [`made`], for a buffer known to lie in CPU-mapped card memory via
+    /// a driver-private heap (NVAPI CVV), whose `GetHeapProperties` reports
+    /// `CUSTOM` + `L0` and would otherwise be forced into [`Kind::Shared`].
+    #[track_caller]
+    pub(crate) fn made_mapped(device: &ID3D12Device, resource: &ID3D12Resource, kind: Kind) {
+        made_inner(device, resource, kind, true, std::panic::Location::caller());
+    }
+
+    fn made_inner(
+        device: &ID3D12Device,
+        resource: &ID3D12Resource,
+        kind: Kind,
+        force_mapped: bool,
+        at: &'static std::panic::Location<'static>,
+    ) {
         if !super::counting() {
             return;
         }
-        let at = std::panic::Location::caller();
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: plain queries of a live resource and the device; the out
         // pointer is ours.
@@ -955,12 +972,17 @@ mod object {
             (heap, bytes, if buffer { width } else { bytes }, shape_of(&desc))
         };
         let Ok(object) = resource.cast::<ID3D12Object>() else { return };
-        let counted = kind_in(&heap, kind);
+        let counted = if force_mapped {
+            if mapped(kind) { kind } else { Kind::OtherMapped }
+        } else {
+            kind_in(&heap, kind)
+        };
+        let origin = if force_mapped { Origin::Other } else { origin_of(&heap, false) };
         hang(
             &object,
             counted,
             (bytes, asked),
-            origin_of(&heap, false),
+            origin,
             first_use(counted, kind),
             resource.as_raw() as usize,
             shape,
@@ -1157,7 +1179,7 @@ mod object {
 }
 
 #[cfg(windows)]
-pub(crate) use object::{asked, descriptors, heap, made, retag, shared_use, swap_chain};
+pub(crate) use object::{asked, descriptors, heap, made, made_mapped, retag, shared_use, swap_chain};
 
 /// Of kind `kind`, `plus` bytes more and `minus` fewer are asked for while
 /// what the card takes stays: a slot of `crate::pack` cut from, or given

@@ -38,6 +38,15 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+/// How CPU-mapped card memory is backed on this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MappedCardKind {
+    /// D3D12 `D3D12_HEAP_TYPE_GPU_UPLOAD` (Resizable BAR on supported drivers).
+    GpuUpload,
+    /// NVAPI CPU-visible VRAM (`NvAPI_D3D12_CreateHeap2` + `CreatePlacedResource`).
+    CpuVisibleVidmem,
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -21515,11 +21524,13 @@ impl Host {
         }
     }
 
-    /// Whether buffers can lie in the card's memory and be mapped by the CPU
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
-    pub(crate) fn mapped_card_memory(&self) -> bool {
-        static THERE: OnceLock<bool> = OnceLock::new();
+    /// How buffers can lie in the card's memory and be mapped by the CPU:
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (Ampere+ / RDNA1+ / Arc with Resizable BAR),
+    /// or opt-in NVAPI CPU-visible vidmem (`DARNER_CVV=1`, off by default) on
+    /// NVIDIA cards whose BAR1 exceeds 256 MiB when the driver does not
+    /// advertise GPU upload heaps (Turing); logged once.
+    pub(crate) fn mapped_card_kind(&self) -> Option<MappedCardKind> {
+        static THERE: OnceLock<Option<MappedCardKind>> = OnceLock::new();
         *THERE.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
@@ -21532,9 +21543,33 @@ impl Host {
                     )
                     .is_ok()
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
-            if !supported {
+            let kind = if ok && options.GPUUploadHeapSupported.as_bool() {
+                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                Some(MappedCardKind::GpuUpload)
+            } else if self.discrete_nvidia()
+                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
+            {
+                if crate::nvapi::has_expanded_bar(total) {
+                    tracing::info!(
+                        supported = true,
+                        way = "NVAPI CVV",
+                        cvv_mib = total >> 20,
+                        "card memory the CPU maps"
+                    );
+                    Some(MappedCardKind::CpuVisibleVidmem)
+                } else {
+                    tracing::info!(
+                        supported = false,
+                        cvv_mib = total >> 20,
+                        "card memory the CPU maps (NVAPI CVV is not larger than the stock 256 MiB BAR1 window)"
+                    );
+                    None
+                }
+            } else {
+                tracing::info!(supported = false, "card memory the CPU maps");
+                None
+            };
+            if kind.is_none() {
                 // A quarter of players' logs (72 of 266 on 2026-12-03); the title's graphics
                 // heap then has no twin on the card and the card copies take slower ways.
                 // GPU upload heaps need Windows 11 24H2 (build 26100) as well as Resizable BAR:
@@ -21560,23 +21595,23 @@ impl Host {
                     crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed,", "and the card is lost (device removed) far less often", ""]);
                 }
             }
-            supported
+            kind
         })
+    }
+
+    /// Whether buffers can lie in the card's memory and be mapped by the CPU
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD` or NVAPI CPU-visible vidmem); logged once.
+    pub(crate) fn mapped_card_memory(&self) -> bool {
+        self.mapped_card_kind().is_some()
     }
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.mapped_card_memory() {
-            return None;
-        }
+        let kind = self.mapped_card_kind()?;
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-            ..Default::default()
-        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -21595,32 +21630,63 @@ impl Host {
             },
             ..Default::default()
         };
+        // Keep `placed_heap` declared before `buffer` so on any error path `buffer` drops first.
+        let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, size as usize, || unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    buffer_not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+            let created = match kind {
+                MappedCardKind::GpuUpload => {
+                    let heap = D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    };
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        buffer_not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                MappedCardKind::CpuVisibleVidmem => {
+                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size)?;
+                    let r = self.device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer);
+                    placed_heap = Some(heap);
+                    r
+                }
+            };
+            created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                if let Some(heap) = &placed_heap {
+                    // Keep the NVAPI CVV heap alive at least as long as its placed buffer.
+                    // The heap is created resident (no `CREATE_NOT_RESIDENT`), so `buffer_resident` is not called.
+                    const CVV_HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
+                    b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
+                    hot(&self.device, heap);
+                } else {
                     buffer_resident(&self.device, b)?;
                     hot(&self.device, b);
-                    buffer_mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+                }
+                buffer_mapped(&self.device)?;
+                b.Map(0, None, Some(&mut data))
+            })
         });
         match made {
             Ok(()) => {
                 let buffer = buffer?;
-                crate::residency::placed(&buffer, size);
-                crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
+                match kind {
+                    MappedCardKind::GpuUpload => {
+                        crate::residency::placed(&buffer, size);
+                        crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
+                    }
+                    MappedCardKind::CpuVisibleVidmem => {
+                        crate::residency::placed_as(crate::residency::HeapClass::MappedVram, size);
+                        crate::cardledger::made_mapped(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
+                    }
+                }
                 Some((buffer, data.cast()))
             }
             Err(e) => {

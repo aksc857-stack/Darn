@@ -1036,7 +1036,9 @@ pub(crate) fn alias_share() -> bool {
                         "DARNER_ALIAS_SHARE stays off on this Windows build (#226: its Direct3D 12 removes the device at the first shared texture); DARNER_ALIAS_SHARE=force turns it on"
                     );
                 }
-                let unmapped = !on_wine() && !held && crate::host::host().is_some_and(|h| !h.mapped_card_memory());
+                let unmapped = !on_wine()
+                    && !held
+                    && crate::host::host().is_some_and(|h| h.mapped_card_kind() != Some(crate::host::MappedCardKind::GpuUpload));
                 if unmapped {
                     tracing::info!(
                         "DARNER_ALIAS_SHARE stays off: the CPU cannot map the card's memory (no GPU upload heaps), where it removed the device at start in players' runs; DARNER_ALIAS_SHARE=force turns it on"

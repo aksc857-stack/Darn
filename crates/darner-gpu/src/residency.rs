@@ -531,7 +531,14 @@ pub(crate) fn class_of(resource: &ID3D12Resource) -> HeapClass {
 
 /// A host buffer was created: count it by the class the API reports.
 pub(crate) fn placed(resource: &ID3D12Resource, bytes: u64) {
-    let [count, total] = &MADE_BY_CLASS[class_of(resource).index()];
+    placed_as(class_of(resource), bytes);
+}
+
+/// Count a host buffer under an explicit [`HeapClass`] (used when a driver-private
+/// path such as NVAPI CVV reports `CUSTOM` via `GetHeapProperties` even though the
+/// buffer is backed by CPU-mapped VRAM).
+pub(crate) fn placed_as(class: HeapClass, bytes: u64) {
+    let [count, total] = &MADE_BY_CLASS[class.index()];
     count.fetch_add(1, Ordering::Relaxed);
     total.fetch_add(bytes, Ordering::Relaxed);
 }

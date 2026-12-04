@@ -20,7 +20,11 @@ copy machinery moves bytes between them:
 - `D3D12_HEAP_TYPE_DEFAULT`: device-local memory (`Host::uav_buffer`);
 - `UPLOAD` / `READBACK`: the CPU-visible staging kinds (`Host::upload_buffer`,
   `Host::read_back_buffer`);
-- `GPU_UPLOAD` (resizable BAR): VRAM the CPU maps (`Host::mapped_card_buffer`).
+- `GPU_UPLOAD` (resizable BAR): VRAM the CPU maps (`Host::mapped_card_buffer`). On NVIDIA cards
+  whose driver does not advertise `GPU_UPLOAD` heaps but exposes more than 256 MiB of NVAPI
+  CPU-visible vidmem (such as Turing with an expanded BAR1), opt-in `DARNER_CVV=1` (off by
+  default; no change when unset) falls back to NVAPI CVV heaps (`NvAPI_D3D12_CreateHeap2`) in
+  `Host::mapped_card_buffer` and `heap_twin`.
 
 "The console's memory" is not one of these. The layer reproduces it: `xmem` makes pagefile-backed
 sections for the title's physical pages, maps views of them at the title's addresses through

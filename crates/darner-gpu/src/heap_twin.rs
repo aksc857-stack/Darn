@@ -176,24 +176,30 @@ pub(crate) fn heap_private(at: usize, len: usize) {
 
 fn make(start: usize, end: usize) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if !host.mapped_card_memory() {
-        return Err("the driver has no GPU upload heaps".into());
-    }
+    let Some(kind) = host.mapped_card_kind() else {
+        return Err("the driver has no GPU upload heaps and no CPU-visible vidmem".into());
+    };
     if !crate::watch::can_track(start, end, false) {
         return Err("the kernel does not watch its writes".into());
     }
     let len = end - start;
     // (A heap's memory starts zeroed, as the title's fresh memory is.)
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: len as u64,
-        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    let heap = match kind {
+        crate::host::MappedCardKind::GpuUpload => {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: len as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no GPU upload heap of {} MB: {e}", len >> 20))?;
+            heap.ok_or("no heap")?
+        }
+        crate::host::MappedCardKind::CpuVisibleVidmem => crate::nvapi::create_cpu_visible_heap(&host.device, len as u64)
+            .map_err(|e| format!("no CPU-visible vidmem heap of {} MB: {e}", len >> 20))?,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no GPU upload heap of {} MB: {e}", len >> 20))?;
-    let heap = heap.ok_or("no heap")?;
     let buffer = place_plain(&host.device, &heap, 0, len as u64).map_err(|e| format!("no buffer: {e}"))?;
     let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
     let none = D3D12_RANGE { Begin: 0, End: 0 };
