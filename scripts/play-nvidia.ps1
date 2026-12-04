@@ -165,7 +165,7 @@ $settings = @{
     DARNER_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
-    DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298,51e19585b4753814,aaabcd7a8ec90db8,9f3ecb8d133084bf,2a00e6082220d9a5'
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
