@@ -431,14 +431,20 @@ fn fill_library(
         .clamp(1, 16);
     let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let pending = Mutex::new(Vec::<usize>::new());
-    let flush = || {
+    let flush = || -> std::io::Result<()> {
         // Taken before the save: everything in the list was stored before it was put there.
         let taken = std::mem::take(&mut *lock(&pending));
-        known::keep_library();
-        let mut out = lock(done_out);
-        for name in taken.iter().filter_map(|n| names.get(n)) {
-            let _ = writeln!(out, "{marks} {name}");
+        if taken.is_empty() {
+            return Ok(());
         }
+        let written = known::keep_preloaded_library().and_then(|()| {
+            let mut out = lock(done_out);
+            taken.iter().filter_map(|n| names.get(n)).try_for_each(|name| writeln!(out, "{marks} {name}"))
+        });
+        if written.is_err() {
+            lock(&pending).extend(taken);
+        }
+        written
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
     let workers = std::thread::scope(|s| -> Result<()> {
@@ -459,7 +465,7 @@ fn fill_library(
                             println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
                         }
                         if c.is_multiple_of(SAVE_EVERY) {
-                            flush();
+                            flush().unwrap_or_else(|error| eprintln!("shared warm checkpoint will be retried: {error}"));
                         }
                     }
                 });
@@ -468,8 +474,8 @@ fn fill_library(
         Ok(())
     });
     // Earlier workers may have completed before a later thread failed to start.
-    flush();
-    workers?;
+    let saved = flush().context("saving shared warm pipeline library and done marks");
+    workers.and(saved)?;
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
         stored.load(Ordering::Relaxed),
