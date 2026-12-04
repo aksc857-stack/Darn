@@ -533,6 +533,91 @@ enum Neutral {
     Cube,
 }
 
+/// The one texel of a stand-in for a texture not there yet ([`stand_in_of`]): the gray of
+/// 0x80 in every channel, as before, or (the EFFECT SQUARES STAND-IN) the same gray with an alpha
+/// of 0, or all zeros.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StandIn {
+    Gray,
+    Clear,
+    Black,
+}
+
+impl StandIn {
+    /// Its one texel, R, G, B and A.
+    fn texel(self) -> [u8; 4] {
+        match self {
+            StandIn::Gray => [0x80; 4],
+            StandIn::Clear => [0x80, 0x80, 0x80, 0],
+            StandIn::Black => [0; 4],
+        }
+    }
+}
+
+/// Whether a view of DXGI format `format` has an alpha channel the title may draw shapes with
+/// (the sprites of sparks, debris, glass and smoke): RGBA of 32, 16, 10 and 8 bits, A8, BGRA,
+/// BC1, BC2, BC3 and BC7.
+fn has_alpha(format: u32) -> bool {
+    matches!(format, 1..=4 | 9..=14 | 23..=25 | 27..=32 | 65 | 70..=78 | 86 | 87 | 89..=91 | 97..=99 | 115)
+}
+
+/// Whether a view of DXGI format `format` is BC6H (94 to 96): the HDR colour sprites of fire,
+/// sparks and glows (no alpha: drawn added, where black adds nothing).
+fn is_bc6h(format: u32) -> bool {
+    matches!(format, 94..=96)
+}
+
+/// Whether a view of DXGI format `format` has one or two channels of 8 or 16 bits (R8G8, R16G16,
+/// R8, R16, BC4, BC5): the effects' masks and lighting maps, as often surfaces' normals and
+/// roughness.
+fn few_channels(format: u32) -> bool {
+    matches!(format, 33..=38 | 48..=64 | 79..=84)
+}
+
+/// Whether a view of DXGI format `format` is signed (SNORM: RGBA16, RGBA8, RG16, RG8, R16, R8,
+/// BC4 and BC5): normals and offsets, whose "nothing" is 0, not one half.
+fn is_snorm(format: u32) -> bool {
+    matches!(format, 13 | 31 | 37 | 51 | 58 | 63 | 81 | 84)
+}
+
+/// Whether a view of DXGI format `format` has two channels (RG32, RG16, RG8, BC5): mostly normal
+/// maps and the distortion maps of heat, glass and water, flat at one half.
+fn two_channels(format: u32) -> bool {
+    matches!(format, 15..=17 | 33..=38 | 48..=52 | 82..=84)
+}
+
+/// The stand-in a view of `format` is shown, by what such a texture is used for: [`StandIn::Gray`]
+/// unless `clear` (the EFFECT SQUARES STAND-IN on). Then a signed view (a normal or an offset) gets
+/// [`StandIn::Black`] (0: flat, no offset), a view with alpha (a sprite or a decal)
+/// [`StandIn::Clear`], a BC6H view (an HDR glow, drawn added) [`StandIn::Black`]. With `strong` a
+/// view with alpha and a one-channel view (a mask) get [`StandIn::Black`] too, while a two-channel
+/// one (a normal or distortion map) stays [`StandIn::Gray`]: flat, where black would tilt every
+/// normal and shift every distorted pixel.
+fn stand_in_of(format: u32, clear: bool, strong: bool) -> StandIn {
+    match (clear, strong) {
+        (false, _) => StandIn::Gray,
+        (true, _) if is_snorm(format) || is_bc6h(format) => StandIn::Black,
+        (true, false) if has_alpha(format) => StandIn::Clear,
+        (true, true) if has_alpha(format) => StandIn::Black,
+        (true, true) if two_channels(format) => StandIn::Gray,
+        (true, true) if few_channels(format) => StandIn::Black,
+        _ => StandIn::Gray,
+    }
+}
+
+/// The EFFECT SQUARES STAND-IN (`DARNER_EFFECT_CLEAR`, read once at the start): on unless `0`, and
+/// whether `strong`. Ported from VIctory's `VICTORY_EFFECT_CLEAR`.
+fn effect_clear() -> (bool, bool) {
+    static AT_START: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *AT_START.get_or_init(|| {
+        let value = std::env::var("DARNER_EFFECT_CLEAR").unwrap_or_default();
+        let value = value.trim();
+        let on = (value != "0", value.eq_ignore_ascii_case("strong"));
+        tracing::info!(clear = on.0, strong = on.1, "EFFECT SQUARES STAND-IN");
+        on
+    })
+}
+
 /// Whether 1D, 3D and cube views get a neutral stand-in of their kind
 /// too, not a null view (`DARNER_NEUTRAL_ALL_KINDS`, on unless `=0`: as
 /// before, only 2D views and arrays). A null view reads as zeros, so a
@@ -559,7 +644,7 @@ fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
         if crate::host::coarse_ms() < *retry_at {
             return None;
         }
-        if let Some(made) = make_neutral(kind) {
+        if let Some(made) = make_neutral(kind, StandIn::Gray.texel()) {
             return Some(texture.get_or_init(|| made));
         }
         *retry_at = crate::host::coarse_ms().saturating_add(1_000);
@@ -569,16 +654,32 @@ fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
 
 static NEUTRALS: [std::sync::OnceLock<ID3D12Resource>; 4] = [const { std::sync::OnceLock::new() }; 4];
 
-/// Whether `raw` is one of the gray stand-ins made so far ([`neutral_of`]).
-fn is_neutral(raw: usize) -> bool {
-    NEUTRALS
-        .iter()
-        .any(|n| n.get().is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
+/// The EFFECT SQUARES STAND-IN's clear and the black stand-in of every kind
+/// ([`stand_in_texture`]): clear then black, as [`StandIn`] numbers them there.
+static STAND_INS: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] =
+    [const { std::sync::OnceLock::new() }; 8];
+
+/// The stand-in texture of `kind` with `stand`'s texel, made once. Gray is [`neutral_of`]'s, so a
+/// slot that showed the gray stand-in still shows that very texture.
+fn stand_in_texture(kind: Neutral, stand: StandIn) -> Option<&'static ID3D12Resource> {
+    let slot = match stand {
+        StandIn::Gray => return neutral_of(kind),
+        StandIn::Clear => 0,
+        StandIn::Black => 1,
+    };
+    STAND_INS[kind as usize * 2 + slot].get_or_init(|| make_neutral(kind, stand.texel())).as_ref()
 }
 
-/// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
-fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+/// Whether `raw` is one of the stand-ins made so far ([`neutral_of`], [`stand_in_texture`]).
+fn is_neutral(raw: usize) -> bool {
+    let same = |t: &ID3D12Resource| windows::core::Interface::as_raw(t) as usize == raw;
+    NEUTRALS.iter().any(|n| n.get().is_some_and(same))
+        || STAND_INS.iter().any(|n| n.get().and_then(Option::as_ref).is_some_and(same))
+}
+
+/// Makes the stand-in of `kind` whose one texel is `texel` ([`neutral_of`], [`stand_in_texture`]):
+/// one level of R8G8B8A8, every face of a cube filled.
+fn make_neutral(kind: Neutral, texel: [u8; 4]) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
         Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
@@ -591,7 +692,8 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        std::ptr::write_bytes(data, 0, 256);
+        std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -652,7 +754,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         // (Without an event: this waits.)
         fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
         if kind != Neutral::Flat {
-            tracing::info!("textures: gray stand-in made for {kind:?} views (DARNER_NEUTRAL_ALL_KINDS=0: a null view)");
+            tracing::info!("textures: stand-in made for {kind:?} views (DARNER_NEUTRAL_ALL_KINDS=0: a null view)");
         }
         Some(made)
     }
@@ -670,10 +772,11 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    // (the view's DXGI format and dimension: its first two words)
+    let (dimension, format) = match view {
+        View::Shader(_, Some(desc)) => (desc[1], desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[1], desc[0]),
+        _ => (0, 0),
     };
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -743,15 +846,30 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
+    // The EFFECT SQUARES STAND-IN: the stand-in picked by what such a texture is used for (a sprite's
+    // clear, a glow's or a signed map's black), else the gray one as before
+    // (`DARNER_EFFECT_CLEAR=0`).
+    let (clear, strong) = effect_clear();
+    let stand = stand_in_of(format, clear, strong);
+    let (Some(texture), Some(host)) = (stand_in_texture(kind, stand), host()) else {
         null_for(view, at);
         return None;
     };
     // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     NEUTRAL_KINDS[kind as usize].fetch_add(1, Ordering::Relaxed);
+    if stand != StandIn::Gray {
+        let n = STAND_INS_SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            tracing::info!(n, ?stand, format, "EFFECT SQUARES STAND-IN: textures not there yet shown a clear or black stand-in, since the start");
+        }
+    }
     Some(texture.clone())
 }
+
+/// Since the start: slots shown a clear or black stand-in by [`neutral_for`] (the EFFECT SQUARES
+/// STAND-IN; 0 with `DARNER_EFFECT_CLEAR=0`).
+static STAND_INS_SHOWN: AtomicU64 = AtomicU64::new(0);
 
 /// Since the start: slots shown a gray stand-in by [`neutral_for`], by
 /// kind ([`Neutral`]: 2D, 1D, 3D, cube). With `DARNER_NEUTRAL_ALL_KINDS=0`
@@ -9670,6 +9788,27 @@ mod tests {
             assert!(neutral_for(&view(6), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// The stand-in is picked by what such a texture is used for (the EFFECT
+    /// SQUARES STAND-IN): a sprite's is clear, a glow's, a mask's and a signed
+    /// map's black, a two-channel normal's or distortion map's gray.
+    #[test]
+    fn a_stand_in_is_picked_by_the_kind_of_texture_it_replaces() {
+        // A sprite (BC7): clear, black with STRONG, gray while OFF.
+        assert_eq!(stand_in_of(98, true, false), StandIn::Clear);
+        assert_eq!(stand_in_of(98, true, true), StandIn::Black);
+        assert_eq!(stand_in_of(98, false, false), StandIn::Gray);
+        // An HDR glow (BC6H) and a signed normal map (BC5 SNORM): black.
+        assert_eq!(stand_in_of(95, true, false), StandIn::Black);
+        assert_eq!(stand_in_of(84, true, false), StandIn::Black);
+        // A mask (BC4): gray unless STRONG. A two-channel map (BC5): gray
+        // even then: flat, where black would tilt every normal.
+        assert_eq!(stand_in_of(80, true, false), StandIn::Gray);
+        assert_eq!(stand_in_of(80, true, true), StandIn::Black);
+        assert_eq!(stand_in_of(83, true, true), StandIn::Gray);
+        // Nothing known about it: gray, as before.
+        assert_eq!(stand_in_of(0, true, true), StandIn::Gray);
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

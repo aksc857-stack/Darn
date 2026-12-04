@@ -285,7 +285,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | ASPECT | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        X_RES | ASPECT | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_EFFECT_CLEAR" | "DARNER_MENU_FPS" => "picture",
         "DARNER_NO_VIGNETTE" | "DARNER_NO_AIM_VIGNETTE" | "DARNER_NO_SCREEN_GRADIENT" | "DARNER_NO_SCREEN_OVERLAY" | "DARNER_NO_LENS_FLARE" | "DARNER_NO_DOF" => "effects",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
@@ -657,6 +657,9 @@ const ITEMS: &[Item] = &[
     // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "menu.setting.sharpen_amount", values: &[("0", "menu.value.off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "menu.option.sharpen_amount.2")], live: true },
     Item { var: SHARPENER, label: "menu.setting.sharpener", values: &[("", "NIS"), ("cas", "CAS")], live: true },
+    // The stand-in a texture not there yet is shown, picked by what it is used for
+    // (crate::descriptor::host, the EFFECT SQUARES STAND-IN: ON, STRONG, OFF).
+    Item { var: "DARNER_EFFECT_CLEAR", label: "EFFECT SQUARES STAND-IN", values: &[("", "menu.value.on"), ("strong", "STRONG"), ("0", "menu.value.off")], live: false },
     // Texture LOD bias for the samplers the title makes (crate::mip_bias): OFF is the title's own.
     Item { var: MIP_BIAS, label: "TEXTURE LOD BIAS", values: &[("", "OFF"), ("auto", "AUTO (DLSS)"), ("auto-soft", "AUTO SOFT"), ("-3", "-3.00"), ("-2.75", "-2.75"), ("-2.5", "-2.50"), ("-2.25", "-2.25"), ("-2", "-2.00"), ("-1.75", "-1.75"), ("-1.5", "-1.50"), ("-1.25", "-1.25"), ("-1", "-1.00"), ("-0.75", "-0.75"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0", "0.00"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")], live: true },
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
@@ -1126,6 +1129,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ADDS TO THE GAME LOD BIAS. MINUS = SHARPER, MAY SHIMMER,",
             "MAY COST FPS (AUTO MOST). SOFT: 1 LESS.",
             "NEW SAMPLERS FOLLOW AT ONCE; FULL EFFECT AT NEXT START.",
+        ],
+        "DARNER_EFFECT_CLEAR" => [
+            "SQUARES AT SPARKS, FIRE, SMOKE AND DUST: A TEXTURE THAT IS",
+            "NOT THERE YET SHOWS CLEAR, BLACK OR GRAY, BY WHAT IT IS USED",
+            "FOR. 0 = THE OLD GRAY SQUARE. STRONG: BLACKER. NEXT START.",
         ],
         SHARPENER => [
             "menu.setting.sharpener.help.1",
