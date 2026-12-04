@@ -7496,6 +7496,16 @@ impl State {
                 crate::streamline::rr::note_view(&bytes);
             }
         }
+        // Its reflections' hit distance, which their spatial filter
+        // (`sr_denoising:CS_SpatialFilter_Std`) reads at s1+56.
+        if kind == DISPATCH
+            && crate::streamline::rr::asked()
+            && p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(Root::Table(table)) = self.roots_ref(true).get(1)
+            && let Some(View::Shader(resource, _)) = crate::descriptor::view(table + 56 * 4)
+        {
+            crate::streamline::rr::note_hit_distance(resource);
+        }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
             return false;

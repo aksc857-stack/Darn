@@ -90,6 +90,7 @@ pub const BUFFER_ALBEDO: u32 = 7;
 pub const BUFFER_SPECULAR_ALBEDO: u32 = 8;
 pub const BUFFER_SPECULAR_MOTION_VECTORS: u32 = 10;
 pub const BUFFER_NORMAL_ROUGHNESS: u32 = 14;
+pub const BUFFER_SPECULAR_HIT_DISTANCE: u32 = 42;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;

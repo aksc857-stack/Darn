@@ -347,6 +347,8 @@ enum Check {
     NormalRoughness,
     /// RG16F or RG32F, as the motion vectors.
     Motion,
+    /// R16F or R32F: a distance.
+    Scalar,
     /// Anything a shader reads (not typeless).
     Any,
 }
@@ -374,6 +376,7 @@ fn refuse(check: Check, format: u32) -> Option<String> {
             "it is format {format}, not RGBA16F or RGBA32F with roughness in alpha; a conversion pass is not built"
         )),
         Check::Motion if !matches!(format, 16 | 34) => Some(format!("it is format {format}, not RG16F or RG32F")),
+        Check::Scalar if !matches!(format, 41 | 54) => Some(format!("it is format {format}, not R16F or R32F")),
         _ => None,
     }
 }
@@ -386,6 +389,7 @@ fn buffer_name(kind: u32) -> &'static str {
         abi::BUFFER_ROUGHNESS => "roughness",
         abi::BUFFER_NORMAL_ROUGHNESS => "normals with roughness",
         abi::BUFFER_SPECULAR_MOTION_VECTORS => "specular motion vectors",
+        abi::BUFFER_SPECULAR_HIT_DISTANCE => "specular hit distance",
         abi::BUFFER_DEPTH => "depth",
         abi::BUFFER_MOTION_VECTORS => "motion vectors",
         abi::BUFFER_SCALING_INPUT_COLOR => "colour",
@@ -458,6 +462,9 @@ pub(crate) struct View {
     pub world_to_view: [[f32; 4]; 4],
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
+    /// The projection's x and y scales (words 16 and 21: one over the tangents of half the
+    /// field of view), 0 when they are not positive.
+    pub scale: [f32; 2],
 }
 
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
@@ -476,8 +483,9 @@ impl View {
         });
         let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
         let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
+        let scale = [word(16), word(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
         (rotation_rows && no_translation && transposed)
-            .then(|| View { world_to_view: rotation, view_to_world: inverse, position: [word(48), word(49), word(50)] })
+            .then(|| View { world_to_view: rotation, view_to_world: inverse, position: [word(48), word(49), word(50)], scale })
     }
 }
 
@@ -490,6 +498,17 @@ pub(crate) fn note_view(bytes: &[u8; 480]) {
     } else {
         once!(warn, "Ray Reconstruction: the reflections' per-view constants hold no rotation; DLSS keeps its own camera");
     }
+}
+
+/// The reflections' hit distance of a frame: the texture and the frame ([`note_hit_distance`]).
+static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+
+/// Notes the texture the reflections' spatial filter (`sr_denoising:CS_SpatialFilter_Std`) reads
+/// at s1+56: the R32F world-space distance of each reflection ray's hit that the reflection
+/// pre-pass writes (0 to 1507, mean 2.9, 15% zero in the police cutscene's target dump of 4 Dec,
+/// frame 1051), at half the render size unless the reflections are traced at its full size.
+pub(crate) fn note_hit_distance(resource: usize) {
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
 /// The last camera noted ([`note_view`]); none with `DARNER_RR_CAMERA=0` (DLSS's identity
@@ -619,32 +638,41 @@ fn prepared(
     let Some(&resource) = bound.slots.get(slot) else {
         return Err(format!("{name}: slot {slot} is not in the bound pass"));
     };
+    prepared_texture(host, resource, &format!("{name} (slot {slot})"), held, render)
+}
+
+/// A title texture pinned and prepared as a shader's input in `host`, at least `least` in size:
+/// the host texture and its state. `Err`: why not.
+fn prepared_texture(
+    host: &crate::host::HostList,
+    resource: usize,
+    name: &str,
+    held: &mut Vec<crate::resource::Held>,
+    least: [u32; 2],
+) -> Result<(ID3D12Resource, u32), String> {
     // The address is as old as the binding (up to `FRESH_FRAMES` frames, and a list
     // recorded on another thread may reach its upscaling before this frame's G-buffer
     // pass is bound): the title may have released the texture since, and its memory is
     // freed with the last reference. Pinned before anything reads it.
     let Some(pinned) = crate::resource::held_texture(resource) else {
-        return Err(format!("{name}: the texture of slot {slot} is gone"));
+        return Err(format!("{name}: its texture is gone"));
     };
     let resource = pinned.get();
     held.push(pinned);
     if crate::external::prepare_input(host, resource).is_none() {
-        return Err(format!("{name}: the texture of slot {slot} has no host copy"));
+        return Err(format!("{name}: its texture has no host copy"));
     }
     let wanted = plan::input_state(0xc);
     let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-        return Err(format!("{name}: the texture of slot {slot} has no host copy"));
+        return Err(format!("{name}: its texture has no host copy"));
     };
     if legal != wanted {
-        return Err(format!("{name}: the texture of slot {slot} cannot be read by a shader"));
+        return Err(format!("{name}: its texture cannot be read by a shader"));
     }
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
-    if desc.Width < u64::from(render[0]) || desc.Height < render[1] {
-        return Err(format!(
-            "{name} (slot {slot}) is {}x{}, smaller than the {}x{} render",
-            desc.Width, desc.Height, render[0], render[1]
-        ));
+    if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
+        return Err(format!("{name} is {}x{}, smaller than the {}x{} render", desc.Width, desc.Height, least[0], least[1]));
     }
     Ok((texture, legal))
 }
@@ -685,6 +713,36 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         ));
     }
     let mut held = Vec::new();
+    // `DARNER_RR_HIT=1`: the reflections' hit distance ([`note_hit_distance`]), for reflections in
+    // motion: brought to the render size by [`convert`]'s pass, or tagged as the title has it when
+    // nothing is converted and it is at the render size. Left out, the reason said once, otherwise.
+    let mut hit_distance = None;
+    if crate::asked_for!("DARNER_RR_HIT") {
+        let name = buffer_name(abi::BUFFER_SPECULAR_HIT_DISTANCE);
+        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+        let found = match noted {
+            Some((resource, frame)) if now.saturating_sub(frame) <= FRESH_FRAMES => {
+                prepared_texture(host, resource, name, &mut held, [1, 1]).and_then(|(texture, legal)| {
+                    // SAFETY: a live texture.
+                    let format = unsafe { texture.GetDesc() }.Format.0 as u32;
+                    refuse(Check::Scalar, format).map_or(Ok((texture, legal)), |why| Err(format!("{name}: {why}")))
+                })
+            }
+            _ => Err(format!("{name}: the reflections' spatial filter did not run in the last {FRESH_FRAMES} frames")),
+        };
+        static LAST: Mutex<String> = Mutex::new(String::new());
+        let why = found.as_ref().err().cloned().unwrap_or_default();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != why {
+            if why.is_empty() {
+                tracing::info!("Ray Reconstruction: the reflections' hit distance is tagged");
+            } else {
+                tracing::warn!("Ray Reconstruction: {why}; the hit distance is left out");
+            }
+            *last = why;
+        }
+        hit_distance = found.ok().map(|(texture, legal)| (texture, legal, abi::BUFFER_SPECULAR_HIT_DISTANCE));
+    }
     if map.converts() {
         // Each slot prepared once (GTA VI's normals and roughness share one).
         let mut done: Vec<(usize, ID3D12Resource)> = Vec::new();
@@ -730,12 +788,14 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
             }
             specular_motion = Some((texture, legal, abi::BUFFER_SPECULAR_MOTION_VECTORS));
         }
-        let made = match convert::record(host, camera.render, convert::Kinds::of(map), &inputs) {
+        let hit = hit_distance.as_ref().map(|(texture, _, _)| texture);
+        let made = match convert::record(host, camera.render, convert::Kinds::of(map), &inputs, hit, view()) {
             Ok(made) => made,
             Err(why) => return fallback(&format!("the conversion pass: {why}")),
         };
-        let kinds = [abi::BUFFER_ALBEDO, abi::BUFFER_SPECULAR_ALBEDO, abi::BUFFER_NORMAL_ROUGHNESS];
-        let mut textures: Vec<_> = made.into_iter().zip(kinds).map(|(t, kind)| (t, convert::STATE, kind)).collect();
+        let kinds = [abi::BUFFER_ALBEDO, abi::BUFFER_SPECULAR_ALBEDO, abi::BUFFER_NORMAL_ROUGHNESS, abi::BUFFER_SPECULAR_HIT_DISTANCE];
+        let tagged = if hit_distance.is_some() { 4 } else { 3 };
+        let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
         textures.extend(specular_motion);
         return Some(Guides { textures, packed: true, converted: true, _held: held });
     }
@@ -753,6 +813,12 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         }
         textures.push((texture, legal, kind));
     }
+    // Without the conversion pass the hit distance is tagged as it is: at the render size only.
+    textures.extend(hit_distance.filter(|(texture, _, _)| {
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        desc.Width >= u64::from(camera.render[0]) && desc.Height >= camera.render[1]
+    }));
     Some(Guides { textures, packed: map.roughness == Roughness::Packed, converted: false, _held: held })
 }
 
@@ -1093,9 +1159,12 @@ mod tests {
         words[15] = 1.0;
         words[47] = 1.0;
         words[48..51].copy_from_slice(&[2557.3, 5933.757, -3.45329]);
+        // The police cutscene's projection (4 Dec): 16:9, jittered, reversed depth.
+        (words[16], words[21], words[24], words[25], words[27], words[30]) = (1.357656, 2.4136107, -0.000235, 0.000279, -1.0, 0.15);
         let bytes: [u8; 480] = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
         let view = View::of_constants(&bytes).expect("a rotation");
         assert_eq!(view.position, [2557.3, 5933.757, -3.45329]);
+        assert_eq!(view.scale, [1.357656, 2.4136107]);
         let forward = view.view_to_world[2].map(|x| -x);
         assert!(forward[0] < -0.7 && forward[1] > 0.6 && forward[2].abs() < 0.05, "{forward:?}");
         // A block that is no rotation (the reflections' other constants) is none.
