@@ -1061,6 +1061,11 @@ extern "system" fn window_proc(
                 crate::mousehook::toggle_vehicle_auto_center();
                 return 0;
             }
+            0x76 => {
+                // VK_F7 toggles the first-person camera (local mod)
+                crate::fptrace::toggle();
+                return 0;
+            }
             0x78 => {
                 // VK_F9 toggles manual capture override
                 super::gameinput::toggle_user_mouse_capture(hwnd);

@@ -372,6 +372,7 @@ const KEPT: &[&str] = &[
     "DARNER_MAP_DRAG_INVERT",
     "DARNER_MENU_MOUSE",
     "DARNER_VEHICLE_AUTO_CENTER",
+    "DARNER_FIRST_PERSON",
     "DARNER_PROMPTS",
     "DARNER_VIEW_START_REMAINDER",
 ];
@@ -1094,6 +1095,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_CONTROLS",
         "DARNER_NATIVE_MOUSE",
         "DARNER_VEHICLE_AUTO_CENTER",
+        "DARNER_FIRST_PERSON",
         "DARNER_IME_ENGLISH",
         "DARNER_PROMPTS",
         "DARNER_GENERIC_PADS",
@@ -4010,6 +4012,7 @@ DARNER_MENU_S_RES=360
             "DARNER_MAP_DRAG_INVERT",
             "DARNER_MENU_MOUSE",
             "DARNER_VEHICLE_AUTO_CENTER",
+            "DARNER_FIRST_PERSON",
         ] {
             assert!(KEPT.contains(&k), "{k}");
         }

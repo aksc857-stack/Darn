@@ -43,6 +43,7 @@ pub use darner_gpu::cpu_mirror_files;
 pub mod awake;
 pub mod modules;
 #[cfg(windows)]
+pub mod fptrace;
 pub mod mousehook;
 mod registry;
 pub mod runtime;

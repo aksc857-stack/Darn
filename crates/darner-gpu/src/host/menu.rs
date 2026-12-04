@@ -251,7 +251,7 @@ fn page_of(var: &str) -> &'static str {
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
-        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
+        "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER" | "DARNER_FIRST_PERSON"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
         HOME_ROW | CACHE_ROW | PRELOAD_JOBS => "tools",
         _ => "advanced",
@@ -596,6 +596,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_MNK", label: "menu.setting.mouse_keyboard", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "menu.setting.key_bindings", values: &[("", "menu.option.key_bindings.default")], live: false },
     Item { var: "DARNER_VEHICLE_AUTO_CENTER", label: "menu.setting.vehicle_auto_center", values: UNSET_ON, live: true },
+    Item { var: "DARNER_FIRST_PERSON", label: "menu.setting.first_person", values: UNSET_ON, live: true },
     Item { var: "DARNER_KEY_STICK_MENU", label: "menu.setting.map_key_speed", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "menu.option.map_key_speed.default"), ("0.75", "0.75"), ("1", "menu.option.map_key_speed.1")], live: true },
     Item { var: "DARNER_IME_ENGLISH", label: "menu.setting.english_keyboard", values: UNSET_ON, live: false },
     Item { var: PRELOAD_JOBS, label: "menu.setting.precompile_workers", values: &[("0", "menu.value.auto")], live: false },
@@ -861,6 +862,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.vehicle_auto_center.help.1",
             "menu.setting.vehicle_auto_center.help.2",
             "",
+        ],
+        "DARNER_FIRST_PERSON" => [
+            "menu.setting.first_person.help.1",
+            "menu.setting.first_person.help.2",
+            "menu.setting.first_person.help.3",
         ],
         "DARNER_KEY_STICK_MENU" => [
             "menu.setting.map_key_speed.help.1",
@@ -2539,7 +2545,7 @@ impl Menu {
                         crate::streamline::ReflexMode::On => "on".to_owned(),
                         crate::streamline::ReflexMode::Boost => "boost".to_owned(),
                     }
-                } else if i.var == "DARNER_VEHICLE_AUTO_CENTER" && v != "1" {
+                } else if (i.var == "DARNER_VEHICLE_AUTO_CENTER" || i.var == "DARNER_FIRST_PERSON") && v != "1" {
                     String::new()
                 } else if i.var == HOME_ROW || i.var == CACHE_ROW {
                     picked_folder(i.var)
@@ -3780,7 +3786,8 @@ impl Menu {
                         self.refresh_auto_status(&path);
                     }
                     self.read_imports();
-                    if let Some(i) = ITEMS.iter().position(|item| item.var == "DARNER_VEHICLE_AUTO_CENTER") {
+                    // Both have a hotkey that changes them while the menu is closed.
+                    for i in (0..ITEMS.len()).filter(|&i| matches!(ITEMS[i].var, "DARNER_VEHICLE_AUTO_CENTER" | "DARNER_FIRST_PERSON")) {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
                     }
                     self.last_cursor = self.cursor();
