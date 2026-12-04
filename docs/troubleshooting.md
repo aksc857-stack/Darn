@@ -101,6 +101,24 @@ certutil -hashfile darner.exe SHA256
 
 You can also build it yourself from the source (see the [README](../README.md)).
 
+## NVIDIA device removal during play
+
+For repeated `0x887A0005` losses matching [issue #4](https://git.gtahub.st/TrustNo1/Darner/issues/4),
+try a larger driver shader-heap reservation. Close Darner and open PowerShell
+in the folder containing the exact executable you launch. You can read its
+current NVIDIA profile in an ordinary terminal:
+
+```powershell
+.\darner.exe nvidia-shader-heap status
+```
+
+To apply 2 GiB, run `.\darner.exe nvidia-shader-heap install two-gib` in an
+administrator terminal. Pass `one-gib` for a 1 GiB reservation. The driver
+uses the profile on the next launch. Run `.\darner.exe nvidia-shader-heap remove`
+in an administrator terminal to remove the override. The command manages a
+dedicated profile for this executable's path and refuses to overwrite an
+existing profile it does not manage.
+
 ## Controls
 
 ### The game doesn't react to the mouse

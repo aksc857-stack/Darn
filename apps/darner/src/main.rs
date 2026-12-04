@@ -13,6 +13,8 @@ mod preload_ui;
 mod replay;
 #[cfg(windows)]
 mod rig;
+#[cfg(windows)]
+mod nvidia_profile;
 mod run;
 mod shader;
 mod translate;
@@ -450,6 +452,15 @@ enum Command {
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.get_mfg"))]
     GetMfg,
+    /// Inspect or change the NVIDIA shader-heap reservation for this Darner executable.
+    ///
+    /// `install` and `remove` persist one NVIDIA application-profile setting and
+    /// affect newly started processes. They may need an elevated terminal.
+    #[cfg(windows)]
+    NvidiaShaderHeap {
+        #[command(subcommand)]
+        action: nvidia_profile::Action,
+    },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
@@ -566,8 +577,7 @@ enum Console {
 
 /// The arguments with `play` put first where none or only options follow the
 /// program's name (not for a look at the help or the version), on Windows.
-fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    // The global language option may precede an explicit subcommand.
+fn command_at(args: &[std::ffi::OsString]) -> usize {
     let mut next = 1.min(args.len());
     while let Some(arg) = args.get(next).and_then(|a| a.to_str()) {
         match arg {
@@ -576,6 +586,25 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
             _ => break,
         }
     }
+    next
+}
+
+fn explicit_language(args: &[std::ffi::OsString]) -> Option<&str> {
+    let mut options = args.iter().skip(1).take_while(|arg| *arg != "--").filter_map(|arg| arg.to_str());
+    loop {
+        let arg = options.next()?;
+        if arg == "--language" {
+            return options.next();
+        }
+        if let Some(tag) = arg.strip_prefix("--language=") {
+            return Some(tag);
+        }
+    }
+}
+
+fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    // The global language option may precede an explicit subcommand.
+    let next = command_at(&args);
     let first = args.get(next).map(|a| a.to_string_lossy());
     let to_play = match first.as_deref() {
         None => true,
@@ -590,6 +619,20 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
 
 fn main() -> Result<()> {
     let command_line: Vec<_> = std::env::args_os().collect();
+    // A profile query or explicit write does not migrate files, apply picked folders,
+    // reserve the title's address space, or initialise Direct3D.
+    #[cfg(windows)]
+    if command_line.get(command_at(&command_line)).and_then(|arg| arg.to_str()) == Some("nvidia-shader-heap") {
+        let explicit = explicit_language(&command_line);
+        i18n::initialize(explicit);
+        if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
+            // SAFETY: only the main thread is running; this one-shot command starts no children.
+            unsafe { std::env::set_var(i18n::LANGUAGE, language) };
+        }
+        let cli = Cli::try_parse_from(command_line.clone()).unwrap_or_else(|error| error.exit());
+        let Command::NvidiaShaderHeap { action } = cli.command else { unreachable!() };
+        return nvidia_profile::run(action);
+    }
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
     let only_looking = command_line.iter().skip(1).filter_map(|arg| arg.to_str())
@@ -616,16 +659,7 @@ fn main() -> Result<()> {
             low.display()
         );
     }
-    let mut options = command_line.iter().skip(1).take_while(|arg| *arg != "--").filter_map(|arg| arg.to_str());
-    let explicit = loop {
-        let Some(arg) = options.next() else { break None };
-        if arg == "--language" {
-            break options.next();
-        }
-        if let Some(tag) = arg.strip_prefix("--language=") {
-            break Some(tag);
-        }
-    };
+    let explicit = explicit_language(&command_line);
     i18n::initialize(explicit);
     if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
         // SAFETY: only the main thread is running; children inherit this CLI override.
@@ -810,6 +844,8 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::NvidiaShaderHeap { action } => nvidia_profile::run(action),
         #[cfg(windows)]
         Command::Pads { seconds } => {
             play::pad_settings();
@@ -1003,6 +1039,27 @@ mod tests {
         assert_eq!(with(&["darner", "--language=zh-CN", "--help"]), ["darner", "--language=zh-CN", "--help"]);
         assert_eq!(with(&["darner", "--language=zh-CN", "--set", "DARNER_X=1"]), ["darner", "--language=zh-CN", "play", "--set", "DARNER_X=1"]);
         assert!(Cli::try_parse_from(with(&["darner", "--set", "DARNER_TEX_PARK_MAX_MB=3072"])).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvidia_profile_is_an_explicit_early_command() {
+        let args: Vec<std::ffi::OsString> =
+            ["darner", "--language", "en", "nvidia-shader-heap", "install", "two-gib"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        assert_eq!(super::command_at(&args), 3);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::NvidiaShaderHeap {
+                action: super::nvidia_profile::Action::Install {
+                    size: super::nvidia_profile::HeapSize::TwoGib
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["darner", "nvidia-shader-heap", "install", "4096"]).is_err());
     }
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
