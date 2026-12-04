@@ -86,7 +86,7 @@ Every setting of the in-game **F1** menu, what it does and what it costs, is exp
 
 Use **F1 > Display and Info > Interface Language** to select a language, then save and
 restart. The menu includes System Language and every bundled language. For a single CLI
-session, use `--language zh-CN`
+session, use `--language zh-CN` or `--language es`
 or set `DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
 the saved setting and the system language. Untranslated messages use English.
 

@@ -125,6 +125,10 @@ pub fn chinese() -> bool {
     SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
+pub fn spanish() -> bool {
+    SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "es")
+}
+
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(SELECTED.get().copied().flatten(), key)
 }
