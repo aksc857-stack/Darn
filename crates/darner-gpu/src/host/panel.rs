@@ -1388,15 +1388,15 @@ impl Panel {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-    ) {
+    ) -> bool {
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again.
         let pct = ui_scale(height);
         if self.failed && self.failed_at == Some((format, pct)) {
-            return;
+            return false;
         }
         if !shown().load(Ordering::Relaxed) || !self.made || (self.rows.is_empty() && !self.graphs && self.below.is_empty()) {
-            return;
+            return false;
         }
         let began = Instant::now();
         self.output = (width, height);
@@ -1414,7 +1414,7 @@ impl Panel {
             self.failed_at = self.failed.then_some((format, pct));
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return false };
         let right = (super::menu::hud_right().load(Ordering::Relaxed), super::menu::hud_bottom().load(Ordering::Relaxed));
         if self.below.iter().any(|r| matches!(r, StatRow::Bar { .. })) {
             let at = corner(pct, (buffers.width, buffers.drawn), (width, height), right);
@@ -1437,7 +1437,7 @@ impl Panel {
         }
         let size = (buffers.width, buffers.drawn);
         let at = corner(pct, size, (width, height), right);
-        match solid {
+        let drawn = match solid {
             Some(solid) => {
                 // SAFETY: an open list and live buffers.
                 unsafe {
@@ -1451,11 +1451,18 @@ impl Panel {
                     // SAFETY: plain variable change, read by this thread.
                     unsafe { std::env::remove_var("DARNER_PANEL_SEE") };
                     self.changed = true;
+                    false
+                } else {
+                    true
                 }
             }
-            None => buffers.copy(&list.list, back, at, (width, height)),
-        }
+            None => {
+                buffers.copy(&list.list, back, at, (width, height));
+                size.0 != 0 && size.1 != 0
+            }
+        };
         self.cost += began.elapsed();
+        drawn
     }
 }
 
@@ -1502,16 +1509,16 @@ impl Notice {
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
     /// the top in the middle, while it is due.
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) -> bool {
         if self.done {
-            return;
+            return false;
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
             // (Its buffers stay: the card may still read them.)
             std::mem::forget(self.buffers.take());
             self.done = true;
-            return;
+            return false;
         }
         #[cfg(any(feature = "diagnostics", feature = "record"))]
         let _ours = crate::replay::record::unrecorded();
@@ -1522,10 +1529,10 @@ impl Notice {
             self.written = false;
             if self.buffers.is_none() {
                 self.done = true;
-                return;
+                return false;
             }
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return false };
         if !std::mem::replace(&mut self.written, true)
             && let Some(canvas) = render_notice(&self.lines, self.kind, pct)
         {
@@ -1533,6 +1540,7 @@ impl Notice {
         }
         let at = (width.saturating_sub(buffers.width) / 2, s(18, layout_scale(pct)));
         buffers.copy(&list.list, back, at, (width, height));
+        buffers.drawn != 0
     }
 }
 
@@ -1837,9 +1845,9 @@ impl Advisor {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
         notice: bool,
-    ) {
+    ) -> bool {
         if notice || !self.on() || self.lines.is_empty() || self.failed {
-            return;
+            return false;
         }
         if self.first && self.first_since.is_none() {
             self.first_since = Some(Instant::now());
@@ -1853,7 +1861,7 @@ impl Advisor {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return false };
         if std::mem::take(&mut self.changed) {
             let mut lines = self.lines.clone();
             lines.truncate(ADVICE_LINES);
@@ -1866,6 +1874,7 @@ impl Advisor {
         }
         let at = (width.saturating_sub(buffers.width) / 2, s(10, layout_scale(pct)).min(height.saturating_sub(buffers.drawn)));
         buffers.copy(&list.list, back, at, (width, height));
+        buffers.drawn != 0
     }
 }
 

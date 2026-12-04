@@ -787,10 +787,8 @@ pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
     host_list: &crate::host::HostList,
-    size: [u32; 2],
     format: DXGI_FORMAT,
-    base: (&ID3D12Resource, u32),
-    two_planes: bool,
+    planes: &super::Planes<'_>,
     _video: bool,
 ) {
     let list = &host_list.list;
@@ -801,10 +799,13 @@ pub(crate) fn before_present(
     }
     let Some(ffx) = FFX.get() else { return };
     // (Taken at every present: the copies of a texture not presented go.)
-    let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
-        Some((base.0.clone(), base.1))
+    let size = planes.size;
+    let hudless: Option<(ID3D12Resource, u32)> = if planes.overlay.is_some() {
+        Some((planes.base.0.clone(), planes.base.1))
     } else if super::hudless_wanted() {
-        super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+        super::hudless_for(planes.base.0)
+            .map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+            .or_else(|| planes.overlay_base().map(|(base, state)| (base.clone(), state)))
     } else {
         None
     };
@@ -844,7 +845,8 @@ pub(crate) fn before_present(
     if video && super::framegen_wanted() != 0 {
         once!(info, "FSR 3 frame generation: held off for a movie plane letterbox");
     }
-    let wanted = super::framegen_wanted() != 0 && !video && !crate::frame::pause_idle_active();
+    let wanted = super::framegen_wanted() != 0 && !video && !crate::frame::pause_idle_active()
+        && !super::ui_holds_framegen(planes.overlay_drawn, hudless.is_some());
     // Take the newest inputs even while held off: leaving them queued would
     // let the first present after the movie generate from stale movie frames.
     let mut fresh = super::fresh_inputs().filter(|inputs| wanted && (line || inputs.snapshot.is_some()));
@@ -1024,7 +1026,7 @@ pub(crate) fn before_present(
         PRESENTS_ON.fetch_add(1, Relaxed);
         if hudless.is_some() {
             HUDLESS_GIVEN.fetch_add(1, Relaxed);
-            once!(info, two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
+            once!(info, two_planes = planes.overlay.is_some(), "FSR 3 frame generation: first frame with the colour without the interface");
         }
     } else {
         PRESENTS_OFF.fetch_add(1, Relaxed);

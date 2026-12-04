@@ -3091,6 +3091,41 @@ pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
+    pub overlay_drawn: bool,
+    /// The original image is the same size, placement and format as what
+    /// our overlays were drawn onto, with no extra composition pass.
+    pub base_copied_whole: bool,
+}
+
+impl Planes<'_> {
+    fn overlay_base(&self) -> Option<(&ID3D12Resource, u32)> {
+        (self.overlay_drawn && self.base_copied_whole && hudless_wanted()).then_some(self.base)
+    }
+}
+
+fn ui_holds_framegen(overlay_drawn: bool, has_hudless: bool) -> bool {
+    ui_holds_framegen_with(
+        crate::SETTINGS_MENU_OPEN.load(Relaxed),
+        overlay_drawn,
+        has_hudless,
+        !crate::asked_for!("DARNER_FRAMEGEN_IN_MENU"),
+        crate::asked_for!("DARNER_OVERLAY_NO_FRAMEGEN"),
+    )
+}
+
+fn ui_holds_framegen_with(menu_open: bool, overlay_drawn: bool, has_hudless: bool, pause_menu: bool, pause_overlay: bool) -> bool {
+    (menu_open && pause_menu) || (overlay_drawn && (pause_overlay || !has_hudless))
+}
+
+#[cfg(test)]
+#[test]
+fn framegen_holds_for_the_menu_or_when_ui_can_only_be_interpolated() {
+    assert!(ui_holds_framegen_with(true, true, true, true, false));
+    assert!(!ui_holds_framegen_with(true, true, true, false, false));
+    assert!(!ui_holds_framegen_with(false, true, true, true, false));
+    assert!(ui_holds_framegen_with(false, true, false, true, false));
+    assert!(ui_holds_framegen_with(false, true, true, true, true));
+    assert!(!ui_holds_framegen_with(false, false, false, true, true));
 }
 
 /// What [`present_begins`] began, for [`present_ends`].
@@ -3198,10 +3233,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // blends it). On an HDR output the interface plane is SDR and the
             // back buffer PQ, so only the scene (PQ, as the back buffer) is
             // tagged and frame generation finds the interface by the difference.
+            let mut tagged_ui = false;
             if let Some((over, over_state)) = planes.overlay {
                 resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-                if !crate::host::hdr_active() {
+                // The title's alpha excludes our overlays. Use the same
+                // colour-difference path as HDR for those presents.
+                if !planes.overlay_drawn && !crate::host::hdr_active() {
                     resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+                    tagged_ui = true;
                 }
             } else if let Some(copy) = &hudless {
                 // One plane with the interface drawn into it: the copy taken in
@@ -3210,13 +3249,19 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 // go).
                 resources.push((abi::Resource::texture(copy.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
                 HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
+            } else if let Some((base, state)) = planes.overlay_base() {
+                resources.push((abi::Resource::texture(base.as_raw(), state), abi::BUFFER_HUDLESS_COLOR, planes.size));
             } else if hudless_wanted() {
                 HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
             }
-            let tags: Vec<abi::ResourceTag> = resources
+            let has_hudless = resources.iter().any(|(_, kind, _)| *kind == abi::BUFFER_HUDLESS_COLOR);
+            let mut tags: Vec<abi::ResourceTag> = resources
                 .iter_mut()
                 .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
                 .collect();
+            if !tagged_ui {
+                tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(planes.size)));
+            }
             // SAFETY: tags of live textures in the states they are in at the
             // present (the line of submissions sends the present after them).
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -3240,9 +3285,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 mvec_scale = ?constants.mvec_scale,
                 "DLSS Frame Generation: first frame with depth and motion vectors tagged"
             );
-            // A movie plane was recorded for this present: the tags are kept in
-            // step, but generation must not interpolate the black bars.
-            if video { false } else { code == 0 }
+            // Keep tags in step while a movie or Darner's UI holds generation.
+            !video && code == 0 && !ui_holds_framegen(planes.overlay_drawn, has_hudless)
         } else {
             if calls().framegen_on {
                 // No upscaling this frame (a menu, a load): what was tagged may

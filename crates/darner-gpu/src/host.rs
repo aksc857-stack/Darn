@@ -20467,15 +20467,22 @@ impl Host {
             // panel, notice, advisor and menu go over it (`DARNER_FLICKER_DETECT=1`).
             #[cfg(feature = "diagnostics")]
             let flicker_slot = p.flicker.as_mut().and_then(|d| d.record(self, list, &back, format, (width, height), frame));
-            p.panel.draw(self, copy, &back, (width, height), format);
-            p.notice.draw(self, copy, &back, (width, height), format);
+            let mut overlay_drawn = p.panel.draw(self, copy, &back, (width, height), format);
+            overlay_drawn |= p.notice.draw(self, copy, &back, (width, height), format);
             if !p.notice.showing()
                 && let Some(n) = p.low_commit.due()
             {
-                n.draw(self, copy, &back, (width, height), format);
+                overlay_drawn |= n.draw(self, copy, &back, (width, height), format);
             }
-            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
-            p.menu.draw(self, copy, &back, (width, height), format);
+            overlay_drawn |= p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
+            overlay_drawn |= p.menu.draw(self, copy, &back, (width, height), format);
+            let planes = crate::streamline::Planes {
+                base: (scene, scene_state.0 as u32),
+                overlay: overlay.filter(|_| composed),
+                size: [width, height],
+                overlay_drawn,
+                base_copied_whole: !composed && sharpened.is_none(),
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -20509,10 +20516,8 @@ impl Host {
                 &self.device,
                 &p.swap_chain,
                 copy,
-                [width, height],
                 format,
-                (scene, scene_state.0 as u32),
-                composed && overlay.is_some(),
+                &planes,
                 video,
             );
             copy.close();
@@ -20563,15 +20568,7 @@ impl Host {
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::timeline::title_thread();
             // Frame generation: the frame's markers, constants and tags.
-            let presenting = crate::streamline::present_begins(
-                frame,
-                crate::streamline::Planes {
-                    base: (scene, scene_state.0 as u32),
-                    overlay: overlay.filter(|_| composed),
-                    size: [width, height],
-                },
-                video,
-            );
+            let presenting = crate::streamline::present_begins(frame, planes, video);
             // Ready early, and nothing reads the frame's textures at the
             // call (no frame generation, no swap chain of Streamline's or
             // FidelityFX's, no presenting thread of `present_aside`): held

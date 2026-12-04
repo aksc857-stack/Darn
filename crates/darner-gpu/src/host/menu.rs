@@ -3825,7 +3825,7 @@ impl Menu {
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) -> bool {
         let pct = ui_scale(height);
         // The mouse is mapped by the picture's size (`Menu::cursor`, `Menu::hit_test`).
         self.backbuffer = (width, height);
@@ -3834,13 +3834,13 @@ impl Menu {
         // failure does not take the menu and the frame-rate line away for
         // the run.
         if self.failed && self.failed_at == Some((format, pct)) {
-            return;
+            return false;
         }
         // Closed: the frame-rate line in the corner, if it is wanted and there is a rate.
         let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
-            return;
+            return false;
         }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds and
         // in builds with the `record` feature).
@@ -3852,7 +3852,7 @@ impl Menu {
             && let Some(solid) = super::overlay::solid().filter(|_| super::overlay::takes(format))
         {
             if self.pill.failed && self.pill.failed_at == Some((format, pct)) {
-                return;
+                return false;
             }
             let mut repaint = self.pill.painted != line;
             if self.pill.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
@@ -3862,14 +3862,14 @@ impl Menu {
                 self.pill.failed_at = self.pill.failed.then_some((format, pct));
                 repaint = true;
             }
-            let Some(buffers) = &mut self.pill.buffers else { return };
+            let Some(buffers) = &mut self.pill.buffers else { return false };
             if repaint {
                 self.pill.painted = line;
                 if let Some((canvas, drawn)) = render_pill(&format_fps_line(tenths, per), &layout) {
                     buffers.write(&canvas, drawn);
                 }
             }
-            let Some(drawn) = buffers.drawn else { return };
+            let Some(drawn) = buffers.drawn else { return false };
             let (w, h) = (drawn.0.min(width), drawn.1.min(height));
             let margin = layout.pill().2;
             let at = (hud_x(hud_right().load(Ordering::Relaxed), w, width, margin), hud_y(hud_bottom().load(Ordering::Relaxed), h, height, margin));
@@ -3888,8 +3888,9 @@ impl Menu {
                 // SAFETY: plain variable change, read by this thread.
                 unsafe { std::env::remove_var("DARNER_PANEL_SEE") };
                 self.changed = true;
+                return false;
             }
-            return;
+            return w != 0 && h != 0;
         }
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
             std::mem::forget(self.buffers.take());
@@ -3917,12 +3918,12 @@ impl Menu {
         } else {
             None
         };
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return false };
         if let Some((canvas, drawn)) = picture {
             buffers.write(&canvas, drawn);
         }
         // (Nothing to copy before the first picture is written.)
-        let Some(drawn) = buffers.drawn else { return };
+        let Some(drawn) = buffers.drawn else { return false };
         // The whole box in the middle, or the frame-rate line's in the corner.
         let (x, y, w, h) = if line.is_some() {
             let (w, h) = (drawn.0.min(width), drawn.1.min(height));
@@ -3959,6 +3960,7 @@ impl Menu {
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
+        w != 0 && h != 0
     }
 }
 
