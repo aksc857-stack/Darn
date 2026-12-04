@@ -911,11 +911,18 @@ pub fn run(
     if execute {
         use darner_loader::frame_rate::{asked_sim_step_max, patch_sim_step};
         if let Some(cap) = asked_sim_step_max() {
-            let size = image.info().size_of_image as usize;
-            // SAFETY: the image stays mapped and nothing of it has run yet.
-            match unsafe { patch_sim_step(image.base(), size, cap) } {
-                Ok(old) => println!("simulation step: cap {old:.4} s -> {cap:.4} s (DARNER_SIM_STEP_MAX)"),
-                Err(why) => eprintln!("simulation step: {why}"),
+            if build.is_none() {
+                // The cap is a fixed RVA of the known retail image; an unknown
+                // executable holding the same pair of floats there must not be
+                // patched by guess.
+                eprintln!("simulation step: DARNER_SIM_STEP_MAX={cap}: the title is not the known build; the cap is left as it is");
+            } else {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                match unsafe { patch_sim_step(image.base(), size, cap) } {
+                    Ok(old) => println!("simulation step: cap {old:.4} s -> {cap:.4} s (DARNER_SIM_STEP_MAX)"),
+                    Err(why) => eprintln!("simulation step: not patched: {why}"),
+                }
             }
         }
     }

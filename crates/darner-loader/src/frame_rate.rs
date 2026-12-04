@@ -75,7 +75,8 @@ pub fn parse_interval_ms(spec: &str) -> Option<f64> {
     spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
-/// The frame rate the title is given for an interval: `1000 / ms` rounded/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
+/// The frame rate the title is given for an interval: `1000 / ms` rounded
+/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
 /// "no limit"). `DARNER_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
@@ -279,8 +280,8 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 
 /// The title's simulation step cap: a float of 1/15 s (0x3D888889) in .rdata,
 /// with 1/1000 s (0x3A83126F) right after it. `+0x2226040` clamps each frame's
-/// timers to it, so below 15 fps game time falls behind the wall clock (at 13
-/// fps the world runs at about 87 %, at 6 fps about 45 %). Raising the cap lets
+/// timers to it, so below 15 fps game time falls behind the wall clock (at 14
+/// fps the world runs at about 93 %, at 6 fps about 40 %). Raising the cap lets
 /// the step follow the real frame time instead.
 pub const SIM_STEP_CAP: usize = 0x6159ec0;
 const SIM_STEP_CAP_STOCK: u32 = 0x3d88_8889;
@@ -291,13 +292,19 @@ const SIM_STEP_FLOOR_STOCK: u32 = 0x3a83_126f;
 /// stock cap. Bigger steps mean bigger jumps per frame when fps is low.
 pub fn asked_sim_step_max() -> Option<f32> {
     let spec = std::env::var("DARNER_SIM_STEP_MAX").ok()?;
-    match spec.trim().parse::<f32>() {
-        Ok(seconds) if seconds.is_finite() && (0.05..=1.0).contains(&seconds) => Some(seconds),
-        _ => {
+    match parse_sim_step_max(&spec) {
+        Some(seconds) => Some(seconds),
+        None => {
             eprintln!("Darner: DARNER_SIM_STEP_MAX={spec}: expected seconds from 0.05 to 1 (0.2 keeps 5 fps in real time)");
             None
         }
     }
+}
+
+/// `0.2` -> 0.2; not a finite number, or outside 0.05..=1.0 -> `None`.
+pub fn parse_sim_step_max(spec: &str) -> Option<f32> {
+    let seconds = spec.trim().parse::<f32>().ok()?;
+    (seconds.is_finite() && (0.05..=1.0).contains(&seconds)).then_some(seconds)
 }
 
 /// Patches the cap in place, and says what it was. Refuses unless the stock pair
@@ -331,7 +338,12 @@ pub unsafe fn patch_sim_step(base: usize, size: usize, cap: f32) -> Result<f32, 
     unsafe { std::ptr::write_unaligned(at as *mut u32, cap.to_bits()) };
     let mut restored = 0;
     // SAFETY: same page, putting the old protection back.
-    let _ = unsafe { VirtualProtect(at as *const _, 4, previous, &mut restored) };
+    if unsafe { VirtualProtect(at as *const _, 4, previous, &mut restored) } == 0 {
+        return Err(format!(
+            "the step cap is {cap:.4} s (written), but its page protection could not be put back: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
     Ok(old)
 }
 
@@ -364,6 +376,37 @@ mod tests {
         assert_eq!(title_rate(1000.0 / 1000.0, None), Some(1000));
         assert_eq!(title_rate(16667.0 / 1000.0, None), Some(60));
         assert_eq!(title_rate(33333.0 / 1000.0, None), Some(30));
+    }
+
+    #[test]
+    fn the_simulation_step_max_is_parsed() {
+        assert_eq!(parse_sim_step_max("0.2"), Some(0.2));
+        assert_eq!(parse_sim_step_max(" 0.05 "), Some(0.05));
+        assert_eq!(parse_sim_step_max("1"), Some(1.0));
+        assert_eq!(parse_sim_step_max("0.049"), None);
+        assert_eq!(parse_sim_step_max("1.01"), None);
+        assert_eq!(parse_sim_step_max("nan"), None);
+        assert_eq!(parse_sim_step_max("inf"), None);
+        assert_eq!(parse_sim_step_max(""), None);
+        assert_eq!(parse_sim_step_max("fast"), None);
+    }
+
+    /// The cap is written in place, the old value is returned, and a second
+    /// patch is refused once the stock pair is gone.
+    #[cfg(windows)]
+    #[test]
+    fn patches_the_simulation_step_cap() {
+        let mut bytes = vec![0u8; SIM_STEP_CAP + 16];
+        bytes[SIM_STEP_CAP..SIM_STEP_CAP + 4].copy_from_slice(&SIM_STEP_CAP_STOCK.to_le_bytes());
+        bytes[SIM_STEP_CAP + 4..SIM_STEP_CAP + 8].copy_from_slice(&SIM_STEP_FLOOR_STOCK.to_le_bytes());
+        let base = bytes.as_mut_ptr() as usize;
+        // SAFETY: the buffer is writable and longer than the cap's place.
+        let old = unsafe { patch_sim_step(base, bytes.len(), 0.2) }.unwrap();
+        assert!((old - 1.0 / 15.0).abs() < 1e-6);
+        let now = u32::from_le_bytes(bytes[SIM_STEP_CAP..SIM_STEP_CAP + 4].try_into().unwrap());
+        assert_eq!(now, 0.2f32.to_bits());
+        // SAFETY: as above; the stock pair is gone, so this is refused.
+        assert!(unsafe { patch_sim_step(base, bytes.len(), 0.3) }.is_err());
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
