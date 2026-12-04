@@ -69,6 +69,8 @@ pub(crate) const SKIN_STRUCTURE: &str = "DARNER_NR_SKIN";
 const HOST_NAME: &str = "dlssnr_host.dll";
 const RUNTIME_NAME: &str = "nvngx_dlssnr.dll";
 const BESIDE: &str = "dlss5";
+/// The folder in the Darner home that `darner get-dlss5` fills.
+const FETCHED: &str = "dlss5-sdk";
 const DEVELOPED_AT: &str = r"E:\D5 RENDER\D5 Render\DLSS5控制台";
 
 /// Whether the pass runs when nothing says otherwise. Off: it is a large share
@@ -169,6 +171,17 @@ fn locate(switch: &str, name: &str, developed: &str) -> Option<String> {
             }
             tried.push(candidate);
         }
+    }
+    // Where `darner get-dlss5` puts them: the Darner folder's `dlss5-sdk`, so F1 can turn
+    // the pass on in a run that started without it, and so a start needs no switches.
+    let home = std::env::var_os("DARNER_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir).join("darner")));
+    if let Some(fetched) = home.map(|home| home.join(FETCHED).join(name)) {
+        if fetched.is_file() {
+            return Some(fetched.to_string_lossy().into_owned());
+        }
+        tried.push(fetched);
     }
     let stock = std::path::Path::new(DEVELOPED_AT).join(developed).join(name);
     if stock.is_file() {

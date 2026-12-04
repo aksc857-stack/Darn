@@ -48,6 +48,10 @@ const FETCH_FSR: &str = include_str!("../../../scripts/get-amd-fsr.ps1");
 /// `scripts\get-d3d12.ps1`, run by Windows PowerShell.
 const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
+/// `scripts\get-dlss5.ps1`, run by Windows PowerShell: the community DLSS 5 neural
+/// rendering bridge and runtime (`crate::neural` in `darner-gpu` loads them).
+const FETCH_DLSS5: &str = include_str!("../../../scripts/get-dlss5.ps1");
+
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
@@ -954,12 +958,64 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
 }
 
+/// Where `darner get-dlss5` puts the DLSS 5 neural rendering files.
+fn dlss5_home() -> Result<PathBuf> {
+    Ok(home()?.join("dlss5-sdk"))
+}
+
+/// The two files `crate::neural` loads: the community bridge, and the runtime it asks
+/// the driver for.
+const DLSS5_FILES: [&str; 2] = ["dlssnr_host.dll", "nvngx_dlssnr.dll"];
+
+/// Whether a fetch into `dir` finished: both files are there. One of them alone is a
+/// fetch that stopped part way, and is fetched again rather than used.
+fn fetched_dlss5(dir: &Path) -> bool {
+    DLSS5_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// The folder with the DLSS 5 files: the one `DARNER_NR_HOST` names (its folder), where
+/// `get-dlss5` puts them, or a `dlss5` folder beside this program. `None` when there are
+/// none, which the pass treats as off.
+fn dlss5_dir(here: &Path) -> Option<PathBuf> {
+    let named = std::env::var_os("DARNER_NR_HOST")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let ours = dlss5_home().ok().filter(|d| fetched_dlss5(d));
+    let beside = [here.join("dlss5"), here.to_path_buf()];
+    named.into_iter().chain(ours).chain(beside).find(|d| fetched_dlss5(d))
+}
+
+/// Runs the DLSS 5 fetcher: the community bridge and runtime into `to`.
+fn fetch_dlss5(to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let script = to.join("get-dlss5.ps1");
+    std::fs::write(&script, FETCH_DLSS5).with_context(|| format!("writing {}", script.display()))?;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-To")
+        .arg(to)
+        .status()
+        .context("starting Windows PowerShell")?;
+    let _ = std::fs::remove_file(&script);
+    anyhow::ensure!(
+        status.success() && fetched_dlss5(to),
+        "the DLSS 5 files did not arrive (see above); the pass stays off and the title draws its own frames"
+    );
+    Ok(())
+}
+
+/// `darner get-dlss5`.
+pub(crate) fn get_dlss5() -> Result<()> {
+    let to = dlss5_home()?;
+    fetch_dlss5(&to)
+}
+
 /// Where `darner get-fsr` puts AMD's files.
 fn amd_home() -> Result<PathBuf> {
     Ok(home()?.join("amd-fidelityfx"))
-}
-
-fn has_fsr(dir: &Path) -> bool {
+}fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
@@ -2498,6 +2554,24 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
         if let Some(dir) = fidelityfx_dir(&here, uses_pc_fsr) {
             s.insert("DARNER_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
+        }
+    }
+    // DLSS 5 neural rendering (`DARNER_NR`, crate `darner-gpu`'s neural): the community
+    // bridge and runtime, where `get-dlss5` put them or in a `dlss5` folder beside this
+    // program. Named only when the pass is asked for and neither path was given, so a
+    // player's own `DARNER_NR_HOST` stands.
+    if s.get("DARNER_NR").is_some_and(|v| v != "0" && !v.is_empty()) {
+        match dlss5_dir(&here) {
+            Some(dir) => {
+                for (key, file) in [("DARNER_NR_HOST", DLSS5_FILES[0]), ("DARNER_NR_RUNTIME", DLSS5_FILES[1])] {
+                    if !s.contains_key(key) && std::env::var_os(key).is_none() {
+                        s.insert(key.to_owned(), dir.join(file).to_string_lossy().into_owned());
+                    }
+                }
+            }
+            // Once, and only with the pass asked for: how to fetch them, and that the
+            // title runs either way.
+            None => println!("{}", tr("play.dlss5.missing")),
         }
     }
     // #167's structured view starts (DARNER_VIEW_START_REMAINDER) off on AMD cards unless set:

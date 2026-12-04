@@ -444,6 +444,9 @@ enum Command {
     #[command(about = i18n::text("cli.command.get_dlss"))]
     GetDlss,
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.get_dlss5"))]
+    GetDlss5,
+    #[cfg(windows)]
     #[command(about = i18n::text("cli.command.get_fsr"))]
     GetFsr,
     #[cfg(windows)]
@@ -822,6 +825,8 @@ fn main() -> Result<()> {
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
+        #[cfg(windows)]
+        Command::GetDlss5 => play::get_dlss5(),
         #[cfg(windows)]
         Command::GetFsr => play::get_fsr(),
         #[cfg(windows)]
