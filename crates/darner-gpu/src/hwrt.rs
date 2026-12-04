@@ -2012,11 +2012,20 @@ struct HostAs {
     /// A BLAS: a compacted copy the host made ([`HwRtManager::compact_work`]),
     /// its buffer just the size of what it holds.
     compacted: bool,
-    /// A BLAS, with [`compact_on`]: the console addresses the lookup table
-    /// gave it (each once, [`note_key`]; written under the table's write
-    /// lock, or before it is put in). Some may name another structure since:
-    /// only those that still name this one count. Lock order: after `as_map`.
+    /// A BLAS, with [`compact_on`] or [`evacuate_on`]: the console addresses
+    /// the lookup table gave it (each once, [`note_key`]; written under the
+    /// table's write lock, or before it is put in). Some may name another
+    /// structure since: only those that still name this one count. Lock
+    /// order: after `as_map`.
     keys: Mutex<Vec<u64>>,
+    /// A BLAS with a buffer of its own placed in a shared heap: which
+    /// ([`heap_id`]; 0: none, committed). The heap outlives it (its units
+    /// are given back only when the buffer goes).
+    heap: usize,
+    /// A BLAS: the frame it was last built into, refitted, read as a refit's
+    /// source, or made (`emit_blas_wave`): one left alone for a while may be
+    /// moved out of its heap ([`HwRtManager::evacuate_work`]).
+    touched: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2027,6 +2036,11 @@ unsafe impl Sync for HostAs {}
 impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
+        if self.heap != 0 && evacuate_on() {
+            // Out of its heap's index ([`heap_blases`]; the address
+            // `Arc::as_ptr` gave it there).
+            unindex_blas(self.heap, std::ptr::from_ref::<HostAs>(self) as usize);
+        }
         // Defer GPU resource release past in-flight submissions; a BLAS's
         // bytes are counted freed then too.
         match self.memory.take() {
@@ -2230,9 +2244,9 @@ impl<B> CompactQueue<B> {
 
 /// `key` names `entry` in the lookup table from now on (under the table's
 /// write lock, or before it is put in): one of its [`HostAs::keys`], once.
-/// Only for a BLAS, with [`compact_on`].
+/// Only for a BLAS, with [`compact_on`] or [`evacuate_on`].
 fn note_key(entry: &HostAs, key: u64) {
-    if entry.kind != AsKind::Blas || !compact_on() {
+    if entry.kind != AsKind::Blas || !(compact_on() || evacuate_on()) {
         return;
     }
     let mut keys = entry.keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -2336,6 +2350,345 @@ fn compact_line(mgr: &HwRtManager) {
         c(9),
         c(10),
         c(11),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BLAS heaps emptied to be given back (DARNER_HW_RT_HEAP_EVACUATE)
+// ---------------------------------------------------------------------------
+//
+// The shared BLAS heaps are kept for the rest of the run, and the units the
+// BLASes give back (those evicted, built anew elsewhere, or compacted) lie in
+// every heap: a few structures that stay keep each one. 2026-12-04 (RTX 4070
+// Ti, 12 GB, a fork of this tree with `DARNER_HW_RT_COMPACT=1`, 18 minutes):
+// 24-26 heaps (1,536-1,664 MB) from minute 6 on for 960-1,130 MB of units in
+// use (60-71 % full).
+//
+// With the switch, once a frame (`blas_work`, behind the compaction):
+// - while the other heaps that hold something have room for all that the
+//   emptiest holds and [`EVACUATE_SLACK_UNITS`] more ([`evacuate_pick`]), that
+//   one is emptied: no run is taken from it while another heap has one
+//   ([`BlasHeap::draining`]), and its BLASes built without update and left
+//   alone for [`EVACUATE_STABLE_FRAMES`] frames are copied as they are
+//   (`COPY_MODE_CLONE`) into buffers of the same size in the other heaps,
+//   within the compaction's share of a frame ([`compact_pick`]), never into a
+//   new heap nor an empty one ([`place_blas_moved`]). Every console address
+//   that named the old buffer names the new one, and top levels are given it
+//   from the submission of the list that copies it, exactly as a compacted
+//   one ([`HwRtManager::compact_work`]);
+// - the old buffers go past the fences when their last holders do; the heap
+//   is empty then, and is let go at the next look ([`evacuate_victim`]),
+//   itself past the fences;
+// - one whose units in use do not go down for [`EVACUATE_STUCK_FRAMES`] frames
+//   (something stays that is not moved: a structure refitted, one the title
+//   builds again and again, one no other heap has a run for) is left as it
+//   is, and not chosen again for [`EVACUATE_BAR_FRAMES`] frames.
+// Nothing changes in what is built or traced: a clone is the same structure.
+// Only structures built without update are moved: a refit recorded on
+// another thread reads its source from the lookup table, which names the new
+// buffer before the list that copies it is submitted. A BLAS waiting to be
+// compacted is left to the compaction, which places it outside the heap
+// being emptied all the same.
+//
+// Locks: [`evacuation`], then [`blas_heaps`], then one heap's units
+// ([`evacuate_victim`]); [`evacuation`] is never held with one of the
+// manager's locks. The copies: `as_map`, then `shown`, as everywhere;
+// [`heap_blases`] after `as_map`, with nothing locked under it; a structure's
+// `keys` after `as_map`.
+
+/// `DARNER_HW_RT_HEAP_EVACUATE=1` (off by default; being measured): the
+/// emptiest BLAS heap is emptied into the others and given back (above).
+/// Unset: nothing of it runs. Only with the heaps (`DARNER_HW_RT_BLAS_HEAPS`).
+fn evacuate_on() -> bool {
+    crate::asked_for!("DARNER_HW_RT_HEAP_EVACUATE") && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS")
+}
+
+/// Frames a BLAS is left alone (not built into, refitted, nor read by a
+/// refit) before it is moved: one the title builds every frame takes a new
+/// buffer by itself, and a moved one would be built again at once.
+const EVACUATE_STABLE_FRAMES: u64 = 30;
+/// Units of room the other heaps keep past what the emptied heap holds: the
+/// BLASes made each frame find a run without a new heap.
+const EVACUATE_SLACK_UNITS: usize = 2 * BLAS_HEAP_UNITS;
+/// Frames a heap being emptied may go without fewer units in use before it
+/// is given up (past the compaction's wait and its tries)...
+const EVACUATE_STUCK_FRAMES: u64 = 600;
+/// ...and frames it is not chosen again then.
+const EVACUATE_BAR_FRAMES: u64 = 3600;
+/// Frames before a BLAS that could not be moved is looked at again.
+const EVACUATE_RETRY_FRAMES: u64 = 30;
+
+/// The heaps emptied, since the start: 0 heaps chosen, 1 emptied, 2 given up
+/// (stuck), 3 BLASes moved, 4 their bytes, 5 BLASes no other heap had a run
+/// for (tried again later); 6 units still in use in the heap being emptied
+/// now (0: none); 7 BLASes left where they are because a build was recorded
+/// into them between the look and the table's write lock; 10 heaps let go.
+/// The CPU time it takes, nanoseconds since the last report line
+/// ([`evacuate_line`]): 8 the work in `blas_work` (all its calls), 9 the most
+/// of it in one call.
+static EVACUATE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Adds the time since `since` to [`EVACUATE`]`[i]` (nanoseconds); the
+/// nanoseconds added.
+fn evacuate_time(i: usize, since: std::time::Instant) -> u64 {
+    let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    EVACUATE[i].fetch_add(ns, Ordering::Relaxed);
+    ns
+}
+
+/// The BLASes placed in each heap ([`evacuate_on`] only), by [`heap_id`] and
+/// then by their `HostAs` address: [`HwRtManager::evacuate_work`] looks
+/// through those of the heap being emptied instead of the whole lookup
+/// table. Put in as a structure is made ([`index_blas`]), taken out as it
+/// goes (`HostAs`'s drop, [`unindex_blas`]). Nothing is locked under it, and
+/// a `Weak` of it is upgraded only out of it (a structure dropped under it
+/// would lock it again).
+#[allow(clippy::type_complexity)]
+fn heap_blases() -> &'static Mutex<HashMap<usize, HashMap<usize, std::sync::Weak<HostAs>>>> {
+    static PLACED: OnceLock<Mutex<HashMap<usize, HashMap<usize, std::sync::Weak<HostAs>>>>> = OnceLock::new();
+    PLACED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A structure just made, placed in a heap: into that heap's index
+/// ([`heap_blases`]).
+fn index_blas(entry: &Arc<HostAs>) {
+    if entry.heap == 0 || !evacuate_on() {
+        return;
+    }
+    heap_blases()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(entry.heap)
+        .or_default()
+        .insert(Arc::as_ptr(entry) as usize, Arc::downgrade(entry));
+}
+
+/// The structure at `ptr` in heap `heap` goes: out of the index. (The `Weak`
+/// dropped here keeps its memory until then, so no other structure has that
+/// address meanwhile.)
+fn unindex_blas(heap: usize, ptr: usize) {
+    let mut index = heap_blases().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(placed) = index.get_mut(&heap) {
+        placed.remove(&ptr);
+        if placed.is_empty() {
+            index.remove(&heap);
+        }
+    }
+}
+
+/// A heap as the choice sees it: its units in use, and whether it is not to
+/// be chosen for now (given up lately).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapLook {
+    used: usize,
+    barred: bool,
+}
+
+/// The free units of the heaps other than `victim` that hold something, of
+/// `total` units each: where its structures may go. Not an empty heap: with
+/// one filled, no heap fewer would be held.
+fn evacuate_room(heaps: &[HeapLook], victim: usize, total: usize) -> usize {
+    heaps
+        .iter()
+        .enumerate()
+        .filter(|&(i, h)| i != victim && h.used > 0)
+        .map(|(_, h)| total.saturating_sub(h.used))
+        .sum()
+}
+
+/// Whether all that heap `victim` holds fits in the others with `slack`
+/// units to spare ([`evacuate_room`]). Never an empty heap, nor one past the
+/// end.
+fn evacuate_fits(heaps: &[HeapLook], victim: usize, total: usize, slack: usize) -> bool {
+    heaps.get(victim).is_some_and(|h| h.used > 0 && evacuate_room(heaps, victim, total) >= h.used.saturating_add(slack))
+}
+
+/// The heap to empty: the one with the fewest units in use (the newest of
+/// equals) among those not barred whose structures fit elsewhere
+/// ([`evacuate_fits`]).
+fn evacuate_pick(heaps: &[HeapLook], total: usize, slack: usize) -> Option<usize> {
+    (0..heaps.len())
+        .filter(|&i| !heaps[i].barred && evacuate_fits(heaps, i, total, slack))
+        .min_by_key(|&i| (heaps[i].used, std::cmp::Reverse(i)))
+}
+
+/// How a heap being emptied fares ([`evacuate_look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emptying {
+    /// Nothing is placed in it any more.
+    Empty,
+    /// Still going down, or not for long enough to give it up.
+    Going,
+    /// No fewer units in use for too long.
+    Stuck,
+}
+
+/// A heap being emptied has `used` units in use at frame `now`; `least` and
+/// `since`: the fewest seen so far and the frame they were first seen, kept
+/// here. [`Emptying::Stuck`] once `stuck` frames passed with no fewer.
+fn evacuate_look(used: usize, least: &mut usize, since: &mut u64, now: u64, stuck: u64) -> Emptying {
+    if used == 0 {
+        return Emptying::Empty;
+    }
+    if used < *least {
+        *least = used;
+        *since = now;
+        return Emptying::Going;
+    }
+    if now.saturating_sub(*since) >= stuck { Emptying::Stuck } else { Emptying::Going }
+}
+
+/// Whether a BLAS last touched at frame `touched` ([`HostAs::touched`]) was
+/// left alone long enough at frame `now` to be moved.
+fn evacuate_left_alone(touched: u64, now: u64) -> bool {
+    now.saturating_sub(touched) >= EVACUATE_STABLE_FRAMES
+}
+
+/// The heap being emptied, and what was learnt of the others.
+struct Evacuation {
+    /// The frame of the last look ([`evacuate_victim`]): once a frame.
+    frame: u64,
+    /// The heap being emptied.
+    victim: Option<Arc<BlasHeap>>,
+    /// Its fewest units in use so far, and the frame they were first seen.
+    least: usize,
+    since: u64,
+    /// Heaps given up ([`heap_id`]), each with the frame it may be chosen again.
+    barred: HashMap<usize, u64>,
+    /// BLASes (their `HostAs`) that could not be moved (held by a list in
+    /// flight, not shown yet, or no other heap had a run for them), each with
+    /// the frame it is looked at again.
+    refused: HashMap<usize, u64>,
+}
+
+fn evacuation() -> &'static Mutex<Evacuation> {
+    static STATE: OnceLock<Mutex<Evacuation>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(Evacuation {
+            frame: u64::MAX,
+            victim: None,
+            least: 0,
+            since: 0,
+            barred: HashMap::new(),
+            refused: HashMap::new(),
+        })
+    })
+}
+
+/// The units in use in `heap`.
+fn heap_used(heap: &BlasHeap) -> usize {
+    BLAS_HEAP_UNITS - heap.used.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
+/// At frame `frame`, the first time it is asked this frame: the heap to move
+/// BLASes out of, if any. The one being emptied while it goes down
+/// ([`evacuate_look`]); once it is empty it is let go, and once it is given
+/// up it is a heap as any other; then the next ([`evacuate_pick`]), marked so
+/// that no run is taken from it while another heap has one ([`take_units`]).
+fn evacuate_victim(frame: u64) -> Option<Arc<BlasHeap>> {
+    let mut guard = evacuation().lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
+    if state.frame == frame {
+        return None;
+    }
+    state.frame = frame;
+    state.barred.retain(|_, until| *until > frame);
+    state.refused.retain(|_, until| *until > frame);
+    if let Some(heap) = state.victim.take() {
+        match evacuate_look(heap_used(&heap), &mut state.least, &mut state.since, frame, EVACUATE_STUCK_FRAMES) {
+            Emptying::Empty => {
+                // Every buffer placed in it is gone (its units come back as
+                // the runtime releases it, past the fences of every list that
+                // named it). Under the heaps' lock, where runs are taken, it
+                // is looked at again and taken out; the heap itself goes past
+                // the fences too.
+                let let_go = {
+                    let mut heaps = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+                    match heaps.iter().position(|h| Arc::ptr_eq(h, &heap)) {
+                        Some(i) if heap_used(&heap) == 0 => Some(heaps.remove(i)),
+                        _ => None,
+                    }
+                };
+                EVACUATE[1].fetch_add(1, Ordering::Relaxed);
+                match let_go {
+                    Some(gone) => {
+                        EVACUATE[10].fetch_add(1, Ordering::Relaxed);
+                        BLAS_HEAP_STATS[2].fetch_sub(1, Ordering::Relaxed);
+                        retire(gone);
+                    }
+                    // (Taken from again since, in place of a new heap.)
+                    None => heap.draining.store(false, Ordering::Relaxed),
+                }
+            }
+            Emptying::Stuck => {
+                heap.draining.store(false, Ordering::Relaxed);
+                state.barred.insert(heap_id(&heap), frame.saturating_add(EVACUATE_BAR_FRAMES));
+                EVACUATE[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Emptying::Going => {
+                EVACUATE[6].store(heap_used(&heap) as u64, Ordering::Relaxed);
+                state.victim = Some(heap.clone());
+                return Some(heap);
+            }
+        }
+        state.refused.clear();
+    }
+    EVACUATE[6].store(0, Ordering::Relaxed);
+    let heaps: Vec<Arc<BlasHeap>> = blas_heaps().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let looks: Vec<HeapLook> = heaps
+        .iter()
+        .map(|h| HeapLook { used: heap_used(h), barred: state.barred.contains_key(&heap_id(h)) })
+        .collect();
+    let heap = heaps.get(evacuate_pick(&looks, BLAS_HEAP_UNITS, EVACUATE_SLACK_UNITS)?)?.clone();
+    heap.draining.store(true, Ordering::Relaxed);
+    let used = heap_used(&heap);
+    state.least = used;
+    state.since = frame;
+    state.victim = Some(heap.clone());
+    EVACUATE[0].fetch_add(1, Ordering::Relaxed);
+    EVACUATE[6].store(used as u64, Ordering::Relaxed);
+    Some(heap)
+}
+
+/// The BLASes `later` (their `HostAs`) could not be moved at frame `frame`:
+/// not looked at again for [`EVACUATE_RETRY_FRAMES`] frames
+/// ([`Evacuation::refused`]). Nothing is locked around it.
+fn evacuate_later(later: Vec<usize>, frame: u64) {
+    if later.is_empty() {
+        return;
+    }
+    let again = frame.saturating_add(EVACUATE_RETRY_FRAMES);
+    let mut state = evacuation().lock().unwrap_or_else(|e| e.into_inner());
+    state.refused.extend(later.into_iter().map(|ptr| (ptr, again)));
+}
+
+/// The line about the heaps emptied, with the report ([`evacuate_on`] only).
+/// The CPU time over the `frames` frames since the last line, per frame.
+fn evacuate_line(frames: f64) {
+    if !evacuate_on() {
+        return;
+    }
+    let e = |i: usize| EVACUATE[i].load(Ordering::Relaxed);
+    let work_us = EVACUATE[8].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1.0);
+    let most_us = EVACUATE[9].swap(0, Ordering::Relaxed) / 1000;
+    let heaps = BLAS_HEAP_STATS[2].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT BLAS heaps emptied (DARNER_HW_RT_HEAP_EVACUATE=1; BLASes left alone {EVACUATE_STABLE_FRAMES} frames, \
+         at most {COMPACT_PER_FRAME} / {} MB a frame, {} MB of room kept): {heaps} heaps of {} MB; heaps chosen {}, \
+         emptied {}, let go {}, given up {}, {} MB left in the one being emptied; BLASes moved {} ({} MB), no room \
+         elsewhere {}, built into since the look {}; CPU {work_us:.1} us/frame (most in one call {most_us} us)",
+        COMPACT_BYTES_PER_FRAME >> 20,
+        (EVACUATE_SLACK_UNITS as u64 * BLAS_HEAP_UNIT) >> 20,
+        BLAS_HEAP_BYTES >> 20,
+        e(0),
+        e(1),
+        e(10),
+        e(2),
+        (e(6) * BLAS_HEAP_UNIT) >> 20,
+        e(3),
+        e(4) >> 20,
+        e(5),
+        e(7),
     );
 }
 
@@ -2656,6 +3009,7 @@ pub(crate) fn report_line(frames: f64) {
         spare >> 20,
     );
     compact_line(mgr);
+    evacuate_line(frames);
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.bytes)
@@ -2864,6 +3218,15 @@ struct BlasHeap {
     heap: ID3D12Heap,
     /// Bit set: the unit is in use. With the free units' count.
     used: Mutex<([u64; BLAS_HEAP_UNITS / 64], usize)>,
+    /// Being emptied (`DARNER_HW_RT_HEAP_EVACUATE`, [`evacuate_victim`]): a
+    /// run is taken from it only when no other heap has one, in place of a
+    /// new heap.
+    draining: std::sync::atomic::AtomicBool,
+}
+
+/// A heap's identity ([`HostAs::heap`]; 0: none, a committed buffer).
+fn heap_id(heap: &Arc<BlasHeap>) -> usize {
+    Arc::as_ptr(heap) as usize
 }
 
 // SAFETY: D3D12 heaps are free-threaded; the bitmap is under its mutex.
@@ -2962,19 +3325,35 @@ fn slot_return(slot: SlotReturn) -> windows::core::IUnknown {
 const SLOT_RETURN_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x6d61_7262_4c41_5348_6561_7053_6c6f_7431);
 
 /// A run of `units` in one of the heaps, a new heap made if none has one.
-fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usize)> {
+/// A heap being emptied ([`BlasHeap::draining`]) is taken from last, before
+/// a new heap is made. Not `grow` (a structure moved out of a heap being
+/// emptied, [`HwRtManager::evacuate_work`]): only in a heap that holds
+/// something and is not being emptied, and none is made (`None` then).
+fn take_units(device: &ID3D12Device, units: usize, grow: bool) -> Option<(Arc<BlasHeap>, usize)> {
     let mut heaps = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
-    // The newest first: the older ones are the more crowded.
-    for heap in heaps.iter().rev() {
-        let mut used = heap.used.lock().unwrap_or_else(|e| e.into_inner());
-        if used.1 < units {
-            continue;
+    // The newest first: the older ones are the more crowded. Those being
+    // emptied on a second pass, and not for a structure moved.
+    for draining in [false, true] {
+        if draining && !grow {
+            break;
         }
-        if let Some(start) = first_free_run(&used.0, units) {
-            mark_units(&mut used.0, start, units, true);
-            used.1 -= units;
-            return Some((heap.clone(), start));
+        for heap in heaps.iter().rev() {
+            if heap.draining.load(Ordering::Relaxed) != draining {
+                continue;
+            }
+            let mut used = heap.used.lock().unwrap_or_else(|e| e.into_inner());
+            if used.1 < units || (!grow && used.1 == BLAS_HEAP_UNITS) {
+                continue;
+            }
+            if let Some(start) = first_free_run(&used.0, units) {
+                mark_units(&mut used.0, start, units, true);
+                used.1 -= units;
+                return Some((heap.clone(), start));
+            }
         }
+    }
+    if !grow {
+        return None;
     }
     let mut made: Option<ID3D12Heap> = None;
     // SAFETY: plain heap creation.
@@ -2995,18 +3374,23 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usi
     BLAS_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
     let mut used = ([0u64; BLAS_HEAP_UNITS / 64], BLAS_HEAP_UNITS - units);
     mark_units(&mut used.0, 0, units, true);
-    let heap = Arc::new(BlasHeap { heap, used: Mutex::new(used) });
+    let heap = Arc::new(BlasHeap {
+        heap,
+        used: Mutex::new(used),
+        draining: std::sync::atomic::AtomicBool::new(false),
+    });
     heaps.push(heap.clone());
     Some((heap, 0))
 }
 
 /// A BLAS buffer of `bytes`: placed in a shared heap when it fits one and
-/// the switch is on, else committed ([`create_default_buffer`]).
-fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+/// the switch is on, else committed ([`create_default_buffer`]). With the
+/// heap it is placed in ([`heap_id`]; 0: committed).
+fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<(ID3D12Resource, usize)> {
     let started = std::time::Instant::now();
     let width = bytes.max(256).next_multiple_of(256);
     let placed = if width <= BLAS_HEAP_LARGEST && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS") {
-        place_blas_buffer(device, width)
+        place_blas_buffer(device, width, true)
     } else {
         None
     };
@@ -3023,15 +3407,18 @@ fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Resul
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             )
+            .map(|res| (res, 0))
         }
     };
     BLAS_HEAP_STATS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     res
 }
 
-fn place_blas_buffer(device: &ID3D12Device, width: u64) -> Option<ID3D12Resource> {
+/// A buffer of `width` bytes placed in one of the shared heaps (`grow`: a new
+/// heap if none has room, [`take_units`]), with that heap ([`heap_id`]).
+fn place_blas_buffer(device: &ID3D12Device, width: u64, grow: bool) -> Option<(ID3D12Resource, usize)> {
     let units = width.div_ceil(BLAS_HEAP_UNIT) as usize;
-    let (heap, start) = take_units(device, units)?;
+    let (heap, start) = take_units(device, units, grow)?;
     // From here on the units go back when `ret` (or the buffer holding it) goes.
     BLAS_HEAP_STATS[4].fetch_add(units as u64, Ordering::Relaxed);
     let ret = slot_return(SlotReturn { heap: heap.clone(), start, units });
@@ -3063,7 +3450,28 @@ fn place_blas_buffer(device: &ID3D12Device, width: u64) -> Option<ID3D12Resource
     // SAFETY: a plain call on a live object; the runtime holds `ret` until
     // the buffer goes, then releases it (its units go back).
     unsafe { res.SetPrivateDataInterface(&SLOT_RETURN_GUID, &ret) }.ok()?;
-    Some(res)
+    Some((res, heap_id(&heap)))
+}
+
+/// A buffer of its own for a BLAS of `bytes` moved out of a heap being
+/// emptied ([`HwRtManager::evacuate_work`]): placed in a heap that holds
+/// something already and is not being emptied, counted and named (`label`)
+/// as a structure's; its address and its heap ([`heap_id`]). `None` if no
+/// such heap has room: no heap is made for it, nor a committed buffer.
+fn place_blas_moved(device: &ID3D12Device, bytes: u64, label: impl FnOnce() -> String) -> Option<(ID3D12Resource, u64, usize)> {
+    let started = std::time::Instant::now();
+    let width = bytes.max(256).next_multiple_of(256);
+    if width > BLAS_HEAP_LARGEST {
+        return None;
+    }
+    let (buffer, heap) = place_blas_buffer(device, width, false)?;
+    BLAS_HEAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+    BLAS_HEAP_STATS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+    name(&buffer, label);
+    // SAFETY: live resource.
+    let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu_va, heap))
 }
 
 // ---------------------------------------------------------------------------
@@ -3473,6 +3881,8 @@ impl HwRtManager {
             generation: AtomicU64::new(0),
             compacted: false,
             keys: Mutex::new(Vec::new()),
+            heap: 0,
+            touched: AtomicU64::new(0),
         }))
     }
 
@@ -3704,7 +4114,7 @@ impl HwRtManager {
         let mut swaps: Vec<(Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(go.len());
         for (old, compacted, _) in go {
             let width = compacted.max(256).next_multiple_of(256);
-            let Ok(buffer) = create_blas_buffer(&self.device, width) else {
+            let Ok((buffer, heap)) = create_blas_buffer(&self.device, width) else {
                 COMPACT[10].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
@@ -3729,7 +4139,10 @@ impl HwRtManager {
                 compacted: true,
                 // (Given the addresses it takes over, below.)
                 keys: Mutex::new(Vec::new()),
+                heap,
+                touched: AtomicU64::new(frame),
             });
+            index_blas(&new);
             list.keep(&old.buffer);
             list.hold(Box::new(old.clone()));
             list.keep(&new.buffer);
@@ -3795,6 +4208,260 @@ impl HwRtManager {
         // whose lookup entry names another structure already.)
         let shows: HashMap<u64, Shown> = swaps.iter().map(|(old, new)| (old.gpu_va, new.shown())).collect();
         drop(swaps);
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut gone = Vec::new();
+            {
+                let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+                for s in shown.values_mut() {
+                    if let Some(new) = shows.get(&s.gpu_va) {
+                        gone.push(std::mem::replace(s, new.clone()));
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+                retire(gone);
+            }
+        });
+    }
+
+    /// Once a frame ([`evacuate_on`]), behind [`Self::compact_work`]: BLASes
+    /// of the heap being emptied ([`evacuate_victim`]) are copied as they are
+    /// (`COPY_MODE_CLONE`) into buffers of the same size in the other heaps
+    /// ([`place_blas_moved`]), the largest first, within the frame's share
+    /// ([`compact_pick`], the compaction's bounds), and every console address
+    /// that named the old buffer names the new one. `busy`: the console
+    /// addresses this frame's builds in `list` name (left where they are).
+    ///
+    /// One is moved only if it was built without update (never refitted nor
+    /// a refit's source: a refit recorded on another thread reads its source
+    /// from the lookup table, which names the new buffer before the copy is
+    /// submitted), has a buffer of its own in that heap, was left alone for
+    /// [`EVACUATE_STABLE_FRAMES`] frames ([`HostAs::touched`]), is not waiting
+    /// to be compacted, and, under the lookup table's write lock: the table
+    /// still names it, top levels are given this very buffer at one of its
+    /// addresses (`shown`: the list that built or copied it was submitted, so
+    /// it runs before `list` on the one queue), and nothing but the table
+    /// holds it, its generation unchanged since the look (as in
+    /// [`Self::compact_work`]: no build into it is recorded meanwhile).
+    ///
+    /// From there on all is as in [`Self::compact_work`]: this and `list` hold
+    /// the old one, so no build takes it in place; top levels are given the
+    /// new buffer from when `list` is submitted, only where they are still
+    /// given the old one; the old buffer goes past the fences with its last
+    /// holder, and its units go back to the heap then. The new one is as the
+    /// old one was (its size, flags, geometry and builds so far).
+    fn evacuate_work(&self, list: &HostList, frame: u64, busy: &std::collections::HashSet<u64>) {
+        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+            return;
+        };
+        // (Held to the end: its address names no other heap meanwhile.)
+        let Some(victim) = evacuate_victim(frame) else { return };
+        let id = heap_id(&victim);
+        let refused: std::collections::HashSet<usize> =
+            evacuation().lock().unwrap_or_else(|e| e.into_inner()).refused.keys().copied().collect();
+        // Those the compaction has: left to it (their old buffers go the same way).
+        let queued: std::collections::HashSet<usize> = if compact_on() {
+            let queue = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+            queue.waiting.iter().chain(queue.again.iter()).map(|w| w.blas.as_ptr() as usize).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        // The heap's BLASes ([`heap_blases`]: not the whole table).
+        let placed: Vec<std::sync::Weak<HostAs>> = heap_blases()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|placed| placed.values().cloned().collect())
+            .unwrap_or_default();
+        // (Upgraded out of the index's lock; those left out are dropped here,
+        // out of every lock: a structure retires past the fences.)
+        let looked: Vec<(Arc<HostAs>, u64)> = placed
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|blas| {
+                let generation = blas.generation.load(Ordering::Acquire);
+                let ptr = Arc::as_ptr(&blas) as usize;
+                (blas.kind == AsKind::Blas
+                    && !blas.allow_update
+                    && (blas.compacted || generation != 0)
+                    && evacuate_left_alone(blas.touched.load(Ordering::Relaxed), frame)
+                    && !queued.contains(&ptr)
+                    && !refused.contains(&ptr))
+                .then_some((blas, generation))
+            })
+            .collect();
+        drop(placed);
+        if looked.is_empty() {
+            return;
+        }
+        // Those the table still names ([`HostAs::keys`]), at no address this
+        // list builds or reads this frame. (Those left out are dropped here,
+        // out of the lock.)
+        let mut live: Vec<(Arc<HostAs>, u64)> = Vec::with_capacity(looked.len());
+        let mut left: Vec<Arc<HostAs>> = Vec::new();
+        {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            for (blas, generation) in looked {
+                let (named, busy_now) = {
+                    let keys = blas.keys.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        keys.iter().any(|k| map.get(k).is_some_and(|e| Arc::ptr_eq(e, &blas))),
+                        keys.iter().any(|k| busy.contains(k)),
+                    )
+                };
+                if named && !busy_now {
+                    live.push((blas, generation));
+                } else {
+                    left.push(blas);
+                }
+            }
+        }
+        drop(left);
+        if live.is_empty() {
+            return;
+        }
+        live.sort_by_key(|(blas, _)| (std::cmp::Reverse(blas.size), blas.gpu_va));
+        let sizes: Vec<u64> = live.iter().map(|(blas, _)| blas.size).collect();
+        // (The rest, dropped here, another frame.)
+        live.truncate(compact_pick(&sizes, COMPACT_PER_FRAME, COMPACT_BYTES_PER_FRAME));
+        let mut go: Vec<Arc<HostAs>> = Vec::with_capacity(live.len());
+        // (Dropped out of the locks: a structure retires past the fences.)
+        let mut not_going: Vec<Arc<HostAs>> = Vec::new();
+        {
+            let map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+            for (blas, generation) in live {
+                let keys: Vec<u64> = blas
+                    .keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .filter(|k| map.get(k).is_some_and(|e| Arc::ptr_eq(e, &blas)))
+                    .collect();
+                let submitted = keys.iter().any(|k| shown.get(k).is_some_and(|s| s.gpu_va == blas.gpu_va));
+                // The count first, then the generation (as in `compact_work`).
+                let alone = !keys.is_empty() && Arc::strong_count(&blas) == keys.len() + 1;
+                std::sync::atomic::fence(Ordering::Acquire);
+                let unchanged = blas.generation.load(Ordering::Acquire) == generation
+                    && evacuate_left_alone(blas.touched.load(Ordering::Relaxed), frame);
+                if alone && submitted && unchanged {
+                    go.push(blas);
+                } else {
+                    if !unchanged {
+                        EVACUATE[7].fetch_add(1, Ordering::Relaxed);
+                    }
+                    not_going.push(blas);
+                }
+            }
+            drop(shown);
+            drop(map);
+        }
+        // Those not moved now (held by a list in flight, not shown, or with
+        // no room elsewhere, below) are looked at again later, so that the
+        // others of the heap have their turn meanwhile.
+        let mut later: Vec<usize> = not_going.iter().map(|blas| Arc::as_ptr(blas) as usize).collect();
+        drop(not_going);
+        if go.is_empty() {
+            evacuate_later(later, frame);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let n = go.len();
+            list.note_op(|| format!("hardware RT: {n} BLAS copies out of a heap being emptied"));
+        }
+        let uav_barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        let mut swaps: Vec<(Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(go.len());
+        for old in go {
+            let Some((buffer, gpu_va, heap)) =
+                place_blas_moved(&self.device, old.size, || format!("hwrt moved Blas ({} bytes)", old.size))
+            else {
+                EVACUATE[5].fetch_add(1, Ordering::Relaxed);
+                later.push(Arc::as_ptr(&old) as usize);
+                continue;
+            };
+            STATS[14].fetch_add(old.size, Ordering::Relaxed);
+            let new = Arc::new(HostAs {
+                kind: AsKind::Blas,
+                buffer,
+                gpu_va,
+                size: old.size,
+                allow_update: old.allow_update,
+                base_flags: old.base_flags,
+                update_scratch: old.update_scratch,
+                geom_keys: old.geom_keys.clone(),
+                num_descs: old.num_descs,
+                refs: Mutex::new(None),
+                memory: Some(Arc::new(BlasMemory::new(old.size, &LEDGER))),
+                generation: AtomicU64::new(old.generation.load(Ordering::Acquire)),
+                compacted: old.compacted,
+                // (Given the addresses it takes over, below.)
+                keys: Mutex::new(Vec::new()),
+                heap,
+                touched: AtomicU64::new(frame),
+            });
+            index_blas(&new);
+            list.keep(&old.buffer);
+            list.hold(Box::new(old.clone()));
+            list.keep(&new.buffer);
+            list.hold(Box::new(new.clone()));
+            if swaps.is_empty() {
+                // Whatever wrote the sources lies in lists submitted before
+                // this one; as before a batch of builds.
+                // SAFETY: open list.
+                unsafe { list4.ResourceBarrier(std::slice::from_ref(&uav_barrier)) };
+            }
+            // SAFETY: open list; both buffers are kept on it and were made in
+            // (and never leave) the acceleration structure state; the source
+            // was built or copied by a list submitted before this one, and the
+            // destination, in other units of the heaps, is as large as it.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    new.gpu_va,
+                    old.gpu_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+            }
+            EVACUATE[3].fetch_add(1, Ordering::Relaxed);
+            EVACUATE[4].fetch_add(old.size, Ordering::Relaxed);
+            swaps.push((old, new));
+        }
+        evacuate_later(later, frame);
+        if swaps.is_empty() {
+            return;
+        }
+        // The copies are complete for what follows them in this list (a TLAS
+        // build), as the builds of a wave are (`emit_blas_wave`).
+        // SAFETY: open list.
+        unsafe { list4.ResourceBarrier(std::slice::from_ref(&uav_barrier)) };
+        let mut replaced: Vec<Arc<HostAs>> = Vec::new();
+        {
+            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            for (old, new) in &swaps {
+                // Its addresses read again under this lock (a title's copy
+                // since adds one), and only those that name it still.
+                let keys: Vec<u64> = old.keys.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for key in keys {
+                    if let Some(entry) = map.get_mut(&key)
+                        && Arc::ptr_eq(entry, old)
+                    {
+                        note_key(new, key);
+                        replaced.push(std::mem::replace(entry, new.clone()));
+                    }
+                }
+            }
+        }
+        self.as_map_version.fetch_add(1, Ordering::Release);
+        drop(replaced);
+        let shows: HashMap<u64, Shown> = swaps.iter().map(|(old, new)| (old.gpu_va, new.shown())).collect();
+        drop(swaps);
+        drop(victim);
         list.at_submit(move || {
             let Some(mgr) = manager() else { return };
             let mut gone = Vec::new();
@@ -4051,7 +4718,7 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = if kind == AsKind::Blas {
+        let (buffer, heap) = if kind == AsKind::Blas {
             create_blas_buffer(&self.device, alloc_size)
         } else {
             create_default_buffer(
@@ -4060,6 +4727,7 @@ impl HwRtManager {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             )
+            .map(|res| (res, 0))
         }
         .ok()?;
         crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
@@ -4082,8 +4750,15 @@ impl HwRtManager {
             generation: AtomicU64::new(0),
             compacted: false,
             // (The address it is put in at, below: [`HostAs::keys`].)
-            keys: Mutex::new(if kind == AsKind::Blas && compact_on() { vec![console_va] } else { Vec::new() }),
+            keys: Mutex::new(if kind == AsKind::Blas && (compact_on() || evacuate_on()) {
+                vec![console_va]
+            } else {
+                Vec::new()
+            }),
+            heap,
+            touched: AtomicU64::new(crate::frame::current()),
         });
+        index_blas(&entry);
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone());
@@ -4339,6 +5014,7 @@ impl HwRtManager {
             return;
         }
 
+        let wave_frame = crate::frame::current();
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
             // Another build into this buffer: a compacted size asked after
@@ -4346,7 +5022,10 @@ impl HwRtManager {
             // (Before `r` lets the structure go: a compaction that finds it
             // held by no one sees this too.)
             r.dest_as.generation.fetch_add(1, Ordering::AcqRel);
+            // (Built or read now: not one left alone, [`HostAs::touched`].)
+            r.dest_as.touched.store(wave_frame, Ordering::Relaxed);
             if let Some(ref src) = r.src_as {
+                src.touched.store(wave_frame, Ordering::Relaxed);
                 list.keep(&src.buffer);
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -4802,6 +5481,16 @@ impl HwRtManager {
             // builds submitted after it, whose tables then name the
             // compacted ones).
             self.compact_work(list, frame);
+        }
+        if evacuate_on() {
+            // Once a frame, at the same place: behind the compaction (what it
+            // copied this frame is held by `list`, so left alone here).
+            let started = std::time::Instant::now();
+            let busy: std::collections::HashSet<u64> = go.iter().flat_map(|(b, ..)| [b.dest_va, b.source_va]).collect();
+            self.evacuate_work(list, frame, &busy);
+            drop(busy);
+            let ns = evacuate_time(8, started);
+            EVACUATE[9].fetch_max(ns, Ordering::Relaxed);
         }
         if go.is_empty() {
             return;
@@ -6922,5 +7611,91 @@ mod tests {
         let mut taken = q.take(now, 8);
         assert!(q.retry(taken.remove(0), now).is_some(), "given back: dropped");
         assert_eq!(q.len(), 0);
+    }
+    // --- BLAS heaps emptied to be given back (DARNER_HW_RT_HEAP_EVACUATE) ---
+
+    use super::{
+        EVACUATE_STABLE_FRAMES, Emptying, HeapLook, evacuate_fits, evacuate_left_alone, evacuate_look, evacuate_pick,
+        evacuate_room,
+    };
+
+    fn heap_looks(used: &[usize]) -> Vec<HeapLook> {
+        used.iter().map(|&used| HeapLook { used, barred: false }).collect()
+    }
+
+    #[test]
+    fn evacuate_room_is_the_free_units_of_the_other_heaps_that_hold_something() {
+        let heaps = heap_looks(&[90, 10, 0, 60]);
+        // The empty heap is no room: filled, no heap fewer would be held.
+        assert_eq!(evacuate_room(&heaps, 1, 100), 10 + 40);
+        assert_eq!(evacuate_room(&heaps, 0, 100), 90 + 40);
+        assert_eq!(evacuate_room(&heaps, 3, 100), 10 + 90);
+        assert_eq!(evacuate_room(&heaps, 2, 100), 10 + 90 + 40);
+        assert_eq!(evacuate_room(&heap_looks(&[10]), 0, 100), 0, "no other heap");
+        assert_eq!(evacuate_room(&heap_looks(&[10, 120]), 0, 100), 0, "never below nothing");
+    }
+
+    #[test]
+    fn evacuate_fits_only_with_the_slack_left_elsewhere() {
+        let heaps = heap_looks(&[90, 10, 0, 60]);
+        assert!(evacuate_fits(&heaps, 1, 100, 0));
+        assert!(evacuate_fits(&heaps, 1, 100, 40), "50 of room for 10 and 40 to spare");
+        assert!(!evacuate_fits(&heaps, 1, 100, 41));
+        assert!(evacuate_fits(&heaps, 0, 100, 40));
+        assert!(!evacuate_fits(&heaps, 0, 100, 41));
+        assert!(!evacuate_fits(&heaps, 2, 100, 0), "an empty heap is not emptied");
+        assert!(!evacuate_fits(&heaps, 9, 100, 0), "past the end");
+        assert!(!evacuate_fits(&heap_looks(&[100, 100, 5]), 2, 100, 0), "the others are full");
+        assert!(!evacuate_fits(&heap_looks(&[5, 0, 0]), 0, 100, 0), "never into an empty heap");
+    }
+
+    #[test]
+    fn evacuate_picks_the_emptiest_heap_that_fits_elsewhere() {
+        let mut heaps = heap_looks(&[90, 10, 0, 60]);
+        assert_eq!(evacuate_pick(&heaps, 100, 0), Some(1));
+        assert_eq!(evacuate_pick(&heaps, 100, 40), Some(1));
+        assert_eq!(evacuate_pick(&heaps, 100, 41), None, "not enough room would be left");
+        // One given up lately is not chosen, yet it is room for the next.
+        heaps[1].barred = true;
+        assert_eq!(evacuate_pick(&heaps, 100, 0), Some(3));
+        heaps[3].barred = true;
+        assert_eq!(evacuate_pick(&heaps, 100, 0), Some(0));
+        heaps[0].barred = true;
+        assert_eq!(evacuate_pick(&heaps, 100, 0), None);
+        // Of equals, the newest.
+        assert_eq!(evacuate_pick(&heap_looks(&[50, 50, 80]), 100, 0), Some(1));
+        assert_eq!(evacuate_pick(&[], 100, 0), None);
+        assert_eq!(evacuate_pick(&heap_looks(&[10]), 100, 0), None, "one heap alone");
+        assert_eq!(evacuate_pick(&heap_looks(&[0, 0]), 100, 0), None, "nothing to move");
+        assert_eq!(evacuate_pick(&heap_looks(&[100, 100, 5]), 100, 0), None);
+        // 26 heaps two thirds full with one nearly empty: chosen with two
+        // heaps of room to spare.
+        let mut run = vec![70usize; 25];
+        run.push(8);
+        assert_eq!(evacuate_pick(&heap_looks(&run), 100, 200), Some(25));
+        assert_eq!(evacuate_pick(&heap_looks(&[90, 90, 90, 33]), 100, 0), None);
+    }
+
+    #[test]
+    fn evacuate_gives_a_heap_up_once_it_stops_going_down() {
+        let (mut least, mut since) = (40usize, 100u64);
+        assert_eq!(evacuate_look(40, &mut least, &mut since, 101, 600), Emptying::Going);
+        assert_eq!((least, since), (40, 100), "no fewer: the wait goes on");
+        assert_eq!(evacuate_look(30, &mut least, &mut since, 150, 600), Emptying::Going);
+        assert_eq!((least, since), (30, 150));
+        assert_eq!(evacuate_look(30, &mut least, &mut since, 150 + 599, 600), Emptying::Going);
+        assert_eq!(evacuate_look(30, &mut least, &mut since, 150 + 600, 600), Emptying::Stuck);
+        assert_eq!(evacuate_look(35, &mut least, &mut since, 150 + 600, 600), Emptying::Stuck, "filled again");
+        assert_eq!(evacuate_look(29, &mut least, &mut since, 150 + 700, 600), Emptying::Going);
+        assert_eq!((least, since), (29, 850));
+        assert_eq!(evacuate_look(0, &mut least, &mut since, 851, 600), Emptying::Empty);
+    }
+
+    #[test]
+    fn evacuate_moves_a_blas_only_once_left_alone_for_a_while() {
+        assert!(!evacuate_left_alone(100, 100));
+        assert!(!evacuate_left_alone(100, 100 + EVACUATE_STABLE_FRAMES - 1));
+        assert!(evacuate_left_alone(100, 100 + EVACUATE_STABLE_FRAMES));
+        assert!(!evacuate_left_alone(100, 50), "touched by a frame ahead of this one");
     }
 }
