@@ -7,6 +7,7 @@
 //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
 
 pub mod config;
+pub mod dlss5;
 pub mod folders;
 pub mod i18n;
 pub mod logging;

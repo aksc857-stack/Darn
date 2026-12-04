@@ -1406,7 +1406,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]
-    crate::world_frame(crate::draw::drawn());
+    crate::world_frame(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     planes_seen(frame, planes, plane_parameters);
     if frame.is_power_of_two() {

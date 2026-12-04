@@ -34,6 +34,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use darner_core::dlss5;
 use darner_core::i18n::{self, format as tr_format, text as tr};
 
 /// The title's executable, looked for beside this program.
@@ -960,48 +961,23 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
 
 /// Where `darner get-dlss5` puts the DLSS 5 neural rendering files.
 fn dlss5_home() -> Result<PathBuf> {
-    Ok(home()?.join("dlss5-sdk"))
-}
-
-/// The two files `crate::neural` loads: the community bridge, and the runtime it asks
-/// the driver for.
-const DLSS5_FILES: [&str; 2] = ["dlssnr_host.dll", "nvngx_dlssnr.dll"];
-
-/// Whether a fetch into `dir` finished: both files are there. One of them alone is a
-/// fetch that stopped part way, and is fetched again rather than used.
-fn fetched_dlss5(dir: &Path) -> bool {
-    DLSS5_FILES.iter().all(|f| dir.join(f).is_file())
-}
-
-/// The folder with the DLSS 5 files: the one `DARNER_NR_HOST` names (its folder), where
-/// `get-dlss5` puts them, or a `dlss5` folder beside this program. `None` when there are
-/// none, which the pass treats as off.
-fn dlss5_dir(here: &Path) -> Option<PathBuf> {
-    let named = std::env::var_os("DARNER_NR_HOST")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let ours = dlss5_home().ok().filter(|d| fetched_dlss5(d));
-    let beside = [here.join("dlss5"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| fetched_dlss5(d))
+    Ok(home()?.join(dlss5::SDK_DIR))
 }
 
 /// Runs the DLSS 5 fetcher: the community bridge and runtime into `to`.
-fn fetch_dlss5(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-dlss5.ps1");
-    std::fs::write(&script, FETCH_DLSS5).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .arg("-To")
-        .arg(to)
-        .status()
-        .context("starting Windows PowerShell")?;
-    let _ = std::fs::remove_file(&script);
+fn fetch_dlss5(to: &Path, adapter: Option<&str>) -> Result<()> {
+    let adapter = adapter.and_then(darner_hle::streamline::rtx_generation)
+        .or_else(|| darner_hle::streamline::adapter_name().as_deref().and_then(darner_hle::streamline::rtx_generation));
+    let card = match adapter.map(|(series, _)| series) {
+        Some(30) => "30",
+        Some(40) => "40",
+        Some(50) => "50",
+        _ => "auto",
+    };
     anyhow::ensure!(
-        status.success() && fetched_dlss5(to),
-        "the DLSS 5 files did not arrive (see above); the pass stays off and the title draws its own frames"
+        run_nvidia_fetcher("get-dlss5-", FETCH_DLSS5, to, &["-Card", card])?
+            && dlss5::complete(&dlss5::FILES.map(|f| to.join(f))),
+        "DLSS 5 installation failed in {}. Retry the launch or run `darner get-dlss5`", to.display()
     );
     Ok(())
 }
@@ -1009,7 +985,7 @@ fn fetch_dlss5(to: &Path) -> Result<()> {
 /// `darner get-dlss5`.
 pub(crate) fn get_dlss5() -> Result<()> {
     let to = dlss5_home()?;
-    fetch_dlss5(&to)
+    fetch_dlss5(&to, None)
 }
 
 /// Where `darner get-fsr` puts AMD's files.
@@ -1077,6 +1053,7 @@ const SAFE_START_LEAVES_OUT: &[&str] = &[
     "DARNER_TEXTURE_QUALITY",
     "DARNER_FULLSCREEN",
     "DARNER_HDR",
+    "DARNER_NR",
 ];
 
 /// Whether a Shift key is held as the program starts.
@@ -1616,24 +1593,34 @@ pub(crate) fn record_startup_error(error: &anyhow::Error) {
 /// which it cannot use, and `Get-FileHash` is missing. Windows PowerShell
 /// rebuilds its own path when the variable is not set.
 fn run_fetcher(script: &Path, to: &Path) -> std::io::Result<std::process::ExitStatus> {
-    std::process::Command::new("powershell.exe")
+    fetcher_command(script, to).status()
+}
+
+fn fetcher_command(script: &Path, to: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("powershell.exe");
+    command
         .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
         .arg("-To")
-        .arg(to)
-        .status()
+        .arg(to);
+    command
+}
+
+/// Both NVIDIA paths run their bundled installer synchronously.
+fn run_nvidia_fetcher(prefix: &str, source: &str, to: &Path, extra: &[&str]) -> Result<bool> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let mut script = tempfile::Builder::new().prefix(prefix).suffix(".ps1").tempfile_in(to)?;
+    script.write_all(source.as_bytes()).context("writing the SDK installer")?;
+    let script = script.into_temp_path();
+    Ok(fetcher_command(&script, to).args(extra).status().context("starting Windows PowerShell")?.success())
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-nvidia-sdks.ps1");
-    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
-    let status = run_fetcher(&script, to).context("starting Windows PowerShell")?;
-    let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
-        status.success() && fetched_streamline(&to.join("Streamline").join("bin").join("x64")),
+        run_nvidia_fetcher("get-nvidia-sdks-", FETCH, to, &[])?
+            && fetched_streamline(&to.join("Streamline").join("bin").join("x64")),
         "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
     );
     Ok(())
@@ -2556,22 +2543,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("DARNER_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
-    // DLSS 5 neural rendering (`DARNER_NR`, crate `darner-gpu`'s neural): the community
-    // bridge and runtime, where `get-dlss5` put them or in a `dlss5` folder beside this
-    // program. Named only when the pass is asked for and neither path was given, so a
-    // player's own `DARNER_NR_HOST` stands.
-    if s.get("DARNER_NR").is_some_and(|v| v != "0" && !v.is_empty()) {
-        match dlss5_dir(&here) {
-            Some(dir) => {
-                for (key, file) in [("DARNER_NR_HOST", DLSS5_FILES[0]), ("DARNER_NR_RUNTIME", DLSS5_FILES[1])] {
-                    if !s.contains_key(key) && std::env::var_os(key).is_none() {
-                        s.insert(key.to_owned(), dir.join(file).to_string_lossy().into_owned());
-                    }
-                }
+    let nr = s.get("DARNER_NR").cloned().or_else(|| std::env::var("DARNER_NR").ok()).unwrap_or_default();
+    if dlss5::strength(&nr) > 0 {
+        let mut named = dlss5::overrides();
+        for (i, key) in [dlss5::HOST, dlss5::RUNTIME].iter().enumerate() {
+            if let Some(value) = s.get(*key) {
+                named[i] = (!value.is_empty()).then(|| PathBuf::from(value));
             }
-            // Once, and only with the pass asked for: how to fetch them, and that the
-            // title runs either way.
-            None => println!("{}", tr("play.dlss5.missing")),
+        }
+        let paths = if let Some(paths) = dlss5::find(&named) { paths } else {
+            anyhow::ensure!(named.iter().all(Option::is_none), "Invalid DLSS 5 DLL override: {named:?}. Check DARNER_NR_HOST and DARNER_NR_RUNTIME");
+            println!("{}", tr("play.dlss5.missing"));
+            fetch_dlss5(&home.join(dlss5::SDK_DIR), s.get("DARNER_ADAPTER").map(String::as_str))?;
+            dlss5::find(&named).context("cannot locate the installed DLSS 5 files")?
+        };
+        for (key, path) in [dlss5::HOST, dlss5::RUNTIME].into_iter().zip(paths) {
+            s.insert(key.to_owned(), path.to_string_lossy().into_owned());
         }
     }
     // #167's structured view starts (DARNER_VIEW_START_REMAINDER) off on AMD cards unless set:

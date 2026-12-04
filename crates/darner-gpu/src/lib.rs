@@ -436,21 +436,29 @@ pub fn frames_begun() -> u64 {
 /// the menus and loading screens (the same test as `DARNER_CAPTURE_WORLD`).
 /// Scripted keys count from it with `DARNER_KEYS_FROM=world`.
 pub fn world_since() -> Option<std::time::Instant> {
-    WORLD_SINCE.get().copied()
+    WORLD_START.get().map(|&(when, _)| when)
 }
 
-static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static WORLD_START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+
+/// Whether this present was queued at or after the first world frame.
+#[cfg(windows)]
+pub(crate) fn world_started(frame: u64) -> bool {
+    WORLD_START.get().is_some_and(|&(_, first)| frame >= first)
+}
 
 /// At a present: the draws run on the host so far.
 #[cfg(windows)]
-pub(crate) fn world_frame(drawn: u64) {
+pub(crate) fn world_frame(frame: u64, drawn: u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     // `DARNER_FRAME_INTERVAL_DRAWS`: the clock by the frame's draws.
     crate::frame::frame_drew(drawn.saturating_sub(before));
-    if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
-        tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
+    if WORLD_START.get().is_none() && world_reached(before, drawn)
+        && WORLD_START.set((std::time::Instant::now(), frame)).is_ok()
+    {
+        tracing::info!(frames = frames_begun(), frame, "the world: the first frame of 500 draws or more");
     }
 }
 

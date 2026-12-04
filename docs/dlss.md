@@ -442,6 +442,11 @@ The cost is the same as `DARNER_NR=1`; only the effect strength changes.
    - `DARNER_NR_HOST=<path to dlssnr_host.dll>`
    - `DARNER_NR_RUNTIME=<path to nvngx_dlssnr.dll>`
 3. Set `DARNER_NR=1` (or use F1 → PICTURE → DLSS 5 NEURAL RENDER).
+   `play` waits for missing files to download and verify before starting. A
+   portable `DARNER_HOME` also finds an existing `%LOCALAPPDATA%/darner/dlss5-sdk`.
+   F1 switches live with an installed pair; on a first install, save and restart.
+   A failed download or invalid explicit path stops that requested launch; fix
+   the path, retry, or turn NR off. A normal start with NR off never fetches it.
 
 Neither file is part of this repository and nothing of them ships here: they are
 community builds published at `github.com/JDui/GUI-DLSS5`, fetched at your
@@ -484,6 +489,12 @@ That is why the pass is off by default: it is a large share of a 30 ms frame.
 Turn it on where the picture matters more than the rate.
 
 ### Standing aside
+
+Opening screens and video are shown without neural rendering. The pass starts
+once the title reaches the world and only accepts compatible 8-bit color
+textures. The first inference after an interruption or a size/format change
+resets the network without replacing that frame. If the bridge rejects a
+resize, the pass stops and the game keeps presenting normally.
 
 At the start of a run — district loading, a shader storm — the title's own
 frame is already far behind, and the pass would only deepen it. So the pass

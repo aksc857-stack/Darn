@@ -20252,9 +20252,9 @@ impl Host {
             &mut p.neural,
             texture,
             state_u32,
-            [width, height],
+            &desc,
             format,
-            planes.is_some() || single.is_some(),
+            !video && crate::world_started(frame),
         );
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).

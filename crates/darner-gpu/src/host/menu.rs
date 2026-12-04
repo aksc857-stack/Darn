@@ -1472,6 +1472,7 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
 fn live(item: &Item) -> bool {
+    if item.var == NR_ON { return crate::neural::installed(); }
     item.live
         || (item.var == "DARNER_MENU_FRAMEGEN" && crate::streamline::framegen_live())
         || (item.var == REFLEX && crate::streamline::reflex_ready())
@@ -3466,8 +3467,12 @@ impl Menu {
         if ITEMS[i].var == PRESET {
             return;
         }
-        if self.save() && live(&ITEMS[i]) {
-            self.note = "menu.notice.saved_live".to_owned();
+        if self.save() {
+            if live(&ITEMS[i]) {
+                self.note = "menu.notice.saved_live".to_owned();
+            } else if ITEMS[i].var == NR_ON && !matches!(self.values[i].as_str(), "" | "0") {
+                self.note = "menu.notice.neural_install_restart".to_owned();
+            }
         }
     }
 
@@ -5433,6 +5438,27 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:DARNER_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:DARNER_CLEAR_SHADERS='1'; ");
+    }
+
+    #[test]
+    fn first_neural_selection_saves_and_requests_install_before_restart() {
+        const CHILD: &str = "DARNER_TEST_FIRST_NEURAL";
+        if std::env::var_os(CHILD).is_some() {
+            let mut menu = blank_menu();
+            let row = ITEMS.iter().position(|i| i.var == NR_ON).unwrap();
+            menu.change_and_save(row, 1);
+            assert_eq!(menu.note, "menu.notice.neural_install_restart");
+            assert_eq!(crate::neural::layers(), 0);
+            assert!(std::fs::read_to_string(settings_file().unwrap()).unwrap().lines().any(|v| v == "DARNER_NR=1"));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::menu::tests::first_neural_selection_saves_and_requests_install_before_restart"])
+            .env(CHILD, "1").env_remove(NR_ON).env("DARNER_MENU_FILE", dir.path().join("settings.txt"))
+            .env(darner_core::dlss5::HOST, dir.path().join("missing.dll"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     }
 
     fn blank_menu() -> Menu {
