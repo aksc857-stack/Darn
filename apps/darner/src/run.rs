@@ -2291,7 +2291,7 @@ fn hex_str(bytes: &[u8]) -> String {
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), then
+/// choice left alone), its `denoisers_off` with `DARNER_TITLE_DENOISERS=0`, then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
@@ -2310,6 +2310,16 @@ fn apply_title_patches(
         for p in build.map_or(&[][..], |b| b.patches) {
             patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
             names.push(p.name.to_owned());
+        }
+    }
+    if std::env::var("DARNER_TITLE_DENOISERS").as_deref() == Ok("0") {
+        let off = build.map_or(&[][..], |b| b.denoisers_off);
+        if off.is_empty() {
+            println!("title patch    DARNER_TITLE_DENOISERS=0: not known for this build, the denoisers stay");
+        }
+        for p in off {
+            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+            names.push(format!("DARNER_TITLE_DENOISERS=0, {}", p.name));
         }
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
