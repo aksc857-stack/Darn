@@ -2774,8 +2774,12 @@ static UI_STATE: Mutex<UiState> = Mutex::new(UiState {
     wheel_phase: UiWheelPhase::Idle,
 });
 
-fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu: bool) -> bool {
-    enabled && user_wants && focused && !in_menu
+/// Whether the native mouse is captured: on, wanted (F9), the window focused, no menu or pause,
+/// and the window not being moved or sized (`dragging`). Without it, the click on the title bar
+/// that focuses the window could be captured by the next poll while the move went on, and the
+/// cursor clip (also renewed on each `WM_MOVE`) pulled the cursor into the window.
+fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu: bool, dragging: bool) -> bool {
+    enabled && user_wants && focused && !in_menu && !dragging
 }
 
 fn swallow_on_capture(
@@ -3609,7 +3613,8 @@ pub fn toggle_user_mouse_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     let next = !USER_WANT_CAPTURE.load(Ordering::SeqCst);
     USER_WANT_CAPTURE.store(next, Ordering::SeqCst);
     let in_menu = crate::mousehook::is_menu_or_paused();
-    apply_effective_capture(hwnd, should_capture_mouse(true, next, true, in_menu), false);
+    let dragging = crate::modules::lifecycle::mouse_dragging();
+    apply_effective_capture(hwnd, should_capture_mouse(true, next, true, in_menu, dragging), false);
     tracing::info!(user_enabled = next, in_menu, "native mouse F9 toggle");
 }
 
@@ -3969,11 +3974,13 @@ mod host {
             let map_active = crate::mousehook::is_map_active();
             let menu_cause = crate::mousehook::menu_or_paused_cause();
             let in_menu = menu_cause.is_some();
+            let dragging = crate::modules::lifecycle::mouse_dragging();
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                 focused.is_some(),
                 in_menu,
+                dragging,
             );
             if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
                 // Why the capture changes (#189: released at random until a click, no reason logged).
@@ -3982,6 +3989,7 @@ mod host {
                     window_focused = focused.is_some(),
                     in_menu,
                     menu_cause = menu_cause.unwrap_or("none"),
+                    dragging,
                     map_active,
                     user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                     "native mouse capture changes"
@@ -5510,11 +5518,13 @@ mod tests {
 
     #[test]
     fn menu_and_pause_states_release_and_recapture_mouse() {
-        assert!(should_capture_mouse(true, true, true, false));
-        assert!(!should_capture_mouse(true, true, true, true));
-        assert!(!should_capture_mouse(true, true, false, false));
-        assert!(!should_capture_mouse(true, false, true, false));
-        assert!(!should_capture_mouse(false, true, true, false));
+        assert!(should_capture_mouse(true, true, true, false, false));
+        assert!(!should_capture_mouse(true, true, true, true, false));
+        assert!(!should_capture_mouse(true, true, false, false, false));
+        assert!(!should_capture_mouse(true, false, true, false, false));
+        assert!(!should_capture_mouse(false, true, true, false, false));
+        // Moving or sizing the window: the cursor stays free until the drag ends.
+        assert!(!should_capture_mouse(true, true, true, false, true));
     }
 
     #[test]

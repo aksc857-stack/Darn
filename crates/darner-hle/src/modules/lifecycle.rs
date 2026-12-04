@@ -478,6 +478,9 @@ fn mouse_capture_enabled() -> bool {
 
 static MOUSE_DRAGGING: AtomicBool = AtomicBool::new(false);
 
+/// Whether the window is being moved or sized: from a press on its frame or title bar
+/// (`WM_NCLBUTTONDOWN`, so a click that activates the window does not clip the cursor away
+/// from the title bar it holds) or `WM_ENTERSIZEMOVE`, until that press is handled.
 pub(crate) fn mouse_dragging() -> bool {
     MOUSE_DRAGGING.load(Ordering::Relaxed)
 }
@@ -1158,7 +1161,16 @@ extern "system" fn window_proc(
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
+        // The system's move and size loop runs inside the default handling of this click and
+        // is over when it returns. A click that started none (a title bar click with no drag,
+        // the minimise or maximise button) sent no `WM_EXITSIZEMOVE`, and the drag stayed set
+        // until the next click in the window: no legacy capture, and `mnk::sample` gave an
+        // empty pad, keys included.
+        if message == wm::WM_NCLBUTTONDOWN && MOUSE_DRAGGING.swap(false, Ordering::Relaxed) {
+            capture_mouse(hwnd, true);
+        }
+        result
     }
 }
 
