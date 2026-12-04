@@ -278,14 +278,26 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
     results
 }
 
-/// The title's simulation step cap: a float of 1/15 s (0x3D888889) in .rdata,
+/// The title's simulation step cap: the float 1/15 s (0x3D888889) in .rdata,
 /// with 1/1000 s (0x3A83126F) right after it. `+0x2226040` clamps each frame's
 /// timers to it, so below 15 fps game time falls behind the wall clock (at 14
 /// fps the world runs at about 93 %, at 6 fps about 40 %). Raising the cap lets
 /// the step follow the real frame time instead.
-pub const SIM_STEP_CAP: usize = 0x6159ec0;
+///
+/// The 1/15 is a *pooled literal*: 65 places in the image load that address
+/// (a scan of every RIP-relative `movss`/`vmovss` in the code sections), so the
+/// value is not changed in place. The clamp's own load at `+0x2226045`
+/// (`vmovss xmm3, [rip+0x3F33E73]`) is retargeted to the four zero bytes at
+/// `+0x6159EC8`, which no load reaches; everything else that reads 1/15 keeps
+/// reading it.
+pub const SIM_STEP_CAP: usize = 0x6159_ec0;
 const SIM_STEP_CAP_STOCK: u32 = 0x3d88_8889;
 const SIM_STEP_FLOOR_STOCK: u32 = 0x3a83_126f;
+/// Four zero bytes right after the floor, with no load reaching them.
+const SIM_STEP_SLOT: usize = 0x6159_ec8;
+/// The clamp's load of the cap, `vmovss xmm3, [rip+disp32]` (8 bytes).
+const SIM_STEP_LOAD: usize = 0x222_6045;
+const SIM_STEP_LOAD_STOCK: [u8; 8] = [0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03];
 
 /// `DARNER_SIM_STEP_MAX=<seconds>`: raise the title's 1/15 s simulation step cap
 /// so game time keeps up below 15 fps. 0.05 to 1.0 seconds; unset leaves the
@@ -307,8 +319,9 @@ pub fn parse_sim_step_max(spec: &str) -> Option<f32> {
     (seconds.is_finite() && (0.05..=1.0).contains(&seconds)).then_some(seconds)
 }
 
-/// Patches the cap in place, and says what it was. Refuses unless the stock pair
-/// of floats is there, so another image is never patched by guess.
+/// Puts the cap into the free slot and retargets the clamp's load to it, and
+/// says what the stock cap was. Refuses unless the stock cap, floor, slot and
+/// load are all as expected, so another image is never patched by guess.
 ///
 /// # Safety
 /// The image stays mapped and readable, and no thread of the title runs yet.
@@ -316,23 +329,27 @@ pub fn parse_sim_step_max(spec: &str) -> Option<f32> {
 pub unsafe fn patch_sim_step(base: usize, size: usize, cap: f32) -> Result<f32, String> {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-    if SIM_STEP_CAP.checked_add(8).is_none_or(|end| end > size) {
+    if SIM_STEP_CAP.checked_add(8).is_none_or(|end| end > size)
+        || SIM_STEP_SLOT.checked_add(4).is_none_or(|end| end > size)
+        || SIM_STEP_LOAD.checked_add(8).is_none_or(|end| end > size)
+    {
         return Err("the step cap is outside the image".into());
     }
-    let at = base + SIM_STEP_CAP;
     // SAFETY: the caller guarantees the image is mapped and readable.
-    let words = unsafe { std::slice::from_raw_parts(at as *const u32, 2) };
-    if words[0] != SIM_STEP_CAP_STOCK || words[1] != SIM_STEP_FLOOR_STOCK {
-        return Err(format!(
-            "the stock step cap is not there (0x{:08X}, 0x{:08X})",
-            words[0], words[1]
-        ));
-    }
+    let words = unsafe { std::slice::from_raw_parts((base + SIM_STEP_CAP) as *const u32, 2) };
+    // SAFETY: same.
+    let slot = unsafe { std::slice::from_raw_parts((base + SIM_STEP_SLOT) as *const u32, 1) };
+    // SAFETY: same.
+    let load = unsafe { std::slice::from_raw_parts((base + SIM_STEP_LOAD) as *const u8, 8) };
+    let load: &[u8; 8] = load.try_into().map_err(|_| "the clamp's load is incomplete".to_string())?;
+    let disp = sim_step_disp(words[0], words[1], slot[0], load)?;
     let old = f32::from_bits(words[0]);
+
+    let at = base + SIM_STEP_SLOT;
     let mut previous = 0;
-    // SAFETY: the cap is inside the image and nothing of the image runs yet.
+    // SAFETY: the slot is inside the image and nothing of the image runs yet.
     if unsafe { VirtualProtect(at as *const _, 4, PAGE_READWRITE, &mut previous) } == 0 {
-        return Err("Windows would not make the step cap writable".into());
+        return Err("Windows would not make the step cap's slot writable".into());
     }
     // SAFETY: the page is writable for these four bytes now.
     unsafe { std::ptr::write_unaligned(at as *mut u32, cap.to_bits()) };
@@ -340,11 +357,48 @@ pub unsafe fn patch_sim_step(base: usize, size: usize, cap: f32) -> Result<f32, 
     // SAFETY: same page, putting the old protection back.
     if unsafe { VirtualProtect(at as *const _, 4, previous, &mut restored) } == 0 {
         return Err(format!(
-            "the step cap is {cap:.4} s (written), but its page protection could not be put back: {}",
+            "the step cap is at +{SIM_STEP_SLOT:#x}, but the slot's page protection could not be put back: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let at = base + SIM_STEP_LOAD;
+    let mut previous = 0;
+    // SAFETY: the load is inside the image and nothing of the image runs yet.
+    if unsafe { VirtualProtect(at as *const _, 8, PAGE_READWRITE, &mut previous) } == 0 {
+        return Err("Windows would not make the clamp's load writable".into());
+    }
+    // SAFETY: writable for these eight bytes now; only the displacement changes.
+    unsafe { std::ptr::write_unaligned((at + 4) as *mut u32, disp) };
+    let mut restored = 0;
+    // SAFETY: same page, putting the old protection back.
+    if unsafe { VirtualProtect(at as *const _, 8, previous, &mut restored) } == 0 {
+        return Err(format!(
+            "the clamp's load is retargeted, but its page protection could not be put back: {}",
             std::io::Error::last_os_error()
         ));
     }
     Ok(old)
+}
+
+/// The displacement the clamp's load gets: it points at the free slot when the
+/// stock cap, floor, slot and load are all as expected, and another build is
+/// refused instead of patched by guess.
+fn sim_step_disp(cap: u32, floor: u32, slot: u32, load: &[u8; 8]) -> Result<u32, String> {
+    if cap != SIM_STEP_CAP_STOCK || floor != SIM_STEP_FLOOR_STOCK {
+        return Err(format!(
+            "the stock step cap is not there (0x{cap:08X}, 0x{floor:08X})"
+        ));
+    }
+    if slot != 0 {
+        return Err(format!(
+            "the free slot at +{SIM_STEP_SLOT:#x} is not zero (0x{slot:08X})"
+        ));
+    }
+    if *load != SIM_STEP_LOAD_STOCK {
+        return Err("the clamp's load of the step cap is not the stock one".into());
+    }
+    Ok((SIM_STEP_SLOT - (SIM_STEP_LOAD + 8)) as u32)
 }
 
 #[cfg(test)]
@@ -393,22 +447,18 @@ mod tests {
 
     /// The cap is written in place, the old value is returned, and a second
     /// patch is refused once the stock pair is gone.
-    #[cfg(windows)]
+    /// The cap's slot is only used when the cap, floor, slot and clamp load are
+    /// the stock ones, and the displacement points at the slot.
     #[test]
-    fn patches_the_simulation_step_cap() {
-        // Sixteen bytes at the cap's place; the base is moved back so the write
-        // lands on them (a 102 MB buffer would test the same thing).
-        let mut bytes = [0u8; 16];
-        bytes[..4].copy_from_slice(&SIM_STEP_CAP_STOCK.to_le_bytes());
-        bytes[4..8].copy_from_slice(&SIM_STEP_FLOOR_STOCK.to_le_bytes());
-        let base = bytes.as_mut_ptr() as usize - SIM_STEP_CAP;
-        // SAFETY: the buffer is writable and `base + SIM_STEP_CAP` is it.
-        let old = unsafe { patch_sim_step(base, SIM_STEP_CAP + 16, 0.2) }.unwrap();
-        assert!((old - 1.0 / 15.0).abs() < 1e-6);
-        let now = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        assert_eq!(now, 0.2f32.to_bits());
-        // SAFETY: as above; the stock pair is gone, so this is refused.
-        assert!(unsafe { patch_sim_step(base, SIM_STEP_CAP + 16, 0.3) }.is_err());
+    fn the_step_cap_site_is_checked() {
+        let disp = sim_step_disp(SIM_STEP_CAP_STOCK, SIM_STEP_FLOOR_STOCK, 0, &SIM_STEP_LOAD_STOCK).unwrap();
+        assert_eq!(disp as usize, SIM_STEP_SLOT - (SIM_STEP_LOAD + 8));
+        assert!(sim_step_disp(0, SIM_STEP_FLOOR_STOCK, 0, &SIM_STEP_LOAD_STOCK).is_err());
+        assert!(sim_step_disp(SIM_STEP_CAP_STOCK, 0, 0, &SIM_STEP_LOAD_STOCK).is_err());
+        assert!(sim_step_disp(SIM_STEP_CAP_STOCK, SIM_STEP_FLOOR_STOCK, 1, &SIM_STEP_LOAD_STOCK).is_err());
+        let mut bad = SIM_STEP_LOAD_STOCK;
+        bad[4] = 0;
+        assert!(sim_step_disp(SIM_STEP_CAP_STOCK, SIM_STEP_FLOOR_STOCK, 0, &bad).is_err());
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
