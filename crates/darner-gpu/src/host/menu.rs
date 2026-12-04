@@ -32,7 +32,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -186,7 +186,7 @@ const S_OUT: &str = "DARNER_MENU_S_OUT";
 const S_OUT_4K_NOTE: &str = "menu.notice.series_s_4k";
 /// The top row: a whole set of the rows below it at once (`PRESETS`).
 const PRESET: &str = "DARNER_MENU_PRESET";
-/// Which corner the frame-rate line and the stats panel are in ([`hud_right`], [`hud_bottom`]).
+/// Where the frame-rate line and the stats panel sit ([`hud_align`], [`hud_bottom`]).
 const HUD_SIDE: &str = "DARNER_HUD_SIDE";
 /// Said while a preset is shown that Enter has not applied.
 const PRESET_ASK: &str = "menu.notice.apply_preset";
@@ -525,7 +525,7 @@ const ITEMS: &[Item] = &[
     Item { var: FORCE_MFG, label: "menu.setting.force_mfg_rtx40", values: UNSET_ON, live: false },
     Item { var: "DARNER_MENU_FPS", label: "menu.setting.frame_rate_cap", values: &[("1000", "menu.value.none"), ("120", "120"), ("60", "60"), ("30", "menu.option.frame_rate_cap.30")], live: false },
     Item { var: "DARNER_FPS_LINE", label: "menu.setting.fps_hud", values: &[("1", "menu.value.on"), ("0", "menu.value.off")], live: true },
-    Item { var: HUD_SIDE, label: "menu.setting.hud_position", values: &[("left", "menu.option.hud_position.left"), ("right", "menu.option.hud_position.right"), ("bottom-left", "menu.option.hud_position.bottom_left"), ("bottom-right", "menu.option.hud_position.bottom_right")], live: true },
+    Item { var: HUD_SIDE, label: "menu.setting.hud_position", values: &[("left", "menu.option.hud_position.left"), ("top-center", "menu.option.hud_position.top_center"), ("right", "menu.option.hud_position.right"), ("bottom-left", "menu.option.hud_position.bottom_left"), ("bottom-center", "menu.option.hud_position.bottom_center"), ("bottom-right", "menu.option.hud_position.bottom_right")], live: true },
     Item { var: LANGUAGE, label: "menu.setting.interface_language", values: &[("auto", "menu.language.system")], live: false },
     Item { var: "DARNER_PANEL", label: "menu.setting.stats_panel", values: &[("0", "menu.value.off"), ("1", "menu.value.on")], live: true },
     // What the stats panel shows, and how much of the game shows through it (panel.rs).
@@ -1369,25 +1369,51 @@ fn live(item: &Item) -> bool {
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
 /// (`DARNER_FPS_LINE=0`: not; the menu changes it).
-/// `DARNER_HUD_SIDE=right` (F1, FPS AND STATS POSITION): the frame-rate line and the stats
-/// panel in the top right corner. They sat top left only, over what the title shows there
-/// (asked for in the v2026.12.01.02 discussion).
-pub(super) fn hud_right() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var(HUD_SIDE).is_ok_and(|v| hud_side_right(&v))))
+/// Horizontal placement of the frame-rate line and the stats panel (`DARNER_HUD_SIDE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum HudAlign {
+    Left = 0,
+    Center = 1,
+    Right = 2,
 }
 
-/// `DARNER_HUD_SIDE=bottom-left` or `bottom-right`: the frame-rate line and the stats panel in a
-/// bottom corner. In the top corners they covered the title's health (left) and its cash and
-/// ammunition (right).
+impl HudAlign {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Center,
+            2 => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
+/// `DARNER_HUD_SIDE` horizontal alignment (`left`, `top-center`/`center`, `right`, `bottom-*`).
+pub(super) fn hud_align_raw() -> &'static AtomicU8 {
+    static ALIGN: OnceLock<AtomicU8> = OnceLock::new();
+    ALIGN.get_or_init(|| AtomicU8::new(std::env::var(HUD_SIDE).map_or(HudAlign::Left, |v| hud_side_align(&v)) as u8))
+}
+
+/// The current horizontal placement of the frame-rate line and the stats panel.
+pub(super) fn hud_align() -> HudAlign {
+    HudAlign::from_u8(hud_align_raw().load(Ordering::Relaxed))
+}
+
+/// `DARNER_HUD_SIDE=bottom-left`, `bottom-center`, or `bottom-right`: the frame-rate line and
+/// the stats panel along the bottom edge. In the corners they can cover the title's health,
+/// cash/ammunition, minimap, or key prompts.
 pub(super) fn hud_bottom() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var(HUD_SIDE).is_ok_and(|v| hud_side_bottom(&v))))
 }
 
-/// Whether a `DARNER_HUD_SIDE` value puts them on the right.
-fn hud_side_right(value: &str) -> bool {
-    matches!(value, "right" | "bottom-right")
+/// Horizontal placement parsed from a `DARNER_HUD_SIDE` value.
+fn hud_side_align(value: &str) -> HudAlign {
+    match value {
+        "right" | "bottom-right" => HudAlign::Right,
+        "center" | "top-center" | "bottom-center" => HudAlign::Center,
+        _ => HudAlign::Left,
+    }
 }
 
 /// Whether a `DARNER_HUD_SIDE` value puts them at the bottom.
@@ -1403,12 +1429,15 @@ pub(super) fn hud_y(bottom: bool, h: u32, height: u32, margin: u32) -> u32 {
     if bottom { room.saturating_sub(margin) } else { margin.min(room) }
 }
 
-/// The left edge of a box `w` wide in a picture `width` wide, `margin` from the side the
-/// frame-rate line and the panel are on ([`hud_right`]); at the picture's edge where it
-/// does not fit.
-pub(super) fn hud_x(right: bool, w: u32, width: u32, margin: u32) -> u32 {
+/// The left edge of a box `w` wide in a picture `width` wide, `margin` from the side (or
+/// centred) for [`hud_align`]; at the picture's edge where it does not fit.
+pub(super) fn hud_x(align: HudAlign, w: u32, width: u32, margin: u32) -> u32 {
     let room = width.saturating_sub(w);
-    if right { room.saturating_sub(margin) } else { margin.min(room) }
+    match align {
+        HudAlign::Left => margin.min(room),
+        HudAlign::Center => room / 2,
+        HudAlign::Right => room.saturating_sub(margin),
+    }
 }
 
 fn fps_line_on() -> &'static AtomicBool {
@@ -2905,7 +2934,7 @@ impl Menu {
             "DARNER_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "DARNER_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             HUD_SIDE => {
-                hud_right().store(hud_side_right(value), Ordering::Relaxed);
+                hud_align_raw().store(hud_side_align(value) as u8, Ordering::Relaxed);
                 hud_bottom().store(hud_side_bottom(value), Ordering::Relaxed);
             }
             "DARNER_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
@@ -3783,7 +3812,7 @@ impl Menu {
         let (x, y, w, h) = if line.is_some() {
             let (w, h) = (drawn.0.min(width), drawn.1.min(height));
             let margin = layout.pill().2;
-            (hud_x(hud_right().load(Ordering::Relaxed), w, width, margin), hud_y(hud_bottom().load(Ordering::Relaxed), h, height, margin), w, h)
+            (hud_x(hud_align(), w, width, margin), hud_y(hud_bottom().load(Ordering::Relaxed), h, height, margin), w, h)
         } else {
             layout.placed((width, height))
         };
