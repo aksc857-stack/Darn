@@ -36,6 +36,20 @@
 //! later in a run may come after other static samplers of the layer's own
 //! (the composite's, the tiles') and are made in every run until a start
 //! primes them.
+//!
+//! Under vkd3d-proton with `VK_EXT_descriptor_heap` (on by default since its
+//! 3.2) a root signature gives the driver no sampler: its static samplers go
+//! to the driver as embedded samplers of each pipeline made with it, so the
+//! driver meets them in the order the pipeline threads compile, and the
+//! root signatures above fix nothing. Under Proton Experimental
+//! 11.0-20261123b on an RTX 5080 (NVIDIA 620.73) a start that compiled its
+//! ~5,000 pipelines into an empty cache was followed by one that compiled
+//! them all again (+110 MB), and runs found the cache only after many starts;
+//! with `VKD3D_CONFIG=no_descriptor_heap` the next start made none (+8 MB).
+//! So each sampler also gets a compute pipeline that samples through it
+//! ([`pipeline_with`]), made in the list's order beside its root signature
+//! and kept as long as the process. `DARNER_SAMPLER_PSO=0`: root signatures
+//! only, as before.
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -65,6 +79,9 @@ struct Made {
     /// The root signatures that hold them: kept, so that the driver keeps
     /// their places.
     kept: Vec<ID3D12RootSignature>,
+    /// A compute pipeline per sampler that samples through it ([`pipeline_with`]): kept,
+    /// so that the driver keeps the place it gave the sampler.
+    pipelines: Vec<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; these are only held.
@@ -250,7 +267,7 @@ fn open_alone() -> Option<std::fs::File> {
 /// process has made in all, and those of this call the driver took, in order.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
+    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new(), pipelines: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
     if let Some(file) = &mut file {
@@ -274,6 +291,9 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     for w in &new {
         match root_with(device, w) {
             Ok(root) => {
+                if let Some(pso) = pipeline_with(device, &root, w) {
+                    made.pipelines.push(pso);
+                }
                 made.kept.push(root);
                 taken.push(*w);
             }
@@ -296,8 +316,75 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     (made.known.len(), taken)
 }
 
-/// A root signature with the one static sampler `w`.
+/// What [`pipeline_with`]'s shader reads through a sampler that compares
+/// (`SampleCmpLevelZero`).
+const COMPARE: &str = "Texture2D t : register(t0); SamplerComparisonState s : register(s0);
+RWByteAddressBuffer o : register(u0);
+[numthreads(1, 1, 1)] void main() { o.Store(0, asuint(t.SampleCmpLevelZero(s, float2(0.5, 0.5), 0.5))); }";
+
+/// What it reads through any other sampler (`SampleLevel`).
+const SAMPLE: &str = "Texture2D t : register(t0); SamplerState s : register(s0);
+RWByteAddressBuffer o : register(u0);
+[numthreads(1, 1, 1)] void main() { o.Store(0, asuint(t.SampleLevel(s, float2(0.5, 0.5), 0).x)); }";
+
+/// Does `w`'s filter compare (`D3D12_FILTER_REDUCTION_TYPE_COMPARISON`)?
+fn compares(w: &Words) -> bool {
+    (w[0] >> 7) & 3 == 1
+}
+
+/// A compute pipeline of `root` (made by [`root_with`] for `w`) whose shader
+/// samples through `w`: the driver meets the sampler here, in the list's
+/// order, under vkd3d-proton's descriptor heap too. `None` when it was not
+/// made (said once): the sampler then keeps only its root signature.
+fn pipeline_with(device: &ID3D12Device, root: &ID3D12RootSignature, w: &Words) -> Option<ID3D12PipelineState> {
+    if !crate::toggled!("DARNER_SAMPLER_PSO") {
+        return None;
+    }
+    static CODE: OnceLock<[Option<Vec<u8>>; 2]> = OnceLock::new();
+    let code = CODE.get_or_init(|| {
+        [SAMPLE, COMPARE].map(|source| {
+            crate::hlsl::compile_for("static sampler", source, "main", "cs_5_1")
+                .inspect_err(|e| tracing::warn!(error = %e, "static samplers: the shader that samples through them was not compiled: root signatures only"))
+                .ok()
+        })
+    });
+    let bytes = code[usize::from(compares(w))].as_deref()?;
+    // SAFETY: `root` and `bytes` live through the call; the description
+    // borrows `root` without taking a reference of its own.
+    let made = unsafe {
+        device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })
+    };
+    made.inspect_err(|e| tracing::warn!(error = %e, sampler = line(w), "static sampler: its pipeline was not made")).ok()
+}
+
+/// A root signature with the one static sampler `w`, and the texture (t0) and
+/// buffer (u0) [`pipeline_with`]'s shader reads and writes.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            OffsetInDescriptorsFromTableStart: 0,
+            ..Default::default()
+        },
+        D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            OffsetInDescriptorsFromTableStart: 1,
+            ..Default::default()
+        },
+    ];
+    let table = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
@@ -317,14 +404,17 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: &table,
                 NumStaticSamplers: 1,
                 pStaticSamplers: &sampler,
                 ..Default::default()
             },
         },
     };
-    // SAFETY: the description points at `sampler`, which lives through the
-    // call; the blob is read in full before it is released.
+    // SAFETY: the description points at `sampler`, `table` and `ranges`,
+    // which live through the call; the blob is read in full before it is
+    // released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
@@ -345,5 +435,22 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn each_sampler_gets_a_pipeline_that_samples_through_it() {
+        // A linear filter, and one that compares (`SampleCmpLevelZero`).
+        let plain: Words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000];
+        let compare: Words = [0x95, 3, 3, 3, 0, 1, 2, 0, 0, 0x4140_0000];
+        assert!(!compares(&plain));
+        assert!(compares(&compare));
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device: not run");
+            return;
+        };
+        for w in [plain, compare] {
+            let root = root_with(&host.device, &w).expect("the sampler's root signature");
+            assert!(pipeline_with(&host.device, &root, &w).is_some(), "no pipeline for {}", line(&w));
+        }
     }
 }
