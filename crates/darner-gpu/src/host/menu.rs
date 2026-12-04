@@ -206,10 +206,10 @@ const RT: &str = "DARNER_MENU_RT";
 const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 
-/// The page a row is on (PRESETS and PAGE are on every page).
+/// The page a row is on (PAGE, the tabs, is on every page; PRESETS is on the picture page only).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        PRESET | X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -2528,7 +2528,7 @@ impl Menu {
             return action < CLOSE && page != "tools";
         }
         ITEMS.get(row).is_some_and(|i| {
-            (if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+            (if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PAGE && page_of(i.var) != page)
         })
     }
 
@@ -5959,8 +5959,9 @@ mod tests {
         }
     }
 
-    /// Turning the page shows that page's rows and no others: PRESETS and PAGE on top of
-    /// each, a setting on its one page, the tools on theirs, and close and the saves under all.
+    /// Turning the page shows that page's rows and no others: PAGE (the tabs) on top of each,
+    /// a setting on its one page (PRESETS on the picture page only), the tools on theirs, and
+    /// close and the saves under all.
     #[test]
     fn turning_the_page_shows_that_pages_rows() {
         let mut menu = blank_menu();
@@ -5971,8 +5972,10 @@ mod tests {
             assert_eq!(menu.values[page], *name);
             menu.at = page;
             let rows = menu.rows();
-            assert_eq!(&rows[..2], &[preset, page]);
-            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT));
+            // PRESETS is the picture page's first row; no other page has it.
+            assert_eq!(rows.contains(&preset), *name == "picture", "{name}");
+            assert_eq!(rows[0], if *name == "picture" { preset } else { page }, "{name}");
+            let settings = (0..ITEMS.len()).filter(|&i| i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
             assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
@@ -5998,9 +6001,11 @@ mod tests {
                 }
                 assert_eq!(menu.at, page);
             }
-            // Down from the tabs is PRESETS, the list's first row; up from it the tabs.
-            assert_eq!(menu.step(1), preset, "{name}");
-            menu.at = preset;
+            // Down from the tabs is the list's first row (PRESETS on the picture page); up
+            // from it the tabs.
+            let first = menu.step(1);
+            assert_eq!(first == preset, *name == "picture", "{name}");
+            menu.at = first;
             assert_eq!(menu.step(-1), page, "{name}");
             assert_ne!(menu.step(1), page, "{name}");
             menu.at = page;
@@ -6010,7 +6015,7 @@ mod tests {
         assert_eq!(menu.values[page], ITEMS[page].values[0].0, "a full turn comes back to the first page");
         let pages = ITEMS[page].values.len() as u32;
         for (row, &count) in on_a_page.iter().enumerate() {
-            let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
+            let everywhere = row == page || row >= ITEMS.len() + CLOSE;
             // (Blank, the console is Series X: the Series S sizes are left out.)
             let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES || i.var == S_OUT) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");
