@@ -3059,15 +3059,22 @@ fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// Whether the console window is this start's own: no other process is in it (a double
-/// click made it), or the F1 menu's restart made it (`DARNER_MENU_PLAY` is set there, with
-/// its PowerShell in the console too). Started from a console someone is typing in, it is
-/// theirs. Asked before the settings clear the `DARNER_...` variables.
+/// click made it), the F1 menu's restart made it (`DARNER_MENU_PLAY` is set there, with
+/// its PowerShell in the console too), or a batch file says it is only for this start
+/// (`DARNER_OWN_CONSOLE=1`; its `cmd.exe` is in it too). Started from a console someone is
+/// typing in, it is theirs. Asked first before the settings clear the `DARNER_...`
+/// variables; later asks get that answer.
 pub(crate) fn console_is_ours() -> bool {
     use windows_sys::Win32::System::Console::GetConsoleProcessList;
-    let mut ids = [0u32; 4];
-    // SAFETY: the list has the room it says.
-    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    count == 1 || std::env::var_os("DARNER_MENU_PLAY").is_some()
+    static OURS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OURS.get_or_init(|| {
+        let mut ids = [0u32; 4];
+        // SAFETY: the list has the room it says.
+        let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        count == 1
+            || std::env::var_os("DARNER_MENU_PLAY").is_some()
+            || std::env::var_os("DARNER_OWN_CONSOLE").is_some_and(|v| v == "1")
+    })
 }
 
 /// The window the console is shown in: Windows Terminal's (the console's own window is

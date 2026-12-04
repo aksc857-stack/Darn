@@ -1687,15 +1687,19 @@ fn shown_value(item: &Item, value: &str) -> String {
 
 // Some menu text is already formatted, such as folder paths, adapter names and status messages.
 fn menu_text(text: &str) -> &str {
-    if !text.starts_with("menu.") {
+    said_where(text, IN_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`menu_text`], in the launcher's window or not: the launcher starts the game itself, so
+/// its own words (`launcher.menu.*`, the key without `menu.`) replace those that say a
+/// restart or the next start. Only in the language the rest is in: a catalog that has the
+/// menu's line but not the launcher's says the menu's (not English in the middle of it).
+fn said_where(text: &str, in_launcher: bool) -> &str {
+    let Some(rest) = text.strip_prefix("menu.") else {
         return text;
-    }
-    // The launcher's window starts the game itself: its own words in place of those that
-    // say a restart or the next start (`launcher.menu.*`).
-    // Only in the language the rest is in: a catalog that has the menu's line but not the
-    // launcher's says the menu's (not English in the middle of it).
-    if IN_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed) {
-        let own = format!("launcher.{text}");
+    };
+    if in_launcher {
+        let own = format!("launcher.menu.{rest}");
         let said = darner_core::i18n::lookup_selected(&own)
             .or_else(|| darner_core::i18n::lookup_selected(text).is_none().then(|| darner_core::i18n::lookup(&own)).flatten());
         if let Some(said) = said {
@@ -6988,6 +6992,22 @@ mod tests {
             assert_eq!(packed[bg_off + 3], 0, "background outside pill should have alpha 0 at {pct}%");
             // Top border pixel: accent bar -> alpha 255.
             assert_eq!(packed[3], 255, "pill top bar should have alpha 255 at {pct}%");
+        }
+    }
+
+    /// The launcher's window says its own words for the lines about a restart, and every
+    /// `launcher.menu.*` key replaces a menu key that exists.
+    #[test]
+    fn launcher_words_replace_the_restart_lines() {
+        assert_eq!(said_where(ACTIONS[SAVE_RESTART], true), "SAVE AND PLAY");
+        assert_eq!(said_where(ACTIONS[CLOSE], true), "BACK");
+        assert_eq!(said_where(ACTIONS[SAVE_RESTART], false), tr(ACTIONS[SAVE_RESTART]));
+        assert_eq!(said_where("menu.notice.changes_apply_next_start", true), tr("launcher.menu.notice.changes_apply_next_start"));
+        let en = include_str!("../../../../locales/en.json");
+        let keys: Vec<&str> = en.lines().filter_map(|l| l.trim().strip_prefix("\"launcher.menu.")?.split('"').next()).collect();
+        assert!(keys.len() > 10, "{keys:?}");
+        for rest in keys {
+            assert!(darner_core::i18n::lookup(&format!("menu.{rest}")).is_some(), "launcher.menu.{rest} replaces no menu key");
         }
     }
 

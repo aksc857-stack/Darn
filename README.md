@@ -95,6 +95,10 @@ To add a language, copy `locales/en.json` to a new JSON file under `locales/`. S
 values. Keep the keys and numbered placeholders as written. Remove entries you want to leave
 in English. Rebuild Darner to include the catalog in the executable and the F1 language list.
 The PowerShell and batch launchers load the same language files directly.
+The `launcher.menu.*` entries are the launcher window's own words for F1 lines that speak of a
+restart or the next start (`launcher.menu.action.close` replaces `menu.action.close` there):
+translate them too. Without them the launcher shows F1's line in your language. In the launcher,
+Interface Language applies at once.
 
 **F1 > Tools > Precompile Workers** saves the worker count for the next shader and pipeline
 preload. Auto uses each step's usual default. To set the count from the command line, use
@@ -996,6 +1000,8 @@ For logs and tests:
 | `DARNER_PRELOAD_EARLY_FIRST` | 1 = on | off (not set) | *Advanced.* The preload window (the part of a start that waits for the preload) builds only the used set, the pipelines earlier runs used, when `early-pipelines.txt` holds at least 1,000 pipelines (`DARNER_PRELOAD_USED_MIN`); otherwise it builds everything, as `--all` does. The rest is made in play when it is first needed. | A shorter first wait; the rest is built while playing, which can hitch (not measured). |
 | `DARNER_PRELOAD_JOBS` | a number of threads | not set: all CPU threads for translating, about two thirds of them for building pipelines | How many threads (and pipeline-building processes) a shader preload uses at once. Lower it if the preload makes the PC run out of memory or unusable. | More threads finish the preload sooner but use more RAM and CPU. |
 | `DARNER_PRECOMPILE_SKIP_DONE` | 1 = on | off (not set) | *Advanced.* A preload (`darner preload`, `darner shaders`) writes down each title file it finished cleanly (size and modification time, in `shaders/precompiled-<key>.txt` in the cache, one list for each translator, switch set and GPU) and a restarted preload does not read those files again. A file with a shader that failed, panicked or was not stored is read again every run. A list is void once the cache was pruned (`DARNER_SHADER_CACHE_DAYS`) after it was made, and is cleared with the shader cache. | A restarted preload skips the file-reading part of the shader phase; a file changed on disk is read again. |
+| `DARNER_SHOW_CONSOLE` | 1 = shown | hidden (not set) | Whether `darner play`'s console window stays on the screen. Hidden, it shows again for a question (a download offer) or an error; its lines are in the log file too. Also in F1: TOOLS > CONSOLE WINDOW. | None. |
+| `DARNER_OWN_CONSOLE` | 1 = this start's own | not set | For a batch file that starts `darner play`: its console is only for this start, so it is hidden like a double-clicked darner.exe's. End the batch file without a `pause` (or `if errorlevel 1 pause`), or the hidden window waits. | None. |
 | `DARNER_AMBIENT_ASIDE` | 1 = on | off (not set) | *Advanced.* The light estimate's shaders are built on a thread of their own and the estimate is left out until they are ready. For first starts with an empty shader cache, where building them held the game long enough to trip its 30-second watchdog. | Not measured. |
 | `DARNER_CHARACTER_WAIT` | 1 = on | off (not set) | *Advanced.* Draws of characters wait for their shader to be built, as full-screen passes do, instead of being skipped once the frame's time is spent. With an empty shader cache a character's body could be missing for seconds. | Frames can be held longer while shaders build. |
 | `DARNER_CLAMP_EARLY` | 1 = on | off (not set) | *Advanced.* The program's two small shaders for the game's indirect draws are built at start, before the shader workers begin, so building them later cannot hold the game past its 30-second watchdog with an empty shader cache. | Not measured. |
