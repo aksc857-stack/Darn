@@ -4601,6 +4601,7 @@ struct AsyncGuardState {
 }
 
 static ASYNC_GUARD: std::sync::OnceLock<AsyncGuardState> = std::sync::OnceLock::new();
+static ASYNC_GUARD_STARTED: std::sync::Once = std::sync::Once::new();
 static ASYNC_GUARD_PAUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ASYNC_GUARD_HAS_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4632,15 +4633,14 @@ fn enqueue_async_aliases(mut blocks: Vec<usize>) {
     }
     blocks.sort_unstable();
     blocks.dedup();
-    let state = ASYNC_GUARD.get_or_init(|| {
-        let s = AsyncGuardState {
-            queue: Mutex::new(Vec::new()),
-            wake: Condvar::new(),
-        };
+    let state = ASYNC_GUARD.get_or_init(|| AsyncGuardState {
+        queue: Mutex::new(Vec::new()),
+        wake: Condvar::new(),
+    });
+    ASYNC_GUARD_STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("darner-guard-bg".into())
-            .spawn(async_guard_worker);
-        s
+            .spawn(move || async_guard_worker(state));
     });
     let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
     const CAP: usize = 16_384;
@@ -4654,11 +4654,8 @@ fn enqueue_async_aliases(mut blocks: Vec<usize>) {
     }
 }
 
-fn async_guard_worker() {
+fn async_guard_worker(state: &'static AsyncGuardState) {
     use crate::memcalls::sys::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    let Some(state) = ASYNC_GUARD.get() else {
-        return;
-    };
     let mut pending: Vec<usize> = Vec::new();
     let mut todo: Vec<usize> = Vec::new();
     loop {
@@ -10596,6 +10593,28 @@ mod fast_tests {
                     _ => w.helper(),
                 }
             }
+        }
+    }
+
+    /// `enqueue_async_aliases` publishes `ASYNC_GUARD` before spawning
+    /// `darner-guard-bg` and passes `state` directly, so the worker cannot
+    /// exit on startup and must drain queued blocks.
+    #[cfg(windows)]
+    #[test]
+    fn async_guard_worker_starts_after_state_publication_and_drains_queue() {
+        super::enqueue_async_aliases(vec![0]);
+        let state = super::ASYNC_GUARD.get().expect("ASYNC_GUARD published before worker starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let empty = state.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if empty && !super::ASYNC_GUARD_HAS_WORK.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "darner-guard-bg worker did not drain queued alias block"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 }
