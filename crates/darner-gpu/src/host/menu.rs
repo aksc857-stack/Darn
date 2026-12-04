@@ -2163,26 +2163,62 @@ const CAPITALS: &[&str] = &[
 /// Names written with a capital first also inside a sentence ([`sentence`], and Spanish titles).
 const NAMES: &[&str] = &["REFLEX", "WINDOWS", "STREAMLINE", "DUALSENSE", "GITHUB", "MICROSOFT", "SERIES"];
 
+/// How a language writes the menu's capitals in ordinary letters ([`cased`]): English (and
+/// Chinese, which has no case) with a capital on each word of a title; Spanish and Portuguese a
+/// title as a sentence, each with its own words of one letter small.
+#[derive(Clone, Copy, PartialEq)]
+enum Casing {
+    English,
+    Spanish,
+    Portuguese,
+}
+
+impl Casing {
+    /// The interface language's.
+    fn current() -> Casing {
+        if darner_core::i18n::spanish() {
+            Casing::Spanish
+        } else if darner_core::i18n::portuguese() {
+            Casing::Portuguese
+        } else {
+            Casing::English
+        }
+    }
+
+    /// Its words of one letter written small inside a sentence; any other single letter is a
+    /// key's or a button's name (Q, E, SERIES X).
+    fn small_words(self) -> &'static [&'static str] {
+        match self {
+            Casing::English => &["A"],
+            Casing::Spanish => &["A", "Y", "O", "U"],
+            // A and O (the), E (and), À (to the), É (is).
+            Casing::Portuguese => &["A", "E", "O", "À", "É"],
+        }
+    }
+}
+
 /// `text` (in capitals, as the menu's texts are) in ordinary letters: each word with a capital
 /// first (`title`) or only a sentence's first (else). The names in [`CAPITALS`], a letter
 /// before a digit (F1, L3) and a single letter (SERIES X) stay as they are; a letter after a
 /// digit (2X, 2560X1440) is made small, but not the K of 4K.
 ///
-/// Letters with accents (Á, Ñ) are letters of their word. `spanish` writes a title as a
-/// sentence, as Spanish does, and the words of one letter Y, O, A and U small.
-fn cased(text: &str, title: bool, spanish: bool) -> String {
+/// Letters with accents (Á, Ñ) are letters of their word. Spanish and Portuguese write a title
+/// as a sentence ([`Casing`]), and their own words of one letter small; such a word beside a `/`
+/// or a `+` is a key's or a button's name (Q/E, A/CROSS) and keeps its capital.
+fn cased(text: &str, title: bool, language: Casing) -> String {
     // Latin, Greek and Cyrillic letters; Chinese has no case and is left as it is.
     let letter = |c: char| c.is_alphabetic() && (c as u32) < 0x2e80;
-    let title = title && !spanish;
-    let small_words: &[&str] = if spanish { &["A", "Y", "O", "U"] } else { &["A"] };
+    let sentences = language != Casing::English;
+    let title = title && !sentences;
+    let small_words = language.small_words();
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut start_of_sentence = true;
     let mut i = 0;
     while i < chars.len() {
         if !letter(chars[i]) {
-            // Spanish goes on in small letters after a colon.
-            if (chars[i] == '.' || (chars[i] == ':' && !spanish)) && !chars.get(i + 1).is_some_and(|&c| c.is_ascii_digit() || letter(c)) {
+            // Spanish and Portuguese go on in small letters after a colon.
+            if (chars[i] == '.' || (chars[i] == ':' && !sentences)) && !chars.get(i + 1).is_some_and(|&c| c.is_ascii_digit() || letter(c)) {
                 start_of_sentence = true;
             } else if chars[i].is_ascii_digit() {
                 start_of_sentence = false;
@@ -2201,13 +2237,14 @@ fn cased(text: &str, title: bool, spanish: bool) -> String {
         let upper = word.to_uppercase();
         let lower = word.to_lowercase();
         let one_letter = i - begin == 1;
+        let beside_a_key = (begin > 0 && matches!(chars[begin - 1], '/' | '+')) || matches!(chars.get(i), Some('/' | '+'));
         // A name (darner.exe), or the end of a word after an apostrophe (STEP'S, DON'T).
         let in_a_name = begin > 0 && matches!(chars[begin - 1], '.' | '\'');
         let shown = if in_a_name {
             lower
         } else if after_digit {
             if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { lower }
-        } else if before_digit || CAPITALS.contains(&upper.as_str()) || (one_letter && (title || !small_words.contains(&upper.as_str()))) {
+        } else if before_digit || CAPITALS.contains(&upper.as_str()) || (one_letter && (title || beside_a_key || !small_words.contains(&upper.as_str()))) {
             upper
         } else if title || start_of_sentence || NAMES.contains(&upper.as_str()) {
             let mut letters = lower.chars();
@@ -2222,11 +2259,11 @@ fn cased(text: &str, title: bool, spanish: bool) -> String {
 }
 
 fn nice(text: &str) -> String {
-    cased(menu_text(text), true, darner_core::i18n::spanish())
+    cased(menu_text(text), true, Casing::current())
 }
 
 fn sentence(text: &str) -> String {
-    cased(menu_text(text), false, darner_core::i18n::spanish())
+    cased(menu_text(text), false, Casing::current())
 }
 
 /// `text` broken into lines at most `room` pixels wide in `face`.
@@ -6768,23 +6805,39 @@ mod tests {
     /// the words of one letter Y, O, A and U are small; key names (Q, E, X) keep their capital.
     #[test]
     fn spanish_texts_are_shown_in_ordinary_letters() {
-        assert_eq!(cased("CALIDAD DE TEXTURAS", true, true), "Calidad de texturas");
-        assert_eq!(cased("GENERACIÓN DE FRAMES", true, true), "Generación de frames");
-        assert_eq!(cased("ÚLTIMO AÑO", true, true), "Último año");
-        assert_eq!(cased("PÁGINAS: Q Y E, O IZQUIERDA Y DERECHA", false, true), "Páginas: Q y E, o izquierda y derecha");
-        assert_eq!(cased("DE UNA VEZ: DE ULTRA RENDIMIENTO. IZQUIERDA", false, true), "De una vez: de ultra rendimiento. Izquierda");
-        assert_eq!(cased("NVIDIA REFLEX", true, true), "NVIDIA Reflex");
-        assert_eq!(cased("EL HDR ESTÁ APAGADO EN WINDOWS.", false, true), "El HDR está apagado en Windows.");
-        assert_eq!(cased("HDR IS OFF IN WINDOWS.", false, false), "HDR is off in Windows.");
-        assert_eq!(cased("MOVERSE A LA IZQUIERDA", true, true), "Moverse a la izquierda");
-        assert_eq!(cased("SERIES X O S", true, true), "Series X o S");
-        assert_eq!(cased("A 1080P LOS VALORES", false, true), "A 1080p los valores");
-        assert_eq!(cased("LÍMITE DE FPS (F2)", true, true), "Límite de FPS (F2)");
-        assert_eq!(cased("GUARDADO. YA ACTIVO", false, true), "Guardado. Ya activo");
+        assert_eq!(cased("CALIDAD DE TEXTURAS", true, Casing::Spanish), "Calidad de texturas");
+        assert_eq!(cased("GENERACIÓN DE FRAMES", true, Casing::Spanish), "Generación de frames");
+        assert_eq!(cased("ÚLTIMO AÑO", true, Casing::Spanish), "Último año");
+        assert_eq!(cased("PÁGINAS: Q Y E, O IZQUIERDA Y DERECHA", false, Casing::Spanish), "Páginas: Q y E, o izquierda y derecha");
+        assert_eq!(cased("DE UNA VEZ: DE ULTRA RENDIMIENTO. IZQUIERDA", false, Casing::Spanish), "De una vez: de ultra rendimiento. Izquierda");
+        assert_eq!(cased("NVIDIA REFLEX", true, Casing::Spanish), "NVIDIA Reflex");
+        assert_eq!(cased("EL HDR ESTÁ APAGADO EN WINDOWS.", false, Casing::Spanish), "El HDR está apagado en Windows.");
+        assert_eq!(cased("HDR IS OFF IN WINDOWS.", false, Casing::English), "HDR is off in Windows.");
+        assert_eq!(cased("MOVERSE A LA IZQUIERDA", true, Casing::Spanish), "Moverse a la izquierda");
+        assert_eq!(cased("SERIES X O S", true, Casing::Spanish), "Series X o S");
+        assert_eq!(cased("A 1080P LOS VALORES", false, Casing::Spanish), "A 1080p los valores");
+        assert_eq!(cased("LÍMITE DE FPS (F2)", true, Casing::Spanish), "Límite de FPS (F2)");
+        assert_eq!(cased("GUARDADO. YA ACTIVO", false, Casing::Spanish), "Guardado. Ya activo");
         // English keeps a capital on every word of a title, accented or not.
-        assert_eq!(cased("CAFÉ AU LAIT", true, false), "Café Au Lait");
+        assert_eq!(cased("CAFÉ AU LAIT", true, Casing::English), "Café Au Lait");
         // Chinese has no case and is left as it is.
-        assert_eq!(cased("画面 DLSS 模式", true, false), "画面 DLSS 模式");
+        assert_eq!(cased("画面 DLSS 模式", true, Casing::English), "画面 DLSS 模式");
+    }
+
+    /// Portuguese: titles written as sentences, the words of one letter A, E, O, À and É small,
+    /// and a key beside a `/` (Q/E, A/XIS) keeps its capital, as it does in English.
+    #[test]
+    fn portuguese_texts_are_shown_in_ordinary_letters() {
+        let pt = Casing::Portuguese;
+        assert_eq!(cased("CONFIGURAÇÕES DO DARNER", true, pt), "Configurações do DARNER");
+        assert_eq!(cased("LIMITE DE MEMÓRIA DE VÍDEO", true, pt), "Limite de memória de vídeo");
+        assert_eq!(cased("SALVAR E FECHAR O JOGO", true, pt), "Salvar e fechar o jogo");
+        assert_eq!(cased("A (CONFIRMAR)", true, pt), "A (confirmar)");
+        assert_eq!(cased("É O MÁXIMO. A ÁGUA E O CÉU: À NOITE", false, pt), "É o máximo. A água e o céu: à noite");
+        assert_eq!(cased("PÁGINAS: TECLAS Q/E, OU A/XIS", false, pt), "Páginas: teclas Q/E, ou A/xis");
+        assert_eq!(cased("SERIES X E 2X", true, pt), "Series X e 2x");
+        assert_eq!(cased("LIGUE O HDR NO WINDOWS ANTES", false, pt), "Ligue o HDR no Windows antes");
+        assert_eq!(sentence("ENTER OR A/CROSS TWICE IMPORTS"), "Enter or A/cross twice imports");
     }
 
     /// A key held down makes one press as it goes down; an arrow held makes another after
