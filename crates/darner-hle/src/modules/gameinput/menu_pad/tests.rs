@@ -1,5 +1,5 @@
 use super::{Duration, Instant, MenuPad, SettingsPadMode};
-use super::super::{A, B, DOWN, LEFT, LEFT_STICK, PadState, RIGHT, RIGHT_STICK, UP, X};
+use super::super::{A, B, DOWN, LEFT, LEFT_STICK, PadState, RIGHT, RIGHT_STICK, UP, VIEW as X, X as SQUARE, Y as TRIANGLE};
 
 const BOTH: u32 = LEFT_STICK | RIGHT_STICK;
 const F1: u16 = 0x70;
@@ -195,5 +195,19 @@ fn menus_ignore_diagonals_and_keep_unmapped_buttons_unchanged() {
             p.sample(3, A | B | X, OPEN, X);
             assert!(p.actions.is_empty());
         }
+    }
+}
+
+// X and Y are the menu's while it is open: X (Space) sets the picked setting back to its
+// default, Y (F) is read held for the reset of the tab; neither reaches the game.
+#[test]
+fn x_and_y_are_the_menus_while_it_is_open() {
+    for (button, key) in [(SQUARE, 0x20), (TRIANGLE, 0x46)] {
+        let mut p = Probe::new(SettingsPadMode::MenuOnly);
+        p.sample(0, 0, OPEN, 0);
+        p.sample(1, button, OPEN, 0);
+        p.sample(2, 0, OPEN, 0);
+        p.sample(3, button, FOCUSED, button);
+        assert_eq!(p.actions, [Some(key)]);
     }
 }

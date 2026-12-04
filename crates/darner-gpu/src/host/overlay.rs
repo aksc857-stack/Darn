@@ -52,7 +52,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 p = pow(saturate(c.rgb), PQ_M1);
         c.rgb = pow((PQ_C1 + PQ_C2 * p) / (1 + PQ_C3 * p), PQ_M2);
     }
-    return float4(c.rgb, c.a > 0.5 ? 1.0 : solid);
+    // A negative `solid`: each pixel's own alpha (the F1 menu's picture, menu/look.rs).
+    return float4(c.rgb, solid < 0.0 ? c.a : (c.a > 0.5 ? 1.0 : solid));
 }
 "#;
 
@@ -155,7 +156,7 @@ pub(super) fn takes(format: DXGI_FORMAT) -> bool {
 /// Records the box `picture` (RGBA8 rows of `pitch` bytes, `size` pixels,
 /// readable by pixel shaders) blended over `back` (in the copy destination
 /// state, as the overlays have it, and left so) at `at`, its background
-/// `solid` (0 to 1). False if nothing was recorded.
+/// `solid` (0 to 1; negative: each pixel by its own alpha). False if nothing was recorded.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     host: &Host,

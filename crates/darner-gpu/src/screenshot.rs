@@ -23,6 +23,20 @@ pub fn request(path: PathBuf) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(path);
 }
 
+static PENDING_AFTER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// As [`request`], but the frame as it is shown: after our own panel, notices and the F1
+/// menu are drawn over it (the F1 menu's in-game self test, `host/menu/selftest.rs`).
+pub(crate) fn request_after_overlays(path: PathBuf) {
+    PENDING_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+}
+
+/// Where the frame being presented now is to be saved with our overlays on it, if asked.
+pub(crate) fn take_after_overlays() -> Option<PathBuf> {
+    let mut pending = PENDING_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    (!pending.is_empty()).then(|| pending.remove(0))
+}
+
 /// Where the frame being presented now is to be saved, if a screenshot is
 /// asked for (one per frame).
 pub(crate) fn take() -> Option<PathBuf> {

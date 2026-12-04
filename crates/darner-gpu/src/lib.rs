@@ -105,7 +105,7 @@ pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-pub use host::{settings_pad_capture, settings_pad_key};
+pub use host::{rebind_swap_chain, settings_pad_capture, settings_pad_key, settings_pad_presses, settings_pad_reset_hold};
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPadMode {

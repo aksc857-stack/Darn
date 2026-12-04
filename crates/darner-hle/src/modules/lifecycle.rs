@@ -368,6 +368,9 @@ struct Windowed {
     rect: RECT,
 }
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+/// The title's picture size the window was made for (width << 32 | height; 0: unknown),
+/// so Alt+Enter keeps its shape as the start in full screen does.
+static CONTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Makes `hwnd` borderless over `area` (screen coordinates), keeping what
 /// it was to go back to.
@@ -414,6 +417,7 @@ fn toggle_fullscreen(hwnd: HWND) {
             let r = saved.rect;
             wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
                 wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            darner_gpu::rebind_swap_chain();
             return;
         }
         let mut info: gdi::MONITORINFO = std::mem::zeroed();
@@ -422,7 +426,24 @@ fn toggle_fullscreen(hwnd: HWND) {
         if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
             return;
         }
-        enter_borderless(hwnd, info.rcMonitor);
+        // The picture's shape kept, black bars around it, as at a start in full screen.
+        let m = info.rcMonitor;
+        let (sw, sh) = (m.right - m.left, m.bottom - m.top);
+        let packed = CONTENT.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut cw, mut ch) = ((packed >> 32) as i32, (packed & 0xffff_ffff) as i32);
+        if cw <= 0 || ch <= 0 {
+            let mut client = RECT::default();
+            wm::GetClientRect(hwnd, &mut client);
+            (cw, ch) = (client.right - client.left, client.bottom - client.top);
+        }
+        let stretch = std::env::var_os("DARNER_FULLSCREEN").is_some_and(|v| v == "stretch");
+        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
+        enter_borderless(hwnd, RECT { left: m.left + x, top: m.top + y, right: m.left + x + width, bottom: m.top + y + height });
+        let bars = std::env::var_os("DARNER_FULLSCREEN_BARS").is_none_or(|v| v != "0");
+        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
+            spawn_backdrop(hwnd, sw, sh);
+        }
+        darner_gpu::rebind_swap_chain();
     }
 }
 
@@ -810,6 +831,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if on_screen_top_level {
+            CONTENT.store(((orig_w.max(0) as u64) << 32) | orig_h.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             super::icon::start(hwnd);

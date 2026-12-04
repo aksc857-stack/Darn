@@ -8873,7 +8873,7 @@ mod hdr;
 pub use hdr::hdr_display_info;
 pub(crate) use hdr::{hdr_active, paper_white, set_plane_color_space};
 mod menu;
-pub use menu::{settings_pad_capture, settings_pad_key};
+pub use menu::{settings_pad_capture, settings_pad_key, settings_pad_presses, settings_pad_reset_hold};
 pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, settings_file, write_whole};
 mod pace;
 mod low_commit;
@@ -18771,6 +18771,18 @@ pub const BUFFERS: u32 = 8;
 /// The back buffers the swap chain has now ([`BUFFERS`] unless
 /// `DARNER_SWAP_BUFFERS` took fewer): what Streamline is told.
 pub(crate) static SWAP_BUFFERS_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(BUFFERS);
+/// Presents left before the swap chain's buffers are made again at the same size, so it is bound again to a window whose style changed (0: none asked).
+pub(crate) static REBIND_SWAP_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The same once more, later: a window that changed style may take a while to settle.
+pub(crate) static REBIND_SWAP_LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The game window's style or place changed (borderless on or off): the swap chain's
+/// buffers are made again at the next present and again about a second later, so the
+/// window is not left showing white.
+pub fn rebind_swap_chain() {
+    REBIND_SWAP_IN.store(2, std::sync::atomic::Ordering::Relaxed);
+    REBIND_SWAP_LATE.store(30, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// [`SWAP_BUFFERS_NOW`].
 pub(crate) fn swap_buffers_now() -> u32 {
@@ -20163,7 +20175,13 @@ impl Host {
             }
         }
         let buffers = swap_buffers_for(swap_buffers_switch(), crate::streamline::fsr::live_swap_chain(), crate::streamline::framegen_asked());
-        if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
+        let rebind = REBIND_SWAP_IN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok_and(|n| n == 1)
+            | REBIND_SWAP_LATE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok_and(|n| n == 1);
+        if rebind || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             if retry.waiting(Instant::now()) {
                 return None;
             }
@@ -20251,7 +20269,8 @@ impl Host {
             // A screenshot the title asked for (`crate::screenshot`) is read
             // back at once too.
             let shot = crate::screenshot::take();
-            let read_now = read_now || shot.is_some();
+            let shot_after = crate::screenshot::take_after_overlays();
+            let read_now = read_now || shot.is_some() || shot_after.is_some();
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -20481,6 +20500,13 @@ impl Host {
             }
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            // The frame as shown, our overlays on it (the F1 menu's self test).
+            let shot_after = shot_after.and_then(|path| {
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let read = crate::screenshot::read_back(&self.device, list, &back, 0);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                read.map(|(buffer, footprint)| (path, buffer, footprint))
+            });
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -20550,6 +20576,9 @@ impl Host {
             let _ = flown;
             // The list was run and waited for (`read_now`): the rows are there.
             if let Some((path, buffer, footprint)) = shot {
+                crate::screenshot::save(path, &buffer, &footprint);
+            }
+            if let Some((path, buffer, footprint)) = shot_after {
                 crate::screenshot::save(path, &buffer, &footprint);
             }
             #[cfg(feature = "diagnostics")]

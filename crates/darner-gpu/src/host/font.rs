@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(super) type Rgb = (u8, u8, u8);
 
 /// The faces: the rows and numbers that line up.
+pub(super) const HEAD: &str = "Segoe UI";
 pub(super) const MONO: &str = "Consolas";
 const CJK: &str = "Microsoft YaHei UI";
 /// The settings menu's face (Windows' own; GDI falls back to another where it is missing).
@@ -255,15 +256,26 @@ pub(super) struct Face {
     pub(super) name: &'static str,
     pub(super) px: u32,
     pub(super) bold: bool,
+    /// The weight asked of GDI (400 normal, 600 semibold, 700 bold); 0: by `bold`.
+    pub(super) weight: i32,
 }
 
 impl Face {
     pub(super) const fn mono(px: u32, bold: bool) -> Face {
-        Face { name: MONO, px, bold }
+        Face { name: MONO, px, bold, weight: 0 }
+    }
+
+    pub(super) const fn head(px: u32) -> Face {
+        Face { name: HEAD, px, bold: true, weight: 0 }
+    }
+
+    /// Any of Windows' faces by its name, `px` high, of `weight`.
+    pub(super) const fn named(name: &'static str, px: u32, weight: i32) -> Face {
+        Face { name, px, bold: weight >= FW_BOLD, weight }
     }
 
     pub(super) const fn ui(px: u32, bold: bool) -> Face {
-        Face { name: UI, px, bold }
+        Face { name: UI, px, bold, weight: 0 }
     }
 
     fn for_text(self, text: &str) -> Face {
@@ -317,6 +329,9 @@ pub(super) struct Canvas {
     bitmap: *mut c_void,
     old_bitmap: *mut c_void,
     bits: *mut u8,
+    /// The fonts made so far, by face, name, size and weight: kept for the canvas's life
+    /// rather than made and deleted at each measure or draw.
+    fonts: Vec<((&'static str, u32, i32), *mut c_void)>,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -358,7 +373,7 @@ impl Canvas {
             }
             let old_bitmap = SelectObject(hdc, bitmap);
             SetBkMode(hdc, TRANSPARENT);
-            Some(Canvas { hdc, bitmap, old_bitmap, bits: bits.cast::<u8>(), width, height })
+            Some(Canvas { hdc, bitmap, old_bitmap, bits: bits.cast::<u8>(), fonts: Vec::new(), width, height })
         }
     }
 
@@ -376,6 +391,17 @@ impl Canvas {
             GdiFlush();
             std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize * 4)
         }
+    }
+
+    /// The picture's pixels (blue, green, red, and a fourth byte GDI sets to 0 where it draws
+    /// text), the top row first, for the F1 menu's own drawing (`menu/look.rs`).
+    pub(super) fn bgra(&self) -> &[u8] {
+        self.pixels()
+    }
+
+    /// As [`Canvas::bgra`], to draw into.
+    pub(super) fn bgra_mut(&mut self) -> &mut [u8] {
+        self.pixels_mut()
     }
 
     pub(super) fn clear(&mut self, (r, g, b): Rgb) {
@@ -501,19 +527,50 @@ impl Canvas {
 
     /// Runs `drawn` with `face` picked into the picture's device context.
     fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
-        let (name, stand_in) = host_face(face.name);
-        let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
-        let px = face.px.max(SMALLEST);
-        let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
-        // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a
-        // terminated string that outlives the call.
+        let weight = if face.weight > 0 {
+            face.weight
+        } else if face.bold {
+            FW_BOLD
+        } else {
+            FW_NORMAL
+        };
+        let key = (face.name, face.px.max(SMALLEST), weight);
+        let font = match self.fonts.iter().find(|(k, _)| *k == key) {
+            Some((_, font)) => *font,
+            None => {
+                let font = make_font(key);
+                if !font.is_null() {
+                    self.fonts.push((key, font));
+                }
+                font
+            }
+        };
+        // SAFETY: a font of this canvas (deleted in `drop`), picked for the call and unpicked after.
         unsafe {
-            let font = CreateFontW(
+            let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
+            let out = drawn(self.hdc);
+            if !font.is_null() {
+                SelectObject(self.hdc, old);
+            }
+            out
+        }
+    }
+}
+
+/// A GDI font of `(name, px, weight)`; null if GDI refuses it.
+fn make_font((name, px, weight): (&'static str, u32, i32)) -> *mut c_void {
+    let charset = if name == CJK { 134 } else { 0 }; // GB2312_CHARSET for Chinese
+    let mono = name == MONO;
+    let (name, stand_in) = host_face(name);
+    let width = if *stand_in && mono { stand_in_width(name, px, weight >= FW_BOLD) } else { 0 };
+    // SAFETY: `name` is a terminated string that outlives the call.
+    unsafe {
+        CreateFontW(
                 -(px as i32),
                 width,
                 0,
                 0,
-                if face.bold { FW_BOLD } else { FW_NORMAL },
+                weight,
                 0,
                 0,
                 0,
@@ -523,16 +580,11 @@ impl Canvas {
                 ANTIALIASED_QUALITY,
                 0,
                 name.as_ptr(),
-            );
-            let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
-            let out = drawn(self.hdc);
-            if !font.is_null() {
-                SelectObject(self.hdc, old);
-                DeleteObject(font);
-            }
-            out
-        }
+        )
     }
+}
+
+impl Canvas {
 
     /// How wide `text` is in `face`, in pixels.
     pub(super) fn text_width(&mut self, text: &str, face: Face) -> i32 {
@@ -549,34 +601,27 @@ impl Canvas {
 
     /// As much of `text` from its start as is at most `room` pixels wide in `face`.
     pub(super) fn fitted<'a>(&mut self, text: &'a str, face: Face, room: i32) -> &'a str {
-        if text.is_empty() || room <= 0 {
-            return "";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.is_empty() {
+            return text;
         }
-        let selected = face.for_text(text);
-        let fit = with_text_utf16(text, |utf16| self.with_face(selected, |hdc| {
-            let mut fit = 0;
-            let mut size = GdiSize { cx: 0, cy: 0 };
-            // SAFETY: the string is NUL-terminated and both outputs have room. Partial widths are not needed.
-            unsafe {
-                GetTextExtentExPointW(hdc, utf16.as_ptr(), (utf16.len() - 1) as i32, room, &mut fit, std::ptr::null_mut(), &mut size);
+        // One measure: GDI says how many of the characters fit.
+        let fit = self.with_face(face.for_text(text), |hdc| {
+            let (mut fit, mut size) = (0i32, GdiSize { cx: 0, cy: 0 });
+            // SAFETY: `utf16` holds the characters counted; room for the answers.
+            let ok = unsafe { GetTextExtentExPointW(hdc, utf16.as_ptr(), utf16.len() as i32, room.max(0), &mut fit, std::ptr::null_mut(), &mut size) };
+            if ok == 0 { None } else { Some(fit.max(0) as usize) }
+        });
+        let Some(fit) = fit else { return text };
+        // Back from UTF-16 units to the end of the last whole character that fits.
+        let mut units = 0;
+        for (at, ch) in text.char_indices() {
+            units += ch.len_utf16();
+            if units > fit {
+                return &text[..at];
             }
-            fit as usize
-        }));
-        let mut left = fit;
-        let end = text.char_indices().find_map(|(at, c)| {
-            let units = c.len_utf16();
-            if units > left {
-                return Some(at);
-            }
-            left -= units;
-            None
-        }).unwrap_or(text.len());
-        let prefix = &text[..end];
-        // Clipping can remove the last CJK character and change the face used to draw.
-        if selected != face.for_text(prefix) {
-            return self.fitted(prefix, face, room);
         }
-        prefix
+        text
     }
 
     /// Draws `text` with its upper left corner at `(x, y)`, over a shadow `shadow` pixels
@@ -684,6 +729,9 @@ impl Drop for Canvas {
         unsafe {
             SelectObject(self.hdc, self.old_bitmap);
             DeleteObject(self.bitmap);
+            for (_, font) in self.fonts.drain(..) {
+                DeleteObject(font);
+            }
             DeleteDC(self.hdc);
         }
     }

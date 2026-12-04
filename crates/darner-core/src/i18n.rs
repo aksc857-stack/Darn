@@ -121,12 +121,24 @@ fn system_languages() -> Vec<String> {
         .into_iter().collect()
 }
 
+/// The system's first display language (`es-ES`, `en-US`...), as Windows lists them.
+pub fn system_language() -> Option<String> {
+    static FIRST: OnceLock<Option<String>> = OnceLock::new();
+    FIRST.get_or_init(|| system_languages().into_iter().next()).clone()
+}
+
 pub fn chinese() -> bool {
     SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(SELECTED.get().copied().flatten(), key)
+}
+
+/// `key` in the language `tag` names (English where it has no catalog or no such message),
+/// whatever language was picked at the start.
+pub fn text_in<'a>(tag: &str, key: &'a str) -> &'a str {
+    find(tag).and_then(|locale| locale.message(key)).or_else(|| CATALOGS[ENGLISH].message(key)).unwrap_or(key)
 }
 
 pub fn text(key: &str) -> &str {

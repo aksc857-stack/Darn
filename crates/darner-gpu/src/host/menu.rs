@@ -43,12 +43,16 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
 use darner_core::i18n::{LANGUAGE, saved_language, text as tr};
 use super::{Host, HostList, transition};
+
+/// The menu's new look: tabs, a plum gradient background, English or Spanish.
+mod look;
+mod selftest;
 
 /// The longest line of text in the box, in characters: what a row does, a note.
 const COLUMNS: u32 = 60;
@@ -292,7 +296,7 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
-        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
+        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | STYLE | "DARNER_SKIP_BINK" | "DARNER_MENU_SEE" | "DARNER_MENU_TEXT" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
@@ -319,6 +323,48 @@ const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
 /// (`""`: not set, the build's own default), and whether a change applies at once.
+/// A setting's default: what the launcher sets with nothing saved (play.rs: its options'
+/// defaults and its SETTINGS), or not set at all. `None`: a row with no default to go back
+/// to (the preset, the page, the bindings, the folders).
+fn default_of(var: &str, listed: &[(&'static str, &'static str)]) -> Option<&'static str> {
+    Some(match var {
+        PRESET | PAGE | BINDS | HOME_ROW | CACHE_ROW => return None,
+        X_RES => "1440",
+        S_RES => "720",
+        CONSOLE => "series-x",
+        DLSS => "quality",
+        FRAMEGEN => "0",
+        "DARNER_MENU_FG_TYPE" => "auto",
+        "DARNER_MENU_FPS" => "1000",
+        "DARNER_ADVISOR" | "DARNER_PANEL" | SHARPEN | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" => "0",
+        "DARNER_FPS_LINE" => "1",
+        HUD_SIDE => "left",
+        RT => "off",
+        "DARNER_CARD_BUFFERS_MIN_KB" => "64",
+        "DARNER_THIN" | "DARNER_WC_NO_BACK" | "DARNER_TEXTURE_NO_WAIT" | "DARNER_EARLY_DEPTH" | "DARNER_AMBIENT_AIR" => "1",
+        "DARNER_RELAY" | "DARNER_CARD_STEPS" | "DARNER_INDIRECT_BATCH" => "2",
+        "DARNER_JOIN_PARTS" => "8",
+        "DARNER_SOFT_VIEWS" => "copies",
+        "DARNER_AMBIENT" => "0.8",
+        "DARNER_LEAVE_OUT" => "02384a60fda6f2d0,731a39171b568298",
+        _ if listed.iter().any(|(v, _)| v.is_empty()) => "",
+        _ => return None,
+    })
+}
+
+/// The reset-all key (F, or Y on a pad) held while the menu is open.
+static RESET_HELD_KEY: AtomicBool = AtomicBool::new(false);
+static RESET_HELD_PAD: AtomicBool = AtomicBool::new(false);
+
+/// Y held on the pad with the menu open: held long enough, it asks to reset the tab.
+pub fn settings_pad_reset_hold(held: bool) {
+    RESET_HELD_PAD.store(held, Ordering::Relaxed);
+}
+
+pub(super) fn reset_held() -> bool {
+    RESET_HELD_KEY.load(Ordering::Relaxed) || RESET_HELD_PAD.load(Ordering::Relaxed)
+}
+
 struct Item {
     var: &'static str,
     label: &'static str,
@@ -476,8 +522,17 @@ fn save_folders(picked: &[(&str, String)]) -> io::Result<()> {
 
 fn language_choices() -> &'static [(&'static str, &'static str)] {
     static VALUES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
-    VALUES.get_or_init(|| std::iter::once(("auto", "menu.language.system")).chain(darner_core::i18n::languages()).collect())
+    // Spanish has no catalog of its own: the menu's new look is in Spanish, the rest in English.
+    VALUES.get_or_init(|| {
+        let mut values: Vec<_> = std::iter::once(("auto", "menu.language.system")).chain(darner_core::i18n::languages()).collect();
+        let at = values.iter().position(|(tag, _)| *tag == "en").map_or(values.len(), |i| i + 1);
+        values.insert(at, ("es", "Español"));
+        values
+    })
 }
+
+/// The menu's look (`DARNER_MENU_STYLE`): the new one, or `classic` for the box.
+pub(super) const STYLE: &str = "DARNER_MENU_STYLE";
 
 fn preload_workers() -> &'static [(&'static str, &'static str)] {
     static VALUES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
@@ -617,7 +672,7 @@ const ITEMS: &[Item] = &[
     // Someone else's mod (apps\darner\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "menu.setting.mfg_unlocker", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "menu.setting.force_mfg_rtx40", values: UNSET_ON, live: false },
-    Item { var: "DARNER_MENU_FPS", label: "menu.setting.frame_rate_cap", values: &[("1000", "menu.value.none"), ("120", "120"), ("60", "60"), ("30", "menu.option.frame_rate_cap.30")], live: false },
+    Item { var: "DARNER_MENU_FPS", label: "menu.setting.frame_rate_cap", values: &[("1000", "menu.value.none"), ("120", "120"), ("60", "60"), ("30", "menu.option.frame_rate_cap.30")], live: true },
     Item { var: REFLEX, label: "menu.setting.reflex", values: &[("", "menu.value.off"), ("on", "menu.value.on"), ("boost", "menu.option.reflex.boost")], live: false },
     Item { var: "DARNER_FPS_LINE", label: "menu.setting.fps_hud", values: &[("1", "menu.value.on"), ("0", "menu.value.off")], live: true },
     Item { var: HUD_SIDE, label: "menu.setting.hud_position", values: &[("left", "menu.option.hud_position.left"), ("right", "menu.option.hud_position.right"), ("bottom-left", "menu.option.hud_position.bottom_left"), ("bottom-right", "menu.option.hud_position.bottom_right")], live: true },
@@ -636,8 +691,12 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PANEL_SPECS", label: "menu.setting.stats_specs", values: SHOWN_HIDDEN, live: true },
     Item { var: "DARNER_PANEL_GRAPHS", label: "menu.setting.stats_graphs", values: SHOWN_HIDDEN, live: true },
     Item { var: "DARNER_PANEL_COST", label: "menu.setting.stats_cost", values: UNSET_ON, live: true },
-    Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: false },
+    Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: true },
     Item { var: "DARNER_HDR", label: "menu.setting.hdr", values: UNSET_ON, live: false },
+    // The menu's own words and how much of the game shows through its background (menu/look.rs).
+    Item { var: STYLE, label: "MENU STYLE", values: &[("", "NEW LOOK"), ("classic", "CLASSIC")], live: true },
+    Item { var: "DARNER_MENU_TEXT", label: "MENU TEXT SIZE", values: &[("", "SMALL (DEFAULT)"), ("medium", "MEDIUM"), ("large", "LARGE"), ("xlarge", "VERY LARGE")], live: true },
+    Item { var: "DARNER_MENU_SEE", label: "MENU SEE-THROUGH", values: &[("0", "0% (SOLID)"), ("10", "10%"), ("", "20% (DEFAULT)"), ("30", "30%"), ("40", "40%"), ("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%")], live: true },
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
@@ -1113,6 +1172,21 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.lens_flare.help.2",
             "",
         ],
+        STYLE => [
+            "HOW THIS MENU LOOKS: THE NEW LOOK (TABS, HELP ON THE SIDE)",
+            "OR THE CLASSIC BOX. APPLIES AT ONCE.",
+            "",
+        ],
+        "DARNER_MENU_TEXT" => [
+            "THE SIZE OF THIS MENU'S TEXT AND BUTTON PROMPTS.",
+            "SMALL IS THE DEFAULT.",
+            "",
+        ],
+        "DARNER_MENU_SEE" => [
+            "HOW MUCH OF THE GAME SHOWS THROUGH THE BACKGROUND OF THIS",
+            "MENU IN ITS NEW LOOK. ITS TEXT STAYS SOLID.",
+            "",
+        ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "DARNER_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
@@ -1515,6 +1589,24 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
+/// The game's window borderless over its screen (`on`) or back to a normal window, now: the
+/// same Alt+Enter its window procedure takes (lifecycle.rs), posted to it only when the window
+/// is not already so. Posted, not sent: the window's thread may be waiting on this one.
+fn set_borderless(on: bool) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, PostMessageW, WM_SYSKEYDOWN, WS_POPUP};
+    let Some(raw) = selftest::game_window() else { return };
+    let hwnd = windows::Win32::Foundation::HWND(raw as *mut _);
+    // SAFETY: a query and a posted message to this process's own window.
+    unsafe {
+        let popup = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP.0 != 0;
+        if popup != on {
+            // VK_RETURN with Alt held (bit 29), not a repeat (bit 30 clear).
+            let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(1 << 29));
+        }
+    }
+}
+
 fn live(item: &Item) -> bool {
     item.live
         || (item.var == "DARNER_MENU_FRAMEGEN" && crate::streamline::framegen_live())
@@ -1702,6 +1794,11 @@ pub fn settings_pad_capture() -> (bool, bool) {
 /// Queue a controller action from GameInput's pad sampler. When the pad loses
 /// focus or disconnects, cancel its unconsumed actions. Keyboard events retain
 /// their original order in both cases.
+/// The presses a pad button held for `held` has made: the same repeat as a held arrow key.
+pub fn settings_pad_presses(held: Duration) -> u32 {
+    presses_due(held, true)
+}
+
 pub fn settings_pad_key(key: Option<u16>) {
     let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     match key {
@@ -1736,17 +1833,28 @@ fn focused() -> bool {
     process == std::process::id()
 }
 
-/// How long an arrow key is held before it repeats, and how often it repeats from then on.
+/// How long an arrow key is held before it repeats; the first repeats come every
+/// [`REPEAT_FIRST`] ms and each one sooner by [`REPEAT_SPEEDUP`] percent, down to
+/// [`REPEAT_FASTEST`] ms: a held arrow speeds up.
 const REPEAT_DELAY: Duration = Duration::from_millis(300);
-const REPEAT_EVERY: Duration = Duration::from_millis(60);
+const REPEAT_FIRST: u64 = 130;
+const REPEAT_SPEEDUP: u64 = 12;
+const REPEAT_FASTEST: u64 = 25;
 
 /// How many presses a key held down for `held` has made by now: one as it goes down and,
-/// if it `repeats`, one more at [`REPEAT_DELAY`] and at every [`REPEAT_EVERY`] after that.
-fn presses_due(held: Duration, repeats: bool) -> u32 {
+/// if it `repeats`, one more at [`REPEAT_DELAY`] and then more, faster and faster.
+pub(crate) fn presses_due(held: Duration, repeats: bool) -> u32 {
     if !repeats || held < REPEAT_DELAY {
         return 1;
     }
-    2 + ((held - REPEAT_DELAY).as_millis() / REPEAT_EVERY.as_millis()) as u32
+    let mut left = (held - REPEAT_DELAY).as_millis() as u64;
+    let (mut presses, mut step) = (2u32, REPEAT_FIRST);
+    while left >= step && presses < 100_000 {
+        left -= step;
+        presses += 1;
+        step = (step * (100 - REPEAT_SPEEDUP) / 100).max(REPEAT_FASTEST);
+    }
+    presses
 }
 
 /// Whether a watched key makes a press at this look. `held`: since when it is down and the
@@ -1777,6 +1885,11 @@ fn key_press(held: &mut Option<(Instant, u32)>, down: bool, now: Instant, repeat
         }
     }
 }
+
+/// Q and E: the tab before and after (in place of Page Up / Page Down).
+/// Space: the picked setting back to its default. F held: the tab's (asked first).
+pub(super) const VK_SPACE: u16 = 0x20;
+pub(super) const VK_F: u16 = 0x46;
 
 /// Cursor client coordinates and client-area size, sampled at a mouse-button transition.
 fn mouse_client_position() -> Option<(i32, i32, i32, i32)> {
@@ -1815,9 +1928,9 @@ fn watch_keys() {
         let _ = std::thread::Builder::new()
             .name("settings menu keys".into())
             .spawn(|| {
-                const WATCHED: [u16; 11] = [
+                const WATCHED: [u16; 13] = [
                     VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON,
-                    VK_RBUTTON, VK_Q, VK_E,
+                    VK_RBUTTON, VK_Q, VK_E, VK_SPACE, VK_F,
                 ];
 
                 let now = Instant::now();
@@ -1843,6 +1956,10 @@ fn watch_keys() {
                         // SAFETY: a plain query.
                         let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                         let is_mouse = vk == VK_LBUTTON || vk == VK_RBUTTON;
+                        if vk == VK_F {
+                            // Held, not pressed: the menu reads how long ([`reset_held`]).
+                            RESET_HELD_KEY.store(down && open, Ordering::Relaxed);
+                        }
                         let repeats = open && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
                         let was_down = held[i].is_some();
                         let pressed = key_press(&mut held[i], down, now, repeats);
@@ -1951,6 +2068,10 @@ fn client_to_backbuffer(cx: i32, cy: i32, client_w: i32, client_h: i32, width: u
 pub(super) fn cursor_on((width, height): (u32, u32)) -> Option<(u32, u32)> {
     if width == 0 || height == 0 {
         return None;
+    }
+    // The F1 self test's click (`menu/selftest.rs`), never the real cursor moved.
+    if let Some(pos) = selftest::cursor() {
+        return Some(pos);
     }
     // SAFETY: plain window and cursor queries against the foreground window.
     unsafe {
@@ -2685,6 +2806,8 @@ pub(super) struct Menu {
     /// The preset shown on the PRESETS row but not applied yet: left and right only pick one,
     /// Enter applies it (a stray press must not change resolution and ray tracing).
     preset_pick: Option<String>,
+    /// The new look's tabs and picture (`menu/look.rs`); none: the classic box.
+    look: Option<Box<look::State>>,
     /// Where the last picture put its parts, for the scale and the view it showed.
     hits: std::cell::RefCell<Option<(u32, View, Hits)>>,
     /// AUTO-DETECT: RUN AGAIN's state.
@@ -2750,7 +2873,9 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() }
+        let style = ITEMS.iter().position(|i| i.var == STYLE).map_or("", |i| values[i].as_str());
+        let look = (style != "classic").then(|| Box::new(look::State::new()));
+        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() }
     }
 
     fn open() -> bool {
@@ -2778,8 +2903,11 @@ impl Menu {
         })
     }
 
-    /// The rows shown, settings then actions.
+    /// The rows shown, settings then actions (in the new look: the tab's, in its order).
     fn rows(&self) -> Vec<usize> {
+        if let Some(tab) = self.look_tab().filter(|_| self.auto.done.is_none()) {
+            return self.look_rows(tab);
+        }
         (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
     }
 
@@ -3199,6 +3327,48 @@ impl Menu {
 
     /// Changes item `i` by `step` (+1 / -1) through its values, and the one it started with if
     /// the list lacks it (set by hand, as `DARNER_AMBIENT=1.5`): after the last one.
+    /// Puts row `i` back to its default ([`default_of`]), applied as a change is. Whether it
+    /// changed.
+    fn set_default(&mut self, i: usize) -> bool {
+        let item = &ITEMS[i];
+        let Some(d) = default_of(item.var, item.values()) else { return false };
+        if self.values[i] == d {
+            return false;
+        }
+        d.clone_into(&mut self.values[i]);
+        if live(item) {
+            self.apply_live(i);
+        }
+        self.match_series_s(item.var);
+        if PRESET_ROWS.contains(&item.var)
+            && let Some(p) = ITEMS.iter().position(|i| i.var == PRESET)
+        {
+            "custom".clone_into(&mut self.values[p]);
+            self.preset_pick = None;
+        }
+        true
+    }
+
+    /// X / Space: the picked setting back to its default, saved.
+    pub(super) fn reset_rows(&mut self, rows: &[usize]) {
+        let mut any = false;
+        let mut later = false;
+        for &i in rows.iter().filter(|&&i| i < ITEMS.len()) {
+            if self.set_default(i) {
+                any = true;
+                later |= !live(&ITEMS[i]);
+            }
+        }
+        self.changed = true;
+        if !any {
+            "ALREADY AT THE DEFAULTS".clone_into(&mut self.note);
+            return;
+        }
+        if self.save() {
+            if later { "DEFAULTS BACK. SOME ON AT THE NEXT START" } else { "DEFAULTS BACK. ON NOW" }.clone_into(&mut self.note);
+        }
+    }
+
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
         if item.var == PRESET {
@@ -3212,6 +3382,10 @@ impl Menu {
             .or_else(|| (own == Some(&self.values[i])).then_some(listed.len()))
             .map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // A slider stops at its ends instead of going round (max -> 0, 0 -> max).
+        if matches!(item.var, SHARPEN | "DARNER_SHADOW_LIFT" | "DARNER_KEY_STICK_MENU" | "DARNER_MENU_SEE" | "DARNER_MENU_TEXT") {
+            next = (now.max(0) + step).clamp(0, listed.len() as isize - 1);
+        }
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
         if item.var == DLSS && listed.get(next as usize).is_some_and(|(v, _)| *v == "dlaa") && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
@@ -3331,6 +3505,9 @@ impl Menu {
                 hud_bottom().store(hud_side_bottom(value), Ordering::Relaxed);
             }
             "DARNER_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "DARNER_FULLSCREEN" => set_borderless(value == "1"),
+            // A lower cap at once; above the rate the game started with, at the next start.
+            "DARNER_MENU_FPS" => crate::frame::set_live_cap(value.parse().unwrap_or(1000)),
             "DARNER_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "DARNER_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
             SHARPEN => crate::sharpen::set(value),
@@ -3808,6 +3985,9 @@ impl Menu {
     /// last picture of this view put its parts (drawn again here, unseen, if the view has
     /// changed since).
     fn hit_test(&self, pos: (u32, u32)) -> Option<BoxHit> {
+        if self.look.is_some() && self.auto.done.is_none() {
+            return self.look_box_hit(pos);
+        }
         let layout = self.layout();
         let view = self.view();
         let (_, visible) = self.visible_layout();
@@ -3924,6 +4104,8 @@ impl Menu {
                 self.read_imports();
                 self.import_at = 0;
                 self.picking = true;
+                // What an earlier action said (an export) is not about the saves listed.
+                self.note.clear();
             }
             _ => self.close_menu(),
         }
@@ -4057,6 +4239,16 @@ impl Menu {
             self.note = done;
             self.changed = true;
         }
+        self.selftest_tick();
+        self.look_tick();
+        // F3 turns the panel on and off by itself (panel.rs): the menu's row follows it.
+        if let Some(row) = ITEMS.iter().position(|i| i.var == "DARNER_PANEL") {
+            let now = if super::panel::shown().load(Ordering::Relaxed) { "1" } else { "0" };
+            if self.values[row] != now && !(self.values[row].is_empty() && now == "0") {
+                now.clone_into(&mut self.values[row]);
+                self.changed = true;
+            }
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -4071,7 +4263,7 @@ impl Menu {
             self.handle_hover(cursor);
         }
         for event in pressed {
-            let vk = match event {
+            let (vk, from_pad) = match event {
                 MenuKey::Mouse { vk, down, position } => {
                     let open = Self::open();
 
@@ -4112,11 +4304,15 @@ impl Menu {
 
                     continue;
                 }
-                MenuKey::Keyboard(vk) => vk,
-                MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
+                MenuKey::Keyboard(vk) => (vk, false),
+                MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => (vk, true),
                 MenuKey::Pad(_) => continue,
             };
             let open = Self::open();
+            // The new look's tabs, its confirmation and the actions that ask first.
+            if open && vk != VK_F1 && self.look.is_some() && self.auto.done.is_none() && self.look_key(vk, from_pad) {
+                continue;
+            }
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.waiting.take().is_none() {
@@ -4155,6 +4351,7 @@ impl Menu {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
                     }
                     self.last_cursor = self.cursor();
+                    self.look_opened();
                     self.changed = true;
                 } else {
                     self.close_menu();
@@ -4282,6 +4479,38 @@ impl Menu {
         // the run.
         if self.failed && self.failed_at == Some((format, pct)) {
             return;
+        }
+        // The look picked in the menu (MENU STYLE), unless the new one could not be drawn.
+        static LOOK_GAVE_UP: AtomicBool = AtomicBool::new(false);
+        let want = self.value(STYLE) != "classic" && !LOOK_GAVE_UP.load(Ordering::Relaxed);
+        if want != self.look.is_some() {
+            self.look = want.then(|| Box::new(look::State::new()));
+            self.changed = true;
+        }
+        // Open in the new look: the whole picture, blended (else the classic box from now on).
+        if Self::open() && self.look.is_some() && self.auto.done.is_none() {
+            // The new look's notes (saved, saved for the next start...) go after two seconds.
+            static NOTE_SEEN: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+            if let Ok(mut seen) = NOTE_SEEN.lock() {
+                if self.note.is_empty() {
+                    *seen = None;
+                } else if seen.as_ref().is_some_and(|(n, _)| *n == self.note) {
+                    if seen.as_ref().is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(2)) {
+                        self.note.clear();
+                        self.changed = true;
+                        *seen = None;
+                    }
+                } else {
+                    *seen = Some((self.note.clone(), std::time::Instant::now()));
+                }
+            }
+            if self.look_draw(host, list, back, (width, height), format) {
+                return;
+            }
+            tracing::warn!("settings menu: the new look cannot be drawn on this picture; the classic box instead");
+            LOOK_GAVE_UP.store(true, Ordering::Relaxed);
+            self.look = None;
+            self.changed = true;
         }
         // Closed: the frame-rate line in the corner, if it is wanted and there is a rate.
         let open = Self::open();
@@ -4951,7 +5180,7 @@ mod tests {
         Menu {
             launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false,
-            binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
         }
     }
 
@@ -5051,7 +5280,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "DARNER_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         assert_eq!(setting_value(&ITEMS[row], "").1, "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -5064,11 +5293,11 @@ mod tests {
         }
         turn_to(&mut menu, "lighting");
         assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        // A slider stops at its ends: past the most it stays there, and back down from it.
         menu.change_and_save(row, 1);
-        assert_eq!(crate::compose::shadow_lift(), 0.0);
-        assert!(std::fs::read_to_string(&file).unwrap().contains("DARNER_SHADOW_LIFT=0\r\n"));
+        assert!((crate::compose::shadow_lift() - 0.3).abs() < 0.000001);
         menu.change_and_save(row, -1);
-        assert_eq!(crate::compose::shadow_lift(), 0.3);
+        assert!((crate::compose::shadow_lift() - 0.27).abs() < 0.000001);
     }
 
     /// SHARPEN AMOUNT is on the PICTURE page and live: each value sets what the next DLSS
@@ -5107,10 +5336,10 @@ mod tests {
         assert_eq!(setting_value(&ITEMS[row], "").1, "OFF");
         assert!(live(&ITEMS[row]));
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         turn_to(&mut menu, "picture");
         assert!(menu.rows().contains(&row));
-        for (value, expected) in [("0.05", 0.05), ("0.1", 0.1), ("0.15", 0.15), ("0.2", 0.2), ("0.25", 0.25), ("0.3", 0.3), ("0.35", 0.35), ("0.4", 0.4), ("0.45", 0.45), ("0.5", 0.5), ("0.55", 0.55), ("0.6", 0.6), ("0.65", 0.65), ("0.7", 0.7), ("0.75", 0.75), ("0.8", 0.8), ("0.85", 0.85), ("0.9", 0.9), ("0.95", 0.95), ("1", 1.0), ("1.1", 1.1), ("1.2", 1.2), ("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.6", 1.6), ("1.7", 1.7), ("1.8", 1.8), ("1.9", 1.9), ("2", 2.0), ("0", 0.0)] {
+        for (value, expected) in [("0.05", 0.05), ("0.1", 0.1), ("0.15", 0.15), ("0.2", 0.2), ("0.25", 0.25), ("0.3", 0.3), ("0.35", 0.35), ("0.4", 0.4), ("0.45", 0.45), ("0.5", 0.5), ("0.55", 0.55), ("0.6", 0.6), ("0.65", 0.65), ("0.7", 0.7), ("0.75", 0.75), ("0.8", 0.8), ("0.85", 0.85), ("0.9", 0.9), ("0.95", 0.95), ("1", 1.0), ("1.1", 1.1), ("1.2", 1.2), ("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.6", 1.6), ("1.7", 1.7), ("1.8", 1.8), ("1.9", 1.9), ("2", 2.0), ("2", 2.0)] {
             menu.change_and_save(row, 1);
             assert_eq!(menu.values[row], value);
             assert_eq!(crate::sharpen::strength(), expected);
@@ -5236,7 +5465,7 @@ mod tests {
             std::env::remove_var("DARNER_MENU_FILE");
             std::env::set_var("DARNER_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "DARNER_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -5284,7 +5513,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -5392,7 +5621,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -5538,7 +5767,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(|line| menu_text(line).to_owned()).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {}", tr(l))));
@@ -5748,7 +5977,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         // (Not PRESETS, the row at 0: that one stops at its ends.)
         let row = ITEMS.iter().position(|i| i.var == "DARNER_PANEL_SEE").expect("in the menu");
@@ -5763,7 +5992,7 @@ mod tests {
 
     #[test]
     fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         let ambient = ITEMS.iter().position(|i| i.var == "DARNER_AMBIENT").expect("in the menu");
         let listed = ITEMS[ambient].values;
         for own in ["1.5", "constant:0.25"] {
@@ -5809,7 +6038,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default() };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -5858,7 +6087,7 @@ mod tests {
         assert_eq!(Then::ClearShaders.switch(), "$env:DARNER_CLEAR_SHADERS='1'; ");
     }
 
-    fn blank_menu() -> Menu {
+    pub(super) fn blank_menu() -> Menu {
         let values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
         Menu {
             started: values.clone(),
@@ -5876,7 +6105,7 @@ mod tests {
             picking: false,
             binds: None,
             backbuffer: (1920, 1080),
-            last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
+            last_cursor: None, tops: Default::default(), hover_tab: None, preset_pick: None, look: None, pill: PillBlend::default(), auto: AutoRun::default(), hits: Default::default(),
         }
     }
 
@@ -6750,30 +6979,31 @@ mod tests {
     }
 
     /// A key held down makes one press as it goes down; an arrow held makes another after
-    /// 300 ms and one more every 60 ms from then on.
+    /// 300 ms, then more, each sooner than the last, down to one every 25 ms.
     #[test]
     fn a_held_arrow_repeats_after_a_delay() {
         let ms = Duration::from_millis;
-        assert_eq!((REPEAT_DELAY, REPEAT_EVERY), (ms(300), ms(60)));
-        for (held, due) in [(0, 1), (10, 1), (299, 1), (300, 2), (359, 2), (360, 3), (419, 3), (420, 4), (900, 12)] {
+        assert_eq!(REPEAT_DELAY, ms(300));
+        // Steps of 130, 114, 100, 88, 77 ms...; from 25 ms on, one every 25 ms.
+        for (held, due) in [(0, 1), (10, 1), (299, 1), (300, 2), (429, 2), (430, 3), (543, 3), (544, 4), (644, 5), (732, 6), (1154, 15), (1179, 16)] {
             assert_eq!(presses_due(ms(held), true), due, "{held} ms");
         }
         // Enter, Esc, F1 and the mouse buttons do not repeat.
         assert_eq!(presses_due(ms(5000), false), 1);
 
-        // The watcher's looks, 10 ms apart: a press at once, then at 300 ms and every 60 ms.
+        // The watcher's looks, 10 ms apart: a press at once, then at 300 ms and 430 ms.
         let start = std::time::Instant::now();
         let mut held = None;
         let presses: Vec<u64> = (0..=50).map(|i| i * 10).filter(|&t| key_press(&mut held, true, start + ms(t), true)).collect();
-        assert_eq!(presses, [0, 300, 360, 420, 480]);
+        assert_eq!(presses, [0, 300, 430]);
         // Let go and pressed again: at once again.
         assert!(!key_press(&mut held, false, start + ms(510), true));
         assert!(held.is_none());
         assert!(key_press(&mut held, true, start + ms(520), true));
         // A look that came late makes one press, not all it missed.
         assert!(key_press(&mut held, true, start + ms(520 + 2000), true));
-        assert!(!key_press(&mut held, true, start + ms(520 + 2010), true));
-        assert!(key_press(&mut held, true, start + ms(520 + 2060), true));
+        let next: Vec<u64> = (1..=6).map(|i| 2000 + i * 10).filter(|&t| key_press(&mut held, true, start + ms(520 + t), true)).collect();
+        assert!((2..=3).contains(&next.len()), "{next:?}");
         // A key that does not repeat makes its one press however long it is held; so does
         // an arrow that went down while the menu was closed, even once the menu is open.
         let mut held = None;
@@ -6782,7 +7012,7 @@ mod tests {
         // An arrow held when the menu closes stops repeating for good.
         let mut held = None;
         let presses = (0..=200).filter(|&i| key_press(&mut held, true, start + ms(i * 10), !(40..60).contains(&i))).count();
-        assert_eq!(presses, 3);
+        assert_eq!(presses, 2);
     }
 
     /// The frame-rate line's box is as wide as its text, and no wider than its room.

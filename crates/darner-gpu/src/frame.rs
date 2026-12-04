@@ -76,6 +76,34 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+
+/// The frame-rate cap the F1 menu set while the game runs, as a least
+/// interval in microseconds (0: none). It only lengthens the interval: a
+/// rate above the one the game started with needs the title's own rate,
+/// patched at load, so it waits for the next start.
+static LIVE_CAP_US: AtomicU64 = AtomicU64::new(0);
+/// The interval before [`LIVE_CAP_US`], so lifting the cap goes back to it.
+static BASE_US: AtomicU64 = AtomicU64::new(0);
+
+fn capped(base: Duration) -> Duration {
+    BASE_US.store(base.as_micros() as u64, Ordering::Relaxed);
+    base.max(Duration::from_micros(LIVE_CAP_US.load(Ordering::Relaxed)))
+}
+
+/// F1's FRAME RATE CAP while the game runs: `fps` of 1000 or more, none.
+pub(crate) fn set_live_cap(fps: u32) {
+    let us = if fps == 0 || fps >= 1000 { 0 } else { 1_000_000 / u64::from(fps) };
+    LIVE_CAP_US.store(us, Ordering::Relaxed);
+    let base = Duration::from_micros(BASE_US.load(Ordering::Relaxed));
+    let wanted = base.max(Duration::from_micros(us));
+    let mut clock = clock();
+    let Some(c) = clock.as_mut() else { return };
+    if c.interval != wanted {
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        *c = Clock { start: Instant::now(), interval: wanted, first };
+        tracing::info!(interval = ?wanted, fps, "frame rate cap changed in the F1 menu");
+    }
+}
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -158,7 +186,7 @@ pub(crate) fn frame_drew(draws: u64) {
         FEW.store(0, Ordering::Relaxed);
         0
     };
-    let wanted = by_draws(few, fast);
+    let wanted = capped(by_draws(few, fast));
     let mut clock = clock();
     let Some(c) = clock.as_mut() else { return };
     if c.interval == wanted {
@@ -188,7 +216,7 @@ pub(crate) extern "system" fn set_interval(
     // DARNER_FRAME_INTERVAL_MS first, then DARNER_FRAME_INTERVAL_US.
     // The loader patches the title's own rate to the same interval, so its
     // limiter does not keep a 33.3 ms tick under a 1 ms clock.
-    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    let interval = capped(asked().or_else(interval_override).unwrap_or(asked_by_title));
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST

@@ -346,6 +346,11 @@ const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
 
 const KEPT: &[&str] = &[
     "DARNER_HOME",
+    // The F1 menu's self test (darner-gpu host/menu/selftest.rs): asked for at the start.
+    "DARNER_MENU_SELFTEST",
+    "DARNER_MENU_SELFTEST_WAIT",
+    "DARNER_KEYS",
+    "DARNER_KEYS_FROM",
     // (Said by `darner_core::folders::apply`: these two came from F1's picks, not from Windows.)
     "DARNER_HOME_PICKED",
     "DARNER_CACHE_DIR_PICKED",
