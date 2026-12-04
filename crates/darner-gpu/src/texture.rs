@@ -198,6 +198,9 @@ struct Last {
     /// Until this frame a guarded texture is hashed at every check, after
     /// the hash found a change the guard had not seen ([`hot_textures`]).
     hot_until: u64,
+    /// Turns of the hash since it last found a change the guard had not seen
+    /// ([`hash_backoff`]).
+    quiet: u32,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -2838,21 +2841,37 @@ impl Staging {
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
             const HASH_EVERY: u64 = 64;
+            const BACKOFF_AFTER: u32 = 4;
+            const BACKOFF_EVERY: u64 = 8;
+            static BACKOFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let backoff = *BACKOFF
+                .get_or_init(|| std::env::var_os("DARNER_TEXTURE_HASH_BACKOFF").is_none_or(|v| v != "0"));
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
+            let every = if last.quiet >= BACKOFF_AFTER && backoff {
+                HASH_EVERY.saturating_mul(BACKOFF_EVERY)
+            } else {
+                HASH_EVERY
+            };
             let turn = frame
                 .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(every);
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;
+            }
+            if unwritten && !hot {
+                last.quiet = last.quiet.saturating_add(1);
             }
             blind = unwritten;
             seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            if blind {
+                last.quiet = 0;
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
