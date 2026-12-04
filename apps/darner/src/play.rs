@@ -1076,7 +1076,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_AMBIENT_SPECULAR",
         "DARNER_AMBIENT_AIR",
         "DARNER_WATER_LIGHT",
-        "DARNER_TITLE_DENOISERS",
+        "DARNER_RR",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)

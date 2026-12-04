@@ -15,10 +15,13 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
-    /// `DARNER_TITLE_DENOISERS=0`: the title's own denoisers for its ray
-    /// traced reflections, shadows and GI left out, through its own paths.
-    /// All or none.
-    pub denoisers_off: &'static [CodePatch],
+    /// The title's own spatial filters for its ray traced reflections and
+    /// shadows left out, through its own paths: what DLSS Ray Reconstruction
+    /// (`DARNER_RR=1`) denoises in their place. All or none.
+    pub denoiser_filters: &'static [CodePatch],
+    /// The history of its reflections and GI left out as well
+    /// (`DARNER_TITLE_DENOISERS=0`, with `denoiser_filters`). All or none.
+    pub denoiser_histories: &'static [CodePatch],
     /// The RPF9 archive the title opens first during its start, beside the executable.
     pub startup_archive: &'static str,
     /// The archives beside the executable, by name.
@@ -142,18 +145,14 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: UPSCALER_6,
         },
     ],
-    // Each is a path the title has: the reflections' settings switches and
-    // its camera-cut state, the shadow mask's denoise stage not called, the
-    // GI's camera-cut state. Dispatch capture with them (night lot): no
-    // `SpatialFilter_Std`, `SpatialFilter`, `TemporalResolve2`,
-    // `TemporalResolve1_Alpha`, `BilateralBlur`, `UpdateHistory` or
-    // `DenoiseShadowMaskLDSPacked`; `TemporalResolveOpaque`, `Alpha` and
-    // `Water` resolve without history in their place, and the GI's resolve
-    // binds a default texture for its history. The traces run as before.
-    // None of the passes left out is among the 60 most costly pipelines
-    // (0.06 ms a frame each at most); the card's time a frame is the same
-    // within run-to-run spread.
-    denoisers_off: &[
+    // Paths the title has itself: its settings switches, its camera-cut
+    // state, the shadow mask's denoise stage left uncalled. Dispatch capture
+    // with both lists (night lot): no `SpatialFilter_Std`, `SpatialFilter`,
+    // `TemporalResolve2`, `TemporalResolve1_Alpha`, `BilateralBlur`,
+    // `UpdateHistory` or `DenoiseShadowMaskLDSPacked`; `TemporalResolveOpaque`,
+    // `Alpha` and `Water` resolve in their place. None of the passes left out
+    // is among the 60 most costly pipelines (0.06 ms a frame each at most).
+    denoiser_filters: &[
         // `seta` -> `mov byte, 0` in the settings loader: the reflections
         // take the plain resolve in place of the spatial filter path.
         CodePatch {
@@ -169,6 +168,22 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
             write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
         },
+        // The two calls of the shadow mask's denoise stage (its passes 12 to
+        // 21, in place): the lighting reads the traced mask.
+        CodePatch {
+            name: "shadows: denoise stage not called",
+            rva: 0x142_8187,
+            expect: &[0xe8, 0xa4, 0x22, 0x00, 0x00],
+            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        },
+        CodePatch {
+            name: "shadows: denoise stage not called (second mask)",
+            rva: 0x142_81d4,
+            expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
+            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        },
+    ],
+    denoiser_histories: &[
         // The two history lengths in the reflections' constants (8 frames) -> 1.
         CodePatch {
             name: "reflections: history length 1",
@@ -189,20 +204,6 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             rva: 0x22_af09,
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
-        // The two calls of the shadow mask's denoise stage (its passes 12 to
-        // 21, in place): the lighting reads the traced mask.
-        CodePatch {
-            name: "shadows: denoise stage not called",
-            rva: 0x142_8187,
-            expect: &[0xe8, 0xa4, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
-        CodePatch {
-            name: "shadows: denoise stage not called (second mask)",
-            rva: 0x142_81d4,
-            expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
         // The `cmove` that sets the GI's history-valid flag: the camera-cut
         // path every frame (history lengths 16 -> 1, a default history texture).
@@ -352,7 +353,7 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches.iter().chain(build.denoisers_off) {
+            for patch in build.patches.iter().chain(build.denoiser_filters).chain(build.denoiser_histories) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }

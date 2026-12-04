@@ -2291,7 +2291,7 @@ fn hex_str(bytes: &[u8]) -> String {
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), its `denoisers_off` with `DARNER_TITLE_DENOISERS=0`, then
+/// choice left alone), its `denoiser_filters` (and `denoiser_histories`), then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
@@ -2312,15 +2312,20 @@ fn apply_title_patches(
             names.push(p.name.to_owned());
         }
     }
-    if std::env::var("DARNER_TITLE_DENOISERS").as_deref() == Ok("0") {
-        let off = build.map_or(&[][..], |b| b.denoisers_off);
-        if off.is_empty() {
-            println!("title patch    DARNER_TITLE_DENOISERS=0: not known for this build, the denoisers stay");
-        }
-        for p in off {
-            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
-            names.push(format!("DARNER_TITLE_DENOISERS=0, {}", p.name));
-        }
+    // `DARNER_TITLE_DENOISERS=0`: both lists; `1`: none; not set: the filters when Ray
+    // Reconstruction denoises in their place (`DARNER_RR=1` with DLSS on).
+    let rr = std::env::var("DARNER_RR").as_deref() == Ok("1") && std::env::var("DARNER_DLSS").as_deref() == Ok("1");
+    let (why, lists) = match std::env::var("DARNER_TITLE_DENOISERS").unwrap_or_default().trim() {
+        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.denoiser_histories])),
+        "" if rr => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, &[][..]])),
+        _ => ("", None),
+    };
+    if !why.is_empty() && lists.is_none_or(|l| l.iter().all(|l| l.is_empty())) {
+        println!("title patch    {why}: the denoisers are not known for this build, they stay");
+    }
+    for p in lists.into_iter().flatten().flatten() {
+        patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+        names.push(format!("{why}, {}", p.name));
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
     for one in spec.split(',').filter(|p| !p.trim().is_empty()) {

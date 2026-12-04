@@ -201,9 +201,9 @@ const PRESET_DONE: &str = "menu.notice.preset_applied";
 /// Ray tracing in one row: off, the game's own in shaders (`DARNER_BVH_BUILDER`), or the
 /// card's ray tracing cores (`DARNER_HW_RT`); apps\darner\src\play.rs sets the two.
 const RT: &str = "DARNER_MENU_RT";
-/// The title's own denoisers for its ray tracing; OFF (`0`) leaves them out at the next start
-/// (`darner_game::KnownBuild::denoisers_off`).
-const DENOISERS: &str = "DARNER_TITLE_DENOISERS";
+/// DLSS Ray Reconstruction (`crate::streamline::rr`) in place of DLSS Super Resolution, and of the
+/// title's own filters for its ray tracing (`darner_game::KnownBuild::denoiser_filters`).
+const RR: &str = "DARNER_RR";
 /// The row under PRESETS that picks the page of rows shown ([`page_of`]). Only the menu
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "DARNER_MENU_PAGE";
@@ -212,7 +212,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | DENOISERS | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | RR | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -581,7 +581,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
     // Off by default; HARDWARE is being measured (crate::hwrt).
     Item { var: RT, label: "menu.setting.ray_tracing", values: &[("off", "menu.value.off"), ("software", "menu.option.ray_tracing.software"), ("hardware", "menu.option.ray_tracing.hardware")], live: false },
-    Item { var: DENOISERS, label: "menu.setting.rt_denoisers", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
+    Item { var: RR, label: "menu.setting.ray_reconstruction", values: UNSET_ON, live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
     // "1" (ON) runs them for testing.
     Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: UNSET_ON, live: false },
@@ -896,10 +896,10 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.ray_tracing.help.2",
             "menu.setting.ray_tracing.help.3",
         ],
-        DENOISERS => [
-            "menu.setting.rt_denoisers.help.1",
-            "menu.setting.rt_denoisers.help.2",
-            "menu.setting.rt_denoisers.help.3",
+        RR => [
+            "menu.setting.ray_reconstruction.help.1",
+            "menu.setting.ray_reconstruction.help.2",
+            "menu.setting.ray_reconstruction.help.3",
         ],
         "DARNER_WATER_LIGHT" => [
             "menu.setting.water_light.help.1",
@@ -5164,13 +5164,13 @@ mod tests {
             menu.at = if n == 0 { 0 } else { page };
             shot(&format!("menu-{n}-{value}"), &render(&menu.view(), &layout).expect("a picture"), (layout.width, layout.height));
         }
-        // RT DENOISERS picked and turned off, ray tracing on.
+        // RAY RECONSTRUCTION picked and turned on, ray tracing on.
         turn_to(&mut menu, "picture");
         let rt = ITEMS.iter().position(|i| i.var == RT).unwrap();
         "hardware".clone_into(&mut menu.values[rt]);
-        menu.at = ITEMS.iter().position(|i| i.var == DENOISERS).unwrap();
-        "0".clone_into(&mut menu.values[menu.at]);
-        shot("menu-denoisers", &render(&menu.view(), &layout).expect("a picture"), (layout.width, layout.height));
+        menu.at = ITEMS.iter().position(|i| i.var == RR).unwrap();
+        "1".clone_into(&mut menu.values[menu.at]);
+        shot("menu-ray-reconstruction", &render(&menu.view(), &layout).expect("a picture"), (layout.width, layout.height));
         menu.values[menu.at].clear();
         "off".clone_into(&mut menu.values[rt]);
         // A changed row and a live one, then the two lists.
