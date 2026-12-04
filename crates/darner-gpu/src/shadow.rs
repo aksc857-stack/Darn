@@ -8649,6 +8649,33 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // `DARNER_LAND_LEAVE`: what shaders write in a listed range stays on
+        // the card as [`wc_no_back`]'s does, and is not even compared there;
+        // the rest of the write goes on below.
+        if crate::land::leave::on()
+            && let Some((inside, outside)) = crate::land::leave::split(address as usize, len as usize)
+        {
+            for (a, b) in inside {
+                let (a, n) = (a as u64, (b - a) as u64);
+                list.note_batch_write(a, n);
+                self.mark_written();
+                self.leaves(a, n);
+                if unified_stats() {
+                    unified_pieces(a, n, true, false, None);
+                }
+            }
+            for (a, b) in outside {
+                self.shader_writes_back(list, a as u64, (b - a) as u64, pipeline);
+            }
+            return;
+        }
+        self.shader_writes_back(list, address, len, pipeline);
+    }
+
+    /// [`Shadow::shader_writes`]' last part: `[address, address + len)` (title addresses)
+    /// is copied back, or held on the card for the title's CPU.
+    fn shader_writes_back(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        let _ = pipeline;
         if crate::gpu_owned::on() && !gpu_ro_skip() && self.gpu_owned_ready() {
             self.note_shader_write();
             list.defer_gpu_owned(self, address as usize, len as usize);

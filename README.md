@@ -1697,7 +1697,7 @@ For logs and tests:
 | `DARNER_KEYS_FILE` | a file path | off (not set) | Presses keys written to this file while the game runs (a test driver appends lines). For scripted test runs. |
 | `DARNER_KEYS_FROM` | world | from the start of input (not set) | With world, the times in DARNER_KEYS count from the first frame of the game world instead of from the start. |
 | `DARNER_KNOWN_SHADERS` | a file path | not set | A saved shader cache that a developer test reads. |
-| `DARNER_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a DARNER_LAND_READS census. A wrong list shows old data in the game. |
+| `DARNER_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a DARNER_LAND_READS census: shader writes declared there stay on the card (as DARNER_WC_NO_BACK's), so the card does not compare them either. A wrong list shows old data in the game. |
 | `DARNER_MEMBENCH_STRICT` | 0, 1 (1 = on) | off (not set) | For the memory benchmark test only: fails the test if memory that should be let go under pressure stays held. |
 | `DARNER_MENU` | none | not a setting | Not a setting: the beginning of the DARNER_MENU_... names the F1 menu saves its own choices under. |
 | `DARNER_MENU_OPEN` | 0, 1 (1 = on) | off (not set) | Opens the F1 menu as soon as the game starts. For tests and screenshots of the menu. |

@@ -1,7 +1,11 @@
 //! Ranges of title memory whose card writes are not fetched and landed at
 //! all (`DARNER_LAND_LEAVE=<file>`, off when unset): a list of ranges the
 //! read census (`DARNER_LAND_READS=1`) found other code never touches
-//! before the card writes them again. Ranges `0xaddress+0xbytes` a line or
+//! before the card writes them again. Shader writes declared there are left
+//! on the card when they are declared (`Shadow::shader_writes`, as
+//! `DARNER_WC_NO_BACK` leaves write-combined memory), so the card does not
+//! hash or compare them either; pieces still flagged (written another way)
+//! are left at the landing. Ranges `0xaddress+0xbytes` a line or
 //! apart by commas, as the census prints them; `#` starts a note. Title memory and our copy
 //! keep their old bytes there, so a range the title does read shows old
 //! bytes, and one it writes sends the old bytes round it back to the card
@@ -59,8 +63,40 @@ pub(crate) fn on() -> bool {
     !ranges().is_empty()
 }
 
-/// Pieces and bytes left since the last frame-rate line.
-static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Pieces and bytes left at the landing, and bytes of shader writes left
+/// when declared, since the last frame-rate line.
+static LEFT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `[at, at + len)` cut by the listed ranges, if any of it lies in one: the
+/// parts inside (counted as declared writes left) and the parts outside.
+pub(crate) fn split(at: usize, len: usize) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    let cut = cut(ranges(), at, len)?;
+    LEFT[2].fetch_add(cut.0.iter().map(|(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
+    Some(cut)
+}
+
+/// [`split`] on the sorted, apart ranges `r`.
+fn cut(r: &[(usize, usize)], at: usize, len: usize) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    let end = at + len;
+    let mut i = r.partition_point(|&(_, to)| to <= at);
+    if i == r.len() || r[i].0 >= end {
+        return None;
+    }
+    let (mut inside, mut outside, mut from) = (Vec::new(), Vec::new(), at);
+    while i < r.len() && r[i].0 < end {
+        let (a, b) = (r[i].0.max(at), r[i].1.min(end));
+        if from < a {
+            outside.push((from, a));
+        }
+        inside.push((a, b));
+        from = b;
+        i += 1;
+    }
+    if from < end {
+        outside.push((from, end));
+    }
+    Some((inside, outside))
+}
 
 /// Whether `[at, at + len)` lies wholly in a listed range; counted if so.
 pub(crate) fn leaves(at: usize, len: usize) -> bool {
@@ -81,7 +117,8 @@ pub(super) fn log(frames: f64) {
     }
     let n: Vec<f64> = LEFT.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "pieces left on the card per frame (DARNER_LAND_LEAVE): {:.0}, {:.2} MB not fetched or landed",
+        "left on the card per frame (DARNER_LAND_LEAVE): {:.1} MB of shader writes as they were declared; at the landing {:.0} pieces, {:.2} MB not fetched or landed",
+        n[2] / (1 << 20) as f64,
         n[0],
         n[1] / (1 << 20) as f64
     );
@@ -93,5 +130,16 @@ mod tests {
     fn a_list_reads_as_the_census_prints_it() {
         let list = super::parse("# from lr2\n0x97d500000+0x100000 12/12, 0x97d580000+0x100000\nnot a range\n0xaeb000000+0x0\n");
         assert_eq!(list, vec![(0x97d500000, 0x97d680000)]);
+    }
+
+    #[test]
+    fn a_write_is_cut_by_the_listed_ranges() {
+        let r = [(0x1000, 0x2000), (0x3000, 0x4000)];
+        let cut = |at: usize, len: usize| super::cut(&r, at, len);
+        assert_eq!(cut(0x0, 0x800), None);
+        assert_eq!(cut(0x2000, 0x1000), None);
+        assert_eq!(cut(0x1800, 0x2000), Some((vec![(0x1800, 0x2000), (0x3000, 0x3800)], vec![(0x2000, 0x3000)])));
+        assert_eq!(cut(0x800, 0x4000), Some((vec![(0x1000, 0x2000), (0x3000, 0x4000)], vec![(0x800, 0x1000), (0x2000, 0x3000), (0x4000, 0x4800)])));
+        assert_eq!(cut(0x1200, 0x100), Some((vec![(0x1200, 0x1300)], vec![])));
     }
 }
