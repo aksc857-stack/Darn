@@ -411,6 +411,7 @@ fn answer(wait: Option<std::time::Duration>) -> Option<String> {
             // SAFETY: the process's own input handle; one that is no console's only makes the call fail.
             unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
         }
+        restore_console(); // A question: the console may be hidden.
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         line
@@ -1809,11 +1810,23 @@ fn show_launcher(o: &Play, menu_file: &Path, exe: &Path) -> darner_hle::Launcher
         let menu = parse_menu(&std::fs::read_to_string(&file).unwrap_or_default());
         settings(&o, &menu, None).0
     };
+    // The window is what is looked at: the console goes, unless F1 shows it.
+    let start = values();
+    hide_console(console_is_ours(), start.get("DARNER_SHOW_CONSOLE").is_some_and(|v| v == "1"));
+    // PlayStation pads unless F1 turned them off (DUALSENSE: OFF).
+    let pad = (start.get("DARNER_DUALSENSE").map(String::as_str) != Some("0")).then_some(darner_hle::launcher_pad_buttons as fn() -> u16);
     darner_hle::launcher(darner_hle::LauncherSetup {
         file: menu_file.to_path_buf(),
         game_dir: exe.parent().map(Path::to_path_buf),
         values: Box::new(values),
         update: update_line,
+        pad,
+        clear_shaders: Box::new(|| {
+            // The cache this start uses (F1's pick is in the environment since the start).
+            let cache = darner_core::Config::load().map_err(|e| e.to_string())?.cache_dir;
+            let freed = clear_shaders_in(&cache).map_err(|e| format!("{} ({e})", cache.display()))?;
+            Ok(freed)
+        }),
     })
 }
 
@@ -2590,7 +2603,6 @@ pub(crate) struct Ready {
     pub(crate) preload_mark: Option<PathBuf>,
     /// The launcher's window asked for a preload, or for the shaders to be cleared, first.
     pub(crate) launcher_preload: bool,
-    pub(crate) launcher_clear: bool,
     log: PathBuf,
 }
 
@@ -2718,14 +2730,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Option<Ready>> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     // The launcher's window, before the settings are read: what it saves is this start's.
-    let (mut launcher_preload, mut launcher_clear) = (false, false);
+    let mut launcher_preload = false;
     #[cfg(windows)]
     if launcher_due(o, &menu_file) {
         match show_launcher(o, &menu_file, &exe) {
             darner_hle::LauncherChoice::Play => {}
             darner_hle::LauncherChoice::Quit => return Ok(None),
             darner_hle::LauncherChoice::Preload => launcher_preload = true,
-            darner_hle::LauncherChoice::ClearShaders => launcher_clear = true,
         }
     }
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
@@ -2935,7 +2946,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Option<Ready>> {
         }
     }
     keep_ram();
-    Ok(Some(Ready { exe, series_s, warmup_mark, preload_mark, launcher_preload, launcher_clear, log }))
+    Ok(Some(Ready { exe, series_s, warmup_mark, preload_mark, launcher_preload, log }))
 }
 
 /// `DARNER_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -3075,17 +3086,25 @@ fn console_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     }
 }
 
-/// The console window goes to the taskbar once the game is about to start: its lines are
-/// for reports, not for watching (they are all in the log file too). Only a console that is
-/// this start's own (`ours`, [`console_is_ours`]); `DARNER_SHOW_CONSOLE=1` leaves it open.
+/// The console window is hidden once the game is about to start: its lines are for
+/// reports, not for watching (they are all in the log file too), and a question or an
+/// error shows it again ([`restore_console`]). Only a console that is this start's own
+/// (`ours`, [`console_is_ours`]); F1's CONSOLE WINDOW: SHOWN (`DARNER_SHOW_CONSOLE=1`)
+/// leaves it open.
 pub(crate) fn minimise_console(ours: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
-    if !ours || std::env::var_os("DARNER_SHOW_CONSOLE").is_some_and(|v| v == "1") {
+    hide_console(ours, std::env::var_os("DARNER_SHOW_CONSOLE").is_some_and(|v| v == "1"));
+}
+
+/// [`minimise_console`] with the setting `shown` read already (the launcher's window comes
+/// before the settings are in the environment).
+fn hide_console(ours: bool, shown: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if !ours || shown {
         return;
     }
     if let Some(window) = console_window() {
         // SAFETY: a window handle just asked for.
-        unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+        unsafe { ShowWindow(window, SW_HIDE) };
     }
 }
 

@@ -59,8 +59,6 @@ pub enum LauncherChoice {
     Quit,
     /// Preload the shaders (`preload_ui`), then start the game.
     Preload,
-    /// F1's CLEAR SHADER CACHE: delete the shaders made so far, then start the game.
-    ClearShaders,
 }
 
 /// What the window needs from `darner play`.
@@ -74,6 +72,12 @@ pub struct LauncherSetup {
     pub values: Box<dyn Fn() -> BTreeMap<String, String>>,
     /// Asks whether a newer release is out; the line to show (run on a thread of its own).
     pub update: fn() -> String,
+    /// CLEAR SHADER CACHE: deletes the shaders made so far in the cache the start would use;
+    /// the bytes freed, or why not. The window stays.
+    pub clear_shaders: Box<dyn Fn() -> Result<u64, String>>,
+    /// Other pads' buttons in XInput's layout (the PlayStation pads, read over HID), beside
+    /// the XInput pads the window reads itself; `None`: those are off.
+    pub pad: Option<fn() -> u16>,
 }
 
 /// The first page's design: 2150 by 1272 units, laid over the window's width.
@@ -867,13 +871,20 @@ impl State {
             Some(Leave::Play) => self.pick(LauncherChoice::Play),
             Some(Leave::Quit) => self.pick(LauncherChoice::Quit),
             Some(Leave::Preload) => self.pick(LauncherChoice::Preload),
-            Some(Leave::ClearShaders) => self.pick(LauncherChoice::ClearShaders),
+            Some(Leave::ClearShaders) => {
+                self.menu.note = match (self.setup.clear_shaders)() {
+                    Ok(freed) => darner_core::i18n::format("launcher.clear.done", &[&(freed / 1_000_000)]),
+                    Err(why) => darner_core::i18n::format("launcher.clear.failed", &[&why]),
+                };
+                false
+            }
             Some(Leave::Reload) => {
                 let (pct, page) = (self.menu.launcher.unwrap_or(100), self.menu.value(super::PAGE).to_owned());
                 self.menu = launcher_menu(&self.setup, pct);
                 if let Some(i) = ITEMS.iter().position(|item| item.var == super::PAGE) {
                     self.menu.values[i] = page;
                 }
+                darner_core::i18n::select(self.menu.value(darner_core::i18n::LANGUAGE));
                 "menu.notice.reset".clone_into(&mut self.menu.note);
                 false
             }
@@ -913,6 +924,7 @@ impl State {
                 self.menu.preset_pick = None;
                 self.menu.note.clear();
                 self.settings = false;
+                darner_core::i18n::select(self.menu.value(darner_core::i18n::LANGUAGE));
             }
             None => {}
         }
@@ -1375,7 +1387,11 @@ fn scale_for(height: i32) -> u32 {
 /// not be made), [`LauncherChoice::Play`]: the game starts as it did before the launcher.
 pub fn launcher(setup: LauncherSetup) -> LauncherChoice {
     let dpi = thread_dpi_aware();
+    let words = &super::IN_LAUNCHER;
+    words.store(true, std::sync::atomic::Ordering::Relaxed);
     let choice = show(setup);
+    // The game's own F1 menu, later in this process, says its own words again.
+    words.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(old) = dpi {
         thread_dpi_back(old);
     }
@@ -1523,7 +1539,8 @@ fn pad_poll(hwnd: HWND) {
         PAD_HELD.set((0, None));
         return;
     }
-    let held = pad_buttons();
+    let more = STATE.with(|s| s.try_borrow().ok().and_then(|st| st.as_ref().and_then(|st| st.setup.pad)));
+    let held = pad_buttons() | more.map_or(0, |read| read());
     let (before, repeat_at) = PAD_HELD.get();
     let pressed = held & !before;
     let mut keys: Vec<u16> = (0..16).map(|i| 1u16 << i).filter(|b| pressed & b != 0).filter_map(pad_key).collect();
@@ -1614,7 +1631,7 @@ mod tests {
     fn actions_end_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("darner-settings.txt");
-        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new };
+        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let mut menu = launcher_menu(&setup, 117);
         menu.activate_action(super::super::SAVE_RESTART, false);
         assert_eq!(menu.leave, Some(Leave::Play));
@@ -1632,7 +1649,7 @@ mod tests {
     fn changes_wait_for_play() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("darner-settings.txt");
-        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new };
+        let setup = LauncherSetup { file: file.clone(), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let mut menu = launcher_menu(&setup, 117);
         let i = ITEMS.iter().position(|item| item.var == "DARNER_MENU_DLSS").unwrap();
         menu.change_and_save(i, 1);
@@ -1647,7 +1664,7 @@ mod tests {
     fn preview() {
         let Some(path) = std::env::var_os("DARNER_LAUNCHER_PREVIEW") else { return };
         let dir = tempfile::tempdir().unwrap();
-        let setup = LauncherSetup { file: dir.path().join("darner-settings.txt"), game_dir: None, values: Box::new(BTreeMap::new), update: String::new };
+        let setup = LauncherSetup { file: dir.path().join("darner-settings.txt"), game_dir: None, values: Box::new(BTreeMap::new), update: String::new, clear_shaders: Box::new(|| Ok(0)), pad: None };
         let pct = 150;
         let layout = Layout::new(pct);
         let mut st = State {

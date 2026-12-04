@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const LANGUAGE: &str = "DARNER_MENU_LANGUAGE";
 
@@ -23,6 +24,31 @@ impl Catalog {
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 static SELECTED: OnceLock<Option<&Catalog>> = OnceLock::new();
+/// The language [`select`] picked since: 0 none (the one [`initialize`] picked), `usize::MAX`
+/// no catalog (English), else the catalog's index plus one.
+static SWITCHED: AtomicUsize = AtomicUsize::new(0);
+
+fn current() -> Option<&'static Catalog> {
+    match SWITCHED.load(Ordering::Relaxed) {
+        0 => SELECTED.get().copied().flatten(),
+        usize::MAX => None,
+        n => CATALOGS.get(n - 1),
+    }
+}
+
+/// Changes the language now, for the rest of this process: `tag` as the settings file holds
+/// it ("auto" or empty: the system's). The launcher's window, which starts the game in the
+/// same process, shows F1's INTERFACE LANGUAGE at once with it.
+pub fn select(tag: &str) {
+    let tag = tag.trim();
+    let found = if tag.is_empty() || tag.eq_ignore_ascii_case("auto") || tag.eq_ignore_ascii_case("system") {
+        system_languages().iter().find_map(|tag| find(tag))
+    } else {
+        find(tag)
+    };
+    let index = found.and_then(|found| CATALOGS.iter().position(|c| std::ptr::eq(c, found)));
+    SWITCHED.store(index.map_or(usize::MAX, |i| i + 1), Ordering::Relaxed);
+}
 
 fn find(tag: &str) -> Option<&'static Catalog> {
     let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
@@ -67,7 +93,7 @@ pub fn saved_language() -> Option<String> {
         .or_else(|| home().and_then(read))
 }
 
-fn select<T: AsRef<str>>(
+fn choose<T: AsRef<str>>(
     explicit: Option<&str>,
     env: Option<&str>,
     saved: Option<&str>,
@@ -89,7 +115,7 @@ pub fn initialize(explicit: Option<&str>) {
         let has_env = env.as_deref().is_some_and(|tag| !tag.trim().is_empty());
         let saved = (specified.is_none() && !has_env).then(saved_language).flatten();
         let system = std::iter::once_with(system_languages).flatten();
-        select(specified, env.as_deref(), saved.as_deref(), system)
+        choose(specified, env.as_deref(), saved.as_deref(), system)
     });
 }
 
@@ -122,11 +148,17 @@ fn system_languages() -> Vec<String> {
 }
 
 pub fn chinese() -> bool {
-    SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
+    current().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(SELECTED.get().copied().flatten(), key)
+    lookup_in(current(), key)
+}
+
+/// `key` in the language picked only (English when none is), without falling back to
+/// English: whether that language says it itself.
+pub fn lookup_selected(key: &str) -> Option<&'static str> {
+    current().unwrap_or(&CATALOGS[ENGLISH]).message(key)
 }
 
 pub fn text(key: &str) -> &str {
@@ -186,28 +218,28 @@ mod tests {
         let tag = |c: Option<&Catalog>| c.map(|l| l.tag);
 
         assert_eq!(
-            tag(select(Some("en"), Some("zh-CN"), Some("zh-CN"), ["zh-CN"])),
+            tag(choose(Some("en"), Some("zh-CN"), Some("zh-CN"), ["zh-CN"])),
             Some("en")
         );
         assert_eq!(
-            tag(select(Some("   "), Some("zh-CN"), Some("en"), ["en"])),
+            tag(choose(Some("   "), Some("zh-CN"), Some("en"), ["en"])),
             Some("zh-CN")
         );
         assert_eq!(
-            tag(select(None, None, Some("zh-CN"), ["en"])),
+            tag(choose(None, None, Some("zh-CN"), ["en"])),
             Some("zh-CN")
         );
         assert_eq!(
-            tag(select(Some("auto"), Some("en"), Some("en"), ["xx_YY.UTF-8", "zh_CN.UTF-8"])),
+            tag(choose(Some("auto"), Some("en"), Some("en"), ["xx_YY.UTF-8", "zh_CN.UTF-8"])),
             Some("zh-CN")
         );
         assert_eq!(
-            tag(select(None, Some("SYSTEM"), Some("en"), ["zh-CN"])),
+            tag(choose(None, Some("SYSTEM"), Some("en"), ["zh-CN"])),
             Some("zh-CN")
         );
         // An unknown explicit tag falls back to English at lookup rather than picking a different language.
         assert_eq!(
-            tag(select(Some("xx-YY"), Some("zh-CN"), Some("zh-CN"), ["zh-CN"])),
+            tag(choose(Some("xx-YY"), Some("zh-CN"), Some("zh-CN"), ["zh-CN"])),
             None
         );
     }

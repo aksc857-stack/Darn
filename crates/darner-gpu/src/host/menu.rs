@@ -283,6 +283,9 @@ const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 /// Whether `darner play` shows the launcher's window first (`launcher.rs`): "0" hides it.
 const LAUNCHER_ROW: &str = "DARNER_MENU_LAUNCHER";
+/// Whether `darner play`'s console window is shown: hidden unless "1" (its lines are in the
+/// log file too; it is shown again for a question or an error).
+const CONSOLE_ROW: &str = "DARNER_SHOW_CONSOLE";
 
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
@@ -298,7 +301,7 @@ fn page_of(var: &str) -> &'static str {
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
-        HOME_ROW | CACHE_ROW | PRELOAD_JOBS | LAUNCHER_ROW => "tools",
+        HOME_ROW | CACHE_ROW | PRELOAD_JOBS | LAUNCHER_ROW | CONSOLE_ROW => "tools",
         _ => "advanced",
     }
 }
@@ -709,6 +712,7 @@ const ITEMS: &[Item] = &[
     Item { var: HOME_ROW, label: "menu.setting.data_folder", values: &[("", "menu.option.data_folder.default")], live: false },
     Item { var: CACHE_ROW, label: "menu.setting.shader_cache_folder", values: &[("", "menu.option.shader_cache_folder.default")], live: false },
     Item { var: LAUNCHER_ROW, label: "menu.setting.launcher_at_start", values: SHOWN_HIDDEN, live: false },
+    Item { var: CONSOLE_ROW, label: "menu.setting.console_window", values: &[("", "menu.value.hidden"), ("1", "menu.value.shown")], live: false },
 ];
 /// What the HDR row says about this display, and in which colour; none when
 /// Windows did not say (the row's own lines then).
@@ -754,6 +758,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.page.help.1",
             "menu.setting.page.help.2",
             "menu.setting.page.help.3",
+        ],
+        CONSOLE_ROW => [
+            "menu.setting.console_window.help.1",
+            "menu.setting.console_window.help.2",
+            "",
         ],
         LAUNCHER_ROW => [
             "menu.setting.launcher_at_start.help.1",
@@ -1486,7 +1495,7 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>, hidden: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
@@ -1495,6 +1504,10 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    if hidden {
+        startup.dwFlags = windows_sys::Win32::System::Threading::STARTF_USESHOWWINDOW;
+        startup.wShowWindow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE as u16;
+    }
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
     // process's environment. The optional directory stays alive through the call.
@@ -1674,8 +1687,27 @@ fn shown_value(item: &Item, value: &str) -> String {
 
 // Some menu text is already formatted, such as folder paths, adapter names and status messages.
 fn menu_text(text: &str) -> &str {
-    if text.starts_with("menu.") { tr(text) } else { text }
+    if !text.starts_with("menu.") {
+        return text;
+    }
+    // The launcher's window starts the game itself: its own words in place of those that
+    // say a restart or the next start (`launcher.menu.*`).
+    // Only in the language the rest is in: a catalog that has the menu's line but not the
+    // launcher's says the menu's (not English in the middle of it).
+    if IN_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed) {
+        let own = format!("launcher.{text}");
+        let said = darner_core::i18n::lookup_selected(&own)
+            .or_else(|| darner_core::i18n::lookup_selected(text).is_none().then(|| darner_core::i18n::lookup(&own)).flatten());
+        if let Some(said) = said {
+            return said;
+        }
+    }
+    tr(text)
 }
+
+/// The menu is drawn in the launcher's window (set while it is open): [`menu_text`] says
+/// the launcher's words.
+pub(super) static IN_LAUNCHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Q and E: the tab before and the tab after.
 const VK_Q: u16 = 0x51;
 const VK_E: u16 = 0x45;
@@ -2815,7 +2847,8 @@ impl Menu {
         };
         // The tools (shaders, saves, reset) are on their own page; close and save on every page.
         if let Some(action) = row.checked_sub(ITEMS.len()) {
-            return action < CLOSE && page != "tools";
+            // The launcher's window has no game to close.
+            return (action < CLOSE && page != "tools") || (action == SAVE_QUIT && self.launcher.is_some());
         }
         ITEMS.get(row).is_some_and(|i| {
             (if series_s { i.var == X_RES || i.var == ASPECT } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
@@ -3054,7 +3087,7 @@ impl Menu {
                         .unwrap_or_else(|| (shown_value(item, value), None)),
                         None => (shown_value(item, value), None),
                     };
-                    if item.var == RT {
+                    if item.var == RT && self.launcher.is_none() {
                         // Keep the editable choice for the next start. The launcher can
                         // promote SOFTWARE to DXR, and a pending edit can differ as well.
                         let running = ray_mode().label();
@@ -3064,6 +3097,9 @@ impl Menu {
                     }
                     let mark = if item.var == PAGE {
                         ""
+                    } else if self.launcher.is_some() {
+                        // Nothing applies live before the game: PLAY starts it with all of it.
+                        if *value != self.started[row] { "*" } else { "" }
                     } else if *value != self.started[row] { if live(item) { "menu.mark.changed_live" } else { "*" } } else if live(item) { "menu.mark.live" } else { "" };
                     let listed = item.values();
                     let place = index_of(item, value).map(|at| (at + 1, listed.len())).filter(|(_, of)| *of > 1);
@@ -3139,7 +3175,7 @@ impl Menu {
             && !streamline_configured
         {
             (ABOUT_NO_DLSS, theme::AMBER)
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
+        } else if self.launcher.is_none() && ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             (ABOUT_FRAMEGEN_RESTART, theme::AMBER)
@@ -3148,7 +3184,7 @@ impl Menu {
             && !streamline_configured
         {
             (ABOUT_NO_DLSS, theme::AMBER)
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX && !live(i))
+        } else if self.launcher.is_none() && ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "off")
         {
             (ABOUT_REFLEX_RESTART, theme::AMBER)
@@ -3262,14 +3298,19 @@ impl Menu {
         }
         // Past the list: `own`, the only value there.
         self.values[i] = listed.get(next as usize).map_or_else(|| own.cloned().unwrap_or_default(), |(v, _)| (*v).to_owned());
+        // The launcher starts the game in this process: its window, and the game, speak the
+        // language picked at once (kept only if saved: going back without saving undoes it).
+        if self.launcher.is_some() && item.var == LANGUAGE {
+            darner_core::i18n::select(&self.values[i]);
+        }
         if live(item) {
             self.apply_live(i);
         }
         self.note.clear();
-        if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
+        if self.launcher.is_none() && item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "menu.notice.frame_generation_restart_required".clone_into(&mut self.note);
         }
-        if item.var == REFLEX && !live(item) && !matches!(self.values[i].as_str(), "" | "off") {
+        if self.launcher.is_none() && item.var == REFLEX && !live(item) && !matches!(self.values[i].as_str(), "" | "off") {
             "menu.notice.reflex_restart_required".clone_into(&mut self.note);
         }
         if item.var == S_OUT && self.values[i] == "4k" {
@@ -3354,6 +3395,10 @@ impl Menu {
 
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
+        // Before the game nothing runs to apply it to; PLAY's start reads the file.
+        if self.launcher.is_some() {
+            return;
+        }
         let (var, value) = (ITEMS[i].var, &self.values[i]);
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
@@ -3393,6 +3438,19 @@ impl Menu {
         self.save_to(&path)
     }
 
+    /// The launcher's window writes `var` even unchanged: every choice of its own
+    /// (`DARNER_MENU_*`) and every setting the file holds, so the start uses what the window
+    /// showed and nothing decided later (auto-detect, the play defaults of a newer build)
+    /// goes over it.
+    fn pinned(&self, var: &str, previous: &str) -> bool {
+        self.launcher.is_some()
+            && (var.starts_with("DARNER_MENU_")
+                || previous.lines().filter_map(|l| l.split_once('=')).any(|(k, _)| {
+                    let k = k.trim();
+                    k == var || k.strip_prefix("VICTORY_").is_some_and(|rest| var.strip_prefix("DARNER_") == Some(rest))
+                }))
+    }
+
     fn write_settings(&self, path: &Path) -> io::Result<()> {
         let target = followed(path)?;
         let path = target.as_path();
@@ -3404,7 +3462,7 @@ impl Menu {
         let changed: Vec<(&str, &str)> = ITEMS
             .iter()
             .enumerate()
-            .filter(|(i, item)| self.values[*i] != self.started[*i] && saved_row(item.var))
+            .filter(|(i, item)| saved_row(item.var) && (self.values[*i] != self.started[*i] || self.pinned(item.var, &previous)))
             .map(|(i, item)| (item.var, self.values[i].as_str()))
             .collect();
         let text = merged_settings(&previous, &changed);
@@ -3490,7 +3548,16 @@ impl Menu {
             "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
             command.replace('"', "\\\"")
         );
-        match new_console(&shell, cwd.as_deref()) {
+        // CONSOLE WINDOW hidden: the new console is the old console host's (a terminal app
+        // taking it over would show it), started hidden. A failed start shows it again
+        // (`play::restore_console`) for its Read-Host.
+        let hidden = get(CONSOLE_ROW) != "1";
+        let conhost = std::env::var_os("SystemRoot").map(|root| std::path::PathBuf::from(root).join("System32").join("conhost.exe")).filter(|p| p.is_file());
+        let shell = match conhost.filter(|_| hidden) {
+            Some(conhost) => format!("\"{}\" {shell}", conhost.display()),
+            None => shell,
+        };
+        match new_console(&shell, cwd.as_deref(), hidden) {
             Ok(()) => {
                 tracing::info!(command, ?then, "settings menu: restarting");
                 // The pipelines made since the last save would go with the process.
@@ -3640,8 +3707,8 @@ impl Menu {
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
         // In the launcher the game has not started: the staged save is put in place by this start.
         if self.launcher.is_some() {
-            self.note.clear();
-            self.leave = Some(Leave::Play);
+            self.picking = false;
+            "menu.import.staged".clone_into(&mut self.note);
             return;
         }
         // At once, before an autosave of this run (the staged save replaces the live one at
@@ -3708,7 +3775,7 @@ impl Menu {
         let restart = self.set_values(done.written.iter().map(|(k, v)| (*k, *v)));
         self.preset_pick = None;
         self.refresh_auto_status(path);
-        self.note = if restart { "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW" } else { "SAVED. ON NOW" }.to_owned();
+        self.note = if self.launcher.is_some() { "SAVED. PLAY STARTS WITH IT" } else if restart { "SAVED. SOME APPLY AFTER SAVE AND RESTART NOW" } else { "SAVED. ON NOW" }.to_owned();
         self.auto.done = Some(list);
     }
 
@@ -4004,7 +4071,8 @@ impl Menu {
             PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
             PRELOAD => saved_then(self, Leave::Preload),
             CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
-            CLEAR => saved_then(self, Leave::ClearShaders),
+            // Cleared here, by the window; nothing to save first, and it stays.
+            CLEAR => self.leave = Some(Leave::ClearShaders),
             RESET => {
                 self.reset();
                 if self.note == "menu.notice.reset" {

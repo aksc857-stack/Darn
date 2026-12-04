@@ -2075,6 +2075,31 @@ static READING: Table<33> = Table([
     beyond_reading::<0x100> as *const (),
 ]);
 
+/// The buttons held on the PlayStation pads (HID), in XInput's button layout, with the left
+/// stick as the d-pad: the launcher's window reads them beside XInput's. The first call
+/// starts looking for the pads, as the game's own first poll does.
+#[cfg(windows)]
+pub fn launcher_pad_buttons() -> u16 {
+    const XINPUT: [(u32, u16); 10] = [
+        (UP, 0x0001),
+        (DOWN, 0x0002),
+        (LEFT, 0x0004),
+        (RIGHT, 0x0008),
+        (MENU, 0x0010),
+        (VIEW, 0x0020),
+        (LEFT_SHOULDER, 0x0100),
+        (RIGHT_SHOULDER, 0x0200),
+        (A, 0x1000),
+        (B, 0x2000),
+    ];
+    playstation::pads().iter().fold(0, |held, (_, pad)| {
+        let stick = if pad.left_y > 0.5 { UP } else { 0 } | if pad.left_y < -0.5 { DOWN } else { 0 }
+            | if pad.left_x < -0.5 { LEFT } else { 0 } | if pad.left_x > 0.5 { RIGHT } else { 0 };
+        let buttons = pad.buttons | stick;
+        XINPUT.iter().filter(|(bit, _)| buttons & bit != 0).fold(held, |all, (_, x)| all | x)
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     #[cfg(windows)]
     playstation::install_hook();

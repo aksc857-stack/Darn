@@ -68,6 +68,8 @@ pub use darner_gpu::settings;
 /// The launcher's window, shown by `darner play` before the game.
 #[cfg(windows)]
 pub use darner_gpu::{LauncherChoice, LauncherSetup, launcher};
+#[cfg(windows)]
+pub use modules::gameinput::launcher_pad_buttons;
 pub use darner_gpu::save_share;
 /// The logs for a report in one zip (`darner zip-logs`).
 pub use darner_gpu::log_zip;
