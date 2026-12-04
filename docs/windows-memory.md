@@ -44,11 +44,12 @@ warns once and falls back to ordinary private memory. So does a file that
 would leave less than 4 GiB free on its drive: the files grow all through a
 session (to about 3.3 GB in one), and on a drive that is almost full they
 would otherwise take the space the pipeline library's saves and the log need.
+The private-memory fallback can raise system commit. A page file on the same
+nearly full drive may also have little space to grow.
 
-This can reduce private commit used by CPU mirrors without changing the
-system page-file settings. It does not reduce all of the layer's memory
-usage, and cached file pages still use RAM and can incur disk I/O. Compare
-system commit and frame times on the same workload before keeping it on.
+File-backed mirrors can reduce private commit without changing the system
+page-file settings. Cached file pages still use RAM and can incur disk I/O.
+Compare system commit and frame times on the same workload before keeping it on.
 
 ## A starting profile for 8 GB GPUs
 
