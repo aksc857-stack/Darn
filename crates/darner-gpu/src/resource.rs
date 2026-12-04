@@ -3473,12 +3473,15 @@ fn first_upload_allowance_mb() -> u64 {
     })
 }
 
-/// A small, hard-capped allowance over the normal texture room line, spent
-/// only on a slot that has never had a host texture: that slot draws black
-/// while it waits ([`draw.rs`](crate::draw)'s face-texture note). It never
-/// crosses 80% of the card's budget. Render-target and buffer-copy reserves
-/// still have to fit in the remaining budget, so a burst that would exhaust
-/// the card as a whole shuts it off.
+/// An allowance over the normal texture room line, spent only on a slot
+/// that has never had a host texture: that slot draws black while it waits
+/// ([`draw.rs`](crate::draw)'s face-texture note). Its ceiling (the room
+/// line plus the allowance, at most 80% of the card's budget) is weighed
+/// against the bytes in host copies of textures, not against everything on
+/// the card ([`first_upload_decision`] records why), so the card as a whole
+/// can pass the room line and 80% through it. Render-target and buffer-copy
+/// reserves still have to fit in the remaining budget, so a burst that would
+/// exhaust the card as a whole shuts it off.
 /// `DARNER_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
 #[cfg(windows)]
