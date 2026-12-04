@@ -245,6 +245,83 @@ fn stand_in_width(name: &[u16], px: u32, bold: bool) -> i32 {
     width
 }
 
+/// The most faces a thread keeps a font of ([`kept_font`]); past them each call makes its own.
+const FONTS_KEPT: usize = 32;
+
+/// A font made by [`make_font`], deleted with the thread that kept it.
+struct KeptFont(*mut c_void);
+
+impl Drop for KeptFont {
+    fn drop(&mut self) {
+        // SAFETY: a font of our own; no picture of this thread holds it after its call.
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
+thread_local! {
+    /// The fonts this thread has made, by face. Making a font for every call cost GDI a new
+    /// realization each time: about 80 us a measured text against 4 with a kept font, and
+    /// the stats panel's twice-a-second picture took 8-9 ms of the submitting thread
+    /// (2026-12-04, a frame-time spike every 500 ms).
+    static KEPT_FONTS: std::cell::RefCell<Vec<(Face, KeptFont)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fonts this thread has made, for the tests.
+    static FONTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A new font of `face` (null if GDI made none): the face this host draws for it
+/// ([`host_face`]), a stand-in for Consolas as wide as Consolas ([`stand_in_width`]).
+fn make_font(face: Face) -> *mut c_void {
+    let (name, stand_in) = host_face(face.name);
+    let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
+    let px = face.px.max(SMALLEST);
+    let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
+    #[cfg(test)]
+    FONTS_MADE.with(|made| made.set(made.get() + 1));
+    // SAFETY: `name` is a terminated string that outlives the call.
+    unsafe {
+        CreateFontW(
+            -(px as i32),
+            width,
+            0,
+            0,
+            if face.bold { FW_BOLD } else { FW_NORMAL },
+            0,
+            0,
+            0,
+            charset,
+            0,
+            0,
+            ANTIALIASED_QUALITY,
+            0,
+            name.as_ptr(),
+        )
+    }
+}
+
+/// The font of `face` for one call on this thread, and whether it is kept (else the caller
+/// deletes it after the call).
+fn kept_font(face: Face) -> (*mut c_void, bool) {
+    KEPT_FONTS
+        .try_with(|fonts| {
+            let mut fonts = fonts.borrow_mut();
+            if let Some((_, font)) = fonts.iter().find(|(f, _)| *f == face) {
+                return (font.0, true);
+            }
+            let font = make_font(face);
+            if font.is_null() || fonts.len() >= FONTS_KEPT {
+                return (font, false);
+            }
+            fonts.push((face, KeptFont(font)));
+            (font, true)
+        })
+        // (The thread is ending: a font for this call alone.)
+        .unwrap_or_else(|_| (make_font(face), false))
+}
+
 fn colorref((r, g, b): Rgb) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
 }
@@ -501,34 +578,17 @@ impl Canvas {
 
     /// Runs `drawn` with `face` picked into the picture's device context.
     fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
-        let (name, stand_in) = host_face(face.name);
-        let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
-        let px = face.px.max(SMALLEST);
-        let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
-        // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a
-        // terminated string that outlives the call.
+        let (font, kept) = kept_font(face);
+        // SAFETY: a font of this thread's (kept, [`kept_font`]) or made for the call and
+        // deleted after it, picked for the call only.
         unsafe {
-            let font = CreateFontW(
-                -(px as i32),
-                width,
-                0,
-                0,
-                if face.bold { FW_BOLD } else { FW_NORMAL },
-                0,
-                0,
-                0,
-                charset,
-                0,
-                0,
-                ANTIALIASED_QUALITY,
-                0,
-                name.as_ptr(),
-            );
             let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
             let out = drawn(self.hdc);
             if !font.is_null() {
                 SelectObject(self.hdc, old);
-                DeleteObject(font);
+                if !kept {
+                    DeleteObject(font);
+                }
             }
             out
         }
@@ -896,6 +956,40 @@ mod tests {
         let alphas: Vec<u8> = (0..40usize).flat_map(|y| (0..200usize).map(move |x| (x, y))).map(|(x, y)| see[y * 1024 + x * 4 + 3]).collect();
         assert!(alphas.contains(&0) && alphas.contains(&0xFF));
         assert_eq!(&see[..4], &[theme::BG.0, theme::BG.1, theme::BG.2, 0]);
+    }
+
+    /// A face's font is made once a thread and kept for all its pictures: a font made for
+    /// every call cost GDI a new realization each time, and the stats panel's picture took
+    /// 8-9 ms of the submitting thread twice a second. Past [`FONTS_KEPT`] faces each call
+    /// makes its own, and still measures.
+    #[test]
+    fn a_face_s_font_is_made_once_a_thread() {
+        std::thread::spawn(|| {
+            let made = || FONTS_MADE.with(std::cell::Cell::get);
+            let face = Face::mono(16, false);
+            let mut c = Canvas::new(200, 40).expect("a canvas");
+            let w = c.text_width("HELLO 123", face);
+            assert_eq!(made(), 1);
+            for _ in 0..50 {
+                assert_eq!(c.text_width("HELLO 123", face), w);
+                c.text(10, 10, "HELLO 123", face, theme::TEXT, 1);
+            }
+            let mut other = Canvas::new(8, 8).expect("a canvas");
+            assert_eq!(other.text_width("HELLO 123", face), w);
+            assert_eq!(made(), 1, "a font made again for a face the thread has");
+            let more = FONTS_KEPT as u32 + 4;
+            for px in 100..100 + more {
+                assert!(c.text_width("HELLO", Face::mono(px, true)) > 0);
+            }
+            assert_eq!(made(), 1 + more as usize);
+            let last = Face::mono(100 + more - 1, true);
+            assert!(c.text_width("HELLO", last) > 0);
+            assert_eq!(made(), 2 + more as usize, "past the kept faces a call makes its own");
+            assert_eq!(c.text_width("HELLO 123", face), w);
+            assert_eq!(made(), 2 + more as usize);
+        })
+        .join()
+        .expect("the test's thread");
     }
 
     /// Every character the dot letters have is one a save's name may be shown with.
