@@ -81,6 +81,11 @@ the logs and what to include.
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `DARNER_RR` | `1` | off | DLSS Ray Reconstruction in place of Super Resolution, with `DARNER_DLSS=1` ([`rr.rs`](../crates/darner-gpu/src/streamline/rr.rs)): its guides are made from the title's G-buffer, and the title's own spatial filters for its reflections and shadows are left out (`DARNER_TITLE_DENOISERS`); F1: PICTURE > RAY RECONSTRUCTION |
+| `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
+| `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
+| `DARNER_RR_HIT` | `1` | off | the reflections' hit distance given to Ray Reconstruction |
+| `DARNER_RR_CAMERA` | `0` | on | `0`: DLSS's identity camera in place of the title's |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `DARNER_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |

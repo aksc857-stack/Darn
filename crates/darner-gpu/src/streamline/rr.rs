@@ -36,6 +36,11 @@
 //! completely overrides DLSS (Super Resolution)" is why the two are never evaluated together:
 //! a frame is one or the other ([`super::record_guided`]).
 //!
+//! With it on, `darner run` also leaves out the title's own spatial filters for its reflections
+//! and shadows (`darner_game::KnownBuild::denoiser_filters`): they blur what RR should see raw.
+//! Their history stays: without it the GI's screen probes and the reflections change every
+//! frame in patches, which RR keeps, and the picture boils in motion (played on 4 Dec).
+//!
 //! Not checked: that the G-buffer still holds the frame's values when the upscaling runs. With
 //! render targets sharing memory as on the console (F1 > ALIAS TARGETS) a later pass may have
 //! written over it; the end-of-frame pictures of 2026-11-29 showed it intact.
