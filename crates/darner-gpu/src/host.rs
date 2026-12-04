@@ -17103,12 +17103,12 @@ impl Batch {
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("DARNER_LARGE_TEXTURE_FIRST") {
-            due.sort_unstable_by(|a, b| due_bytes(b).cmp(&due_bytes(a)));
+            due.sort_unstable_by_key(|d| std::cmp::Reverse(due_bytes(d)));
         }
         // Longest-Processing-Time-First scheduling so multiple large dirty buffers
         // fan out together across helpers at t=0 rather than trailing the batch.
         if self.front_dirty.len() > 2 {
-            self.front_dirty.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+            self.front_dirty.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 - s.1));
         } else if self.front_dirty.len() == 2 && (self.front_dirty[1].2 - self.front_dirty[1].1) > (self.front_dirty[0].2 - self.front_dirty[0].1) {
             self.front_dirty.swap(0, 1);
         }
