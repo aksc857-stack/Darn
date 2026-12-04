@@ -842,7 +842,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Shaders and pipelines</b> (112 settings)</summary>
+<details><summary><b>Shaders and pipelines</b> (113 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -851,6 +851,7 @@ For logs and tests:
 | `DARNER_EARLY_ALL` | 1 = on | off (not set) | Every shader the game creates is built at once, asked for before or not, so the driver's cache holds it for later runs. | Longer start; fewer shader stutters in later runs. |
 | `DARNER_PRELOAD` | 1 = preload at this start | off (not set); a start also preloads, in its window, until one preload of this darner.exe has finished (`DARNER_FIRST_START_PRELOAD=0`: only when asked) | Builds every shader and known pipeline before the game starts, so it stutters far less while you play; it can take a long time. The F1 menu's restart sets it; it works only as a variable present when darner.exe starts (or use `darner play --preload`). Also in F1: TOOLS > PRELOAD SHADERS. | Fewer stutters afterwards; a long wait first. |
 | `DARNER_PRELOAD_JOBS` | a number of threads | not set: all CPU threads for translating, about two thirds of them for building pipelines | How many threads (and pipeline-building processes) a shader preload uses at once. Lower it if the preload makes the PC run out of memory or unusable. | More threads finish the preload sooner but use more RAM and CPU. |
+| `DARNER_PRELOAD_QUIT_BUTTON` | 1 = on | off (not set) | The Quit button in the preload window works. Off, the button does nothing; closing the window (the X button or Alt+F4) still quits. | None. |
 | `DARNER_AMBIENT_ASIDE` | 1 = on | off (not set) | *Advanced.* The light estimate's shaders are built on a thread of their own and the estimate is left out until they are ready. For first starts with an empty shader cache, where building them held the game long enough to trip its 30-second watchdog. | Not measured. |
 | `DARNER_CHARACTER_WAIT` | 1 = on | off (not set) | *Advanced.* Draws of characters wait for their shader to be built, as full-screen passes do, instead of being skipped once the frame's time is spent. With an empty shader cache a character's body could be missing for seconds. | Frames can be held longer while shaders build. |
 | `DARNER_CLAMP_EARLY` | 1 = on | off (not set) | *Advanced.* The program's two small shaders for the game's indirect draws are built at start, before the shader workers begin, so building them later cannot hold the game past its 30-second watchdog with an empty shader cache. | Not measured. |
