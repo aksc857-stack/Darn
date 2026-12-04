@@ -929,7 +929,8 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
-    }    darner_loader::report_crashes();
+    }
+    darner_loader::report_crashes();
     darner_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // A driver's compiler that faults while making a pipeline: the crash names the pipeline.
     darner_loader::note_at_crash(darner_hle::running_calls_at_crash);

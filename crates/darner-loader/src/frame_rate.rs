@@ -396,17 +396,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn patches_the_simulation_step_cap() {
-        let mut bytes = vec![0u8; SIM_STEP_CAP + 16];
-        bytes[SIM_STEP_CAP..SIM_STEP_CAP + 4].copy_from_slice(&SIM_STEP_CAP_STOCK.to_le_bytes());
-        bytes[SIM_STEP_CAP + 4..SIM_STEP_CAP + 8].copy_from_slice(&SIM_STEP_FLOOR_STOCK.to_le_bytes());
-        let base = bytes.as_mut_ptr() as usize;
-        // SAFETY: the buffer is writable and longer than the cap's place.
-        let old = unsafe { patch_sim_step(base, bytes.len(), 0.2) }.unwrap();
+        // Sixteen bytes at the cap's place; the base is moved back so the write
+        // lands on them (a 102 MB buffer would test the same thing).
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&SIM_STEP_CAP_STOCK.to_le_bytes());
+        bytes[4..8].copy_from_slice(&SIM_STEP_FLOOR_STOCK.to_le_bytes());
+        let base = bytes.as_mut_ptr() as usize - SIM_STEP_CAP;
+        // SAFETY: the buffer is writable and `base + SIM_STEP_CAP` is it.
+        let old = unsafe { patch_sim_step(base, SIM_STEP_CAP + 16, 0.2) }.unwrap();
         assert!((old - 1.0 / 15.0).abs() < 1e-6);
-        let now = u32::from_le_bytes(bytes[SIM_STEP_CAP..SIM_STEP_CAP + 4].try_into().unwrap());
+        let now = u32::from_le_bytes(bytes[..4].try_into().unwrap());
         assert_eq!(now, 0.2f32.to_bits());
         // SAFETY: as above; the stock pair is gone, so this is refused.
-        assert!(unsafe { patch_sim_step(base, bytes.len(), 0.3) }.is_err());
+        assert!(unsafe { patch_sim_step(base, SIM_STEP_CAP + 16, 0.3) }.is_err());
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
