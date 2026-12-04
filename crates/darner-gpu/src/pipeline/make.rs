@@ -679,9 +679,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
-        // until its pause is over.)
+        // until its pause is over; nor, after it, one the driver refused for
+        // memory, [`oom_aside`].)
         if !p.retry_waits() {
             if big_aside(p) {
+                dropped(p, frame);
+            } else if oom_aside(p) {
+                // Its next attempt is the workers' ([`start`] above queued it).
+                if p.graphics.is_some() {
+                    p.dropped_draws.fetch_add(1, Ordering::Relaxed);
+                }
                 dropped(p, frame);
             } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it: that
@@ -752,6 +759,23 @@ fn big_aside(p: &Pending) -> bool {
         && !p.scene_input
         && crate::hwrt::requested()
         && p.shaders.iter().any(|s| s.container.len() >= from)
+}
+
+/// `DARNER_PIPELINE_OOM_NO_WAIT` (on; `0` off): a pipeline whose compile D3D refused for memory
+/// (`E_OUTOFMEMORY` from the driver, [`Pending::defer`]) is tried again by the workers alone, and
+/// its draws and dispatches are dropped at once meanwhile, as they are between the attempts:
+/// none makes it on its own thread or waits for the attempt. Such a refusal can come back on
+/// every attempt: in one player's session (RTX 5080 Laptop 16 GB, driver 621.47) compute
+/// `c1eee35dbc50a9ef` was refused seven times in 17 s, each attempt took the driver 1.4 to 1.7 s,
+/// and a dispatch waited for each (the compute wait: made on its own thread, or on the build's
+/// lock behind a worker), so seven frames stood 1.4 to 1.7 s. Made alone in a fresh process
+/// (188 MB committed, 14 MB of the card's memory used) the driver refused it as well, three
+/// times in three: the refusal was not for want of memory, and no attempt would have made it.
+/// The first attempt is made as before (nothing knows yet that the driver refuses it); an
+/// attempt that succeeds is used from the next ask on. `0`: draws and dispatches make it or
+/// wait for it again, as before.
+fn oom_aside(p: &Pending) -> bool {
+    p.driver_oom.load(Ordering::Relaxed) && crate::toggled!("DARNER_PIPELINE_OOM_NO_WAIT")
 }
 
 /// The host pipeline if it is made; otherwise queues it (on first use) and
@@ -2566,6 +2590,50 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// [`oom_aside`]: after its pause, a pipeline the driver refused for memory is not made by the
+    /// dispatch that asks for it, nor waited for; `DARNER_PIPELINE_OOM_NO_WAIT=0` makes it there,
+    /// as before. Each side in a process of its own: the switch is read once, and the driver
+    /// retry rate is shared.
+    #[test]
+    fn a_pipeline_the_driver_refused_for_memory_is_not_made_by_the_dispatch_asking() {
+        const CHILD: &str = "DARNER_TEST_OOM_ASIDE_CHILD";
+        let Some(side) = std::env::var_os(CHILD) else {
+            for (switch, side) in [(None, "aside"), (Some("0"), "as-before")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args([
+                    "--exact",
+                    "pipeline::make::tests::a_pipeline_the_driver_refused_for_memory_is_not_made_by_the_dispatch_asking",
+                    "--nocapture",
+                ]);
+                child.env(CHILD, side).env_remove("DARNER_PIPELINE_OOM_NO_WAIT");
+                if let Some(value) = switch {
+                    child.env("DARNER_PIPELINE_OOM_NO_WAIT", value);
+                }
+                let result = child.output().unwrap();
+                assert!(result.status.success(), "{side}: {}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            }
+            return;
+        };
+        // A compute pipeline (no shaders: a build here is refused at once, no device needed),
+        // refused by the driver for memory, its pause over.
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.driver_oom.store(true, Ordering::Relaxed);
+        // (`now_ms` counts from its first call: a pause that ended a moment ago.)
+        let _ = crate::host::now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        p.retry_at.store(crate::host::now_ms(), Ordering::Relaxed);
+        assert!(!p.retry_waits(), "the pause is over");
+        // A worker holds its next attempt, so the ask does not queue it.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(ready(&p).is_none());
+        if side == "aside" {
+            assert!(p.made.get().is_none(), "the dispatch made it itself");
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING, "the worker's attempt is left to it");
+        } else {
+            assert!(matches!(p.made.get(), Some(None)), "as before, the dispatch makes it on its own thread");
+        }
     }
 
     #[test]
