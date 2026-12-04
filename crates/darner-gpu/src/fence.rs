@@ -77,6 +77,11 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// Sets an event handle the title gave (the frame events' handles too).
+pub(crate) fn set_event_handle(event: usize) {
+    set_event(event);
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.

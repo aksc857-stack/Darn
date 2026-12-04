@@ -181,6 +181,7 @@ pub(crate) extern "system" fn set_interval(
     period: u32,
     flags: u32,
 ) -> HRESULT {
+    log_period(length, period, flags);
     let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
@@ -204,15 +205,209 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// Device method: events are scheduled at every tick.
+/// Device method: events are scheduled at every tick. The handles the title
+/// lists are set once, at the next tick of the kind (`DARNER_FRAME_HANDLES=0`:
+/// ignored, as before); they are not kept after (a handle the title closed
+/// may be another object's by then).
 pub(crate) extern "system" fn schedule(
     _: This,
-    _kind: u32,
+    kind: u32,
     _offset: u32,
-    _list: *const u8,
-    _flags: u32,
+    list: *const u8,
+    flags: u32,
 ) -> HRESULT {
+    if let Some(l) = read_list(list) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                kind,
+                flags,
+                handles = l.handles.len(),
+                "frame event schedule: the title passed a handle list"
+            );
+        }
+        if handles_on() {
+            arm_handles(kind, l.handles);
+        }
+    }
     S_OK
+}
+
+fn handles_on() -> bool {
+    crate::toggled!("DARNER_FRAME_HANDLES")
+}
+
+fn log_period(length: u32, period: u32, flags: u32) {
+    static LAST_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !crate::toggled!("DARNER_FRAME_PERIOD_LOG") {
+        return;
+    }
+    let key = u64::from(period) << 32 | u64::from(flags & 0xffff);
+    if LAST_LOGGED.swap(key, Ordering::Relaxed) != key {
+        tracing::info!(
+            length,
+            period,
+            flags,
+            "frame interval: the title's period (its meaning is not measured)"
+        );
+    }
+}
+
+/// The most handles one wait takes (`MAXIMUM_WAIT_OBJECTS`).
+const LIST_MAX: usize = 64;
+/// Wait flag: all the handles (and the frame event), not one.
+const ALL_OBJECTS: u32 = 1;
+/// The longest an all-wait waits for the handles after the event.
+const ALL_LIMIT: Duration = Duration::from_secs(10);
+
+struct List {
+    handles: Vec<usize>,
+}
+
+/// Reads title memory (a page that is not there reads as false).
+fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        crate::host::read_into(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: tests only, of memory of their own.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+        true
+    }
+}
+
+fn read_list(list: *const u8) -> Option<List> {
+    if list.is_null() {
+        return None;
+    }
+    let mut head = [0u8; 16];
+    if !read_title(list, &mut head) {
+        return None;
+    }
+    let count = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
+    let objects = usize::from_le_bytes(head[8..].try_into().ok()?);
+    if count == 0 || count > LIST_MAX || objects == 0 {
+        return None;
+    }
+    let mut raw = vec![0u8; count * 8];
+    if !read_title(objects as *const u8, &mut raw) {
+        return None;
+    }
+    let handles: Vec<usize> = raw
+        .chunks_exact(8)
+        .map(|c| usize::from_le_bytes(c.try_into().unwrap_or([0; 8])))
+        .collect();
+    if handles.contains(&0) {
+        return None;
+    }
+    Some(List { handles })
+}
+
+/// Handles to set at a time, once.
+static PENDING: Mutex<Vec<(Instant, Vec<usize>)>> = Mutex::new(Vec::new());
+static PENDING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Sets `handles` (events) at the next tick of `kind`, by the one thread of
+/// ours that does it (made at the first).
+fn arm_handles(kind: u32, handles: Vec<usize>) {
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    static WORKER_MADE: AtomicBool = AtomicBool::new(false);
+    let (_, until) = next_tick(kind);
+    WORKER.call_once(|| {
+        let made = std::thread::Builder::new()
+            .name("frame-handles".into())
+            .spawn(set_when_due);
+        match made {
+            Ok(_) => WORKER_MADE.store(true, Ordering::Relaxed),
+            Err(e) => {
+                tracing::warn!(%e, "frame handles: no thread to set them; they are left alone")
+            }
+        }
+    });
+    enqueue(
+        WORKER_MADE.load(Ordering::Relaxed),
+        Instant::now() + until,
+        handles,
+    );
+}
+
+/// Queues `handles` for the worker; with no worker nothing is queued (it
+/// would only grow), and the handles are left alone, as before.
+fn enqueue(worker: bool, at: Instant, handles: Vec<usize>) -> bool {
+    if !worker {
+        return false;
+    }
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at, handles));
+    PENDING_MOVED.notify_one();
+    true
+}
+
+fn set_when_due() {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        pending.retain(|(at, handles)| {
+            let is_due = *at <= now;
+            if is_due {
+                due.extend_from_slice(handles);
+            }
+            !is_due
+        });
+        if !due.is_empty() {
+            drop(pending);
+            set_handles(&due);
+            pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        pending = match pending.iter().map(|(at, _)| *at).min() {
+            Some(at) => PENDING_MOVED.wait_timeout(pending, at.saturating_duration_since(now)),
+            None => PENDING_MOVED.wait_timeout(pending, Duration::from_secs(3600)),
+        }
+        .unwrap_or_else(|e| e.into_inner())
+        .0;
+    }
+}
+
+fn set_handles(handles: &[usize]) {
+    for &h in handles {
+        crate::fence::set_event_handle(h);
+    }
+}
+
+/// Waits for one of `handles` (or all of them), up to `limit`; the index of
+/// the one that ended it. Without handles to wait on (not Windows) it only sleeps.
+fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+        let ms = u32::try_from(limit.as_millis())
+            .ok()
+            .filter(|&m| m != INFINITE)
+            .unwrap_or(INFINITE);
+        let raw: Vec<*mut std::ffi::c_void> = handles.iter().map(|&h| h as *mut _).collect();
+        // SAFETY: the title's event handles, at most 64 of them.
+        let r =
+            unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), i32::from(all), ms) };
+        if r < raw.len() as u32 {
+            return Some(r as usize);
+        }
+        if r != 0x102 {
+            std::thread::sleep(limit);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handles, all);
+        std::thread::sleep(limit);
+        None
+    }
 }
 
 /// Frames begun so far (frame waits that ended).
@@ -268,11 +463,26 @@ pub(crate) extern "system" fn wait(
     _: This,
     kind: u32,
     timeout_ms: u32,
-    _list: *const u8,
+    list: *const u8,
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    let list = read_list(list);
+    if let Some(l) = &list {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                kind,
+                timeout_ms,
+                flags,
+                handles = l.handles.len(),
+                "frame event wait: the title passed a handle list"
+            );
+        }
+    }
+    let list = list.filter(|_| handles_on());
+    let any = list.as_ref().filter(|_| flags & ALL_OBJECTS == 0);
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -290,16 +500,43 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+    let mut woke = None;
+    let mut hr = if wait > limit {
+        match any {
+            Some(l) => woke = wait_handles(&l.handles, false, limit),
+            None => std::thread::sleep(limit),
         }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        if woke.is_some() { S_OK } else { TIMEOUT }
+    } else {
+        match any {
+            Some(l) => woke = wait_handles(&l.handles, false, wait),
+            None if !wait.is_zero() => std::thread::sleep(wait),
+            None => {}
+        }
+        if woke.is_none() {
+            last(kind).fetch_max(tick, Ordering::Relaxed);
+        }
         S_OK
     };
+    if let Some(i) = woke {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                kind,
+                index = i,
+                "frame event wait: a listed handle ended it"
+            );
+        }
+        return S_OK;
+    }
+    if hr == S_OK
+        && let Some(l) = list.as_ref().filter(|_| flags & ALL_OBJECTS != 0)
+    {
+        let left = limit.saturating_sub(wait).min(ALL_LIMIT);
+        if wait_handles(&l.handles, true, left).is_none() {
+            hr = TIMEOUT;
+        }
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};
