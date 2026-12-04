@@ -75,8 +75,7 @@ pub fn parse_interval_ms(spec: &str) -> Option<f64> {
     spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
-/// The frame rate the title is given for an interval: `1000 / ms` rounded
-/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
+/// The frame rate the title is given for an interval: `1000 / ms` rounded/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
 /// "no limit"). `DARNER_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
@@ -276,6 +275,64 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         }
     }
     results
+}
+
+/// The title's simulation step cap: a float of 1/15 s (0x3D888889) in .rdata,
+/// with 1/1000 s (0x3A83126F) right after it. `+0x2226040` clamps each frame's
+/// timers to it, so below 15 fps game time falls behind the wall clock (at 13
+/// fps the world runs at about 87 %, at 6 fps about 45 %). Raising the cap lets
+/// the step follow the real frame time instead.
+pub const SIM_STEP_CAP: usize = 0x6159ec0;
+const SIM_STEP_CAP_STOCK: u32 = 0x3d88_8889;
+const SIM_STEP_FLOOR_STOCK: u32 = 0x3a83_126f;
+
+/// `DARNER_SIM_STEP_MAX=<seconds>`: raise the title's 1/15 s simulation step cap
+/// so game time keeps up below 15 fps. 0.05 to 1.0 seconds; unset leaves the
+/// stock cap. Bigger steps mean bigger jumps per frame when fps is low.
+pub fn asked_sim_step_max() -> Option<f32> {
+    let spec = std::env::var("DARNER_SIM_STEP_MAX").ok()?;
+    match spec.trim().parse::<f32>() {
+        Ok(seconds) if seconds.is_finite() && (0.05..=1.0).contains(&seconds) => Some(seconds),
+        _ => {
+            eprintln!("Darner: DARNER_SIM_STEP_MAX={spec}: expected seconds from 0.05 to 1 (0.2 keeps 5 fps in real time)");
+            None
+        }
+    }
+}
+
+/// Patches the cap in place, and says what it was. Refuses unless the stock pair
+/// of floats is there, so another image is never patched by guess.
+///
+/// # Safety
+/// The image stays mapped and readable, and no thread of the title runs yet.
+#[cfg(windows)]
+pub unsafe fn patch_sim_step(base: usize, size: usize, cap: f32) -> Result<f32, String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    if SIM_STEP_CAP.checked_add(8).is_none_or(|end| end > size) {
+        return Err("the step cap is outside the image".into());
+    }
+    let at = base + SIM_STEP_CAP;
+    // SAFETY: the caller guarantees the image is mapped and readable.
+    let words = unsafe { std::slice::from_raw_parts(at as *const u32, 2) };
+    if words[0] != SIM_STEP_CAP_STOCK || words[1] != SIM_STEP_FLOOR_STOCK {
+        return Err(format!(
+            "the stock step cap is not there (0x{:08X}, 0x{:08X})",
+            words[0], words[1]
+        ));
+    }
+    let old = f32::from_bits(words[0]);
+    let mut previous = 0;
+    // SAFETY: the cap is inside the image and nothing of the image runs yet.
+    if unsafe { VirtualProtect(at as *const _, 4, PAGE_READWRITE, &mut previous) } == 0 {
+        return Err("Windows would not make the step cap writable".into());
+    }
+    // SAFETY: the page is writable for these four bytes now.
+    unsafe { std::ptr::write_unaligned(at as *mut u32, cap.to_bits()) };
+    let mut restored = 0;
+    // SAFETY: same page, putting the old protection back.
+    let _ = unsafe { VirtualProtect(at as *const _, 4, previous, &mut restored) };
+    Ok(old)
 }
 
 #[cfg(test)]

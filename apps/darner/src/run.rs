@@ -904,11 +904,25 @@ pub fn run(
             }
         }
     }
+    // Between 15 fps and the cap the title's timers step by the real frame
+    // time; below 15 fps the step is clamped and game time falls behind. The
+    // opt-in switch raises the clamp so low frame rates stay in real time.
+    #[cfg(windows)]
+    if execute {
+        use darner_loader::frame_rate::{asked_sim_step_max, patch_sim_step};
+        if let Some(cap) = asked_sim_step_max() {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            match unsafe { patch_sim_step(image.base(), size, cap) } {
+                Ok(old) => println!("simulation step: cap {old:.4} s -> {cap:.4} s (DARNER_SIM_STEP_MAX)"),
+                Err(why) => eprintln!("simulation step: {why}"),
+            }
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
-    }
-    darner_loader::report_crashes();
+    }    darner_loader::report_crashes();
     darner_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // A driver's compiler that faults while making a pipeline: the crash names the pipeline.
     darner_loader::note_at_crash(darner_hle::running_calls_at_crash);
