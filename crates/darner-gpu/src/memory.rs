@@ -1133,8 +1133,140 @@ fn no_wait() -> bool {
 }
 
 fn sizes_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+    sizes_enabled(crate::toggled!("DARNER_BVH_SIZES_WAIT"), crate::pipeline::builder_allowed())
+}
+
+/// The bytes of a structure that is compacted: its header counts its nodes of
+/// 64 bytes without the last one (the dword at +4), and the builder's program
+/// of a structure's size stores one more; an empty structure is 0 bytes, not
+/// a node.
+fn compacted_bytes(nodes: u64, empty: bool) -> u64 {
+    if empty { 0 } else { (nodes + 1) * 64 }
+}
+
+/// How a slot asked for a size stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// Recorded in a list that is not sent (or not landed) yet.
+    Recorded,
+    /// The list's submission landed and the slot still held its old value.
+    Stale,
+}
+
+/// One slot asked for a size.
+struct Asked {
+    at: u64,
+    was: u32,
+    /// The frame of the first ask while the value noted stayed the same.
+    since: u64,
+    /// The list that asked ([`list_key`]).
+    list: usize,
+    state: Slot,
+}
+
+/// What the title's memory held at the slots the builder was asked to store a
+/// size into, until it changed. No GPU needed: the title's memory is read
+/// through a function it is given.
+#[derive(Default)]
+struct SizeSlots {
+    open: Vec<Asked>,
+    /// Slots whose size came (or came the same, which is an answer): the
+    /// value last seen.
+    known: HashMap<u64, u32>,
+    /// Asked, ready when landed, ready later, the same after two frames, the
+    /// same as the slot's last answer (maybe stale), dropped before landing.
+    counts: [u64; 6],
+    /// Calls of [`SizeSlots::landed`], for the log.
+    calls: u64,
+}
+
+const GIVEN_UP: u64 = 2;
+const MOST_SLOTS: usize = 4096;
+
+fn sizes_enabled(toggled: bool, builder: bool) -> bool {
+    toggled && builder
+}
+
+fn list_key(list: &HostList) -> usize {
+    std::ptr::from_ref(list) as usize
+}
+
+impl SizeSlots {
+    fn ask(&mut self, at: u64, was: u32, frame: u64, list: usize) {
+        self.counts[0] += 1;
+        let before = self.open.len();
+        self.open.retain(|s| s.state == Slot::Stale || frame.wrapping_sub(s.since) < GIVEN_UP);
+        self.counts[5] += (before - self.open.len()) as u64;
+        let mut since = frame;
+        if let Some(k) = self.open.iter().position(|s| s.at == at) {
+            let old = self.open.swap_remove(k);
+            if old.was == was {
+                since = old.since;
+            }
+        }
+        if self.open.len() >= MOST_SLOTS {
+            self.open.remove(0);
+        }
+        self.open.push(Asked { at, was, since, list, state: Slot::Recorded });
+    }
+
+    fn landed(&mut self, frame: u64, lists: &[usize], read: impl Fn(u64) -> u32) -> usize {
+        self.calls += 1;
+        let (counts, known) = (&mut self.counts, &mut self.known);
+        self.open.retain_mut(|s| {
+            if s.state == Slot::Recorded && !lists.contains(&s.list) {
+                return true;
+            }
+            let now = read(s.at);
+            if now != s.was {
+                counts[if s.state == Slot::Recorded { 1 } else { 2 }] += 1;
+                known.insert(s.at, now);
+                return false;
+            }
+            if known.get(&s.at) == Some(&now) {
+                counts[4] += 1;
+                return false;
+            }
+            if frame.wrapping_sub(s.since) >= GIVEN_UP {
+                counts[3] += 1;
+                known.insert(s.at, now);
+                return false;
+            }
+            s.state = Slot::Stale;
+            true
+        });
+        if known.len() > MOST_SLOTS {
+            known.clear();
+        }
+        self.open.iter().filter(|s| s.state == Slot::Stale).count()
+    }
+}
+
+static SLOTS: std::sync::LazyLock<Mutex<SizeSlots>> = std::sync::LazyLock::new(Mutex::default);
+
+pub(crate) fn sizes_open() -> bool {
+    sizes_wait() && SLOTS.lock().unwrap_or_else(|e| e.into_inner()).open.iter().any(|s| s.state == Slot::Stale)
+}
+
+pub(crate) fn sizes_landed(lists: &[usize]) -> usize {
+    let frame = crate::frame::current();
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if slots.open.is_empty() {
+        return 0;
+    }
+    let open = slots.landed(frame, lists, |at| {
+        let mut b = [0u8; 4];
+        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 4, false);
+        u32::from_le_bytes(b)
+    });
+    if slots.calls % 300 == 1 {
+        let [asked, ready, late, same, repeat, purged] = slots.counts;
+        tracing::info!(
+            asked, ready, late, same, repeat, purged, open, frame,
+            "sizes asked: ready when landed, ready later, the same after two frames, the same as the last answer, dropped before landing"
+        );
+    }
+    open
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -1161,11 +1293,13 @@ pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
     len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
 }
 
-/// Whether one of `lists` asks for sizes.
-pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
-    let mut lists = lists;
-    let asked = sizes_wait() && lists.any(|l| l.used(SIZES));
-    if asked {
+/// The keys ([`list_key`]) of those of `lists` that ask for sizes.
+pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> Vec<usize> {
+    if !sizes_wait() {
+        return Vec::new();
+    }
+    let asked: Vec<usize> = lists.filter(|l| l.used(SIZES)).map(list_key).collect();
+    if !asked.is_empty() {
         static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() || n.is_multiple_of(100) {
@@ -1198,7 +1332,7 @@ fn packed_len(header: u64) -> Option<u64> {
     let marks = version >> 16;
     // The header counts its nodes of 64 bytes without the last one: the
     // builder's own program of a structure's size stores one more.
-    let len = (nodes + 1) * 64;
+    let len = compacted_bytes(nodes, false);
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
 }
 
@@ -1260,6 +1394,10 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+        let at = written[0];
+        let mut b = [0u8; 4];
+        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 4, false);
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).ask(at, u32::from_le_bytes(b), frame, list_key(list));
     }
     if builds && crate::host::place::by_address_sources() && asks_size(written, constants, threads) {
         size_page(written[0]);

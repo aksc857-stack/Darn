@@ -1655,13 +1655,27 @@ pub(crate) fn log_removal_context() {
     DONE.store(true, Ordering::Release);
 }
 
+/// The DXGI name of a removal reason (`GetDeviceRemovedReason`) and who it blames, whatever the
+/// language of Windows: the values are `winerror.h`'s (`DXGI_ERROR_*`).
+pub(crate) fn removal_reason_name(code: i32) -> &'static str {
+    match code as u32 {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED: the driver or the system took the adapter away (a driver update, a power or bus event, a driver that stopped); a timeout is DEVICE_HUNG",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG: the card did not finish in time (a timeout) on commands that may be ill-formed",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET: the driver reset the card after a command that may be ill-formed",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR: the driver met an error of its own and removed the device",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL: the driver refused a call of ours",
+        _ => "a reason this build does not name",
+    }
+}
+
 fn say_removal_context() {
     tracing::error!("when the host device went: {}", removal_context());
     let Some(host) = host() else { return };
+    host.log_video_memory("when the host device went");
     // SAFETY: plain queries of a removed device.
     let reason = match unsafe { host.device.GetDeviceRemovedReason() } {
         Ok(()) => "none given (the device says it is not removed)".to_owned(),
-        Err(e) => format!("{e}"),
+        Err(e) => format!("{e} [{}]", removal_reason_name(e.code().0)),
     };
     let (faults, crumbs) = dred_kept();
     let data = host.removal_data(&[]);
@@ -1942,7 +1956,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
+            text.push_str(&format!("; device removed: {e} [{}]", removal_reason_name(e.code().0)));
             removed = true;
         }
         match host.log_messages() {
@@ -11396,7 +11410,7 @@ impl Host {
         };
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
-        let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let asked = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -11425,8 +11439,10 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
-        } else if sizes {
+            crate::memory::sizes_landed(&asked);
+        } else if !asked.is_empty() || crate::memory::sizes_open() {
             self.settle(&mut submitted, WHY_READ);
+            crate::memory::sizes_landed(&asked);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
