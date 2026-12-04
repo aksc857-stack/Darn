@@ -2732,6 +2732,47 @@ fn cbv_byte_and_halfword_loads_read_the_addressed_bytes() {
     }
 }
 
+/// Dynamic constant-buffer loads (`cbuffer_dword` -> `dx.op.cbufferLoadLegacy`)
+/// past the 64 KiB (4096-vec4) DXIL limit must clamp the row index and return
+/// zero instead of raising an `Invalid Constant Address LDC` device removal on
+/// NVIDIA Ada GPUs.
+#[test]
+fn cbv_dynamic_oob_load_returns_zero_without_faulting() {
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // CBV at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // offsets SRV at table[1]
+    body.extend(s_load_dwordx4_off(16, 4, 64)); // raw UAV at table[2]
+    // v1 = v0 << 2 (byte offset into offsets SRV and output UAV)
+    body.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0
+    // v2 = offsets[v0] (buffer_load_dword v2, v1, s[12:15], 0 offen)
+    body.extend([0xe030_1000, 0x8003_0201]);
+    // v3 = cbv[v2] (buffer_load_dword v3, v2, s[8:11], 0 offen)
+    body.extend([0xe030_1000, 0x8002_0302]);
+    // out[v0] = v3 (buffer_store_dword v3, v1, s[16:19], 0 offen)
+    body.extend([0xe070_1000, 0x8004_0301]);
+    let mut cbv = [0u32; 64]; // 256-byte CBV
+    cbv[0] = 0x1122_3344;
+    cbv[1] = 0x5566_7788;
+    let offsets = [0u32, 4, 0x1_0000, 0xffff_fff0];
+    let used = vec![
+        table_buffer(ResourceType::Cbv, 0),
+        table_buffer(ResourceType::Srv, 1),
+        table_buffer(ResourceType::Uav, 2),
+    ];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let results = super::waterfall_tests::run(
+        &shader,
+        &[
+            View::Cbv(&cbv),
+            View::Buffer { data: &offsets, stride: super::host::Stride::Raw },
+            View::RawUav(4),
+        ],
+    );
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    for (backend, words) in results {
+        assert_eq!(words, [0x1122_3344, 0x5566_7788, 0, 0], "{backend} CBV OOB readback");
+    }
+}
+
 #[test]
 fn cbv_writes_report_the_instruction_offset() {
     for op in [0x18, 0x32] { // buffer_store_byte and buffer_atomic_add

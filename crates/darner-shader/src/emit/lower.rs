@@ -8158,24 +8158,28 @@ impl<'a> Lower<'a> {
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                    let byte = base.wrapping_add(4 * k);
+                    if (byte >> 4) >= 4096 {
+                        self.s.m.i32(0)
+                    } else {
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
                 }
                 None => {
                     let off = self.s.m.i32(4 * k);
@@ -8307,13 +8311,23 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        // D3D12 constant buffers hold at most 4096 16-byte vectors (64 KiB).
+        // On NVIDIA Ada (RTX 40-series), a dynamic `cbufferLoadLegacy` (`LDC`)
+        // past row 4095 raises an instant hardware warp exception (`Invalid
+        // Constant Address LDC` -> `DXGI_ERROR_DEVICE_REMOVED` 0x887A0005)
+        // instead of returning zero. Clamp the row index and mask out-of-range
+        // reads to 0 so `LDC` never indexes past the 64 KiB DXIL CBV limit.
+        let limit = self.s.m.i32(4096);
+        let zero = self.s.m.i32(0);
+        let in_bounds = self.s.m.cmp(c, pred::IULT, ri, limit);
+        let safe_ri = self.s.m.select(c, in_bounds, ri, zero);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
             Attr::ReadOnly,
             self.s.t.cbuf_ret,
             59,
-            &[h, ri],
+            &[h, safe_ri],
         );
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
@@ -8326,7 +8340,7 @@ impl<'a> Lower<'a> {
             let is = self.s.m.cmp(c, pred::EQ, comp, jc);
             x = self.s.m.select(c, is, e, x);
         }
-        x
+        self.s.m.select(c, in_bounds, x, zero)
     }
 
     /// Read a byte or halfword through aligned dword loads.
