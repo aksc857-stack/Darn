@@ -1789,12 +1789,15 @@ fn check_for_update(off: bool) {
 
 /// Whether this start shows the launcher's window: always, unless the settings file hides it
 /// (`DARNER_MENU_LAUNCHER=0`, its "Show at start" box or F1's LAUNCHER AT START), or the start
-/// is F1's restart or its preload (the player has been through it), or one without anyone to
-/// click (`--preload`). `--launcher` shows it whatever the file says.
+/// is F1's restart or its preload (the player has been through it), or an unattended run
+/// with redirected input. `--launcher` overrides the saved preference and input check.
 #[cfg(windows)]
 fn launcher_due(o: &Play, menu_file: &Path) -> bool {
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     if set("DARNER_MENU_RESTARTED") || set("DARNER_PRELOAD") || set("DARNER_CLEAR_SHADERS") || o.preload {
+        return false;
+    }
+    if !o.launcher && !std::io::stdin().is_terminal() {
         return false;
     }
     let saved = parse_menu(&std::fs::read_to_string(menu_file).unwrap_or_default());
