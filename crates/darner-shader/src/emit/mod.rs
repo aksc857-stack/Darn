@@ -156,6 +156,24 @@ pub use shader::{
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Whether a pixel program's kills go on in whole-quad mode as the console's do, without
+/// their early-outs taken lane by lane ([`crate::ir::without_kill_outs`]: helper lanes stay
+/// for the derivatives; fixes lines along triangle edges on windshields); on unless
+/// `DARNER_KILL_QUADS=0`. Part of the translation: the shader cache keys on it.
+pub fn kill_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_KILL_QUADS").is_none_or(|v| v != "0"))
+}
+
+/// A program in the form it is translated in: a pixel program without its kills'
+/// early-outs ([`kill_quads`]), any other as it is.
+pub fn pixel_form(p: ir::Program, stage: HwStage) -> ir::Program {
+    if stage == HwStage::Ps && kill_quads() {
+        ir::without_kill_outs(&p).unwrap_or(p)
+    } else {
+        p
+    }
+}
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -809,7 +827,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     postfx::apply(&mut native);
-    let p = crate::spill::build(&native)?;
+    let p = pixel_form(crate::spill::build(&native)?, native.stage);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);

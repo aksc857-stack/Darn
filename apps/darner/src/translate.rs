@@ -851,7 +851,7 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
-        match darner_shader::spill::build(&p) {
+        match darner_shader::spill::build(&p).map(|q| darner_shader::emit::pixel_form(q, p.stage)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
