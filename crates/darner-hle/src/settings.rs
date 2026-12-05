@@ -463,7 +463,21 @@ pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.written().map(size_of)
+    o.written().map(size_of).map(|(w, h)| fit_console(w, h))
+}
+
+/// A size the console can hold: Series S tops out at 1920x1080 (its menu
+/// offers no more), and a larger one written in the file, say a Series X
+/// 2560x1440 left from before, runs the title out of its memory at start.
+/// Scaled down to fit, the shape kept, even sides.
+fn fit_console(w: u32, h: u32) -> (u32, u32) {
+    const MAX: (u32, u32) = (1920, 1080);
+    if crate::console::current() != crate::console::Console::SeriesS || (w <= MAX.0 && h <= MAX.1) {
+        return (w, h);
+    }
+    let k = (f64::from(MAX.0) / f64::from(w)).min(f64::from(MAX.1) / f64::from(h));
+    let even = |v: u32| ((f64::from(v) * k) as u32) & !1;
+    (even(w), even(h))
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -639,6 +653,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::Field { at, kind } => write(block, at, kind, v),
             Target::OutputSize { width_at, height_at } => {
                 let (w, h) = size_of(v);
+                let (w, h) = fit_console(w, h);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
             }
