@@ -3694,6 +3694,54 @@ fn find_triangle_hit_info(
     })
 }
 
+/// A comparison of a constant with the node pointer's type bits
+/// (`v_and_b32 kind, 6|7, node`), as it holds for a non-opaque candidate:
+/// the node is a triangle (types 0 to 3), so every one of their values is
+/// tried and the answer is known when they all agree. `None` for any other
+/// comparison, or when the triangle types disagree.
+///
+/// The 32-bit walk tells box nodes from triangles with `v_cmp_eq_u32 vcc,
+/// 4, node & 6` before the node test and runs the triangle path (and the
+/// callback in it) under `!vcc`; taking that bit for an active-lane guard
+/// (true) made the callback's guard, and so its commit, always false: no
+/// non-opaque candidate was committed (the distant shadows of
+/// `CS_RTDistantShadowTrace32_Tiled` and its variants lost every alpha-tested
+/// caster).
+fn node_kind_compare(
+    ir: &IrIndex<'_>,
+    name: &str,
+    c0: Option<u32>,
+    c1: Option<u32>,
+    s0: Option<Value>,
+    s1: Option<Value>,
+) -> Option<bool> {
+    let cmp: fn(u32, u32) -> bool = match name {
+        "v_cmp_eq_u32" => |a, b| a == b,
+        "v_cmp_ne_u32" => |a, b| a != b,
+        "v_cmp_lt_u32" => |a, b| a < b,
+        "v_cmp_le_u32" => |a, b| a <= b,
+        "v_cmp_gt_u32" => |a, b| a > b,
+        "v_cmp_ge_u32" => |a, b| a >= b,
+        _ => return None,
+    };
+    let type_mask = |v: Value| -> Option<u32> {
+        let &site = ir.def_inst.get(&ir.strip_mov(v))?;
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return None };
+        if inst.name() != "v_and_b32" || val.src.len() < 2 {
+            return None;
+        }
+        [const_u32(&val.src[0]), const_u32(&val.src[1])].into_iter().flatten().find(|m| matches!(m, 6 | 7))
+    };
+    let kinds = |m: u32| (0u32..4).map(move |k| k & m);
+    let answers: Vec<bool> = match (c0, s1.and_then(type_mask), s0.and_then(type_mask), c1) {
+        (Some(c), Some(m), _, _) => kinds(m).map(|k| cmp(c, k)).collect(),
+        (_, _, Some(m), Some(c)) => kinds(m).map(|k| cmp(k, c)).collect(),
+        _ => return None,
+    };
+    answers.iter().all(|&a| a == answers[0]).then_some(answers[0])
+}
+
 /// Evaluates the known truth value of a pre-callback comparison in the
 /// triangle-hit setup block when execution enters a non-opaque candidate callback.
 fn eval_pre_callback_lane_bit(
@@ -3717,6 +3765,9 @@ fn eval_pre_callback_lane_bit(
     let is_tmax_val = |x: Value| {
         tmax_phi.is_some() && ir.trace_to_header_phi(x, header, loop_blocks) == tmax_phi
     };
+    if let Some(known) = node_kind_compare(ir, name, c0, c1, s0, s1) {
+        return PreboundLane::Const(known);
+    }
     match name {
         // Front-face comparison `0 < inv_d` computed before non-opaque branch!
         "v_cmp_lt_f32" if c0 == Some(0) && s1 == Some(inv_d) => PreboundLane::CandFrontFace,

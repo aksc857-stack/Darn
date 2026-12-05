@@ -382,3 +382,33 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
         v.validate(&mut hs.dxil).expect("the lifted program validates");
     }
 }
+
+/// `cargo test -p darner-shader --features host rayquery_tests -- --ignored`
+/// with `DARNER_HWRT_DISTANT_SHADOW` the path of a local copy of the title's
+/// compute program `a1b20bc47e3c9597` (`CS_RTDistantShadowTrace32_Tiled`,
+/// never in the repository). Its four 32-bit walks tell box nodes from
+/// triangles by `node & 6 == 4` and run their alpha test of a non-opaque
+/// candidate under the opposite; that bit was taken for true, so the test's
+/// commit was always false and no alpha-tested caster had a distant shadow.
+/// Every walk is lifted and the program commits non-opaque candidates.
+#[test]
+#[ignore = "reads a local program of the title (DARNER_HWRT_DISTANT_SHADOW)"]
+fn the_distant_shadows_commit_their_alpha_tested_candidates() {
+    let Some(path) = std::env::var_os("DARNER_HWRT_DISTANT_SHADOW") else {
+        eprintln!("DARNER_HWRT_DISTANT_SHADOW not set: skipped");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("the program");
+    let _g = HwRt::on(true);
+    let mut hs = super::translate(&bytes).expect("translated");
+    assert_eq!((hs.ray_queries.lifted, hs.ray_queries.found), ([0, 4], [0, 4]));
+    let Some(text) = super::tests::dump_dxil(&hs.dxil) else {
+        eprintln!("no DXC disassembler: commits not counted");
+        return;
+    };
+    let commits = text.lines().filter(|l| l.contains("call void @dx.op.rayQuery_CommitNonOpaqueTriangleHit(")).count();
+    assert!(commits >= 4, "a commit for each walk's alpha test, {commits} found");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut hs.dxil).expect("the lifted program validates");
+    }
+}
