@@ -496,6 +496,25 @@ fn set_evicted(at: usize, evicted: bool) {
     EVICTED_N.store(set.len(), Relaxed);
 }
 
+/// Title texture `at` has been released (`Drop for Resource`): the records
+/// that name it go with it. [`evicted_tiny`] answers the texture pass by
+/// address alone, and every `Resource` is one size class, so the title's next
+/// texture very often gets the address of the one just released. A record
+/// left here would have the pass make that new texture's copy past the room
+/// it was refused: an evicted texture's copy is its tiny one, whatever the
+/// room, but the new texture is not evicted (`Hosted::small` is 0), so the
+/// copy made would be a whole one.
+///
+/// (Three lookups on maps that are almost always empty: releases are on the
+/// title thread, not in the pass.)
+pub(super) fn released(at: usize) {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.evicted.remove(&at);
+    st.coming.remove(&at);
+    st.back.remove(&at);
+    set_evicted(at, false);
+}
+
 /// Starts the thread, once, when on. Cheap otherwise.
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -2070,5 +2089,49 @@ mod tests {
         let frame = (1u64 << 31) + 5;
         let stamp = ((frame - 10) as u32).wrapping_add(1) & 0x7fff_ffff;
         assert_eq!(tabled_frame(stamp, frame), Some(frame - 10));
+    }
+
+    /// A released texture's records go with it. [`evicted_tiny`] answers the
+    /// texture pass by address alone, and the title's next texture very often
+    /// gets the address of the one just released (every `Resource` is one size
+    /// class), so a record left here answers for that new texture: the pass
+    /// makes its copy past the room it was refused, and its counts go on
+    /// naming a texture that is gone.
+    #[test]
+    fn a_released_texture_leaves_no_record_behind() {
+        use super::super::tests::texture;
+        // A texture placed in title memory: with no device and `lazy`, no host
+        // copy is made, so this is the bookkeeping alone.
+        let mut r = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_at_address(
+                std::ptr::null(),
+                0x40_0000,
+                &texture(256, 256, 41, 1),
+                0,
+                std::ptr::null(),
+                &super::super::PAGEABLE_IIDS[0],
+                &mut r,
+            ),
+            crate::object::S_OK
+        );
+        let at = std::ptr::from_ref(crate::resource::resource(r)) as usize;
+        // The records a texture can leave: as an eviction, as coming back,
+        // and as one back from eviction.
+        {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.evicted.insert(at, Evicted { base: 5, old: 0, tiny: 0, tiny_frame: 0, frame: 1, watch: Vec::new() });
+            st.coming.insert(at, Coming::default());
+            st.back.insert(at, 1);
+        }
+        set_evicted(at, true);
+        assert!(evicted_tiny(r));
+        // Releasing it: the records go with it.
+        assert_eq!(crate::resource::resource_release(r), 0);
+        assert!(!evicted_tiny(r), "the released texture's eviction record stayed");
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!st.evicted.contains_key(&at), "still evicted");
+        assert!(!st.coming.contains_key(&at), "still coming back");
+        assert!(!st.back.contains_key(&at), "still back");
     }
 }

@@ -7624,6 +7624,9 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::readwatch::released(address);
             textures().remove(&address);
+            // ...and out of texture residency's records, before this address
+            // can be the next texture's (`texres::released`).
+            texres::released(address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
