@@ -1516,6 +1516,9 @@ const FLAG_MAPPED: u8 = 1 << 1;
 /// ([`TextureQueue::changed_soon`]): taken with the slots looked at before,
 /// the first of a pass.
 const FLAG_SOON: u8 = 1 << 2;
+/// The held map contains this slot's current write. A new write starts clear,
+/// even when the map still contains a hold of its previous write.
+const FLAG_HELD: u8 = 1 << 3;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
 
@@ -1536,7 +1539,7 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`] and [`FLAG_SOON`].
+    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`], [`FLAG_SOON`] and [`FLAG_HELD`].
     flags: u8,
 }
 
@@ -2227,9 +2230,6 @@ impl TextureQueue {
             return buckets.collect_due_and_census::<WAKE_HELD>(frame, &self.checked, &self.held, due, bench, sampled_wake);
         }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0];
-        // Held slots taken early for having been sampled lately: due, so
-        // not in c[8].
-        let mut woken = 0;
         for e in &self.entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
             let again = e.flags & FLAG_CHECKED != 0;
@@ -2240,8 +2240,8 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            let wake = WAKE_HELD && e.due > frame
-                && self.held.get(&e.index) == Some(&e.write) && sampled_wake(e.index);
+            let held = e.due > frame && e.flags & FLAG_HELD != 0;
+            let wake = WAKE_HELD && held && sampled_wake(e.index);
             if e.due <= frame || wake {
                 c[1] += 1;
                 if !again {
@@ -2249,7 +2249,6 @@ impl TextureQueue {
                 }
                 if bench {
                     count_late(&mut c, e);
-                    woken += u64::from(wake);
                 }
                 if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
                     // (Only these can wait for a look again: `recheck`
@@ -2270,10 +2269,9 @@ impl TextureQueue {
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
+            } else if bench && held {
+                c[8] += 1;
             }
-        }
-        if bench {
-            c[8] = self.held_now(frame).saturating_sub(woken);
         }
         c
     }
@@ -2590,7 +2588,10 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if self.update_same(index, write, |e| e.due = e.due.max(due)) {
+        if self.update_same(index, write, |e| {
+            e.due = e.due.max(due);
+            e.flags |= FLAG_HELD;
+        }) {
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -2606,7 +2607,10 @@ impl TextureQueue {
         self.marks.set_held(false);
         let mut back = 0;
         for (index, write) in held {
-            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
+            if self.update_same(index, write, |e| {
+                e.due = e.due.min(frame);
+                e.flags &= !FLAG_HELD;
+            }) {
                 back += 1;
             }
         }
@@ -11820,6 +11824,7 @@ void main() {
             for (pos, e) in q.entries.iter().enumerate() {
                 assert_eq!(q.by_slot.get(&e.index), Some(&(pos as u32)));
                 assert_eq!(q.marks.get(e.index), Some(e.write));
+                assert_eq!(e.flags & FLAG_HELD != 0, q.held.get(&e.index) == Some(&e.write));
                 if e.flags & FLAG_CHECKED != 0 {
                     checked_count += 1;
                     let c = q.checked.get(&e.index).expect("FLAG_CHECKED must be in checked map");
@@ -12125,6 +12130,7 @@ void main() {
                     assert_eq!(e.due, due_frame);
                     assert_eq!(b.by_slot.get(&e.index), Some(&(due_frame, pos as u32)));
                     assert_eq!(q.marks.get(e.index), Some(e.write));
+                    assert_eq!(e.flags & FLAG_HELD != 0, q.held.get(&e.index) == Some(&e.write));
                     if let Some(k) = entry_census_kind(e) {
                         counts[k] += 1;
                     }
@@ -12339,6 +12345,47 @@ void main() {
                     assert_eq!(disabled.checked, unmarked.checked);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn released_holds_stay_clear_when_the_same_write_is_deferred_again() {
+        for indexed in [false, true] {
+            let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(4)), indexed);
+            q.written(1, 1, 1, false);
+            let write = q.entry(1).unwrap().write;
+            q.hold(1, write, 5);
+            q.partly(1, write, 5, 4096);
+            assert_eq!(q.entry(1).unwrap().flags, FLAG_HELD | FLAG_MAPPED);
+            q.recheck(1, write, 5, (0x1000, 4096), 7, 0, 1);
+            assert_eq!(q.entry(1).unwrap().flags, FLAG_HELD | FLAG_CHECKED);
+
+            // Rewriting slot 2 leaves a stale hold for room() to discard.
+            q.written(2, 1, 1, false);
+            q.hold(2, q.entry(2).unwrap().write, 20);
+            q.written(2, 2, 20, false);
+            assert_eq!(q.entry(2).unwrap().flags & FLAG_HELD, 0);
+
+            for (frame, sampled, expected_due, expected_held) in [
+                (4, false, 0, 1), (4, true, 1, 0), (5, false, 1, 0),
+            ] {
+                let mut due = Due::default();
+                let c = q.collect_due_and_census_with(frame, &mut due, true, |_| sampled);
+                assert_eq!((c[1], c[8]), (expected_due, expected_held));
+                assert_eq!(due.checked.len(), expected_due as usize);
+                assert_eq!(due.again.len(), expected_due as usize);
+                assert!(due.again.iter().all(|&(slot, w, _)| (slot, w) == (1, write)));
+                assert!(due.fresh.is_empty());
+            }
+
+            // Even a hold already due must be cleared before the next deferral.
+            assert_eq!(q.room(10), 1);
+            assert!(q.held.is_empty());
+            q.later(1, write, 10, 4);
+            let mut due = Due::default();
+            let c = q.collect_due_and_census_with(10, &mut due, true, |_| true);
+            assert_eq!((c[1], c[8]), (0, 0));
+            assert!(due.again.is_empty());
         }
     }
 
