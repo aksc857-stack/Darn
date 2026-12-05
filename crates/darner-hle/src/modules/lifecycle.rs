@@ -974,8 +974,11 @@ extern "system" fn window_proc(
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(hwnd);
         }
-        wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN => {
+        wm::WM_ENTERSIZEMOVE => {
             MOUSE_DRAGGING.store(true, Ordering::Relaxed);
+            capture_mouse(hwnd, false);
+        }
+        wm::WM_NCLBUTTONDOWN => {
             capture_mouse(hwnd, false);
         }
         wm::WM_EXITSIZEMOVE => {
