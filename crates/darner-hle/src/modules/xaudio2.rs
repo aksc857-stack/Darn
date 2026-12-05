@@ -540,6 +540,83 @@ mod tests {
         }
     }
 
+    /// A packet of `frames` silent mono frames, with `skip` packets of the
+    /// other streams to follow before this stream's next one: a fixed
+    /// one-512-sample-subframe layout with no transmitted coefficients, as
+    /// the audio module's silent stream builds.
+    fn silent_packet(frames: u32, skip: u8) -> [u8; xma::PACKET_BYTES] {
+        let mut packet = [0u8; xma::PACKET_BYTES];
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                packet[p / 8] = (packet[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        // The header: the frames that begin here, no bits of the previous
+        // one, and the packets of the other streams.
+        put(0, frames << 26 | u32::from(skip), 32);
+        for frame in 0..frames as usize {
+            let at = 32 + frame * 31;
+            put(at, 31, 15); // length in bits, this field included
+            put(at + 15, 0b10, 2); // fixed layout, one 512-sample subframe
+            put(at + 17, 0, 8 + 1); // no gain, no trim: silence
+        }
+        packet
+    }
+
+    /// A mono decoder carrying `overlap` (a previous frame's windowed tail)
+    /// into its next frame. Silence decodes to zeros, so the two streams are
+    /// told apart in the interleaved output by what they carry, not by the
+    /// frames themselves.
+    fn mono_carrying(overlap: i16) -> xma::Decoder {
+        let mut decoder = xma::Decoder::new(1, 48_000);
+        let carry = xma::Carry {
+            block_len: [xma::FRAME_SAMPLES as u16, 0],
+            samples: vec![overlap; xma::FRAME_SAMPLES / 2],
+        };
+        assert!(decoder.resume(&carry), "a carried overlap the length of a frame is taken");
+        decoder
+    }
+
+    /// A two-channel XMA2 format as two 1-channel streams (`streams(2, 2)`):
+    /// stream 0's packet first, with three frames, then stream 1's, with two.
+    /// Each stream is decoded from its own packet, past that packet's 32-bit
+    /// header, and the result is interleaved in stream order for as many
+    /// frames as the shortest stream has.
+    #[test]
+    fn multi_stream_packets_decode_and_interleave_in_stream_order() {
+        let mut data = Vec::with_capacity(2 * xma::PACKET_BYTES);
+        // The frame counts differ so a decode that starts every stream at
+        // packet 0, or that reads a frame at the packet header, comes out at
+        // another length than the one below.
+        data.extend_from_slice(&silent_packet(3, 1));
+        data.extend_from_slice(&silent_packet(2, 1));
+        let mut voice = Xma {
+            decoders: vec![(mono_carrying(1000), 1), (mono_carrying(-1000), 1)],
+            channels: 2,
+            kept: VecDeque::new(),
+        };
+        let pcm = decode(&mut voice, &data);
+        // Two frames of 512 samples in two channels: stream 1's packet holds
+        // only two frames, so stream 0's third is not played.
+        assert_eq!(pcm.len(), 2 * xma::FRAME_SAMPLES * 2);
+        // Stream 0's sample is the even one and stream 1's the odd one. The
+        // window is positive, so each stream's carried overlap keeps its
+        // sign; only the frame that carries one has any signal.
+        for i in 0..xma::FRAME_SAMPLES {
+            let (first, second) = (pcm[2 * i], pcm[2 * i + 1]);
+            assert!(first > 0 && second < 0, "sample {i}: {first}, {second}");
+            assert_eq!(first, -second, "sample {i}: {first}, {second}");
+        }
+        assert!(
+            pcm[2 * xma::FRAME_SAMPLES..].iter().all(|&s| s == 0),
+            "the frame after the carried one is silent"
+        );
+        // A buffer in which no frame begins decodes to nothing, which is what
+        // the caller's moment of silence at submission relies on.
+        assert!(decode(&mut voice, &[0; 2 * xma::PACKET_BYTES]).is_empty());
+    }
+
     fn buffer(play: (u32, u32), looped: (u32, u32, u32)) -> Buffer {
         Buffer {
             flags: 0x40,
