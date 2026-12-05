@@ -1708,3 +1708,86 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     };
     Ok((folded, Folded { console_vgprs: n, host_threads: host }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wave64 compute program of `threads` threads and `vgprs` VGPRs whose body is
+    /// `body`, then `s_endpgm`.
+    fn native(body: &[u32], threads: [u32; 3], vgprs: u16) -> NativeProgram {
+        let words: Vec<u32> = body.iter().copied().chain([0xBF81_0000]).collect();
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn code_of(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn word(code: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes(code[4 * i..4 * i + 4].try_into().expect("4 bytes"))
+    }
+
+    /// The table a folded program's code ends with is read back by [`vgpr_bases`]: the
+    /// prologue's copies of the thread ids are the moves that need bases, and `ir::build`
+    /// matches them to instructions by their byte offset.
+    #[test]
+    fn a_folded_programs_vgpr_bases_are_read_back_from_its_code() {
+        let (folded, _) = fold(&native(&[], [64, 1, 1], 16)).expect("fold");
+        let bases = vgpr_bases(&folded.code);
+        // The prologue: the flat ids of both console halves into the spare v32/v33, past
+        // the twins, then each half's thread id x from them (the twins' base is 16).
+        let tb = 2 * 16;
+        let want = [
+            (0, (tb, 0)),   // v_mov_b32 v33, v0: the flat id
+            (4, (tb, tb)),  // v_lshrrev_b32 v32, 5, v33
+            (12, (tb, tb)), // v_and_b32 v33, 31, v33
+            (20, (tb, tb)), // v_lshl_or_b32 v32, v32, 6, v33
+            (28, (tb, tb)), // v_or_b32 v33, 32, v32
+            (36, (0, tb)),  // v_mov_b32 v0, v32: the low half's id x
+            (40, (16, tb)), // v_mov_b32 v16, v33: the high half's id x
+        ];
+        assert_eq!(bases, want);
+        // the table is the code's last words: the count, then the magic
+        let n = folded.code.len() / 4;
+        assert_eq!(word(&folded.code, n - 2), want.len() as u32);
+        assert_eq!(word(&folded.code, n - 1), BASES_MAGIC);
+        // every offset is that of an instruction, in the order `ir::build`'s
+        // `binary_search_by_key` needs
+        let list = crate::gfx10::decode(&folded.code).expect("decode");
+        for &(offset, _) in &want {
+            assert!(list.iter().any(|i| i.offset == offset), "no instruction at byte {offset}");
+        }
+        assert!(bases.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    /// [`vgpr_bases`] gives no bases for code that does not end with a whole table, rather
+    /// than a guess: a program that was never folded, code shorter than the count and the
+    /// magic, and a count whose pairs would begin before the code does. `ir::build` reads
+    /// an empty table as "no bases", which is right for code the fold did not write.
+    #[test]
+    fn code_that_does_not_end_with_a_table_has_no_vgpr_bases() {
+        // the table of a folded program on its own: (offset, dst | src << 16), count, magic
+        assert_eq!(vgpr_bases(&code_of(&[8, 0x0002_0001, 1, BASES_MAGIC])), [(8, (1, 2))]);
+        // a console program's code: the last word is not the magic
+        assert!(vgpr_bases(&code_of(&[0xBF81_0000])).is_empty());
+        assert!(vgpr_bases(&code_of(&[8, 0x0002_0001, 1, 0])).is_empty());
+        // shorter than the count and the magic
+        assert!(vgpr_bases(&code_of(&[])).is_empty());
+        assert!(vgpr_bases(&code_of(&[BASES_MAGIC])).is_empty());
+        // a count whose pairs would begin before the start of the code
+        assert!(vgpr_bases(&code_of(&[8, 0x0002_0001, 2, BASES_MAGIC])).is_empty());
+        // a trailing partial dword: the last whole word before it is not the magic
+        let mut odd = code_of(&[BASES_MAGIC, 0x0002_0001]);
+        odd.push(0);
+        assert!(vgpr_bases(&odd).is_empty());
+    }
+}
