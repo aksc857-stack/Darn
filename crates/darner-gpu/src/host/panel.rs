@@ -307,7 +307,7 @@ enum Kind {
 /// The stats panel's width at 100%, and the most rows it shows (every part on): rows of a
 /// name and a number, rows of smaller text, and lines between parts.
 const STATS_WIDTH: u32 = 264;
-const STATS_MOST: (u32, u32, u32) = (21, 7, 7);
+const STATS_MOST: (u32, u32, u32) = (22, 7, 7);
 /// The most bars under the graphs ([`below`]).
 const BARS: u32 = 2;
 
@@ -524,6 +524,37 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> StatRow {
     StatRow::Metric { label, value, color, bold: true, small: false }
 }
 
+/// The NVIDIA Reflex row: off, or on/boost (with the latest PCL sim-to-GPU latency when available).
+fn reflex_row(reading: crate::streamline::ReflexReading) -> StatRow {
+    use crate::streamline::{ReflexMode, ReflexReading};
+    match reading {
+        ReflexReading::Off => StatRow::Metric {
+            label: tr("panel.metric.reflex").to_owned(),
+            value: tr("panel.reflex.off").to_owned(),
+            color: theme::MUTED,
+            bold: false,
+            small: false,
+        },
+        ReflexReading::Active { mode, latency_us } => {
+            let mode_text = match mode {
+                ReflexMode::Boost => tr("panel.reflex.boost"),
+                ReflexMode::On | ReflexMode::Off => tr("panel.reflex.on"),
+            };
+            let value = match latency_us {
+                Some(us) => tr_format("panel.reflex.latency", &[&mode_text, &format_args!("{:.1}", us as f64 / 1e3)]),
+                None => mode_text.to_owned(),
+            };
+            StatRow::Metric {
+                label: tr("panel.metric.reflex").to_owned(),
+                value,
+                color: theme::MINT,
+                bold: true,
+                small: false,
+            }
+        }
+    }
+}
+
 fn dlss_mode(mode: &str) -> &str {
     let key = match mode {
         "off" => "panel.dlss.mode.off",
@@ -601,6 +632,7 @@ struct Numbers {
     output: [u32; 2],
     upscaler: StatRow,
     framegen: StatRow,
+    reflex: StatRow,
     /// The display's peak in nits while the swap chain shows an HDR colour
     /// space (`HDR` and the nits after the output size).
     hdr: Option<u32>,
@@ -641,6 +673,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         group.push(metric("panel.metric.output", output, theme::TEXT));
         group.push(n.upscaler.clone());
         group.push(n.framegen.clone());
+        group.push(n.reflex.clone());
         let (rays, on) = n.rays;
         group.push(StatRow::Metric { label: tr("panel.metric.ray_tracing").to_owned(), value: tr(rays).to_owned(), color: if on { theme::PINK } else { theme::MUTED }, bold: on, small: false });
         groups.push(group);
@@ -760,6 +793,7 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
             _ => upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         },
         framegen: generated(1e3 / ms.max(0.001), crate::streamline::framegen_reading()),
+        reflex: reflex_row(crate::streamline::reflex_reading()),
         hdr: crate::host::hdr_display_info().filter(|_| super::hdr_active()).map(|[_, max, _]| max.round() as u32),
         rays,
         specs: if parts.specs { super::specs::lines(host, COLUMNS as usize) } else { Vec::new() },
@@ -1585,6 +1619,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full: on a
@@ -1668,6 +1705,10 @@ fn advice(s: &Sample) -> Vec<String> {
             help,
         );
     }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(tr_format("advisor.note.ram_below_xmp", &[&running, &made_for]), "advisor.help.enable_xmp");
+    }
     if s.windows_budget > 0.0 && s.vram >= s.windows_budget * 0.97 {
         add(
             tr_format(
@@ -1718,6 +1759,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1787,6 +1830,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1921,6 +1965,30 @@ mod tests {
         rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr(Some("3.1.6".to_owned()))), generated(27.5, FsrOffHdr)]);
     }
 
+    /// The NVIDIA Reflex row tells whether Reflex is off, on, or boost (with latency) and fits.
+    #[test]
+    fn reflex_status_is_told() {
+        use crate::streamline::{ReflexMode, ReflexReading};
+        assert_eq!(label_and_value(&reflex_row(ReflexReading::Off)), ("REFLEX", "OFF"));
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None })),
+            ("REFLEX", "ON")
+        );
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: Some(12_400) })),
+            ("REFLEX", "ON  12.4 MS")
+        );
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(18_700) })),
+            ("REFLEX", "ON + BOOST  18.7 MS")
+        );
+        rows_fit(&[
+            reflex_row(ReflexReading::Off),
+            reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None }),
+            reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(999_900) }),
+        ]);
+    }
+
     /// The upscaling row names DLSS's mode and preset, and fits the box.
     #[test]
     fn the_upscaler_is_told() {
@@ -1996,6 +2064,7 @@ mod tests {
             output: [7680, 4320],
             upscaler: upscaler(Some(("ultra performance", Some('M')))),
             framegen: generated(999.9, crate::streamline::FramegenReading::Dlss(Some(6))),
+            reflex: reflex_row(crate::streamline::ReflexReading::Active { mode: crate::streamline::ReflexMode::Boost, latency_us: Some(99_900) }),
             hdr: Some(400),
             rays: ("panel.ray_tracing.hardware", true),
             specs: vec!["W".repeat(COLUMNS as usize + 5); 4],
@@ -2024,7 +2093,7 @@ mod tests {
         assert!(labels(NONE).is_empty());
         assert_eq!(labels(Parts { fps: true, ..NONE }), ["FPS", "FRAME", "LONGEST"]);
         assert_eq!(labels(Parts { game: true, ..NONE }), ["CONSOLE", "BUILD"]);
-        assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "RAY TRACING"]);
+        assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "REFLEX", "RAY TRACING"]);
         assert_eq!(labels(Parts { gpu: true, ..NONE }), ["GPU BUSY", "WAITS FOR GPU", "DRAWS", "DROPPED"]);
         assert_eq!(labels(Parts { memory: true, ..NONE }), ["GAME RAM", "VRAM", "SHARED"]);
         // The VRAM bar is under the graphs, with them, and not without the card ledger.
@@ -2139,7 +2208,11 @@ mod tests {
             assert_eq!(long.pixel(mark + 3, y), theme::CYAN, "past the mark at {pct}%");
             let (cut, _) = draw(&bar(part(99_000)));
             let top = y + 1 - m.graph;
-            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| cut.pixel(x, y) == theme::CORAL)), "no warning at {pct}%");
+            // Under Wine the name is drawn in a face standing in for Consolas
+            // ([`super::font`]), whose small bold letters may cover no pixel
+            // fully: there a pixel close to the warning colour is enough.
+            let warned = |(r, g, b): Rgb| (r, g, b) == theme::CORAL || (crate::resource::on_wine() && r >= 0xE0 && g < 0x80 && b < 0xA0);
+            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| warned(cut.pixel(x, y)))), "no warning at {pct}%");
         }
     }
 
@@ -2372,6 +2445,11 @@ mod tests {
         assert!(copying[1].starts_with("LIMIT: YOUR CPU"), "{copying:?}");
         let waited = advice(&Sample { gpu_ms: 30.0, wait_ms: 15.0, ..base });
         assert!(waited[1].starts_with("LIMIT: YOUR GPU"), "{waited:?}");
+        let slow = advice(&Sample { gpu_ms: 20.0, ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: WINDOWS VRAM BUDGET"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
@@ -2479,6 +2557,7 @@ mod tests {
             output: [2560, 1440],
             upscaler: upscaler(Some(("quality", Some('K')))),
             framegen: generated(27.5, crate::streamline::FramegenReading::Dlss(Some(2))),
+            reflex: reflex_row(crate::streamline::ReflexReading::Active { mode: crate::streamline::ReflexMode::On, latency_us: Some(14_200) }),
             hdr: None,
             rays: ("panel.ray_tracing.off", false),
             specs: ["CPU AMD RYZEN 7 7800X3D 8-CORE", "CPU 4.85 GHZ  16 THREADS", "RAM 32 GB  6000 MT/S  2 STICKS", "GPU GEFORCE RTX 5070  12 GB"].map(str::to_owned).to_vec(),

@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -1059,6 +1059,10 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
 /// The card's use (DXGI's figure) over which no texture block is made on it
 /// with [`park_on`] ([`park_target_of`]; `DARNER_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
+    park_card_target_with_buffers(0)
+}
+
+fn park_card_target_with_buffers(buffer_room: u64) -> u64 {
     static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
     let &(limit, given, percent) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
@@ -1080,11 +1084,20 @@ pub(crate) fn park_card_target() -> u64 {
     let less = if PARK_LESS_SETTLED.load(Ordering::Relaxed) { 0 } else { PARK_LESS.load(Ordering::Relaxed) };
     let budget = CARD_BUDGET.load(Ordering::Relaxed);
     let target = park_target_with(budget, limit, given, percent);
-    if given.is_some() {
-        return park_target_less_kept(target, less);
-    }
     let budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
-    park_target_less_on(budget, target, less)
+    park_target_after_reserves(budget, target, less, buffer_room, given.is_some())
+}
+
+fn park_target_after_reserves(budget: u64, target: u64, loading_room: u64, buffer_room: u64, explicit: bool) -> u64 {
+    let loading_target = if explicit {
+        park_target_less_kept(target, loading_room)
+    } else {
+        park_target_less_on(budget, target, loading_room)
+    };
+    // The loading reserve already includes the copies of title buffers.
+    // Enforce both limits against the original target so they share that
+    // room. Once the loading reserve settles, the buffer limit still holds.
+    loading_target.min(park_target_less_kept(target, buffer_room))
 }
 
 /// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about 14.6 to 15.2
@@ -1227,13 +1240,9 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
         PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
         PC_SHARED[1].store(shared_used, Ordering::Relaxed);
     }
-    // Less the room kept for card copies of title buffers not made yet, as the queue's own
-    // rule counts it (`resource::queue_use`): the park counted none, so textures filled the
-    // card to the line and every copy made after that was turned down. With the line at 80 %
-    // (frame generation on) 798 MB of copies had their second side in the PC's memory, the
-    // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
-    // f-base and f-room80, 2026-12-01).
-    let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    // Also protect future buffer copies, which became much slower when
+    // they were refused and stayed in PC memory (f-base and f-room80).
+    let target = park_card_target_with_buffers(crate::shadow::card_room_kept());
     CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
@@ -2086,9 +2095,34 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
-/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `DARNER_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `DARNER_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed.
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// What a value of `DARNER_POOL_SMALL` asks for, in the environment and in
+/// the `DARNER_HOT_AB` file alike: `0` off, `auto` (or nothing) by the card,
+/// anything else on.
+fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
+    match set.trim() {
+        "0" => false,
+        "" | "auto" => discrete_nvidia,
+        _ => true,
+    }
+}
+
+/// Whether small textures are placed at multiples of 4 KiB in their block,
+/// where the host allows it: the most detailed level is 64 KiB or less, the
+/// texture with its other levels may be larger. `DARNER_POOL_SMALL=auto` (the
+/// default): with a discrete NVIDIA card, about 2.4 GB less on the card at the
+/// bench and twice as many textures kept while driving; other cards keep 64 KiB
+/// multiples until tested. `1`: on any card; `0`: at multiples of 64 KiB, as
+/// every other texture.
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -2111,14 +2145,26 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 fn small_placement() -> bool {
     // `DARNER_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("DARNER_POOL_SMALL") {
-        return v != "0";
+        return small_wanted(&v, NVIDIA_CARD.load(Ordering::Relaxed));
     }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("DARNER_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("DARNER_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = small_wanted(set, NVIDIA_CARD.load(Ordering::Relaxed));
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (DARNER_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -3170,6 +3216,25 @@ mod tests {
             );
             let checked = std::env::var_os("DARNER_ACCEPTANCE").is_some_and(|v| v == "1");
             assert!(!checked || cfg!(debug_assertions) || ratio >= 5.0, "{kind:?}: {ratio:.2} times as fast, asked for 5");
+        }
+    }
+
+    /// `DARNER_POOL_SMALL` as the environment and the `DARNER_HOT_AB` file
+    /// both read it: only `auto` (or nothing) follows the card.
+    #[test]
+    fn pool_small_auto_follows_the_card_and_other_values_do_not() {
+        // The value, what it gives with a discrete NVIDIA card, and with another card.
+        let cases = [
+            ("0", false, false),
+            ("auto", true, false),
+            ("", true, false),
+            (" auto ", true, false),
+            ("1", true, true),
+            ("on", true, true),
+        ];
+        for (set, nvidia, other) in cases {
+            assert_eq!(small_wanted(set, true), nvidia, "{set:?} with a discrete NVIDIA card");
+            assert_eq!(small_wanted(set, false), other, "{set:?} with another card");
         }
     }
 
@@ -4228,6 +4293,30 @@ mod tests {
         assert!(!park_less_settled(2 * gb, 3 * gb, 2 * gb));
         assert!(park_less_settled(2 * gb, 4 * gb, 2 * gb));
         assert!(!park_less_settled(2 * gb, 9 * gb, 0));
+    }
+
+    #[test]
+    fn the_loading_reserve_shares_its_room_with_the_buffer_reserve() {
+        const MIB: u64 = 1 << 20;
+        let budget = 4640 * MIB;
+        let target = 3711 * MIB;
+        let loading = 2300 * MIB;
+        let buffers = 835 * MIB;
+        let startup = park_target_after_reserves(budget, target, loading, buffers, false);
+        assert_eq!(startup, 1411 * MIB);
+        assert!(card_may_grow(true, Some([budget, 1153 * MIB, 0, 0]), startup));
+        assert_eq!(park_target_after_reserves(budget, target, 0, buffers, false), target - buffers);
+        assert_eq!(park_target_after_reserves(budget, target, loading, 0, false), startup);
+        assert_eq!(park_target_after_reserves(budget, target, loading, buffers, true), startup);
+
+        let big_budget = 15 * 1024 * MIB;
+        let big_target = big_budget * 80 / 100;
+        let with_loading = park_target_less_on(big_budget, big_target, loading);
+        let with_buffers = park_target_less_kept(big_target, buffers);
+        assert_eq!(
+            park_target_after_reserves(big_budget, big_target, loading, buffers, false),
+            with_loading.min(with_buffers),
+        );
     }
 
     #[test]
