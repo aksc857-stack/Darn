@@ -400,6 +400,23 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
 
+/// Whether something is committed or reserved at the 64-byte line `line` is in: the title's
+/// to zero. A line in free memory is not, and the console's `clzero` faults there too, so the
+/// exception stays the title's, as it does for the faults the emulation in
+/// [`crate::console_insn`] declines (`zero_through_fault` asks the same question). Without
+/// this answer the store below faults inside the handler, which then reports our own store in
+/// place of the instruction the title faulted on.
+fn zeroable(line: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `line` itself.
+    let found = unsafe { VirtualQuery(line as *const _, &mut info, size_of_val(&info)) } != 0;
+    found && (info.State == MEM_COMMIT || info.State == MEM_RESERVE)
+}
+
 /// `clzero` at `context.Rip`. An exception costs about a microsecond and
 /// titles clear tens of kilobytes at a time, a line per pass, so the two
 /// loops compilers build around the instruction are done whole in one
@@ -414,15 +431,22 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 ///                                  jb  top
 /// ```
 ///
-/// Anything else around it is one line and the next instruction.
+/// Anything else around it is one line and the next instruction. A line nothing is mapped at
+/// is left to the title ([`zeroable`]): `false` is returned before anything is written, so the
+/// handler hands on the exception the title's own handlers should see.
 ///
 /// # Safety
 /// `context` is the state of a thread that faulted at a `clzero`; the
-/// lines its registers name are the title's to zero.
+/// lines its registers name are the title's to zero, which is checked
+/// before the first store.
 unsafe fn clzero(context: &mut CONTEXT) -> bool {
-    // SAFETY: (every use) a line the title asked to zero.
+    // SAFETY: (every use) a line the title asked to zero, as [`zeroable`] checks below.
     let zero = |rax: u64| unsafe { ((rax & !63) as *mut u8).write_bytes(0, 64) };
     let at = context.Rip as usize;
+    // The line the first store of every shape below goes to.
+    if !zeroable(context.Rax & !63) {
+        return false;
+    }
     // The loops' other instructions are read only where that stays inside
     // the faulting instruction's page (the next one may not be mapped).
     let page = at & 0xfff;
@@ -1580,6 +1604,63 @@ mod tests {
         assert_eq!(emulate(&[0x0f, 0x01, 0xfc], at, &mut xmm), Some(3));
         assert!(line.0[..64].iter().all(|&b| b == 0));
         assert!(line.0[64..].iter().all(|&b| b == 0xff));
+    }
+
+    /// The `clzero` the newer emulation declines — a line with nothing mapped at it — is left
+    /// to the title: the legacy one must not claim it, or its store faults inside the handler,
+    /// at our own RIP, in place of the instruction the title faulted on.
+    #[test]
+    fn a_clzero_on_free_memory_is_left_to_the_title() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // The page the loop's neighbours are read from is a local, made before anything is
+        // given back, so that no allocation can take the freed line between the free and the
+        // emulation asked about it.
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Page([0xcc; 4096]);
+        // A page of ours, given back, as a wild pointer's line is: nothing is mapped at it.
+        // SAFETY: a fresh page of ours is reserved, committed and then freed; only its address
+        // is used afterwards, and the emulation asked about it writes nothing.
+        let line = unsafe {
+            let mut free = 0;
+            for _ in 0..8 {
+                let at = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                assert!(!at.is_null());
+                assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+                // Another test's allocation may take the page back before it is used: then
+                // the shape to test is the next free line.
+                if memory_at(at as usize) == "nothing mapped there" {
+                    free = at as u64 + 5; // inside the first line, as `rax` need not be aligned
+                    break;
+                }
+            }
+            free
+        };
+        assert_ne!(line, 0, "no free page to test the shape with");
+        assert!(!zeroable(line & !63), "a freed line is not the title's to zero");
+        let mut xmm = [reg(0, 0); 16];
+        assert_eq!(emulate(&[0x0f, 0x01, 0xfc], line, &mut xmm), None, "one clzero");
+        // The loop's first line the same: `clzero; add rax, 40h; cmp rax, r10; jb` is not taken
+        // as the loop either, rather than zeroing from free memory.
+        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        page.0[0x800..0x800 + code.len()].copy_from_slice(&code);
+        // SAFETY: a zeroed record and context are valid; the emulation reads only `page` and
+        // writes nothing, the line being free.
+        unsafe {
+            let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+            record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page.0.as_ptr() as u64 + 0x800;
+            context.Rax = line;
+            context.R10 = line + 0x1000;
+            let mut pointers = EXCEPTION_POINTERS {
+                ExceptionRecord: &mut record,
+                ContextRecord: &mut context,
+            };
+            assert!(!emulate_amd_only(&mut pointers), "the clzero loop");
+        }
     }
 
     /// Gives `code` to the emulation as if it faulted at `code[at]` with
