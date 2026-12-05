@@ -273,6 +273,26 @@ impl Bools {
         self.meet_seen(all, &mut Meets::default())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_large_reach_with_local_contradiction() -> (Self, Bool, Bool, Bool, Bool) {
+        let mut b = Self::new();
+        // With variable order x0..x15 before y0..y15, `OR_i (x_i & y_i)` has
+        // 2^16 distinct sub-BDDs before reaching `a` and `c`, so expanding
+        // `reach` first exhausts `MAX_MEET` (65,536) before seeing the local
+        // contradiction `(a & c, true) ∧ (a, false)`.
+        let xs: Vec<Bool> = (0..16).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+        let ys: Vec<Bool> = (16..32).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+        let mut reach = Bool::FALSE;
+        for (&x, &y) in xs.iter().zip(&ys) {
+            let term = b.and(x, y);
+            reach = b.or(reach, term);
+        }
+        let a = b.atom(Atom::Lane(Value(100)), 0);
+        let c = b.atom(Atom::Lane(Value(101)), 0);
+        let a_and_c = b.and(a, c);
+        (b, reach, a_and_c, a, c)
+    }
+
     /// [`Self::meet`], which looks up in `seen` what earlier calls on these
     /// `Bools` found out and adds what it finds. The answer is the one
     /// `meet` gives.
@@ -323,20 +343,30 @@ impl Bools {
             }
         }
         work.truncate(kept);
-        if kept == at || *budget == 0 {
+        if kept == at {
             work.truncate(at);
             return true;
         }
         // As a set: neither order nor repeats change the search.
+        // Adjacent entries differing only in bit 0 are `(b, false)` and
+        // `(b, true)`: contradictory in O(1) with zero case splits.
         work[at..].sort_unstable();
         let mut end = at + 1;
         for i in at + 1..kept {
+            if (work[i] ^ work[end - 1]) == 1 {
+                work.truncate(at);
+                return false;
+            }
             if work[i] != work[end - 1] {
                 work[end] = work[i];
                 end += 1;
             }
         }
         work.truncate(end);
+        if *budget == 0 {
+            work.truncate(at);
+            return true;
+        }
         if let Some(&splits) = seen.none.get(&work[at..]) {
             let within = splits <= *budget;
             *budget = budget.saturating_sub(splits);
@@ -1535,6 +1565,12 @@ mod tests {
             return false;
         }
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
+        if all
+            .iter()
+            .any(|&(x, h)| all.iter().any(|&(y, h2)| x == y && h != h2))
+        {
+            return false;
+        }
         if all.is_empty() || *budget == 0 {
             return true;
         }
@@ -1638,6 +1674,33 @@ mod tests {
             "{none} {some} {gave_up}"
         );
         assert!(seen.none.len() > 100);
+    }
+
+    #[test]
+    fn opposite_bdd_literals_short_circuit_even_when_budget_is_exhausted() {
+        let mut b = Bools::new();
+        let atoms: Vec<Bool> = (0..18).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+        let deep = atoms[..16]
+            .iter()
+            .copied()
+            .fold(Bool::FALSE, |acc, x| b.xor(acc, x));
+        let cond = b.and(atoms[16], atoms[17]);
+
+        // Opposite literals `(cond, true)` and `(cond, false)` reject with 0 budget
+        // and consume 0 splits, even alongside a deep unrelated BDD.
+        let mut seen = Meets::default();
+        let mut work = vec![
+            deep.0 << 1 | 1,
+            cond.0 << 1 | 1,
+            cond.0 << 1,
+        ];
+        let mut budget = 0;
+        assert!(!b.meet_in(0, &mut work, &mut budget, &mut seen));
+        assert!(work.is_empty());
+        assert_eq!(budget, 0);
+
+        // Non-contradictory conditions still return true when budget is 0.
+        assert!(b.meet_within(&[(deep, true), (cond, true)], 0, &mut seen));
     }
 
     #[test]

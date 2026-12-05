@@ -623,6 +623,18 @@ impl<'a> Tracer<'a> {
     ///
     /// [`Bools::meet`]: crate::structure::Bools::meet
     fn meet(&self, lanes: &Structured, conditions: &[(Bool, bool)]) -> bool {
+        // Sound fast-path: `c0 ∧ (c1 ∧ ...)` is unsatisfiable whenever the
+        // local tail `(c1 ∧ ...)` is already proven unsatisfiable on its own.
+        // Avoids blowing `MAX_MEET` splitting a large `reach` BDD before
+        // reaching a local contradiction (such as `retry && selected` inside
+        // a descriptor waterfall loop).
+        if conditions.len() >= 3
+            && !lanes
+                .bools
+                .meet_seen(&conditions[1..], &mut self.meets.borrow_mut())
+        {
+            return false;
+        }
         lanes
             .bools
             .meet_seen(conditions, &mut self.meets.borrow_mut())
@@ -5651,6 +5663,36 @@ pub(crate) mod tests {
                 }
             ),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn tracer_meet_short_circuits_local_tail_contradiction_under_large_reach_bdd() {
+        use crate::structure::{Bools, Meets};
+
+        let code: Vec<u8> = [S_ENDPGM].into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let mut lanes = crate::structure::structure(&p).unwrap();
+
+        let (b, reach, a_and_c, a, c) = Bools::test_large_reach_with_local_contradiction();
+        lanes.bools = b;
+        let unsat = [(reach, true), (a_and_c, true), (a, false)];
+
+        // Without the local-tail pre-check, splitting `reach` first exhausts
+        // `MAX_MEET` and conservatively answers `true`.
+        assert!(
+            lanes.bools.meet_seen(&unsat, &mut Meets::default()),
+            "control: raw meet_seen should exhaust MAX_MEET on the wide reach BDD"
+        );
+
+        let tracer = Tracer::new(&p, &[], HwStage::Cs, Some(&lanes)).unwrap();
+        assert!(
+            !tracer.meet(&lanes, &unsat),
+            "unsatisfiable local tail must return false before splitting reach"
+        );
+        assert!(
+            tracer.meet(&lanes, &[(reach, true), (a_and_c, true), (c, true)]),
+            "satisfiable conjunction must remain true"
         );
     }
 
