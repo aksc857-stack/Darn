@@ -91,7 +91,8 @@ in that order of size:
    pipelines were made. `darner warm`, and a quarter of the workers for the slow ones.
 4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
    budget, so that every later draw of it is empty. The log's frame line counts them;
-   `DARNER_INDIRECT_REST=0` is the experiment.
+   `DARNER_INDIRECT_REST=0` is the experiment (measured on an RTX 5080 below,
+   "*Outdoor flicker and the list's budget*").
 5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
    (`DARNER_MEMORY_MAP=1` lists it).
 
@@ -520,3 +521,11 @@ Play now, Quit or a failed preload process leave no `warmed/<hash>` mark, so the
 - `DARNER_CARD_ALL=0`, `DARNER_CARD_BUFFERS_MIN_KB=1024`, the old MiB line (two runs): **16.98 fps, 58.85 ms a frame**, `preparing` 21.45 to 22.1 ms, copies 7.2 to 7.4 ms, copying back 8.6 ms, the card's own time 15.8 to 17.0 ms, the same reserve, 17 to 18 of the one-second windows with every frame over 50 ms.
 - So the 64 KiB line is 2.15 times the 1 MiB line here, and it is the 0 that `play` uses in practice: nearly every title buffer on the card. The gap sits in `preparing` and in the card's own time, which is the bus behaviour the code names at `crates/darner-gpu/src/shadow.rs:806-808`: with the 1 MiB line the under-1-MiB copies stay in the PC's memory, and every load, store and atomic a shader does on them crosses the bus.
 - Read in code (`crates/darner-gpu/src/shadow.rs:809-816`, `apps/darner/src/play.rs:205`): `card_all()` writes `min_bytes = 0` *after* the KiB value is read, so while `DARNER_CARD_ALL=1`, which `play` sets, the `DARNER_CARD_BUFFERS_MIN_KB` value is inert and every run of both arms reports `card_buffers_min_kb=0`. Four runs in that state gave 28.05 to 30.4 ms a frame (32.9 to 35.65 fps), the same as the 64 KiB line, as expected when both mean "everything on the card". The two-arm comparison above therefore needs `DARNER_CARD_ALL=0`, and a report that leaves it out compares two identical configurations.
+
+## Outdoor flicker and the list's budget (DARNER_INDIRECT_REST, measured 2026-12-04)
+
+- Same PC and build as above (`d91d8e4`, `-Build release`, Series X, 2560x1440, DLSS Quality, frame generation off, `DARNER_ADAPTER=5080`), this time from the player's own saves (`DARNER_DATA_DIR` at the existing `data` folder), so the runs are in real play: `draws/frame` 5,681 to 6,209. The title's own start screens are passed by script, `DARNER_KEYS='3:Enter,10:Enter'`, and every arm is 120 s of world (`DARNER_EXIT_AFTER_WORLD_S=120`), read over the whole window with `scripts/summarize-frame-log.py`. One warm-up not counted, then A B B A, standing still in the same spot.
+- `DARNER_INDIRECT_REST` unset, the default (two runs): 32.7 fps, 30.6 ms a frame, `preparing` 19.9 ms; and 31.9 fps, 31.3 ms, 19.3 ms.
+- `DARNER_INDIRECT_REST=1` (two runs): 32.7 fps, 30.5 ms, `preparing` 19.1 ms; and 31.1 fps, 32.1 ms, 20.1 ms.
+- So on means no better than off and probably a little worse: the means of the whole-window medians are 30.95 ms off against 31.30 ms on (+0.35 ms, +1.1 %), and the final one-second `frame times` medians of the same runs 31.95 against 33.50 ms (+1.55 ms, +4.9 %). The spread inside an arm is 0.7 to 1.6 ms, so only the sign is steady, not the size: leave the default off. Read in code, that is what `REST` does in the clamp (`crates/darner-gpu/src/indirect.rs:170`, `:187`): the record that does not fit sets the budget to its ceiling, so every record after it in that list runs empty too.
+- The frame line's indirect count does not move with the switch: 1,001 indirect with 1,000 left out on purpose in three arms and 994 in the fourth, against the same 1,000 of off runs. Those are the ray-tracing passes left out without the structure builder, not the budget's refusals, which are counted in the budget buffer's own word (`crates/darner-gpu/src/indirect.rs:193-200`). So the ~1,000 left-out indirect draws a frame in this spot are not the clamp's doing, and the flicker's cause is still the one the item names: the one oversized record.
