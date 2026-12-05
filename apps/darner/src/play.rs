@@ -141,6 +141,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("DARNER_WC_NO_BACK", "1"),
     ("DARNER_WC_NO_BACK_MIN_KB", "1024"),
+    // Refreshes the write journal already says copy nothing are left out as they are put among
+    // a submission's pending ones, not carried to the flush: first 5 minutes in the world, RTX
+    // 4090 / i9-14900K, Series X profile, 25.1 -> 29.3 fps, the submitting thread 36.4 -> 21.1 ms
+    // a frame, the title's threads waiting at presents 18.3 -> 2.5 ms
+    ("DARNER_REFRESH_ADD_SIFT", "1"),
     // The title's page-mapping copies kept without Windows views
     ("DARNER_SOFT_VIEWS", "copies"),
     // Textures

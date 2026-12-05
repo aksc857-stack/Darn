@@ -15856,8 +15856,8 @@ pub(crate) fn refresh_spans(list: &HostList, out: &mut Vec<(usize, usize)>) -> b
 
 /// Whether a refresh is looked at as it is put among a submission's pending
 /// ones, and left out if the journal says it copies nothing
-/// (`DARNER_REFRESH_ADD_SIFT=1`; off by default: it waits for the flush,
-/// which looks at it there, among thousands).
+/// (`DARNER_REFRESH_ADD_SIFT=1`, on in `darner play`'s defaults; off: it
+/// waits for the flush, which looks at it there, among thousands).
 ///
 /// Why it is the same answer as at the flush: with the light refreshes on
 /// and the submission's one asking standing ([`crate::watch::is_kept`]),
