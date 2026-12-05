@@ -174,7 +174,7 @@ mod tests {
             // its lock.
             unsafe {
                 host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
-                host.queue.Signal(&host.fence, *submitted).unwrap();
+                super::two_queues::signal(&host.queue, &host.fence, *submitted).unwrap();
                 host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
                 WaitForSingleObject(host.event, INFINITE);
             }

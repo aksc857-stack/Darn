@@ -353,6 +353,19 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// As [`IDLE`], for host compute lists (`DARNER_ASYNC_QUEUE=1`): a
+/// list keeps its type over a reset, so the two are never mixed. Each was
+/// made new and thrown away after its run before (about nine a frame, each
+/// an allocator and a list, with the cost [`IDLE`] gives).
+#[cfg(windows)]
+static IDLE_COMPUTE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// The pool for host lists of this type.
+#[cfg(windows)]
+fn idle_pool(compute: bool) -> &'static std::sync::Mutex<(Vec<Idle>, u64)> {
+    if compute { &IDLE_COMPUTE } else { &IDLE }
+}
+
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
@@ -376,15 +389,16 @@ pub(crate) fn idle() -> (usize, u64) {
 pub(crate) fn trim_idle(now: u64) {
     const WARM: usize = 16;
     const REST_MS: u64 = 2_000;
-    let retired = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut retired = Vec::new();
+    for pool in [&IDLE, &IDLE_COMPUTE] {
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         // Share the upstream age calculation; pressure adds a warm reserve.
         let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
             .min(idle.0.len().saturating_sub(WARM));
-        let retired: Vec<Idle> = idle.0.drain(..n).collect();
-        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
-        retired
-    };
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|entry| entry.1).sum::<u64>();
+        retired.extend(gone);
+    }
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
     // Releasing D3D12 objects and returning scratch must not hold the pool lock.
     drop(retired);
@@ -451,8 +465,16 @@ fn lazy() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_like(false)
+}
+
+/// As [`fresh_list`], of the type of the host list it stands in for: a
+/// compute list (`DARNER_ASYNC_QUEUE=1`) comes from a pool of its own
+/// ([`IDLE_COMPUTE`]).
+#[cfg(windows)]
+fn fresh_list_like(compute: bool) -> Option<crate::host::HostList> {
     let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = idle_pool(compute).lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
@@ -461,7 +483,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok()),
     }
 }
 
@@ -486,7 +508,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        // (Compute lists go to a pool of their own, with a lower cap.)
+        let pool = idle_pool(host.compute);
+        let most = if host.compute { IDLE_MOST.0 / 8 } else { IDLE_MOST.0 };
+        if pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -496,8 +521,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < most && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -549,7 +574,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list_like(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -634,10 +659,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
+        // SAFETY: one of our lists (as below).
+        let was_compute = unsafe { (*this.cast::<List>()).host.as_ref().is_some_and(|h| h.compute) };
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list_like(was_compute) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -714,10 +741,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
+        // SAFETY: one of our lists (as below).
+        let was_compute = unsafe { (*this.cast::<List>()).host.as_ref().is_some_and(|h| h.compute) };
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list_like(was_compute) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -832,6 +861,12 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_with(kind, pipeline, thin, false)
+}
+
+/// As [`boxed`]; with `compute_host` (a promoted thin recording's list of
+/// ours, `DARNER_ASYNC_QUEUE=1`) its host list is a compute list.
+fn boxed_with(kind: u32, pipeline: This, thin: bool, compute_host: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
     let list = Box::new(List {
@@ -855,7 +890,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_of(compute_host) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -1076,7 +1111,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(list.legal(texture, wanted)),
             })
         }
         1 => Some(Barrier {
@@ -1417,7 +1452,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+        let state = list.legal(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
@@ -4396,7 +4431,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_like(current.compute) else {
             return;
         };
         current.close();
@@ -5721,4 +5756,24 @@ mod twin_family_tests {
         drop(kept);
         eprintln!("the BC7 twins hold the BC3 blocks bit for bit (every level, a box, a buffer source)");
     }
+}
+
+/// `DARNER_ASYNC_QUEUE=1`: draws left out of compute lists since the start.
+#[cfg(windows)]
+pub(crate) fn dropped_graphics() -> u64 {
+    thin::DROPPED_GRAPHICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `DARNER_ASYNC_QUEUE=1`: title compute lists promoted to compute
+/// lists, and marked as mixed (drawing), since the start.
+#[cfg(windows)]
+pub(crate) fn learned() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (thin::LEARNED[0].load(Relaxed), thin::LEARNED[1].load(Relaxed))
+}
+
+/// `DARNER_ASYNC_QUEUE=1`: drawing state calls left out of compute lists since the start.
+#[cfg(windows)]
+pub(crate) fn dropped_state() -> u64 {
+    thin::DROPPED_STATE.load(std::sync::atomic::Ordering::Relaxed)
 }

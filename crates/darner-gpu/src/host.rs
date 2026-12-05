@@ -843,8 +843,13 @@ fn wait_asked(asked: u64) {
 }
 
 /// Lists sent to `queue` after this wait on the card for what
-/// [`resident_soon`] asked for.
+/// [`resident_soon`] asked for. (Every send to the host's direct queue comes
+/// here: one outside a submission's own lists is counted for the compute
+/// queue, `two_queues::direct_used`.)
 pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+    if two_queues::real() && two_queues::overlap() >= 2 && host().is_some_and(|h| h.queue.as_raw() == queue.as_raw()) {
+        two_queues::direct_used();
+    }
     let asked = ASKED.load(Ordering::Acquire);
     if asked == 0 {
         return;
@@ -3013,6 +3018,21 @@ pub(crate) struct HostList {
     rests: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// A compute list (`DARNER_ASYNC_QUEUE=1`): sent to the compute queue;
+    /// its textures are never put in the pixel shader read state.
+    pub(crate) compute: bool,
+    /// At its last close (`DARNER_ASYNC_QUEUE=1`): whether it held what a
+    /// compute list cannot (a draw, a texture in a drawing state).
+    pub(crate) last_illegal: std::sync::atomic::AtomicBool,
+    /// The textures (keys of `states`) whose state the list moves between
+    /// its first use and its end (`DARNER_ASYNC_QUEUE=1`): the others it only
+    /// holds in one state ([`two_queues::held_for_reading`]).
+    pub(crate) moved: Mutex<std::collections::HashSet<usize>>,
+    /// A compute list's prelude of the compute type (`DARNER_ASYNC_PRELUDE=1`),
+    /// for a prelude that holds only what a compute list may: it runs
+    /// on the compute queue, with no handoff from the direct queue before the
+    /// list. Kept with the list (compute lists are pooled, `crate::list`).
+    compute_prelude: Mutex<Option<(Prelude, u64)>>,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
@@ -3049,6 +3069,9 @@ impl Drop for HostList {
     fn drop(&mut self) {
         crate::streamline::discard_pending(*self.upscale.get_mut());
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.compute_prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
         let mut uavs = Vec::new();
@@ -3184,7 +3207,17 @@ pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// new one if it is old enough, and the old one is retired. Whether it was
 /// (the new one needs no reset). To be called only where the allocator's
 /// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+/// The host list type of a compute list (`DARNER_ASYNC_QUEUE=1`) or a direct one.
+fn list_type(compute: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+fn allocator_refresh(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -3196,8 +3229,8 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
         return false;
     };
     // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    // (Of the list's own type: a compute list's stays compute.)
+    let fresh: windows::core::Result<ID3D12CommandAllocator> = unsafe { host.device.CreateCommandAllocator(kind) };
     match fresh {
         Ok(fresh) => {
             retire(std::mem::replace(allocator, fresh));
@@ -3249,6 +3282,8 @@ struct TwinUse {
 }
 
 struct PreludePlan {
+    /// Recorded into a compute list ([`HostList::compute_prelude`]).
+    compute: bool,
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
@@ -7932,6 +7967,8 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
 pub(crate) fn tiles_mapped_on(queue: &ID3D12CommandQueue) {
     if two_queues::on() && host().is_some_and(|h| h.queue.as_raw() == queue.as_raw()) {
         two_queues::tiles_mapped();
+        // SAFETY: a live queue.
+        unsafe { two_queues::settle_all(queue) };
     }
 }
 
@@ -9324,11 +9361,16 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(false)
+    }
+
+    /// A new list, open for recording; a compute list if `compute`.
+    pub(crate) fn new_list_of(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -9345,14 +9387,18 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_prelude_of(false)
+    }
+
+    /// A prelude's allocator and list, of the compute type if `compute`
+    /// (`DARNER_ASYNC_PRELUDE=1`: [`HostList::compute_prelude`]).
+    fn make_prelude_of(&self, compute: bool) -> Option<Prelude> {
+        let kind = list_type(compute);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -9370,15 +9416,16 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
+        let kind = list_type(compute);
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                kind,
                 &allocator,
                 None,
             )?;
@@ -9450,6 +9497,10 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                compute,
+                last_illegal: std::sync::atomic::AtomicBool::new(false),
+                moved: Mutex::default(),
+                compute_prelude: Mutex::default(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 pipeline_cmds: AtomicU32::new(0),
@@ -11231,7 +11282,7 @@ impl Host {
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    two_queues::signal(&self.queue, &self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -11367,8 +11418,12 @@ impl Host {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    // (The waits passed in each half go with it.)
+                    two_queues::split_title(
+                        cut,
+                        || self.execute_parts(lists, order, &first),
+                        || self.execute_parts(more, behind, &second),
+                    );
                 }
                 Err((lists, order)) => self.send_late(lists, order, parts),
             }
@@ -11623,14 +11678,19 @@ impl Host {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                // Every send through this queue runs the pre-send work first, the split ones too (#190).
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+            match two_queues::send(&self.device, &self.queue, &self.fence, h.fence, &h.lists, &cuts, &h.firsts) {
+                Some(sent) => sent,
+                None => {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([h.lists.len()]) {
+                        // Every send through this queue runs the pre-send work first, the split ones too (#190).
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, h.fence)
+                }
             }
-            self.queue.Signal(&self.fence, h.fence)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -12475,6 +12535,7 @@ impl Host {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
+            two_queues::bind(this_submission, *submitted);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -12546,6 +12607,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            two_queues::bind(this_submission, *submitted);
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
@@ -12560,9 +12622,11 @@ impl Host {
             {
                 // SAFETY: a live fence its thread always signals.
                 let _ = unsafe { self.queue.Wait(&fence, value) };
+                two_queues::direct_used();
             }
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
+                two_queues::direct_used();
             }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -12570,12 +12634,17 @@ impl Host {
                 // the fence value they wait for is `*submitted`.
                 let _gpu_owned = crate::gpu_owned::arm(&batch.gpu_owned, *submitted);
                 let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                match two_queues::send(&self.device, &self.queue, &self.fence, *submitted, &lists, &cuts, &firsts) {
+                    Some(sent) => sent,
+                    None => {
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            before_send(&self.queue);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        self.queue.Signal(&self.fence, *submitted)
+                    }
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -12632,10 +12701,16 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                let sent = match two_queues::send(&self.device, &self.queue, &self.fence, *submitted, group, &[], &[]) {
+                    Some(sent) => sent,
+                    None => {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(group);
+                        self.queue.Signal(&self.fence, *submitted)
+                    }
+                };
                 self.card_sent();
-                if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                if let Err(e) = sent {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
                 }
                 #[cfg(feature = "diagnostics")]
@@ -13338,12 +13413,29 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if two_queues::real() {
+            use windows::core::Interface;
+            let drew = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| !p.starts_with("[compute"));
+            let moved = crate::barstat::take_illegal(self.list.as_raw() as usize);
+            self.last_illegal.store(drew || moved, Ordering::Relaxed);
+        }
         // SAFETY: our list.
         let closed = unsafe { self.list.Close() };
         let closed = match closed {
             Ok(()) if test_close_fail() => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)),
             other => other,
         };
+        if let Err(e) = &closed
+            && two_queues::real()
+        {
+            let pipelines: Vec<String> = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(12).cloned().collect();
+            tracing::error!(
+                compute = self.compute,
+                error = %e,
+                ?pipelines,
+                "async queue: a host list did not close (its pipelines follow; a compute list's refused barriers are logged as 'compute list barrier')"
+            );
+        }
         if let Err(e) = closed
             && !self.close_empty_after_failure(&e)
         {
@@ -13547,6 +13639,7 @@ impl HostList {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
+        self.moved.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.activations.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13618,7 +13711,7 @@ impl HostList {
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0], list_type(self.compute));
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             if !fresh && let Err(e) = unsafe { allocator.Reset() } {
@@ -13745,6 +13838,19 @@ impl HostList {
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// `state` as this list may name it: a compute list never names the
+    /// pixel shader read state (0x80), the other read state (0x40) instead.
+    pub(crate) fn for_kind(&self, state: u32) -> u32 {
+        const PIXEL: u32 = 0x80;
+        const NON_PIXEL: u32 = 0x40;
+        if self.compute && state & PIXEL != 0 { (state & !PIXEL) | NON_PIXEL } else { state }
+    }
+
+    /// [`legal_state`] for this list ([`HostList::for_kind`]).
+    pub(crate) fn legal(&self, texture: &ID3D12Resource, state: u32) -> u32 {
+        self.for_kind(legal_state(texture, state))
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
@@ -13759,9 +13865,10 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.for_kind(legal_for(copy.flags(), wanted));
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let out = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -13771,6 +13878,9 @@ impl HostList {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if two_queues::real() {
+                        self.moved.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -13915,8 +14025,9 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
+        let key = std::sync::Arc::as_ptr(copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        let before = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
                 None
@@ -13927,6 +14038,9 @@ impl HostList {
             }
         };
         drop(states);
+        if before.is_some() && two_queues::real() {
+            self.moved.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -14305,9 +14419,22 @@ impl HostList {
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut aliasing = Vec::new();
+        // `DARNER_ASYNC_READS=1`: a compute list that only reads a
+        // texture already in a read state holding the one it reads in finds
+        // it as it is; no move, here or back on the direct queue later.
+        let moved = two_queues::reads().then(|| self.moved.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let left_as_is = |key: usize, first: u32, last: u32, real: u32| {
+            moved.as_ref().is_some_and(|moved| two_queues::left_as_is(self.compute, first, last, moved.contains(&key), real))
+        };
+        let mut kept = 0u64;
         if syncs.is_empty() && uploads.is_empty() {
-            barriers.extend(states.values().filter_map(|(first, last, copy)| {
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
+                if left_as_is(*key, *first, *last, real) {
+                    copy.state.store(real, Ordering::Relaxed);
+                    kept += 1;
+                    return None;
+                }
                 (real != *first)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
@@ -14372,11 +14499,17 @@ impl HostList {
             }
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
+                if !copying.contains_key(key) && left_as_is(*key, *first, *last, real) {
+                    copy.state.store(real, Ordering::Relaxed);
+                    kept += 1;
+                    return None;
+                }
                 let real = copying.get(key).copied().unwrap_or(real);
                 (real != *first)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
         }
+        two_queues::reads_kept(kept);
         let mut activations = Vec::new();
         if crate::alias_rt::strict() {
             // After the prelude's own barriers, each in the state the list
@@ -14401,7 +14534,25 @@ impl HostList {
         {
             return None;
         }
+        // `DARNER_ASYNC_PRELUDE=1`: a compute list's prelude of state
+        // moves alone, all between states a compute list may name, is a
+        // compute list itself (anything else in it stays on the direct queue).
+        let compute = self.compute
+            && two_queues::compute_preludes()
+            && card.is_none()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && detiles.is_empty()
+            && aliasing.is_empty()
+            && activations.is_empty()
+            && ahead_activations.is_empty()
+            && to_copy.is_empty()
+            && barriers.iter().all(two_queues::compute_barrier);
+        if self.compute {
+            two_queues::prelude_planned(compute);
+        }
         Some(PreludePlan {
+            compute,
             syncs,
             aliasing,
             to_copy,
@@ -14420,10 +14571,13 @@ impl HostList {
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's
     /// prelude command allocator and list.
     fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        // (A compute prelude is the list's own, never from the pool.)
+        let mut held = if plan.compute { &self.compute_prelude } else { &self.prelude }
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            let kept = if prelude_pool() && !plan.compute { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude_of(plan.compute)).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
@@ -14431,7 +14585,7 @@ impl HostList {
         // (`DARNER_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], list_type(plan.compute));
         // SAFETY (the closure's): the prelude is not executing (every
         // submission is waited for); the textures are live. A fresh
         // allocator is new and empty.
@@ -14494,7 +14648,7 @@ impl HostList {
             // SAFETY: plain object creation.
             let again: windows::core::Result<ID3D12CommandAllocator> = host()
                 .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
-                .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+                .and_then(|h| unsafe { h.device.CreateCommandAllocator(list_type(plan.compute)) });
             if let Ok(again) = again {
                 retire(std::mem::replace(allocator, again));
                 *made = now_ms();
@@ -19455,6 +19609,7 @@ impl Meter {
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
+        two_queues::sent_line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);

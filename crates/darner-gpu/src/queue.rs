@@ -212,7 +212,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
+        crate::host::two_queues::for_title(Some(queue(this).kind), this as usize, Vec::new(), || {
             crate::streamline::render_submit_begin(presented().wrapping_add(1));
             host.execute_late(taken, order);
         });
@@ -503,7 +503,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || {
+                            crate::host::two_queues::for_title(kind_of(q), q, Vec::new(), || {
                                 crate::streamline::render_submit_begin(presented().wrapping_add(1));
                                 host.execute_late(lists, order);
                             });
@@ -1101,6 +1101,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
+        crate::host::two_queues::title_waited(queue(this).kind);
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);

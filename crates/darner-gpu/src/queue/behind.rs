@@ -778,6 +778,9 @@ impl Work for Job {
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        // Where in the joined order a wait taken along stands: before the
+        // part that a submission taken along after it begins.
+        let at = lists.1.len();
         match &next {
             Job::Value(_, wait) => {
                 let met = wait.met();
@@ -788,7 +791,7 @@ impl Work for Job {
                 // Met by a flight in the air: on a queue of its own the
                 // submission would wait for it.
                 if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    crate::host::two_queues::value_passed(queue, wait);
+                    crate::host::two_queues::value_passed(queue, wait, at);
                 }
             }
             Job::Wait(fence, value) => {
@@ -860,14 +863,14 @@ impl Work for Job {
             Job::Wait(..) | Job::Lists(..) => {}
             Job::Value(queue, wait) => {
                 if !forced {
-                    crate::host::two_queues::value_passed(queue, &wait);
+                    crate::host::two_queues::value_passed(queue, &wait, 0);
                 }
             }
             Job::Run(queue, lists, order, frame) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(super::kind_of(queue), queue, after, || match crate::host::host() {
                     Some(host) => {
                         crate::streamline::render_submit_begin(frame);
                         host.execute_late(lists, order);
@@ -882,7 +885,7 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::host::two_queues::for_title(super::kind_of(queue), queue, after, || match crate::host::host() {
                     Some(host) => {
                         crate::streamline::render_submit_begin(frame);
                         host.execute_parts(lists, order, &parts);

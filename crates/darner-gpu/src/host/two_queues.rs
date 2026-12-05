@@ -51,6 +51,18 @@
 //! is one host copy) at the same time is outside D3D12's rules ("only one
 //! queue can write to a resource at a time"), as it is on the console's
 //! side; the plan does not order that.
+//!
+//! `DARNER_ASYNC_QUEUE=1` is the queue itself. A title compute list
+//! is recorded as a direct list until it has been seen not to draw
+//! (`crate::list::thin`), then as a host compute list, and a submission's
+//! runs of lists of one type go to that type's queue ([`send`]). How far the
+//! two queues then run beside each other is [`overlap`]'s: by the
+//! submissions' needs ([`Needs`], placed as the plan places them, and
+//! resolved against what was really sent, [`target`]), with the submission
+//! fence moved by a third queue so that neither working queue waits for the
+//! other at a submission's end ([`Second::finish`]). A title's own waits
+//! need nothing across the queues here either: a submission held for a
+//! title fence is sent once the card has reached it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -257,8 +269,8 @@ impl Plan {
 /// Whether giving it a host queue of its own is worth the work it takes is
 /// what this plan is for: how many submissions would go there, how many
 /// would stay for what they hold, and how many waits between the queues
-/// it would take. `DARNER_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
+/// it would take. `DARNER_ASYNC_QUEUE=1` is the queue itself ([`real`]),
+/// planned as well.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DARNER_ASYNC_QUEUE").as_deref() {
@@ -267,44 +279,80 @@ pub(crate) fn on() -> bool {
             true
         }
         Ok("1") => {
-            tracing::warn!(
-                "DARNER_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with DARNER_ASYNC_QUEUE=plan, and everything runs on the direct queue"
-            );
+            tracing::info!("DARNER_ASYNC_QUEUE=1: the title's compute work is recorded into compute lists and runs on a host compute queue");
             true
         }
         _ => false,
     })
 }
 
-thread_local! {
-    /// The title queue whose submission this thread sends now: its list
-    /// type, and the submission a wait it passed relies on ([`for_title`]).
-    static TITLE: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+/// `DARNER_ASYNC_QUEUE=1`: the title's compute lists are host
+/// compute lists, sent to a host compute queue.
+pub(crate) fn real() -> bool {
+    static REAL: OnceLock<bool> = OnceLock::new();
+    *REAL.get_or_init(|| std::env::var("DARNER_ASYNC_QUEUE").as_deref() == Ok("1"))
 }
 
-/// Runs `send`, which sends a submission of a title queue whose lists are of
-/// type `kind`; `after` as in [`Ask::after`].
-pub(crate) fn for_title<R>(kind: Option<u32>, after: u64, send: impl FnOnce() -> R) -> R {
-    let was = TITLE.replace(kind.map(|k| (k, after)));
+/// The title queue whose submission a thread sends ([`for_title`]).
+#[derive(Clone)]
+pub(crate) struct Title {
+    /// Its list type.
+    kind: u32,
+    /// Its address (0: not known): two submissions of one title queue run
+    /// in its order, whichever host queue each goes to.
+    queue: usize,
+    /// The waits for memory values it passed because a flight in the air
+    /// writes them: the place in the submission's order each stands before
+    /// (the part that begins there), and the flight's number.
+    after: Vec<(usize, u64)>,
+}
+
+thread_local! {
+    /// The title queue whose submission this thread sends now ([`for_title`]).
+    static TITLE: std::cell::RefCell<Option<Title>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `send`, which sends a submission of title queue `queue` (its
+/// address, 0 if not known) whose lists are of type `kind`; `after` as in
+/// [`Title::after`].
+pub(crate) fn for_title<R>(kind: Option<u32>, queue: usize, after: Vec<(usize, u64)>, send: impl FnOnce() -> R) -> R {
+    let was = TITLE.replace(kind.map(|kind| Title { kind, queue, after }));
     let sent = send();
     TITLE.set(was);
     sent
 }
 
+/// Runs `first` and `second`, the halves of a submission cut before place
+/// `cut` of its order, each with the passed waits that stand in it (those
+/// of the second counted from its own start).
+pub(crate) fn split_title(cut: usize, first: impl FnOnce(), second: impl FnOnce()) {
+    let Some(title) = TITLE.with_borrow(|t| t.clone()) else {
+        first();
+        second();
+        return;
+    };
+    let (ahead, behind): (Vec<(usize, u64)>, Vec<(usize, u64)>) = title.after.iter().partition(|(at, _)| *at < cut);
+    let behind = behind.into_iter().map(|(at, flight)| (at - cut, flight)).collect();
+    for_title(Some(title.kind), title.queue, ahead, first);
+    for_title(Some(title.kind), title.queue, behind, second);
+}
+
 /// The list type of the title queue whose submission this thread sends.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn title_kind() -> Option<u32> {
-    TITLE.get().map(|t| t.0)
+    TITLE.with_borrow(|t| t.as_ref().map(|t| t.kind))
 }
 
 /// Waits for memory values passed because a flight will write them, by the
-/// title queue that passed them (its address) and the flight's number.
-static AFTER: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// title queue that passed them (its address): where each stands, and the
+/// flight's number ([`Title::after`]).
+type Passed = Vec<(usize, u64)>;
+static AFTER: Mutex<Vec<(usize, Passed)>> = Mutex::new(Vec::new());
 
-/// Queue `queue` passed `wait`: if a flight in the air meets it, its next
-/// submission comes behind that flight.
-pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait) {
+/// Queue `queue` passed `wait`, which stands before place `at` of the
+/// order of its next submission (0: before all of it): if a flight in the
+/// air meets it, that part comes behind the flight.
+pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait, at: usize) {
     if !on() {
         return;
     }
@@ -313,21 +361,21 @@ pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait) {
     };
     let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
     match after.iter_mut().find(|a| a.0 == queue) {
-        Some(a) => a.1 = a.1.max(by),
-        None => after.push((queue, by)),
+        Some(a) => a.1.push((at, by)),
+        None => after.push((queue, vec![(at, by)])),
     }
 }
 
-/// What queue `queue`'s next submission comes behind ([`value_passed`]; 0:
-/// nothing), taken.
-pub(crate) fn take_after(queue: usize) -> u64 {
+/// What queue `queue`'s next submission comes behind ([`value_passed`]),
+/// taken.
+pub(crate) fn take_after(queue: usize) -> Vec<(usize, u64)> {
     if !on() {
-        return 0;
+        return Vec::new();
     }
     let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
     match after.iter().position(|a| a.0 == queue) {
         Some(i) => after.swap_remove(i).1,
-        None => 0,
+        None => Vec::new(),
     }
 }
 
@@ -339,37 +387,127 @@ pub(crate) fn tiles_mapped() {
     TILES.fetch_add(1, Relaxed);
 }
 
+/// The resource state bits of reads alone: vertex and constant buffer, both
+/// shader resource states, indirect argument, copy source.
+pub(crate) const READS: u32 = 0x1 | 0x40 | 0x80 | 0x200 | 0x800;
+
+/// Whether a list holds a texture in one read state from its first use to
+/// its end (`first`, `last`; `moved`: the list moves it in between).
+pub(crate) fn held_for_reading(first: u32, last: u32, moved: bool) -> bool {
+    !moved && first == last && first != 0 && first & !READS == 0
+}
+
+/// `DARNER_ASYNC_READS=1` (with `DARNER_ASYNC_QUEUE=1`): whether a
+/// list's prelude leaves a texture in its `real` state instead of moving it
+/// to the list's `first`: a compute list that only reads it, in a read state
+/// `real` holds already (a texture a shader reads is in both read states,
+/// 0x40 | 0x80, and a compute list names the first alone, `HostList::for_kind`).
+/// The move was made on the direct queue before the compute list could run
+/// ([`NOW`]), and the move back on the direct queue at the texture's next
+/// draw: the two of them ordered the queues for a read on both.
+pub(crate) fn left_as_is(compute: bool, first: u32, last: u32, moved: bool, real: u32) -> bool {
+    reads() && compute && held_for_reading(first, last, moved) && real != first && real & first == first && real & !READS == 0
+}
+
+/// `DARNER_ASYNC_READS=1`: textures a compute list only reads are
+/// left in the read state they are in ([`left_as_is`]), and a texture two
+/// submissions only read, neither moving it, does not order them.
+pub(crate) fn reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| real() && std::env::var("DARNER_ASYNC_READS").as_deref() == Ok("1"))
+}
+
+/// `DARNER_ASYNC_PRELUDE=1`: a compute list's prelude of state moves
+/// between states a compute list may name is a compute list, run on the
+/// compute queue; without it every prelude is a direct list, so a compute
+/// list with one began behind everything sent to the direct queue.
+pub(crate) fn compute_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| real() && std::env::var("DARNER_ASYNC_PRELUDE").as_deref() == Ok("1"))
+}
+
+/// Whether a compute list may hold `barrier`: a transition between states a
+/// compute list may name (or the common state), or any other kind.
+#[cfg(windows)]
+pub(crate) fn compute_barrier(barrier: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    if barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+        return true;
+    }
+    // SAFETY: the type says which member is set.
+    let t = unsafe { &barrier.Anonymous.Transition };
+    (t.StateBefore.0 as u32 | t.StateAfter.0 as u32) & !COMPUTE_STATES == 0
+}
+
+/// Since the last line: textures a compute list's prelude left as they were
+/// ([`left_as_is`]); preludes of compute lists recorded as compute lists, and
+/// as direct lists.
+static PRELUDE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A compute list's prelude left `n` textures as they were.
+pub(crate) fn reads_kept(n: u64) {
+    if n > 0 {
+        PRELUDE_STATS[0].fetch_add(n, Relaxed);
+    }
+}
+
+/// A compute list's prelude was planned, as a compute list or not.
+pub(crate) fn prelude_planned(compute: bool) {
+    PRELUDE_STATS[if compute { 1 } else { 2 }].fetch_add(1, Relaxed);
+}
+
+/// A texture a submission names: its key, whether a list of it writes it or
+/// moves its state (anything but [`held_for_reading`] in the state it is in),
+/// and the first place in the submission's order whose list names it.
+type Named = (usize, bool, usize);
+
 /// What [`Host::submit`](super::Host) finds out about a submission before
 /// its lists' preludes move the textures' states.
 pub(crate) struct Probe {
-    title: Option<(u32, u64)>,
+    title: Option<Title>,
     holds: u8,
-    textures: Vec<usize>,
+    /// Sorted by key, each once.
+    textures: Vec<Named>,
     tiles: u64,
 }
 
-/// Looks at the lists of a submission about to be prepared.
+/// Looks at the lists of a submission about to be prepared (`runs`, in the
+/// submission's order).
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
-    let mut textures = Vec::new();
-    for list in runs {
+    let mut textures: Vec<Named> = Vec::new();
+    let reads = reads();
+    for (at, list) in runs.iter().enumerate() {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+        let moved = list.moved.lock().unwrap_or_else(|e| e.into_inner());
         for (key, (first, last, copy)) in states.iter() {
-            textures.push(*key);
+            let real = copy.state.load(Relaxed);
+            let moves = moved.contains(key);
+            let kept = left_as_is(list.compute, *first, *last, moves, real);
+            let read = reads && held_for_reading(*first, *last, moves) && (real == *first || kept);
+            textures.push((*key, !read, at));
             holds |= holds_of(*first, *last);
-            if copy.state.load(Relaxed) & !COMPUTE_STATES != 0 {
+            if real & !COMPUTE_STATES != 0 && !kept {
                 holds |= NOW;
             }
         }
+        drop(moved);
         drop(states);
         if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             holds |= TWINS;
         }
     }
     textures.sort_unstable();
-    textures.dedup();
+    textures.dedup_by(|later, kept| {
+        if later.0 != kept.0 {
+            return false;
+        }
+        kept.1 |= later.1;
+        kept.2 = kept.2.min(later.2);
+        true
+    });
     Probe {
-        title: TITLE.get(),
+        title: TITLE.with_borrow(|t| t.clone()),
         holds,
         textures,
         tiles: TILES.load(Relaxed),
@@ -394,17 +532,22 @@ const WAITS: usize = 12;
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
 pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
-    let title = probe.title.map(|t| t.0);
+    let title = probe.title.as_ref().map(|t| t.kind);
+    let keys: Vec<usize> = probe.textures.iter().map(|t| t.0).collect();
+    let tiles = TILES.load(Relaxed) != probe.tiles;
     let ask = Ask {
         number,
         title,
         holds: probe.holds,
         card,
         steps,
-        tiles: TILES.load(Relaxed) != probe.tiles,
-        textures: &probe.textures,
-        after: probe.title.map_or(0, |t| t.1),
+        tiles,
+        textures: &keys,
+        after: probe.title.as_ref().and_then(|t| t.after.iter().map(|a| a.1).max()).unwrap_or(0),
     };
+    if real() && overlap() > 0 {
+        needs_placed(&probe, number, card, steps || tiles, finished);
+    }
     let placed = {
         let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
         plan.get_or_insert_with(Plan::default).place(&ask, finished)
@@ -627,5 +770,887 @@ mod tests {
         assert_eq!(holds_of(0x4, 0x40), STATE);
         assert_eq!(holds_of(0x20 | 0x40 | 0x80, 0x40), STATE);
         assert_eq!(holds_of(0x0, 0x800), 0);
+    }
+}
+
+/// `DARNER_ASYNC_OVERLAP` (with `DARNER_ASYNC_QUEUE=1`): how far the
+/// two host queues run beside each other.
+///
+/// - 0 (unset): not at all. A compute submission begins behind everything
+///   given to the direct queue, and the direct queue waits for its end.
+/// - 1: the direct queue waits for compute work only where a submission
+///   needs it, and only before the part of it that does ([`Needs`]). Neither
+///   queue waits for the other at the end of a submission: the submission
+///   fence is moved by a third queue that does nothing else ([`finish`]).
+/// - 2: as 1, and a compute submission begins behind what it needs on the
+///   direct queue, not behind everything given to it ([`send`]).
+///
+/// The first overlap (2026-12-04, at the first level's place) gained
+/// nothing, 24-25 fps both ways. Three things held the queues together beside
+/// what submissions need: a compute submission began behind everything sent
+/// to the direct queue; the direct queue waited before each signal of the
+/// submission fence for the value before it, which the compute queue might
+/// signal, so it stood at the end of every submission behind compute work;
+/// and the compute queue did the same at the end of its own. At most one
+/// direct submission could run beside a compute one ("went on beside it 1.0"
+/// a frame).
+///
+/// Level 2 took those three away and gained nothing either where it was
+/// measured (2026-12-05, RTX 3070 Ti, i5-12600K, Series S, the same open
+/// area, one run each, both with `DARNER_PASSES_HOT=300`): 25.1 fps against
+/// 24.8 without the compute queue. The card was not what held the frame
+/// there: in a Nsight Systems capture with the compute queue on it stood
+/// empty a quarter of the time, in 395 of 396 gaps of 1 ms or more waiting
+/// for the submitting thread, not for a fence.
+pub(crate) fn overlap() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("DARNER_ASYNC_OVERLAP").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Why a submission's direct lists wait for the compute queue (bits of
+/// [`Needs::why`]): one of ours, steps on the card or tile mappings, copies
+/// in the card's memory, a memory value a flight writes, a title fence
+/// wait, a texture, the same title queue's submission before, not placed.
+const NEED_WHY: [&str; 8] = ["ours", "steps or tiles", "card copies", "value", "title wait", "texture", "same title queue", "unplaced"];
+const OURS: u16 = 1;
+const STEPS: u16 = 2;
+const CARD: u16 = 4;
+const VALUE: u16 = 8;
+const TITLE_WAIT: u16 = 16;
+const TEXTURE: u16 = 32;
+const SAME_QUEUE: u16 = 64;
+const UNPLACED: u16 = 128;
+
+/// What a placed submission has to come behind, on the other queue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// Behind everything the other queue was given: one of ours, steps on
+    /// the card, tile mappings, a title fence wait.
+    full: bool,
+    /// Earlier submissions it needs, by number, each from a place in its
+    /// order on (the part that begins there; 0: all of it).
+    deps: Vec<(u64, usize)>,
+    /// Why ([`NEED_WHY`]).
+    why: u16,
+}
+
+/// A placed submission not known to have finished: its number, whether it
+/// has copies in the card's memory, and its textures (key, writes them).
+type Placed2 = (u64, bool, Vec<(usize, bool)>);
+
+/// The submissions placed and not known to have finished, and each title
+/// queue's last ([`Ledger::place`]).
+#[derive(Default)]
+struct Ledger {
+    out: VecDeque<Placed2>,
+    last_of: Vec<(usize, u64)>,
+}
+
+/// The first place of the order of a submission with `ours` (sorted by key)
+/// whose texture another submission with `theirs` (sorted) names, where
+/// either writes it or moves its state.
+fn conflict(ours: &[Named], theirs: &[(usize, bool)]) -> Option<usize> {
+    let mut first: Option<usize> = None;
+    let (mut i, mut j) = (0, 0);
+    while i < ours.len() && j < theirs.len() {
+        match ours[i].0.cmp(&theirs[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                if ours[i].1 || theirs[j].1 {
+                    first = Some(first.map_or(ours[i].2, |f| f.min(ours[i].2)));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    first
+}
+
+impl Ledger {
+    /// What submission `number` (of `title`, `None` for ours) comes behind:
+    /// with copies in the card's memory, every earlier one with them; for a
+    /// texture, every earlier one naming it where either writes it; for a
+    /// memory value a flight writes, that flight, from the part behind the
+    /// wait; the title queue's submission before it; with `full` (and for
+    /// ours), everything. Submissions up to `finished` have finished.
+    fn place(&mut self, number: u64, title: Option<&Title>, card: bool, full: bool, textures: &[Named], finished: u64) -> Needs {
+        let mut needs = Needs { full: full || title.is_none(), ..Needs::default() };
+        if title.is_none() {
+            needs.why |= OURS;
+        } else if full {
+            needs.why |= STEPS;
+        }
+        self.out.retain(|p| p.0 > finished);
+        for (earlier, carded, theirs) in &self.out {
+            if card && *carded {
+                needs.deps.push((*earlier, 0));
+                needs.why |= CARD;
+            }
+            if let Some(at) = conflict(textures, theirs) {
+                needs.deps.push((*earlier, at));
+                needs.why |= TEXTURE;
+            }
+        }
+        if let Some(title) = title {
+            for &(at, flight) in &title.after {
+                if flight > finished {
+                    needs.deps.push((flight, at));
+                    needs.why |= VALUE;
+                }
+            }
+            if title.queue != 0 {
+                match self.last_of.iter_mut().find(|l| l.0 == title.queue) {
+                    Some(last) => {
+                        if last.1 > finished {
+                            needs.deps.push((last.1, 0));
+                            needs.why |= SAME_QUEUE;
+                        }
+                        last.1 = number;
+                    }
+                    None => self.last_of.push((title.queue, number)),
+                }
+                if self.last_of.len() > 64 {
+                    self.last_of.retain(|l| l.1 > finished);
+                }
+            }
+        }
+        self.out.push_back((number, card, textures.iter().map(|t| (t.0, t.1)).collect()));
+        while self.out.len() > 256 {
+            self.out.pop_front();
+        }
+        needs
+    }
+}
+
+/// What was sent, by submission number: its submission fence value and the
+/// queue its last list ran on (which signals that value on its own fence,
+/// [`finish`]).
+#[derive(Default)]
+struct Given {
+    by_number: std::collections::BTreeMap<u64, (u64, Engine)>,
+}
+
+impl Given {
+    fn note(&mut self, number: u64, value: u64, last: Engine) {
+        self.by_number.insert(number, (value, last));
+        while self.by_number.len() > 4096 {
+            self.by_number.pop_first();
+        }
+    }
+}
+
+/// The value of the other queue's own fence that a run of lists on `engine`,
+/// over places up to `last_at` of its submission's order, has to wait for
+/// (0: none), by `needs` (`None`: not known, everything). `everything` is
+/// the value behind all the other queue was given. A submission up to
+/// `finished` needs nothing; one whose last list ran on `engine` is behind
+/// already (a submission's runs are in order); one not sent, everything.
+fn target(needs: Option<&Needs>, engine: Engine, last_at: usize, sent: &Given, finished: u64, everything: u64) -> u64 {
+    let Some(needs) = needs.filter(|n| !n.full) else {
+        return everything;
+    };
+    let mut most = 0;
+    for &(number, at) in &needs.deps {
+        if at > last_at || number <= finished {
+            continue;
+        }
+        match sent.by_number.get(&number) {
+            Some(&(_, on)) if on == engine => {}
+            Some(&(value, _)) => most = most.max(value),
+            None => return everything,
+        }
+    }
+    most
+}
+
+/// The submissions placed and not sent: by number, then by submission fence
+/// value ([`bind`]).
+static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+static PLACED_NEEDS: Mutex<std::collections::BTreeMap<u64, Needs>> = Mutex::new(std::collections::BTreeMap::new());
+static BOUND: Mutex<std::collections::BTreeMap<u64, (u64, Needs)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Title queues (by list type) told to wait for a fence since their last
+/// submission was placed (with the overlap).
+static TITLE_WAITED: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+/// A title queue of list type `kind` was told to wait for a fence.
+pub(crate) fn title_waited(kind: u32) {
+    if real() && overlap() > 0 {
+        TITLE_WAITED[kind.min(3) as usize].store(true, Relaxed);
+    }
+}
+
+/// Work given to the host's direct queue outside the submissions since the
+/// start, or one of ours placed ([`direct_used`]).
+static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Something was sent to the host's direct queue, or it was told to wait,
+/// outside a submission's own lists (title bytes sent up, an upload queue's
+/// copy, tile mappings, fills made beside a submission, one of ours): a
+/// compute submission after it begins behind everything given to the direct
+/// queue, as on the one queue (`DARNER_ASYNC_OVERLAP=2`; nothing otherwise).
+pub(crate) fn direct_used() {
+    if real() && overlap() >= 2 && !in_send() {
+        OUTSIDE.fetch_add(1, Relaxed);
+    }
+}
+
+thread_local! {
+    /// This thread is in [`send`]: what it sends to the direct queue is the
+    /// submission's own.
+    static IN_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_send() -> bool {
+    IN_SEND.get()
+}
+
+fn needs_placed(probe: &Probe, number: u64, card: bool, full: bool, finished: u64) {
+    let title = probe.title.as_ref();
+    let waited = title.is_some_and(|t| t.kind == 0) && TITLE_WAITED[0].swap(false, Relaxed);
+    let mut needs = {
+        let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.get_or_insert_with(Ledger::default).place(number, title, card, full || waited, &probe.textures, finished)
+    };
+    if waited {
+        needs.why |= TITLE_WAIT;
+    }
+    if title.is_none() {
+        // (Ours may name textures a compute list reads.)
+        direct_used();
+    }
+    let mut placed = PLACED_NEEDS.lock().unwrap_or_else(|e| e.into_inner());
+    placed.insert(number, needs);
+    while placed.len() > 512 {
+        placed.pop_first();
+    }
+}
+
+/// Submission `number` signals the submission fence with `value`.
+pub(crate) fn bind(number: u64, value: u64) {
+    if !(real() && overlap() > 0) {
+        return;
+    }
+    let Some(needs) = PLACED_NEEDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&number) else {
+        return;
+    };
+    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    bound.insert(value, (number, needs));
+    while bound.len() > 512 {
+        bound.pop_first();
+    }
+}
+
+/// Since the last line (`DARNER_ASYNC_QUEUE=1`): submissions with compute
+/// lists, runs sent to the compute queue, handoffs between the queues inside
+/// submissions; compute submissions that began behind everything on the
+/// direct queue (the level, nothing known of them or one of the reasons of
+/// [`Needs::full`], work outside the submissions), behind their own direct
+/// lists, behind a direct submission they need, free; submissions whose
+/// direct lists waited for the compute queue at their start, later (behind
+/// a part that did not), not at all; submission fence values signalled by
+/// the direct queue and by the third queue.
+static SENT2: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+const WITH_COMPUTE: usize = 0;
+const COMPUTE_RUNS: usize = 1;
+const HANDOFFS: usize = 2;
+const BEGAN_LEVEL: usize = 3;
+const BEGAN_FULL: usize = 4;
+const BEGAN_OUTSIDE: usize = 5;
+const BEGAN_OWN: usize = 6;
+const BEGAN_DEP: usize = 7;
+const BEGAN_FREE: usize = 8;
+const DIRECT_START: usize = 9;
+const DIRECT_LATER: usize = 10;
+const DIRECT_FREE: usize = 11;
+const SIGNAL_DIRECT: usize = 12;
+const SIGNAL_JOINED: usize = 13;
+/// Waits put on the direct queue for the compute queue outside submissions (tiles).
+const OUTSIDE_WAITS: usize = 14;
+/// Since the last line: why the submissions whose direct lists waited did
+/// ([`NEED_WHY`]).
+static WAIT_WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// For the frame-rate line, with `DARNER_ASYNC_QUEUE=1`.
+pub(crate) fn sent_line(frames: f64) {
+    if !real() || frames <= 0.0 {
+        return;
+    }
+    let take = |i: usize| SENT2[i].swap(0, Relaxed) as f64 / frames;
+    let s: Vec<f64> = (0..SENT2.len()).map(take).collect();
+    let why: Vec<String> = WAIT_WHY
+        .iter()
+        .zip(NEED_WHY)
+        .map(|(n, name)| format!("{name} {:.1}", n.swap(0, Relaxed) as f64 / frames))
+        .collect();
+    let p: Vec<f64> = PRELUDE_STATS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "host compute queue per frame (DARNER_ASYNC_QUEUE=1, overlap {}, reads {}, compute preludes {}): submissions with \
+         compute lists {:.1}, runs on the compute queue {:.1}, handoffs inside submissions {:.1}; compute submissions began behind \
+         everything on the direct queue {:.1} (the level {:.1}, a reason of their own {:.1}, work outside the submissions {:.1}), \
+         behind their own direct lists {:.1}, behind a direct submission they need {:.1}, free {:.1}; submissions whose direct \
+         lists waited for the compute queue at their start {:.1}, only further on {:.1}, not at all {:.1} (why they waited: {}); \
+         submission fence signalled by the direct queue {:.1}, by the third queue {:.1}; waits outside submissions {:.1}; \
+         textures compute lists found as they were {:.1}; compute lists' preludes as compute lists {:.1}, as direct lists {:.1}; \
+         draws left out of compute lists since the start {}, drawing state calls left out of them {}; title compute lists \
+         promoted to compute lists {}, kept direct as mixed {}",
+        overlap(),
+        reads(),
+        compute_preludes(),
+        s[WITH_COMPUTE],
+        s[COMPUTE_RUNS],
+        s[HANDOFFS],
+        s[BEGAN_LEVEL] + s[BEGAN_FULL] + s[BEGAN_OUTSIDE],
+        s[BEGAN_LEVEL],
+        s[BEGAN_FULL],
+        s[BEGAN_OUTSIDE],
+        s[BEGAN_OWN],
+        s[BEGAN_DEP],
+        s[BEGAN_FREE],
+        s[DIRECT_START],
+        s[DIRECT_LATER],
+        s[DIRECT_FREE],
+        why.join(", "),
+        s[SIGNAL_DIRECT],
+        s[SIGNAL_JOINED],
+        s[OUTSIDE_WAITS],
+        p[0],
+        p[1],
+        p[2],
+        crate::list::dropped_graphics(),
+        crate::list::dropped_state(),
+        crate::list::learned().0,
+        crate::list::learned().1
+    );
+}
+
+/// The host compute queue (`DARNER_ASYNC_QUEUE=1`), the third queue
+/// that moves the submission fence ([`finish`]), and the fences between them.
+#[cfg(windows)]
+struct Second {
+    queue: windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    joiner: windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    /// Hands a submission's runs of lists between the queues in order.
+    handoff: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    /// Each queue's own: the submission fence value of the last submission
+    /// whose last list ran on it ([`Engine`] order).
+    done: [windows::Win32::Graphics::Direct3D12::ID3D12Fence; 2],
+    state: Mutex<SendState>,
+}
+
+/// What [`send`] keeps between submissions (under its lock).
+#[derive(Default)]
+struct SendState {
+    /// The last handoff value.
+    next: u64,
+    /// Each queue's last value of its own fence.
+    last_done: [u64; 2],
+    /// The other queue's own fence value each queue waits behind already.
+    waited: [u64; 2],
+    /// The last submission fence value the third queue signals.
+    joined: u64,
+    /// [`OUTSIDE`] at the compute queue's last wait for everything on the direct queue.
+    outside: u64,
+    sent: Given,
+}
+
+#[cfg(windows)]
+static SECOND: OnceLock<Option<Second>> = OnceLock::new();
+
+/// The compute queue, made on first use.
+#[cfg(windows)]
+fn second(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<&'static Second> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    SECOND
+        .get_or_init(|| {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<Second> {
+                    let desc = D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        ..Default::default()
+                    };
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc)?;
+                    let joiner: ID3D12CommandQueue = device.CreateCommandQueue(&desc)?;
+                    Ok(Second {
+                        queue,
+                        joiner,
+                        handoff: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        done: [device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?],
+                        state: Mutex::default(),
+                    })
+                })()
+            };
+            match made {
+                Ok(s) => {
+                    tracing::info!(overlap = overlap(), reads = reads(), compute_preludes = compute_preludes(), "host compute queue made (DARNER_ASYNC_QUEUE=1)");
+                    Some(s)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host compute queue: the title's compute lists cannot run");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(windows)]
+impl Second {
+    fn on<'a>(
+        &'a self,
+        engine: Engine,
+        direct: &'a windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    ) -> &'a windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue {
+        match engine {
+            Engine::Direct => direct,
+            Engine::Compute => &self.queue,
+        }
+    }
+
+    /// Queue `to` waits for everything given to queue `from` so far.
+    ///
+    /// # Safety
+    /// Live queues.
+    unsafe fn hand(
+        &self,
+        state: &mut SendState,
+        direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        from: Engine,
+        to: Engine,
+    ) -> windows::core::Result<()> {
+        state.next += 1;
+        // SAFETY: the caller's; our fence.
+        unsafe {
+            self.on(from, direct).Signal(&self.handoff, state.next)?;
+            self.on(to, direct).Wait(&self.handoff, state.next)?;
+        }
+        let behind = state.last_done[from as usize];
+        let waited = &mut state.waited[to as usize];
+        *waited = (*waited).max(behind);
+        Ok(())
+    }
+
+    /// Queue `engine` waits for the other queue's own fence to reach
+    /// `value`, unless it is behind that already. Whether it waited.
+    ///
+    /// # Safety
+    /// Live queues.
+    unsafe fn wait_other(
+        &self,
+        state: &mut SendState,
+        direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        engine: Engine,
+        value: u64,
+    ) -> windows::core::Result<bool> {
+        let other = 1 - engine as usize;
+        if value <= state.waited[engine as usize] {
+            return Ok(false);
+        }
+        // (Reached already: nothing to put on the queue.)
+        // SAFETY: our fence.
+        if unsafe { self.done[other].GetCompletedValue() } < value {
+            // SAFETY: the caller's; our fence.
+            unsafe { self.on(engine, direct).Wait(&self.done[other], value)? };
+        }
+        state.waited[engine as usize] = value;
+        Ok(true)
+    }
+
+    /// The end of submission `value`, whose last list ran on `last`: that
+    /// queue signals its own fence, and the submission fence `fence` moves
+    /// to `value` once everything before it has run, on either queue.
+    /// Waits on the queues that work were what held them together before
+    /// ([`overlap`]): here a third queue waits, for the queue's own fence
+    /// and the value before. The direct queue signals it itself where
+    /// nothing the third queue was given is still to come.
+    ///
+    /// # Safety
+    /// Live queues; `fence` the submission fence, `value` its next value.
+    unsafe fn finish(
+        &self,
+        state: &mut SendState,
+        direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+        value: u64,
+        last: Engine,
+    ) -> windows::core::Result<()> {
+        // SAFETY: the caller's; our fences.
+        unsafe {
+            self.on(last, direct).Signal(&self.done[last as usize], value)?;
+            state.last_done[last as usize] = value;
+            if last == Engine::Direct && fence.GetCompletedValue() >= state.joined {
+                direct.Signal(fence, value)?;
+                SENT2[SIGNAL_DIRECT].fetch_add(1, Relaxed);
+            } else {
+                self.joiner.Wait(&self.done[last as usize], value)?;
+                self.joiner.Wait(fence, value.saturating_sub(1))?;
+                self.joiner.Signal(fence, value)?;
+                state.joined = value;
+                SENT2[SIGNAL_JOINED].fetch_add(1, Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sends `lists` (`ExecuteCommandLists` calls cut before each of `cuts`) as
+/// the submission whose submission fence value is `value`, signalling
+/// `fence` to it behind the last of them. `firsts`: where each place of the
+/// submission's order begins in `lists`. Runs of lists of one type go to
+/// that type's queue, in order, each queue waiting for the other's run
+/// before it; with [`overlap`] each waits for the other queue only where
+/// the submission needs it ([`Needs`], [`target`]). `None`, nothing sent:
+/// without the switch, or without compute lists and the overlap.
+///
+/// # Safety
+/// Closed lists; `fence` is the direct queue's submission fence, `value`
+/// the next value for it, given in order.
+#[cfg(windows)]
+pub(crate) unsafe fn send(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    value: u64,
+    lists: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>],
+    cuts: &[usize],
+    firsts: &[usize],
+) -> Option<windows::core::Result<()>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !real() {
+        return None;
+    }
+    // SAFETY: a plain query of a closed list.
+    let compute_at = |i: usize| lists[i].as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let any = (0..lists.len()).any(compute_at);
+    let level = overlap();
+    if !any && level == 0 {
+        return None;
+    }
+    let Some(s) = second(device) else {
+        return any.then(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
+    };
+    let bound = BOUND.lock().unwrap_or_else(|e| e.into_inner()).remove(&value);
+    let (number, needs) = match bound {
+        Some((number, needs)) => (Some(number), Some(needs)),
+        None => (None, None),
+    };
+    let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
+    let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+    IN_SEND.set(true);
+    if any {
+        SENT2[WITH_COMPUTE].fetch_add(1, Relaxed);
+    }
+    // The place of the submission's order list `i` is in.
+    let at = |i: usize| firsts.partition_point(|&f| f <= i).saturating_sub(1);
+    // SAFETY: the caller's.
+    let sent = unsafe {
+        (|| -> windows::core::Result<Engine> {
+            let ends: Vec<usize> = (1..lists.len())
+                .filter(|&i| cuts.contains(&i) || compute_at(i) != compute_at(i - 1))
+                .chain([lists.len()])
+                .collect();
+            let mut on: Option<Engine> = None;
+            let mut from = 0;
+            let mut waited_direct: Option<bool> = None;
+            let mut began = false;
+            for to in ends {
+                if from == to {
+                    continue;
+                }
+                let engine = if compute_at(from) { Engine::Compute } else { Engine::Direct };
+                let last_at = at(to - 1);
+                let everything = state.last_done[1 - engine as usize];
+                match on {
+                    Some(was) if was != engine => {
+                        s.hand(&mut state, direct, was, engine)?;
+                        SENT2[HANDOFFS].fetch_add(1, Relaxed);
+                        if engine == Engine::Compute && !began {
+                            SENT2[BEGAN_OWN].fetch_add(1, Relaxed);
+                        }
+                    }
+                    None if engine == Engine::Compute => {
+                        // The compute queue begins behind everything on the
+                        // direct queue, or behind what it needs there.
+                        let outside = OUTSIDE.load(Relaxed);
+                        let why = if level < 2 {
+                            Some(BEGAN_LEVEL)
+                        } else if needs.as_ref().is_none_or(|n| n.full) {
+                            Some(BEGAN_FULL)
+                        } else if outside != state.outside {
+                            Some(BEGAN_OUTSIDE)
+                        } else {
+                            None
+                        };
+                        if let Some(why) = why {
+                            s.hand(&mut state, direct, Engine::Direct, Engine::Compute)?;
+                            state.outside = outside;
+                            SENT2[why].fetch_add(1, Relaxed);
+                        } else {
+                            let wanted = target(needs.as_ref(), engine, last_at, &state.sent, finished, everything);
+                            let waited = wanted > 0 && s.wait_other(&mut state, direct, engine, wanted)?;
+                            SENT2[if waited { BEGAN_DEP } else { BEGAN_FREE }].fetch_add(1, Relaxed);
+                        }
+                    }
+                    _ if level > 0 => {
+                        // A run of the same queue (behind a cut), or the
+                        // direct queue's first: behind what this part needs.
+                        let wanted = target(needs.as_ref(), engine, last_at, &state.sent, finished, everything);
+                        let waited = wanted > 0 && s.wait_other(&mut state, direct, engine, wanted)?;
+                        if engine == Engine::Direct && waited && waited_direct.is_none() {
+                            waited_direct = Some(on.is_none());
+                        }
+                    }
+                    _ => {}
+                }
+                let queue = s.on(engine, direct);
+                super::before_send(queue);
+                if engine == Engine::Compute {
+                    SENT2[COMPUTE_RUNS].fetch_add(1, Relaxed);
+                    began = true;
+                }
+                queue.ExecuteCommandLists(&lists[from..to]);
+                on = Some(engine);
+                from = to;
+            }
+            if level > 0 {
+                match waited_direct {
+                    Some(true) => SENT2[DIRECT_START].fetch_add(1, Relaxed),
+                    Some(false) => SENT2[DIRECT_LATER].fetch_add(1, Relaxed),
+                    None => SENT2[DIRECT_FREE].fetch_add(1, Relaxed),
+                };
+                if waited_direct.is_some() {
+                    let why = needs.as_ref().map_or(UNPLACED, |n| n.why);
+                    for (i, n) in WAIT_WHY.iter().enumerate() {
+                        if why & (1 << i) != 0 {
+                            n.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            }
+            let last = on.unwrap_or(Engine::Direct);
+            if level == 0 {
+                // One queue at a time: the compute queue signals the
+                // submission fence in order, and the direct queue waits for
+                // it, so all it runs later is behind this submission.
+                if last == Engine::Compute {
+                    s.queue.Wait(fence, value - 1)?;
+                    s.queue.Signal(fence, value)?;
+                    direct.Wait(fence, value)?;
+                } else {
+                    direct.Signal(fence, value)?;
+                }
+            } else {
+                s.finish(&mut state, direct, fence, value, last)?;
+            }
+            Ok(last)
+        })()
+    };
+    IN_SEND.set(false);
+    let last = match sent {
+        Ok(last) => last,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Some(number) = number {
+        state.sent.note(number, value, last);
+    }
+    Some(Ok(()))
+}
+
+/// Signals the submission fence `fence` with `value` behind what was given
+/// to the direct queue `direct` outside [`send`] (a fetch of what shaders
+/// wrote, a timing): with the overlap, in its order with the third queue's
+/// signals ([`Second::finish`]).
+///
+/// # Safety
+/// Live queue and fence; `value` the fence's next value, given in order.
+#[cfg(windows)]
+pub(crate) unsafe fn signal(
+    direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    value: u64,
+) -> windows::core::Result<()> {
+    if real()
+        && overlap() > 0
+        && let Some(Some(s)) = SECOND.get()
+    {
+        let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the caller's.
+        return unsafe { s.finish(&mut state, direct, fence, value, Engine::Direct) };
+    }
+    // SAFETY: the caller's.
+    unsafe { direct.Signal(fence, value) }
+}
+
+/// Anything else sent to the direct queue (tile mappings and the like):
+/// with the overlap it waits for all compute work given so far first, and a
+/// compute submission after it begins behind it.
+///
+/// # Safety
+/// A live queue.
+#[cfg(windows)]
+pub(crate) unsafe fn settle_all(direct: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) {
+    if !(real() && overlap() > 0) {
+        return;
+    }
+    direct_used();
+    let Some(Some(s)) = SECOND.get() else {
+        return;
+    };
+    let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+    let everything = state.last_done[Engine::Compute as usize];
+    // SAFETY: the caller's; our fence.
+    if everything > 0 && let Ok(true) = unsafe { s.wait_other(&mut state, direct, Engine::Direct, everything) } {
+        SENT2[OUTSIDE_WAITS].fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod needs_tests {
+    use super::*;
+
+    fn title(queue: usize, after: Vec<(usize, u64)>) -> Title {
+        Title { kind: COMPUTE, queue, after }
+    }
+
+    /// Copies in the card's memory and textures one of them writes order two
+    /// submissions; two that only read a texture, and submissions that have
+    /// finished, do not.
+    #[test]
+    fn needs_come_from_card_copies_and_written_textures() {
+        let mut ledger = Ledger::default();
+        let t = title(0, Vec::new());
+        ledger.place(1, Some(&t), true, false, &[(7, false, 0)], 0);
+        ledger.place(2, Some(&t), false, false, &[(8, true, 0)], 0);
+        let read = ledger.place(3, Some(&t), false, false, &[(7, false, 2)], 0);
+        assert_eq!(read.deps, Vec::new(), "a texture only read on both sides");
+        let written = ledger.place(4, Some(&t), true, false, &[(8, false, 3)], 0);
+        assert_eq!(written.deps, vec![(1, 0), (2, 3)]);
+        assert_eq!(written.why, CARD | TEXTURE);
+        let later = ledger.place(5, Some(&t), true, false, &[(8, false, 0)], 4);
+        assert_eq!(later.deps, Vec::new(), "all before it have finished");
+    }
+
+    /// A passed wait for a memory value is needed from its part on; the
+    /// title queue's submission before is needed from the start.
+    #[test]
+    fn values_from_their_part_and_the_queue_before() {
+        let mut ledger = Ledger::default();
+        ledger.place(1, Some(&title(0xa0, Vec::new())), false, false, &[], 0);
+        let n = ledger.place(2, Some(&title(0xb0, vec![(3, 1)])), false, false, &[], 0);
+        assert_eq!((n.deps, n.why), (vec![(1, 3)], VALUE));
+        let q = ledger.place(3, Some(&title(0xa0, Vec::new())), false, false, &[], 0);
+        assert_eq!((q.deps, q.why), (vec![(1, 0)], SAME_QUEUE));
+        let ours = ledger.place(4, None, false, false, &[], 0);
+        assert!(ours.full);
+        assert_eq!(ours.why, OURS);
+    }
+
+    /// A run waits for the other queue's fence at the value of the latest
+    /// submission it needs that ended there; not for one that ended on its
+    /// own queue, one that has finished, or one needed from a later part.
+    #[test]
+    fn a_run_waits_for_what_its_parts_need_on_the_other_queue() {
+        let mut sent = Given::default();
+        sent.note(1, 11, Engine::Compute);
+        sent.note(2, 12, Engine::Direct);
+        sent.note(3, 13, Engine::Compute);
+        let needs = Needs { full: false, deps: vec![(1, 0), (2, 0), (3, 4)], why: 0 };
+        assert_eq!(target(Some(&needs), Engine::Direct, 0, &sent, 0, 99), 11);
+        assert_eq!(target(Some(&needs), Engine::Direct, 4, &sent, 0, 99), 13);
+        assert_eq!(target(Some(&needs), Engine::Direct, 4, &sent, 3, 99), 0, "finished");
+        assert_eq!(target(Some(&needs), Engine::Compute, 4, &sent, 0, 99), 12);
+        let unsent = Needs { deps: vec![(9, 0)], ..Needs::default() };
+        assert_eq!(target(Some(&unsent), Engine::Direct, 0, &sent, 0, 99), 99, "not sent: everything");
+        assert_eq!(target(None, Engine::Direct, 0, &sent, 0, 99), 99, "not known: everything");
+        let full = Needs { full: true, ..Needs::default() };
+        assert_eq!(target(Some(&full), Engine::Direct, 0, &sent, 0, 99), 99);
+    }
+
+    /// A compute list leaves a texture as it is only where it reads it in
+    /// one state throughout and the texture's state holds that one.
+    #[test]
+    fn a_compute_list_leaves_only_what_it_reads_as_found() {
+        let reading = |first, last, moved, real| real != first && real & first == first && held_for_reading(first, last, moved) && real & !READS == 0;
+        assert!(reading(0x40, 0x40, false, 0xC0));
+        assert!(!reading(0x40, 0x40, true, 0xC0), "moved in the list");
+        assert!(!reading(0x8, 0x8, false, 0x8 | 0x40), "unordered access writes");
+        assert!(!reading(0x40, 0x40, false, 0x20 | 0x40), "depth read is not a plain read");
+        assert!(!reading(0x40, 0x8, false, 0xC0), "ends in another state");
+    }
+
+    /// The first place of a submission's order where a texture it shares
+    /// with another is written by either.
+    #[test]
+    fn conflicts_are_found_at_their_first_place() {
+        let ours = [(1, false, 2), (3, true, 5), (4, false, 1)];
+        assert_eq!(conflict(&ours, &[(1, false), (4, false)]), None);
+        assert_eq!(conflict(&ours, &[(1, true), (3, false)]), Some(2));
+        assert_eq!(conflict(&ours, &[(3, false), (4, true)]), Some(1));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod gpu_tests {
+    use super::*;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    /// With the third queue moving the submission fence, a direct
+    /// submission behind a compute one that is held runs on, the fence does
+    /// not pass the compute one, and both are counted once it has run.
+    #[test]
+    fn the_direct_queue_runs_on_while_the_fence_waits_for_compute_work() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(s) = second(&host.device) else {
+            return;
+        };
+        // SAFETY: our own fences and queues; every wait put on a queue is
+        // met before the test returns.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let probe: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            // Opens the gate however the test ends: a failed assert must not
+            // leave a queue waiting on it when the process exits, which the
+            // driver can only end by resetting the card.
+            struct Open<'a>(&'a ID3D12Fence);
+            impl Drop for Open<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: our own fence; signalling it from the CPU only lets the queues waiting on it go on.
+                    let _ = unsafe { self.0.Signal(1) };
+                }
+            }
+            let _open = Open(&gate);
+            let mut state = SendState::default();
+            // Submission 1 on the compute queue, held until the gate opens.
+            s.queue.Wait(&gate, 1).unwrap();
+            s.finish(&mut state, &host.queue, &fence, 1, Engine::Compute).unwrap();
+            // Submission 2 on the direct queue, then more direct work.
+            s.finish(&mut state, &host.queue, &fence, 2, Engine::Direct).unwrap();
+            host.queue.Signal(&probe, 1).unwrap();
+            probe.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0, "the direct queue stood behind compute work");
+            assert_eq!(fence.GetCompletedValue(), 0, "the fence passed the held compute submission");
+            gate.Signal(1).unwrap();
+            fence.SetEventOnCompletion(2, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0, "the fence did not reach the direct submission");
+            // Nothing held now: the direct queue signals the fence itself.
+            s.finish(&mut state, &host.queue, &fence, 3, Engine::Direct).unwrap();
+            fence.SetEventOnCompletion(3, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            eprintln!("the direct queue ran on while the fence waited for compute work, on the card");
+        }
     }
 }

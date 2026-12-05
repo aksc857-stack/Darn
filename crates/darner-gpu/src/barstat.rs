@@ -73,7 +73,11 @@ fn bucket(run: u32) -> usize {
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+#[track_caller]
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    if crate::host::two_queues::real() {
+        compute_check(list, barriers, std::panic::Location::caller());
+    }
     if on() {
         add(CALLS, 1);
         for b in barriers {
@@ -303,6 +307,51 @@ pub(crate) fn log(frames: f64) {
         hist(RUNS),
         hist(RUNS_IF_DROPPED),
     );
+}
+
+/// `DARNER_ASYNC_QUEUE=1`: a transition in a compute list to or from
+/// a state compute lists may not name is logged once per place and states.
+fn compute_check(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], at: &'static std::panic::Location<'static>) {
+    // Index buffer, render target, depth write and read, pixel shader
+    // resource, stream out, resolve dest and source.
+    const DRAWING: u32 = 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000;
+    use windows::core::Interface;
+    // SAFETY: a plain query.
+    let compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u32, u32)>>> = std::sync::Mutex::new(None);
+    for b in barriers {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            continue;
+        }
+        // SAFETY: the type says which member is set.
+        let t = unsafe { &b.Anonymous.Transition };
+        let (before, after) = (t.StateBefore.0 as u32, t.StateAfter.0 as u32);
+        // Both read states (0xC0) are what a compute list names as the
+        // non-pixel one alone (`HostList::for_kind`): not a drawing state.
+        let plain = |s: u32| if s & 0xC0 == 0xC0 { s & !0x80 } else { s };
+        if (plain(before) | plain(after)) & DRAWING == 0 {
+            continue;
+        }
+        ILLEGAL.lock().unwrap_or_else(|e| e.into_inner()).insert(list.as_raw() as usize);
+        if !compute {
+            continue;
+        }
+        let key = (at.to_string(), before, after);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.get_or_insert_with(Default::default).insert(key) {
+            tracing::error!(at = %at, before = format_args!("{before:#x}"), after = format_args!("{after:#x}"), "compute list barrier with a drawing state (async queue)");
+        }
+    }
+}
+
+/// Host lists (by pointer) that moved a texture to or from a drawing state
+/// since their last close (`DARNER_ASYNC_QUEUE=1`).
+static ILLEGAL: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the host list at `list` moved a texture to or from a drawing
+/// state since this was last asked.
+pub(crate) fn take_illegal(list: usize) -> bool {
+    ILLEGAL.lock().unwrap_or_else(|e| e.into_inner()).remove(&list)
 }
 
 #[cfg(test)]

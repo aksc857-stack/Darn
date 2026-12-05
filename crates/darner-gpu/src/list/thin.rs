@@ -132,7 +132,20 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        let recording = Arc::new(Recording::new(kind));
+        // `DARNER_ASYNC_QUEUE=1`: a title compute list that drew
+        // before is recorded as a direct list.
+        let owner = std::ptr::from_ref(self) as usize;
+        #[cfg(not(test))]
+        let asked = kind;
+        #[cfg(not(test))]
+        let kind = if compute_kind(kind) && !promoted(owner) { 0 } else { kind };
+        let mut recording = Recording::new(kind);
+        recording.owner = owner;
+        #[cfg(not(test))]
+        {
+            recording.learn = compute_kind(asked) && kind == 0;
+        }
+        let recording = Arc::new(recording);
         {
             let mut live = held(&LIVE);
             if live.len() >= 256 && live.len().is_power_of_two() {
@@ -190,6 +203,14 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        #[cfg(not(test))]
+        if let Some(r) = &self.recording
+            && (r.learn || compute_kind(r.kind))
+            && (graphics_op(op) || !(compute_safe_op(op) || drawing_state_op(op)))
+            && held(&MIXED).insert(r.owner)
+        {
+            LEARNED[1].fetch_add(1, Relaxed);
         }
         if coalesce() && repeats(&self.words, self.last, op, args) {
             REPEATS.fetch_add(1, Relaxed);
@@ -273,8 +294,151 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
+/// `DARNER_ASYNC_QUEUE=1`: title compute lists (their [`Front`]s)
+/// seen to draw; recorded as direct lists from their next recording on.
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+static MIXED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+/// Since the start: graphics calls left out of a compute list (`DARNER_ASYNC_QUEUE=1`).
+pub(crate) static DROPPED_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+
+/// A call a compute list cannot hold.
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+fn graphics_op(op: u64) -> bool {
+    [
+        Plain::DRAW as u64,
+        Plain::DRAW_INDEXED as u64,
+        Plain::DISPATCH_MESH as u64,
+        Plain::DISPATCH_MESH_X as u64,
+        Plain::RESOLVE as u64,
+        CLEAR_RTV,
+        CLEAR_DSV,
+    ]
+    .contains(&op)
+}
+
+/// Title compute lists recorded clean (as direct lists) so many times in a
+/// row, by [`Front`]; promoted to compute lists at [`learn_after`].
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+static CLEAN: Mutex<std::collections::BTreeMap<usize, u32>> = Mutex::new(std::collections::BTreeMap::new());
+/// Since the start: title compute lists promoted, and marked as mixed.
+pub(crate) static LEARNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Clean recordings before a title compute list becomes a compute list
+/// (`DARNER_ASYNC_LEARN`, default 30).
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+fn learn_after() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_ASYNC_LEARN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30))
+}
+
+/// Whether the title compute list `owner` is recorded as a compute list.
+#[cfg(not(test))]
+fn promoted(owner: usize) -> bool {
+    !held(&MIXED).contains(&owner) && held(&CLEAN).get(&owner).is_some_and(|&n| n >= learn_after())
+}
+
+/// A learning recording of `owner` closed; `illegal`: it held what a compute
+/// list cannot.
+#[cfg(not(test))]
+fn learned(owner: usize, illegal: bool) {
+    if illegal {
+        if held(&MIXED).insert(owner) {
+            LEARNED[1].fetch_add(1, Relaxed);
+        }
+        held(&CLEAN).remove(&owner);
+        return;
+    }
+    let mut clean = held(&CLEAN);
+    let n = clean.entry(owner).or_insert(0);
+    *n += 1;
+    if *n == learn_after() {
+        LEARNED[0].fetch_add(1, Relaxed);
+    }
+}
+
+/// Calls a compute list holds as they are (`DARNER_ASYNC_QUEUE=1`):
+/// a title compute list that makes any other call, but for
+/// [`drawing_state_op`], stays a direct list.
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+fn compute_safe_op(op: u64) -> bool {
+    [
+        RESET,
+        CLOSE,
+        UPLOAD,
+        EXTERNAL,
+        BARRIER,
+        BARRIER_GROUPS,
+        HEAPS,
+        COMPUTE_CONSTANTS,
+        Plain::COMPUTE_TABLE as u64,
+        Plain::COMPUTE_CONSTANT as u64,
+        Plain::COMPUTE_VIEW as u64,
+        Plain::SET_PIPELINE as u64,
+        Plain::DISPATCH as u64,
+        Plain::DISPATCH_X as u64,
+        Plain::COPY_BUFFER as u64,
+        Plain::COPY_RESOURCE as u64,
+        Plain::COPY_RESOURCE_X as u64,
+        Plain::COPY_MEMORY as u64,
+        Plain::EXECUTE_INDIRECT as u64,
+        Plain::WRITE32 as u64,
+        Plain::WRITE64 as u64,
+        Plain::WAIT_VALUE as u64,
+        Plain::WAIT_VALUE64 as u64,
+        Plain::SYNC as u64,
+    ]
+    .contains(&op)
+}
+
+/// Drawing state a compute list cannot hold (left out there: it has no draws).
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+fn drawing_state_op(op: u64) -> bool {
+    [
+        GRAPHICS_CONSTANTS,
+        Plain::GRAPHICS_TABLE as u64,
+        Plain::GRAPHICS_CONSTANT as u64,
+        Plain::GRAPHICS_VIEW as u64,
+        VIEWPORTS,
+        SCISSORS,
+        BLEND_FACTOR,
+        INDEX_BUFFER,
+        VERTEX_BUFFERS,
+        TARGETS,
+        Plain::TOPOLOGY as u64,
+        Plain::STENCIL_REF as u64,
+        Plain::DEPTH_BOUNDS as u64,
+        Plain::SAMPLE_MASK as u64,
+    ]
+    .contains(&op)
+}
+
+/// Since the start: drawing state calls left out of compute lists (`DARNER_ASYNC_QUEUE=1`).
+pub(crate) static DROPPED_STATE: AtomicU64 = AtomicU64::new(0);
+
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// As [`BACKS`], those with a host compute list (`DARNER_ASYNC_QUEUE=1`).
+// (Read by the translation alone, which tests stand in for.)
+#[cfg_attr(test, allow(dead_code))]
+static COMPUTE_BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The pool for a list of ours whose host list is (or is to be) of this kind.
+#[cfg(not(test))]
+fn backs(compute: bool) -> &'static Mutex<Vec<usize>> {
+    if compute { &COMPUTE_BACKS } else { &BACKS }
+}
+
+/// Whether a list of ours of title kind `kind` has a host compute list.
+#[cfg(not(test))]
+fn compute_kind(kind: u32) -> bool {
+    kind == crate::host::two_queues::COMPUTE && crate::host::two_queues::real()
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -289,6 +453,13 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    /// The title list (its [`Front`]) recorded.
+    owner: usize,
+    /// A title compute list recorded as a direct list while it is learned
+    /// whether it holds only what a compute list can (`DARNER_ASYNC_QUEUE=1`).
+    // (Read by the translation alone, which tests stand in for.)
+    #[cfg_attr(test, allow(dead_code))]
+    learn: bool,
     /// When the title last submitted it (`crate::heap_twin::stamp`; 0
     /// without the twin).
     pub(crate) twin_seq: AtomicU64,
@@ -325,6 +496,8 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            owner: 0,
+            learn: false,
             twin_seq: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
@@ -401,6 +574,13 @@ impl Recording {
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        #[cfg(not(test))]
+        if closed && self.learn {
+            // SAFETY: a list of ours.
+            let illegal = unsafe { (*back.cast::<List>()).host.as_ref() }
+                .is_none_or(|h| h.last_illegal.load(Relaxed));
+            learned(self.owner, illegal);
+        }
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
@@ -458,6 +638,9 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            #[cfg(not(test))]
+            held(backs(compute_kind(self.kind))).push(inner.back);
+            #[cfg(test)]
             held(&BACKS).push(inner.back);
         }
     }
@@ -482,12 +665,12 @@ fn back_list(_kind: u32) -> This {
 /// A list of ours, closed.
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(backs(compute_kind(kind))).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let list: This = Box::into_raw(super::boxed_with(kind, std::ptr::null(), false, compute_kind(kind))).cast_const().cast();
     super::close(list);
     list
 }
@@ -1087,6 +1270,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
+        }
+        #[cfg(not(test))]
+        // SAFETY: a list of ours.
+        if (graphics_op(op) || drawing_state_op(op)) && unsafe { (*list.cast::<List>()).host.as_ref() }.is_some_and(|h| h.compute) {
+            // (A draw's title list is marked: drawn on the direct queue next time.)
+            if graphics_op(op) {
+                DROPPED_GRAPHICS.fetch_add(1, Relaxed);
+            } else {
+                DROPPED_STATE.fetch_add(1, Relaxed);
+            }
+            continue;
         }
         if run_plain(op, list, w) {
             continue;

@@ -159,6 +159,10 @@ pub(super) unsafe fn send(
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));
                 }
             }
+            // (A compute submission after it begins behind it.)
+            if host.queue.as_raw() == drawing.as_raw() {
+                super::two_queues::direct_used();
+            }
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(total, Ordering::Relaxed);
             Ok(slot)
