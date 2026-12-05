@@ -426,5 +426,21 @@ function Complete-PreloadWindow($sync, [string]$Note, [bool]$Ok) {
 }
 
 function Close-PreloadWindow($sync) {
-    if ($sync) { $sync.Close = $true }
+    if (-not $sync) { return }
+    $sync.Close = $true
+    $ps = $sync.PowerShell
+    if (-not $ps) { return }
+    # The timer closes the form on its STA thread. Let its callback finish
+    # before the launcher's PowerShell exits and stops the UI pipeline.
+    # A blocked display must still let the launcher finish.
+    $async = $sync.Async
+    if (-not $async.AsyncWaitHandle.WaitOne(5000)) { return }
+    $rs = $ps.Runspace
+    try { [void]$ps.EndInvoke($async) }
+    catch { $sync.Error = "$_" }
+    finally {
+        $sync.PowerShell = $null
+        $ps.Dispose()
+        $rs.Dispose()
+    }
 }
