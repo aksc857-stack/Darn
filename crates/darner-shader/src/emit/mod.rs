@@ -150,7 +150,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, guest_view_limit, program_key, raw_views, set_guest_view_limit, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -507,6 +507,24 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with the thread-local test override `key` set to `value`
+/// (tests only; restores the previous override on unwind).
+#[cfg(test)]
+pub(crate) fn with_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<Option<T>>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<Option<T>>>, Option<T>);
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(key, key.replace(Some(value)));
+    f()
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
@@ -657,6 +675,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
+    out.extend_from_slice(&shader::guest_view_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
@@ -2412,6 +2431,39 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn both_cache_keys_follow_the_guest_null_slot() {
+        use super::*;
+        let keys = |guest| with_setting(&shader::TEST_VIEW_LIMITS, (999_999, guest), || {
+            (translation_fingerprint(), lower::host_settings())
+        });
+        let (translation, runtime) = keys(606_782);
+        let (other_translation, other_runtime) = keys(475_710);
+        assert_ne!(translation, other_translation);
+        assert_ne!(runtime, other_runtime);
+    }
+
+    /// A guest handle reads the guest null for an index in the host's
+    /// private range; a host handle (a table's, a memory window's) reads it.
+    #[test]
+    fn a_private_index_clamps_to_the_guest_null_only_through_a_guest_handle() {
+        use super::*;
+        use shader::{HeapRange, Shader};
+        with_setting(&shader::TEST_VIEW_LIMITS, (999_999, 606_782), || {
+            let mut s = Shader::new(false);
+            let private = s.m.i32(700_000);
+            for range in [HeapRange::Guest, HeapRange::Host] {
+                s.heap_handle_at(s.entry, private, false, false, (11, 0), range);
+            }
+            let mins: Vec<_> = s.m.call_args("dx.op.binary.i32")
+                .map(|args| (s.m.int_value(args[0]), s.m.int_value(args[2]))).collect();
+            assert_eq!(mins, [(Some(40), Some(606_782)), (Some(40), Some(999_999))]);
+            let indices: Vec<_> = s.m.call_args("dx.op.createHandleFromHeap")
+                .map(|args| s.m.address_value(args[1], &[])).collect();
+            assert_eq!(indices, [Some(606_782), Some(700_000)]);
+        });
+    }
 
     /// `DARNER_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
     /// folded, with barriers around their LDS that the plain fold has not. From

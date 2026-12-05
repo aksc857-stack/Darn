@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{HeapRange, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
@@ -50,6 +50,28 @@ pub(crate) mod keep_old;
 pub(crate) mod lds_batch;
 
 type Why = &'static str;
+
+/// The range of descriptor `src`'s index: [`HeapRange::Guest`] when every
+/// reachable leaf (per-lane fetches and nested choices included) is a
+/// `ResourceDescriptorHeap` load, [`HeapRange::Host`] once one is a table's,
+/// as only a root table can carry a base the host rewrote into its dynamic
+/// tables. The second result says whether every leaf has a raw twin for a raw
+/// buffer access.
+fn descriptor_heap_range(src: &Source, root_at: impl Fn(Site) -> Option<RootType>) -> (HeapRange, bool) {
+    let leaves = src.leaves();
+    let mut range = HeapRange::Guest;
+    for leaf in &leaves {
+        let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+            return (HeapRange::Host, false);
+        };
+        match root_at(*load) {
+            Some(RootType::ResourceHeap) => {}
+            Some(RootType::Table) => range = HeapRange::Host,
+            _ => return (HeapRange::Host, false),
+        }
+    }
+    if leaves.is_empty() { (HeapRange::Host, false) } else { (range, true) }
+}
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -1117,9 +1139,9 @@ pub fn sampled_marks_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// what it writes for the console's own hardware, and the guest bindless limit.
+pub fn host_settings() -> [u32; 5] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), super::shader::guest_view_limit()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3754,7 +3776,7 @@ impl<'a> Lower<'a> {
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self.s.heap_handle_at(c, slot, false, true, (11 | 0x1000 | coherent, 0), HeapRange::Host);
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3932,7 +3954,7 @@ impl<'a> Lower<'a> {
     /// in `block`.
     fn memory_handle(&mut self, block: usize, slot: V) -> V {
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))
+        self.s.heap_handle_at(block, slot, false, true, (11 | 0x1000 | coherent, 0), HeapRange::Host)
     }
 
     /// The earlier look (its place in `looks`) a read from `base` in the
@@ -9001,13 +9023,13 @@ impl<'a> Lower<'a> {
         sampler: bool,
         per_lane: bool,
         props: (u32, u32),
-        bounded: bool,
+        range: HeapRange,
         mark_key: Option<MarkKey>,
     ) -> V {
-        let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+        let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, range);
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
-        if !sampler && !bounded && texture && sampled_marks_on() {
+        if !sampler && range != HeapRange::Bounded && texture && sampled_marks_on() {
             self.heap_indices.insert(h, (index, per_lane, mark_key));
         }
         h
@@ -9175,7 +9197,7 @@ impl<'a> Lower<'a> {
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
-        site: Site,
+        _site: Site,
         src: &Source,
         sampler: bool,
         props: (u32, u32),
@@ -9235,44 +9257,41 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
-            Source::Phi { block, args } => {
-                let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                Ok(self.source_heap_handle(src, phi, sampler, false, props, None))
-            }
-            Source::Select { scc, args } => {
-                // The heap index of each choice, picked by SCC (uniform).
-                let [
-                    Source::Loaded { load: a, first: fa },
-                    Source::Loaded { load: b, first: fb },
-                ] = args[..]
-                else {
-                    return Err("a descriptor chosen by a condition");
-                };
-                let cond = match self.get(*scc)? {
-                    Val::Bit(x) => x,
-                    _ => return Err("SCC without a value"),
-                };
-                let set = self.heap_index(a, fa, sampler)?;
-                let clear = self.heap_index(b, fb, sampler)?;
-                let index = self.s.m.select(self.cur, cond, set, clear);
-                let mark_key = (!sampler).then_some(MarkKey::Select(*scc, a, fa, b, fb));
-                Ok(self.source_heap_handle(src, index, sampler, false, props, mark_key))
-            }
-            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
-                // A descriptor each lane has its own of (a waterfall loop
-                // reads it from the first active lane): each lane's heap
-                // index, non-uniform.
-                let index = self.lane_heap_index(src, sampler)?;
+            Source::Phi { .. } | Source::Select { .. } | Source::Fetched { .. }
+            | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                let (merged_range, _) = self.heap_roots(src, sampler);
+                // Once merged with a table, the index may legally name a private slot.
+                // Bound guest leaves on their own edges while their root is still known.
+                let guest = super::shader::guest_view_limit();
+                let leaf_limit = (!sampler && merged_range == HeapRange::Host && guest != 0
+                    && guest < super::shader::view_heap_limit()).then_some(guest);
+                let (index, per_lane) = self.descriptor_index(src, sampler, leaf_limit)?;
                 let mark_key = match src {
+                    Source::Select { scc, args } if !sampler => match args[..] {
+                        [Source::Loaded { load: a, first: fa }, Source::Loaded { load: b, first: fb }] =>
+                            Some(MarkKey::Select(*scc, a, fa, b, fb)),
+                        _ => None,
+                    },
                     Source::Fetched { load, first } if !sampler => {
                         Some(MarkKey::FetchedSite(*load, *first))
                     }
                     _ => None,
                 };
-                Ok(self.source_heap_handle(src, index, sampler, true, props, mark_key))
+                Ok(self.source_heap_handle(src, index, sampler, per_lane, props, mark_key))
             }
         }
+    }
+
+    fn descriptor_root(&self, load: Site) -> Option<RootType> {
+        let address = self.scalar.get(&load)?;
+        Some(self.x.native.layout.get(address.param)?.root)
+    }
+
+    fn heap_roots(&self, src: &Source, sampler: bool) -> (HeapRange, bool) {
+        if sampler {
+            return (HeapRange::Host, false);
+        }
+        descriptor_heap_range(src, |load| self.descriptor_root(load))
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -9280,53 +9299,65 @@ impl<'a> Lower<'a> {
     /// heap itself (or picked and read as a constant buffer), the host's raw
     /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
     /// the view does. Everything else (textures, typed buffers, tables'
-    /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// constant buffers) stays in place. The range accompanies the index
+    /// through both ordinary handles and the separate AMD size-query handle.
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, HeapRange) {
+        let roots = self.heap_roots(src, sampler);
+        self.raw_view_index(index, props, roots)
+    }
+
+    /// [`Lower::raw_twin`] for roots already found ([`descriptor_heap_range`]):
+    /// a guest index is bounded by its own null before the twin bit is set,
+    /// so it cannot pick the twin of a dynamic table's slot.
+    fn raw_view_index(
+        &mut self,
+        index: V,
+        props: (u32, u32),
+        (range, heap_or_table): (HeapRange, bool),
+    ) -> (V, HeapRange) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
         let first = super::shader::raw_views();
-        let picked = |leaf: &&Source| {
-            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
-                return false;
-            };
-            self.scalar
-                .get(load)
-                .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| {
-                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
-                })
+        let twin = match props.0 & 0xff {
+            RAW => heap_or_table,
+            CONSTANT => range == HeapRange::Guest,
+            _ => false,
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+        if first == 0 || !twin {
+            return (index, range);
         }
-        let c = self.cur;
-        let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
+        let index = self.clamp_heap_index(index, range.limit(first - 1));
+        let first = self.s.m.i32(first);
+        (self.s.m.bin(self.cur, Bin::Or, index, first), HeapRange::Bounded)
+    }
+
+    /// `index`, at most `limit`.
+    fn clamp_heap_index(&mut self, index: V, limit: u32) -> V {
+        let last = self.s.m.i32(limit);
         let i32t = self.s.t.i32;
         // (As `dx.op.binary` UMin, see `heap_handle`.)
-        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let index = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
-        (self.s.m.bin(c, Bin::Or, index, first), true)
+        index
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
-    /// heap index at its end and the join picks one with a phi; a
-    /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
-    fn descriptor_phi(
+    /// heap index at its end and the join picks one with a phi. An edge no
+    /// active lane takes gives index zero. Resource tracking bounds nested joins.
+    fn descriptor_phi<'s>(
         &mut self,
         block: usize,
-        args: &[Source],
+        args: impl Iterator<Item = Option<&'s Source>>,
         sampler: bool,
-        depth: u32,
-    ) -> Result<V, Why> {
+        leaf_limit: Option<u32>,
+        mut per_lane: bool,
+    ) -> Result<(V, bool), Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
         let mut incoming = Vec::new();
@@ -9336,24 +9367,22 @@ impl<'a> Lower<'a> {
             }
             let tail = self.tail[q].ok_or(WHY)?;
             let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let index = match arg {
-                Source::Loaded { load, first } => {
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    index?
-                }
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
-                }
-                _ => return Err(WHY),
+            let index = if let Some(arg) = arg {
+                let here = std::mem::replace(&mut self.cur, at);
+                let edge_index = self.descriptor_index(arg, sampler, leaf_limit);
+                self.cur = here;
+                let (index, varies) = edge_index?;
+                per_lane |= varies;
+                index
+            } else {
+                self.s.m.i32(0)
             };
             incoming.push((index, at));
         }
         let join = self.block[block].ok_or(WHY)?;
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
-        Ok(phi)
+        Ok((phi, per_lane))
     }
 
     /// Registers an immediate sampler constant and returns its slot index: a
@@ -9552,18 +9581,27 @@ impl<'a> Lower<'a> {
         Ok(Some(v))
     }
 
-    /// The heap index of a descriptor that may differ between lanes,
-    /// computed in the current block (or, chosen by control flow, at the
-    /// join).
-    fn lane_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+    /// The heap index and whether it varies by lane. Carry the enclosing
+    /// choice's guest bound down to each load, including through nested phis.
+    fn descriptor_index(&mut self, src: &Source, sampler: bool, leaf_limit: Option<u32>) -> Result<(V, bool), Why> {
         match src {
-            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
-            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                let (mut index, per_lane) = if matches!(src, Source::Fetched { .. }) {
+                    (self.fetched_index(*load, *first, sampler)?, true)
+                } else {
+                    (self.heap_index(*load, *first, sampler)?, self.x.res.waterfall.loads.contains(load))
+                };
+                if let Some(limit) = leaf_limit && self.descriptor_root(*load) == Some(RootType::ResourceHeap) {
+                    index = self.clamp_heap_index(index, limit);
+                }
+                Ok((index, per_lane))
+            }
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
                 };
-                let cond = if matches!(src, Source::Lanes { .. }) {
+                let per_lane = matches!(src, Source::Lanes { .. });
+                let cond = if per_lane {
                     let &m = self
                         .x
                         .st
@@ -9578,39 +9616,16 @@ impl<'a> Lower<'a> {
                         _ => return Err("SCC without a value"),
                     }
                 };
-                let set = self.lane_heap_index(a, sampler)?;
-                let clear = self.lane_heap_index(b, sampler)?;
-                Ok(self.s.m.select(self.cur, cond, set, clear))
+                let (set, set_varies) = self.descriptor_index(a, sampler, leaf_limit)?;
+                let (clear, clear_varies) = self.descriptor_index(b, sampler, leaf_limit)?;
+                let varies = per_lane || set_varies || clear_varies;
+                Ok((self.s.m.select(self.cur, cond, set, clear), varies))
+            }
+            Source::Phi { block, args } => {
+                self.descriptor_phi(*block, args.iter().map(Some), sampler, leaf_limit, false)
             }
             Source::LanePhi { block, args } => {
-                // Each predecessor computes its heap index at its end (what
-                // it reads is there: the dwords are, on that edge); the join
-                // picks the one of the edge the lane came by. An edge no
-                // lane reading it takes gives index 0.
-                let join =
-                    self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
-                let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
-                    if self.block[q].is_none() {
-                        continue;
-                    }
-                    let tail =
-                        self.tail[q].ok_or("a per-lane descriptor joined from a later block")?;
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    let index = match arg {
-                        Some(arg) => {
-                            let here = std::mem::replace(&mut self.cur, at);
-                            let index = self.lane_heap_index(arg, sampler);
-                            self.cur = here;
-                            index?
-                        }
-                        None => self.s.m.i32(0),
-                    };
-                    incoming.push((index, at));
-                }
-                let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
-                Ok(phi)
+                self.descriptor_phi(*block, args.iter().map(Option::as_ref), sampler, leaf_limit, true)
             }
             _ => Err("a per-lane descriptor from neither a heap load nor a choice of them"),
         }
@@ -15423,3 +15438,116 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guest_heap_tests {
+    use super::*;
+    use crate::emit::{bitcode::Module, shader, with_setting};
+    use crate::native::RootParam;
+
+    #[test]
+    fn nested_choices_require_every_reachable_leaf_to_be_guest_bindless() {
+        let loaded = Source::Loaded { load: (0, 0), first: 0 };
+        let fetched = Source::Fetched { load: (1, 0), first: 0 };
+        let select = Source::Select { scc: Value(0), args: vec![loaded.clone(), loaded.clone()] };
+        let lanes = Source::Lanes { mask: Value(1), args: vec![loaded, fetched] };
+        let phi = Source::Phi { block: 2, args: vec![select, lanes] };
+        let src = Source::LanePhi { block: 3, args: vec![None, Some(phi)] };
+        for (root, guest, twinnable) in [
+            (Some(RootType::ResourceHeap), true, true),
+            (Some(RootType::Table), false, true),
+            (None, false, false),
+        ] {
+            let (range, can_twin) = descriptor_heap_range(&src, |(b, _)| {
+                if b == 0 { Some(RootType::ResourceHeap) } else { root }
+            });
+            assert_eq!((range == HeapRange::Guest, can_twin), (guest, twinnable));
+        }
+    }
+
+    #[test]
+    fn mixed_select_clamps_only_the_guest_operand_before_selecting_the_view() {
+        const GUEST: u32 = 606_782;
+        fn inspect(m: &Module) {
+            let user = [0, 700_001 << 5, 700_000, 0]; // heap base, table byte base, guest slot, condition
+            let umins = || m.call_args("dx.op.binary.i32").filter(|args| m.int_value(args[0]) == Some(40));
+            assert!(umins().any(|a| m.int_value(a[2]) == Some(i64::from(GUEST))
+                && m.address_value(a[1], &user) == Some(700_000)));
+            let last = i64::from(shader::view_heap_limit());
+            let (_, guest, table) = umins().filter(|a| m.int_value(a[2]) == Some(last))
+                .find_map(|a| m.select_operands(a[1])).expect("host clamp consumes the select");
+            assert_eq!(m.address_value(guest, &user), Some(GUEST));
+            assert_eq!(m.address_value(guest, &[0, 0, 42, 0]), Some(42));
+            assert_eq!(m.address_value(table, &user), Some(700_001));
+        }
+
+        let words = [
+            0x8F06_8502, 0x8004_0600, 0xBE85_0380, // s[4:5] = heap base s0 + (s2 << 5)
+            0xF408_0202, 0xFA00_0000,              // guest descriptor in s[8:11]
+            0xBE84_0301, 0xF408_0302, 0xFA00_0000, // table descriptor at s1 in s[12:15]
+            0xBF06_8003,                          // s_cmp_eq_u32 s3, 0
+            0x8590_0C08, 0x8592_0E0A,             // s_cselect_b64 each half into s[16:19]
+            0xE030_0000, 0x8004_0100,             // buffer_load_dword through the selected view
+            0xD834_0000, 0x0000_0100, tests::S_ENDPGM, // store the result to LDS and end
+        ];
+        let param = |root, user_data, sgprs| RootParam {
+            root, user_data, sgprs, slot: user_data, table_offset_dwords: 0, base_register: 0,
+        };
+        for (last, twins) in [(999_999, 0), ((1 << 20) - 1, 1 << 20)] {
+            with_setting(&shader::TEST_VIEW_LIMITS, (last, GUEST), || {
+                with_setting(&shader::RAW_VIEWS_HERE, twins, || {
+                    tests::INSPECT_OFFSETS.set(Some(inspect));
+                    tests::lower_with(&words, vec![param(RootType::ResourceHeap, 0, 1),
+                        param(RootType::Table, 1, 1), param(RootType::Constants, 2, 2)], vec![])
+                        .expect("mixed descriptor select lowers");
+                    assert!(tests::INSPECT_OFFSETS.get().is_none());
+                });
+            });
+        }
+    }
+
+    /// Every handle of the access, the AMD size query's included, reads its
+    /// root's null (or that null's raw twin) for an index past both limits.
+    /// The view-start stride lookup has a clamp of its own, so the handles'
+    /// indices are evaluated rather than their clamps counted.
+    #[test]
+    fn resource_heap_and_table_loads_clamp_to_their_own_null_with_or_without_twins() {
+        const GUEST: u32 = 606_782;
+        const LAST: u32 = (1 << 20) - 1;
+        fn check<const LIMIT: u32>(m: &Module) {
+            // s1 is the first constant: the descriptor index s1 + s2 + 1.
+            let user = [0, 0x0040_0000, 0];
+            let first = shader::raw_views();
+            let expected = if first == 0 { LIMIT } else { LIMIT | first };
+            let indices: Vec<_> = m.call_args("dx.op.createHandleFromHeap")
+                .map(|args| m.address_value(args[1], &user)).collect();
+            assert!(!indices.is_empty());
+            assert!(indices.iter().all(|&i| i == Some(expected)), "{indices:?} for {expected}");
+        }
+        let param = |root, user_data, sgprs| RootParam {
+            root, user_data, sgprs, slot: user_data, table_offset_dwords: 0, base_register: 0,
+        };
+        with_setting(&shader::TEST_VIEW_LIMITS, (LAST, GUEST), || {
+            for first in [0, LAST + 1] {
+                with_setting(&shader::RAW_VIEWS_HERE, first, || {
+                    for root in [RootType::ResourceHeap, RootType::Table] {
+                        let used = UsedResource { kind: ResourceType::Srv, root, table_offset_dwords: 0,
+                            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0 };
+                        let table = root == RootType::Table;
+                        tests::INSPECT_OFFSETS.set(Some(if table { check::<LAST> } else { check::<GUEST> }));
+                        let lowered = tests::lower_with(&crate::resource::tests::TWO_TERM_TABLE_LOAD,
+                            vec![param(root, 0, 1), param(RootType::Constants, 1, 2)],
+                            if table { vec![used] } else { vec![] }).expect("descriptor access lowers");
+                        assert!(tests::INSPECT_OFFSETS.get().is_none());
+                        assert!(!lowered.dxil.is_empty());
+                        #[cfg(windows)]
+                        if let Ok(mut validator) = crate::emit::validator::Validator::load(
+                            crate::emit::validator::Validator::default_path().as_deref()) {
+                            validator.validate(&mut lowered.dxil.clone()).expect("valid descriptor clamp");
+                        }
+                    }
+                });
+            }
+        });
+    }
+}

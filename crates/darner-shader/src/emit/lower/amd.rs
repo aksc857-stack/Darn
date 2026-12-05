@@ -8,7 +8,7 @@
 //! translations cached before this change are not served after it.
 
 use super::super::bitcode::V;
-use super::{Lower, Site, Source, Why};
+use super::{HeapRange, Lower, Site, Source, Why};
 
 impl Lower<'_> {
     /// The handle a buffer's size (`descriptor_data`) is asked through: for a buffer whose
@@ -33,8 +33,8 @@ impl Lower<'_> {
         Ok(h)
     }
 
-    pub(super) fn size_heap_handle(&mut self, index: V, props: (u32, u32), twin: bool) -> V {
-        let h = self.s.heap_handle_at(self.cur, index, false, true, props, twin);
+    pub(super) fn size_heap_handle(&mut self, index: V, props: (u32, u32), range: HeapRange) -> V {
+        let h = self.s.heap_handle_at(self.cur, index, false, true, props, range);
         self.s.nonuniform_handles -= 1;
         h
     }

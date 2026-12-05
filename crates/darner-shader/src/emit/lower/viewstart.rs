@@ -1,14 +1,14 @@
 //! The host's widened raw descriptors share the original buffer. Keep the
 //! prefix outside the console view and use its logical extent for bounds.
 
-use super::{Attr, Bin, Lower, RootType, Source, Tag, V, pred};
+use super::{Attr, Bin, HeapRange, Lower, RootType, Source, Tag, V, pred};
 use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_remainder};
 
 pub(super) struct ViewSlot {
     srv: u8,
     index: V,
     physical: V,
-    twin: bool,
+    range: HeapRange,
     props: (u32, u32),
     per_lane: bool,
 }
@@ -18,8 +18,9 @@ impl Lower<'_> {
         &mut self, src: &Source, index: V, sampler: bool, per_lane: bool, props: (u32, u32),
         mark_key: Option<super::MarkKey>,
     ) -> V {
-        let (physical, twin) = self.raw_twin(src, index, sampler, props);
-        let h = self.heap_handle_noted(physical, sampler, per_lane, props, twin, mark_key);
+        let (physical, range) = self.raw_twin(src, index, sampler, props);
+        let twin = range == HeapRange::Bounded;
+        let h = self.heap_handle_noted(physical, sampler, per_lane, props, range, mark_key);
         if !sampler && props.0 & 0xff == 11 && view_start_remainder() {
             let root = if src.leaves().iter().any(|leaf| {
                 let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
@@ -34,7 +35,7 @@ impl Lower<'_> {
             } else {
                 self.clamp_view_slot(index)
             };
-            self.view_slots.insert(h, ViewSlot { srv: root, index: slot, physical, twin, props, per_lane });
+            self.view_slots.insert(h, ViewSlot { srv: root, index: slot, physical, range, props, per_lane });
         }
         h
     }
@@ -96,9 +97,11 @@ impl Lower<'_> {
             return Some(bounds);
         }
         let bias = self.view_bias(h, src)?;
-        let &ViewSlot { physical, twin, props, per_lane, .. } = self.view_slots.get(&h)?;
+        let &ViewSlot { physical, range, props, per_lane, .. } = self.view_slots.get(&h)?;
         // AMD drivers can crash when size and accesses share a uniform heap handle.
-        let query = if per_lane { h } else { self.size_heap_handle(physical, props, twin) };
+        // The size handle keeps the access handle's range, so a guest index
+        // past the guest null queries that null, not a host-private slot.
+        let query = if per_lane { h } else { self.size_heap_handle(physical, props, range) };
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
         let mip = self.s.m.undef(i32t);

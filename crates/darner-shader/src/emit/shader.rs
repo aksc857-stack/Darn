@@ -263,12 +263,26 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
-/// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
-/// it is set read that slot for any view index at or past it. A read past a heap's end is
+/// The physical null slot every mirrored view heap keeps at its end (0: no limit).
+/// Table indices clamp here; guest bindless indices may have an earlier null. A read past a heap's end is
 /// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
 /// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The null slot every mirrored view heap keeps just before the host's own dynamic tables
+/// (0: none). A view index the shader computes for `ResourceDescriptorHeap` clamps here, not at
+/// [`VIEW_LIMIT`]: on a heap capped at 1,000,000 views (NVIDIA) the title's slots stop before
+/// this null at 606,782 and the tables the host makes per draw fill 606,783 to 999,998, so a
+/// stale or wild guest index used to read one of those, a descriptor of another draw and often of
+/// another type. An index the host rewrote into a table of its own (a root table's) still reaches
+/// them. (Ported from VIctory-NVIDIA's uncommitted Patch C14, its work on black screens from GPU
+/// timeouts.)
+static GUEST_VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_VIEW_LIMITS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
@@ -277,7 +291,50 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((physical, _)) = TEST_VIEW_LIMITS.get() { return physical; }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See [`GUEST_VIEW_LIMIT`]: `guest_null_slot` is the heaps' slot before their dynamic tables,
+/// kept null (0: guest indices clamp at [`VIEW_LIMIT`] only).
+pub fn set_guest_view_limit(guest_null_slot: u32) {
+    GUEST_VIEW_LIMIT.store(guest_null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`GUEST_VIEW_LIMIT`]: the null slot shaders translated now clamp guest view indices to
+/// (0: none). Part of both shader cache keys.
+pub fn guest_view_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((_, guest)) = TEST_VIEW_LIMITS.get() { return guest; }
+    GUEST_VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which null a view index clamps to before it picks a heap slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeapRange {
+    /// Every leaf is a `ResourceDescriptorHeap` index the title computed: [`GUEST_VIEW_LIMIT`].
+    Guest,
+    /// A table's index (possibly rewritten into the host's dynamic tables) or a host slot of
+    /// its own (memory windows): [`VIEW_LIMIT`].
+    Host,
+    /// Already inside the heap (a raw twin's index, clamped before the twin was picked).
+    Bounded,
+}
+
+impl HeapRange {
+    /// Upper bound in the ordinary heap, or in the lower half before selecting a raw twin
+    /// (`last`: that half's last slot; 0: no clamp).
+    pub(super) fn limit(self, last: u32) -> u32 {
+        match self {
+            Self::Bounded => 0,
+            Self::Guest => {
+                let guest = guest_view_limit();
+                if guest != 0 { last.min(guest) } else { last }
+            }
+            Self::Host => last,
+        }
+    }
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -752,7 +809,7 @@ impl Shader {
         )
     }
 
-    /// A descriptor heap handle, annotated with `props`; `nonuniform` when
+    /// A guest bindless descriptor handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
         &mut self,
@@ -762,23 +819,23 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+        self.heap_handle_at(block, index, sampler, nonuniform, props, HeapRange::Guest)
     }
 
-    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
-    /// ([`raw_views`]).
-    pub fn heap_handle_at(
+    /// [`Shader::heap_handle`], for an index of `range`: a table's may name the host's
+    /// dynamic tables; a raw twin's is bounded already ([`raw_views`]).
+    pub(super) fn heap_handle_at(
         &mut self,
         block: usize,
         index: V,
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-        bounded: bool,
+        range: HeapRange,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        let limit = if sampler { 0 } else { range.limit(view_heap_limit()) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -787,11 +844,7 @@ impl Shader {
             self.m.tag(v, super::bitcode::Tag::Clamp);
             v
         } else if sampler {
-            // A sampler heap has at most 2,048 samplers on any host: an
-            // index past that (a number read from memory the host has not
-            // got yet) stays inside the largest heap there is.
-            // shortcut: not the bound heap's own count, which a title
-            // heap smaller than 2,048 would need.
+            // A mirrored title sampler heap has at least 2,048 initialized slots.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
