@@ -47,24 +47,45 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
+/// Bytes under `dir`, walking it iteratively and never through a link: a
+/// junction inside the package can point at one of its own ancestors (what
+/// a hand-made `mklink /J` leaves behind when an install is moved to
+/// another drive), and following it would count the same files for ever on
+/// a thread whose stack that walk would exhaust. `DirEntry::metadata` does
+/// not follow a link today, so this counts what the old recursive walk
+/// counted; the skip is spelled out so that the walk does not rest on
+/// which accessor the loop happens to use, and
+/// `folder_bytes_does_not_follow_a_link_to_an_ancestor` holds it.
+fn folder_bytes(dir: &Path) -> u64 {
+    let mut pending = vec![dir.to_owned()];
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    bytes
+}
+
 /// Bytes in the package folder, counted once on a thread of its own: a
 /// large install on slow storage took seconds to walk, on whichever title
 /// thread asked first. 0 until counted (the installation is complete
 /// either way, which is what titles look at).
 fn package_bytes() -> u64 {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
-            })
-            .sum()
-    }
     static BYTES: OnceLock<u64> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -72,7 +93,7 @@ fn package_bytes() -> u64 {
             .and_then(runtime::image_path)
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
         let counted = std::thread::Builder::new().name("package size".into()).spawn(move || {
-            let _ = BYTES.set(folder.as_deref().map_or(0, size));
+            let _ = BYTES.set(folder.as_deref().map_or(0, folder_bytes));
         });
         if counted.is_err() {
             let _ = BYTES.set(0);
@@ -516,6 +537,38 @@ static VTABLE: Methods<50> = with_spare([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// A directory symlink needs `SeCreateSymbolicLinkPrivilege`, which a bare
+    /// runner does not have; a junction needs none. Pins that a link back to
+    /// its own ancestor is not walked — a walk that followed it would never
+    /// finish — and adds nothing to the count. `mklink` is a `cmd` builtin and
+    /// the only way to make a junction from `std`.
+    #[cfg(windows)]
+    #[test]
+    fn folder_bytes_does_not_follow_a_link_to_an_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("file.bin"), [0u8; 100]).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(nested.join("loop"))
+            .arg(root.path())
+            .output();
+        let Ok(made) = made else {
+            eprintln!("skipping reparse-point walk test: cmd could not be run");
+            return;
+        };
+        if !made.status.success() {
+            eprintln!(
+                "skipping reparse-point walk test: {}",
+                String::from_utf8_lossy(&made.stderr).trim()
+            );
+            return;
+        }
+
+        assert_eq!(folder_bytes(root.path()), 100);
+    }
 
     #[test]
     fn the_package_table_has_room_after_its_last_method() {
