@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Its part in the RenoDX HDR tonemapping / LUT hook.
+    #[cfg(windows)]
+    pub(crate) renodx: Option<crate::renodx::Role>,
     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
     pub(crate) mirror: Option<crate::mirror::Part>,
@@ -127,6 +130,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                renodx: crate::renodx::role(stage, bytes),
                 #[cfg(windows)]
                 mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
                 #[cfg(windows)]
@@ -235,6 +240,7 @@ impl Shader {
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
+                    renodx: self.renodx,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),

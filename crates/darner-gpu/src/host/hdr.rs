@@ -34,18 +34,32 @@ pub(crate) fn set_plane_color_space(color_space: Option<u32>) {
     PLANE_COLOR_SPACE.store(color_space.unwrap_or(u32::MAX), Ordering::Relaxed);
 }
 
+fn parse_paper_white(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(150.0)
+        .clamp(80.0, 500.0)
+}
+
+fn paper_white_cell() -> &'static std::sync::atomic::AtomicU32 {
+    static NITS: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+    NITS.get_or_init(|| {
+        std::sync::atomic::AtomicU32::new(
+            parse_paper_white(std::env::var("DARNER_HDR_PAPER_WHITE").ok().as_deref()).to_bits(),
+        )
+    })
+}
+
 /// How bright SDR content (the game's interface, our F1/F3 text) is shown
 /// on an HDR output, in nits (`DARNER_HDR_PAPER_WHITE`, 80 to 500, default 150).
 pub(crate) fn paper_white() -> f32 {
-    static NITS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("DARNER_HDR_PAPER_WHITE")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
+    f32::from_bits(paper_white_cell().load(Ordering::Relaxed))
+}
+
+/// Updates [`paper_white`] live from the F1 menu.
+pub(crate) fn set_paper_white(value: &str) {
+    paper_white_cell().store(parse_paper_white(Some(value)).to_bits(), Ordering::Relaxed);
 }
 
 /// SMPTE ST 2084's constants, written as the standard writes them.

@@ -3188,7 +3188,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() {
+            if stage.shader.ambient.is_some() || stage.shader.renodx.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -5589,6 +5589,13 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.renodx)
+            && ![x, y, z].contains(&0)
+            && self.renodx_dispatch(list, p, [x, y, z], role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         self.finish_depth_writes(list);
     }
 
@@ -5700,6 +5707,180 @@ impl State {
         }
         // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
         self.host_heaps_set = false;
+    }
+
+    /// Resolves the two active shader-visible host descriptor heaps (`[view, sampler]`).
+    fn active_host_heaps(&self) -> Vec<Option<ID3D12DescriptorHeap>> {
+        let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let title_heap = crate::descriptor::heap(h as This);
+            if let Some(host_heap) = title_heap.host() {
+                if title_heap.samplers() {
+                    sampler_heap = Some(host_heap.heap.clone());
+                } else {
+                    view_heap = Some(host_heap.heap.clone());
+                }
+            }
+        }
+        if view_heap.is_none() {
+            view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+        }
+        if sampler_heap.is_none() {
+            sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+        }
+        match (view_heap, sampler_heap) {
+            (Some(v), Some(s)) => vec![Some(v), Some(s)],
+            (Some(v), None) => vec![Some(v)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Reads `count` 32-bit words at byte `byte_offset` from a constant/buffer descriptor.
+    fn probe_view_words(&self, compute: bool, slot: u8, table_offset_dwords: u32, byte_offset: u64, count: usize) -> Vec<u32> {
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            _ => match crate::descriptor::host::view_address(&view) {
+                Some(addr) => addr,
+                None => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !crate::host::read_into((addr + byte_offset) as *const u8, &mut bytes) {
+            return Vec::new();
+        }
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    fn resolve_table_entry(
+        &self,
+        heap: &crate::descriptor::host::HostHeap,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(compute, slot, RootType::Table, 0),
+        };
+        let host_res = crate::resource::host_resource(resource as This)?;
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { host_res.GetDesc() };
+        let gpu = heap.gpu_handle((start + offset_dwords * 4) / 32);
+        Some((resource, host_res.clone(), desc, gpu))
+    }
+
+    /// Post-dispatch hook for GTA6 HDR LUT baking shaders (`crate::renodx`).
+    fn renodx_dispatch(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        dispatch: [u32; 3],
+        role: crate::renodx::Role,
+    ) -> bool {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten() else {
+            return false;
+        };
+        let find_3d_uav = || {
+            self.resolve_table_entry(heap, true, 1, 8)
+                .filter(|(_, _, d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                .or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .filter_map(|u| self.resolve_table_entry(heap, true, u.slot, u.table_offset_dwords))
+                        .find(|(_, _, d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                })
+        };
+        match role {
+            crate::renodx::Role::BakeAcesLut => {
+                let Some((title_res, host_res, _, uav_gpu)) = find_3d_uav() else {
+                    return false;
+                };
+                let cbv0: Vec<f32> = self.probe_view_words(true, 1, 0, 0, 8).into_iter().map(f32::from_bits).collect();
+                let cbv1: Vec<f32> = self.probe_view_words(true, 1, 16, 0, 8).into_iter().map(f32::from_bits).collect();
+                let s28_probe = self.probe_view_words(true, 1, 0, 0x114, 1).first().copied().map(f32::from_bits);
+                let probe = crate::renodx::BakeProbe {
+                    dispatch,
+                    cbv0_floats: &cbv0,
+                    cbv1_floats: &cbv1,
+                    s28_probe,
+                };
+                crate::renodx::after_bake_lut(list, title_res as This, &host_res, uav_gpu, &probe)
+            }
+            crate::renodx::Role::BlitHdrAces => false,
+        }
+    }
+
+    /// Pre-draw hook for `PS_BlitHDRACES` (`crate::renodx`).
+    fn renodx_draw(&self, list: &HostList, p: &HostPipeline) -> (bool, bool) {
+        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten() else {
+            return (false, false);
+        };
+        let Some(&target) = self.targets.first() else {
+            return (false, false);
+        };
+        let Some(rtv_res) = crate::resource::host_resource(target as This) else {
+            return (false, false);
+        };
+        // SAFETY: live render target resource.
+        let rtv_format = unsafe { rtv_res.GetDesc().Format };
+        let scene = self
+            .resolve_table_entry(heap, false, 0, 16)
+            .filter(|(_, _, d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 320 && d.Height >= 180)
+            .or_else(|| {
+                p.stages
+                    .iter()
+                    .find(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))
+                    .map(|s| s.translated())
+                    .into_iter()
+                    .flat_map(|t| t.used.iter())
+                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                    .filter_map(|u| self.resolve_table_entry(heap, false, u.slot, u.table_offset_dwords))
+                    .find(|(_, _, d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 320 && d.Height >= 180)
+            });
+        let Some((_, _, scene_desc, scene_srv)) = scene else {
+            return (false, false);
+        };
+        let active_heaps = self.active_host_heaps();
+        let words0 = self.probe_view_words(false, 0, 0, 0x44, 10);
+        let words1 = self.probe_view_words(false, 0, 24, 0x54, 16);
+        let transfer_mode = words0.get(5).copied(); // byte 0x58 = (0x58 - 0x44) / 4 = word 5
+        let cbv0_floats: Vec<f32> = words0.into_iter().map(f32::from_bits).collect();
+        let cbv1_floats: Vec<f32> = words1.into_iter().map(f32::from_bits).collect();
+        let probe = crate::renodx::BlitProbe {
+            transfer_mode,
+            cbv0_floats: &cbv0_floats,
+            cbv1_floats: &cbv1_floats,
+        };
+        crate::renodx::replace_blit(list, scene_srv, &scene_desc, rtv_format, &active_heaps, Some(&probe))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7190,11 +7371,30 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            let mut renodx_replaced = false;
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && p.stages.iter().any(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))
+            {
+                let (replaced, touched) = self.renodx_draw(list, p);
+                if touched {
+                    self.host_pipeline = 0;
+                    self.host_roots = [0; 2];
+                }
+                if replaced {
+                    renodx_replaced = true;
+                    if self.topology_set {
+                        let topo = self.topology;
+                        self.set_topology(list, topo);
+                    }
+                }
+            }
+            if !renodx_replaced {
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }

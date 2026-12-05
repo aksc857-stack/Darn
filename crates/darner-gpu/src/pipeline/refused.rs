@@ -407,6 +407,7 @@ mod tests {
             container: hash.as_bytes().to_vec(),
             ambient: None,
             mirror: None,
+            renodx: None,
             translated: OnceLock::new(),
             masked: false,
             masked_twin: OnceLock::new(),

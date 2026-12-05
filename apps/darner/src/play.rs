@@ -1175,6 +1175,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_WHEEL_",
         "DARNER_MAP_DRAG_",
         "DARNER_PAD_",
+        "DARNER_RENODX",
     ];
     const NAMES: &[&str] = &[
         "DARNER_ADAPTER",
@@ -1186,6 +1187,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_FPS_LINE",
         "DARNER_HUD_SIDE",
         "DARNER_FULLSCREEN",
+        "DARNER_HDR_PAPER_WHITE",
         "DARNER_CONTROLS",
         "DARNER_NATIVE_MOUSE",
         "DARNER_VEHICLE_AUTO_CENTER",

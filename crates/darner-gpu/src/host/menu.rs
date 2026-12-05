@@ -292,7 +292,8 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
-        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
+        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | "DARNER_HDR_PAPER_WHITE" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
+        v if v.starts_with("DARNER_RENODX") => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
@@ -638,6 +639,17 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PANEL_COST", label: "menu.setting.stats_cost", values: UNSET_ON, live: true },
     Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: false },
     Item { var: "DARNER_HDR", label: "menu.setting.hdr", values: UNSET_ON, live: false },
+    Item { var: "DARNER_RENODX", label: "HDR TONEMAPPER", values: &[("off", "OFF"), ("renodrt", "RENODRT"), ("dice", "DICE"), ("hermite", "HERMITE")], live: true },
+    Item { var: "DARNER_RENODX_PEAK", label: "HDR PEAK NITS", values: &[("auto", "AUTO"), ("400", "400"), ("600", "600"), ("800", "800"), ("1000", "1000"), ("1200", "1200"), ("1400", "1400"), ("1600", "1600"), ("2000", "2000")], live: true },
+    Item { var: "DARNER_RENODX_PAPER_WHITE", label: "HDR PAPER WHITE", values: &[("100", "100"), ("150", "150"), ("203", "203"), ("250", "250"), ("300", "300"), ("350", "350"), ("400", "400")], live: true },
+    Item { var: "DARNER_HDR_PAPER_WHITE", label: "HDR UI NITS", values: &[("100", "100"), ("150", "150"), ("203", "203"), ("250", "250"), ("300", "300"), ("400", "400")], live: true },
+    Item { var: "DARNER_RENODX_EXPOSURE", label: "HDR EXPOSURE", values: &[("-1", "-1.0 EV"), ("-0.5", "-0.5 EV"), ("-0.25", "-0.25 EV"), ("0", "0 EV"), ("0.25", "+0.25 EV"), ("0.5", "+0.5 EV"), ("1", "+1.0 EV")], live: true },
+    Item { var: "DARNER_RENODX_CONTRAST", label: "HDR CONTRAST", values: &[("0.85", "0.85"), ("0.9", "0.90"), ("0.95", "0.95"), ("1", "1.00"), ("1.05", "1.05"), ("1.1", "1.10"), ("1.15", "1.15"), ("1.2", "1.20"), ("1.25", "1.25")], live: true },
+    Item { var: "DARNER_RENODX_SHADOWS", label: "HDR SHADOWS", values: &[("0.8", "0.80"), ("0.9", "0.90"), ("0.95", "0.95"), ("1", "1.00"), ("1.05", "1.05"), ("1.1", "1.10"), ("1.2", "1.20")], live: true },
+    Item { var: "DARNER_RENODX_HIGHLIGHTS", label: "HDR HIGHLIGHTS", values: &[("0.8", "0.80"), ("0.9", "0.90"), ("0.95", "0.95"), ("1", "1.00"), ("1.05", "1.05"), ("1.1", "1.10"), ("1.2", "1.20")], live: true },
+    Item { var: "DARNER_RENODX_SATURATION", label: "HDR SATURATION", values: &[("0.8", "0.80"), ("0.9", "0.90"), ("0.95", "0.95"), ("1", "1.00"), ("1.05", "1.05"), ("1.1", "1.10"), ("1.15", "1.15"), ("1.2", "1.20"), ("1.3", "1.30")], live: true },
+    Item { var: "DARNER_RENODX_BLOWOUT", label: "HDR BLOWOUT", values: &[("0", "0.00"), ("0.15", "0.15"), ("0.25", "0.25"), ("0.4", "0.40"), ("0.6", "0.60"), ("0.8", "0.80"), ("1", "1.00")], live: true },
+    Item { var: "DARNER_RENODX_FLARE", label: "HDR BLACK FLARE", values: &[("0", "0.00"), ("0.02", "0.02"), ("0.05", "0.05"), ("0.08", "0.08"), ("0.12", "0.12"), ("0.18", "0.18")], live: true },
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
@@ -1132,6 +1144,61 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.sharpener.help.2",
             "menu.setting.sharpener.help.3",
         ],
+        "DARNER_RENODX" => [
+            "REPLACES THE HDR TONEMAP LUT AND FINAL PQ OUTPUT LIVE.",
+            "RENODRT KEEPS HUE AND HIGHLIGHT COLOR; OFF RESTORES GAME.",
+            "",
+        ],
+        "DARNER_RENODX_PEAK" => [
+            "DISPLAY PEAK LUMINANCE IN NITS FOR HDR TONE MAPPING.",
+            "AUTO USES WINDOWS HDR MAX LUMINANCE.",
+            "",
+        ],
+        "DARNER_RENODX_PAPER_WHITE" => [
+            "SCENE DIFFUSE WHITE LEVEL IN NITS (DEFAULT 203).",
+            "RAISING THIS MAKES THE WORLD BRIGHTER.",
+            "",
+        ],
+        "DARNER_HDR_PAPER_WHITE" => [
+            "GAME UI AND MENU BRIGHTNESS IN NITS (DEFAULT 150).",
+            "DOES NOT AFFECT 3D SCENE BRIGHTNESS.",
+            "",
+        ],
+        "DARNER_RENODX_EXPOSURE" => [
+            "PRE-TONEMAP SCENE EXPOSURE OFFSET IN EV.",
+            "LIVE VIA 3D LUT REBAKE.",
+            "",
+        ],
+        "DARNER_RENODX_CONTRAST" => [
+            "PRE-TONEMAP CONTRAST PIVOTED AROUND MID-GRAY.",
+            "LIVE VIA 3D LUT REBAKE.",
+            "",
+        ],
+        "DARNER_RENODX_SHADOWS" => [
+            "SHADOW LIFT/DROP BELOW MID-GRAY BEFORE TONEMAPPING.",
+            "HIGHER LIFTS DARK AREAS; LOWER DEEPENS THEM.",
+            "",
+        ],
+        "DARNER_RENODX_HIGHLIGHTS" => [
+            "HIGHLIGHT ROLL-OFF SLOPE ABOVE MID-GRAY.",
+            "HIGHER PUSHES BRIGHT DETAILS; LOWER SOFTENS THEM.",
+            "",
+        ],
+        "DARNER_RENODX_SATURATION" => [
+            "PRE-TONEMAP COLOR SATURATION IN REC.709 LINEAR LIGHT.",
+            "LIVE VIA 3D LUT REBAKE.",
+            "",
+        ],
+        "DARNER_RENODX_BLOWOUT" => [
+            "HIGHLIGHT DESATURATION TOWARD WHITE AT PEAK.",
+            "0 KEEPS PURE COLOR; HIGHER ROLLS HIGHLIGHTS TO WHITE.",
+            "",
+        ],
+        "DARNER_RENODX_FLARE" => [
+            "TOE COMPRESSION NEAR BLACK TO REMOVE WASHED-OUT GRAYS.",
+            "0 OFF; 0.02 TO 0.08 DEEPENS SHADOW BLACKS.",
+            "",
+        ],
         _ => [""; 3],
     }
 }
@@ -1604,6 +1671,24 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
     // Unset is OFF, the middle step.
     if item.var == "DARNER_EXPOSURE" && value.is_empty() {
         return item.values().iter().position(|(v, _)| *v == "0");
+    }
+    if value.is_empty() {
+        let default = match item.var {
+            "DARNER_RENODX" => Some("off"),
+            "DARNER_RENODX_PEAK" => Some("auto"),
+            "DARNER_RENODX_PAPER_WHITE" => Some("203"),
+            "DARNER_HDR_PAPER_WHITE" => Some("150"),
+            "DARNER_RENODX_EXPOSURE" | "DARNER_RENODX_FLARE" => Some("0"),
+            "DARNER_RENODX_CONTRAST"
+            | "DARNER_RENODX_SHADOWS"
+            | "DARNER_RENODX_HIGHLIGHTS"
+            | "DARNER_RENODX_SATURATION" => Some("1"),
+            "DARNER_RENODX_BLOWOUT" => Some("0.25"),
+            _ => None,
+        };
+        if let Some(d) = default {
+            return item.values().iter().position(|(v, _)| *v == d);
+        }
     }
     item.values().iter().position(|(v, _)| *v == value)
 }
@@ -3336,6 +3421,8 @@ impl Menu {
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
             MIP_BIAS => crate::mip_bias::set(value),
+            "DARNER_HDR_PAPER_WHITE" => super::hdr::set_paper_white(value),
+            v if v.starts_with("DARNER_RENODX") => crate::renodx::set(v, value),
             _ => {}
         }
     }

@@ -209,6 +209,8 @@ pub(crate) mod gpu_owned;
 pub(crate) mod pagemap;
 pub(crate) mod cardledger;
 #[cfg(windows)]
+pub(crate) mod renodx;
+#[cfg(windows)]
 mod pack;
 #[cfg(windows)]
 mod port;
