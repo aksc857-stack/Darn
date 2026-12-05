@@ -78,6 +78,9 @@ struct Progress {
     activity: Activity,
     /// A `compile memory` line was seen: the compiles are going on.
     compiling: bool,
+    /// Step 2's pipelines an earlier preload already made (the "made before" count of the
+    /// `pipelines known` line), so a continued preload does not look like a fresh start.
+    before: u64,
 }
 
 impl Progress {
@@ -90,6 +93,7 @@ impl Progress {
         changed: None,
         activity: Activity::None,
         compiling: false,
+        before: 0,
     };
 }
 
@@ -186,6 +190,7 @@ fn note(line: &str, p: &mut Progress) {
         }
     } else if line.contains(" pipelines known, ") {
         at(2, 0, number_before(line, " to make").unwrap_or(0), p);
+        p.before = number_before(line, " made before").unwrap_or(0);
     } else if line.starts_with("host pipeline library: making ") || line.starts_with("into the pipeline library: ") {
         at(3, 0, number_before(line, " pipelines").unwrap_or(0), p);
     } else if let Some((done, total)) = count_of(line) {
@@ -307,6 +312,10 @@ fn lines(p: &Progress, now: Instant) -> (String, String, String) {
     if let Some(left) = time_left(p, now) {
         count.push_str("  ");
         count.push_str(&left);
+    }
+    if p.step == 2 && p.before > 0 {
+        count.push_str("  ");
+        count.push_str(&tr_format("preload.progress.made_before", &[&grouped(p.before)]));
     }
     (step, count, activity)
 }
@@ -875,6 +884,7 @@ mod tests {
         let known = "83559 pipelines known, 83559 to warm, named in 2.1 s (12 have no host pipeline here); 21000 made before by what is in them (marks, on RTX), 40 the same as another, 3 bad; 62500 to make, 10 processes";
         let p = after(&[known]);
         assert_eq!((p.step, p.done, p.total), (2, 0, 62500));
+        assert_eq!(p.before, 21000);
         let p = after(&[known, "3000 of 62500, 95 s"]);
         assert_eq!((p.step, p.done, p.total), (2, 3000, 62500));
         let p = after(&[known, "3000 of 62500, 95 s", "into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads", "1000 of 5595 in the library, 12 s"]);
@@ -882,6 +892,21 @@ mod tests {
         // other lines change nothing
         let p = after(&[known, "pipeline 12 abc: the driver refused it", "every pipeline to make answered after 1 rounds"]);
         assert_eq!((p.step, p.done, p.total), (2, 0, 62500));
+    }
+
+    #[test]
+    fn a_continued_preload_says_what_was_made_before() {
+        let known = "88872 pipelines known, 88872 to warm, named in 5.4 s (18 have no host pipeline here); 6469 made before by what is in them (marks, on RTX), 8845 the same as another, 0 bad; 73558 to make, 10 processes";
+        let p = after(&[known, "10 of 73558, 5 s"]);
+        assert_eq!(p.before, 6469);
+        let (_, count, _) = lines(&p, Instant::now());
+        assert_eq!(count, "10 of 73,558 pipelines  (0 %)  continued: 6,469 made before");
+        // a fresh start, and another step, say nothing
+        let fresh = "5 pipelines known, 5 to warm, named in 1.0 s (0 have no host pipeline here); 0 made before by what is in them (marks), 0 the same as another, 0 bad; 5 to make, 10 processes";
+        let (_, count, _) = lines(&after(&[fresh, "1 of 5, 1 s"]), Instant::now());
+        assert_eq!(count, "1 of 5 pipelines  (20 %)");
+        let (_, count, _) = lines(&Progress { before: 9, ..after(&[known, "10 of 73558, 5 s", "into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads", "1 of 5595 in the library, 1 s"]) }, Instant::now());
+        assert!(!count.contains("made before"));
     }
 
     #[test]
