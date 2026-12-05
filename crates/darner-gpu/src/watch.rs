@@ -2712,6 +2712,34 @@ impl Bits {
         self.swap_on(block);
     }
 
+    /// Sets those of `[first, last)`, a 64-bit word at a time.
+    fn set_all(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
+        let mut block = first;
+        while block < last {
+            let piece_idx = block / (Bits::WORDS * 64);
+            let place = &self.0[piece_idx];
+            if place.load(Acquire).is_null() {
+                let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+                let piece = Box::into_raw(piece);
+                if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(piece) });
+                }
+            }
+            let piece_end = ((piece_idx + 1) * Bits::WORDS * 64).min(last);
+            let piece = self.piece(block / 64).expect("piece just ensured");
+            while block < piece_end {
+                let word = block / 64;
+                let until = ((word + 1) * 64).min(piece_end);
+                let mask = in_word(word * 64, block, until);
+                piece[word % Bits::WORDS].fetch_or(mask, SeqCst);
+                block = until;
+            }
+        }
+    }
+
     /// Sets it; whether it was set already (so too of a block outside the
     /// address space, which has no bit).
     fn swap_on(&self, block: usize) -> bool {
@@ -3900,8 +3928,28 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        let (first, last) = (blocks.start, blocks.end);
+        if first >= last {
+            return;
+        }
+        let mut block = first;
+        while block < last {
+            let piece_idx = block / Blocks::IN_PIECE;
+            let base = piece_idx * Blocks::IN_PIECE;
+            let piece_end = (base + Blocks::IN_PIECE).min(last);
+            let piece = self.pieces.entry(piece_idx).or_insert_with(|| Box::new([0; Blocks::WORDS]));
+            let mut cur = block;
+            while cur < piece_end {
+                let at = cur / 64 * 64;
+                let until = (at + 64).min(piece_end);
+                let mask = in_word(at, cur, until);
+                piece[(at - base) / 64] |= mask;
+                cur = until;
+            }
+            block = piece_end;
+        }
+        if let Some(m) = self.mirror {
+            m.set_all(first, last);
         }
     }
 
@@ -4918,7 +4966,7 @@ fn protect_aliases_merged(g: &mut Guards, pages: &[(usize, Vec<usize>)]) {
             continue;
         }
         // Ahead of the protection.
-        (first..first + n).for_each(|block| PROTECTED.set(block));
+        PROTECTED.set_all(first, first + n);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -4943,7 +4991,7 @@ fn protect_aliases_merged(g: &mut Guards, pages: &[(usize, Vec<usize>)]) {
             // SAFETY: as above.
             unsafe { VirtualProtect((first * BLOCK) as *const _, n * BLOCK, old, &mut old) };
         }
-        (first..first + n).for_each(|block| PROTECTED.clear(block));
+        PROTECTED.clear_all(first, first + n);
     }
 }
 
@@ -5047,26 +5095,34 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         g.clean.insert_all(from..to);
     };
     // Ahead of the protection (`PROTECTED`).
-    (from..to).for_each(|block| PROTECTED.set(block));
+    PROTECTED.set_all(from, to);
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
     // and the block would count as not there. Nothing writes through one
     // before a fault makes it real, which opens it
     // ([`title_memory_made_real`]).
-    let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
-    let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at.saturating_add(n) > from * BLOCK);
+    let soft_blocks = if any_soft { soft_block_runs(soft, from, to) } else { Vec::new() };
     let by_block = |g: &mut Guards, from: usize, to: usize| {
         let mut uncommitted_until = from;
-        for block in from..to {
-            if in_books(block) {
-                note(g, block, block + 1);
-                g.soft.insert(block);
-                SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut soft_idx = soft_blocks.partition_point(|&(_, s_to)| s_to <= from);
+        let mut block = from;
+        while block < to {
+            while soft_idx < soft_blocks.len() && soft_blocks[soft_idx].1 <= block {
+                soft_idx += 1;
+            }
+            if soft_idx < soft_blocks.len() && soft_blocks[soft_idx].0 <= block {
+                let s_end = soft_blocks[soft_idx].1.min(to);
+                note(g, block, s_end);
+                g.soft.insert_all(block..s_end);
+                SOFT_GUARDS[0].fetch_add((s_end - block) as u64, std::sync::atomic::Ordering::Relaxed);
+                block = s_end;
                 continue;
             }
             // (Not one question a block of a region that is not there.)
             if block >= uncommitted_until && set(block, block + 1) {
                 note(g, block, block + 1);
+                block += 1;
                 continue;
             }
             PROTECTED.clear(block);
@@ -5081,6 +5137,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
                     g.held.insert(block);
                 }
             }
+            block += 1;
         }
     };
     if !any_soft && to - from > 1 && merge_guards() {
@@ -5104,6 +5161,35 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         return;
     }
     by_block(&mut *g, from, to);
+}
+
+/// Sorted, coalesced block intervals `[s_from, s_to)` within `[from, to)` whose
+/// blocks are each completely covered by a soft-view run in `soft`
+/// (`at <= block * BLOCK && (block + 1) * BLOCK <= at + n`).
+fn soft_block_runs(soft: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &(at, n) in soft {
+        let end = at.saturating_add(n);
+        let s_from = at.div_ceil(BLOCK).max(from);
+        let s_to = (end / BLOCK).min(to);
+        if s_from < s_to {
+            runs.push((s_from, s_to));
+        }
+    }
+    if runs.len() > 1 {
+        runs.sort_unstable();
+        let mut write = 0;
+        for i in 1..runs.len() {
+            if runs[i].0 <= runs[write].1 {
+                runs[write].1 = runs[write].1.max(runs[i].1);
+            } else {
+                write += 1;
+                runs[write] = runs[i];
+            }
+        }
+        runs.truncate(write + 1);
+    }
+    runs
 }
 
 /// `[from, to)` (blocks) cut at the ends of the views it lies over
@@ -10055,6 +10141,81 @@ mod fast_tests {
                     _ => w.helper(),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn blocks_insert_all_matches_per_block_insert_and_updates_atomic_mirror() {
+        static MIRROR: Bits = Bits::new();
+        let mut batched = Blocks::new_mirrored(&MIRROR);
+        let mut single = Blocks::new();
+
+        let cross = Blocks::IN_PIECE;
+        let spans = [
+            0..0,
+            3..4,
+            5..67,
+            127..193,
+            (cross - 70)..(cross + 70),
+        ];
+        for r in spans {
+            batched.insert_all(r.clone());
+            for b in r {
+                single.insert(b);
+            }
+        }
+        assert_eq!(batched.len(), single.len());
+        assert!(batched.all(5, 67));
+        assert!(batched.all(127, 193));
+        assert!(batched.all(cross - 70, cross + 70));
+        assert!(!batched.all(cross - 71, cross + 70));
+        assert!(!batched.all(cross - 70, cross + 71));
+        assert!(MIRROR.all(5, 67));
+        assert!(MIRROR.all(127, 193));
+        assert!(MIRROR.all(cross - 70, cross + 70));
+        assert!(!MIRROR.any(0, 3));
+        assert!(!MIRROR.any(4, 5));
+        assert!(!MIRROR.any(67, 127));
+        assert_eq!(
+            batched.range(0..cross + 80).collect::<Vec<_>>(),
+            single.range(0..cross + 80).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn soft_block_runs_matches_linear_in_books_on_mixed_and_partial_boundaries() {
+        let soft = [
+            // Partially covers block 1 and block 4, fully covers blocks 2..4.
+            (BLOCK + 4096, 3 * BLOCK),
+            // Unsorted overlapping run covering blocks 3..6.
+            (3 * BLOCK, 3 * BLOCK),
+            // Adjacent run covering blocks 6..8.
+            (6 * BLOCK, 2 * BLOCK),
+            // Sub-block run inside block 9 (must not mark block 9 covered).
+            (9 * BLOCK + 4096, BLOCK - 8192),
+            // Two adjacent half-blocks in block 10 (neither covers the whole block).
+            (10 * BLOCK, BLOCK / 2),
+            (10 * BLOCK + BLOCK / 2, BLOCK / 2),
+            // Run starting before `from` and extending into `[from, to)`.
+            (0, 2 * BLOCK),
+            // Run past `to`.
+            (14 * BLOCK, 2 * BLOCK),
+        ];
+        let (from, to) = (1, 13);
+        let runs = soft_block_runs(&soft, from, to);
+        assert_eq!(runs, vec![(1, 8)]);
+
+        let linear = |block: usize| {
+            soft.iter()
+                .any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at.saturating_add(n))
+        };
+        let mut cursor = runs.partition_point(|&(_, end)| end <= from);
+        for block in from..to {
+            while cursor < runs.len() && runs[cursor].1 <= block {
+                cursor += 1;
+            }
+            let by_cursor = cursor < runs.len() && runs[cursor].0 <= block;
+            assert_eq!(by_cursor, linear(block), "mismatch at block {block}");
         }
     }
 }
