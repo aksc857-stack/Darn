@@ -997,6 +997,9 @@ extern "system" fn present(
         crate::capture::dump_targets(frame);
     }
     let order = plane_order(planes, plane_parameters);
+    // The bench kit's record (`DARNER_BENCH_CSV`) times this Present's call
+    // into the host.
+    let bench_call = crate::bench::on().then(std::time::Instant::now);
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
         && let Some(plane) = unsafe { plane_parameters.wrapping_add(order[0]).as_ref() }
@@ -1030,6 +1033,12 @@ extern "system" fn present(
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
+    }
+    // The bench kit's remote block (`DARNER_REMOTE`: pins, tags, the frame
+    // counter) and its per-frame record; nothing without their switches.
+    crate::remote::presented(frame);
+    if let Some(began) = bench_call {
+        crate::bench::presented(frame, began.elapsed());
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]

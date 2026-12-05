@@ -104,6 +104,10 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+// The city camera bench kit's remote block (`DARNER_REMOTE`) and per-frame
+// record (`DARNER_BENCH_CSV`); off unless their switch is set.
+pub mod remote;
+mod bench;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

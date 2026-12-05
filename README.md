@@ -484,6 +484,13 @@ of F1 wins over the menu.
 | `DARNER_D3D12_DRED` | `1`: Direct3D 12's device-removed data in the crash log after a device loss |
 | `DARNER_DLSS_LOG` | `1`: NVIDIA NGX's own log lines |
 
+**For benchmarks** (the city camera bench kit; off unless set)
+
+| Switch | What it does |
+| --- | --- |
+| `DARNER_REMOTE` | A name: opens the kit's shared block of that name (scripted pads, memory pins, route tags), layout in `crates/darner-gpu/src/remote.rs` |
+| `DARNER_BENCH_CSV` | A file path: one CSV row per frame (frame time, draws, pipelines, shader cache, memory), columns in `crates/darner-gpu/src/bench.rs`. The file must not exist yet |
+
 ## What this build is
 
 This Darner is built on **CNF**'s translation and rendering: its loader, its stand-ins for the

@@ -372,6 +372,37 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
     }
 }
 
+/// The pads an outside tool sets through the bench kit's remote block
+/// (`DARNER_REMOTE`, `darner_gpu::remote`), over what the host and the script
+/// gave; the block's pins for polls are written there too. Before the hold
+/// at the menu ([`held_at_menu`]), which holds a scripted pad at rest like
+/// a real one. Nothing without the switch.
+fn remote_pads(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    use darner_gpu::remote::{self, Slot};
+    const _: () = assert!(remote::PADS == PADS);
+    let Some(slots) = remote::poll_pads() else {
+        return pads;
+    };
+    for (pad, slot) in pads.iter_mut().zip(slots) {
+        match slot {
+            Slot::Real => {}
+            Slot::Empty => *pad = None,
+            Slot::Scripted(r) => {
+                *pad = Some(PadState {
+                    buttons: r.buttons,
+                    left_trigger: r.left_trigger,
+                    right_trigger: r.right_trigger,
+                    left_x: r.left_x,
+                    left_y: r.left_y,
+                    right_x: r.right_x,
+                    right_y: r.right_y,
+                })
+            }
+        }
+    }
+    pads
+}
+
 /// While the layer makes the title's pipelines the title gets pads at
 /// rest and no keys (`darner_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
@@ -692,6 +723,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let pads = remote_pads(pads);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
         // Mouse and keyboard's pad, outside the state's lock (it reads the
         // title's state and the bindings file).
