@@ -1564,6 +1564,14 @@ impl<'a> Lanes<'a> {
                 return Some((m, derived));
             }
         }
+        // Deduplicate two mask phis at the same block that carry identical
+        // masks on every edge (for example, a waterfall loop's `EXEC` phi and
+        // its saved remaining-mask `s[X:Y]` phi initialized by `s_mov` from
+        // `EXEC` and both updated identically by `s_*_wrexec_*`).
+        if let Some((existing, existing_derived)) = self.equivalent_phi_join(block, &args) {
+            let born = self.index[block];
+            return Some((self.b.atom(Atom::Phi(existing), born), derived || existing_derived));
+        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
@@ -1616,6 +1624,80 @@ impl<'a> Lanes<'a> {
             }
         }
         Some(f)
+    }
+
+    /// Finds an already-registered [`PhiJoin`] at `block` provably identical
+    /// to a phi with incoming `args` on every forward edge (same resolved
+    /// `Bool`) and every back-edge (same SSA key, or one is `EXEC` and the
+    /// other is the scalar destination written identically by the same
+    /// `s_*_wrexec_*` instruction).
+    fn equivalent_phi_join(&mut self, block: usize, args: &[Key]) -> Option<(Value, bool)> {
+        let candidates: Vec<(Value, bool, Vec<Key>)> = self
+            .phi_joins
+            .iter()
+            .filter(|pj| pj.block == block && pj.args.len() == args.len())
+            .map(|pj| (pj.id, pj.derived, pj.args.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let p = self.p;
+        let wave64 = p.wave64;
+        let is_wrexec_pair = |inst: &Inst, a: Key, b: Key| {
+            let name = inst.name();
+            if !(name.ends_with("_wrexec_b32") || name.ends_with("_wrexec_b64")) {
+                return false;
+            }
+            let exec_lo = inst.write(Reg::S(EXEC));
+            let exec_hi = if wave64 { inst.write(Reg::S(EXEC + 1)) } else { exec_lo };
+            let (Some(elo), Some(ehi)) = (exec_lo, exec_hi) else {
+                return false;
+            };
+            let exec_key = (elo, ehi);
+            let other = if a == exec_key {
+                b
+            } else if b == exec_key {
+                a
+            } else {
+                return false;
+            };
+            let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = inst.fields else {
+                return false;
+            };
+            let dst_lo = inst.write(Reg::S(code));
+            let dst_hi = if wave64 { inst.write(Reg::S(code + 1)) } else { dst_lo };
+            matches!((dst_lo, dst_hi), (Some(dlo), Some(dhi)) if other == (dlo, dhi))
+        };
+        for (cand_id, cand_derived, cand_args) in candidates {
+            let mut same = true;
+            for (n, (&a, &b)) in args.iter().zip(cand_args.iter()).enumerate() {
+                if a == b {
+                    continue;
+                }
+                let (q, _) = self.incoming[block][n];
+                if self.index[q] < self.index[block] {
+                    if self.mask(a).0 != self.mask(b).0 {
+                        same = false;
+                        break;
+                    }
+                } else {
+                    let same_wrexec = self.defs.get(&a.0).is_some_and(|&(db, di)| {
+                        self.defs.get(&a.1) == Some(&(db, di))
+                            && self.defs.get(&b.0) == Some(&(db, di))
+                            && self.defs.get(&b.1) == Some(&(db, di))
+                            && is_wrexec_pair(&p.blocks[db].insts[di], a, b)
+                    });
+                    if !same_wrexec {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same {
+                return Some((cand_id, cand_derived));
+            }
+        }
+        None
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {

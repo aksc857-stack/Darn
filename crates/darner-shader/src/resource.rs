@@ -4196,6 +4196,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// A guarded `s_andn2_wrexec` waterfall loop whose extra body work makes
+    /// `by_shape` return `None` enters with non-constant `EXEC`: deduplicating
+    /// the `EXEC` and saved-remaining-mask phis lets the general BDD waterfall
+    /// recognizer prove it, while differing initial masks are still rejected.
+    #[test]
+    fn guarded_wrexec_waterfall_missed_by_shape_is_recognized_via_phi_dedup() {
+        for wave64 in [false, true] {
+            let mut words = indexed_with(wave64, &[(0xBF8C_3F70, 0x7E28_0307)]);
+            let save_word = if wave64 { 0xBE96_047E } else { 0xBE97_037E };
+            let and_save = if wave64 { 0xBE96_246A } else { 0xBE97_3C6A };
+            let at = word_at(&words, save_word);
+            words[at] = and_save;
+            words.insert(at, 0x7D88_0090); // v_cmp_gt_u32 vcc, 16, v0
+
+            // Without an `s_cbranch_execz` skip, `reach` on entry is `true` while
+            // `EXEC` and the saved mask are both `v0 < 16`, so both loop phis hit
+            // `phi_joins` and must deduplicate to a single `Atom::Phi`.
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, wave64, 256).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            assert_eq!(
+                st.phi_masks.len(),
+                1,
+                "wave64 {wave64}: equivalent EXEC and wrexec mask phis must deduplicate to 1"
+            );
+
+            assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
+            let r = waterfall(&words, wave64)
+                .unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+            assert_eq!(r.waterfall.compares.len(), 1, "wave64 {wave64}");
+            assert_eq!(r.waterfall.reads.len(), 1, "wave64 {wave64}");
+            assert_eq!(r.waterfall.loads.len(), 1, "wave64 {wave64}");
+
+            // Negative control: initializing the saved mask to `0` instead of
+            // `EXEC` means the forward edges differ, so the loop must not be
+            // accepted as a waterfall.
+            let mut bad = words.clone();
+            let init_from = if wave64 { 0xBE98_047E } else { 0xBE95_037E };
+            let init_to = if wave64 { 0xBE98_0480 } else { 0xBE95_0380 };
+            let init_at = word_at(&bad, init_from);
+            bad[init_at] = init_to;
+            assert!(
+                waterfall(&bad, wave64).is_ok_and(|r| r.waterfall.loads.is_empty())
+                    || waterfall(&bad, wave64).is_err(),
+                "wave64 {wave64}: mismatched forward mask must not recognize a waterfall"
+            );
+        }
+    }
+
     #[test]
     fn a_waterfall_comparing_another_lane_value_is_none_by_shape() {
         for wave64 in [false, true] {
