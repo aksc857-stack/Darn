@@ -231,9 +231,18 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_HEAP_TWIN", "1"),
     ("DARNER_CBV_ALIGN", "1"),
     ("DARNER_WRITE_SITES", "auto"),
-    // DARNER_ALIAS_SHARE is not a default any more: it removed the device (0x887A0001) at load on
-    // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (CodeFloe #226, #230, #242; =0 reached the
-    // world every time) for about 2 ms of card time a frame. Set it to 1 to try it.
+    // DARNER_ALIAS_SHARE: the title's light, packed into R32_UINT textures and read through
+    // R9G9B9E5 views, shares one host texture instead of two with a copy between them (about 260
+    // copies a frame). It was a default here on 2026-12-02 and out again the same day: it removed
+    // the device (0x887A0001) at load on Windows 11 23H2 and on a 4080 SUPER on Windows 11
+    // (CodeFloe #226, #230, #242). Since then `resource::alias_share` keeps it off by itself below
+    // Windows 11 24H2 and where the CPU cannot map the card's memory: all 17 device losses at an
+    // invalid call in the first seconds in the 2026-12-02/03 logs were on PCs without GPU upload
+    // heaps, none in 58 starts with shared textures on PCs with them. RTX 5080 Laptop, Windows 11
+    // 26300, 2026-12-05: one view held still, 150 s a run, off and on in turn twice: 2.2 ms less
+    // card time a frame in matched draw bands, half the frames over 50 ms, no flicker counted
+    // either way, no device loss in five starts with it. 0 turns it off.
+    ("DARNER_ALIAS_SHARE", "1"),
     // The rest of the Scarlett tree's defaults, the build the player played (2026-12-02): split
     // sending (mode 1), the present queue, the title's threads left to Windows' scheduler (its
     // `fast` mapping measured 4.7 ms a frame slower on an i9-13900K), and GPU writes into
