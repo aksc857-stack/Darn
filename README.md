@@ -32,6 +32,9 @@ display and support features on a new base, CNF (see [What this build is](#what-
 >
 > Also say which graphics card, driver, Windows version (10 or 11) and build you used (the
 > BUILD line of the F3 panel).
+>
+> Common errors and what to do: [docs/troubleshooting.md](docs/troubleshooting.md). Stops by
+> address in `crashes.log`: [docs/crash-addresses.md](docs/crash-addresses.md).
 
 ## Frame generation: what your card supports
 
@@ -59,8 +62,11 @@ display and support features on a new base, CNF (see [What this build is](#what-
 
 1. Download the release. It holds `darner.exe` and a folder `shader-replace`.
 2. Put **both** into the folder of **your own dump** of the game's Xbox Series folder, beside the
-   game's executable and its `MicrosoftGame.config`. **`shader-replace` has to sit beside
-   `darner.exe`**: without it the start stops and says which folders it looked in.
+   game's executable and its `MicrosoftGame.config`. `shader-replace` may sit beside
+   `darner.exe`; a build from commit f6f49da4d on has the replacement shaders inside `darner.exe` and
+   unpacks them to `%LOCALAPPDATA%\darner\shader-replace\<build>` when no folder is found
+   (`apps/darner/src/embedded_shaders.rs`). An older build without it stops and says which folders
+   it looked in.
 3. Double-click `darner.exe`. Windows may say the publisher is unknown (the file is not signed):
    "More info", then "Run anyway".
 
