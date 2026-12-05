@@ -110,8 +110,10 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 64] = [
+const KEYED: [&str; 65] = [
     "DARNER_ROOT_BUFFER_INDICES",
+    // Which compute programs are translated tiled (`emit::compute_tiles`).
+    "DARNER_COMPUTE_TILE_SHADERS",
     "DARNER_ROOT_SRV_DIRECT",
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
@@ -1297,6 +1299,18 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
+            // (the mesh fusion, mesh output and compute tiling tests': where their
+            // console programs are, and whether to run on the card)
+            "DARNER_FUSION_TEST_MESH",
+            "DARNER_FUSION_TEST_PIXEL",
+            "DARNER_MESH_FUSION_HARDWARE_TEST",
+            "DARNER_MESH_OUTPUT_TEST_MESH",
+            "DARNER_MESH_OUTPUT_TEST_PIXEL",
+            "DARNER_MESH_OUTPUT_HARDWARE_TEST",
+            "DARNER_COMPUTE_TILE_TEST_SOURCES",
+            "DARNER_COMPUTE_TILES_HARDWARE_TEST",
+            // (not a switch: the semantic name of a fused draw's row, `emit::mesh_fusion`)
+            "DARNER_DRAW_ROW",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
