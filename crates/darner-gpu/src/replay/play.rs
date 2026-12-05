@@ -378,6 +378,7 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
     let folder = find(folder)?;
     let frame = Frame::read(&folder.join("frame.bin"))?;
     let file = File::open(folder.join("shaders.bin"))?;
+    let file_len = file.metadata()?.len();
     let to = folder.join("shaders");
     std::fs::create_dir_all(&to)?;
     let mut out = Vec::new();
@@ -386,7 +387,21 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
         for part in &p.parts {
             match part {
                 wire::Part::Code { kind, blob } => {
-                    let c = &frame.codes[*blob as usize];
+                    // A capture is read from a file someone else may have written: both
+                    // numbers are its own, so neither is trusted. The blob id is checked
+                    // against the code table and the length against the file before anything
+                    // as long as it says is allocated.
+                    let c = frame
+                        .codes
+                        .get(*blob as usize)
+                        .ok_or_else(|| anyhow!("the capture has no shader {blob}"))?;
+                    let end = c
+                        .at
+                        .checked_add(c.len)
+                        .ok_or_else(|| anyhow!("shader {blob} has no end in the capture"))?;
+                    if end > file_len {
+                        bail!("shader {blob} ends at {end} bytes, past the {file_len} of shaders.bin");
+                    }
                     let mut bytes = vec![0; c.len as usize];
                     read_at(&file, &mut bytes, c.at)?;
                     let name: String = c.hash[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -3806,5 +3821,56 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+    }
+
+    /// A capture of one pipeline whose shader part names `blob`, its code table
+    /// `codes`, and an empty `shaders.bin`: what `--dump` reads and nothing else.
+    fn capture_of_one_shader(dir: &Path, blob: u32, codes: Vec<wire::Code>) {
+        let frame = Frame {
+            adapter: String::new(),
+            vendor: 0,
+            device: 0,
+            notes: Vec::new(),
+            heaps: Vec::new(),
+            resources: Vec::new(),
+            roots: Vec::new(),
+            codes,
+            pipelines: vec![wire::Pipeline {
+                id: 7,
+                parts: vec![wire::Part::Code { kind: 0, blob }],
+                name: "hero [0x0123] vertex shader".to_owned(),
+            }],
+            signatures: Vec::new(),
+            descriptor_heaps: Vec::new(),
+            query_heaps: Vec::new(),
+            lists: Vec::new(),
+            submits: Vec::new(),
+            contents: Vec::new(),
+            presents: Vec::new(),
+        };
+        frame.write(&dir.join("frame.bin")).unwrap();
+        std::fs::write(dir.join("shaders.bin"), []).unwrap();
+    }
+
+    #[test]
+    fn a_capture_that_names_no_shader_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        capture_of_one_shader(dir.path(), 3, Vec::new());
+        let e = dump(dir.path(), "").unwrap_err();
+        assert!(format!("{e:#}").contains("shader 3"), "{e:#}");
+    }
+
+    #[test]
+    fn a_shader_longer_than_shaders_bin_is_refused_before_it_is_allocated() {
+        let dir = tempfile::tempdir().unwrap();
+        // A length no file can hold: `--dump` must ask the file, not allocate it.
+        let code = wire::Code {
+            at: 0,
+            len: 1 << 50,
+            hash: [0; 32],
+        };
+        capture_of_one_shader(dir.path(), 0, vec![code]);
+        let e = dump(dir.path(), "").unwrap_err();
+        assert!(format!("{e:#}").contains("shaders.bin"), "{e:#}");
     }
 }
