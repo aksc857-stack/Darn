@@ -608,6 +608,9 @@ enum Where {
     CardOnly,
     /// Mode 3: the PC's memory only, heaps the CPU sees ([`Heap::cpu`]).
     Direct,
+    /// Mode 3: as [`Where::Direct`], of the heaps there are only: no heap is made
+    /// ([`Paged::take_drain`]).
+    DirectHeld,
 }
 
 /// `count` tiles of the pool, in as many runs as it takes: free tiles of the
@@ -675,6 +678,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             Where::PcOnly => matches!(stage, 2 | 3),
             Where::CardOnly => matches!(stage, 0 | 1),
             Where::Direct => matches!(stage, 2 | 3),
+            Where::DirectHeld => stage == 2,
         };
         if !allowed_stage {
             continue;
@@ -684,7 +688,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
                 let card = stage == 0;
                 let fits: Vec<(usize, u32)> = (0..pool.len())
                     .filter_map(|at| {
-                        let h = pool[at].as_ref().filter(|h| h.card == card && h.draining == 0 && (place != Where::Direct || h.cpu != 0))?;
+                        let h = pool[at].as_ref().filter(|h| h.card == card && h.draining == 0 && (!matches!(place, Where::Direct | Where::DirectHeld) || h.cpu != 0))?;
                         Some((at, h.free_tiles()))
                     })
                     .collect();
@@ -815,9 +819,10 @@ static DRAINING: AtomicUsize = AtomicUsize::new(usize::MAX);
 static DRAIN_REST: AtomicU32 = AtomicU32::new(0);
 
 /// Since the start: 0 tiles moved out of heaps being emptied; 1 heaps that went back emptied so;
-/// 2 heaps given up (not empty after [`DRAIN_LOOKS`] looks).
+/// 2 heaps given up (not empty after [`DRAIN_LOOKS`] looks); 3 moves put off (the other heaps
+/// could not hold the tiles).
 #[cfg(feature = "diagnostics")]
-static DRAINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DRAINED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The free tiles the other heaps keep beyond those of the heap being emptied (16 MB).
 const DRAIN_SPARE: u32 = HEAP_TILES / 4;
@@ -1961,8 +1966,8 @@ impl Paged {
     /// `place` get tiles of other heaps, their bytes copied over by the CPU, and are added to
     /// `mapping` (the plan's [`Plan::direct`], kept sorted), which maps them there ahead of the
     /// take's send. Returns the tiles they left, for [`Plan::left`]. No write straight in may be
-    /// under way (it writes tiles outside the state's lock): if one is, or the pool has no tile
-    /// for them, nothing moves this time.
+    /// under way (it writes tiles outside the state's lock): if one is, or the other heaps
+    /// cannot hold them all (no heap is made for a move), nothing moves this time.
     pub(crate) fn take_drain(&self, device: &ID3D12Device, place: usize, mapping: &mut Vec<u32>) -> Vec<(usize, u32, bool)> {
         if !self.direct.load(Ordering::Acquire) {
             return Vec::new();
@@ -1985,8 +1990,10 @@ impl Paged {
         if tiles.is_empty() {
             return Vec::new();
         }
-        // (The heap being emptied gives no tile: [`take_from`].)
-        let Some(runs) = take_from(device, tiles.len() as u32, &|| false, false, Where::Direct) else {
+        // (The heap being emptied gives no tile, and no heap is made: [`take_from`].)
+        let Some(runs) = take_from(device, tiles.len() as u32, &|| false, false, Where::DirectHeld) else {
+            #[cfg(feature = "diagnostics")]
+            DRAINED[3].fetch_add(1, Ordering::Relaxed);
             return Vec::new();
         };
         let mut out: Vec<(usize, u32, bool)> = Vec::with_capacity(tiles.len());
@@ -2607,7 +2614,7 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
     let again: Vec<u64> = DEAD_AGES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     format!(
         "page buffers, tiles under freed title memory by how long: dead now under 1 s {} MB, 1-10 s {} MB, 10-60 s {} MB,          60 s and more {} MB; written again since the start after under 1 s {} tiles, 1-10 s {}, 10-60 s {}, 60 s and more {}; \
-         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB; title memory read before that under {} tiles in {} ms,          {} of them stayed (bytes there); moved out of heaps being emptied (DARNER_PAGE_DRAIN) {} tiles, {} heaps gone back so,          {} given up",
+         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB; title memory read before that under {} tiles in {} ms,          {} of them stayed (bytes there); moved out of heaps being emptied (DARNER_PAGE_DRAIN) {} tiles, {} heaps gone back so,          {} given up, {} moves put off (no room in the other heaps)",
         mb(now[0]),
         mb(now[1]),
         mb(now[2]),
@@ -2623,7 +2630,8 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
         DEAD_LOOKED[1].load(Ordering::Relaxed),
         DRAINED[0].load(Ordering::Relaxed),
         DRAINED[1].load(Ordering::Relaxed),
-        DRAINED[2].load(Ordering::Relaxed)
+        DRAINED[2].load(Ordering::Relaxed),
+        DRAINED[3].load(Ordering::Relaxed)
     )
 }
 

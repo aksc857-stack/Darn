@@ -920,6 +920,118 @@ fn a_heap_that_cannot_be_emptied_is_given_up_and_not_chosen_again_in_mode_three(
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 
+/// `DARNER_PAGE_DRAIN`, a move the other heaps cannot hold, on the card `DARNER_ADAPTER` names:
+/// a heap is chosen while the other heap has room for its tiles; before the send that would move
+/// them, another window takes that room but for one tile less than the move needs. Nothing moves
+/// and no heap is made for the move (it would take the 64 MiB the move is to give back); once
+/// the room is there again the tiles move and the heap goes back. The window reads title memory
+/// throughout. Run with `DARNER_PAGE_BUFFERS=3` and `DARNER_PAGE_DRAIN=1` (else skipped).
+#[test]
+#[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=3 and DARNER_PAGE_DRAIN=1: run it by name with --ignored --nocapture"]
+fn a_move_the_other_heaps_cannot_hold_waits_and_makes_no_heap_in_mode_three() {
+    use crate::pagebuf::STATS;
+    const BIG: usize = 1000 * TILE;
+    const SMALL: usize = 100 * TILE;
+    // The second heap's free tiles (1024 less the small window's 76) but for 23: the move needs 24.
+    const OTHER: usize = (1024 - 76 - 23) * TILE;
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::drain() || !crate::pagebuf::three() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
+        eprintln!("not DARNER_PAGE_BUFFERS=3 with DARNER_PAGE_DRAIN=1 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own, freed at the end.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BIG + SMALL + OTHER, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let heaps = || STATS[5].load(Ordering::Relaxed) >> 20;
+    let (big, big_paged) = direct_window(host, base, BIG);
+    let (small, paged) = direct_window(host, base + BIG, SMALL);
+    let big_back = host.read_back_buffer(BIG as u64).expect("readback");
+    let readback = host.read_back_buffer(SMALL as u64).expect("readback");
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(BIG, SMALL)), None, "{step}: the card's side is title memory");
+    };
+    let places = || (0..100).map(|tile| paged.cpu_of(tile)).collect::<Vec<usize>>();
+
+    // 1. Every tile of both windows holds bytes: the first heap is full, the second is begun.
+    // The big window goes: the first heap holds 24 tiles of the small one, the second 76.
+    for tile in 0..(BIG + SMALL + OTHER) / TILE {
+        title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, (tile >> 8) as u8, 2, 3, 4, 5, 6, 7]);
+    }
+    copy_out(host, &big, &big_back, BIG, true, "the big window");
+    let card = copy_out(host, &small, &readback, SMALL, true, "the small window");
+    equal(&card, "the small window");
+    assert_eq!(heaps(), 128, "two heaps in the PC's memory");
+    drop(big);
+    drop(big_paged);
+    for _ in 0..200 {
+        copy_out(host, &small, &readback, SMALL, false, "submissions for the big window's tiles");
+    }
+    assert_eq!(crate::pagebuf::draining(), None);
+    let before = places();
+
+    // 2. A look chooses the first heap (the second has room for its 24 tiles and to spare). Before
+    // the send that would move them, another window is written: it takes the second heap's free
+    // tiles but for 23. The move does not fit: nothing moves, and no heap is made for it.
+    let (other, other_paged) = direct_window(host, base + BIG + SMALL, OTHER);
+    let other_back = host.read_back_buffer(OTHER as u64).expect("readback");
+    super::paged_dead_sweep(30);
+    let place = crate::pagebuf::draining().expect("a heap is being emptied");
+    assert!(paged.drain_due(place), "the small window has tiles there");
+    let card = copy_out(host, &other, &other_back, OTHER, true, "another window takes the room");
+    assert_eq!(first_difference(&card, title(BIG + SMALL, OTHER)), None, "the other window: the card's side is title memory");
+    let card = copy_out(host, &small, &readback, SMALL, true, "a send that cannot move the tiles");
+    equal(&card, "a send that cannot move the tiles");
+    assert_eq!(heaps(), 128, "no heap is made for a move");
+    assert_eq!(places(), before, "no tile moved");
+    // Looks and sends after it change nothing while the room is not there.
+    for _ in 0..3 {
+        super::paged_dead_sweep(30);
+        let card = copy_out(host, &small, &readback, SMALL, true, "a look while the room is not there");
+        equal(&card, "a look while the room is not there");
+    }
+    assert_eq!(heaps(), 128, "no heap is made for a move, look after look");
+    assert_eq!(places(), before, "no tile moved");
+    assert_eq!(crate::pagebuf::draining(), Some(place), "the heap is still the one being emptied");
+
+    // 3. The other window goes: the room is there again, and the next look's send moves the
+    // tiles; the emptied heap goes back once the submissions have run.
+    drop(other);
+    drop(other_paged);
+    for _ in 0..200 {
+        copy_out(host, &small, &readback, SMALL, false, "submissions for the other window's tiles");
+    }
+    super::paged_dead_sweep(30);
+    assert_eq!(crate::pagebuf::draining(), Some(place));
+    let card = copy_out(host, &small, &readback, SMALL, true, "the send that moves the tiles");
+    equal(&card, "the send that moves the tiles");
+    assert!(!paged.drain_due(place), "no tile of the small window is there any more");
+    assert_eq!((0..100usize).filter(|&tile| paged.cpu_of(tile as u32) != before[tile]).count(), 24, "the first heap's 24 tiles moved");
+    for _ in 0..200 {
+        if heaps() == 64 {
+            break;
+        }
+        copy_out(host, &small, &readback, SMALL, false, "submissions for what left");
+    }
+    assert_eq!(heaps(), 64, "the emptied heap went back");
+
+    // 4. The window is written as before.
+    for tile in 0..100usize {
+        title(BIG + tile * TILE + 4096, 4).copy_from_slice(&[0xd0, tile as u8, 2, 3]);
+    }
+    let card = copy_out(host, &small, &readback, SMALL, true, "written after the move");
+    equal(&card, "written after the move");
+    assert!(paged.is_direct());
+
+    eprintln!("{}", crate::pagebuf::line());
+    drop(small);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
 /// The card's side of `shadow`, whole, read on the card with nothing refreshed or sent for it
 /// (no title byte goes in first): what shaders see through its tile mappings now.
 fn read_card(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Resource, step: &str) -> Vec<u8> {
