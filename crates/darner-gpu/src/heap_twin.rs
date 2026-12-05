@@ -131,7 +131,7 @@ pub(crate) fn active() -> bool {
     RANGE[1].load(Relaxed) != 0
 }
 
-/// Size of the single GPU_UPLOAD heap shared by all the twin's buffers.
+/// Size of the single mapped card-memory heap shared by all the twin's buffers.
 pub(crate) fn allocation_bytes() -> u64 {
     TWIN.get().map_or(0, |t| (t.end - t.start) as u64)
 }
@@ -229,6 +229,7 @@ fn make(start: usize, end: usize) -> Result<(), String> {
         start = format_args!("{start:#x}"),
         mb = len >> 20,
         gpu = format_args!("{gpu:#x}"),
+        way = kind.label(),
         "the title's graphics heap: a twin in the card's memory, written by the CPU before submissions (DARNER_HEAP_TWIN)"
     );
     Ok(())

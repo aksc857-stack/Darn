@@ -47,6 +47,16 @@ pub(crate) enum MappedCardKind {
     CpuVisibleVidmem,
 }
 
+impl MappedCardKind {
+    /// Short backend name used in logs (`"GPU_UPLOAD"` or `"NVAPI CVV"`).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::GpuUpload => "GPU_UPLOAD",
+            Self::CpuVisibleVidmem => "NVAPI CVV",
+        }
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -21544,19 +21554,21 @@ impl Host {
                     .is_ok()
             };
             let kind = if ok && options.GPUUploadHeapSupported.as_bool() {
-                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
-                Some(MappedCardKind::GpuUpload)
+                let k = MappedCardKind::GpuUpload;
+                tracing::info!(supported = true, way = k.label(), "card memory the CPU maps");
+                Some(k)
             } else if self.discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
                 if crate::nvapi::has_expanded_bar(total) {
+                    let k = MappedCardKind::CpuVisibleVidmem;
                     tracing::info!(
                         supported = true,
-                        way = "NVAPI CVV",
+                        way = k.label(),
                         cvv_mib = total >> 20,
                         "card memory the CPU maps"
                     );
-                    Some(MappedCardKind::CpuVisibleVidmem)
+                    Some(k)
                 } else {
                     tracing::info!(
                         supported = false,

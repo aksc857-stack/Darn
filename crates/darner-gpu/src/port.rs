@@ -164,7 +164,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             static TWIN_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
             let (count, message) = match placed.backing {
                 PlacementBacking::TitleMemory => (&STATS[2], "renderer port 1: title memory in place, read and written by the card where the title has it"),
-                PlacementBacking::HeapTwin => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the GPU_UPLOAD graphics heap twin, updated by CPU copies"),
+                PlacementBacking::HeapTwin => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the mapped card memory graphics heap twin, updated by CPU copies"),
             };
             let n = count.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
@@ -179,7 +179,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         Err((at, why)) => {
             let message = if at == TWIN_REFUSED {
-                "renderer port 1: GPU_UPLOAD graphics heap twin refused a buffer, a regular copy instead"
+                "renderer port 1: mapped card memory graphics heap twin refused a buffer, a regular copy instead"
             } else {
                 let reason = match at {
                     3 | 4 => crate::residency::NoDirect::NotOpenable,
