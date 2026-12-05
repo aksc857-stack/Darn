@@ -165,7 +165,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (0xA3, RIGHT_STICK), // RCtrl
 ];
 
-use darner_core::pad::{LETTER_POSITIONS, letter_in_layout, letter_position};
+use darner_core::pad::{LETTER_POSITIONS, letter_position};
 
 /// Which of the stand-in pad's keys `key` is. A letter key counts by where
 /// it is, not by what the layout prints on it: with the virtual key, an
@@ -1308,21 +1308,111 @@ pub fn prompt_keys() -> Option<Vec<(darner_core::pad::PadControl, Vec<u8>)>> {
     None
 }
 
-/// For the keyboard prompts: the letter the player's keyboard layout prints where the US
-/// layout has each of A to Z, for the letters read by their place ([`letter_in_layout`]; Z
-/// for W on AZERTY), the letter itself for the others. Read from this thread's layout: at
-/// the start, the player's own one (F1's ENGLISH KEYBOARD switches only the game window's
-/// thread, and the keys still print what they print).
 #[cfg(windows)]
-pub fn printed_letters() -> [u8; 26] {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW};
-    // SAFETY: plain queries of the calling thread's layout; no pointers.
+static PROMPT_LAYOUT: AtomicUsize = AtomicUsize::new(0);
+
+/// Initialises the prompt labels before the title has a window. The window
+/// thread updates the layout on focus and on Windows input-language changes.
+#[cfg(windows)]
+pub fn start_prompt_layout() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    // SAFETY: queries the launcher thread's layout without changing it.
     let layout = unsafe { GetKeyboardLayout(0) };
-    std::array::from_fn(|i| letter_in_layout(b'A' + i as u8, |scan| unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout) }))
+    set_prompt_layout(layout);
 }
-#[cfg(not(windows))]
-pub fn printed_letters() -> [u8; 26] {
-    std::array::from_fn(|i| b'A' + i as u8)
+
+#[cfg(windows)]
+pub(super) fn set_prompt_layout(layout: windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL) {
+    if !layout.is_null() {
+        PROMPT_LAYOUT.store(layout as usize, Ordering::Relaxed);
+    }
+}
+
+/// The last input language received by the game window.
+#[cfg(windows)]
+pub fn prompt_layout_id() -> usize {
+    PROMPT_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// The characters the layout prints for letter bindings. Position-bound
+/// keys are mapped from their scan code, other letters from their virtual key.
+/// The loader may ask on a worker thread.
+#[cfg(windows)]
+pub fn printed_letters() -> [char; 26] {
+    type Letters = [char; 26];
+    static CACHED: Mutex<Option<(usize, Letters)>> = Mutex::new(None);
+    let mut cached = CACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let layout = prompt_layout_id();
+    if let Some((before, letters)) = *cached
+        && before == layout
+    {
+        return letters;
+    }
+    let letters = windows_letters(layout);
+    *cached = Some((layout, letters));
+    letters
+}
+
+/// Loaded Windows layouts, with the current layout first for the icon movie
+/// before the first UI frame. This does not activate any of the layouts.
+#[cfg(windows)]
+pub fn installed_prompt_layouts() -> Vec<(usize, [char; 26])> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+    let mut ids = [std::ptr::null_mut(); 16];
+    // SAFETY: the in/out count does not exceed the array's length.
+    let count = unsafe { GetKeyboardLayoutList(16, ids.as_mut_ptr()) };
+    let current = prompt_layout_id();
+    std::iter::once(current)
+        .chain(ids.iter().take(usize::try_from(count).unwrap_or(0))
+            .map(|&id| id as usize).filter(|&id| id != 0 && id != current))
+        .map(|id| (id, windows_letters(id)))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_letters(layout: usize) -> [char; 26] {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ToUnicodeEx,
+    };
+    printed_letters_for(|key, position| {
+        if layout == 0 {
+            return None;
+        }
+        let layout = layout as HKL;
+        const NO_KEYBOARD_STATE_CHANGE: u32 = 4;
+        let state = [0; 256];
+        let mut text = [0; 8];
+        // SAFETY: layout queries; write only to the supplied 8-code-unit buffer.
+        let written = unsafe {
+            let (vk, scan) = if let Some(scan) = position {
+                (MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout), scan)
+            } else {
+                let vk = u32::from(key);
+                (vk, MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, layout))
+            };
+            if vk == 0 || scan == 0 {
+                return None;
+            }
+            ToUnicodeEx(vk, scan, state.as_ptr(), text.as_mut_ptr(), 8, NO_KEYBOARD_STATE_CHANGE, layout)
+        };
+        // The outline renderer draws one UTF-16 unit. Keep the US label for
+        // dead keys, IME keys and sequences with more than one unit.
+        if written == 1 { char::from_u32(u32::from(text[0])) } else { None }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn printed_letters_for(translate: impl Fn(u8, Option<u32>) -> Option<char>) -> [char; 26] {
+    std::array::from_fn(|i| {
+        let key = b'A' + i as u8;
+        let Some(letter) = translate(key, letter_position(key)).filter(|c| !c.is_control() && !c.is_whitespace())
+        else {
+            return char::from(key);
+        };
+        let mut upper = letter.to_uppercase();
+        let first = upper.next().unwrap_or(letter);
+        if upper.next().is_none() { first } else { letter }
+    })
 }
 
 #[cfg(windows)]
@@ -4694,6 +4784,26 @@ mod tests {
         assert_eq!((pad.right_x, pad.right_y, pad.left_x), (-1.0, 1.0, 0.0));
         let pad = bound_only_pad(&[], &[], &axes, false);
         assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn prompts_use_the_layout_for_both_position_and_virtual_key_bindings() {
+        let displayed = printed_letters_for(|key, position| match (key, position) {
+            (_, Some(0x10)) => Some('й'),
+            (_, Some(0x11)) => Some('ц'),
+            (_, Some(0x13)) => Some(','),
+            (_, Some(0x1E)) => Some('ф'),
+            (_, Some(0x1F)) => Some('ы'),
+            (_, Some(0x20)) => Some('в'),
+            (b'M', None) => Some('ь'),
+            _ => None,
+        });
+        assert_eq!(
+            b"QWASDERM".map(|key| displayed[usize::from(key - b'A')]),
+            ['Й', 'Ц', 'Ф', 'Ы', 'В', 'E', ',', 'Ь']
+        );
+        let azerty = printed_letters_for(|_, scan| (scan == Some(0x11)).then_some('z'));
+        assert_eq!(azerty[usize::from(b'W' - b'A')], 'Z');
     }
 
     fn key(virtual_key: u8) -> KeyState {

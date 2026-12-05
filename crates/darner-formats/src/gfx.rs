@@ -202,6 +202,31 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
     Some(found)
 }
 
+/// A complete tag stream, ending exactly at its End tag.
+pub fn tag_stream(bytes: &[u8]) -> Option<impl Iterator<Item = (u16, &[u8])>> {
+    let found = tags(bytes, 0..bytes.len())?;
+    let last = found.last()?;
+    if last.code != END || last.body != (bytes.len()..bytes.len()) {
+        return None;
+    }
+    Some(found.into_iter().map(|tag| (tag.code, &bytes[tag.body])))
+}
+
+/// Appends a SWF tag, choosing the short header when its length fits.
+pub fn append_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) -> Option<()> {
+    if code > 0x3ff {
+        return None;
+    }
+    let len = u32::try_from(body.len()).ok()?;
+    let word = (code << 6) | u16::try_from(len.min(u32::from(LONG_TAG))).ok()?;
+    out.extend(word.to_le_bytes());
+    if len >= u32::from(LONG_TAG) {
+        out.extend(len.to_le_bytes());
+    }
+    out.extend_from_slice(body);
+    Some(())
+}
+
 /// The placements among `tags` of `bytes`, frame by frame. `None` when a
 /// placement's body is too short for its fields.
 fn placements(bytes: &[u8], tags: &[Tag]) -> Option<Vec<Placement>> {
@@ -296,6 +321,26 @@ impl<'a> Movie<'a> {
             .iter()
             .filter(move |tag| tag.code == code)
             .filter_map(move |tag| bytes.get(tag.body.clone()))
+    }
+
+    /// The top-level tags in file order.
+    pub fn tag_bodies(&self) -> impl Iterator<Item = (u16, &'a [u8])> + '_ {
+        self.tags.iter().map(|tag| (tag.code, &self.bytes[tag.body.clone()]))
+    }
+
+    /// Rebuilds this movie with `write` handling each tag. The GFX header's
+    /// byte length is fixed after all the tags have been written.
+    pub fn rewrite_tags(
+        &self,
+        mut write: impl FnMut(&mut Vec<u8>, u16, &[u8]) -> Option<()>,
+    ) -> Option<Vec<u8>> {
+        let mut out = self.bytes.get(..self.first)?.to_vec();
+        for (code, body) in self.tag_bodies() {
+            write(&mut out, code, body)?;
+        }
+        let len = u32::try_from(out.len()).ok()?;
+        out.get_mut(4..8)?.copy_from_slice(&len.to_le_bytes());
+        Some(out)
     }
 
     /// How many `DefineShape3` tags define each shape id.

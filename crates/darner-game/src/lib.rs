@@ -167,6 +167,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        external_call: Some((prompts::PointerOffset(0x674_2010), prompts::CodeOffset(0x17f_df10))),
     },
     // 185 MB in five parts; the first two (10 MB and 1 MB) keep their
     // treatment, the last three are the transient pool, the per-frame arenas

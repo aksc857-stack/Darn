@@ -438,9 +438,18 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
-fn english_input() {
+thread_local! {
+    static FORCING_ENGLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep the user's labels separate from the English layout optionally set
+/// on the window thread to keep its IME from consuming game keys.
+fn focus_input() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+    // SAFETY: queries this window thread's input language.
+    let current = unsafe { kb::GetKeyboardLayout(0) };
     if !enabled("DARNER_IME_ENGLISH") {
+        super::gameinput::set_prompt_layout(current);
         return;
     }
     // SAFETY: enumerate loaded layouts; activate only on the window's thread.
@@ -453,7 +462,16 @@ fn english_input() {
             if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
             found.unwrap_or(std::ptr::null_mut()) as usize
         });
-        if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
+        if current as usize != layout {
+            super::gameinput::set_prompt_layout(current);
+            if layout != 0 {
+                FORCING_ENGLISH.with(|forcing| {
+                    let previous = forcing.replace(true);
+                    kb::ActivateKeyboardLayout(layout as kb::HKL, 0);
+                    forcing.set(previous);
+                });
+            }
+        }
     }
 }
 
@@ -811,7 +829,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if on_screen_top_level {
             fullscreen(hwnd, orig_w, orig_h);
-            english_input();
+            focus_input();
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
@@ -886,8 +904,15 @@ extern "system" fn window_proc(
         };
         return 1;
     }
-    if message == wm::WM_SETFOCUS {
-        english_input();
+    match message {
+        wm::WM_SETFOCUS => focus_input(),
+        wm::WM_INPUTLANGCHANGE if !FORCING_ENGLISH.with(std::cell::Cell::get) => {
+            tracing::debug!(layout = lparam as u32, "keyboard layout changed");
+            super::gameinput::set_prompt_layout(
+                lparam as windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL,
+            );
+        }
+        _ => {}
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -1865,6 +1890,51 @@ mod tests {
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn prompt_letters_follow_a_windows_layout_change_but_not_forced_english() {
+        use crate::modules::gameinput::printed_letters;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+
+        let null = std::ptr::null_mut();
+        // SAFETY: count query, then a buffer with that many layout handles.
+        let layouts = unsafe {
+            let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+            let mut layouts = vec![null; count.max(0) as usize];
+            let count = GetKeyboardLayoutList(count, layouts.as_mut_ptr());
+            layouts.truncate(count.max(0) as usize);
+            layouts
+        };
+        let find = |id| layouts.iter().copied().find(|&layout| layout as u32 == id);
+        let (Some(en), Some(ru)) = (find(0x0409_0409), find(0x0419_0419)) else {
+            return; // This integration check needs both layouts installed.
+        };
+        let hwnd = CreateWindowExW(
+            0, w!("STATIC"), w!("layout test"), 0, 0, 0, 10, 10, null, null, null, null,
+        );
+        assert!(!hwnd.is_null());
+        let update = |layout: windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL| {
+            // SAFETY: synchronous messages to our hidden test window.
+            unsafe { wm::SendMessageW(hwnd, wm::WM_INPUTLANGCHANGE, 0, layout as isize) };
+            let letters = printed_letters();
+            b"QWASDM".map(|key| letters[usize::from(key - b'A')])
+        };
+        let english = update(en);
+        let russian = update(ru);
+        let forced = FORCING_ENGLISH.with(|forcing| {
+            forcing.set(true);
+            let got = update(en);
+            forcing.set(false);
+            got
+        });
+        let restored = update(en);
+        // SAFETY: we created the test window on this thread.
+        unsafe { wm::DestroyWindow(hwnd) };
+        assert_eq!(english, ['Q', 'W', 'A', 'S', 'D', 'M']);
+        assert_eq!(russian, ['Й', 'Ц', 'Ф', 'Ы', 'В', 'Ь']);
+        assert_eq!(forced, russian);
+        assert_eq!(restored, english);
     }
 
     thread_local! {

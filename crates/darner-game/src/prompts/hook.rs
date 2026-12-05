@@ -4,15 +4,14 @@
 //! of every movie it loads. [`install`] puts [`movie_address`] in that
 //! pointer. The streaming store hands a movie over as an address in memory;
 //! when that movie is the icon movie, a redrawn copy is kept. A movie that
-//! later loads the icon movie by name is answered with the copy's address;
-//! one that asks while the copy is still being drawn gets the original.
-//! Nothing else about a request changes.
+//! later loads the icon movie by name is answered with our copy. A live
+//! copy contains the installed layouts and never needs to be changed again.
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use darner_formats::gfx;
 use darner_loader::{LoadedImage, SlotError};
@@ -27,6 +26,8 @@ const TEXT_BUFFER_BYTES: usize = 512;
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
 /// The most distinct icon movies redrawn in one run; the title has one.
 const MOST_DRAWN: usize = 8;
+/// Extra immutable copies per movie; the title can keep any address we give it.
+const MOST_LAYOUTS: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -85,9 +86,39 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
+mod live_bridge;
+
 /// What the icon movie is redrawn as, set once with the hook; key caps
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
+
+type Letters = Option<[char; 26]>;
+type InstalledLayouts = Vec<(usize, [char; 26])>;
+
+struct KeyboardLayout {
+    current: fn() -> usize,
+    letters: fn() -> [char; 26],
+    installed: fn() -> InstalledLayouts,
+}
+
+static KEYBOARD: OnceLock<KeyboardLayout> = OnceLock::new();
+
+/// Connects the keyboard labels to input language changes. The active id
+/// is read every UI frame; A–Z glyphs are only needed when drawing a movie.
+pub fn use_keyboard_layout(
+    current: fn() -> usize,
+    letters: fn() -> [char; 26],
+    installed: fn() -> InstalledLayouts,
+) -> bool {
+    KEYBOARD.set(KeyboardLayout { current, letters, installed }).is_ok()
+}
+
+fn current_letters(style: Style) -> Letters {
+    match style {
+        Style::KeyCaps => KEYBOARD.get().map(|keyboard| (keyboard.letters)()),
+        Style::PlayStation => None,
+    }
+}
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -116,7 +147,61 @@ fn warn_once(warning: Warning) {
 /// A movie the store handed over and our redrawn copy of it.
 struct Drawn {
     original: Box<[u8]>,
-    redrawn: &'static [u8],
+    first: Variant,
+    live: bool,
+    variants: Mutex<Vec<Variant>>,
+}
+
+#[derive(Clone, Copy)]
+struct Variant {
+    letters: Letters,
+    tag: usize,
+    bytes: &'static [u8],
+}
+
+impl Drawn {
+    fn for_layout(&self, style: Style, letters: Letters) -> Variant {
+        if self.first.letters == letters {
+            return self.first;
+        }
+        let find = |variants: &[Variant]| {
+            variants.iter().find(|variant| variant.letters == letters).copied()
+        };
+        {
+            let variants = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(variant) = find(&variants) {
+                return variant;
+            }
+            if variants.len() >= MOST_LAYOUTS {
+                return self.first;
+            }
+        }
+        let bytes = draw(style, &self.original, letters).ok();
+        let mut variants = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(variant) = find(&variants) {
+            return variant;
+        }
+        if variants.len() >= MOST_LAYOUTS {
+            return self.first;
+        }
+        let variant = match bytes {
+            Some(bytes) if bytes != self.first.bytes => variants
+                .iter()
+                .find(|variant| variant.bytes == bytes)
+                .copied()
+                .unwrap_or_else(|| Variant {
+                    letters,
+                    tag: variants.len() + 1,
+                    bytes: Box::leak(bytes.into_boxed_slice()),
+                }),
+            _ => self.first,
+        };
+        let variant = Variant { letters, ..variant };
+        variants.push(variant);
+        drop(variants);
+        tracing::debug!("prompts: cached key caps for a changed keyboard layout");
+        variant
+    }
 }
 
 /// Where the store keeps a movie we have a redrawn copy of.
@@ -124,14 +209,14 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    drawn: Arc<Drawn>,
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
 /// not be redrawn; and where the store keeps each original. A redrawn movie
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
-    drawn: Vec<Drawn>,
+    drawn: Vec<Arc<Drawn>>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
 }
@@ -194,6 +279,13 @@ pub unsafe fn install(
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
     STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    if style == Style::KeyCaps
+        && let Some((slot, entry)) = offsets.external_call
+        && let Some(keyboard) = KEYBOARD.get()
+    {
+        // SAFETY: the caller has selected a known build, before starting it.
+        unsafe { live_bridge::install(image, slot, entry, keyboard.current, (keyboard.installed)()) };
+    }
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -228,13 +320,15 @@ impl<'a> InMemory<'a> {
 /// The address text for one of our movies, tagged with the name the movie
 /// was asked for by. With the store's own tag in the text instead, the
 /// title's screen stayed black (Series 1.0.2.1, measured).
-fn address_text(movie: &[u8], name: &str) -> Option<CString> {
-    CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
-        movie.as_ptr().addr(),
-        movie.len()
-    ))
-    .ok()
+fn address_text(movie: &[u8], name: &str, variant: usize) -> Option<CString> {
+    let address = movie.as_ptr().addr();
+    let len = movie.len();
+    // A new layout must not get the first layout's cached UI resource.
+    if variant == 0 {
+        CString::new(format!("memory:${address:016X},{len},0:darner:{name}")).ok()
+    } else {
+        CString::new(format!("memory:${address:016X},{len},0:darner-layout{variant}:{name}")).ok()
+    }
 }
 
 /// The text of a UI runtime string, read into a buffer of our own.
@@ -305,15 +399,21 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
+fn draw(style: Style, original: &[u8], letters: Letters) -> Result<Vec<u8>, Refusal> {
+    let fonts = OnceCell::new();
+    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+    style.redraw(original, &glyph, letters.as_ref())
+}
+
+/// The first redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>) -> Option<Arc<Drawn>> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
             .find(|drawn| drawn.original == original)
-            .map(|drawn| drawn.redrawn)
+            .cloned()
     };
     {
         let kept = kept();
@@ -329,30 +429,46 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             return None;
         }
     }
-    let fonts = OnceCell::new();
-    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let letters = current_letters(style);
+    let live_copy = live_bridge::layouts().and_then(|layouts| {
+        let fonts = OnceCell::new();
+        super::live::redraw(&original, layouts, &|ch| fonts.get_or_init(Fonts::open).glyph(ch))
+    });
+    let live = live_copy.is_some();
+    let warning = match live_copy.map_or_else(|| draw(style, &original, letters), Ok) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
-            let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            if kept.drawn.len() >= MOST_DRAWN {
+                drop(kept);
+                warn_once(Warning::TooManyMovies);
+                return None;
+            }
+            let bytes = Box::leak(drawn);
+            let drawn = Arc::new(Drawn {
+                original,
+                first: Variant { letters, tag: 0, bytes },
+                live,
+                variants: Mutex::new(Vec::new()),
+            });
+            kept.drawn.push(Arc::clone(&drawn));
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
+                    bytes = bytes.len(),
+                    live,
                     "prompts: key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
+                    bytes = bytes.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
             }
-            return Some(redrawn);
+            return Some(drawn);
         }
         Err(Refusal::NotIconMovie) => return None,
         Err(Refusal::Unreadable) => Warning::Unreadable,
@@ -375,10 +491,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let drawn = unsafe { copy_of(memory) }.and_then(redrawn);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(drawn) = drawn else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,19 +504,24 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        drawn,
     });
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
+fn served(memory: &InMemory) -> Option<Variant> {
+    let drawn = kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| Arc::clone(&stored.drawn))?;
+    if drawn.live {
+        return Some(drawn.first);
+    }
+    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
+    Some(drawn.for_layout(style, current_letters(style)))
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
@@ -410,13 +531,14 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     };
     // SAFETY: the name in the caller's record, owned by the caller.
     let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
+        unsafe { UiText::read(name) }.and_then(|name| address_text(movie.bytes, name.as_str(), movie.tag))
     else {
         return;
     };
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
+    tracing::debug!(bytes = movie.bytes.len(), variant = movie.tag, "prompts: returning the redrawn icon movie");
     if !SERVED.swap(true, Ordering::Relaxed) {
         match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
             Style::KeyCaps => {
@@ -468,12 +590,12 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, c_char, c_void};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        UiString, UiText, address_text, movie_address, use_keyboard_layout,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -525,7 +647,7 @@ mod tests {
     fn our_address_text_parses_back_to_our_movie() {
         let movie = [1u8; 9];
 
-        let text = address_text(&movie, "our.movie").unwrap();
+        let text = address_text(&movie, "our.movie", 0).unwrap();
 
         assert_eq!(
             InMemory::parse(text.to_str().unwrap()),
@@ -590,6 +712,15 @@ mod tests {
     }
 
     static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static AZERTY: AtomicBool = AtomicBool::new(false);
+
+    fn printed() -> [char; 26] {
+        let mut letters = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        if AZERTY.load(Ordering::Relaxed) {
+            letters[usize::from(b'W' - b'A')] = 'Z';
+        }
+        letters
+    }
 
     /// A stand-in for the title's string assignment: it records the text.
     unsafe extern "system" fn assign_string(_: *mut UiString, text: *const c_char) {
@@ -629,6 +760,7 @@ mod tests {
 
     #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
+        assert!(use_keyboard_layout(|| 0, printed, Vec::new));
         assert!(
             TITLE
                 .set(Title {
@@ -658,6 +790,24 @@ mod tests {
         // The same movie under another tag shares the copy.
         assert_eq!(ask(0, &name, &two), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+
+        // Without another handover, the next load sees the new layout.
+        // Going back reuses the exact copy a previous caller may still hold.
+        AZERTY.store(true, Ordering::Relaxed);
+        let changed = ask(3, &name, &one);
+        let changed_address = InMemory::parse(&changed[0]).unwrap();
+        assert_ne!(changed_address.address, ours.address);
+        assert_eq!(changed_address.tag, "darner-layout1:our.movie");
+        // SAFETY: both answers name our immutable, leaked copies.
+        unsafe {
+            let bytes = |movie: &InMemory<'_>| {
+                std::slice::from_raw_parts(movie.address as *const u8, movie.len)
+            };
+            assert_ne!(bytes(&changed_address), bytes(&ours));
+        }
+        assert_eq!(ask(3, &name, &two), changed);
+        AZERTY.store(false, Ordering::Relaxed);
+        assert_eq!(ask(3, &name, &one), served);
 
         // The tag at another address is not the movie the copy was made of.
         let moved = in_memory(&again, "tag-one");

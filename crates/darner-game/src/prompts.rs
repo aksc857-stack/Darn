@@ -7,8 +7,9 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. Supported still icons follow the Windows keyboard
+//! layouts loaded when the game started. Prompts do not follow rebinding
+//! or a device change, and animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -25,6 +26,10 @@ use darner_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+mod live;
+#[cfg(windows)]
+mod live_script;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -46,9 +51,10 @@ impl Style {
         self,
         movie: &[u8],
         glyph: &dyn Fn(char) -> Option<Glyph>,
+        printed: Option<&[char; 26]>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps(movie, glyph),
+            Self::KeyCaps => key_caps_in_layout(movie, glyph, printed),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
@@ -70,6 +76,8 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// The slot and entry for the script's ExternalInterface.call thunk.
+    pub external_call: Option<(PointerOffset, CodeOffset)>,
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -196,24 +204,11 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
+            let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
         }
         _ => return None,
     })
-}
-
-/// The letter the player's keyboard prints where the US layout has each of A to Z, for
-/// the letters read by their place (`darner_core::pad::LETTER_POSITIONS`): on AZERTY the
-/// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
-static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
-
-/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
-/// Called before the hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
 }
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
@@ -473,17 +468,29 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
-)]
-pub(crate) fn key_caps(
+#[cfg(test)]
+fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_in_layout(movie, glyph, None)
+}
+
+/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
+/// outlines.
+fn key_caps_in_layout(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    printed: Option<&[char; 26]>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
+    // A host font may lack the printed character. Keep the US letter in
+    // that case rather than falling back to a controller picture.
+    let printed = printed.map(|letters| letters.map(|letter| letter.to_string()));
+    let choices = |key: &'static str| match (&printed, key.as_bytes()) {
+        (Some(printed), [letter @ b'A'..=b'Z']) => [printed[usize::from(letter - b'A')].as_str(), key],
+        _ => [key, key],
+    };
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -491,6 +498,7 @@ pub(crate) fn key_caps(
         .iter()
         .filter_map(|&(number, _)| input_labels(controls(number)?))
         .flatten()
+        .flat_map(choices)
         .flat_map(str::chars)
     {
         if asked.insert(character)
@@ -509,6 +517,13 @@ pub(crate) fn key_caps(
         let Some(keys) = controls(*number).and_then(input_labels) else {
             continue;
         };
+        let keys: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let [printed, fallback] = choices(key);
+                if printed.chars().all(|c| glyphs.contains_key(&c)) { printed } else { fallback }
+            })
+            .collect();
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
@@ -674,7 +689,10 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{
+        Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_caps_in_layout,
+        key_label, label,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1018,6 +1036,26 @@ mod tests {
 
         // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
         assert_eq!(asked.get(), 27);
+    }
+
+    #[test]
+    fn a_printed_cyrillic_letter_is_drawn_with_a_us_fallback_if_the_font_lacks_it() {
+        let original = icon_movie(&known_icons());
+        let mut printed = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        printed[usize::from(b'W' - b'A')] = 'Ц';
+        let glyph = |ch| {
+            let mut found = square(ch)?;
+            if ch == 'Ц' {
+                found.contours[0] = found.contours[0].map(|[x, y]| [x * 1.2, y]);
+            }
+            Some(found)
+        };
+        let stock = key_caps_in_layout(&original, &glyph, None).unwrap();
+        let localized = key_caps_in_layout(&original, &glyph, Some(&printed)).unwrap();
+        assert_ne!(localized, stock);
+        let without_cyrillic = |ch| if ch == 'Ц' { None } else { glyph(ch) };
+        let fallback = key_caps_in_layout(&original, &without_cyrillic, Some(&printed)).unwrap();
+        assert_eq!(fallback, stock);
     }
 
     #[test]

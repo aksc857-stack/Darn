@@ -107,6 +107,9 @@ CONTROLS is DUALSENSE, `DARNER_PROMPTS=playstation` is set, or a PlayStation
 pad is connected at the start (`DARNER_PROMPTS=xbox` keeps the Xbox pictures,
 with a PlayStation pad connected or mouse and keyboard on)
 ([docs/playstation-prompts.md](docs/playstation-prompts.md)).
+Supported keyboard prompts update on an open screen when switching between
+the Windows layouts loaded at launch (up to eight distinct label sets).
+Switching layouts changes the key labels, not their bindings.
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
 bindings file keeps the gamepad pictures.
 
