@@ -114,7 +114,8 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     }
     match (*code.get(i + 1)?, code.get(i + 2).copied()) {
         (0x01, Some(0xFC)) => {
-            // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
+            // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm,
+            // register form with r/m rax); jb -12 (72 F4)
             // (not after an 0x67: that CLZERO is at EAX, and the jb goes back to the 0F, past the
             // prefix – it is stepped alone, the loop is taken from the next one)
             if code.len() >= i + 12
@@ -122,6 +123,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
                 && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
                 && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
                 && code[i + 8] == 0x39
+                && (code[i + 9] & 0xC7) == 0xC0
                 && code[i + 10..i + 12] == [0x72, 0xF4]
             {
                 let rex_r = code[i + 7] == 0x4C;
@@ -176,6 +178,23 @@ mod tests {
         for (v, len, idx) in [(0x0123_4567_89AB_CDEFu64, 12u8, 20u8), (u64::MAX, 63, 1), (0x55, 3, 0)] {
             assert_eq!(extrq(insertq(0, v, len, idx), len, idx), extrq(v, len, 0));
         }
+    }
+
+    /// The loop is `cmp rax, <reg>`: the register form (mod 3) with r/m `rax`. A `cmp` shaped
+    /// like it against anything else is one `clzero` and the title's own `add` / `cmp` / `jb`
+    /// after it, not a loop to zero whole here.
+    #[test]
+    fn a_compare_that_is_not_against_rax_is_not_the_loop() {
+        // clzero; add rax, 0x40; cmp rbx, rax (48 39 C3); jb
+        assert_eq!(
+            decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC3, 0x72, 0xF4]),
+            Some((ConsoleOnly::Clzero, 3))
+        );
+        // clzero; add rax, 0x40; cmp [rax], rax (48 39 00); jb
+        assert_eq!(
+            decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x00, 0x72, 0xF4]),
+            Some((ConsoleOnly::Clzero, 3))
+        );
     }
 
     #[test]
