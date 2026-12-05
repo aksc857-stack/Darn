@@ -1005,7 +1005,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    // Do not call `with_state` here: `host_list(this)` increments `title_calls`,
+    // which would invalidate `HostList::still_left_open()` and defeat `DARNER_FRESH_OPEN`.
+    with_state_on(host_list_held(this), this, "reset", |host, state| {
         host.reset();
         state.reset(pipeline);
     });
@@ -5349,6 +5351,57 @@ mod tests {
         for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
+    }
+
+    /// `list::reset` must not call `host_list(this)` (which bumps `title_calls`)
+    /// before `HostList::reset()` checks `still_left_open()`, or every fresh
+    /// left-open host list is closed and reset anyway, defeating `DARNER_FRESH_OPEN`.
+    #[cfg(windows)]
+    #[test]
+    fn reset_keeps_fresh_left_open_host_list() {
+        let Some(_) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+
+        // Positive case: a freshly left-open list with no title calls before
+        // `Reset` keeps its open state without incrementing `title_calls`.
+        let host = host_list_held(list).expect("a host list");
+        let calls_before = host.title_calls();
+        host.leave_open();
+        let before = crate::host::fresh_open_counts();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        let after = crate::host::fresh_open_counts();
+        assert_eq!(
+            host_list_held(list).expect("a host list").title_calls(),
+            calls_before,
+            "reset must not count as a title call"
+        );
+        assert!(
+            after[1] > before[1],
+            "reset should keep a freshly left-open host list (before={before:?}, after={after:?})"
+        );
+
+        // Negative control: a real title call between `leave_open()` and `reset()`
+        // must still close and reset the host list instead of keeping it.
+        let host = host_list_held(list).expect("a host list");
+        host.leave_open();
+        let _ = host_list(list).expect("a host list");
+        let before = crate::host::fresh_open_counts();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        let after = crate::host::fresh_open_counts();
+        assert!(
+            after[2] > before[2],
+            "a title call before reset must force closing the left-open list (before={before:?}, after={after:?})"
+        );
+
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
 

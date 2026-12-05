@@ -3134,6 +3134,11 @@ fn fresh_open_line(frames: f64) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn fresh_open_counts() -> [u64; 3] {
+    [0, 1, 2].map(|i| FRESH_OPEN[i].load(Ordering::Relaxed))
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
