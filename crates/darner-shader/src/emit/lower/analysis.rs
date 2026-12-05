@@ -1025,6 +1025,10 @@ pub(in crate::emit) struct LdsOrder {
     /// between its waves too (the triangle clip's relocation pass: a compare-exchange loop
     /// over the list a first pass wrote). They need no meeting of the host waves.
     pub(in crate::emit) unordered: HashSet<(usize, usize)>,
+    /// Strictly separated read-only or non-returning-atomic-only barrier phases: reads with no
+    /// plain write or atomic in their phase, and non-returning atomics with no plain write, read,
+    /// or returning atomic in their phase (`DARNER_WAVE32_LDS_OPT=1`).
+    pub(in crate::emit) pure_unordered: HashSet<(usize, usize)>,
     /// Of `unordered`, the reads near an LDS atomic: the two halves of a console wave may see
     /// different values there ([`lane_uniform`] does not take them as alike).
     pub(in crate::emit) unstable: HashSet<(usize, usize)>,
@@ -1071,7 +1075,7 @@ pub(in crate::emit) fn lds_order(p: &crate::ir::Program, st: &Structured) -> Lds
     }
     let pieces = first[n];
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); pieces];
-    let mut accesses: Vec<Vec<(usize, usize, Kind)>> = vec![Vec::new(); pieces];
+    let mut accesses: Vec<Vec<(usize, usize, Kind, bool)>> = vec![Vec::new(); pieces];
     for b in 0..n {
         let mut k = first[b];
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1080,17 +1084,22 @@ pub(in crate::emit) fn lds_order(p: &crate::ir::Program, st: &Structured) -> Lds
                 k += 1;
                 continue;
             }
-            if !matches!(inst.fields, Fields::Ds { gds: false, .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
-                continue;
-            }
-            let kind = if name.starts_with("ds_read") {
-                Kind::Read
-            } else if name.starts_with("ds_write") {
-                Kind::Write
+            let (kind, rtn) = if matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }) {
+                (Kind::Write, false)
+            } else if matches!(inst.fields, Fields::Ds { gds: false, .. })
+                && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
+            {
+                if name.starts_with("ds_read") {
+                    (Kind::Read, false)
+                } else if name.starts_with("ds_write") {
+                    (Kind::Write, false)
+                } else {
+                    (Kind::Atomic, !inst.writes.is_empty())
+                }
             } else {
-                Kind::Atomic
+                continue;
             };
-            accesses[k].push((b, i, kind));
+            accesses[k].push((b, i, kind, rtn));
         }
         let last = first[b + 1] - 1;
         let to: Vec<usize> = match st.exits[b] {
@@ -1126,17 +1135,19 @@ pub(in crate::emit) fn lds_order(p: &crate::ir::Program, st: &Structured) -> Lds
             continue;
         }
         let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
-        let near: Vec<&(usize, usize, Kind)> = (0..pieces)
+        let near: Vec<&(usize, usize, Kind, bool)> = (0..pieces)
             .filter(|&x| x == k || fwd[x] || bwd[x])
             .flat_map(|x| accesses[x].iter())
             .collect();
         let writes = near.iter().any(|a| a.2 == Kind::Write);
+        let reads = near.iter().any(|a| a.2 == Kind::Read);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
+        let rtn_atomics = near.iter().any(|a| a.2 == Kind::Atomic && a.3);
         // (on a cycle, and nothing but atomics in it and in what leads to it)
         if fwd[k] && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
             out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
         }
-        for &(b, i, kind) in &accesses[k] {
+        for &(b, i, kind, _rtn) in &accesses[k] {
             let ordered = match kind {
                 Kind::Read | Kind::Atomic => writes,
                 Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
@@ -1147,9 +1158,61 @@ pub(in crate::emit) fn lds_order(p: &crate::ir::Program, st: &Structured) -> Lds
                     out.unstable.insert((b, i));
                 }
             }
+            if !writes && ((kind == Kind::Read && !atomics) || (kind == Kind::Atomic && !reads && !rtn_atomics)) {
+                out.pure_unordered.insert((b, i));
+            }
         }
     }
     out
+}
+
+/// For each IR block `b`, whether `b` lies on a directed cycle in `st.exits`
+/// (or conservatively `true` for all blocks when any block has an indirect exit).
+pub(super) fn blocks_in_cycle(n: usize, st: &Structured) -> Vec<bool> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let m = st.exits.len().min(n);
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..m {
+        match st.exits[b] {
+            LaneExit::Jump(t) => {
+                if t < n {
+                    succ[b].push(t);
+                }
+            }
+            LaneExit::Branch { taken, not_taken, .. } => {
+                if taken < n {
+                    succ[b].push(taken);
+                }
+                if not_taken < n {
+                    succ[b].push(not_taken);
+                }
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return vec![true; n],
+        }
+    }
+    let mut in_cycle = vec![false; n];
+    in_cycle[m..n].fill(true);
+    let mut seen = vec![false; n];
+    let mut stack = Vec::new();
+    for b in 0..m {
+        seen.fill(false);
+        stack.clear();
+        stack.extend(succ[b].iter().copied());
+        while let Some(x) = stack.pop() {
+            if x == b {
+                in_cycle[b] = true;
+                break;
+            }
+            if !seen[x] {
+                seen[x] = true;
+                stack.extend(succ[x].iter().copied());
+            }
+        }
+    }
+    in_cycle
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only

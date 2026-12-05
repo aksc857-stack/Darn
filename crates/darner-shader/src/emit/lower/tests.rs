@@ -1361,3 +1361,129 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn wave32_lds_opt_reduces_barriers_on_wave32_and_is_noop_on_amd_wave64() {
+    // Phase 1 (mixed): ds_write, ds_read, ds_read -> s_barrier
+    // Phase 2 (pure read-only): ds_read, ds_read -> s_endpgm
+    let words = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+        1 << 8 | 1,
+        0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+        2 << 24 | 1,
+        0x36 << 26 | 0x36 << 18, // ds_read_b32 v3, v1
+        3 << 24 | 1,
+        0xBF8A_0000, // s_barrier
+        0x36 << 26 | 0x36 << 18, // ds_read_b32 v4, v1
+        4 << 24 | 1,
+        0x36 << 26 | 0x36 << 18, // ds_read_b32 v5, v1
+        5 << 24 | 1,
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1,
+            threads: [64, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let run = |host_wave: u32, opt: bool| {
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(host_wave));
+        let prev_opt = super::TEST_WAVE32_LDS_OPT.replace(Some(opt));
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_WAVE32_LDS_OPT.set(prev_opt);
+        super::TEST_HOST_WAVE.set(prev_wave);
+        lowered.expect("wave64 compute shader lowers cleanly")
+    };
+
+    // On Wave32 hosts (NVIDIA), opt=true coalesces consecutive ds_read in phase 1 (-1)
+    // and skips meetings in pure read-only phase 2 (-2), saving 3 group barriers.
+    let w32_off = run(32, false);
+    let w32_on = run(32, true);
+    assert_eq!(w32_off.wave_size, Some(32));
+    assert_eq!(w32_on.wave_size, Some(32));
+    assert_eq!(w32_on.group_barriers + 3, w32_off.group_barriers);
+
+    // On native Wave64 hosts (AMD RDNA2/3/4), the switch is a complete no-op.
+    let w64_off = run(64, false);
+    let w64_on = run(64, true);
+    assert_eq!(w64_off.wave_size, Some(64));
+    assert_eq!(w64_on.wave_size, Some(64));
+    assert_eq!(w64_off.group_barriers, w64_on.group_barriers);
+}
+
+#[test]
+fn wave32_lds_opt_omits_trailing_barrier_on_acyclic_readlane_exchange() {
+    let words = [
+        0xD760_000E, 0x0001_0B00, // v_readlane_b32 s14, v0, 5
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [64, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let run = |host_wave: u32, opt: bool| {
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(host_wave));
+        let prev_opt = super::TEST_WAVE32_LDS_OPT.replace(Some(opt));
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_WAVE32_LDS_OPT.set(prev_opt);
+        super::TEST_HOST_WAVE.set(prev_wave);
+        lowered.expect("readlane shader lowers cleanly")
+    };
+
+    let w32_off = run(32, false);
+    let w32_on = run(32, true);
+    assert_eq!(w32_off.wave_size, Some(32));
+    assert_eq!(w32_on.wave_size, Some(32));
+    assert_eq!(w32_on.group_barriers + 1, w32_off.group_barriers);
+
+    let w64_off = run(64, false);
+    let w64_on = run(64, true);
+    assert_eq!(w64_off.wave_size, Some(64));
+    assert_eq!(w64_on.wave_size, Some(64));
+    assert_eq!(w64_off.group_barriers, w64_on.group_barriers);
+}

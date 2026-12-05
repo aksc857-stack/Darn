@@ -594,6 +594,10 @@ struct Lower<'a> {
     exchange: Option<(u32, bool, Vec<bool>)>,
     /// Extra group-shared dwords used by static half-wave exchange sites.
     private_exchange_dwords: u32,
+    /// `DARNER_WAVE32_LDS_OPT=1` on 32-lane hosts: reduces redundant cross-half LDS barriers.
+    lds_opt: bool,
+    /// Per IR block, whether the block lies on a directed cycle in `st.exits`.
+    in_cycle: Vec<bool>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -812,7 +816,7 @@ pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::once_per_thread;
-use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
+use analysis::{CLAMPED, CLAMPED_MESH, blocks_in_cycle, lds_mesh_free};
 pub(super) use analysis::{
     LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
     needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped, exact64,
@@ -1185,12 +1189,32 @@ pub(super) fn host_max_wave() -> u32 {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `DARNER_WAVE32_LDS_OPT=1` (off by default, 32-lane hosts only): reduces
+/// redundant cross-half LDS barriers when lowering console wave64 compute
+/// shaders to 32-lane host waves (pure read-only / non-returning-atomic-only
+/// phases, consecutive `ds_read*` coalescing, 2-dword exchange batching, and
+/// omitting the trailing barrier on acyclic private exchange slots). Always
+/// `false` on native Wave64 hosts (AMD RDNA2/3/4, `host_max_wave() != 32`).
+fn wave32_lds_opt() -> bool {
+    if host_max_wave() != 32 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE32_LDS_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_WAVE32_LDS_OPT").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's [`lds_isolated_add`], for its thread only (the switch is read once a process).
     pub(super) static TEST_LDS_ISOLATED_ADD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`wave32_lds_opt`], for its thread only (the switch is read once a process).
+    pub(super) static TEST_WAVE32_LDS_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1558,12 +1582,15 @@ impl<'a> Lower<'a> {
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
+        let lds_opt = wave32_lds_opt();
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
-            let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
+            let all = if PAIR_MEETINGS.get() || loop_atomics_on() || lds_opt { lds_order(p, x.st) } else { LdsOrder::default() };
             let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
             if PAIR_MEETINGS.get() {
-                LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
+                LdsOrder { looped, unordered: all.unordered, unstable: all.unstable, pure_unordered: HashSet::new() }
+            } else if lds_opt {
+                LdsOrder { looped, unordered: all.pure_unordered, unstable: HashSet::new(), pure_unordered: HashSet::new() }
             } else {
                 LdsOrder { looped, ..LdsOrder::default() }
             }
@@ -2013,6 +2040,8 @@ impl<'a> Lower<'a> {
             },
             exchange,
             private_exchange_dwords: 0,
+            lds_opt,
+            in_cycle: blocks_in_cycle(p.blocks.len(), x.st),
             clane: None,
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
@@ -2562,8 +2591,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_two(self.cur, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -5089,6 +5117,7 @@ impl<'a> Lower<'a> {
     /// whether the other half was not met because it had left the program: what it wrote
     /// for this meeting is old ([`Self::zero_if_absent`]).
     fn meet(&mut self) -> Option<V> {
+        self.lds_run = None;
         if self.pairs.is_none() {
             let c = self.cur;
             self.group_sync(c);
@@ -5457,13 +5486,14 @@ impl<'a> Lower<'a> {
             }
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let (lds, pair) = self.exchange_storage(at, slot, 2);
+        let (lds, pair, private) = self.exchange_storage(at, slot, 2);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
+        let acyclic = self.lds_opt && private && self.pairs.is_none() && self.exchange_acyclic(at);
         let at = self.order_waves(at, self.reached_by_group());
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
@@ -5471,19 +5501,90 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        let _at = self.order_waves(at, self.reached_by_group());
+        if !acyclic {
+            // the slots are written again only after every thread read them
+            let _at = self.order_waves(at, self.reached_by_group());
+        }
         Ok((lo, hi))
     }
 
+    /// Coalesced two-dword [`Self::exchange_halves`]: when `DARNER_WAVE32_LDS_OPT=1`
+    /// and a private 4-word-per-wave slot fits in LDS, both values share one meeting
+    /// (and omit the trailing barrier when acyclic).
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        if !self.lds_opt || self.local || self.pairs.is_some() {
+            let first = self.exchange_halves(at, a)?;
+            let c = self.cur;
+            let second = self.exchange_halves(c, b)?;
+            return Ok((first, second));
+        }
+        self.sync_block = at;
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm, ())) else {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        };
+        if small {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        }
+        let (lds, base, private) = self.exchange_storage(at, slot, 4);
+        if !private {
+            let first = self.exchange_halves(at, a)?;
+            let c = self.cur;
+            let second = self.exchange_halves(c, b)?;
+            return Ok((first, second));
+        }
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let half2 = self.s.m.bin(at, Bin::Shl, half, one);
+        let own0 = self.s.m.bin(at, Bin::Add, base, half2);
+        let own1 = self.s.m.bin(at, Bin::Add, own0, one);
+        let w0 = self.s.m.element(at, lds, own0);
+        let w1 = self.s.m.element(at, lds, own1);
+        self.s.m.store(at, w0, a);
+        self.s.m.store(at, w1, b);
+        let acyclic = self.exchange_acyclic(at);
+        let at = self.order_waves(at, self.reached_by_group());
+        let k1 = self.s.m.bin(at, Bin::Add, base, one);
+        let k2 = self.s.m.bin(at, Bin::Add, base, two);
+        let k3 = self.s.m.bin(at, Bin::Add, base, three);
+        let p0 = self.s.m.element(at, lds, base);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, k2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let lo_b = self.s.m.load(at, p1);
+        let hi_a = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        if !acyclic {
+            let _at = self.order_waves(at, self.reached_by_group());
+        }
+        Ok(((lo_a, hi_a), (lo_b, hi_b)))
+    }
+
+    /// Whether DXIL block `at` belongs to an acyclic IR block (executed at most once per invocation).
+    fn exchange_acyclic(&self, at: usize) -> bool {
+        let ir = if at == self.cur {
+            Some(self.cur_ir)
+        } else {
+            self.tail.iter().position(|t| *t == Some(at))
+        };
+        ir.is_some_and(|b| !self.in_cycle.get(b).copied().unwrap_or(true))
+    }
+
     /// Keep lane reads and reductions at distinct static sites from overwriting one another.
-    /// A lane broadcast needs one word per console wave, a pair of partial results needs two.
-    fn exchange_storage(&mut self, at: usize, slot: u32, words_per_wave: u32) -> (V, V) {
+    /// A lane broadcast needs one word per console wave, a pair of partial results needs two,
+    /// and a coalesced two-dword exchange needs four. Returns `(lds, base, private)`.
+    fn exchange_storage(&mut self, at: usize, slot: u32, words_per_wave: u32) -> (V, V, bool) {
         let pair = self.exchange_pair(slot);
         let threads = self.s.threads.expect("compute exchange").iter().product::<u32>();
         let words = words_per_wave * threads.div_ceil(64);
         if self.s.lds_dwords + self.private_exchange_dwords + words > HOST_LDS_DWORDS {
-            return (self.s.lds(), pair);
+            return (self.s.lds(), pair, false);
         }
         let ty = self.s.m.array(words, self.s.t.i32);
         let lds = self.s.m.global(&format!("wave_exchange_{}", self.private_exchange_dwords), ty, 3);
@@ -5493,8 +5594,11 @@ impl<'a> Lower<'a> {
         if words_per_wave == 1 {
             let one = self.s.m.i32(1);
             index = self.s.m.bin(at, Bin::LShr, index, one);
+        } else if words_per_wave == 4 {
+            let one = self.s.m.i32(1);
+            index = self.s.m.bin(at, Bin::Shl, index, one);
         }
-        (lds, index)
+        (lds, index, true)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -7149,6 +7253,7 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
         {
             self.lds_batch = None;
+            self.lds_run = None;
         }
         if self.split_lds
             && lds_access
@@ -7156,10 +7261,12 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
                 // (`with_exact_lds`: where not every lane runs, a fence; no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
@@ -7183,6 +7290,16 @@ impl<'a> Lower<'a> {
                     self.lds_run = Some(write);
                 } else if batched {
                     // (the run's first access met: the other half has made no LDS access since)
+                    self.lds_run = None;
+                    met = true;
+                } else if self.lds_opt {
+                    // Consecutive `ds_read*` in the same block already synchronized against
+                    // prior writes at the first read; writes/atomics still meet before each access.
+                    let write = !name.starts_with("ds_read");
+                    if write || self.lds_run != Some(false) {
+                        self.meet();
+                    }
+                    self.lds_run = Some(write);
                     met = true;
                 } else {
                     // the two host waves of a console wave meet before each LDS access: what the
@@ -7190,7 +7307,11 @@ impl<'a> Lower<'a> {
                     self.meet();
                     met = true;
                 }
+            } else if !name.starts_with("ds_read") {
+                self.lds_run = None;
             }
+        } else if lds_access && !name.starts_with("ds_read") {
+            self.lds_run = None;
         }
         if lds_access {
             self.lds_batch = match half {
@@ -7227,6 +7348,7 @@ impl<'a> Lower<'a> {
             Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_run = None;
                 self.flush_block_marks();
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -10851,11 +10973,15 @@ impl<'a> Lower<'a> {
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     // (console waves meeting on their own: a buffer of the next meeting, which
                     // needs no second meeting before it is written again)
-                    let (lds, k) = if self.pairs.is_some() {
-                        (self.s.lds(), self.exchange_dword())
+                    let (lds, k, private) = if self.pairs.is_some() {
+                        (self.s.lds(), self.exchange_dword(), false)
                     } else {
                         self.exchange_storage(self.cur, slot, 1)
                     };
+                    let acyclic = self.lds_opt
+                        && private
+                        && self.pairs.is_none()
+                        && !self.in_cycle.get(self.cur_ir).copied().unwrap_or(true);
                     let at = self.begin_guarded(Some(is));
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
@@ -10878,10 +11004,12 @@ impl<'a> Lower<'a> {
                     } else {
                         r
                     };
-                    if self.half_meet {
-                        let _c2 = self.order_waves(c2, self.reached_by_group());
-                    } else if self.pairs.is_none() {
-                        self.meet();
+                    if !acyclic {
+                        if self.half_meet {
+                            let _c2 = self.order_waves(c2, self.reached_by_group());
+                        } else if self.pairs.is_none() {
+                            self.meet();
+                        }
                     }
                     return int(self, r);
                 }
@@ -10977,9 +11105,7 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            self.exchange_halves_two(c, has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);
