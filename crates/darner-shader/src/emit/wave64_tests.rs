@@ -4266,3 +4266,82 @@ impl Drop for OnTill {
         lower::TEST_LDS_ISOLATED_ADD.set(self.0);
     }
 }
+
+/// An outer `v_cmp_eq_u32 vcc` + `s_cbranch_vccz` loop enclosing an undecided inner
+/// `s_cmp_eq_u32` + `s_cbranch_scc0` loop (with no `v_readfirstlane` inside the skipped
+/// region, while an earlier `v_readfirstlane` triggers 32-lane widening) must keep its
+/// `s_cbranch_execz` guard wave-wide so an empty wave (`s0 == 0`) reaches the post-merge
+/// store instead of hitting the loop iteration watchdog.
+#[test]
+fn skip_around_trapped_nested_vccz_loop_does_not_abort_when_empty() {
+    let words = [
+        0x7E0A_0500, //  0: v_readfirstlane_b32 s5, v0 (outside the skip: triggers 32-lane widen)
+        0x7E04_0280, //  1: v_mov_b32 v2, 0
+        0x7E06_0282, //  2: v_mov_b32 v3, 2            (3 outer iterations when entered)
+        0x7E08_0280, //  3: v_mov_b32 v4, 0
+        0x7D88_0000, //  4: v_cmp_gt_u32 vcc, s0, v0   (v0 < s0)
+        0xBE8C_246A, //  5: s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_000C, //  6: s_cbranch_execz +12 -> word 19 (after)
+        0xBE86_0380, //  7: s_mov_b32 s6, 0
+        // outer: (word 8)
+        0xBE87_0380, //  8: s_mov_b32 s7, 0
+        // inner: (word 9)
+        0x8107_8107, //  9: s_add_i32 s7, s7, 1
+        0x4A08_0881, // 10: v_add_nc_u32 v4, 1, v4
+        0xBF06_8207, // 11: s_cmp_eq_u32 s7, 2
+        0xBF84_FFFC, // 12: s_cbranch_scc0 inner (-4 -> word 9)
+        // outer latch: (word 13)
+        0x7D84_0606, // 13: v_cmp_eq_u32 vcc, s6, v3
+        0xBF87_0002, // 14: s_cbranch_vccnz +2 -> word 17 (break)
+        0x8106_8106, // 15: s_add_i32 s6, s6, 1
+        0xBF86_FFF7, // 16: s_cbranch_vccz outer (-9 -> word 8)
+        // break: (word 17..18)
+        0xBF80_0000, // 17: s_nop 0
+        0xBF80_0000, // 18: s_nop 0
+        // after: (word 19)
+        0xBEFE_040C, // 19: s_mov_b64 exec, s[12:13]
+        0x4A08_08FF,
+        0x1234_5600, // 20..21: v_add_nc_u32 v4, 0x12345600, v4
+        0x7D84_0080, // 22: v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // 23: s_and_saveexec_b64 s[12:13], vcc
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // 24..25: buffer_store_dword v4, off, s[8:11], 0
+        0xBEFE_040C, // 26: s_mov_b64 exec, s[12:13]
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for deep in [false, true] {
+        assert!(
+            ir::without_skips(&p, deep).is_none(),
+            "skip around trapped nested vccz+scc0 loop must be preserved (deep={deep})"
+        );
+    }
+
+    let container = crate::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let shader = {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let res = super::widen(&container, &native, &p, false, super::WidenMode::All, false);
+        lower::TEST_HOST_WAVE.set(was);
+        let (shader, wave) = res.expect("widen must succeed with wave-wide skip");
+        assert_ne!(wave, Some(64), "must lower to 32-lane host waves");
+        shader
+    };
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    for (s0, expected) in [(0u32, 0x1234_5600u32), (1, 0x1234_5606), (40, 0x1234_5606), (64, 0x1234_5606)] {
+        let Some(out) = dispatched(&shader, &[s0]) else {
+            return;
+        };
+        assert_eq!(out, expected, "unexpected output for s0={s0}");
+    }
+    eprintln!("ran on the hardware device: skip around trapped nested vccz+scc0 loop");
+}
