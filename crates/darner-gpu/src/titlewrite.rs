@@ -383,6 +383,9 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     context.Rip += store.len as u64;
     site.fetch_add(1, Relaxed);
     add(3);
+    // The block changed and its guard stays: the texture pass is told as
+    // for a fault that opens it (`DARNER_TITLE_WRITE_NOTICE`).
+    crate::watch::title_wrote(store.at / BLOCK);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Stored, rip, at / BLOCK, 0);
     true

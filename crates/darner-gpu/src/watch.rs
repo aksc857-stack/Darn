@@ -3296,6 +3296,13 @@ fn open_unlocked(block: usize) -> bool {
             crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
         }
     }
+    if done {
+        // The texture pass is told of the write, and of those the blocks
+        // opened with it are open for (`DARNER_TITLE_WRITE_NOTICE`).
+        for opened in block..=block + widened {
+            title_wrote(opened);
+        }
+    }
     done
 }
 
@@ -4361,6 +4368,22 @@ impl Landed {
         let stamp = piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
         stamp != 0 && u64::from(Landed::stamp(now).wrapping_sub(stamp) & 0x7fff_ffff) <= now.saturating_sub(since)
     }
+
+    /// Whether `page` was noted in a frame after `since`, up to `now`: not
+    /// in `since` itself, as [`Landed::since`] counts. For what is asked
+    /// about an upload made in `since`: a note of that frame may be from
+    /// before the upload, which then took what it tells of.
+    fn after(&self, page: usize, since: u64, now: u64) -> bool {
+        let Some(place) = self.0.get(page / Landed::PAGES) else {
+            return false;
+        };
+        // SAFETY: null, or a piece, which is never freed.
+        let Some(piece) = (unsafe { place.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+            return false;
+        };
+        let stamp = piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
+        stamp != 0 && u64::from(Landed::stamp(now).wrapping_sub(stamp) & 0x7fff_ffff) < now.saturating_sub(since)
+    }
 }
 
 static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
@@ -4508,6 +4531,248 @@ pub(crate) fn block_published(block: usize) -> bool {
 pub(crate) fn landed_lately(at: usize, len: usize, frames: u64) -> bool {
     let now = crate::frame::current();
     (at / 4096..=(at + len.max(1) - 1) / 4096).any(|page| LANDED.since(page, now.saturating_sub(frames), now))
+}
+
+/// What `DARNER_TITLE_WRITE_NOTICE` asks to be done with a write of the
+/// title's own to a guarded block of view memory, which the fault that opens
+/// the block tells of ([`title_wrote`]). Nothing told the pass over textures
+/// picked by index of such a write (what it is told of are writes of ours,
+/// the kernel's and DirectStorage's, and mappings): a texture the title
+/// paints after its upload, through its address or another view of its
+/// pages, was taken again only when a look of its own found it changed
+/// (`RECHECK_FRAMES` in `crate::draw`: 4 to 576 frames late).
+///
+/// Unset or `0`: nothing (the default), and nothing here costs a fault
+/// anything but a look at this. `count`: the blocks so opened, and the same
+/// pages at their other addresses, are noted with the frame, and the warning
+/// about a texture found changed with nothing to tell of it says whether one
+/// of its blocks was ([`title_wrote_since`]); nothing else (no guard is made
+/// that was not made before, so only writes to blocks some other copy
+/// guards are seen). `painted`: noted, and told to the texture pass
+/// ([`title_writes_told`]: the placed textures there are due from the next
+/// frame); and a texture a look found changed with nothing told of it
+/// ([`title_write_found`]) has its blocks guarded whenever it is uploaded or
+/// looked at whole from then on ([`title_write_watch`]), so its first such
+/// change is still found late, and the next ones are not. `1`: as
+/// `painted`, and every texture in view memory that the pass uploads whole
+/// is guarded so, from its first upload: a fault for the first write to
+/// each of its blocks after each upload, and a change of protection of a
+/// block (and of its other views) at each.
+pub(crate) fn title_write_notice() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("DARNER_TITLE_WRITE_NOTICE").as_deref().map(str::trim) {
+            Ok("count") => 1,
+            Ok("painted") => 2,
+            Ok("1") => 3,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "the title's own writes to guarded blocks are noted for the textures picked by index (DARNER_TITLE_WRITE_NOTICE: 1 counted, 2 told for textures found painted, 3 told for all)");
+        }
+        mode
+    })
+}
+
+/// The 64 KiB blocks (by number, not 4 KiB pages as [`LANDED`]) that a write
+/// of the title's own went into, by way of them or of another view of their
+/// pages, and the frame of the fault that told of it
+/// ([`title_write_notice`]).
+static TITLE_WROTE: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// The blocks a fault told of ([`title_wrote`]) that no texture pass has
+/// taken yet ([`title_writes_told`]), each with the fault's frame, and the
+/// bits of the blocks there: one that is there is not put there again (a
+/// store done beside its guard faults every time, `crate::titlewrite`).
+static TITLE_WROTE_NEW: TitleWrites = TitleWrites { new: Mutex::new(Vec::new()), queued: Bits::new() };
+
+/// Most blocks kept for a pass; a fault that finds as many tells nothing
+/// (counted, [`TITLE_WRITES`]), and its block is found by the looks again.
+const TITLE_WROTE_MOST: usize = 1 << 14;
+
+/// Since the start: blocks faults told of; blocks not kept because no pass
+/// took those before them; blocks, with their other views, told to the
+/// texture pass; guards asked for over textures ([`title_write_watch`]).
+static TITLE_WRITES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Blocks faults told of, for the next texture pass ([`TITLE_WROTE_NEW`]).
+/// The list is locked for a push or a take alone, by a fault as [`OPENED`]
+/// is: nothing is called and no title memory is touched with it held.
+struct TitleWrites {
+    new: Mutex<Vec<(usize, u64)>>,
+    /// The blocks in `new`: set before the push, cleared with the list held
+    /// when the list is taken.
+    queued: Bits,
+}
+
+impl TitleWrites {
+    /// Keeps `block`, written in `frame`, unless it is kept already
+    /// (`None`); whether it was kept, `false` when `most` are there.
+    fn keep(&self, block: usize, frame: u64, most: usize) -> Option<bool> {
+        if self.queued.swap_on(block) {
+            return None;
+        }
+        let mut new = self.new.lock().unwrap_or_else(|e| e.into_inner());
+        if new.len() >= most {
+            self.queued.clear(block);
+            return Some(false);
+        }
+        new.push((block, frame));
+        Some(true)
+    }
+
+    /// All kept since the last take, in the order kept.
+    fn take(&self) -> Vec<(usize, u64)> {
+        let mut new = self.new.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = std::mem::take(&mut *new);
+        for &(block, _) in &taken {
+            self.queued.clear(block);
+        }
+        taken
+    }
+}
+
+/// A write of the title's own faulted on guarded block `block`, which is
+/// open for it now (or the store was done beside the guard,
+/// `crate::titlewrite::store`): kept for the next texture pass
+/// ([`title_writes_told`]). Called by the fault handler, on the title's
+/// thread, with or without the guards' lock: sets a bit and pushes under a
+/// lock nothing else is taken under. Without `DARNER_TITLE_WRITE_NOTICE`
+/// a look at its mode alone.
+pub(crate) fn title_wrote(block: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if title_write_notice() == 0 {
+        return;
+    }
+    match TITLE_WROTE_NEW.keep(block, crate::frame::current(), TITLE_WROTE_MOST) {
+        Some(true) => TITLE_WRITES[0].fetch_add(1, Relaxed),
+        Some(false) => TITLE_WRITES[1].fetch_add(1, Relaxed),
+        None => 0,
+    };
+}
+
+/// The blocks `noted` (block, frame) and the blocks that show the same
+/// pages elsewhere, `shown` giving those of a block's address as
+/// [`crate::inplace::shown_elsewhere`] does: each block once, with the
+/// latest of its frames, in address order.
+fn title_wrote_blocks(noted: &[(usize, u64)], shown: impl Fn(usize) -> Vec<usize>) -> Vec<(usize, u64)> {
+    let mut all: Vec<(usize, u64)> = Vec::with_capacity(noted.len() * 2);
+    for &(block, frame) in noted {
+        all.push((block, frame));
+        all.extend(shown(block * BLOCK).into_iter().map(|other| (other / BLOCK, frame)).filter(|&(other, _)| other != block));
+    }
+    all.sort_unstable();
+    // (Sorted by block, then frame: of the same block the last is the latest.)
+    let mut out: Vec<(usize, u64)> = Vec::with_capacity(all.len());
+    for (block, frame) in all {
+        match out.last_mut() {
+            Some(last) if last.0 == block => last.1 = frame,
+            _ => out.push((block, frame)),
+        }
+    }
+    out
+}
+
+/// Takes the blocks faults told of since the last call ([`title_wrote`]),
+/// notes them and the other views of their pages with the fault's frame
+/// ([`TITLE_WROTE`]), and, unless only counted ([`title_write_notice`]),
+/// tells the texture pass of them all: the placed textures there are due
+/// from the next frame (`crate::descriptor::host::remapped_ranges`). Called
+/// by the pass over textures picked by index, before it takes those ranges;
+/// takes the list's lock alone, then the views' to read, then the ranges',
+/// one after the other.
+pub(crate) fn title_writes_told() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let notice = title_write_notice();
+    if notice == 0 {
+        return;
+    }
+    let noted = TITLE_WROTE_NEW.take();
+    if noted.is_empty() {
+        return;
+    }
+    let blocks = title_wrote_blocks(&noted, |at| {
+        crate::inplace::shown_elsewhere(at, at + BLOCK).into_iter().flat_map(|(_, others)| others).collect()
+    });
+    for &(block, frame) in &blocks {
+        TITLE_WROTE.note(block, frame);
+    }
+    let before = TITLE_WRITES[2].fetch_add(blocks.len() as u64, Relaxed);
+    let now = before + blocks.len() as u64;
+    if before == 0 || before >> 12 != now >> 12 {
+        tracing::info!(
+            faults = TITLE_WRITES[0].load(Relaxed),
+            not_kept = TITLE_WRITES[1].load(Relaxed),
+            blocks_told = now,
+            guards_asked = TITLE_WRITES[3].load(Relaxed),
+            told = notice >= 2,
+            "the title's own writes to guarded blocks, noted for the textures picked by index (DARNER_TITLE_WRITE_NOTICE)"
+        );
+    }
+    if notice >= 2 {
+        crate::descriptor::host::remapped_ranges(blocks.into_iter().map(|(block, _)| (block * BLOCK, BLOCK)));
+    }
+}
+
+/// Whether a write of the title's own was noted for a block of
+/// `[at, at + len)` in a frame after `since` ([`TITLE_WROTE`]: noted when a
+/// texture pass takes the faults, [`title_writes_told`]); `None` unless
+/// `DARNER_TITLE_WRITE_NOTICE` is set ([`title_write_notice`]).
+pub(crate) fn title_wrote_since(at: usize, len: usize, since: u64) -> Option<bool> {
+    if title_write_notice() == 0 {
+        return None;
+    }
+    let now = crate::frame::current();
+    Some(len != 0 && (at / BLOCK..=(at + len - 1) / BLOCK).any(|block| TITLE_WROTE.after(block, since, now)))
+}
+
+/// The memory (start addresses) of textures a look found changed with
+/// nothing told of it ([`title_write_found`]): the ones guarded with
+/// `DARNER_TITLE_WRITE_NOTICE=painted`. At most [`TITLE_PAINTED_MOST`]
+/// (emptied when full: those still painted are found again).
+static TITLE_PAINTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+const TITLE_PAINTED_MOST: usize = 4096;
+
+/// A look found the texture at `at` changed after its upload with nothing
+/// to tell of it: one the title paints ([`title_write_notice`], `painted`).
+pub(crate) fn title_write_found(at: usize) {
+    if title_write_notice() != 2 {
+        return;
+    }
+    let mut set = TITLE_PAINTED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() >= TITLE_PAINTED_MOST {
+        set.clear();
+    }
+    set.insert(at);
+}
+
+/// The pass over textures picked by index is about to take the bytes of the
+/// whole texture at `[at, at + len)` (an upload, or a look that finds its
+/// host copy up to date): with `DARNER_TITLE_WRITE_NOTICE` asking for it
+/// ([`title_write_notice`]) its blocks are made read-only, at every view of
+/// their pages, if they are view memory, so that the title's next write to
+/// them faults and is told ([`title_wrote`]). Blocks guarded already cost a
+/// look at their bits. A block a fault opened stays open until this is
+/// asked again, which the look that fault brings about does.
+pub(crate) fn title_write_watch(at: usize, len: usize) {
+    let notice = title_write_notice();
+    if notice < 2 || len == 0 {
+        return;
+    }
+    if notice == 2
+        && !TITLE_PAINTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&at))
+    {
+        return;
+    }
+    // Write-watched memory is not guarded, and asking about it here would
+    // only take its written pages for nothing.
+    if crate::inplace::view_span(at, true).is_none() {
+        return;
+    }
+    TITLE_WRITES[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = writes_since(at, at.saturating_add(len), true, 0);
 }
 
 /// Whether every block of `[at, at + len)` is view memory written since a
@@ -6343,6 +6608,9 @@ pub(crate) fn install() {
             if opened != 0 {
                 g.opened(block);
                 drop(g);
+                // The texture pass is told of the write
+                // (`DARNER_TITLE_WRITE_NOTICE`).
+                title_wrote(block);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -6367,6 +6635,8 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
+    // (Read here, not by the first fault that asks: `title_wrote`.)
+    title_write_notice();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
@@ -6540,6 +6810,73 @@ mod tests {
         assert_eq!(ahead_runs(&[(0, 2), (2, 3)], 0), [(0, 2, 0, 3)]);
         assert_eq!(ahead_runs(&[(0, AHEAD_MAX), (AHEAD_MAX, AHEAD_MAX + 1)], 8 * mib).len(), 2);
         assert!(ahead_runs(&[], 8 * mib).is_empty());
+    }
+
+    /// A write of the title's own that faulted on a block
+    /// (`DARNER_TITLE_WRITE_NOTICE`): noted for that block and for the
+    /// blocks that show its page elsewhere, each once, with the latest
+    /// frame.
+    #[test]
+    fn a_title_write_is_noted_at_every_view_of_its_block() {
+        let (a, b, c) = (0x10_0000_0000usize, 0x20_0000_0000usize, 0x30_0000_0000usize);
+        // The page at `a` is shown at `b` and `c` too; others nowhere else.
+        let shown = |at: usize| {
+            if at == a {
+                vec![b, c]
+            } else if at == b {
+                vec![a, c]
+            } else {
+                Vec::new()
+            }
+        };
+        assert_eq!(title_wrote_blocks(&[(a / BLOCK, 7)], shown), [(a / BLOCK, 7), (b / BLOCK, 7), (c / BLOCK, 7)]);
+        // Faults on two views of one page, and on a block shown once.
+        let lone = a / BLOCK + 5;
+        assert_eq!(
+            title_wrote_blocks(&[(b / BLOCK, 9), (a / BLOCK, 7), (lone, 8)], shown),
+            [(a / BLOCK, 9), (lone, 8), (b / BLOCK, 9), (c / BLOCK, 9)]
+        );
+        assert!(title_wrote_blocks(&[], shown).is_empty());
+    }
+
+    /// The blocks faults tell of before a texture pass takes them: each once
+    /// however often it faults, no more than the most kept, and kept again
+    /// once taken.
+    #[test]
+    fn title_writes_are_kept_once_and_bounded_until_taken() {
+        static KEPT: TitleWrites = TitleWrites { new: Mutex::new(Vec::new()), queued: Bits::new() };
+        assert_eq!(KEPT.keep(10, 1, 3), Some(true));
+        // A store beside the guard faults every time: kept once.
+        assert_eq!(KEPT.keep(10, 2, 3), None);
+        assert_eq!(KEPT.keep(11, 2, 3), Some(true));
+        assert_eq!(KEPT.keep(12, 2, 3), Some(true));
+        // Full: not kept, and not marked as kept either.
+        assert_eq!(KEPT.keep(13, 2, 3), Some(false));
+        assert_eq!(KEPT.keep(13, 2, 3), Some(false));
+        assert_eq!(KEPT.take(), [(10, 1), (11, 2), (12, 2)]);
+        assert!(KEPT.take().is_empty());
+        // Taken: told again from the next fault on.
+        assert_eq!(KEPT.keep(10, 5, 3), Some(true));
+        assert_eq!(KEPT.keep(13, 5, 3), Some(true));
+        assert_eq!(KEPT.take(), [(10, 5), (13, 5)]);
+    }
+
+    /// A page noted in the frame asked about is not noted after it
+    /// ([`Landed::after`]), though it is noted since it.
+    #[test]
+    fn landed_pages_noted_after_a_frame_leave_that_frame_out() {
+        static NOTED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+        let noted = &NOTED;
+        for page in [0, 5, Landed::PAGES, 7 * Landed::PAGES + 3] {
+            assert!(!noted.after(page, 0, 100));
+            noted.note(page, 100);
+            assert!(noted.after(page, 99, 100) && noted.after(page, 0, 100) && noted.after(page, 90, 110));
+            assert!(!noted.after(page, 100, 100) && !noted.after(page, 100, 110) && !noted.after(page, 101, 110));
+            assert!(noted.since(page, 100, 110));
+            noted.note(page, 0x1_0000_0005);
+            assert!(noted.after(page, 0x1_0000_0004, 0x1_0000_0007) && !noted.after(page, 0x1_0000_0005, 0x1_0000_0007));
+            assert!(!noted.after(page + 1, 0, 0x1_0000_0007));
+        }
     }
 
     #[test]

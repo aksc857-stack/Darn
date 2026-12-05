@@ -4538,7 +4538,10 @@ impl State {
                 crate::resource::grow_small(free.min(GROW_PER_PASS));
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
-            // wrote since the last pass are due again.
+            // wrote since the last pass are due again. (The title's own
+            // writes that faulted on a guard among them, with
+            // `DARNER_TITLE_WRITE_NOTICE`: told first, taken with the rest.)
+            crate::watch::title_writes_told();
             host.texture_slots_remapped(frame);
             if baking {
                 host.texture_slots_bake_written(frame);
@@ -4868,6 +4871,9 @@ impl State {
                     painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                // One the title paints: guarded from here on, with
+                // `DARNER_TITLE_WRITE_NOTICE=painted`.
+                crate::watch::title_write_found(at as usize);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
@@ -4876,8 +4882,14 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
+                    // Whether a write of the title's own faulted on a guard
+                    // of one of its blocks (or of another view of their
+                    // pages) since the upload (`DARNER_TITLE_WRITE_NOTICE`;
+                    // `None` without it).
+                    let title_wrote = crate::watch::title_wrote_since(at as usize, len as usize, uploaded);
                     tracing::warn!(
                         first_level = first,
+                        title_wrote = ?title_wrote,
                         blocks_shown_elsewhere = elsewhere.len(),
                         slot = index,
                         address = format_args!("{at:#x}"),
@@ -5262,7 +5274,12 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|(at, len)| {
+                        // Guarded before it is read (`DARNER_TITLE_WRITE_NOTICE`):
+                        // the title's next write to it is told.
+                        crate::watch::title_write_watch(at as usize, len as usize);
+                        (at, len, crate::texture::fingerprint(at, len))
+                    })
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => {
@@ -5391,7 +5408,12 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    // Guarded before it is read (`DARNER_TITLE_WRITE_NOTICE`):
+                    // the title's next write to it is told.
+                    crate::watch::title_write_watch(at as usize, len as usize);
+                    (at, len, crate::texture::fingerprint(at, len))
+                })
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
