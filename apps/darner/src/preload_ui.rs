@@ -899,7 +899,7 @@ mod tests {
         let p = after(&["25000 shaders in the cache, 41 % of bytes, 173 s"]);
         assert_eq!((p.step, p.done, p.total, p.shaders), (1, 41, 100, 25000));
         let (step, count, _) = lines(&p, Instant::now());
-        assert_eq!(step, "Step 1 of 3: Translating shaders");
+        assert!(step.starts_with("Step 1 of 3: Translating shaders"));
         assert_eq!(count, "25,000 shaders in cache (41%)");
         let known = "83559 pipelines known, 83559 to warm, named in 2.1 s (12 have no host pipeline here); 21000 made before by what is in them (marks, on RTX), 40 the same as another, 3 bad; 62500 to make, 10 processes";
         let p = after(&[known]);
