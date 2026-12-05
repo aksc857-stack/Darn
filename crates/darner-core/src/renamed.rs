@@ -1,6 +1,6 @@
 //! What a PC keeps from before the project was renamed: until v2026.12.01 the program was
 //! `victory.exe`, its settings began `VICTORY_` and its folder was `%LOCALAPPDATA%\victory`.
-//! [`carry_over`] runs once at the very start so a player's settings, saves and shader cache
+//! [`carry_over_with`] runs once at the very start so a player's settings, saves and shader cache
 //! are found under the new names, and so scripts that still set the old names keep working.
 
 use std::path::{Path, PathBuf};
@@ -27,7 +27,15 @@ pub fn new_names(text: &str) -> String {
     out
 }
 
-/// [`carry_over`], with the folder move only when `move_folder` (codeberg #171: `--help` and
+/// The old names of this start, given their new ones:
+/// - every `VICTORY_X` in the environment is also `DARNER_X`, unless that is set;
+/// - `%LOCALAPPDATA%\victory` becomes `%LOCALAPPDATA%\darner` (moved whole, never copied, and
+///   the old name is left as a link to it so an older exe still finds its files); when the
+///   folder cannot be moved, the new name is made a link to the old folder instead;
+/// - `victory-settings.txt` is copied to `darner-settings.txt` with its names changed (the
+///   old file stays for an older exe).
+///
+/// Runs the renames at the very start, with the folder move only when `move_folder` (codeberg #171: `--help` and
 /// `--version` moved `%LOCALAPPDATA%\victory` before the arguments were read). The old
 /// `VICTORY_` names are copied either way.
 pub fn carry_over_with(move_folder: bool) {

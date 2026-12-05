@@ -1868,7 +1868,6 @@ For logs and tests:
 | `DARNER_PAD_SECONDS` | a number of seconds | 20 | How long a developer test prints a PlayStation controller's input. |
 | `DARNER_PAIRS` | vs+ps,... (shader name parts) | off (not set) | Developer tool for `darner translate`: shader pairs (vertex+pixel) to check together. |
 | `DARNER_PC_DXC` | a file path (dxc.exe) | not set (the newest Windows SDK's dxc.exe) | The PC shader compiler used by developer tests that compare translated shaders. Not used in play. |
-| `DARNER_POOL_HOOKS` | 1 | not set | Named in the code for hooks of the game's memory pools, but nothing in this build reads it. |
 | `DARNER_PORT_DESCRIPTORS` | 1 | not set | Named only in a code comment about another project's renderer port; nothing in this build reads it. |
 | `DARNER_PORT_JOURNAL` | none (not read) | not set | Not read by this build. It is the name another fork used for what DARNER_HEAP_SYNC_AT_SUBMIT does here. |
 | `DARNER_PROBE` | a folder path | not set | A developer tool that tries the shaders in a folder on the card. |
