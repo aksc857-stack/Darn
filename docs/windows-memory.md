@@ -15,6 +15,14 @@ the allocation failure and the system event can identify a Rust out-of-memory
 abort. For GPU pressure, check **Dedicated GPU memory** and **Shared GPU memory**
 under **Performance > GPU**, and compare them with the application's log.
 
+Find the `memory now: committed` sample closest to the failure. Subtract
+`the PC's commit charge` from the limit that follows to see how much more
+memory Windows could commit under that limit. The first `committed` value
+is Darner's private committed memory. Under `the card's own`, compare local
+GPU memory in use with the budget Darner plans against. If the charge is missing, use
+Task Manager's **Committed** pair during the same load. On the
+`compile memory:` line, `left to commit` can include room for page-file growth.
+
 If commit is near the limit and paging is disabled, open `sysdm.cpl` and go to
 **Advanced > Performance Settings > Advanced > Virtual memory > Change**.
 Enable **Automatically manage paging file size for all drives**, restart Windows,
