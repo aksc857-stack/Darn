@@ -4266,3 +4266,149 @@ impl Drop for OnTill {
         lower::TEST_LDS_ISOLATED_ADD.set(self.0);
     }
 }
+
+/// An LDS atomic followed by a plain `ds_read_b32` without an `s_barrier`
+/// between them (same piece or across blocks) must stay ordered in `LdsOrder`
+/// so `with_pair_meetings` keeps a per-console-wave meeting between them and
+/// requests widening when they sit inside a lane branch. A read-only piece
+/// after a barrier and a cyclic compare-exchange retry loop remain unordered.
+#[test]
+fn paired_lds_order_keeps_meetings_for_atomic_before_read() {
+    // 1. Same-piece `ds_add_u32` -> `ds_read_b32` before `s_barrier` stays
+    // ordered; pure `ds_read_b32` after `s_barrier` stays unordered.
+    let same_piece = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xD800_0000,
+        0x0000_0403, // ds_add_u32 v3, v4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0600_0003, // ds_read_b32 v6, v3
+    ];
+    let mut native = native_of(&same_piece, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let order = lower::lds_order(&p, &st);
+    assert_eq!(
+        order.unordered.len(),
+        1,
+        "only the post-barrier read should be unordered, got {:?}",
+        order.unordered
+    );
+    let &(ub, ui) = order.unordered.iter().next().unwrap();
+    assert_eq!(p.blocks[ub].insts[ui].name(), "ds_read_b32");
+    assert!(p.blocks[ub].insts[ui].machine.offset > 0x20);
+
+    // 2. Cross-block `ds_add_u32` -> `s_branch` -> `ds_read_b32` (no `s_barrier`)
+    // must keep both ordered.
+    let cross_block = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xD800_0000,
+        0x0000_0403, // ds_add_u32 v3, v4
+        0xBF82_0000, // s_branch +0 (splits block)
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3
+    ];
+    let mut cb_native = native_of(&cross_block, true, 128);
+    if let StageIo::Cs(cs) = &mut cb_native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let cbp = ir::build(&cb_native.code, cb_native.wave64, cb_native.vgprs).expect("ir::build");
+    let cbst = structure::structure(&cbp).expect("structure");
+    assert!(
+        lower::lds_order(&cbp, &cbst).unordered.is_empty(),
+        "cross-block atomic -> read without barrier must stay ordered"
+    );
+
+    // 3. Under `with_pair_meetings`, `ds_add_u32` -> `ds_read_b32` inside a
+    // lane branch in a 128-thread console-lane shader must stay ordered, keep
+    // wave 64, and report `needs` so the branch is widened instead of running
+    // without a meeting.
+    let branched = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz +5
+        0xD800_0000,
+        0x0000_0403, // ds_add_u32 v3, v4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0500_0003, // ds_read_b32 v5, v3
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xD760_0007,
+        0x0001_7F05, // v_readlane_b32 s7, v5, 63 (triggers console-lane paired lowering)
+        0x4A0A_0A07, // v_add_nc_u32 v5, s7, v5
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+    ];
+    let mut b_native = native_of(&branched, true, 128);
+    if let StageIo::Cs(cs) = &mut b_native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let bp = ir::build(&b_native.code, b_native.wave64, b_native.vgprs).expect("ir::build");
+    lower::take_needs();
+    let (wave, _) = lower::with_pair_meetings(|| lowered_with_wave(&b_native, &bp, &HashSet::new()));
+    let needs = lower::take_needs();
+    assert_eq!(wave, Some(64), "branched atomic -> read must not skip pair meetings");
+    assert!(!needs.is_empty(), "branched atomic -> read must report widening needs");
+
+    // 4. Widening the branch lowers cleanly in `with_pair_meetings` to wave 32
+    // and passes DXIL validation.
+    let bst = structure::structure(&bp).expect("structure");
+    let wide: HashSet<usize> = lower::with_pair_meetings(|| lower::branches_around(&bst, &needs))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    assert!(!wide.is_empty());
+    let (wave32, shader) = lower::with_pair_meetings(|| lowered_with_wave(&b_native, &bp, &wide));
+    assert_eq!(wave32, Some(32));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    // 5. Cyclic compare-exchange retry loop (`ds_read_b32` + `ds_cmpst_rtn_b32`)
+    // remains unordered, whereas a cyclic non-CAS atomic (`ds_max_rtn_i32`)
+    // plus `ds_read_b32` stays ordered.
+    for (op_word, want_unordered, label) in [
+        (0xD8C0_0000u32, 2usize, "cyclic ds_cmpst_rtn_b32 retry loop"),
+        (0xD898_0000u32, 0usize, "cyclic ds_max_rtn_i32 + read"),
+    ] {
+        let loop_words = [
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_0281, // v_mov_b32 v4, 1
+            // loop:
+            0xD8D8_0000,
+            0x0500_0003, // ds_read_b32 v5, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            op_word,
+            0x0604_0503, // ds_{cmpst,max}_rtn_* v6, v3, v5, v4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7DC6_0B06, // v_cmpx_ne_u32 exec, v6, v5
+            0xBF89_FFF8, // s_cbranch_execnz loop
+        ];
+        let mut loop_native = native_of(&loop_words, true, 128);
+        if let StageIo::Cs(cs) = &mut loop_native.io {
+            cs.rsrc2 |= 1 << 15;
+        }
+        let lp = ir::build(&loop_native.code, loop_native.wave64, loop_native.vgprs).expect("ir::build");
+        let lst = structure::structure(&lp).expect("structure");
+        let lorder = lower::lds_order(&lp, &lst);
+        assert_eq!(
+            lorder.unordered.len(),
+            want_unordered,
+            "{label}: got unordered {:?}",
+            lorder.unordered
+        );
+    }
+}

@@ -1120,26 +1120,50 @@ pub(in crate::emit) fn lds_order(p: &crate::ir::Program, st: &Structured) -> Lds
         }
         seen
     };
+    let is_cas = |b: usize, i: usize| p.blocks[b].insts[i].name().contains("cmpst");
     let mut out = LdsOrder::default();
     for k in 0..pieces {
         if accesses[k].is_empty() {
             continue;
         }
         let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
+        let on_cycle = fwd[k];
         let near: Vec<&(usize, usize, Kind)> = (0..pieces)
             .filter(|&x| x == k || fwd[x] || bwd[x])
             .flat_map(|x| accesses[x].iter())
             .collect();
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
+        // An atomic followed by a plain read without an `s_barrier` between
+        // them has a cross-half RAW hazard when a console wave is split into
+        // two host waves (half 0 could read before half 1's atomic lands).
+        // Preserve unordered compare-exchange retry loops on cycles.
+        let orders_read =
+            |a: &(usize, usize, Kind)| a.2 == Kind::Atomic && (!on_cycle || !is_cas(a.0, a.1));
+        let bwd_atomic = (0..pieces)
+            .filter(|&x| bwd[x])
+            .flat_map(|x| accesses[x].iter())
+            .any(orders_read);
+        let fwd_read = (0..pieces)
+            .filter(|&x| fwd[x])
+            .flat_map(|x| accesses[x].iter())
+            .any(|a| a.2 == Kind::Read);
         // (on a cycle, and nothing but atomics in it and in what leads to it)
-        if fwd[k] && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
+        if on_cycle && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
             out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
         }
-        for &(b, i, kind) in &accesses[k] {
+        for (pos, &(b, i, kind)) in accesses[k].iter().enumerate() {
             let ordered = match kind {
-                Kind::Read | Kind::Atomic => writes,
-                Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
+                Kind::Read => {
+                    writes || bwd_atomic || accesses[k][..pos].iter().any(orders_read)
+                }
+                Kind::Atomic => {
+                    writes
+                        || (orders_read(&(b, i, kind))
+                            && (fwd_read
+                                || accesses[k][pos + 1..].iter().any(|a| a.2 == Kind::Read)))
+                }
+                Kind::Write => on_cycle || near.iter().any(|a| (a.0, a.1) != (b, i)),
             };
             if !ordered {
                 out.unordered.insert((b, i));
