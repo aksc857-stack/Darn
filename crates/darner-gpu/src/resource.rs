@@ -4782,7 +4782,7 @@ pub(crate) fn let_go_idle() {
         // SAFETY: this address was read from `all` under its lock.
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        (used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)).then_some(used & 0xffff_ffff)
+        (used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)).then_some(used)
     }, || began.elapsed().as_micros() >= MAX_SWEEP_US);
     while bytes < most {
         let Some(at) = candidates.next() else { break };

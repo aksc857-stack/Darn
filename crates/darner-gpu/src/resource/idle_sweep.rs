@@ -25,28 +25,36 @@ impl Cursor {
         mut age: impl FnMut(usize) -> Option<u64> + 'a,
         mut out_of_time: impl FnMut() -> bool + 'a,
     ) -> (usize, impl Iterator<Item = usize> + 'a) {
-        if whole || !by_age {
+        if !whole && !by_age {
             self.pending.clear();
         }
+        // A flush can sort the whole table and stop at a byte limit. Keep its potentially
+        // large allocation local to this iterator, and leave any interrupted slice in place.
+        let mut whole_pending = whole.then(Vec::new);
         let mut addresses = live.range((if whole { 0 } else { self.from })..).copied();
-        let resuming = !self.pending.is_empty();
+        let resuming = !whole && !self.pending.is_empty();
         let mut found = 0;
         if by_age && !resuming {
-            self.from = 0;
+            if !whole {
+                self.from = 0;
+            }
+            let pending = whole_pending.as_mut().unwrap_or(&mut self.pending);
             for (i, at) in addresses
                 .by_ref()
                 .take(if whole { usize::MAX } else { part })
                 .enumerate()
             {
                 if let Some(stamp) = age(at) {
-                    self.pending.push((stamp, at));
+                    pending.push((stamp, at));
                 }
                 if !whole && i + 1 == part {
                     self.from = at.saturating_add(1);
                 }
             }
-            self.pending.sort_unstable_by(|a, b| b.cmp(a));
-            found = self.pending.len();
+            // The low half of host::moment is wall time. Keep the full stamp to detect
+            // a different frame's use at the same address within a single clock tick.
+            pending.sort_unstable_by_key(|&(stamp, at)| std::cmp::Reverse((stamp as u32, at)));
+            found = pending.len();
         }
         let mut looked = 0;
         let iter = std::iter::from_fn(move || {
@@ -56,7 +64,7 @@ impl Cursor {
                     if check_time && out_of_time() {
                         return None;
                     }
-                    let (stamp, at) = self.pending.pop()?;
+                    let (stamp, at) = whole_pending.as_mut().unwrap_or(&mut self.pending).pop()?;
                     if resuming && (!live.contains(&at) || age(at) != Some(stamp)) {
                         looked += 1;
                         continue;
@@ -64,7 +72,9 @@ impl Cursor {
                     at
                 } else {
                     let Some(at) = addresses.next() else {
-                        self.from = 0;
+                        if !whole {
+                            self.from = 0;
+                        }
                         return None;
                     };
                     if !whole && (looked == part || (check_time && out_of_time())) {
@@ -131,7 +141,8 @@ mod tests {
             .collect();
         assert_eq!(first, [4]);
         live.remove(&3);
-        let updated_age = |at| if at == 2 { Some(90) } else { age(at) };
+        // Address 3 disappeared; 2 was reused in a different frame of the same clock tick.
+        let updated_age = |at| age(at).map(|stamp| if at == 2 { stamp | (1 << 32) } else { stamp });
         assert_eq!(
             cursor
                 .candidates(&live, false, true, 4, updated_age, || false)
@@ -152,6 +163,51 @@ mod tests {
                 .1
                 .collect::<Vec<_>>(),
             [1, 2, 4, 5, 6, 7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn partial_whole_sweep_preserves_the_bounded_cursor_and_its_allocation() {
+        let mut cursor = Cursor::new();
+        let live: BTreeSet<_> = (1..=16_384).collect();
+        let age = |at: usize| Some((16_384 - at) as u64);
+        assert_eq!(
+            cursor
+                .candidates(&live, false, true, 4, age, || false)
+                .1
+                .next(),
+            Some(4)
+        );
+        let saved_capacity = cursor.pending.capacity();
+        assert_eq!(
+            cursor
+                .candidates(&live, true, true, 4, age, || false)
+                .1
+                .next(),
+            Some(16_384)
+        );
+        assert_eq!(cursor.pending.len(), 3);
+        assert_eq!(cursor.pending.capacity(), saved_capacity);
+        assert_eq!(
+            cursor
+                .candidates(&live, true, false, 4, age, || true)
+                .1
+                .count(),
+            live.len()
+        );
+        assert_eq!(
+            cursor
+                .candidates(&live, false, true, 4, age, || false)
+                .1
+                .collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            cursor
+                .candidates(&live, false, true, 4, age, || false)
+                .1
+                .collect::<Vec<_>>(),
+            [8, 7, 6, 5]
         );
     }
 }
