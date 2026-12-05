@@ -2040,6 +2040,10 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
+    /// Whether its resource holds it ([`Reclaim::register`]): only then was
+    /// the resource handed out and counted, and only then can a list have
+    /// named its piece.
+    registered: AtomicBool,
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
@@ -2081,6 +2085,19 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
+            if !gone.registered.load(Ordering::Relaxed) {
+                // Its resource was never handed out and went before this
+                // ([`Reclaim::register`]): nothing counted the piece and no
+                // list named it, so it is free at once, without the rest.
+                let retired = {
+                    let mut pool = lock(gone.to);
+                    let keep = pool.spare;
+                    pool.resting.push_front((0, gone.piece));
+                    pool.reclaim(0, keep, false)
+                };
+                drop(retired);
+                return 0;
+            }
             if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 crate::cardledger::unplace(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, gone.piece.len);
@@ -2511,10 +2528,10 @@ pub(crate) unsafe fn texture_moved(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
+            let made = give_back_to(made, piece, 0, pool)?;
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
             counted(piece, 0, true);
-            give_back_to(&made, piece, 0, pool);
             made_now(&made);
             Some(made)
         }
@@ -2525,19 +2542,57 @@ pub(crate) unsafe fn texture_moved(
     }
 }
 
-/// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
-/// the last reference to it goes.
-fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, to }));
-    // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
-    unsafe {
-        let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
-            // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
-            std::mem::forget(object);
+/// Makes `resource` (a texture or a buffer just placed, not yet handed out)
+/// give `piece` back to `to` when the last reference to it goes; `None`, with
+/// the resource let go and its piece free again, when it cannot be told to.
+///
+/// A placed resource is handed out only with that hook. One without it was
+/// handed out before, its piece kept taken for good so that nothing was
+/// placed under it, and was then taken for an allocation of its own: for a
+/// texture [`is_pooled`] said no, so its first upload had no aliasing barrier
+/// over whatever the card last did in that memory (`crate::texture`'s
+/// `record_upload`). Callers count the piece only once this has succeeded,
+/// and fall back to an allocation of their own on `None`. (Ported from
+/// VIctory-NVIDIA's uncommitted Patch C14, track 3.)
+fn give_back_to(
+    resource: ID3D12Resource,
+    piece: Piece,
+    small: u64,
+    to: &'static Mutex<Pool<ID3D12Heap>>,
+) -> Option<ID3D12Resource> {
+    let reclaim = Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        registered: AtomicBool::new(false),
+        piece,
+        small,
+        to,
+    };
+    reclaim.register(resource, |resource, notice| {
+        // SAFETY: both are live; on success the resource takes a reference
+        // of its own.
+        unsafe { resource.SetPrivateDataInterface(&KEY, notice) }.is_ok()
+    })
+}
+
+impl Reclaim {
+    /// Hands `resource` back once `attach` has made it hold this; otherwise
+    /// lets it go first and its piece after, when the last reference to this
+    /// goes ([`release`], unregistered), so nothing is placed under a resource
+    /// still alive. Generic for the tests.
+    fn register<R>(self, resource: R, attach: impl FnOnce(&R, &IUnknown) -> bool) -> Option<R> {
+        let raw = Box::into_raw(Box::new(self));
+        // SAFETY: a COM object of ours with one reference, which this takes
+        // and drops on return.
+        let notice = unsafe { IUnknown::from_raw(raw.cast()) };
+        if attach(&resource, &notice) {
+            // SAFETY: alive while `notice` is, which holds its reference
+            // until after this; the last release comes later and sees it.
+            unsafe { (*raw).registered.store(true, Ordering::Relaxed) };
+            return Some(resource);
         }
+        drop(resource);
+        None
     }
 }
 
@@ -2624,12 +2679,7 @@ pub(crate) unsafe fn texture(
     let parked = on_card.is_none() && park_on();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (pool, (piece, heap, again)) = match on_card {
-        Some(taken) => {
-            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) {
-                PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
-            }
-            (card, taken)
-        }
+        Some(taken) => (card, taken),
         None if parked => {
             let pool = parked_pool_for(align, small_apart());
             let ripe = park_ripe();
@@ -2648,21 +2698,29 @@ pub(crate) unsafe fn texture(
         }
         None => return Pooled::Unpooled,
     };
+    // Whether a card hole is used while card blocks cannot grow, told as it
+    // is taken and counted once the texture is made and handed out.
+    let used_card_hole = !parked && park_on() && !CARD_ROOM.load(Ordering::Relaxed);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
+            let Some(made) = give_back_to(made, piece, small, pool) else {
+                return Pooled::Unpooled;
+            };
             if parked {
                 PARK[PARK_MADE].fetch_add(1, Ordering::Relaxed);
                 PARK[PARK_MADE_BYTES].fetch_add(piece.len, Ordering::Relaxed);
             } else {
+                if used_card_hole {
+                    PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
+                }
                 HELD.fetch_add(piece.len, Ordering::Relaxed);
                 crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
                 counted(piece, small, true);
             }
-            give_back_to(&made, piece, small, pool);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -2832,6 +2890,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     let mut data = std::ptr::null_mut();
     // SAFETY: the whole of a CPU-visible buffer.
     if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+        // The buffer goes before its piece can be cut again.
+        drop(made);
         lock(pool).give(piece, now());
         return None;
     }
@@ -2839,7 +2899,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         // SAFETY: the mapping holds `size` bytes, ours alone.
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
     }
-    give_back_to(&made, piece, 0, pool);
+    let made = give_back_to(made, piece, 0, pool)?;
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&made, || match kind {
@@ -3521,6 +3581,83 @@ mod tests {
         assert_eq!(pool.free_bytes, pool.census().free);
         pool.reclaim(REST, 2, false);
         assert_eq!(pool.free_bytes, BLOCK);
+    }
+
+    /// A placed resource that cannot be made to hold its [`Reclaim`] is let
+    /// go while its piece is still taken; the piece is then free at once
+    /// (nothing counted it and no list named it), and cut again at the same
+    /// place. One that holds it gives its piece back to the rest, as before.
+    #[test]
+    fn failed_registration_drops_the_resource_before_reclaiming_its_piece() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        static POOL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+        const SIZE: u64 = 1 << 20;
+        const LEN: u64 = 64 << 10;
+        struct Resource<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Resource<'_> {
+            fn drop(&mut self) {
+                // Its piece and its neighbour's are both still taken.
+                assert_eq!(lock(&POOL).free_bytes, SIZE - 2 * LEN);
+                self.0.set(true);
+            }
+        }
+        // A pool's block is a heap: one on the software adapter, never the card.
+        let Ok(adapter) = crate::host::warp_adapter() else { return };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.expect("a software device");
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: SIZE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap");
+        let neighbour = {
+            let mut pool = lock(&POOL);
+            pool.add(heap.expect("a heap"), SIZE, 0);
+            pool.take(LEN, LEN, 0, || None).expect("a live neighbour").0
+        };
+        let reclaim = |piece| Reclaim {
+            methods: &RECLAIM.0,
+            references: AtomicU32::new(1),
+            registered: AtomicBool::new(false),
+            piece,
+            small: 0,
+            to: &POOL,
+        };
+        for _ in 0..2 {
+            let (piece, ..) = lock(&POOL).take(LEN, LEN, 0, || None).expect("a piece");
+            assert_eq!(piece.start, LEN);
+            let dropped = std::cell::Cell::new(false);
+            assert!(reclaim(piece).register(Resource(&dropped), |_, _| false).is_none());
+            assert!(dropped.get());
+            let pool = lock(&POOL);
+            assert_eq!(pool.free_bytes, SIZE - LEN);
+            assert_eq!(pool.blocks[neighbour.block].as_ref().expect("the block").held, LEN);
+            assert!(pool.resting.is_empty());
+        }
+        // Held: the piece comes back to the rest only when its holder goes.
+        let (piece, ..) = lock(&POOL).take(LEN, LEN, 0, || None).expect("a piece");
+        let held = reclaim(piece)
+            .register(std::cell::OnceCell::new(), |holder, notice| holder.set(notice.clone()).is_ok())
+            .expect("registered");
+        assert_eq!(lock(&POOL).free_bytes, SIZE - 2 * LEN);
+        assert!(lock(&POOL).resting.is_empty());
+        drop(held);
+        assert_eq!(lock(&POOL).resting.len(), 1);
+        assert_eq!(lock(&POOL).free_bytes, SIZE - 2 * LEN);
+        let retired = {
+            let mut pool = lock(&POOL);
+            pool.give(neighbour, 0);
+            pool.reclaim(u64::MAX, 0, false)
+        };
+        assert_eq!(retired.len(), 1, "the block is whole again");
     }
 
     #[test]
