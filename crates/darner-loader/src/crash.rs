@@ -165,15 +165,165 @@ const FATAL: [i32; 6] = [
 /// Seen ending starts: +0x1330a44 (a movie stream's check, #360), +0x31f50 (a memory
 /// pool's "no room", then a wait and a retry), +0x1dac734 (a data item's check, then a
 /// return). Each site is logged once. A check that failed may still end the run later.
+///
+/// Not every lone `int3` is an assert. Compilers put one right after a call to a
+/// function that does not return, and one can end a function just before the next
+/// begins; stepping over either runs into unrelated code with the wrong stack. So an
+/// `int3` is refused when a call (`e8`, or any `ff /2` form) ends right before it, and
+/// when the unwind tables do not put it and the byte after it in one function. At most
+/// [`AssertSites::CAPACITY`] sites are stepped over; past that, a new site is reported
+/// as it would be without the switch, and that is logged once.
 fn skip_title_asserts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1"))
 }
 
-/// Whether the byte after a title's `int3` is code it goes on with (see
-/// [`skip_title_asserts`]): not another `int3` (padding between functions).
-fn goes_on_after(next: u8) -> bool {
-    next != 0xcc
+/// How many bytes before an `int3` are looked at for a call: the longest form is a REX
+/// prefix, `ff`, ModRM, SIB and a 4-byte displacement.
+const CALL_LOOKBACK: usize = 8;
+
+/// Whether `s`, all of it, is one call instruction: `call rel32` (`e8`), or a near
+/// indirect call (`ff /2`) in any ModRM form, with or without a REX prefix (`40..4f`).
+fn is_call_exactly(s: &[u8]) -> bool {
+    if s.len() == 5 && s[0] == 0xe8 {
+        return true;
+    }
+    let s = match s.first() {
+        Some(0x40..=0x4f) => &s[1..],
+        _ => s,
+    };
+    if s.len() < 2 || s[0] != 0xff {
+        return false;
+    }
+    let modrm = s[1];
+    if (modrm >> 3) & 7 != 2 {
+        // Not /2: /3 is a far call, /4 a jump, and so on.
+        return false;
+    }
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 {
+        // A register.
+        return s.len() == 2;
+    }
+    let has_sib = rm == 4;
+    let disp = match mode {
+        // RIP-relative.
+        0 if rm == 5 => 4,
+        // A SIB with no base register has a 4-byte displacement.
+        0 if has_sib => match s.get(2) {
+            Some(sib) if sib & 7 == 5 => 4,
+            Some(_) => 0,
+            None => return false,
+        },
+        0 => 0,
+        1 => 1,
+        _ => 4,
+    };
+    s.len() == 2 + usize::from(has_sib) + disp
+}
+
+/// Whether a call instruction ends exactly where `before` ends, trying every start.
+fn call_ends_here(before: &[u8; CALL_LOOKBACK]) -> bool {
+    (0..CALL_LOOKBACK - 1).any(|start| is_call_exactly(&before[start..]))
+}
+
+/// Whether to step over an `int3` (see [`skip_title_asserts`]), from `before` (the
+/// bytes that end where it starts), `here` (the `int3` and the byte after it) and
+/// whether the unwind tables put both in one function. The byte after it must not be
+/// another `int3` (padding between functions).
+fn step_over_decision(before: &[u8; CALL_LOOKBACK], here: &[u8; 2], same_function: bool) -> bool {
+    here[0] == 0xcc && here[1] != 0xcc && same_function && !call_ends_here(before)
+}
+
+/// Whether the unwind tables put `at` and `at + 1` in one function. False when `at`
+/// is in none.
+fn same_function(at: usize) -> bool {
+    let entry = |address: usize| {
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering the address, if any;
+        // only the entry's address is kept.
+        unsafe { RtlLookupFunctionEntry(address as u64, &mut image, null_mut()) }
+    };
+    let first = entry(at);
+    !first.is_null() && first == entry(at + 1)
+}
+
+/// Sites stepped over, in a table of fixed size, so nothing is allocated while the
+/// lock is held.
+struct AssertSites {
+    sites: [usize; Self::CAPACITY],
+    len: usize,
+}
+
+/// What [`AssertSites::probe`] says about a breakpoint.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// A site that passed every check before: step over it at once.
+    Known,
+    /// A new site, and room for it: check whether it is an assert.
+    Consider,
+    /// A new site, and no room: not stepped over.
+    Refuse,
+}
+
+/// What [`AssertSites::record`] did.
+#[derive(Debug, PartialEq)]
+enum Recorded {
+    /// The site was already there (another thread recorded it meanwhile).
+    Known,
+    /// The site was added.
+    New,
+    /// No room was left.
+    Full,
+}
+
+impl AssertSites {
+    const CAPACITY: usize = 64;
+
+    const fn new() -> Self {
+        Self { sites: [0; Self::CAPACITY], len: 0 }
+    }
+
+    fn contains(&self, at: usize) -> bool {
+        self.sites[..self.len].contains(&at)
+    }
+
+    fn probe(&self, at: usize) -> Probe {
+        if self.contains(at) {
+            Probe::Known
+        } else if self.len == Self::CAPACITY {
+            Probe::Refuse
+        } else {
+            Probe::Consider
+        }
+    }
+
+    fn record(&mut self, at: usize) -> Recorded {
+        if self.contains(at) {
+            return Recorded::Known;
+        }
+        if self.len == Self::CAPACITY {
+            return Recorded::Full;
+        }
+        self.sites[self.len] = at;
+        self.len += 1;
+        Recorded::New
+    }
+}
+
+static ASSERT_SITES: std::sync::Mutex<AssertSites> = std::sync::Mutex::new(AssertSites::new());
+
+/// Logs, once per run, that a new site was not stepped over because the table is
+/// full. Always false: the breakpoint goes on as without the switch.
+fn refuse_full() -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            capacity = AssertSites::CAPACITY,
+            "a title assert (int3) at a new site was not stepped over: the site table is full (DARNER_SKIP_TITLE_ASSERTS=1)"
+        );
+    }
+    false
 }
 
 /// Steps over a title's assert `int3` with [`skip_title_asserts`] on.
@@ -187,19 +337,36 @@ unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
         return false;
     }
     let at = record.ExceptionAddress as usize;
-    let mut code = [0u8; 2];
-    if !read_memory(at as u64, &mut code) || code[0] != 0xcc || !goes_on_after(code[1]) {
-        return false;
-    }
-    let Some(site) = module_of(at) else { return false };
-    if !site.starts_with("darner-image-") {
-        return false;
-    }
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&at) {
-        seen.push(at);
-        tracing::warn!(site, "a title assert (int3) was stepped over (DARNER_SKIP_TITLE_ASSERTS=1)");
+    // A site seen before passed every check then: stepped over with no read, lookup
+    // or log.
+    let probe = ASSERT_SITES.lock().unwrap_or_else(|e| e.into_inner()).probe(at);
+    if probe != Probe::Known {
+        // The lock is not held from here: the checks below may take locks of their own.
+        let Some(start) = at.checked_sub(CALL_LOOKBACK) else { return false };
+        let mut bytes = [0u8; CALL_LOOKBACK + 2];
+        if !read_memory(start as u64, &mut bytes) {
+            return false;
+        }
+        let (before, here) = bytes.split_at(CALL_LOOKBACK);
+        let (Ok(before), Ok(here)) = (before.try_into(), here.try_into()) else { return false };
+        if !step_over_decision(before, here, same_function(at)) {
+            return false;
+        }
+        let Some(site) = module_of(at) else { return false };
+        if !site.starts_with("darner-image-") {
+            return false;
+        }
+        if probe == Probe::Refuse {
+            return refuse_full();
+        }
+        let recorded = ASSERT_SITES.lock().unwrap_or_else(|e| e.into_inner()).record(at);
+        match recorded {
+            Recorded::New => {
+                tracing::warn!(site, "a title assert (int3) was stepped over (DARNER_SKIP_TITLE_ASSERTS=1)");
+            }
+            Recorded::Full => return refuse_full(),
+            Recorded::Known => {}
+        }
     }
     context.Rip = at as u64 + 1;
     true
@@ -1794,14 +1961,143 @@ mod tests {
         }
     }
 
+    /// Bytes before an `int3` with nothing call-like in them (`nop`s), for the
+    /// decision tests. All the bytes in these tests are made up.
+    const PLAIN: [u8; CALL_LOOKBACK] = [0x90; CALL_LOOKBACK];
+
+    /// `PLAIN` ending in `tail`, so that instruction ends where the `int3` starts.
+    fn ending_with(tail: &[u8]) -> [u8; CALL_LOOKBACK] {
+        let mut b = PLAIN;
+        b[CALL_LOOKBACK - tail.len()..].copy_from_slice(tail);
+        b
+    }
+
+    fn refused(tail: &[u8]) -> bool {
+        !step_over_decision(&ending_with(tail), &[0xcc, 0x48], true)
+    }
+
     #[test]
-    fn only_an_assert_the_title_goes_on_after_is_stepped_over() {
-        // +0x1330a44: `cc e9 2c ff ff ff` (int3, then a jump back): stepped over.
-        assert!(goes_on_after(0xe9));
-        // +0x1dac734: int3, then `add rsp, 28h`: stepped over.
-        assert!(goes_on_after(0x48));
-        // int3 padding between functions: never.
-        assert!(!goes_on_after(0xcc));
+    fn an_int3_with_code_after_it_in_one_function_is_stepped_over() {
+        assert!(step_over_decision(&PLAIN, &[0xcc, 0x48], true));
+        assert!(step_over_decision(&PLAIN, &[0xcc, 0xe9], true));
+    }
+
+    #[test]
+    fn padding_a_non_int3_and_other_functions_are_refused() {
+        assert!(!step_over_decision(&PLAIN, &[0xcc, 0xcc], true));
+        assert!(!step_over_decision(&PLAIN, &[0x90, 0x48], true));
+        assert!(!step_over_decision(&PLAIN, &[0xcc, 0x48], false));
+    }
+
+    #[test]
+    fn an_int3_right_after_a_call_is_refused() {
+        assert!(refused(&[0xe8, 1, 2, 3, 4]));
+        assert!(refused(&[0xff, 0x15, 1, 2, 3, 4]));
+        assert!(refused(&[0xff, 0xd0]));
+        assert!(refused(&[0xff, 0xd7]));
+        // The same bytes one place earlier are not a call ending at the int3.
+        assert!(!refused(&[0xe8, 1, 2, 3, 4, 0x90]));
+        assert!(!refused(&[0xff, 0x15, 1, 2, 3, 4, 0x90]));
+        assert!(!refused(&[0xff, 0xd0, 0x90]));
+    }
+
+    #[test]
+    fn calls_through_memory_are_refused() {
+        // mod 00, no SIB: ff 10..13, 16, 17.
+        for modrm in [0x10, 0x11, 0x12, 0x13, 0x16, 0x17] {
+            assert!(refused(&[0xff, modrm]), "{modrm:#x}");
+        }
+        // mod 00, rm 4: a SIB, with a 4-byte displacement when its base is 5.
+        assert!(refused(&[0xff, 0x14, 0x24]));
+        assert!(refused(&[0xff, 0x14, 0xc8]));
+        assert!(refused(&[0xff, 0x14, 0x25, 1, 2, 3, 4]));
+        // mod 01: a 1-byte displacement, after a SIB for rm 4.
+        assert!(refused(&[0xff, 0x50, 8]));
+        assert!(refused(&[0xff, 0x57, 0x20]));
+        assert!(refused(&[0xff, 0x54, 0x24, 8]));
+        // mod 10: a 4-byte displacement, after a SIB for rm 4.
+        assert!(refused(&[0xff, 0x90, 1, 2, 3, 4]));
+        assert!(refused(&[0xff, 0x97, 1, 2, 3, 4]));
+        assert!(refused(&[0xff, 0x94, 0x24, 1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_rex_prefix_changes_nothing() {
+        for rex in [0x40, 0x41, 0x48, 0x4f] {
+            assert!(refused(&[rex, 0xff, 0xd0]));
+            assert!(refused(&[rex, 0xff, 0x10]));
+            assert!(refused(&[rex, 0xff, 0x15, 1, 2, 3, 4]));
+            assert!(refused(&[rex, 0xff, 0x14, 0x24]));
+            assert!(refused(&[rex, 0xff, 0x14, 0x25, 1, 2, 3, 4]));
+            assert!(refused(&[rex, 0xff, 0x54, 0x24, 8]));
+            assert!(refused(&[rex, 0xff, 0x94, 0x24, 1, 2, 3, 4]));
+            assert!(!refused(&[rex, 0xff, 0xd0, 0x90]));
+        }
+    }
+
+    #[test]
+    fn near_misses_are_stepped_over() {
+        // /3 (far call), /4 (jump), /1 (dec) and /6 (push) are not near calls.
+        for modrm in [0x18, 0x1b, 0x20, 0x08, 0x30, 0xd8, 0xe0] {
+            assert!(!refused(&[0xff, modrm]), "{modrm:#x}");
+            assert!(!refused(&[0x41, 0xff, modrm]), "{modrm:#x}");
+        }
+        assert!(!refused(&[0xff, 0x58, 8]));
+        // A /2 form that ends one byte before the int3, or is one byte short.
+        assert!(!refused(&[0xff, 0x50, 8, 0x90]));
+        assert!(!refused(&[0xff, 0x90, 1, 2, 3]));
+        assert!(!refused(&[0xff, 0x14, 0x25, 1, 2, 3]));
+        assert!(!refused(&[0xff, 0x14, 0x24, 0x90]));
+        // The displacement of a mod 01 form is not the ModRM of a register call.
+        assert!(!refused(&[0x90, 0x90, 0xff, 0x50]));
+        // A REX byte without ff, and a lone ff at the end.
+        assert!(!refused(&[0x41, 0x90]));
+        assert!(!refused(&[0xff]));
+    }
+
+    #[test]
+    fn code_inside_a_function_is_one_function_and_data_is_none() {
+        // SAFETY: a zeroed CONTEXT is valid; `RtlCaptureContext` wants it 16-byte
+        // aligned and fills it with this thread's own registers.
+        let context = unsafe {
+            let mut context = Aligned16(std::mem::zeroed::<CONTEXT>());
+            RtlCaptureContext(&mut context.0);
+            context.0
+        };
+        // Rip is just after the call, in the middle of this test's own code.
+        assert!(same_function(context.Rip as usize));
+        // A local on the stack has no function table entry.
+        let local = 0u64;
+        assert!(!same_function(std::ptr::addr_of!(local) as usize));
+    }
+
+    #[test]
+    fn known_sites_are_stepped_over_and_new_ones_recorded_once() {
+        let mut sites = AssertSites::new();
+        assert_eq!(sites.probe(0x1000), Probe::Consider);
+        assert_eq!(sites.record(0x1000), Recorded::New);
+        assert_eq!(sites.probe(0x1000), Probe::Known);
+        // Recorded by another thread between its probe and its record.
+        assert_eq!(sites.record(0x1000), Recorded::Known);
+        assert_eq!(sites.len, 1);
+    }
+
+    #[test]
+    fn a_full_table_refuses_new_sites_and_keeps_known_ones() {
+        let mut sites = AssertSites::new();
+        for i in 0..AssertSites::CAPACITY {
+            assert_eq!(sites.record(0x2000 + i), Recorded::New);
+        }
+        // Full: a new site is refused on every hit, and never recorded.
+        for _ in 0..3 {
+            assert_eq!(sites.probe(0x9000), Probe::Refuse);
+            assert_eq!(sites.record(0x9000), Recorded::Full);
+        }
+        assert_eq!(sites.len, AssertSites::CAPACITY);
+        assert!(!sites.contains(0x9000));
+        // Recorded sites are still stepped over.
+        assert_eq!(sites.probe(0x2000), Probe::Known);
+        assert_eq!(sites.probe(0x2000 + AssertSites::CAPACITY - 1), Probe::Known);
     }
 
     #[test]
