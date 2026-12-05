@@ -617,7 +617,12 @@ const ITEMS: &[Item] = &[
     // Someone else's mod (apps\darner\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "menu.setting.mfg_unlocker", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "menu.setting.force_mfg_rtx40", values: UNSET_ON, live: false },
-    Item { var: "DARNER_MENU_FPS", label: "menu.setting.frame_rate_cap", values: &[("1000", "menu.value.none"), ("120", "120"), ("60", "60"), ("30", "menu.option.frame_rate_cap.30")], live: false },
+    Item { var: "DARNER_MENU_FPS", label: "menu.setting.frame_rate_cap", values: &[
+        ("1000", "menu.value.none"), ("120", "120"), ("60", "60"), ("55", "55"),
+        ("50", "50"), ("45", "45"), ("40", "40"), ("35", "35"),
+        ("30", "menu.option.frame_rate_cap.30"), ("25", "25"), ("24", "24"),
+        ("20", "20"), ("15", "15"),
+    ], live: false },
     Item { var: REFLEX, label: "menu.setting.reflex", values: &[("", "menu.value.off"), ("on", "menu.value.on"), ("boost", "menu.option.reflex.boost")], live: false },
     Item { var: "DARNER_FPS_LINE", label: "menu.setting.fps_hud", values: &[("1", "menu.value.on"), ("0", "menu.value.off")], live: true },
     Item { var: HUD_SIDE, label: "menu.setting.hud_position", values: &[("left", "menu.option.hud_position.left"), ("right", "menu.option.hud_position.right"), ("bottom-left", "menu.option.hud_position.bottom_left"), ("bottom-right", "menu.option.hud_position.bottom_right")], live: true },
@@ -5253,6 +5258,15 @@ mod tests {
         let text = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap();
         assert!(text.lines().any(|line| line == "DARNER_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "DARNER_MENU_FPS=60"));
+
+        // The low caps survive the same save path as the original choices.
+        menu.values[fps] = "30".to_owned();
+        for cap in ["25", "24", "20", "15"] {
+            menu.change_and_save(fps, 1);
+            let saved = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap();
+            assert_eq!(menu.values[fps], cap);
+            assert!(saved.lines().any(|line| line.strip_prefix("DARNER_MENU_FPS=") == Some(cap)));
+        }
 
         // A value set by hand, picked again after a save, is written again as it was.
         let ambient = ITEMS.iter().position(|i| i.var == "DARNER_AMBIENT").expect("in the menu");
