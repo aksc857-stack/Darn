@@ -1929,14 +1929,14 @@ impl DueBuckets {
         true
     }
 
-    fn collect_due_and_census(
+    fn collect_due_and_census<const WAKE_HELD: bool>(
         &self,
         frame: u64,
         checked_map: &FastMap<u32, Checked>,
         held: &FastMap<u32, u64>,
         due: &mut Due,
         bench: bool,
-        mut sampled_wake: Option<impl FnMut(u32) -> bool>,
+        mut sampled_wake: impl FnMut(u32) -> bool,
     ) -> [u64; CENSUS] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2], 0, 0, 0];
         let mut push_entry = |e: &Entry| {
@@ -1972,7 +1972,7 @@ impl DueBuckets {
             }
         }
         // Only wakeups and the optional held-slot census need the held map.
-        if sampled_wake.is_none() && !bench {
+        if !WAKE_HELD && !bench {
             return c;
         }
         // Wake held slots with `e.due > frame` that a shader sampled recently.
@@ -1985,7 +1985,7 @@ impl DueBuckets {
                 && e.write == write
                 && e.due > frame
             {
-                if sampled_wake.as_mut().is_some_and(|wake| wake(index)) {
+                if WAKE_HELD && sampled_wake(index) {
                     push_entry(e);
                 } else {
                     held_now += 1;
@@ -2199,9 +2199,11 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due, bench: bool) -> [u64; CENSUS] {
-        let wake = darner_shader::emit::sampled_marks_on()
-            .then_some(|index| crate::sampled::sampled_lately(index, 30) == Some(true));
-        self.collect_due_and_census_with(frame, due, bench, wake)
+        if !self.held.is_empty() && let Some(query) = crate::sampled::sampled_lately_query(30) {
+            self.collect_due_and_census_with(frame, due, bench, |index| query(index) == Some(true))
+        } else {
+            self.collect_due_and_census_impl::<false>(frame, due, bench, |_| false)
+        }
     }
 
     fn collect_due_and_census_with(
@@ -2209,10 +2211,20 @@ impl TextureQueue {
         frame: u64,
         due: &mut Due,
         bench: bool,
-        mut sampled_wake: Option<impl FnMut(u32) -> bool>,
+        sampled_wake: impl FnMut(u32) -> bool,
+    ) -> [u64; CENSUS] {
+        self.collect_due_and_census_impl::<true>(frame, due, bench, sampled_wake)
+    }
+
+    fn collect_due_and_census_impl<const WAKE_HELD: bool>(
+        &self,
+        frame: u64,
+        due: &mut Due,
+        bench: bool,
+        mut sampled_wake: impl FnMut(u32) -> bool,
     ) -> [u64; CENSUS] {
         if let Some(buckets) = &self.due_buckets {
-            return buckets.collect_due_and_census(frame, &self.checked, &self.held, due, bench, sampled_wake);
+            return buckets.collect_due_and_census::<WAKE_HELD>(frame, &self.checked, &self.held, due, bench, sampled_wake);
         }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0];
         // Held slots taken early for having been sampled lately: due, so
@@ -2228,10 +2240,8 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            let wake = e.due > frame
-                && sampled_wake.as_mut().is_some_and(|wake| {
-                    self.held.get(&e.index) == Some(&e.write) && wake(e.index)
-                });
+            let wake = WAKE_HELD && e.due > frame
+                && self.held.get(&e.index) == Some(&e.write) && sampled_wake(e.index);
             if e.due <= frame || wake {
                 c[1] += 1;
                 if !again {
@@ -12300,8 +12310,8 @@ void main() {
         }
         let (mut df, mut di) = (Due::default(), Due::default());
         let wake = |slot: u32| slot == 1 || slot == 3;
-        let cf = flat.collect_due_and_census_with(20, &mut df, true, Some(wake));
-        let ci = idx.collect_due_and_census_with(20, &mut di, true, Some(wake));
+        let cf = flat.collect_due_and_census_with(20, &mut df, true, wake);
+        let ci = idx.collect_due_and_census_with(20, &mut di, true, wake);
         assert_eq!(cf, ci);
         assert_eq!(cf[1], 2, "only woken slot 1 and due slot 4");
         // The record's held now: slot 2 alone (slot 1 was woken, so due;
@@ -12319,8 +12329,8 @@ void main() {
                 for bench in [false, true] {
                     let mut disabled = Due::default();
                     let mut unmarked = Due::default();
-                    let c = q.collect_due_and_census_with(frame, &mut disabled, bench, None::<fn(u32) -> bool>);
-                    let reference = q.collect_due_and_census_with(frame, &mut unmarked, bench, Some(|_| false));
+                    let c = q.collect_due_and_census_impl::<false>(frame, &mut disabled, bench, |_| unreachable!());
+                    let reference = q.collect_due_and_census_with(frame, &mut unmarked, bench, |_| false);
                     assert_eq!(c, reference);
                     assert_eq!(c[1], if frame == 20 { 1 } else { 4 });
                     assert_eq!(c[8], if bench && frame == 20 { 2 } else { 0 });
@@ -12349,7 +12359,7 @@ void main() {
         q.written(13, 4, 10, false);
 
         let mut due = Due::default();
-        let _ = q.collect_due_and_census_with(10, &mut due, false, None::<fn(u32) -> bool>);
+        let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
         let (order, known) = due.ordered_with(3, 0, |slot| slot == 11 || slot == 12);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
         // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
@@ -12373,7 +12383,7 @@ void main() {
         q.written(31, 3, 10, false);
         let collect = |q: &TextureQueue| {
             let mut due = Due::default();
-            let _ = q.collect_due_and_census_with(10, &mut due, false, None::<fn(u32) -> bool>);
+            let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
             due
         };
         // Without a share the hot ones fill a short pass, the rechecks wait.

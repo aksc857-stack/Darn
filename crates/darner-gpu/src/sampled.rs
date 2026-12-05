@@ -436,7 +436,14 @@ pub(crate) fn last_marked(index: u32, from: u64) -> Option<Option<u64>> {
 /// Whether the slot was marked in the latest completed sample's lookback
 /// window. Unknown slots stay eligible during warm-up.
 pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
-    MARKS.get()?.as_ref()?.history.marked_since(index, |last| last.saturating_sub(frames))
+    sampled_lately_query(frames)?(index)
+}
+
+/// Shares one initialized history across a queue pass. Each slot query still
+/// reads the latest completed sample, even if a readback lands during the pass.
+pub(crate) fn sampled_lately_query(frames: u64) -> Option<impl Fn(u32) -> Option<bool>> {
+    let history = &MARKS.get()?.as_ref()?.history;
+    Some(move |index| history.marked_since(index, |last| last.saturating_sub(frames)))
 }
 
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
