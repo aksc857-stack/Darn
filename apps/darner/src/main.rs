@@ -6,7 +6,14 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod play;
+mod preload_gate;
+#[cfg(windows)]
+mod preload_resume;
+#[cfg(windows)]
+mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -451,6 +458,22 @@ enum Command {
     #[command(about = i18n::text("cli.command.get_mfg"))]
     GetMfg,
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.nv_profile"))]
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the game runs as (a renamed darner.exe); may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
+    #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
         /// How long to watch, in seconds.
@@ -515,6 +538,13 @@ enum Command {
     Replay(replay::Replay),
     #[command(about = i18n::text("cli.command.config"))]
     Config,
+    /// Zip the logs a bug report needs (the newest play log, `crashes.log`
+    /// and the newest crash log) into `reports` in `%LOCALAPPDATA%\darner`
+    /// (or `DARNER_HOME`) and show the zip in File Explorer: attach that zip
+    /// to the issue. No saves, settings or game files go in it. F1's ZIP LOGS
+    /// FOR A BUG REPORT does the same in the game.
+    #[cfg(windows)]
+    ZipLogs,
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.upscaler_check"))]
     UpscalerCheck {
@@ -693,6 +723,8 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()));
             }
             darner_core::logging::init("info");
+            // DLSS 5's DLL beside darner.exe every start (MFG Unlocker loads it from there).
+            play::ensure_dlss5();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
@@ -782,6 +814,8 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
+            // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
+            preload_gate::start();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
@@ -810,6 +844,18 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
         #[cfg(windows)]
         Command::Pads { seconds } => {
             play::pad_settings();
@@ -873,6 +919,8 @@ fn main() -> Result<()> {
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
+                // DLSS 5's DLL beside darner.exe every start (MFG Unlocker loads it from there).
+                play::ensure_dlss5();
                 if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
                     play::load_mfg();
                 } else {
@@ -887,6 +935,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::ZipLogs => zip_logs(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
@@ -908,6 +958,28 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `darner zip-logs`: the logs for a report in one zip (`darner_hle::log_zip`).
+#[cfg(windows)]
+fn zip_logs() -> Result<()> {
+    use anyhow::Context;
+    use darner_hle::log_zip;
+    let home = log_zip::home().context("no %LOCALAPPDATA% (or DARNER_HOME) to find the logs in")?;
+    let data = darner_core::Config::load()?.data_dir;
+    let (zip, names) = log_zip::make(&home, &log_zip::titles_in(&data), None)
+        .with_context(|| format!("zipping the logs in {} and {}", home.join("logs").display(), data.display()))?;
+    for name in &names {
+        println!("in the zip: {name}");
+    }
+    if names.is_empty() {
+        println!("No log file is in the zip.");
+    }
+    let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
+    println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
+    println!("Attach this zip to your issue.");
+    log_zip::show(&zip);
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
