@@ -2877,6 +2877,10 @@ struct TriHitInfo {
     cull_opaque: bool,
     hit_tri_phi: Option<Value>,
     hit_inst_phi: Option<Value>,
+    /// Additional header PHIs updated by `cur_inst` in `search_blk` (e.g. when
+    /// `v_mov_b32 v_tmp, s_node_phi` both feeds `hit_inst_phi` via a downstream
+    /// move and remains live in `v_tmp` up to `outer_header`).
+    extra_hit_inst_phis: HashSet<Value>,
     hit_u_phi: Option<Value>,
     hit_v_phi: Option<Value>,
     hit_ff_phi: Option<Value>,
@@ -3181,6 +3185,7 @@ fn find_triangle_hit_info(
 
         let mut hit_tri_phi = None;
         let mut hit_inst_phi = None;
+        let mut extra_hit_inst_phis = HashSet::new();
         let mut hit_u_phi = None;
         let mut hit_v_phi = None;
         let mut hit_ff_phi = None;
@@ -3211,6 +3216,7 @@ fn find_triangle_hit_info(
                 hit_tri_phi = Some(phi_v);
             } else if leaf.cur_inst_vals.contains(&a) || leaf.cur_inst_vals.contains(&ir.strip_mov(a)) {
                 hit_inst_phi = Some(phi_v);
+                extra_hit_inst_phis.extend(find_all_updated_header_phis(ir, w, header, loop_blocks));
             } else if cand_u.is_some_and(|u| a == u || w == u) {
                 hit_u_phi = Some(phi_v);
             } else if cand_v.is_some_and(|vv| a == vv || w == vv) {
@@ -3231,6 +3237,7 @@ fn find_triangle_hit_info(
             cull_opaque,
             hit_tri_phi,
             hit_inst_phi,
+            extra_hit_inst_phis,
             hit_u_phi,
             hit_v_phi,
             hit_ff_phi,
@@ -3685,6 +3692,7 @@ fn find_triangle_hit_info(
         cull_opaque: false,
         hit_tri_phi,
         hit_inst_phi,
+        extra_hit_inst_phis: HashSet::new(),
         hit_u_phi,
         hit_v_phi,
         hit_ff_phi,
@@ -3805,6 +3813,47 @@ fn feeds_latch_state_check(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet
         }
     }
     false
+}
+
+/// Follows a written value forward inside `loop_blocks` through PHIs and moves
+/// to collect every `header` PHI it updates on the back-edge.
+fn find_all_updated_header_phis(
+    ir: &IrIndex<'_>,
+    start: Value,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut work = vec![start];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(puses) = ir.phi_uses.get(&v) {
+            for &(pb, pi) in puses {
+                if pb == header {
+                    out.push(ir.p.blocks[pb].phis[pi].value);
+                } else if loop_blocks.contains(&pb) {
+                    work.push(ir.p.blocks[pb].phis[pi].value);
+                }
+            }
+        }
+        if let Some(uses) = ir.inst_uses.get(&v) {
+            for &u in uses {
+                if !loop_blocks.contains(&u.0) {
+                    continue;
+                }
+                let ui = ir.inst(u);
+                if matches!(ui.name(), "v_mov_b32" | "v_cndmask_b32")
+                    && let Some(w) = primary_write(ui)
+                {
+                    work.push(w);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Follows a written value forward inside `loop_blocks` through PHIs and moves
@@ -4638,7 +4687,7 @@ fn classify_live_outs(
                 committed_tri_vals.insert(v);
                 continue;
             }
-            if tri.hit_inst_phi == Some(hp) {
+            if tri.hit_inst_phi == Some(hp) || tri.extra_hit_inst_phis.contains(&hp) {
                 live_outs.push((v, LiveOutKind::CommittedHitSentinel, Some(hp)));
                 committed_inst_vals.insert(v);
                 continue;
@@ -7744,4 +7793,91 @@ impl<'a> Lower<'a> {
 fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, Exit, Phi};
+
+    fn fake_mov(dst_v: u16, src_v: u16, read_val: Value, write_val: Value) -> Inst {
+        // VOP1 encoding: [31:25]=0b0111111 (0x7e), [24:17]=vdst, [16:9]=op(1=v_mov_b32), [8:0]=src0(256+src_v)
+        let word: u32 = (0x3fu32 << 25) | (u32::from(dst_v) << 17) | (1u32 << 9) | (256 + u32::from(src_v));
+        let mut code = Vec::with_capacity(8);
+        code.extend_from_slice(&word.to_le_bytes());
+        code.extend_from_slice(&0xbf81_0000u32.to_le_bytes()); // s_endpgm
+        let machine = crate::gfx10::decode(&code).expect("valid v_mov_b32").remove(0);
+        let fields = machine.fields(false);
+        assert_eq!(machine.name(), Some("v_mov_b32"));
+        Inst {
+            machine,
+            fields,
+            reads: vec![(Reg::V(src_v), read_val)],
+            writes: vec![(Reg::V(dst_v), write_val)],
+        }
+    }
+
+    /// When `search_blk` writes `cur_inst` into a temporary VGPR (`v_tmp`) that
+    /// both copies into `hit_inst_phi` (`v_inst`) and remains live in `v_tmp`
+    /// back to `outer_header`, `find_all_updated_header_phis` must return both
+    /// header PHIs so `classify_live_outs` recognizes both as `CommittedHitSentinel`.
+    #[test]
+    fn find_all_updated_header_phis_collects_both_original_and_copied_header_phis() {
+        let init_tmp = Value(1);
+        let init_inst = Value(2);
+        let hp_tmp = Value(3);
+        let hp_inst = Value(4);
+        let w_tmp = Value(5);
+        let w_inst = Value(6);
+
+        let p = Program {
+            wave64: false,
+            vgprs: 64,
+            blocks: vec![
+                // B0: pre-header
+                Block {
+                    offset: 0,
+                    preds: vec![],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::Jump(1),
+                },
+                // B1: loop header with PHIs for both v54 (tmp) and v55 (inst)
+                Block {
+                    offset: 4,
+                    preds: vec![0, 2],
+                    phis: vec![
+                        Phi { reg: Reg::V(54), value: hp_tmp, args: vec![init_tmp, w_tmp] },
+                        Phi { reg: Reg::V(55), value: hp_inst, args: vec![init_inst, w_inst] },
+                    ],
+                    insts: vec![],
+                    exit: Exit::Jump(2),
+                },
+                // B2: loop body copies w_tmp (v54) into w_inst (v55), both loop back to B1
+                Block {
+                    offset: 8,
+                    preds: vec![1],
+                    phis: vec![],
+                    insts: vec![fake_mov(55, 54, w_tmp, w_inst)],
+                    exit: Exit::Branch { taken: 1, not_taken: 3 },
+                },
+                // B3: exit
+                Block {
+                    offset: 12,
+                    preds: vec![2],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::End,
+                },
+            ],
+            inputs: vec![(Reg::V(54), init_tmp), (Reg::V(55), init_inst)],
+        };
+
+        let ir = IrIndex::build(&p);
+        let loop_blocks = HashSet::from([1, 2]);
+        let phis = find_all_updated_header_phis(&ir, w_tmp, 1, &loop_blocks);
+        assert!(phis.contains(&hp_tmp), "must include original register header PHI");
+        assert!(phis.contains(&hp_inst), "must include copied register header PHI");
+        assert_eq!(phis.len(), 2);
+    }
 }
