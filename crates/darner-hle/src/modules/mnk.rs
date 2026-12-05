@@ -80,6 +80,244 @@ const BUTTONS: &[(&str, u32)] = &[
 const AXES: [&str; 10] =
     ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
 
+/// Optional driver-seat overrides in `bindings.ini` (opt-in; inactive unless configured):
+/// - `DriverHorn`: extra horn/nitrous key (`LS`)
+/// - `DriverHeadlights`: dedicated 80 ms short-press pulse (`B`) that never triggers duck
+/// - `DriverDuck`: dedicated duck/dodge key (`B`), governed by `DriverDuckMode` (`toggle` / `hold`)
+const DRIVER_KEYS: [&str; 3] = ["DriverHorn", "DriverHeadlights", "DriverDuck"];
+
+/// Optional aircraft-pilot overrides in `bindings.ini` (opt-in; stock flight layout stays
+/// unchanged unless at least one `Flight*` key is configured).
+const FLIGHT_KEYS: [&str; 10] = [
+    "FlightPitchDown",
+    "FlightPitchUp",
+    "FlightYawLeft",
+    "FlightYawRight",
+    "FlightRollLeft",
+    "FlightRollRight",
+    "FlightThrottleUp",
+    "FlightThrottleDown",
+    "FlightFire",
+    "FlightGear",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DuckMode {
+    #[default]
+    Toggle,
+    Hold,
+}
+
+/// A single PC key (or comma-separated keys) mapped to a multi-input gamepad chord, e.g.
+/// `LS+RS = CapsLock` or `LT+DpadLeft = E`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChordBinding {
+    keys: Vec<u8>,
+    buttons: u32,
+    lt: bool,
+    rt: bool,
+    /// Lead-in delay (ms) so aiming (`LT`) finishes entering aiming state before the paired
+    /// action button fires when the player wasn't already holding RMB.
+    aim_lead_ms: u64,
+    /// Minimum duration (ms) the paired action button stays held after lead-in.
+    action_min_ms: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ChordSlot {
+    was_down: bool,
+    started_ms: Option<u64>,
+    started_while_aiming: bool,
+}
+
+#[derive(Default)]
+struct DriverState {
+    headlights_was_down: bool,
+    headlights_until_ms: Option<u64>,
+    duck_was_down: bool,
+    duck_latched: bool,
+    duck_started_ms: Option<u64>,
+    duck_release_pending: bool,
+    duck_hold_until_ms: Option<u64>,
+}
+
+impl DriverState {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn step(
+        &mut self,
+        now_ms: u64,
+        active: bool,
+        horn_down: bool,
+        headlights_down: bool,
+        duck_down: bool,
+        duck_mode: DuckMode,
+        exit_down: bool,
+    ) -> u32 {
+        if !active {
+            self.clear();
+            return 0;
+        }
+        let mut buttons = 0u32;
+        if horn_down {
+            buttons |= LEFT_STICK;
+        }
+        if exit_down {
+            self.duck_latched = false;
+            self.duck_release_pending = false;
+            self.duck_started_ms = None;
+            self.duck_hold_until_ms = None;
+        }
+
+        // Dedicated short-press headlights pulse (80 ms, never triggers duck).
+        if headlights_down && !self.headlights_was_down {
+            self.duck_latched = false;
+            self.duck_release_pending = false;
+            self.duck_started_ms = None;
+            self.duck_hold_until_ms = None;
+            self.headlights_until_ms = Some(now_ms.saturating_add(80));
+        }
+        self.headlights_was_down = headlights_down;
+        if let Some(until) = self.headlights_until_ms {
+            if now_ms < until {
+                buttons |= B;
+            } else {
+                self.headlights_until_ms = None;
+            }
+        }
+
+        // Dedicated driver duck (toggle or hold, >= 420 ms floor so it never flashes headlights).
+        let duck_rising = duck_down && !self.duck_was_down;
+        self.duck_was_down = duck_down;
+        match duck_mode {
+            DuckMode::Toggle => {
+                if duck_rising {
+                    if self.duck_latched && !self.duck_release_pending {
+                        self.duck_release_pending = true;
+                    } else {
+                        self.duck_latched = true;
+                        self.duck_release_pending = false;
+                        self.duck_started_ms = Some(now_ms);
+                    }
+                }
+                if self.duck_latched {
+                    let held_long_enough = self
+                        .duck_started_ms
+                        .is_none_or(|start| now_ms.saturating_sub(start) >= 420);
+                    if self.duck_release_pending && held_long_enough {
+                        self.duck_latched = false;
+                        self.duck_release_pending = false;
+                        self.duck_started_ms = None;
+                    } else {
+                        buttons |= B;
+                    }
+                }
+            }
+            DuckMode::Hold => {
+                if duck_rising {
+                    self.duck_hold_until_ms = Some(now_ms.saturating_add(420));
+                }
+                let floor_active = self
+                    .duck_hold_until_ms
+                    .is_some_and(|until| now_ms < until);
+                if duck_down || floor_active {
+                    buttons |= B;
+                } else {
+                    self.duck_hold_until_ms = None;
+                }
+            }
+        }
+
+        buttons
+    }
+}
+
+#[derive(Default)]
+struct ExtensionState {
+    slots: Vec<ChordSlot>,
+    driver: DriverState,
+}
+
+impl ExtensionState {
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = ChordSlot::default();
+        }
+        self.driver.clear();
+    }
+
+    fn step_chords(
+        &mut self,
+        chords: &[ChordBinding],
+        now_ms: u64,
+        seat: super::VehicleSeat,
+        allow_chords: bool,
+        already_aiming: bool,
+        is_held: impl Fn(u8) -> bool,
+    ) -> (u32, f32, f32) {
+        if self.slots.len() != chords.len() {
+            self.slots.resize(chords.len(), ChordSlot::default());
+        }
+        if !allow_chords {
+            for slot in &mut self.slots {
+                *slot = ChordSlot::default();
+            }
+            return (0, 0.0, 0.0);
+        }
+        let mut buttons = 0u32;
+        let mut lt = 0.0f32;
+        let mut rt = 0.0f32;
+        for (slot, chord) in self.slots.iter_mut().zip(chords.iter()) {
+            let allowed_in_seat = seat != super::VehicleSeat::AircraftPilot
+                && !(chord.lt && seat == super::VehicleSeat::Driver);
+            if !allowed_in_seat {
+                *slot = ChordSlot::default();
+                continue;
+            }
+            let physical_down = chord.keys.iter().any(|&vk| is_held(vk));
+            if physical_down && !slot.was_down {
+                slot.started_ms = Some(now_ms);
+                slot.started_while_aiming = already_aiming;
+            }
+            slot.was_down = physical_down;
+            let Some(start) = slot.started_ms else {
+                continue;
+            };
+            let elapsed = now_ms.saturating_sub(start);
+            let lead = if chord.lt && !slot.started_while_aiming {
+                chord.aim_lead_ms
+            } else {
+                0
+            };
+            let min_total = lead.saturating_add(chord.action_min_ms);
+            if !physical_down && elapsed >= min_total {
+                slot.started_ms = None;
+                continue;
+            }
+            if chord.lt {
+                lt = 1.0;
+            }
+            if chord.rt {
+                rt = 1.0;
+            }
+            if elapsed >= lead {
+                buttons |= chord.buttons;
+            }
+        }
+        (buttons, lt, rt)
+    }
+}
+
+fn extension_state() -> std::sync::MutexGuard<'static, ExtensionState> {
+    static STATE: OnceLock<Mutex<ExtensionState>> = OnceLock::new();
+    STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
 const WHEEL_UP: u8 = 0x0E;
@@ -166,7 +404,55 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+    chords: Vec<ChordBinding>,
+    driver: [Vec<u8>; 3],
+    driver_duck_mode: DuckMode,
+    flight: [Vec<u8>; 10],
     sensitivity: f32,
+}
+
+impl Bindings {
+    fn has_driver_overrides(&self) -> bool {
+        self.driver.iter().any(|k| !k.is_empty())
+    }
+
+    fn has_flight_overrides(&self) -> bool {
+        self.flight.iter().any(|k| !k.is_empty())
+    }
+
+    fn has_explicit_wheel(&self) -> bool {
+        let is_wheel = |vk: &u8| matches!(*vk, WHEEL_UP | WHEEL_DOWN);
+        self.buttons.iter().any(|(vk, _)| is_wheel(vk))
+            || self.axes.iter().any(|ks| ks.iter().any(is_wheel))
+            || self.chords.iter().any(|c| c.keys.iter().any(is_wheel))
+    }
+}
+
+fn parse_chord_target(out: &str) -> Option<(u32, bool, bool)> {
+    let mut buttons = 0u32;
+    let mut lt = false;
+    let mut rt = false;
+    let mut count = 0usize;
+    for part in out.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if part.eq_ignore_ascii_case("LT") {
+            lt = true;
+        } else if part.eq_ignore_ascii_case("RT") {
+            rt = true;
+        } else if let Some((_, bit)) = BUTTONS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(part))
+        {
+            buttons |= *bit;
+        } else {
+            return None;
+        }
+        count += 1;
+    }
+    (count >= 2).then_some((buttons, lt, rt))
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -193,6 +479,7 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "CAPSLOCK" | "CAPS" => 0x14,
         "ESC" => 27,
         "SPACE" => 32,
         "LEFT" => 37,
@@ -207,6 +494,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
+        chords: Vec::new(),
+        driver: Default::default(),
+        driver_duck_mode: DuckMode::Toggle,
+        flight: Default::default(),
         sensitivity: 0.045,
     };
     for (i, line) in file.lines().enumerate() {
@@ -226,6 +517,14 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok_or_else(err)?;
             continue;
         }
+        if out.eq_ignore_ascii_case("DriverDuckMode") {
+            b.driver_duck_mode = match input.trim().to_ascii_lowercase().as_str() {
+                "toggle" => DuckMode::Toggle,
+                "hold" => DuckMode::Hold,
+                _ => return Err(err()),
+            };
+            continue;
+        }
         let keys = input
             .split(',')
             .map(|k| key(k).ok_or_else(err))
@@ -235,12 +534,32 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
-        } else {
-            let index = AXES
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(out))
-                .ok_or_else(err)?;
+        } else if let Some(index) = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)) {
             b.axes[index].extend(keys);
+        } else if let Some(index) = DRIVER_KEYS.iter().position(|s| s.eq_ignore_ascii_case(out)) {
+            b.driver[index].extend(keys);
+        } else if let Some(index) = FLIGHT_KEYS.iter().position(|s| s.eq_ignore_ascii_case(out)) {
+            b.flight[index].extend(keys);
+        } else if out.contains('+') {
+            let (buttons, lt, rt) = parse_chord_target(out).ok_or_else(err)?;
+            let aim_lead_ms = if lt && buttons != 0 { 220 } else { 0 };
+            let action_min_ms = if lt && (buttons & RIGHT_SHOULDER) != 0 {
+                650
+            } else if lt && buttons != 0 {
+                150
+            } else {
+                0
+            };
+            b.chords.push(ChordBinding {
+                keys,
+                buttons,
+                lt,
+                rt,
+                aim_lead_ms,
+                action_min_ms,
+            });
+        } else {
+            return Err(err());
         }
     }
     Ok(b)
@@ -544,6 +863,210 @@ fn look(keys: f32, mouse: f32) -> f32 {
     if keys != 0.0 { keys } else { mouse }
 }
 
+/// Whether `bindings.ini` defines any custom `Flight*` aircraft-pilot overrides.
+pub(super) fn has_flight_overrides() -> bool {
+    config().is_some_and(|b| b.has_flight_overrides())
+}
+
+/// Whether `Mouse1` is bound to `FlightFire` when custom `Flight*` overrides are active.
+pub(super) fn aircraft_lmb_fires() -> bool {
+    config().is_some_and(|b| b.flight[8].contains(&1))
+}
+
+fn apply_native_extensions_from(
+    b: &Bindings,
+    pad: &mut PadState,
+    keys: &[super::KeyState],
+    seat: super::VehicleSeat,
+    allow_mouse_buttons: bool,
+    allow_chords: bool,
+    wheel_key: Option<u8>,
+    now_ms: u64,
+    ext: &mut ExtensionState,
+    mouse_down: impl Fn(u8) -> bool,
+) {
+    let held_key = |vk: u8, skip_primary_mouse: bool| -> bool {
+        match vk {
+            WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
+            1 | 2 | 4 => !skip_primary_mouse && allow_mouse_buttons && mouse_down(vk),
+            5 | 6 => allow_mouse_buttons && mouse_down(vk),
+            _ => keys
+                .iter()
+                .any(|k| super::pad_key(k) == vk || super::same_key(vk, k.virtual_key)),
+        }
+    };
+
+    // Opt-in dedicated AircraftPilot layout when `Flight*` keys are configured in `bindings.ini`.
+    if seat == super::VehicleSeat::AircraftPilot && b.has_flight_overrides() {
+        ext.clear();
+        let flight_held = |index: usize, skip_lmb: bool| -> bool {
+            b.flight[index]
+                .iter()
+                .any(|&vk| held_key(vk, skip_lmb && vk == 1))
+        };
+        let pitch_down = if flight_held(0, false) { 1.0 } else { 0.0 };
+        let pitch_up = if flight_held(1, false) { 1.0 } else { 0.0 };
+        let yaw_left = flight_held(2, false);
+        let yaw_right = flight_held(3, false);
+        let roll_left = if flight_held(4, false) { 1.0 } else { 0.0 };
+        let roll_right = if flight_held(5, false) { 1.0 } else { 0.0 };
+        let throttle_up = if flight_held(6, false) { 1.0 } else { 0.0 };
+        let throttle_down = if flight_held(7, false) { 1.0 } else { 0.0 };
+        let fire = flight_held(8, true);
+        let gear = flight_held(9, false);
+
+        let keep_mask = Y | LEFT_SHOULDER | MENU | VIEW | UP | DOWN | LEFT | RIGHT | RIGHT_STICK;
+        let mut buttons = pad.buttons & keep_mask;
+        // Keep Enter (A) / Backspace (B) for in-flight phone prompts.
+        if keys.iter().any(|k| super::same_key(13, k.virtual_key)) {
+            buttons |= A;
+        }
+        if keys.iter().any(|k| super::same_key(8, k.virtual_key)) {
+            buttons |= B;
+        }
+        if yaw_left {
+            buttons |= X;
+        }
+        if yaw_right {
+            buttons |= B;
+        }
+        if fire {
+            buttons |= RIGHT_SHOULDER;
+        }
+        if gear {
+            buttons |= LEFT_STICK;
+        }
+
+        pad.buttons = buttons;
+        pad.left_trigger = throttle_down;
+        pad.right_trigger = throttle_up;
+        pad.left_x = roll_right - roll_left;
+        pad.left_y = pitch_down - pitch_up;
+        return;
+    }
+
+    // Opt-in dedicated driver-seat overrides (`DriverHorn`, `DriverHeadlights`, `DriverDuck`).
+    let in_driver = seat == super::VehicleSeat::Driver;
+    if b.has_driver_overrides() {
+        let headlights_keys = &b.driver[1];
+        let duck_keys = &b.driver[2];
+        if in_driver && allow_chords && (!headlights_keys.is_empty() || !duck_keys.is_empty()) {
+            // Suppress raw `B` if it came only from a key now owned by DriverHeadlights/DriverDuck.
+            let other_b_down = b.buttons.iter().any(|&(vk, bit)| {
+                bit == B
+                    && !headlights_keys.contains(&vk)
+                    && !duck_keys.contains(&vk)
+                    && held_key(vk, false)
+            });
+            if !other_b_down {
+                pad.buttons &= !B;
+            }
+        }
+        let horn_down = b.driver[0].iter().any(|&vk| held_key(vk, false));
+        let headlights_down = headlights_keys.iter().any(|&vk| held_key(vk, false));
+        let duck_down = duck_keys.iter().any(|&vk| held_key(vk, false));
+        let exit_down = (pad.buttons & Y) != 0;
+        pad.buttons |= ext.driver.step(
+            now_ms,
+            in_driver && allow_chords,
+            horn_down,
+            headlights_down,
+            duck_down,
+            b.driver_duck_mode,
+            exit_down,
+        );
+    } else {
+        ext.driver.clear();
+    }
+
+    // Opt-in multi-input chords (`LS+RS = CapsLock`, `LT+DpadLeft = E`, etc.).
+    let already_aiming =
+        !in_driver && (pad.left_trigger > 0.5 || (allow_mouse_buttons && mouse_down(2)));
+    if !b.chords.is_empty() {
+        let (chord_buttons, chord_lt, chord_rt) = ext.step_chords(
+            &b.chords,
+            now_ms,
+            seat,
+            allow_chords,
+            already_aiming,
+            |vk| held_key(vk, false),
+        );
+        pad.buttons |= chord_buttons;
+        pad.left_trigger = pad.left_trigger.max(chord_lt);
+        pad.right_trigger = pad.right_trigger.max(chord_rt);
+    }
+
+    // Aiming scope zoom on mouse wheel when WheelUp/WheelDown aren't explicitly bound elsewhere.
+    if allow_mouse_buttons
+        && already_aiming
+        && !b.has_explicit_wheel()
+        && let Some(wk) = wheel_key
+    {
+        if wk == WHEEL_UP {
+            pad.buttons |= UP;
+        } else if wk == WHEEL_DOWN {
+            pad.buttons |= DOWN;
+        }
+    }
+}
+
+/// Applies optional `bindings.ini` extensions (chords, `Driver*` overrides, `Flight*` overrides,
+/// and aiming mouse-wheel zoom) onto the native-mouse stand-in pad. No-op when not configured.
+pub(super) fn apply_native_extensions(
+    pad: &mut PadState,
+    keys: &[super::KeyState],
+    seat: super::VehicleSeat,
+) {
+    let Some(b) = config() else {
+        return;
+    };
+    if darner_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+        *wheel() = Wheel::default();
+        extension_state().clear();
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now = Instant::now();
+    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
+
+    let hwnd = unsafe { wm::GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+    if hwnd.is_null() || pid != std::process::id() {
+        *wheel() = Wheel::default();
+        extension_state().clear();
+        return;
+    }
+
+    let in_menu = crate::mousehook::is_menu_or_paused();
+    let map_active = crate::mousehook::is_map_active();
+    let wheel_active = crate::mousehook::is_radial_wheel_active();
+    let dragging = crate::modules::lifecycle::mouse_dragging();
+    let allow_mouse_buttons = !in_menu && !map_active && !dragging;
+    let allow_chords = allow_mouse_buttons && !wheel_active;
+
+    let wheel_key = if allow_mouse_buttons && !wheel_active {
+        wheel().poll(ms)
+    } else {
+        *wheel() = Wheel::default();
+        None
+    };
+    let mouse_down = |vk: u8| unsafe { GetAsyncKeyState(vk.into()) < 0 } || latched(vk);
+    let mut ext = extension_state();
+    apply_native_extensions_from(
+        &b,
+        pad,
+        keys,
+        seat,
+        allow_mouse_buttons,
+        allow_chords,
+        wheel_key,
+        ms,
+        &mut ext,
+        mouse_down,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +1176,243 @@ DpadDown = wheeldown",
         let mut w = Wheel::default();
         w.scroll(120 * 100);
         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+    }
+
+    #[test]
+    fn chords_and_capslock_and_aim_wheel_zoom_work() {
+        use crate::mousehook::VehicleSeat;
+        let mk_key = |virtual_key: u8, scan_code: u32| super::super::KeyState {
+            virtual_key,
+            scan_code,
+            code_point: 0,
+            dead_key: false,
+        };
+        let b = parse(
+            "LS+RS = CapsLock
+LT+DpadLeft = E
+RT = Mouse1
+LT = Mouse2",
+        )
+        .unwrap();
+        assert_eq!(b.chords.len(), 2);
+        let mut ext = ExtensionState::default();
+        let caps = [mk_key(0x14, 0x3A)];
+        let mut pad = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut pad,
+            &caps,
+            VehicleSeat::None,
+            true,
+            true,
+            None,
+            1000,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(pad.buttons, LEFT_STICK | RIGHT_STICK);
+
+        // LT+DpadLeft while not aiming leads with LT for 220 ms before asserting DpadLeft.
+        let e_key = [mk_key(b'E', 0x12)];
+        let mut pad_lead = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut pad_lead,
+            &e_key,
+            VehicleSeat::None,
+            true,
+            true,
+            None,
+            2000,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(pad_lead.left_trigger, 1.0);
+        assert_eq!(pad_lead.buttons & LEFT, 0);
+
+        let mut pad_fire = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut pad_fire,
+            &e_key,
+            VehicleSeat::None,
+            true,
+            true,
+            None,
+            2240,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(pad_fire.left_trigger, 1.0);
+        assert_ne!(pad_fire.buttons & LEFT, 0);
+
+        // Aiming wheel zoom fires DpadUp / DpadDown when RMB is held and wheel isn't bound.
+        let mut pad_zoom = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut pad_zoom,
+            &[],
+            VehicleSeat::None,
+            true,
+            true,
+            Some(WHEEL_UP),
+            3000,
+            &mut ext,
+            |vk| vk == 2,
+        );
+        assert_ne!(pad_zoom.buttons & UP, 0);
+    }
+
+    #[test]
+    fn opt_in_driver_overrides_separate_headlights_and_duck() {
+        use crate::mousehook::VehicleSeat;
+        let mk_key = |virtual_key: u8, scan_code: u32| super::super::KeyState {
+            virtual_key,
+            scan_code,
+            code_point: 0,
+            dead_key: false,
+        };
+        let b = parse(
+            "B = C
+DriverHorn = H
+DriverHeadlights = Ctrl
+DriverDuck = C
+DriverDuckMode = toggle",
+        )
+        .unwrap();
+        let mut ext = ExtensionState::default();
+        let ctrl = [mk_key(0xA2, 0x1D)];
+        // Headlights tap pulses B for 80 ms then clears cleanly.
+        let mut p1 = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut p1,
+            &ctrl,
+            VehicleSeat::Driver,
+            true,
+            true,
+            None,
+            1000,
+            &mut ext,
+            |_| false,
+        );
+        assert_ne!(p1.buttons & B, 0);
+        let mut p2 = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut p2,
+            &ctrl,
+            VehicleSeat::Driver,
+            true,
+            true,
+            None,
+            1090,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(p2.buttons & B, 0);
+
+        // DriverDuck toggle latches B until tapped again after 420 ms floor.
+        let c_key = [mk_key(b'C', 0x2E)];
+        let mut d1 = PadState { buttons: B, ..Default::default() };
+        apply_native_extensions_from(
+            &b,
+            &mut d1,
+            &c_key,
+            VehicleSeat::Driver,
+            true,
+            true,
+            None,
+            2000,
+            &mut ext,
+            |_| false,
+        );
+        assert_ne!(d1.buttons & B, 0);
+        let mut d2 = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut d2,
+            &[],
+            VehicleSeat::Driver,
+            true,
+            true,
+            None,
+            2200,
+            &mut ext,
+            |_| false,
+        );
+        assert_ne!(d2.buttons & B, 0);
+        // Second tap releases once 420 ms has passed.
+        let mut d3 = PadState::default();
+        apply_native_extensions_from(
+            &b,
+            &mut d3,
+            &c_key,
+            VehicleSeat::Driver,
+            true,
+            true,
+            None,
+            2500,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(d3.buttons & B, 0);
+    }
+
+    #[test]
+    fn opt_in_flight_overrides_only_activate_when_configured() {
+        use crate::mousehook::VehicleSeat;
+        let mk_key = |virtual_key: u8, scan_code: u32| super::super::KeyState {
+            virtual_key,
+            scan_code,
+            code_point: 0,
+            dead_key: false,
+        };
+        let stock = parse("MoveUp = W\nMoveDown = S").unwrap();
+        assert!(!stock.has_flight_overrides());
+
+        let custom = parse(
+            "FlightPitchDown = W
+FlightPitchUp = S
+FlightYawLeft = A
+FlightYawRight = D
+FlightRollLeft = Q
+FlightRollRight = E
+FlightThrottleUp = Shift
+FlightThrottleDown = Ctrl
+FlightFire = Mouse1, Space
+FlightGear = G",
+        )
+        .unwrap();
+        assert!(custom.has_flight_overrides());
+        assert!(custom.flight[8].contains(&1));
+
+        let mut ext = ExtensionState::default();
+        let keys = [
+            mk_key(b'W', 0x11),
+            mk_key(b'A', 0x1E),
+            mk_key(b'E', 0x12),
+            mk_key(0xA0, 0x2A),
+            mk_key(0x20, 0x39),
+            mk_key(b'G', 0x22),
+        ];
+        let mut pad = PadState::default();
+        apply_native_extensions_from(
+            &custom,
+            &mut pad,
+            &keys,
+            VehicleSeat::AircraftPilot,
+            true,
+            true,
+            None,
+            1000,
+            &mut ext,
+            |_| false,
+        );
+        assert_eq!(pad.left_y, 1.0);
+        assert_eq!(pad.left_x, 1.0);
+        assert_eq!(pad.right_trigger, 1.0);
+        assert_eq!(pad.left_trigger, 0.0);
+        assert_eq!(pad.buttons, X | RIGHT_SHOULDER | LEFT_STICK);
     }
 }

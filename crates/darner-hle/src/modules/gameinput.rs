@@ -568,7 +568,13 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let bound = mnk::bound_buttons();
     #[cfg(not(windows))]
     let bound: Option<Vec<(u8, u32)>> = None;
-    stand_in_pad(keys, seat, bound.as_deref())
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut pad = stand_in_pad(keys, seat, bound.as_deref());
+    #[cfg(windows)]
+    if native_mouse_enabled() {
+        mnk::apply_native_extensions(&mut pad, keys, seat);
+    }
+    pad
 }
 
 /// The keys' stand-in pad. With mouse and keyboard on, `bindings.ini`'s buttons (`bound`)
@@ -4091,11 +4097,34 @@ mod host {
                     let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                     let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
                     let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
-                    let (mut buttons, left_trigger, right_trigger) =
-                        super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                    let (mut buttons, left_trigger, right_trigger) = if seat
+                        == crate::mousehook::VehicleSeat::AircraftPilot
+                        && super::mnk::has_flight_overrides()
+                    {
+                        let mmb_btn = if mmb { super::RIGHT_STICK } else { 0 };
+                        if wheel_active {
+                            (mmb_btn, 0.0, 0.0)
+                        } else {
+                            let mut b = mmb_btn;
+                            if rmb {
+                                b |= super::LEFT_SHOULDER;
+                            }
+                            if lmb && super::mnk::aircraft_lmb_fires() {
+                                b |= super::RIGHT_SHOULDER;
+                            }
+                            (b, 0.0, 0.0)
+                        }
+                    } else {
+                        super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb)
+                    };
                     // `DARNER_WHEEL_HOLD=1` (off by default): right mouse held across the
                     // radial wheel opening in the driver seat keeps the left shoulder pressed.
-                    if super::wheel_hold() && seat == crate::mousehook::VehicleSeat::Driver {
+                    // Also keep LB latched for aircraft when custom Flight* overrides map RMB -> LB.
+                    let latch_seat = (super::wheel_hold()
+                        && seat == crate::mousehook::VehicleSeat::Driver)
+                        || (seat == crate::mousehook::VehicleSeat::AircraftPilot
+                            && super::mnk::has_flight_overrides());
+                    if latch_seat {
                         let mut latch = super::WHEEL_HOLD_LATCH.load(Ordering::Relaxed);
                         if super::wheel_hold_step(&mut latch, rmb, wheel_active) {
                             buttons |= super::LEFT_SHOULDER;
