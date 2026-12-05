@@ -148,6 +148,14 @@ pub(crate) struct Shadow {
     /// ([`wc_no_back`]): its card side may hold bytes that neither title
     /// memory nor the CPU's side has ([`Shadow::leaves`], [`keep_left`]).
     left: std::sync::atomic::AtomicBool,
+    /// Whether shaders may write it where nobody declared: `crate::picked`
+    /// found it written through views picked from the heap
+    /// ([`Shadow::written_unseen`]), or a root UAV that writes it was
+    /// declared shorter than the buffer reaches ([`Shadow::root_uav_declared`]).
+    /// Its card side may then hold bytes that neither title memory nor the
+    /// CPU's side has, so [`take_blocks`] leaves it alone, as it does a copy
+    /// with `left`. Never cleared.
+    unseen: std::sync::atomic::AtomicBool,
     /// Of a copy with `left`: per page of title memory (its number), the
     /// ranges refreshes took since the title last wrote the page
     /// ([`Cover`], [`keep_left`]). Taken under `copy_lock`.
@@ -5576,6 +5584,29 @@ fn land_echo() -> bool {
 /// pages a landing wrote, and only the 4 KiB that changed go up (on by
 /// default; `DARNER_TAKE_BLOCKS=0`: the page goes up whole).
 ///
+/// What it rests on: outside the ranges shaders were declared to write, the
+/// CPU's side holds what the card's side holds, so a block whose title bytes
+/// equal the CPU side's has nothing to send. That is not so for a buffer a
+/// shader writes where nobody declared. There the card holds the shader's
+/// bytes and the CPU's side the title's older ones. When the title writes
+/// those older bytes again, the block compares alike and is not sent, and
+/// the card keeps the shader's bytes. With the page sent whole, the title's
+/// bytes went over them.
+///
+/// What is covered: a copy whose shader writes stay on the card (`left`),
+/// a copy `crate::picked` found written through views picked from the heap,
+/// and a copy a writing root UAV reaches past its `DARNER_ROOT_UAV_MB` cut
+/// (both `unseen`). Their pages go up whole, as without this switch.
+///
+/// What is still open:
+/// - With `DARNER_PICKED_WRITES` unset (the default), nothing is found, so
+///   every buffer shaders write through views picked from the heap stays
+///   exposed.
+/// - With it set, a buffer is exposed until picked's turn to look at it
+///   comes and finds it written.
+/// - A buffer picked looked at and found clean, that a shader starts
+///   writing through a picked view later, is exposed until picked finds it.
+///
 /// Ported from ProjectLeonida/mandy (`6d0ba44f0`, `d920d850d`, GPL-3.0).
 fn take_blocks() -> bool {
     crate::toggled!("DARNER_TAKE_BLOCKS")
@@ -7326,6 +7357,93 @@ mod landing_tests {
         drop(room);
     }
 
+    /// Whether [`Shadow::take`] goes the way [`super::take_blocks`] is read
+    /// on: not with a switch that takes another path first.
+    fn by_take() -> bool {
+        !super::send_changed() && !crate::host::upcheck::on()
+    }
+
+    /// Through [`Shadow::take`], of a copy nothing marked: only the 4 KiB the
+    /// title changed go up with [`super::take_blocks`], the whole range
+    /// without it.
+    #[test]
+    fn an_unmarked_copy_takes_only_the_blocks_that_changed() {
+        if !by_take() {
+            return;
+        }
+        let room = vec![7u8; 3 * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; 2 * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 5) as *mut u8).write_volatile(9) };
+        copy.take(title, title + 2 * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        if super::take_blocks() {
+            assert_eq!(dirty, [(KERNEL_PAGE, 2 * KERNEL_PAGE)], "only the block that changed");
+        } else {
+            assert_eq!(super::joined(dirty), [(0, 2 * KERNEL_PAGE)], "without the switch, all of it");
+        }
+        assert_eq!(side[KERNEL_PAGE + 5], 9);
+        drop(room);
+    }
+
+    /// Through [`Shadow::take`]: once `crate::picked` found a copy written
+    /// through views picked from the heap, a page the title wrote back with
+    /// the bytes the CPU's side holds goes up whole whatever the switch, so
+    /// the title's bytes go over what a shader left on the card.
+    #[test]
+    fn a_copy_found_written_unseen_goes_up_whole() {
+        if !by_take() {
+            return;
+        }
+        let room = vec![7u8; 2 * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), KERNEL_PAGE as u64, true);
+        let whole = [(0, KERNEL_PAGE)];
+        copy.take(title, title + KERNEL_PAGE, true);
+        if super::take_blocks() {
+            assert_eq!(copy.take_dirty(), [], "alike: nothing goes up");
+        } else {
+            assert_eq!(copy.take_dirty(), whole, "without the switch, the page");
+        }
+        // (What the card's compare reports where it only looked.)
+        crate::picked::found(&copy, 0);
+        copy.take(title, title + KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), whole, "found: the page, whatever the switch");
+        drop(room);
+    }
+
+    /// A root UAV cut to its limit marks its copy only if it writes, and a
+    /// copy so marked goes up whole through [`Shadow::take`].
+    #[test]
+    fn a_copy_past_a_cut_writing_root_uav_goes_up_whole() {
+        use std::sync::atomic::Ordering;
+        let room = vec![7u8; 3 * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; 2 * KERNEL_PAGE];
+        let len = side.len() as u64;
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), len, true);
+        let at = title as u64;
+        let unseen = || copy.unseen.load(Ordering::Relaxed);
+        assert_eq!(copy.root_uav_declared(at, u64::MAX, true), len, "no limit: all that is left");
+        assert_eq!(copy.root_uav_declared(at, len, true), len, "a limit it fits in");
+        assert_eq!(copy.root_uav_declared(at + KERNEL_PAGE as u64, KERNEL_PAGE as u64, true), KERNEL_PAGE as u64, "the rest fits");
+        assert!(!unseen(), "nothing cut: nothing marked");
+        assert_eq!(copy.root_uav_declared(at, KERNEL_PAGE as u64, false), KERNEL_PAGE as u64, "cut, but read only");
+        assert!(!unseen(), "read only: nothing past the cut is written");
+        assert_eq!(copy.root_uav_declared(at, KERNEL_PAGE as u64, true), KERNEL_PAGE as u64, "cut");
+        assert!(unseen(), "a writing one cut: stores past it are not declared");
+        if by_take() {
+            copy.take(title, title + 2 * KERNEL_PAGE, true);
+            let dirty = super::joined(copy.take_dirty());
+            assert_eq!(dirty, [(0, 2 * KERNEL_PAGE)], "marked: all of it, whatever the switch");
+        }
+        drop(room);
+    }
+
     #[test]
     fn take_batches_dirty_runs_for_whole_and_diff_paths() {
         use super::PAGE;
@@ -8081,6 +8199,26 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// `crate::picked` found shaders writing this copy through views nobody
+    /// declared: from here on [`take_blocks`] leaves it alone (`unseen`).
+    pub(crate) fn written_unseen(&self) {
+        self.unseen.store(true, Ordering::Relaxed);
+    }
+
+    /// How much of the copy a root UAV at `address` covers: all that is left
+    /// of the buffer, cut to `limit` (`DARNER_ROOT_UAV_MB`). A root UAV that
+    /// `writes` and is cut so may store past what is declared, where nothing
+    /// brings the stores back, so the copy is marked `unseen` and
+    /// [`take_blocks`] leaves it alone from here on. Without a limit nothing
+    /// is cut and nothing is marked.
+    pub(crate) fn root_uav_declared(&self, address: u64, limit: u64, writes: bool) -> u64 {
+        let left = self.left(address);
+        if writes && left > limit {
+            self.unseen.store(true, Ordering::Relaxed);
+        }
+        left.min(limit)
+    }
+
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
@@ -8313,6 +8451,7 @@ impl Shadow {
             asks: AtomicU64::new(0),
             written: Default::default(),
             left: Default::default(),
+            unseen: Default::default(),
             cover: Mutex::default(),
             left_ranges: Mutex::default(),
             id: {
@@ -10227,9 +10366,11 @@ impl Shadow {
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && !crate::host::upcheck::on() {
-                // Copies with `left` may hold GPU-only shader writes absent from both title
-                // memory and the CPU side, so a title rewrite to the prior value must go up whole.
-                let blocks = take_blocks() && !self.left.load(Ordering::Relaxed);
+                // Copies with `left`, and copies shaders may write where nobody
+                // declared (`unseen`), may hold GPU-only shader writes absent from both
+                // title memory and the CPU side, so a title rewrite to the prior value
+                // must go up whole.
+                let blocks = take_blocks() && !self.left.load(Ordering::Relaxed) && !self.unseen.load(Ordering::Relaxed);
                 if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
                     return self.take_landed(from, to, blocks);
                 }

@@ -3481,7 +3481,9 @@ impl State {
         };
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a).min(limit);
+            // (Cut to `limit`, a writing one leaves its copy to whole-page
+            // refreshes: `DARNER_TAKE_BLOCKS`.)
+            let len = s.root_uav_declared(a, limit, writes);
             s.refresh_wide(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);

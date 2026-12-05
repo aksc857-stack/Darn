@@ -300,6 +300,9 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
 pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
+        // (Its card side may hold bytes no other side has: `DARNER_TAKE_BLOCKS`
+        // sends its pages whole from here on.)
+        copy.written_unseen();
         let (start, len) = copy.span();
         tracing::info!(
             "a buffer is written through views picked from the heap: {start:#x}+{len:#x} (first seen at +{at:#x}; DARNER_PICKED_WRITES=1): \
