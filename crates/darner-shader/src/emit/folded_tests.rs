@@ -1169,3 +1169,108 @@ fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
         }
     }
 }
+
+/// The program of `CS_ClusterLightsWorldSpace`'s walk: the ballot of the lanes below s0, its two
+/// dwords carried around a loop that takes the set bits one at a time (`s_ff1`, then clears the
+/// bit), every lane adding the number of each. `inside` runs it where only the lanes below s1
+/// stay (a `v_cmpx` into EXEC and `s_cbranch_execz` over the rest), as the game's program does.
+fn ballot_walk(inside: bool) -> NativeProgram {
+    let mut c = Code::default();
+    c.a.sop1("s_mov_b64", 22, sgpr(EXEC));
+    c.a.vop1("v_mov_b32", 2, int(0));
+    if inside {
+        c.vopc("v_cmpx_gt_u32", sgpr(1), 0); // lanes t < s1 stay
+        c.branch("s_cbranch_execz", "end");
+    }
+    c.a.vop3("v_cmp_gt_u32", 12, 0, &[sgpr(0), vgpr(0)]); // s[12:13] = s0 > t
+    c.a.sop1("s_mov_b32", 14, sgpr(12));
+    c.a.sop1("s_mov_b32", 20, int(0));
+    c.label("outer");
+    c.a.sopc("s_cmp_lg_u32", sgpr(14), int(0));
+    c.branch("s_cbranch_scc0", "next");
+    c.label("inner");
+    c.a.sop1("s_ff1_i32_b32", 15, sgpr(14));
+    c.a.sop2("s_lshl_b32", 16, int(1), sgpr(15));
+    c.a.sop2("s_lshl_b32", 17, sgpr(20), int(5));
+    c.a.sop2("s_add_i32", 17, sgpr(17), sgpr(15));
+    c.vop2("v_add_nc_u32", 2, sgpr(17), 2);
+    c.a.sop2("s_xor_b32", 14, sgpr(16), sgpr(14));
+    c.a.sopc("s_cmp_eq_u32", sgpr(14), int(0));
+    c.branch("s_cbranch_scc0", "inner");
+    c.label("next");
+    c.a.sop2("s_add_i32", 20, sgpr(20), int(1));
+    c.a.sopc("s_cmp_lg_u32", sgpr(20), int(2));
+    c.a.sop2("s_cselect_b32", 14, sgpr(13), int(0));
+    c.a.sopc("s_cmp_lg_u32", sgpr(20), int(2));
+    c.branch("s_cbranch_scc1", "outer");
+    c.label("end");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(22));
+    c.vop2("v_lshlrev_b32", 5, int(2), 0);
+    c.store(2, 5, 0);
+    native(&c.words(), 64, 0)
+}
+
+/// A ballot's two dwords walked bit by bit around a loop (`s_ff1`, the mask carried in
+/// scalar registers) read as data: the folded form takes every lane-mask branch wave-wide
+/// where the first structuring left the mask read as data refused, so each lane adds up the
+/// numbers of every lane below the constant, the lanes that are not among them too.
+#[test]
+fn a_ballot_walked_bit_by_bit_reaches_every_lane() {
+    for inside in [false, true] {
+        let shader = folded_as_translated(&ballot_walk(inside));
+        let constants = [(0u32, 64u32), (1, 64), (20, 64), (32, 64), (33, 64), (50, 64), (64, 64), (50, 20), (64, 33), (33, 32)];
+        for (s0, s1) in constants {
+            let Some(out) = run(&shader, &[s0, s1], 64) else { return };
+            let stay = if inside { s1 } else { 64 };
+            let sum: u32 = (0..s0.min(stay)).sum();
+            check(&out, 64, 1, |t, _| if (t as u32) < stay { sum } else { 0 }, &["sum of the walked lanes"]);
+        }
+    }
+}
+
+/// `CS_RTConstantCostShadowsTileClassificationNormalCones`: the lanes of an outer set, one of
+/// them running a section alone (EXEC at the first lane by `v_cmpx`), then the lane rank
+/// `v_mbcnt` of the EXEC restored after it.
+#[test]
+fn a_lane_rank_after_a_first_lane_section_counts_the_lanes_restored() {
+    let mut c = Code::default();
+    c.a.vop1("v_mov_b32", 3, int(0));
+    c.vop2("v_and_b32", 1, int(3), 0);
+    c.vopc("v_cmp_ne_u32", int(1), 1); // t & 3 != 1
+    c.a.vop3("v_cmp_gt_u32", 14, 0, &[sgpr(0), vgpr(0)]); // s[14:15] = s0 > t
+    c.a.sop2("s_and_b64", VCC, sgpr(VCC), sgpr(14));
+    c.a.sop1("s_and_saveexec_b64", 16, sgpr(VCC));
+    c.branch("s_cbranch_execz", "end");
+    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
+    c.a.sop1("s_ff1_i32_b64", 20, sgpr(EXEC));
+    c.a.vop3("v_mbcnt_lo_u32_b32", 1, 0, &[int(-1), int(0)]);
+    c.a.vop3("v_mbcnt_hi_u32_b32", 1, 0, &[int(-1), vgpr(1)]);
+    c.vopc("v_cmpx_eq_u32", sgpr(20), 1); // the first lane alone
+    c.branch("s_cbranch_execz", "skip");
+    c.a.vop1("v_mov_b32", 3, int(7));
+    c.label("skip");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
+    c.a.vop3("v_mbcnt_lo_u32_b32", 1, 0, &[sgpr(EXEC), int(0)]);
+    c.a.vop3("v_mbcnt_hi_u32_b32", 1, 0, &[sgpr(EXEC + 1), vgpr(1)]);
+    c.vop2("v_lshlrev_b32", 5, int(3), 0);
+    c.store(1, 5, 0);
+    c.store(3, 5, 4);
+    c.label("end");
+    c.a.sop2("s_or_b64", EXEC, sgpr(EXEC), sgpr(16));
+    let shader = folded_as_translated(&native(&c.words(), 64, 0));
+    for s0 in [0u32, 1, 2, 5, 20, 32, 33, 50, 64] {
+        let Some(out) = run(&shader, &[s0], 64 * 2) else { return };
+        let outer: u64 = (0..64).filter(|&t| t < s0 && t & 3 != 1).fold(0, |m, t| m | 1 << t);
+        check(
+            &out,
+            64,
+            2,
+            |t, j| match j {
+                _ if outer >> t & 1 == 0 => 0,
+                0 => (outer & ((1u64 << t) - 1)).count_ones(),
+                _ => if t == outer.trailing_zeros() as usize { 7 } else { 0 },
+            },
+            &["lane rank among the outer lanes", "the first lane's mark"],
+        );
+    }
+}

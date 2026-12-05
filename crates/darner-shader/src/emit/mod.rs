@@ -1846,7 +1846,58 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &f)?;
     let st = st?;
-    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+    match lower::with_folded(|| emit(c, &f, &p, &st, &io, &res)) {
+        Err(refused @ ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what) => {
+            folded_with_every_lane(c, &f, &p, &st, &io, why, refused)
+        }
+        done => done,
+    }
+}
+
+/// The branches `folded` takes wave-wide once the lowering refused the program for code that
+/// needs every lane: those it had already, and every branch on a lane mask. None where that
+/// adds no branch, or where the program's dispatch is counted in threads (the lanes past the
+/// count stay under `partial_active`, which the lowering ANDs into active masks only).
+fn every_lane_branches(
+    f: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Option<std::collections::HashSet<usize>> {
+    if crate::spill::is_spilled(f) {
+        return None;
+    }
+    let mut all = st.wide.clone();
+    all.extend((0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()));
+    (all.len() > st.wide.len()).then_some(all)
+}
+
+/// `folded`'s program once more, after the lowering refused it for code that needs every
+/// lane (`refused`: a lane mask read as data), with every branch on a lane mask taken
+/// wave-wide. One host wave holds a whole console wave, so every block then has all its
+/// lanes and the ballot of a mask is exact. Where this changes nothing, or the program
+/// cannot take it, `refused` stands.
+fn folded_with_every_lane(
+    c: &Container,
+    f: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    why: bool,
+    refused: ShaderError,
+) -> Result<HostShader, ShaderError> {
+    let Some(all) = every_lane_branches(f, p, st) else {
+        return Err(refused);
+    };
+    if why {
+        eprintln!("WAVE64-FOLD refused for a mask read as data: {} lane-mask branches taken wave-wide", all.len());
+    }
+    let again = structure::structure_wide(p, &all)
+        .and_then(|st| Ok((resource::track(p, &f.layout, f.stage, Some(&st))?, st)));
+    let Ok((res, st)) = again else {
+        return Err(refused);
+    };
+    lower::take_needs();
+    lower::with_folded(|| emit(c, f, p, &st, io, &res))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
