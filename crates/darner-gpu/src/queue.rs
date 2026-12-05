@@ -2053,6 +2053,64 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RetailPlane, color_space), 0x28);
     }
 
+    /// The scene plane goes first. The title's HDR scene is the second plane
+    /// when it passes the SDR interface first, so the pair is swapped then
+    /// and only then: a title that passes the scene first keeps its order.
+    /// Only PQ (12) and scRGB (1) are HDR, a carrier with fewer than two
+    /// planes is read nowhere, and planes past the second are not looked at.
+    #[cfg(windows)]
+    #[test]
+    fn present_planes_are_ordered_scene_then_interface() {
+        let plane = |color_space: u32| RetailPlane {
+            prefix: Plane { token: 0, count: 0, resources: std::ptr::null() },
+            source_rects: std::ptr::null(),
+            destination: std::ptr::null(),
+            color_space,
+            options: [0; 7],
+        };
+        // `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`, `_G2084_NONE_P2020` and
+        // `_G10_NONE_P709`.
+        let order = |first: u32, second: u32| {
+            let planes = [plane(first), plane(second)];
+            plane_order(planes.as_ptr().cast(), 2)
+        };
+        // The title's usual order: the SDR interface first, the HDR scene
+        // second, so the scene is shown under the interface.
+        assert_eq!(order(0, 12), [1, 0], "the PQ scene under the SDR interface");
+        assert_eq!(order(0, 1), [1, 0], "the scRGB scene under the SDR interface");
+        // The title's own order kept when it passes the scene first.
+        assert_eq!(order(12, 0), [0, 1]);
+        assert_eq!(order(1, 0), [0, 1]);
+        // Both HDR, or neither: there is nothing to put under anything.
+        assert_eq!(order(12, 1), [0, 1]);
+        assert_eq!(order(1, 12), [0, 1]);
+        assert_eq!(order(12, 12), [0, 1]);
+        assert_eq!(order(0, 0), [0, 1]);
+        // Any other colour space is not HDR, however odd the word, whether
+        // it is the first plane or the second.
+        for word in [2, 3, 8, 11, 13, 0xffff_ffff] {
+            assert_eq!(order(word, 12), [1, 0], "{word:#x} is not HDR below the PQ scene");
+            assert_eq!(order(12, word), [0, 1], "{word:#x} is not HDR above the PQ scene");
+            assert_eq!(order(word, word), [0, 1], "{word:#x} twice");
+        }
+        // Plans past the second are not looked at, so they cannot change it.
+        let more = [plane(0), plane(12)];
+        assert_eq!(plane_order(more.as_ptr().cast(), 3), [1, 0]);
+        // A carrier with fewer than two planes has no second plane to find.
+        assert_eq!(plane_order(std::ptr::null(), 0), [0, 1]);
+        assert_eq!(plane_order(std::ptr::null(), 1), [0, 1]);
+        let one = [plane(12)];
+        assert_eq!(plane_order(one.as_ptr().cast(), 1), [0, 1], "the single plane is kept");
+        // A caller with no plane array has no colour space to read.
+        assert_eq!(plane_order(std::ptr::null(), 2), [0, 1]);
+        // The log caches the last pair it saw: the answer must follow the
+        // spaces, not the history, and repeating a pair repeats its answer.
+        assert_eq!(order(0, 12), [1, 0]);
+        assert_eq!(order(0, 0), [0, 1]);
+        assert_eq!(order(0, 12), [1, 0]);
+        assert_eq!(order(0, 12), [1, 0], "the cached pair answers as the first time");
+    }
+
     /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
     /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of
     /// jumping through what follows the table. The methods we answer sit
