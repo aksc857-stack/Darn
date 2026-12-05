@@ -1432,6 +1432,21 @@ mod tests {
         lane.look(limit);
     }
 
+    /// How long a test leaves the line to bring something about.
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// Waits for the line to do `what`, which it should, and fails after
+    /// [`SOON`] with what was waited for: `cargo test` has no per-test
+    /// timeout, so a condition that never comes must be a failure, not a
+    /// binary that never returns.
+    fn within(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < SOON, "the line never {what} in {SOON:?}");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
         let lane = Lane::new();
@@ -1592,9 +1607,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
-            std::thread::yield_now();
-        }
+        within("took up the submission a fence stands behind", || lane.lock().running.is_some());
         lane.push(1, [T::Run("second", log.clone())]);
         lane.push(1, [T::Present("present 2", log.clone())]);
         let opener = {
@@ -1617,8 +1630,6 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 5);
         lane.wait_runs(0);
         crate::fence::set(f as This, 5);
-        while log.lock().unwrap().len() < 6 {
-            std::thread::yield_now();
-        }
+        within("ran the wait the CPU met", || log.lock().unwrap().len() >= 6);
     }
 }
