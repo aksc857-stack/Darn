@@ -81,6 +81,15 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// `DARNER_CB_ROWS` (on by default; `"0"` disables): clamp constant-buffer row loads
+/// (`cbufferLoadLegacy`) to the 4,096 rows (64 KiB) a D3D12 CBV can hold and return 0
+/// past row 4095 or on 32-bit address wrap, preventing NVIDIA `LDC` device losses
+/// (ported from Darner PR #292).
+pub(super) fn cb_rows_bounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_CB_ROWS").ok().as_deref() != Some("0"))
+}
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the

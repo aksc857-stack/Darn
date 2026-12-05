@@ -7858,10 +7858,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.cbuffer_dword_at(h, addr, 4 * k as u32);
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -7939,8 +7936,13 @@ impl<'a> Lower<'a> {
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
+                Some(base) if super::shader::cb_rows_bounded() && base.saturating_add(4 * k) >> 4 > 4095 => {
+                    // Past the 64 KiB a constant buffer can have: 0, as `cbuffer_dword_unless` gives.
+                    self.s.m.i32(0)
+                }
                 Some(base) => {
-                    let byte = base + 4 * k;
+                    // (Past `u32::MAX` only with `DARNER_CB_ROWS=0`: the check above gives 0 there otherwise.)
+                    let byte = base.wrapping_add(4 * k);
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
@@ -7959,11 +7961,7 @@ impl<'a> Lower<'a> {
                     };
                     self.s.m.extract(c, row, (byte >> 2) & 3)
                 }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
-                }
+                None => self.cbuffer_dword_at(h, addr, 4 * k),
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
@@ -8319,11 +8317,54 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    /// [`Lower::cbuffer_dword_unless`] at byte `base + delta`: an address past
+    /// `u32::MAX` reads 0 too, not the row it wraps to ([`Lower::no_wrap`]).
+    fn cbuffer_dword_at(&mut self, h: V, base: V, delta: u32) -> V {
+        let fits = self.no_wrap(base, delta);
+        let a = if delta == 0 {
+            base
+        } else {
+            let d = self.s.m.i32(delta);
+            self.s.m.bin(self.cur, Bin::Add, base, d)
+        };
+        self.cbuffer_dword_unless(h, a, fits)
+    }
+
+    /// Whether `addr + delta` stays at or under `u32::MAX`, with
+    /// [`super::shader::cb_rows_bounded`] (`None` when off, or for no `delta`):
+    /// 32-bit address arithmetic wraps, and a wrapped address lands on a low
+    /// row of the view, whose bytes the console does not give there.
+    fn no_wrap(&mut self, addr: V, delta: u32) -> Option<V> {
+        if delta == 0 || !super::shader::cb_rows_bounded() {
+            return None;
+        }
+        let last = self.s.m.i32(u32::MAX - delta);
+        Some(self.s.m.cmp(self.cur, pred::IULE, addr, last))
+    }
+
+    /// The dword at a computed byte address of a constant buffer, reading 0
+    /// where `ri > 4095` or `fits` is false (ported from Darner PR #292).
+    ///
+    /// Past the 4,096 rows (64 KiB) a D3D12 CBV can have, row 0 is passed to
+    /// `cbufferLoadLegacy` and 0 is selected as the result, preventing
+    /// NVIDIA `LDC` device losses on out-of-bounds row indices.
+    fn cbuffer_dword_unless(&mut self, h: V, a: V, fits: Option<V>) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let (ri, inside) = if super::shader::cb_rows_bounded() {
+            let last = self.s.m.i32(4095);
+            let inside = self.s.m.cmp(c, pred::IULE, ri, last);
+            let inside = match fits {
+                Some(fits) => self.s.m.bin(c, Bin::And, inside, fits),
+                None => inside,
+            };
+            let zero = self.s.m.i32(0);
+            let ri = self.s.m.select(c, inside, ri, zero);
+            (ri, Some(inside))
+        } else {
+            (ri, None)
+        };
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -8342,6 +8383,10 @@ impl<'a> Lower<'a> {
             let jc = self.s.m.i32(j);
             let is = self.s.m.cmp(c, pred::EQ, comp, jc);
             x = self.s.m.select(c, is, e, x);
+        }
+        if let Some(inside) = inside {
+            let zero = self.s.m.i32(0);
+            x = self.s.m.select(c, inside, x, zero);
         }
         x
     }
@@ -13093,11 +13138,13 @@ impl<'a> Lower<'a> {
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
+                    Some((_, at)) => {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        self.constants_dword(h, at, a)
+                    }
+                    None => self.cbuffer_dword_at(h, byte, 4 * k),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
