@@ -249,8 +249,9 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   `DARNER_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
 - **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
   sensitivity down/up by 15%.
-- **Native 1:1 mouse aiming & keyboard controls** (`DARNER_NATIVE_MOUSE=1` by
-  default; `=0` falls back to `DARNER_MOUSE_CAPTURE`):
+- **Native 1:1 mouse aiming & keyboard controls** (with **MOUSE AND KEYBOARD**
+  on in F1, `DARNER_MNK=1`; `DARNER_NATIVE_MOUSE=0` falls back to
+  `DARNER_MOUSE_CAPTURE`):
   - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
     ADS/zoom scaling, and automatically release/restore the cursor on the Pause
     menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
@@ -461,21 +462,22 @@ title reads). Steam starts `darner.exe` itself:
    line) then says, per pad slot, which XInput path answered and what the pad
    sent, or that no pad answered it at all.
 
-   **F1's MOUSE AND KEYBOARD (`DARNER_MNK=1`) turns the pad reader off
-   altogether** — the mouse and the keyboard stand in for the pad instead, and
-   then neither the Stadia controller nor Steam Input's virtual pad is read.
-   For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
+   **F1's MOUSE AND KEYBOARD (`DARNER_MNK=1`) no longer turns the pad reader
+   off**: pads are read with it on too. The title is then also given a keyboard
+   and a mouse, so it can show key prompts. For controller prompts from the
+   start, switch MOUSE AND KEYBOARD off in F1 (the console line
    `mouse/keyboard on: ...` at the start says when it is on).
 
-- The whole chain is what Steam started (its PowerShell, the script,
-  `darner.exe`, the title), so Steam counts the game as running and keeps its
-  overlay and Steam Input on it until the game window closes.
-- The F1 menu's saved settings stay where the script keeps them
-  (`darner-settings.txt` in this folder), because this runs the same script.
+- The whole chain is what Steam started (`darner.exe` and what it starts), so
+  Steam counts the game as running and keeps its overlay and Steam Input on it
+  until the game window closes.
+- The F1 menu's saved settings are in
+  `%LOCALAPPDATA%\darner\darner-settings.txt` (in the folder `DARNER_HOME`
+  names, if it is set), as for every start through `darner.exe play`.
 - **Release download instead:** if `darner.exe` sits in your dump's folder, add
   *that* to Steam with no launch options — started with no arguments it plays
-  the title beside it. Its switches are the built-in launcher's own, though,
-  and its F1 menu saves to `%LOCALAPPDATA%\darner\darner-settings.txt`.
+  the title beside it. It is the same built-in launcher, with the same
+  settings file.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
@@ -2283,8 +2285,9 @@ close" after 4-20 minutes.
 - **Scams and game requests removed**: fake "PC port download" guides and
   malware "crash fixes" are removed, and so are posts asking where to get the
   game, with a reply that says why.
-- **Labels from titles**: `[tags]` at the start of a title
-  become labels.
+- **Tags in titles**: `[tags]` at the start of a title say what an issue or
+  pull request is about. This host has no labels yet, so they stay in the
+  title.
 - **Issue forms** for a crash, a graphics problem, performance, a feature
   request and a test report, plus a pull request template and a short
   `CONTRIBUTING.md`.
@@ -2374,8 +2377,11 @@ What is known to be wrong:
   runs, perhaps unevenly.
 - **Frames are only generated while the game's window has the focus**, and
   about a second passes after a change before they come.
-- **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
+- **The first run of a new build stutters when its shaders were not made
+  first**, while the driver compiles pipelines. `darner.exe play` makes them
+  before the first frame on the first start, unless **Play now** skips that;
+  `scripts\build-darner.ps1` only with `-Preload` (foxhound's README, *Warming
+  up*, says how to make them ahead).
 - "SAVE AND RESTART NOW" can leave the old game's process behind without a
   window; it goes when the PC restarts.
 - What foxhound lists as wrong (the heat-haze pass left out, hitches in
@@ -2423,7 +2429,7 @@ folder if you have the Streamline SDK already.
 
 | Option | What |
 |---|---|
-| *(none)* | the fast build (`target\fast`), Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| *(none)* | the fast build (`target\fast`), Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation off (made ready only with `-FrameGenReady`) |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
