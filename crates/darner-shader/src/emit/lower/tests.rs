@@ -1437,6 +1437,9 @@ fn wave32_lds_opt_reduces_barriers_on_wave32_and_is_noop_on_amd_wave64() {
 fn wave32_lds_opt_omits_trailing_barrier_on_acyclic_readlane_exchange() {
     let words = [
         0xD760_000E, 0x0001_0B00, // v_readlane_b32 s14, v0, 5
+        0x7E02_020E,              // v_mov_b32 v1, s14
+        0x36 << 26 | 0x0D << 18,  // ds_write_b32 v0, v1
+        1 << 8,
         S_ENDPGM,
     ];
     let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
@@ -1447,7 +1450,7 @@ fn wave32_lds_opt_omits_trailing_barrier_on_acyclic_readlane_exchange() {
         layout: vec![],
         used: vec![],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 0,
+            rsrc2: 1 << 15,
             threads: [64, 1, 1],
         }),
         code,
@@ -1486,4 +1489,206 @@ fn wave32_lds_opt_omits_trailing_barrier_on_acyclic_readlane_exchange() {
     assert_eq!(w64_off.wave_size, Some(64));
     assert_eq!(w64_on.wave_size, Some(64));
     assert_eq!(w64_off.group_barriers, w64_on.group_barriers);
+}
+
+#[test]
+fn wave32_lds_opt_exchange_halves_two_respects_lds_capacity_thresholds() {
+    use super::Lower;
+
+    // 128 threads = 2 console waves:
+    //   exchange_halves_two needs 4 words/wave = 8 dwords to coalesce;
+    //   each fallback exchange_halves needs 2 words/wave = 4 dwords for private storage.
+    let words = [
+        0xD760_000E, 0x0001_0B00, // v_readlane_b32 s14, v0, 5
+        0x7E02_020E,              // v_mov_b32 v1, s14
+        0x36 << 26 | 0x0D << 18,  // ds_write_b32 v0, v1
+        1 << 8,
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15,
+            threads: [128, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+
+    // (free_dwords, expected_private_dwords, expected_exchange_barriers)
+    for (free, want_private, want_barriers) in [(3, 0, 4), (4, 4, 3), (7, 4, 3), (8, 8, 1)] {
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_opt = super::TEST_WAVE32_LDS_OPT.replace(Some(true));
+        let mut l = Lower::new(&parts, &bad);
+        super::TEST_WAVE32_LDS_OPT.set(prev_opt);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert_eq!(l.s.wave_size, Some(32));
+        assert!(l.exchange.is_some());
+        assert!(l.lds_opt);
+        l.cur = l.s.entry;
+        l.cur_ir = 0;
+        l.s.lds_dwords = super::HOST_LDS_DWORDS - free;
+        // Initialize wave_base once so its entry barrier is excluded from the exchange count.
+        let _ = l.wave_base();
+        let barriers_before = l.group_barriers;
+        let a = l.s.m.i32(0x1111_2222);
+        let b = l.s.m.i32(0x3333_4444);
+        let c = l.cur;
+        l.exchange_halves_two(c, a, b).expect("exchange_halves_two succeeds");
+        assert_eq!(
+            l.private_exchange_dwords, want_private,
+            "free={free}: unexpected private LDS allocation"
+        );
+        assert_eq!(
+            l.group_barriers - barriers_before, want_barriers,
+            "free={free}: unexpected exchange barrier count"
+        );
+        assert!(
+            l.s.lds_dwords + l.private_exchange_dwords <= super::HOST_LDS_DWORDS,
+            "free={free}: exceeded 32 KiB host LDS limit"
+        );
+    }
+}
+
+#[test]
+fn wave32_lds_opt_keeps_trailing_barrier_in_loops_and_synthetic_loops() {
+    use super::Lower;
+
+    // Part A: a guest loop with a live readlane exchange keeps its trailing barrier even when
+    // DARNER_WAVE32_LDS_OPT=1 (block 1 lies on a cycle in `st.exits`).
+    let loop_words = [
+        0xBE80_0384,              // 0: s_mov_b32 s0, 4
+        0xD760_000E, 0x0001_0B00, // 1..2: v_readlane_b32 s14, v0, 5
+        0x7E02_020E,              // 3: v_mov_b32 v1, s14
+        0x36 << 26 | 0x0D << 18,  // 4..5: ds_write_b32 v0, v1
+        1 << 8,
+        0x8080_8100,              // 6: s_sub_u32 s0, s0, 1
+        0xBF07_8000,              // 7: s_cmp_lg_u32 s0, 0
+        0xBF85_FFF8,              // 8: s_cbranch_scc1 -8 (target = word 1)
+        S_ENDPGM,                 // 9: s_endpgm
+    ];
+    let loop_code: Vec<u8> = loop_words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let loop_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15,
+            threads: [64, 1, 1],
+        }),
+        code: loop_code,
+    };
+    let lp = ir::build(&loop_native.code, true, 16).unwrap();
+    let lst = structure::structure(&lp).unwrap();
+    let lres = resource::track(&lp, &loop_native.layout, loop_native.stage, Some(&lst)).unwrap();
+    let lio = io::raise(&lp, &loop_native).unwrap();
+    let run_loop = |opt: bool| {
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_opt = super::TEST_WAVE32_LDS_OPT.replace(Some(opt));
+        let lowered = lower(&Parts {
+            native: &loop_native,
+            p: &lp,
+            st: &lst,
+            io: &lio,
+            res: &lres,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_WAVE32_LDS_OPT.set(prev_opt);
+        super::TEST_HOST_WAVE.set(prev_wave);
+        lowered.expect("looped readlane shader lowers cleanly")
+    };
+    let loop_off = run_loop(false);
+    let loop_on = run_loop(true);
+    assert_eq!(loop_off.wave_size, Some(32));
+    assert_eq!(loop_on.wave_size, Some(32));
+    assert_eq!(
+        loop_on.group_barriers, loop_off.group_barriers,
+        "cyclic readlane exchange must never drop its trailing barrier"
+    );
+
+    // Part B: even on an acyclic IR block, `in_synthetic_loop` (set around translator-added
+    // loops such as `RayQuery` callbacks) forces trailing barriers to be kept.
+    let straight_words = [
+        0xD760_000E, 0x0001_0B00, // v_readlane_b32 s14, v0, 5
+        0x7E02_020E,              // v_mov_b32 v1, s14
+        0x36 << 26 | 0x0D << 18,  // ds_write_b32 v0, v1
+        1 << 8,
+        S_ENDPGM,
+    ];
+    let straight_code: Vec<u8> = straight_words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let straight_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15,
+            threads: [128, 1, 1],
+        }),
+        code: straight_code,
+    };
+    let sp = ir::build(&straight_native.code, true, 16).unwrap();
+    let sst = structure::structure(&sp).unwrap();
+    let sres = resource::track(&sp, &straight_native.layout, straight_native.stage, Some(&sst)).unwrap();
+    let sio = io::raise(&sp, &straight_native).unwrap();
+    let parts = Parts {
+        native: &straight_native,
+        p: &sp,
+        st: &sst,
+        io: &sio,
+        res: &sres,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+    let prev_opt = super::TEST_WAVE32_LDS_OPT.replace(Some(true));
+    let mut l = Lower::new(&parts, &bad);
+    super::TEST_WAVE32_LDS_OPT.set(prev_opt);
+    super::TEST_HOST_WAVE.set(prev_wave);
+    l.cur = l.s.entry;
+    l.cur_ir = 0;
+    l.s.lds_dwords = super::HOST_LDS_DWORDS - 8;
+    l.in_synthetic_loop = true;
+    assert!(!l.exchange_acyclic(l.cur));
+    let _ = l.wave_base();
+    let before = l.group_barriers;
+    let a = l.s.m.i32(1);
+    let b = l.s.m.i32(2);
+    let c = l.cur;
+    l.exchange_halves_two(c, a, b).expect("synthetic-loop exchange_halves_two succeeds");
+    assert_eq!(l.private_exchange_dwords, 8);
+    assert_eq!(
+        l.group_barriers - before, 2,
+        "synthetic loop must retain trailing barrier on coalesced exchange"
+    );
 }

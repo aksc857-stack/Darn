@@ -4266,3 +4266,137 @@ impl Drop for OnTill {
         lower::TEST_LDS_ISOLATED_ADD.set(self.0);
     }
 }
+
+/// `DARNER_WAVE32_LDS_OPT=1` matches default output bit-for-bit across two 64-lane console waves
+/// (128 threads = 4 Wave32 host waves) with distinct per-half values, exercising coalesced private
+/// `exchange_halves_two`, mixed private+shared fallback (`free=7`), and full shared fallback
+/// (`free=3`) inside one shader.
+#[test]
+fn wave32_lds_opt_matches_default_across_two_console_waves_and_lds_fallback() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // 128 threads, guest LDS = 63 * 128 = 8,064 dwords (+4 shared exchange +1 wave_base = 8,069;
+    // 123 free dwords).
+    //   2x v_readlane_b32:         +4 private dwords -> 119 free
+    //   14x v_readfirstlane_b32: +112 private dwords ->   7 free (all coalesced private)
+    //   15th v_readfirstlane_b32:  +4 private dwords ->   3 free (mixed: has=private, mine=shared)
+    //   16th v_readfirstlane_b32:  +0 private dwords ->   3 free (full shared fallback)
+    let mut body = vec![
+        0x3402_0082,              // v_lshlrev_b32 v1, 2, v0 (byte offset 4 * t)
+        0x4A08_00FF, 100,         // v_add_nc_u32 v4, 100, v0 (distinct value 100 + t)
+        0x7E0A_0280,              // v_mov_b32 v5, 0 (accumulator)
+        0xD760_000E, 0x0001_0B04, // v_readlane_b32 s14, v4, 5  (lower half)
+        0x4A0A_0A0E,              // v_add_nc_u32 v5, s14, v5
+        0xD760_000E, 0x0001_4B04, // v_readlane_b32 s14, v4, 37 (upper half)
+        0x4A0A_0A0E,              // v_add_nc_u32 v5, s14, v5
+        0x7D82_0000,              // v_cmp_lt_u32 vcc, s0, v0 (v0 > s0)
+        0xBE8C_246A,              // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    for _ in 0..16 {
+        body.extend_from_slice(&[
+            0x4A08_0881, // v_add_nc_u32 v4, 1, v4
+            0x7E0C_0504, // v_readfirstlane_b32 s6, v4
+            0x4A0A_0A06, // v_add_nc_u32 v5, s6, v5
+        ]);
+    }
+    body.extend_from_slice(&[
+        0xBEFE_040C,              // s_mov_b64 exec, s[12:13]
+        0xE070_1000, 0x8002_0501, // buffer_store_dword v5, v1, s[8:11], 0 offen
+    ]);
+    let mut native = native_of(&body, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 = (63 << 15) | (5 << 1);
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let lower_with_opt = |opt: bool| {
+        let prev = lower::TEST_WAVE32_LDS_OPT.replace(Some(opt));
+        let shader = lowered_on(&native, &p, &HashSet::new(), 32);
+        lower::TEST_WAVE32_LDS_OPT.set(prev);
+        shader.expect("wave32 lower")
+    };
+    let off = lower_with_opt(false);
+    let on = lower_with_opt(true);
+
+    let off_barriers = super::bitcode::census::barrier_modes(&off.dxil).expect("off barriers").len();
+    let on_barriers = super::bitcode::census::barrier_modes(&on.dxil).expect("on barriers").len();
+    // 2 readlanes (-2) + 14 coalesced (-42) + 1 mixed (-1) + 1 shared (-0) = 45 fewer barriers.
+    assert_eq!(
+        on_barriers + 45, off_barriers,
+        "expected 45 fewer barriers with DARNER_WAVE32_LDS_OPT=1 (off={off_barriers}, on={on_barriers})"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut off.dxil.clone()).expect("off DXIL invalid");
+        v.validate(&mut on.dxil.clone()).expect("on DXIL invalid");
+    }
+
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature, output type and size agree.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+            .unwrap();
+    }
+    if !waves.WaveOps.as_bool() || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32) {
+        return;
+    }
+
+    let (root_off, pso_off) = host.compute_pipeline(&off).expect("off pipeline");
+    let (root_on, pso_on) = host.compute_pipeline(&on).expect("on pipeline");
+    for threshold in [0u32, 36, 98] {
+        let mut ud_off = vec![0u32; off.user_data_dwords().max(1) as usize];
+        ud_off[0] = threshold;
+        let out_off = host
+            .dispatch(
+                &root_off,
+                &pso_off,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud_off))],
+                    views: &[View::RawUav(128)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("off dispatch");
+        let mut ud_on = vec![0u32; on.user_data_dwords().max(1) as usize];
+        ud_on[0] = threshold;
+        let out_on = host
+            .dispatch(
+                &root_on,
+                &pso_on,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud_on))],
+                    views: &[View::RawUav(128)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("on dispatch");
+        let expected: Vec<u32> = (0..128u32)
+            .map(|t| {
+                let wave_base = (t / 64) * 64;
+                let base = (100 + wave_base + 5) + (100 + wave_base + 37);
+                if t > threshold {
+                    let first = wave_base.max(threshold + 1);
+                    let sum: u32 = (1..=16u32).map(|k| 100 + first + k).sum();
+                    base + sum
+                } else {
+                    base
+                }
+            })
+            .collect();
+        assert_eq!(out_off[0], expected, "off mismatch at threshold={threshold}");
+        assert_eq!(out_on[0], out_off[0], "on vs off mismatch at threshold={threshold}");
+    }
+}

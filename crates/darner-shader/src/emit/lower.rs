@@ -598,6 +598,9 @@ struct Lower<'a> {
     lds_opt: bool,
     /// Per IR block, whether the block lies on a directed cycle in `st.exits`.
     in_cycle: Vec<bool>,
+    /// True while lowering guest instructions inside a translator-synthesized loop
+    /// (such as a `RayQuery` proceed callback), so exchange trailing barriers are kept.
+    in_synthetic_loop: bool,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2042,6 +2045,7 @@ impl<'a> Lower<'a> {
             private_exchange_dwords: 0,
             lds_opt,
             in_cycle: blocks_in_cycle(p.blocks.len(), x.st),
+            in_synthetic_loop: false,
             clane: None,
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
@@ -5568,6 +5572,9 @@ impl<'a> Lower<'a> {
 
     /// Whether DXIL block `at` belongs to an acyclic IR block (executed at most once per invocation).
     fn exchange_acyclic(&self, at: usize) -> bool {
+        if self.in_synthetic_loop {
+            return false;
+        }
         let ir = if at == self.cur {
             Some(self.cur_ir)
         } else {
@@ -10981,7 +10988,7 @@ impl<'a> Lower<'a> {
                     let acyclic = self.lds_opt
                         && private
                         && self.pairs.is_none()
-                        && !self.in_cycle.get(self.cur_ir).copied().unwrap_or(true);
+                        && self.exchange_acyclic(self.cur);
                     let at = self.begin_guarded(Some(is));
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);

@@ -110,7 +110,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 63] = [
+const KEYED: [&str; 62] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -173,7 +173,6 @@ const KEYED: [&str; 63] = [
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
     "DARNER_MESH_COUNTS",
-    "DARNER_WAVE32_LDS_OPT",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -267,6 +266,12 @@ fn build() -> [u8; 32] {
             if !darner_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"DARNER_HW_RT_LIFT=0\0");
             }
+        }
+        // Wave32 cross-half LDS barrier reduction (`DARNER_WAVE32_LDS_OPT=1`):
+        // keyed only when on, so default translations cached without it keep
+        // their key.
+        if std::env::var_os("DARNER_WAVE32_LDS_OPT").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"DARNER_WAVE32_LDS_OPT=1\0");
         }
         bytes
     });
@@ -1214,6 +1219,8 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Wave32 cross-half LDS barrier reduction: keyed only when on, as DARNER_PORT_CBV.
+            "DARNER_WAVE32_LDS_OPT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1291,6 +1298,23 @@ mod tests {
         let default = key_with(ME, &[SWITCH], &[]);
         let disabled = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
         assert_ne!(default, disabled);
+    }
+
+    /// `DARNER_WAVE32_LDS_OPT=1` uses a separate shader cache key while
+    /// unset and `0` share the default key (no cache invalidation when off).
+    #[test]
+    fn wave32_lds_opt_changes_the_shader_cache_key() {
+        const ME: &str = "wave32_lds_opt_changes_the_shader_cache_key";
+        const SWITCH: &str = "DARNER_WAVE32_LDS_OPT";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let default = key_with(ME, &[SWITCH], &[]);
+        let disabled = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
+        let enabled = key_with(ME, &[SWITCH], &[(SWITCH, "1")]);
+        assert_eq!(default, disabled, "unset and DARNER_WAVE32_LDS_OPT=0 share the default key");
+        assert_ne!(default, enabled, "DARNER_WAVE32_LDS_OPT=1 must use a distinct cache key");
     }
 
     /// `DARNER_PRECOMPILE_SKIP_DONE` keys its list by `build`: one keyed switch, and the loop

@@ -7200,7 +7200,8 @@ impl<'a> Lower<'a> {
                 self.vals.entry(old_v).or_insert(Val::I32(zero));
             }
 
-            // Lower the callback instructions!
+            // Lower the callback instructions inside the synthetic `RayQuery` proceed loop.
+            let saved_synthetic_loop = std::mem::replace(&mut self.in_synthetic_loop, true);
             let cb_end_dxil = match &cb.kind {
                 CallbackKind::Inline { block, start, end } => {
                     self.cur_ir = *block;
@@ -7293,6 +7294,7 @@ impl<'a> Lower<'a> {
                     cb_commit_blk
                 }
             };
+            self.in_synthetic_loop = saved_synthetic_loop;
 
             // Emit commit / abort decision at `cb_end_dxil`!
             self.cur = cb_end_dxil;
