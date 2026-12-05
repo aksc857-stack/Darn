@@ -1936,7 +1936,7 @@ impl DueBuckets {
         held: &FastMap<u32, u64>,
         due: &mut Due,
         bench: bool,
-        mut sampled_wake: impl FnMut(u32) -> bool,
+        mut sampled_wake: Option<impl FnMut(u32) -> bool>,
     ) -> [u64; CENSUS] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2], 0, 0, 0];
         let mut push_entry = |e: &Entry| {
@@ -1971,6 +1971,10 @@ impl DueBuckets {
                 push_entry(e);
             }
         }
+        // Only wakeups and the optional held-slot census need the held map.
+        if sampled_wake.is_none() && !bench {
+            return c;
+        }
         // Wake held slots with `e.due > frame` that a shader sampled recently.
         // Those not woken are the record's held now (`c[8]`, [`CENSUS`]):
         // queued with the write they were held as, their hold's frame not
@@ -1981,7 +1985,7 @@ impl DueBuckets {
                 && e.write == write
                 && e.due > frame
             {
-                if sampled_wake(index) {
+                if sampled_wake.as_mut().is_some_and(|wake| wake(index)) {
                     push_entry(e);
                 } else {
                     held_now += 1;
@@ -2195,9 +2199,9 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due, bench: bool) -> [u64; CENSUS] {
-        self.collect_due_and_census_with(frame, due, bench, |index| {
-            crate::sampled::sampled_lately(index, 30) == Some(true)
-        })
+        let wake = darner_shader::emit::sampled_marks_on()
+            .then_some(|index| crate::sampled::sampled_lately(index, 30) == Some(true));
+        self.collect_due_and_census_with(frame, due, bench, wake)
     }
 
     fn collect_due_and_census_with(
@@ -2205,7 +2209,7 @@ impl TextureQueue {
         frame: u64,
         due: &mut Due,
         bench: bool,
-        mut sampled_wake: impl FnMut(u32) -> bool,
+        mut sampled_wake: Option<impl FnMut(u32) -> bool>,
     ) -> [u64; CENSUS] {
         if let Some(buckets) = &self.due_buckets {
             return buckets.collect_due_and_census(frame, &self.checked, &self.held, due, bench, sampled_wake);
@@ -2225,8 +2229,9 @@ impl TextureQueue {
                 c[2] += 1;
             }
             let wake = e.due > frame
-                && self.held.get(&e.index) == Some(&e.write)
-                && sampled_wake(e.index);
+                && sampled_wake.as_mut().is_some_and(|wake| {
+                    self.held.get(&e.index) == Some(&e.write) && wake(e.index)
+                });
             if e.due <= frame || wake {
                 c[1] += 1;
                 if !again {
@@ -12295,8 +12300,8 @@ void main() {
         }
         let (mut df, mut di) = (Due::default(), Due::default());
         let wake = |slot: u32| slot == 1 || slot == 3;
-        let cf = flat.collect_due_and_census_with(20, &mut df, true, wake);
-        let ci = idx.collect_due_and_census_with(20, &mut di, true, wake);
+        let cf = flat.collect_due_and_census_with(20, &mut df, true, Some(wake));
+        let ci = idx.collect_due_and_census_with(20, &mut di, true, Some(wake));
         assert_eq!(cf, ci);
         assert_eq!(cf[1], 2, "only woken slot 1 and due slot 4");
         // The record's held now: slot 2 alone (slot 1 was woken, so due;
@@ -12306,6 +12311,25 @@ void main() {
         assert_eq!(di.fresh, vec![(1, 1)]);
         assert_eq!(df.again, vec![(4, 5, NO_CHECKED)]);
         assert_eq!(di.again, vec![(4, 5, NO_CHECKED)]);
+
+        // With marks disabled, held slots become eligible on their due frame.
+        // The optional census counts only holds of the current write.
+        for q in [&flat, &idx] {
+            for frame in [20, 200] {
+                for bench in [false, true] {
+                    let mut disabled = Due::default();
+                    let mut unmarked = Due::default();
+                    let c = q.collect_due_and_census_with(frame, &mut disabled, bench, None::<fn(u32) -> bool>);
+                    let reference = q.collect_due_and_census_with(frame, &mut unmarked, bench, Some(|_| false));
+                    assert_eq!(c, reference);
+                    assert_eq!(c[1], if frame == 20 { 1 } else { 4 });
+                    assert_eq!(c[8], if bench && frame == 20 { 2 } else { 0 });
+                    assert_eq!(disabled.fresh, unmarked.fresh);
+                    assert_eq!(disabled.again, unmarked.again);
+                    assert_eq!(disabled.checked, unmarked.checked);
+                }
+            }
+        }
     }
 
     #[test]
@@ -12325,7 +12349,7 @@ void main() {
         q.written(13, 4, 10, false);
 
         let mut due = Due::default();
-        let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
+        let _ = q.collect_due_and_census_with(10, &mut due, false, None::<fn(u32) -> bool>);
         let (order, known) = due.ordered_with(3, 0, |slot| slot == 11 || slot == 12);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
         // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
@@ -12349,7 +12373,7 @@ void main() {
         q.written(31, 3, 10, false);
         let collect = |q: &TextureQueue| {
             let mut due = Due::default();
-            let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
+            let _ = q.collect_due_and_census_with(10, &mut due, false, None::<fn(u32) -> bool>);
             due
         };
         // Without a share the hot ones fill a short pass, the rechecks wait.
