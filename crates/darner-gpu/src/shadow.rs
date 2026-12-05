@@ -7846,6 +7846,62 @@ pub(crate) fn let_go_idle() {
     release_idle_mirrors();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    // Unpin stale descriptor-heap slots (`HostHeap::kept`) holding idle loose
+    // windows that no list or bindless pass has touched recently: `unmake`
+    // writes a null descriptor and retires the old COM reference safely,
+    // allowing the next sweep to free dead loose window buffers.
+    {
+        static UNPIN_AT: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = UNPIN_AT.load(Ordering::Relaxed);
+        if now >= last + 3_000
+            && UNPIN_AT
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            if shared_pressure()
+                && let Some(shared_ms) = shared_pressure_idle_ms(host().and_then(|h| h.video_memory()))
+            {
+                idle_ms = idle_ms.min(shared_ms);
+            }
+            let card_ms = card_windows_idle_ms();
+            let targets: std::collections::HashSet<usize> = {
+                use windows::core::Interface;
+                let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+                let mut set = std::collections::HashSet::new();
+                for s in map.values() {
+                    let ms = if card_ms > 0 && s.card.is_some() {
+                        idle_ms.min(card_ms)
+                    } else {
+                        idle_ms
+                    };
+                    let wait = ms.max(15_000);
+                    if Arc::strong_count(s) != 1
+                        || !crate::host::long_ago(s.used.load(Ordering::Relaxed), wait, IDLE_FRAMES)
+                    {
+                        continue;
+                    }
+                    if crate::host::references(&s.buffer) > 1 {
+                        set.insert(s.buffer.as_raw() as usize);
+                    }
+                    if let Some(c) = &s.card
+                        && let Some(b) = c.staging.shared()
+                        && crate::host::references(b) > 1
+                    {
+                        set.insert(b.as_raw() as usize);
+                    }
+                    if set.len() >= 256 {
+                        break;
+                    }
+                }
+                set
+            };
+            if !targets.is_empty() {
+                crate::descriptor::unpin_idle_buffers(&targets);
+            }
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

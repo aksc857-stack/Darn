@@ -5312,6 +5312,39 @@ impl HostHeap {
         self.keep(index, kept);
     }
 
+    /// Unmakes title slots whose `kept` buffer resource pointer lies in
+    /// `targets` (idle loose window buffers). Safe for concurrent draws:
+    /// `unmake` writes a null descriptor and retires the old COM reference so
+    /// in-flight GPU work finishes before drop, and any future draw remakes
+    /// the slot transparently via `mirror`.
+    pub(crate) fn unpin_buffers(&self, targets: &std::collections::HashSet<usize>) -> usize {
+        use windows::core::Interface;
+        let n = (self.count as usize).min(self.kept.len());
+        let mut unmade = 0usize;
+        for slot in 0..n {
+            let raw = self.kept[slot]
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.as_raw() as usize))
+                .unwrap_or(0);
+            if raw == 0 || !targets.contains(&raw) {
+                continue;
+            }
+            let idx = slot as u32;
+            let _made = self.made.lock(idx);
+            let still = self.kept[slot]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|r| r.as_raw() as usize == raw);
+            if still {
+                self.unmake(idx);
+                unmade += 1;
+            }
+        }
+        unmade
+    }
+
     /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
     /// texture's or an array's; else a null view of its kind): what the pass
     /// shows while a texture's first upload runs, not black. Under its lock.
