@@ -1134,28 +1134,86 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
-    // The hooked view heap's slots there changed with no hooked write.
-    crate::heap_hooks::changed(at, len);
+    page_written_ranges([(at, len)]);
+}
+
+/// Notes one or more `[at, at + len)` ranges under a single lock of [`PAGE_WRITTEN`].
+pub(crate) fn page_written_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
+    let lo = SPANNED[0].load(Relaxed);
+    let hi = SPANNED[1].load(Relaxed);
+    let mut guard = None;
+    for (at, len) in spans {
+        // The hooked view heap's slots there changed with no hooked write.
+        crate::heap_hooks::changed(at, len);
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= lo || start >= hi {
+            continue;
+        }
+        let ranges = guard.get_or_insert_with(|| PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        PAGE_WRITES[0].fetch_add(1, Relaxed);
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+}
+
+#[cfg(test)]
+pub(crate) fn take_page_written_for_test() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_widen_spanned(start: u64, end: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SPANNED[0].fetch_min(start, Relaxed);
+    SPANNED[1].fetch_max(end, Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_remapped_cursor() -> u64 {
+    let mut remapped = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    remapped.published = remapped.latest;
+    remapped.latest
+}
+
+#[cfg(test)]
+pub(crate) fn test_remapped_since(cursor: &mut u64) -> Vec<(u64, u64)> {
+    let mut remapped = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let out: Vec<(u64, u64)> = remapped
+        .ranges
+        .iter()
+        .filter(|&&(seq, _)| seq > *cursor)
+        .map(|&(_, r)| r)
+        .collect();
+    *cursor = remapped.latest;
+    remapped.published = remapped.latest;
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_placed_slots_hit(textures: &[(u32, u64, u64)], ranges: &[(u64, u64)]) -> Vec<u32> {
+    let mut spans = Spans::default();
+    for &(slot, start, end) in textures {
+        assert!(spans.note(slot, start, end, true).is_empty());
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    let mut hits: Vec<u32> = ranges
+        .iter()
+        .flat_map(|&(s, e)| spans.slots_holding(s, e))
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    hits
 }
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
@@ -1331,20 +1389,6 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
-    // While this thread changes many mappings at once ([`remapped_gathered`])
-    // the range waits for the queue until the end of them; the heap's slots
-    // are noted now, as always.
-    let kept = GATHERED.with_borrow_mut(|kept| match kept {
-        Some(kept) => {
-            kept.push((at, len));
-            true
-        }
-        None => false,
-    });
-    if kept {
-        crate::heap_hooks::changed(at, len);
-        return;
-    }
     remapped_ranges([(at, len)]);
 }
 
@@ -1381,14 +1425,27 @@ pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Notes ranges in order while holding the texture invalidation queue once.
+/// Notes ranges in order while holding the texture invalidation queue once
+/// (or gathers them into [`GATHERED`] when inside [`remapped_gathered`]).
 pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
-    let spans = spans.into_iter().inspect(|&(at, len)| {
+    let mut spans = spans.into_iter().inspect(|&(at, len)| {
         // The hooked view heap's slots there changed with no hooked write, and
         // what shows them may have (lock-free: `heap_hooks::changed`).
         crate::heap_hooks::changed(at, len);
     });
-    record_ranges(spans);
+    // While this thread changes many mappings at once ([`remapped_gathered`])
+    // the ranges wait for the queue until the end of them; the heap's slots
+    // are noted now, as always.
+    let kept = GATHERED.with_borrow_mut(|kept| match kept {
+        Some(kept) => {
+            kept.extend(&mut spans);
+            true
+        }
+        None => false,
+    });
+    if !kept {
+        record_ranges(spans);
+    }
 }
 
 /// [`remapped_ranges`] but for the heap's slots, which the caller noted.

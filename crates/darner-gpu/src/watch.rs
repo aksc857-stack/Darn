@@ -5233,8 +5233,40 @@ pub fn writing(at: usize, len: usize) {
         record_write_epoch(at, len);
     }
     open_for_kernel_write(at, len);
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    // A placed texture there (or at an alias VA) changes with no descriptor written.
+    remapped_with_aliases(at, len);
+}
+
+/// Byte ranges at other mapped views showing the same physical bytes as
+/// `[at, at + len)`. Within each 64 KiB page only `[offset, offset + bytes)` is
+/// named, so an unrelated placed texture sharing the rest of the page is left
+/// alone.
+fn alias_byte_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let mut aliases = Vec::new();
+    for block in at / BLOCK..end.div_ceil(BLOCK) {
+        let page = block * BLOCK;
+        let offset = at.saturating_sub(page);
+        let bytes = (end - page).min(BLOCK) - offset;
+        for other in crate::inplace::pages_of(page) {
+            if other != page {
+                aliases.push((other + offset, bytes));
+            }
+        }
+    }
+    aliases
+}
+
+fn remapped_with_aliases(at: usize, len: usize) {
+    let aliases = alias_byte_ranges(at, len);
+    if aliases.is_empty() {
+        crate::descriptor::host::remapped(at, len);
+    } else {
+        crate::descriptor::host::remapped_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 fn open_for_kernel_write(at: usize, len: usize) {
@@ -5272,31 +5304,21 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
         open_for_kernel_write(at, len);
     }
     let end = at.saturating_add(len);
-    let mut aliases = Vec::new();
-    if light || !all_views {
+    let aliases = if all_views {
+        // Physical destinations already report each view separately.
+        Vec::new()
+    } else {
+        alias_byte_ranges(at, len)
+    };
+    if light {
         for block in at / BLOCK..end.div_ceil(BLOCK) {
-            if light {
-                BESIDE.set(block);
-                PUBLISHED.clear(block);
-            }
-            // Physical destinations already report each view separately.
-            if all_views {
-                continue;
-            }
-            let page = block * BLOCK;
-            let offset = at.saturating_sub(page);
-            let bytes = (end - page).min(BLOCK) - offset;
-            for other in crate::inplace::pages_of(page) {
-                if other != page {
-                    if light {
-                        BESIDE.set(other / BLOCK);
-                        PUBLISHED.clear(other / BLOCK);
-                    }
-                    // A placed SRV can name this view of the written bytes. Do not
-                    // invalidate an unrelated texture sharing the rest of its page.
-                    aliases.push((other + offset, bytes));
-                }
-            }
+            BESIDE.set(block);
+            PUBLISHED.clear(block);
+        }
+        for &(other_at, _) in &aliases {
+            let block = other_at / BLOCK;
+            BESIDE.set(block);
+            PUBLISHED.clear(block);
         }
     }
     if aliases.is_empty() {
@@ -5338,7 +5360,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    remapped_with_aliases(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
@@ -5405,6 +5427,10 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    title_memory_written_with_mode(at, len, pages, page_writes());
+}
+
+fn title_memory_written_with_mode(at: usize, len: usize, pages: bool, mode: u8) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -5412,7 +5438,6 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if epochs_on() {
         record_write_epoch(at, len);
     }
-    let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
@@ -5423,18 +5448,35 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    // Physical destinations (`pages == true`) already report each mapped view
+    // separately (`xmem::pages_written`); plain-address completions name only
+    // the destination VA and need its aliases here.
+    let aliases = if pages { Vec::new() } else { alias_byte_ranges(at, len) };
     {
         let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
+        let mut guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }
+        for &(other_at, other_len) in &aliases {
+            let b = other_at / BLOCK;
+            if g.protected.contains(b) {
+                guarded += 1;
+                if mode & 1 != 0 {
+                    open(&mut g, other_at, other_at.saturating_add(other_len));
+                }
+            }
+        }
+        if pages {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
+        }
     }
-    // A placed texture there changed with no descriptor written.
-    crate::descriptor::host::page_written(at, len);
+    // A placed texture there (or at an alias VA) changed with no descriptor written.
+    if aliases.is_empty() {
+        crate::descriptor::host::page_written(at, len);
+    } else {
+        crate::descriptor::host::page_written_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -7616,6 +7658,64 @@ mod tests {
         assert_eq!(observations, [(pending + 1, Some(0), 1024, pending), (pending + 1, Some(1), 1024, pending)]);
         assert_eq!(neighbour_after, neighbour, "unwritten neighbour was requeued");
         assert_eq!(original, vec![[0xb7; 4]; 32 * 32], "writing the new page changed the old one");
+    }
+
+    #[test]
+    fn alias_writes_notify_placed_textures_without_touching_neighbours() {
+        use crate::descriptor::host::{
+            remapped_gathered, take_page_written_for_test, test_placed_slots_hit,
+            test_remapped_cursor, test_remapped_since, test_widen_spanned,
+        };
+
+        let _one = one_view_test();
+        let (section, view_a, view_b) = two_views(BLOCK);
+        assert_eq!(alias_byte_ranges(view_a + 0x1000, 0x1000), vec![(view_b + 0x1000, 0x1000)]);
+        assert_eq!(alias_byte_ranges(view_b + 0x2000, 0x0800), vec![(view_a + 0x2000, 0x0800)]);
+
+        let lo = view_a.min(view_b) as u64;
+        let hi = (view_a.max(view_b) + BLOCK) as u64;
+        test_widen_spanned(lo, hi);
+
+        // Slot 1: written VA; Slot 2: alias VA of the same 4 KiB; Slot 3: neighbour at +32 KiB.
+        let textures = [
+            (1u32, (view_a + 0x1000) as u64, (view_a + 0x2000) as u64),
+            (2, (view_b + 0x1000) as u64, (view_b + 0x2000) as u64),
+            (3, (view_b + 0x8000) as u64, (view_b + 0x9000) as u64),
+        ];
+        let mut cursor = test_remapped_cursor();
+
+        // 1. `writing` into `view_a + 0x1000` hits slots 1 and 2, leaving neighbour slot 3 alone.
+        writing(view_a + 0x1000, 0x1000);
+        let ranges = test_remapped_since(&mut cursor);
+        assert_eq!(test_placed_slots_hit(&textures, &ranges), vec![1, 2]);
+
+        // 2. `writing` inside `remapped_gathered` batches both VAs until the scope ends.
+        remapped_gathered(|| {
+            writing(view_a + 0x1000, 0x1000);
+            assert!(test_remapped_since(&mut cursor).is_empty());
+        });
+        let ranges = test_remapped_since(&mut cursor);
+        assert_eq!(test_placed_slots_hit(&textures, &ranges), vec![1, 2]);
+
+        // 3. `kernel_writing` into `view_b + 0x1000` hits slots 1 and 2, leaving neighbour slot 3 alone.
+        {
+            let _kw = kernel_writing(view_b + 0x1000, 0x1000);
+        }
+        let ranges = test_remapped_since(&mut cursor);
+        assert_eq!(test_placed_slots_hit(&textures, &ranges), vec![1, 2]);
+
+        // 4. `title_memory_written(..., false)` records both VAs in `PAGE_WRITTEN` without touching slot 3,
+        // whereas `pages == true` (already called once per mapped view by `xmem`) records only the given VA.
+        let _ = take_page_written_for_test();
+        title_memory_written_with_mode(view_a + 0x1000, 0x1000, false, 7);
+        let ranges = take_page_written_for_test();
+        assert_eq!(test_placed_slots_hit(&textures, &ranges), vec![1, 2]);
+
+        title_memory_written_with_mode(view_a + 0x1000, 0x1000, true, 7);
+        let ranges = take_page_written_for_test();
+        assert_eq!(test_placed_slots_hit(&textures, &ranges), vec![1]);
+
+        drop_views(section, &[view_a, view_b], BLOCK);
     }
 
     fn read_test_texture(
