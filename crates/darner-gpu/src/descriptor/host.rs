@@ -11804,9 +11804,6 @@ void main() {
         }
     }
 
-    /// The queue's marks say which slots it holds, by the write of each
-    /// entry: set by writes and memory made due, kept by looks, uploads in
-    /// part and makes of a slot it holds, cleared when the slot leaves.
     #[test]
     fn removing_held_texture_writes_retires_their_marks() {
         for indexed in [false, true] {
@@ -11850,6 +11847,9 @@ void main() {
         }
     }
 
+    /// The queue's marks say which slots it holds, by the write of each
+    /// entry: set by writes and memory made due, kept by looks, uploads in
+    /// part and makes of a slot it holds, cleared when the slot leaves.
     #[test]
     fn the_texture_queue_marks_what_it_holds() {
         let marks = std::sync::Arc::new(QueueMarks::new(32));
