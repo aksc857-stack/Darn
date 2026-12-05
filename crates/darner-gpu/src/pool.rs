@@ -1063,8 +1063,8 @@ pub(crate) fn park_card_target() -> u64 {
 }
 
 fn park_card_target_with_buffers(buffer_room: u64) -> u64 {
-    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
-    let &(limit, given, percent) = SET.get_or_init(|| {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64, bool, bool)> = std::sync::OnceLock::new();
+    let &(limit, given, percent, framegen_reserve, framegen_live_room) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
         // `DARNER_TEX_PARK_PERCENT`: the park's own share, under the queue's
         // (`DARNER_TEXTURE_ROOM_PERCENT`). Textures are placed while the world loads, before
@@ -1075,7 +1075,9 @@ fn park_card_target_with_buffers(buffer_room: u64) -> u64 {
         // of VRAM" and showed no frame).
         let percent = mb("DARNER_TEX_PARK_PERCENT").or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT")).unwrap_or(90);
         PARK_LESS.store(mb("DARNER_TEX_PARK_LESS_MB").unwrap_or(0) << 20, Ordering::Relaxed);
-        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent)
+        let framegen_reserve = std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some();
+        let framegen_live_room = std::env::var("DARNER_FRAMEGEN_LIVE_ROOM").map_or(true, |v| v.trim() != "0");
+        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent, framegen_reserve, framegen_live_room)
     });
     // `DARNER_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
     // the world loads, taken off as megabytes. It is the same on every card (render targets,
@@ -1083,9 +1085,13 @@ fn park_card_target_with_buffers(buffer_room: u64) -> u64 {
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
     let less = if PARK_LESS_SETTLED.load(Ordering::Relaxed) { 0 } else { PARK_LESS.load(Ordering::Relaxed) };
     let budget = CARD_BUDGET.load(Ordering::Relaxed);
-    let target = park_target_with(budget, limit, given, percent);
-    let budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
-    park_target_after_reserves(budget, target, less, buffer_room, given.is_some())
+    let capped_budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
+    let mut target = park_target_with(budget, limit, given, percent);
+    if given.is_none() {
+        let live = framegen_reserve && framegen_live_room && crate::streamline::framegen_live();
+        target = park_target_with_framegen_live(capped_budget, target, framegen_reserve, live);
+    }
+    park_target_after_reserves(capped_budget, target, less, buffer_room, given.is_some())
 }
 
 fn park_target_after_reserves(budget: u64, target: u64, loading_room: u64, buffer_room: u64, explicit: bool) -> u64 {
@@ -1121,6 +1127,23 @@ pub(crate) fn park_target_less_on(budget: u64, target: u64, less: u64) -> u64 {
         return lower;
     }
     lower.max(budget.saturating_sub(less + FRAMEGEN_ROOM)).min(target.max(lower))
+}
+
+/// Once frame generation is live on a 13 GiB+ card, its ~1.5-2 GiB is already
+/// counted in DXGI's `used` figure; mirror `resource::room_line_for` so the
+/// park's card target does not keep the 20% frame-generation reserve twice
+/// and strand ~1.5 GiB of GDDR7 unused while parking new textures over PCIe.
+pub(crate) fn park_target_with_framegen_live(
+    budget: u64,
+    target: u64,
+    framegen_reserve: bool,
+    framegen_live: bool,
+) -> u64 {
+    if framegen_reserve && framegen_live && budget >= PARK_LESS_BIG {
+        let normal = budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90);
+        return target.max(normal.saturating_sub(512 << 20));
+    }
+    target
 }
 
 /// `DARNER_TEX_PARK_LESS_SETTLE=1` (off, under test): the room `DARNER_TEX_PARK_LESS_MB` takes
@@ -2945,12 +2968,12 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         blocks_made,
         shared_refused,
         pass_full,
-        card_refused,
-        held,
         out_n,
         mb(out_bytes),
         back_n,
         mb(back_bytes),
+        card_refused,
+        held,
         early_moved,
         early_other,
         deferred,
@@ -3008,6 +3031,21 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
+    }
+
+    #[test]
+    fn park_target_lifts_once_framegen_is_live_on_big_cards() {
+        const MB: u64 = 1 << 20;
+        let gb12 = 11_200 * MB;
+        let t12 = park_target_with(gb12, None, None, 80);
+        assert_eq!(park_target_with_framegen_live(gb12, t12, true, true), t12);
+
+        let gb16 = 14_125 * MB;
+        let t16 = park_target_with(gb16, None, None, 80);
+        assert_eq!(t16, 11_300 * MB);
+        assert_eq!(park_target_with_framegen_live(gb16, t16, true, false), t16);
+        assert_eq!(park_target_with_framegen_live(gb16, t16, false, true), t16);
+        assert_eq!(park_target_with_framegen_live(gb16, t16, true, true), 12_845 * MB);
     }
 
     #[test]
