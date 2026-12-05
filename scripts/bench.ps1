@@ -61,7 +61,7 @@ profile), and its data folder then holds a save to start later runs from
 (-Seed <run folder>\data).
 
 Needs the diagnostics build (scripted keys, frame capture):
-    cargo build --profile diag -p darner --features diagnostics
+    cargo build --locked --profile diag -p darner --features diagnostics
 or pass -Build.
 
 .EXAMPLE
@@ -853,12 +853,12 @@ if ($From) {
 if ($Build) {
     Push-Location $root
     try {
-        cargo build --profile diag -p darner --features diagnostics
+        cargo build --locked --profile diag -p darner --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     } finally { Pop-Location }
 }
 if (-not (Test-Path $darner)) {
-    throw "no diagnostics build at $darner (cargo build --profile diag -p darner --features diagnostics, or -Build)"
+    throw "no diagnostics build at $darner (cargo build --locked --profile diag -p darner --features diagnostics, or -Build)"
 }
 
 # The configuration as `darner config` resolves it (darner.toml and the
