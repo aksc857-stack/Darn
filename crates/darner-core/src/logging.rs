@@ -170,9 +170,19 @@ pub fn flush(most: std::time::Duration) {
     COUNTERS.flush(most);
 }
 
+/// A filter variable that is defined but empty counts as unset, as it does for
+/// every other environment value in this crate (`config.rs::env_path`, and
+/// `DARNER_LOG_FILE` below). `EnvFilter::try_new("")` returns `Ok` with no
+/// directive at all, and a filter with no directive enables nothing: a run with
+/// `DARNER_LOG=` logged not one line and never fell back to `RUST_LOG`, as the
+/// module doc says it does.
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 fn resolve_filter(darner_log: Option<&str>, rust_log: Option<&str>, default_level: &str) -> EnvFilter {
-    darner_log
-        .or(rust_log)
+    non_empty(darner_log)
+        .or_else(|| non_empty(rust_log))
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level))
 }
@@ -182,8 +192,10 @@ fn sync_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub fn init(default_level: &str) {
+    // Both are read: which one wins is `resolve_filter`'s decision, and it
+    // treats a defined but empty value as unset.
     let darner_log = std::env::var("DARNER_LOG").ok();
-    let rust_log = darner_log.is_none().then(|| std::env::var("RUST_LOG").ok()).flatten();
+    let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_filter(darner_log.as_deref(), rust_log.as_deref(), default_level);
     // (Opened again right after it was made: a virus scanner may hold a new
     // file for a moment, so a refusal is tried again a few times.)
@@ -366,6 +378,18 @@ mod tests {
 
         let invalid = resolve_filter(Some("=["), Some("error"), "info");
         assert_eq!(invalid.to_string(), "info");
+    }
+
+    #[test]
+    fn empty_log_variables_count_as_unset() {
+        // `EnvFilter::try_new("")` is `Ok` and enables nothing, so an empty
+        // value used to win over both the fallback and the default.
+        assert_eq!(resolve_filter(Some(""), Some("error"), "info").to_string(), "error");
+        assert_eq!(resolve_filter(None, Some(""), "info").to_string(), "info");
+        assert_eq!(resolve_filter(Some(""), Some(""), "info").to_string(), "info");
+        // A value with surrounding spaces is as empty as an empty value.
+        assert_eq!(resolve_filter(Some("  "), Some("error"), "info").to_string(), "error");
+        assert_eq!(resolve_filter(Some("warn"), Some(""), "info").to_string(), "warn");
     }
 
     #[test]
