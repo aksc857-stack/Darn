@@ -597,6 +597,80 @@ mod tests {
         );
     }
 
+    /// A minimal PE32+ image whose delay-load directory (RVA 0x1000) holds one
+    /// descriptor for `delay.dll`. The name table at 0x1040 names `Foo`; the
+    /// address table at `iat_rva` points at a *different* import (`Bar`), so a
+    /// parser that swaps the two descriptor RVAs, or that names an entry from
+    /// the address table, produces a different answer instead of the same one.
+    fn synthetic_image_with_delay_import(iat_rva: u32) -> Vec<u8> {
+        let mut body = vec![0u8; 0x200];
+        let put32 =
+            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 =
+            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        // IMAGE_DELAYLOAD_DESCRIPTOR at RVA 0x1000; the all-zero 32 bytes after
+        // it are the null descriptor that ends the table.
+        put32(&mut body, 0, 1); // Attributes: RVA-based (and not the null entry)
+        put32(&mut body, 4, 0x1060); // DllNameRVA
+        put32(&mut body, 12, iat_rva); // ImportAddressTableRVA
+        put32(&mut body, 16, 0x1040); // ImportNameTableRVA
+        // Name table at 0x1040: one thunk naming Foo, then the terminator.
+        put64(&mut body, 0x40, 0x1070);
+        // Address table at 0x10C0: its single thunk points at a different
+        // hint/name entry (`Bar`), so naming the entry from the address table
+        // instead of the name table is caught as well.
+        put64(&mut body, 0xC0, 0x1080);
+        body[0x60..0x6A].copy_from_slice(b"delay.dll\0");
+        body[0x70..0x72].copy_from_slice(&7u16.to_le_bytes()); // Foo's hint
+        body[0x72..0x76].copy_from_slice(b"Foo\0");
+        body[0x80..0x82].copy_from_slice(&9u16.to_le_bytes()); // Bar's hint
+        body[0x82..0x86].copy_from_slice(b"Bar\0");
+
+        let mut data = synthetic_image(&body);
+        let opt = 0x58;
+        // No exports: this image is about the delay-load directory alone.
+        let export = opt + layout::OPT_DATA_DIRECTORY;
+        data[export..export + layout::DATA_DIRECTORY_SIZE].fill(0);
+        // Data directory 13 is the delay-load import directory.
+        let dd = opt + layout::OPT_DATA_DIRECTORY + 13 * layout::DATA_DIRECTORY_SIZE;
+        data[dd..dd + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[dd + 4..dd + 8].copy_from_slice(&0x40u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn delay_imports_pair_the_name_table_with_the_address_table() {
+        let data = synthetic_image_with_delay_import(0x10C0);
+        let info = ImageInfo::parse(&data).unwrap();
+        assert_eq!(info.delay_imports.len(), 1);
+        let module = &info.delay_imports[0];
+        assert_eq!(module.dll, "delay.dll");
+        assert_eq!(module.entries.len(), 1);
+        // The symbol comes from the name table ...
+        assert_eq!(
+            module.entries[0].symbol,
+            ImportSymbol::Name {
+                hint: 7,
+                name: "Foo".to_owned()
+            }
+        );
+        // ... and the slot from the address table: 0x10C0 here, not the name
+        // table's 0x1040, so swapping the pair binds the wrong slot.
+        assert_eq!(module.entries[0].iat_slot_rva, 0x10C0);
+    }
+
+    #[test]
+    fn rejects_a_delay_import_iat_outside_the_image() {
+        // SizeOfImage is 0x2000 in this image, so an address table at 0x3000 is
+        // past the end. `object` never inspects that RVA, and the loader would
+        // otherwise fill a slot outside the mapped image.
+        let data = synthetic_image_with_delay_import(0x3000);
+        assert!(
+            matches!(ImageInfo::parse(&data), Err(PeError::Malformed(_))),
+            "a delay-load IAT past SizeOfImage must be refused"
+        );
+    }
+
     #[test]
     fn rejects_section_extending_beyond_file() {
         // Create a synthetic PE image.
