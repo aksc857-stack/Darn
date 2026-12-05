@@ -3808,3 +3808,142 @@ mod tests {
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
     }
 }
+
+#[cfg(test)]
+mod only_buffers_tests {
+    use super::*;
+
+    /// A committed buffer of `width` bytes in a heap of `kind` (so that
+    /// [`gpu::seen`] has something to say about it).
+    fn committed(id: u32, name: &str, width: u64, kind: D3D12_HEAP_TYPE) -> wire::Resource {
+        wire::Resource {
+            id,
+            place: Place::Committed {
+                props: wire::HeapProps {
+                    kind: kind.0,
+                    cpu: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE.0,
+                    pool: 0,
+                },
+                flags: 0,
+            },
+            desc: wire::Desc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER.0,
+                alignment: 65536,
+                width,
+                height: 1,
+                depth: 1,
+                mips: 1,
+                format: 0,
+                samples: [1, 0],
+                layout: 0,
+                flags: 0,
+            },
+            made_in: 0,
+            clear: None,
+            state: Vec::new(),
+            idle: false,
+            late: false,
+            name: name.to_owned(),
+        }
+    }
+
+    fn filters(all: &[&str]) -> Vec<String> {
+        all.iter().map(|f| f.to_string()).collect()
+    }
+
+    /// Which buffers `--only-buffers` means, one filter at a time and then
+    /// together. This decides which buffers the replay moves to the PC's
+    /// memory, and so which bytes of it differ from the recorded run: a
+    /// filter that is wrong measures a frame that is not the recorded one.
+    #[test]
+    fn only_buffers_filters() {
+        let vram = committed(3, "hero tex", 4096, D3D12_HEAP_TYPE_DEFAULT);
+        let upload = committed(7, "pose upload", 4096, D3D12_HEAP_TYPE_UPLOAD);
+        let readback = committed(9, "tiny readback", 4095, D3D12_HEAP_TYPE_READBACK);
+        let cached = wire::Resource {
+            place: Place::Committed {
+                props: wire::HeapProps {
+                    kind: D3D12_HEAP_TYPE_CUSTOM.0,
+                    cpu: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK.0,
+                    pool: 0,
+                },
+                flags: 0,
+            },
+            ..committed(11, "cached", 4096, D3D12_HEAP_TYPE_CUSTOM)
+        };
+        let placed = wire::Resource {
+            place: Place::Placed {
+                heap: 0,
+                offset: 0,
+            },
+            ..vram.clone()
+        };
+
+        // The buffer, `--only-buffers` as the command line gives it, and
+        // whether the buffer is one of those meant.
+        let cases: &[(&wire::Resource, &[&str], bool)] = &[
+            // Nothing after the switch: every buffer is meant, placed or not.
+            (&vram, &[], true),
+            (&placed, &[], true),
+            // A filter with no `=` is a name filter, and `name=` says the same.
+            (&vram, &["hero"], true),
+            (&vram, &["name=hero"], true),
+            // It is the text anywhere in the name, not the whole of it.
+            (&vram, &["tex"], true),
+            (&vram, &["ro t"], true),
+            // A name filter that names nothing: no buffer passes.
+            (&vram, &["nothing"], false),
+            (&vram, &["name=nothing"], false),
+            // The empty filter is the empty text, which every name holds, so
+            // it means every buffer rather than none.
+            (&vram, &[""], true),
+            // min and max are the width in bytes, and they include their own.
+            (&vram, &["min=4096"], true),
+            (&vram, &["max=4096"], true),
+            (&vram, &["min=4097"], false),
+            (&vram, &["max=4095"], false),
+            (&readback, &["min=4096"], false),
+            (&readback, &["max=4095"], true),
+            // The filters are all ANDed.
+            (&vram, &["min=4096", "max=4096"], true),
+            (&readback, &["min=4096", "max=4096"], false),
+            (&upload, &["min=4096", "seen=Combined", "name=pose"], true),
+            (&upload, &["min=4096", "seen=No"], false),
+            // `!` negates only its own filter, and the rest still have to pass.
+            (&vram, &["!name=pose"], true),
+            (&vram, &["!name=tex"], false),
+            (&upload, &["!name=pose"], false),
+            (&vram, &["!name=pose", "name=tex"], true),
+            // So a filter and its negation never both pass.
+            (&vram, &["name=tex", "!name=tex"], false),
+            // id=a..b is a half-open range: it holds a, not b.
+            (&vram, &["id=3..7"], true),
+            (&vram, &["id=0..3"], false),
+            (&upload, &["id=3..7"], false),
+            // With no upper end it runs to the last id...
+            (&readback, &["id=7.."], true),
+            // ... and without `..` it is not a range at all, so names nothing.
+            (&vram, &["id=3"], false),
+            // seen= is how the CPU saw the heap, and it is case-insensitive.
+            (&vram, &["seen=No"], true),
+            (&vram, &["seen=no"], true),
+            (&vram, &["seen=Combined"], false),
+            (&upload, &["seen=Combined"], true),
+            (&upload, &["seen=No"], false),
+            (&cached, &["seen=Cached"], true),
+            (&readback, &["seen=ReadBack"], true),
+            // A placed buffer is in no heap of its own: it has no seen= value.
+            (&placed, &["seen=No"], false),
+            (&placed, &["!seen=No"], true),
+        ];
+        for (resource, only, meant) in cases {
+            let only = filters(only);
+            assert_eq!(
+                chosen(resource, &only),
+                *meant,
+                "{} <- {only:?}",
+                resource.name
+            );
+        }
+    }
+}
