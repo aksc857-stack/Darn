@@ -309,6 +309,11 @@ pub(crate) struct HostHeap {
     /// before taking `textures`'s lock so steady-state passes avoid reallocs
     /// inside the critical section.
     due_hints: [std::sync::atomic::AtomicUsize; 3],
+    /// Cross-pass position in the 7:1 newest/oldest `fresh` interleaver,
+    /// advanced by the number of `fresh` slots actually serviced so passes
+    /// that exhaust their time or byte budget before reaching 8 slots still
+    /// serve the oldest pending slot every 8th serviced fresh upload.
+    fresh_phase: std::sync::atomic::AtomicUsize,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -2351,22 +2356,25 @@ pub(crate) enum Told {
 }
 
 /// Ratio of total `fresh` budget taken from newest writes vs oldest writes
-/// (`bot_n = take / FRESH_OLD_DIVISOR`, i.e. 7 newest per 1 oldest). Keeps the
-/// majority of upload bandwidth on newly streamed nearby textures while preventing
-/// permanent starvation of older queued slots.
+/// (`bot_n = (phase + take) / FRESH_OLD_DIVISOR`, i.e. 7 newest per 1 oldest).
+/// Carrying `phase` across passes ensures the oldest pending slot is still
+/// picked on every 8th serviced `fresh` slot even when time or byte budgets
+/// stop passes after fewer than 8 uploads.
 const FRESH_OLD_DIVISOR: usize = 8;
 
-fn emit_fresh_interleaved(order: &mut Vec<(u32, u64)>, top: &[(u32, u64)], bot: &[(u32, u64)]) {
-    let stride = FRESH_OLD_DIVISOR - 1;
+fn emit_fresh_interleaved(order: &mut Vec<(u32, u64)>, top: &[(u32, u64)], bot: &[(u32, u64)], phase: usize) {
+    let phase = phase % FRESH_OLD_DIVISOR;
+    let total = top.len() + bot.len();
     let mut ti = 0;
     let mut bi = 0;
-    while ti < top.len() || bi < bot.len() {
-        let chunk = (top.len() - ti).min(stride);
-        order.extend_from_slice(&top[ti..ti + chunk]);
-        ti += chunk;
-        if bi < bot.len() {
+    for pos in 0..total {
+        let pick_bot = (phase + pos) % FRESH_OLD_DIVISOR == FRESH_OLD_DIVISOR - 1;
+        if (pick_bot && bi < bot.len()) || ti >= top.len() {
             order.push(bot[bi]);
             bi += 1;
+        } else {
+            order.push(top[ti]);
+            ti += 1;
         }
     }
 }
@@ -2401,22 +2409,44 @@ impl Due {
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let (order, known, _) = self.ordered_phase(max, 0);
+        (order, known)
+    }
+
+    /// [`Due::ordered`] carrying `phase` for the 7:1 `fresh` interleaver, and
+    /// returning the sub-range of `order` filled by cold `fresh` entries.
+    fn ordered_phase(self, max: usize, phase: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, std::ops::Range<usize>) {
         let rechecks = if crate::resource::tex_residency_two() { recheck_share(max) } else { 0 };
-        self.ordered_with(max, rechecks, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+        self.ordered_with_phase(max, rechecks, phase, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
     }
 
     /// `rechecks`: of the rechecks due ([`FLAG_CHECKED`]), at most that many,
     /// the longest due first, go before everything else (texture residency
     /// mode 2, [`recheck_share`]); 0: none apart.
+    #[cfg(test)]
     fn ordered_with(
         self,
         max: usize,
         rechecks: usize,
-        mut hot_slot: impl FnMut(u32) -> bool,
+        hot_slot: impl FnMut(u32) -> bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let (order, known, _) = self.ordered_with_phase(max, rechecks, 0, hot_slot);
+        (order, known)
+    }
+
+    /// [`Due::ordered_with`] starting the 7:1 `fresh` interleaver at `phase`,
+    /// also returning the contiguous `fresh` index range inside `order`.
+    fn ordered_with_phase(
+        self,
+        max: usize,
+        rechecks: usize,
+        phase: usize,
+        mut hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, std::ops::Range<usize>) {
         if max == 0 {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), 0..0);
         }
         let Due { mut again, mut fresh, checked } = self;
         let cap = (again.len() + fresh.len()).min(max);
@@ -2493,22 +2523,26 @@ impl Due {
             }
         }
 
+        let fresh_start = order.len();
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
+            let phase = phase % FRESH_OLD_DIVISOR;
             let take = fresh.len().min(need);
-            let bot_n = take / FRESH_OLD_DIVISOR;
+            let bot_n = (phase + take) / FRESH_OLD_DIVISOR;
             let top_n = take - bot_n;
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
-                fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
+                if top_n > 0 {
+                    fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
+                }
                 let (top, rest) = fresh.split_at_mut(top_n);
                 top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
                 if bot_n > 0 {
                     rest.select_nth_unstable_by_key(bot_n, |e| e.1);
                     let bot = &mut rest[..bot_n];
                     bot.sort_unstable_by_key(|e| e.1);
-                    emit_fresh_interleaved(&mut order, top, bot);
+                    emit_fresh_interleaved(&mut order, top, bot, phase);
                 } else {
                     order.extend_from_slice(top);
                 }
@@ -2516,10 +2550,11 @@ impl Due {
                 fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
                 let (top, tail) = fresh.split_at_mut(top_n);
                 tail.reverse();
-                emit_fresh_interleaved(&mut order, top, tail);
+                emit_fresh_interleaved(&mut order, top, tail, phase);
             }
             known.resize(order.len(), None);
         }
+        let fresh_range = fresh_start..order.len();
 
         let need = max - order.len();
         if need > 0 && !checked_rechecks.is_empty() {
@@ -2533,7 +2568,7 @@ impl Due {
                 known.push(Some(checked[checked_pos as usize]));
             }
         }
-        (order, known)
+        (order, known, fresh_range)
     }
 }
 
@@ -3705,6 +3740,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
+            fresh_phase: std::sync::atomic::AtomicUsize::new(0),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -3924,7 +3960,7 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; CENSUS]) {
-        let (order, _, census) = self.texture_slots_due_known(frame, max);
+        let (order, _, census, _) = self.texture_slots_due_known(frame, max);
         (order, census)
     }
 
@@ -3933,13 +3969,18 @@ impl HostHeap {
     /// ([`TextureQueue::due`]); beside each slot what
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
-    /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; CENSUS]) {
+    /// the queue's counts ([`TextureQueue::census`]); and the sub-range of
+    /// `order` occupied by cold `fresh` entries.
+    pub(crate) fn texture_slots_due_known(
+        &self,
+        frame: u64,
+        max: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; CENSUS], std::ops::Range<usize>) {
         // The record's places of the census only while it is on.
         let bench = crate::bench::on();
         if max == 0 {
             let census = self.queue(super::queue_site::DUE).census_for(frame, bench);
-            return (Vec::new(), Vec::new(), census);
+            return (Vec::new(), Vec::new(), census, 0..0);
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
@@ -3951,8 +3992,17 @@ impl HostHeap {
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
-        (order, known, census)
+        let phase = self.fresh_phase.load(Ordering::Relaxed);
+        let (order, known, fresh_range) = due.ordered_phase(max, phase);
+        (order, known, census, fresh_range)
+    }
+
+    /// Advances the 7:1 `fresh` interleaver phase by the number of cold
+    /// `fresh` slots actually serviced by an upload pass.
+    pub(crate) fn advance_fresh_phase(&self, serviced: usize) {
+        if serviced > 0 {
+            self.fresh_phase.fetch_add(serviced, Ordering::Relaxed);
+        }
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -11989,7 +12039,7 @@ void main() {
                 let top = &fresh[..top_n];
                 let mut bot: Vec<_> = fresh[fresh.len() - bot_n..].to_vec();
                 bot.reverse();
-                emit_fresh_interleaved(&mut order, top, &bot);
+                emit_fresh_interleaved(&mut order, top, &bot, 0);
                 known.resize(order.len(), None);
             }
             for &(idx, w, c) in &checked_rechecks {
@@ -12121,11 +12171,12 @@ void main() {
         heap_batch.flush(&a);
 
         for at in [50, 60, 100, u64::MAX] {
-            let (oa, ka, ca) = a.texture_slots_due_known(at, 200);
-            let (ob, kb, cb) = b.texture_slots_due_known(at, 200);
+            let (oa, ka, ca, fa) = a.texture_slots_due_known(at, 200);
+            let (ob, kb, cb, fb) = b.texture_slots_due_known(at, 200);
             assert_eq!(oa, ob, "order mismatch at frame {at}");
             assert_eq!(ka, kb, "known mismatch at frame {at}");
             assert_eq!(ca, cb, "census mismatch at frame {at}");
+            assert_eq!(fa, fb, "fresh_range mismatch at frame {at}");
         }
         assert_eq!(a.texture_news().0, b.texture_news().0);
         for slot in 0..80u32 {
@@ -12414,6 +12465,73 @@ void main() {
         assert_eq!(&slots[1..9], &[35, 34, 33, 32, 31, 30, 29, 20]);
         assert_eq!(&slots[9..], &[28, 27, 26, 25, 24, 23, 22]);
         assert!(known.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn fresh_phase_rotation_prevents_starvation_on_short_passes() {
+        let run_schedule = |limit: usize, pattern: &[usize], total_serviced: usize| -> (Vec<(u32, u64)>, usize, Option<usize>) {
+            let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(4096)), false);
+            for slot in 0..128u32 {
+                q.written(slot, 1, 0, false);
+            }
+            let oldest_key = (0u32, q.entry(0).unwrap().write);
+            let mut next_slot = 128u32;
+            let mut phase = 0usize;
+            let mut serviced_all = Vec::new();
+            let mut oldest_first_at = None;
+            let mut oldest_picks = 0usize;
+            let mut step = 0usize;
+            while serviced_all.len() < total_serviced {
+                let budget = pattern[step % pattern.len()].min(total_serviced - serviced_all.len());
+                step += 1;
+                let mut due = Due::default();
+                let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
+                let (order, _, fresh_range) = due.ordered_with_phase(limit, 0, phase, |_| false);
+                assert_eq!(fresh_range, 0..order.len());
+                let take = budget.min(order.len());
+                for &(slot, write) in &order[..take] {
+                    q.done(slot, write);
+                    serviced_all.push((slot, write));
+                    if write <= oldest_key.1 || (slot == oldest_key.0 && write == oldest_key.1) {
+                        // First entry picked from the initial backlog if original slot 0 survived, or
+                        // whenever an older pre-existing backlog entry is popped at the 8th phase slot.
+                    }
+                    if (slot < 128 && write == 1) && oldest_first_at.is_none() {
+                        oldest_first_at = Some(serviced_all.len());
+                    }
+                    if phase % FRESH_OLD_DIVISOR == FRESH_OLD_DIVISOR - 1 {
+                        oldest_picks += 1;
+                    }
+                    phase += 1;
+                    // Append one newer write per serviced upload so the newest head stays saturated.
+                    q.written(next_slot, 1, 0, false);
+                    next_slot += 1;
+                }
+            }
+            (serviced_all, oldest_picks, oldest_first_at)
+        };
+
+        // Empty passes must consume zero phase, and all 35 limit x budget combinations
+        // must hit the oldest backlog on the 8th serviced slot with zero duplicates.
+        let limits = [1usize, 2, 4, 7, 8, 64, 4096];
+        let fixed_budgets = [1usize, 2, 4, 7, 8];
+        for &limit in &limits {
+            for &budget in &fixed_budgets {
+                let (serviced, oldest_picks, oldest_first_at) = run_schedule(limit, &[budget], 240);
+                let unique: std::collections::HashSet<(u32, u64)> = serviced.iter().copied().collect();
+                assert_eq!(unique.len(), 240, "duplicate pick for limit={limit}, budget={budget}");
+                assert_eq!(oldest_first_at, Some(8), "first oldest pick wrong for limit={limit}, budget={budget}");
+                assert_eq!(oldest_picks, 30, "oldest pick count wrong for limit={limit}, budget={budget}");
+                assert_eq!(serviced[7], (0, 1), "initial oldest slot 0 starved for limit={limit}, budget={budget}");
+            }
+            // Mixed pattern with empty passes (`0`): 560 serviced uploads => 70 oldest picks, slot 0 on pick 8.
+            let (serviced, oldest_picks, oldest_first_at) = run_schedule(limit, &[1, 0, 4, 2, 0, 7], 560);
+            let unique: std::collections::HashSet<(u32, u64)> = serviced.iter().copied().collect();
+            assert_eq!(unique.len(), 560, "duplicate pick in mixed schedule for limit={limit}");
+            assert_eq!(oldest_first_at, Some(8), "first oldest pick wrong in mixed schedule for limit={limit}");
+            assert_eq!(oldest_picks, 70, "oldest pick count wrong in mixed schedule for limit={limit}");
+            assert_eq!(serviced[7], (0, 1), "initial oldest slot 0 starved in mixed schedule for limit={limit}");
+        }
     }
 
     #[test]
