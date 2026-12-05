@@ -101,7 +101,9 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         "\n{:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
         "dll", "funcs", "hle", "host", "missing", "images"
     );
-    let (mut f, mut h, mut o, mut m) = (0, 0, 0, 0);
+    // A row's `images` is how many images import that DLL, so this column's
+    // total counts (DLL, image) pairs: it is at least the images scanned.
+    let (mut f, mut h, mut o, mut m, mut i) = (0, 0, 0, 0, 0);
     for (dll, s) in &dlls {
         println!(
             "{dll:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
@@ -115,8 +117,9 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         h += s.hle;
         o += s.host;
         m += s.missing;
+        i += s.images.len();
     }
-    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
+    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8} {i:>7}", "TOTAL");
 
     if let Some(missing) = missing {
         let mut rows: Vec<_> = missing.into_iter().collect();
