@@ -854,6 +854,7 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PACKED_SGPRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_exact_lds`].
     static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -958,6 +959,28 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     FOLDED.set(was);
     r
+}
+
+/// Keep scalar AND/OR results as dwords on a final retry. Running this while
+/// trying individual folded forms would change shaders that already translate.
+pub(super) fn retry_packed_sgprs<T>(
+    stage: HwStage,
+    first: Result<T, ShaderError>,
+    again: impl FnOnce() -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
+    if stage != HwStage::Cs
+        || !matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == MASK_ELSEWHERE)
+        || FOLDED.get() || PACKED_SGPRS.get()
+    {
+        return first;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { PACKED_SGPRS.set(false); }
+    }
+    PACKED_SGPRS.set(true);
+    let _reset = Reset;
+    again().or(first)
 }
 
 /// Lowers a folded program (`with_folded`) with its LDS accesses in order across the host
@@ -7442,6 +7465,19 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+    /// A compute SGPR can hold a packed number even when structure also tracks
+    /// its bits as lanes. Keep the exact dword if both inputs already have one.
+    fn has_scalar_bits(&self, inst: &Inst, op: &Operand) -> bool {
+        match *op {
+            Operand::Scalar { code, dwords: 1 } if code < crate::ir::VCC => inst
+                .read(Reg::S(code))
+                .is_some_and(|v| matches!(self.vals.get(&v), Some(Val::I32(_)))),
+            Operand::Literal(_) => true,
+            Operand::Const(code) => crate::resource::inline(code).is_some(),
+            _ => false,
+        }
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -7453,8 +7489,17 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() {
             return Err(LANE_MASK);
+        }
+        if self.is_mask(lo) {
+            let packed = PACKED_SGPRS.get()
+                && dst_code.is_some_and(|code| code < crate::ir::VCC)
+                && matches!(name, "s_and_b32" | "s_or_b32")
+                && src.iter().all(|op| self.has_scalar_bits(inst, op));
+            if !packed {
+                return Err(LANE_MASK);
+            }
         }
         if matches!(
             name,

@@ -195,7 +195,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -205,8 +205,9 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })
-    .expect("lower");
+    };
+    let run = || lower::lower(&parts);
+    let lowered = lower::retry_packed_sgprs(native.stage, run(), run).expect("lower");
 
     let shader = HostShader {
         ray_queries: Default::default(),
@@ -380,6 +381,53 @@ fn signed_scalar_arithmetic_preserves_scc() {
         eprintln!("{backend}: a={a} b={b} SCC readback={got:08x?} expected={expected:08x?}");
         assert_eq!(got, expected, "{backend}: a={a} b={b}");
     });
+}
+
+#[test]
+fn packed_scalar_mask_keeps_bits_outside_the_active_lanes() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+    // The scalar branch joins a lane mask and an ordinary root constant. Only
+    // lane 0 is running, but an SGPR can still hold any of its 32 bits.
+    let shader = build_valu_cs(&[
+        0xBF06_8000,            // s_cmp_eq_u32 s0, 0
+        0xBF85_0002,            // s_cbranch_scc1 mask
+        s_mov_b32(12, 1),       // s_mov_b32 s12, s1
+        0xBF82_0002,            // s_branch join
+        0xD4C2_000C, 0x0002_0080, // mask: v_cmp_eq_u32 s12, 0, v0
+        sop2(0x0e, 13, 12, 2),  // join: s_and_b32 s13, s12, s2
+        sop2(0x10, 14, 13, 3),  // s_or_b32 s14, s13, s3
+        vop1(1, 0, sgpr(14)),   // v_mov_b32 v0, s14
+    ]);
+    let cases = [
+        [0, 0, u32::MAX, 0],
+        [0, u32::MAX, 0, 0x8000_0000],
+        [1, 0x8080_f0f0, 0xff00_00ff, 0x0020_0000],
+        [1, u32::MAX, u32::MAX, 0],
+        [1, 0, u32::MAX, 0],
+    ];
+    for (device, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the output structure and size match OPTIONS1.
+        let queried = unsafe { host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32,
+        ) };
+        if queried.is_err() || !waves.WaveOps.as_bool()
+            || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32) {
+            eprintln!("{device} does not support the shader's declared wave32");
+            continue;
+        }
+        let mut checked = 0;
+        run_cases_on(&shader, &cases, &[(device, warp)], |_, _, [select, data, mask, bits], got| {
+            let input = if select == 0 { 1 } else { data };
+            assert_eq!(got, (input & mask) | bits, "{device}");
+            checked += 1;
+        });
+        assert_eq!(checked, cases.len(), "{device} readbacks");
+        eprintln!("{device} passed all {checked} packed-scalar readbacks");
+    }
 }
 
 #[test]

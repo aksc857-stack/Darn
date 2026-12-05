@@ -857,7 +857,7 @@ pub fn emit(
         }
         return Ok(shader);
     }
-    first
+    lower::retry_packed_sgprs(native.stage, first, || emit_with_loop_retry(c, native, p, st, io, res))
 }
 
 const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
