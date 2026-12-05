@@ -1,26 +1,17 @@
-# Fetches the NVIDIA files DLSS and DLSS frame generation need (about 70 MB) from NVIDIA's own GitHub into
-# nvidia-sdk\Streamline\bin\x64 here (git-ignored), where scripts\play-nvidia.ps1 looks for them. They are
-# NVIDIA's, under NVIDIA's licences (saved beside them: read them); this repository does not and may not carry
-# them, so each person gets them from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
-# Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
+# Installs NVIDIA's Streamline DLLs and licences in nvidia-sdk\Streamline\bin\x64.
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`darner get-dlss` names one under %LOCALAPPDATA%\darner).
     [string]$To = '',
     # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
-    [switch]$SkipSignatureCheck,
-    # Also DLSS Ray Reconstruction (sl.dlss_d.dll and nvngx_dlssd.dll, about 48 MB more), for DARNER_RR=1.
-    # From the same NVIDIA archive, signature-checked the same way.
-    [switch]$RayReconstruction
+    [switch]$SkipSignatureCheck
 )
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
 $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
-# What is loaded when the game runs: Streamline's interposer and plugins, DLSS and the frame generation model.
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
-if ($RayReconstruction) { $dlls += 'sl.dlss_d.dll', 'nvngx_dlssd.dll' }
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll', 'sl.dlss_d.dll', 'nvngx_dlssd.dll'
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {
@@ -124,7 +115,7 @@ function Assert-NvidiaSigned([string[]]$Names) {
     Write-Host '  signatures: all valid, signed by NVIDIA'
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
+Write-Host "NVIDIA Streamline $StreamlineTag with DLSS, Ray Reconstruction and frame generation from github.com/NVIDIA-RTX/Streamline:"
 $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if (-not $missing) {
     Write-Host "  all there already: $bin"

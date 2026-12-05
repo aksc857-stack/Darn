@@ -1,11 +1,22 @@
-# DLSS, DLSS Frame Generation, and NVIDIA Reflex (NVIDIA Streamline)
+# DLSS, Ray Reconstruction, Frame Generation, and NVIDIA Reflex
 
-Three switches, all off by default:
+1. Install the Streamline SDK for `darner play`.
+
+   ```powershell
+   .\darner.exe get-dlss
+   ```
+
+2. Enable DLSS and ray tracing. Select **F1 → Picture → Ray Reconstruction** and restart.
+
+`get-dlss` installs the Ray Reconstruction plugin and model with the other Streamline DLLs. Run the same command to add them to an existing installation. For a custom `DARNER_STREAMLINE_DIR`, put `sl.dlss_d.dll` and `nvngx_dlssd.dll` from the same SDK release beside the interposer.
+
+Streamline switches are off by default with `darner run`.
 
 - `DARNER_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
+- `DARNER_RR=1`: Ray Reconstruction denoises ray-traced reflections and shadows during DLSS upscaling.
 - `DARNER_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
 - `DARNER_REFLEX=off|on|boost`: NVIDIA Reflex low latency (`slReflexSleep`,
@@ -81,7 +92,7 @@ the logs and what to include.
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
-| `DARNER_RR` | `1` | off | DLSS Ray Reconstruction in place of Super Resolution, with `DARNER_DLSS=1` ([`rr.rs`](../crates/darner-gpu/src/streamline/rr.rs)): its guides are made from the title's G-buffer, and the title's own spatial filters for its reflections and shadows are left out (`DARNER_TITLE_DENOISERS`); F1: PICTURE > RAY RECONSTRUCTION |
+| `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
 | `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
 | `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
 | `DARNER_RR_HIT` | `1` | off | the reflections' hit distance given to Ray Reconstruction |
@@ -344,7 +355,7 @@ NVIDIA's place: Streamline then reports DLSS Frame Generation as supported, and
 the mod makes the frames itself (FSR 3.1 based), so the F1 menu's 2X to 6X run
 on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
 an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
-(`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
+(`PLAY_FRAMEGEN.cmd`, `scripts\build-darner.ps1`).
 
 1. Its `version.dll` goes beside `target\release\darner.exe` as `winmm.dll`:
    darner.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there

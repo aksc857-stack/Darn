@@ -371,6 +371,15 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = darner_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // `DARNER_ASPECT` is a Series X choice (F1 hides it on Series S): a value
+    // left from Series X would size the Series S UI targets for another
+    // width than its UI pool (`ui_pool_s_bytes`) and stop the title at start.
+    if asked.series_s && std::env::var_os("DARNER_ASPECT").is_some_and(|v| !v.is_empty()) {
+        println!("display        DARNER_ASPECT is left out on Series S (it is a Series X choice)");
+        // SAFETY: nothing else reads the environment yet; the output size is
+        // first asked for below.
+        unsafe { std::env::remove_var("DARNER_ASPECT") };
+    }
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
     if asked.fit_console() {
@@ -458,13 +467,13 @@ pub fn run(
     for (i, line) in darner_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    // Without a playback device the title freezes at the story's loading screen (issue #305).
-    if darner_hle::modules::audio::output::has_playback_device() == Some(false) {
-        use darner_hle::modules::audio::output::NO_OUTPUT_NOTICE;
-        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+    let audio = darner_hle::modules::audio::output::startup_notice();
+    if !audio.is_empty() {
+        let lines: Vec<_> = audio.iter().map(String::as_str).collect();
+        for (i, line) in lines.iter().enumerate() {
             println!("{}{line}", if i == 0 { "audio          " } else { "               " });
         }
-        darner_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+        darner_hle::start_notice::add(&lines);
     }
     if let Some(mode) = upscaler.filter(|_| fsr_path && !(asked.dlss || asked.framegen)) {
         println!("upscaling      the title's own FidelityFX at the {} scale (DARNER_FSR_PATH=1)", mode.name());
@@ -519,12 +528,15 @@ pub fn run(
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `DARNER_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
-    apply_title_patches(&mut prepared, build, upscaler.is_none())?;
+    apply_title_patches(&mut prepared, build, upscaler.is_none(), available.ray_reconstruction)?;
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
+    // The scene's size when the title draws it at the output's (no upscaler),
+    // for the budgets a wider one needs (`heap_budget::wide_scene`).
+    let mut full_scene = None;
     let images = if native_1440p {
         // Series S: its UI pool grown as well (`native_1440p::prepare`).
         let series_s = matches!(console, Console::SeriesS);
@@ -533,12 +545,30 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // DLSS off, or at DLAA: the scene is the title's own, at `w`x`h`.
+        let dlaa = std::env::var("DARNER_DLSS_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("dlaa"));
+        if !series_s && upscaler.is_none() && (!available.dlss || dlaa) {
+            full_scene = Some((w, h));
+        }
+        // The output is the title's own settings' (`native_1440p::prepare`).
+        // The host draws the frontend's legacy-canvas triangle by its size
+        // (`DARNER_NATIVE_OUTPUT`, `draw.rs`).
+        let output = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("DARNER_NATIVE_1440P", "1");
+            std::env::set_var("DARNER_NATIVE_OUTPUT", format!("{}x{}", output.0, output.1));
+        }
+        // The display mode reported to the title (`dxgi::display_size`)
+        // stays the 3840x2160 default, as on Series S, while the image lists
+        // it; an output of another shape is listed in its place in the image
+        // (`native_1440p::display_mode`), and reported the same.
+        if let Some((mode_w, mode_h)) = native_1440p::display_mode(output) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe {
+                std::env::set_var("DARNER_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
+            }
+            println!("display        mode {mode_w}x{mode_h} listed for the title in place of 3840x2160 (window, UI targets and upscaler at the output's size)");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
@@ -609,7 +639,16 @@ pub fn run(
     if s_4k {
         println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
     }
-    let images = match heap_budget::rt_heap_asked(rt_heap).or(s_4k.then_some(heap_budget::S_4K_RT_HEAP)) {
+    // A scene wider than the console's 2560x1440 (21:9 or 32:9 with DLSS off
+    // or at DLAA): both budgets as big as such a scene was seen to need.
+    let wide = full_scene.and_then(heap_budget::wide_scene).filter(|_| series_x);
+    if let Some((heap, pool)) = wide {
+        println!("memory         a scene wider than 2560x1440: render-target heap {heap} MB, scene pool {pool} MB (unless DARNER_RT_HEAP_MB or DARNER_SCENE_POOL_MB says otherwise)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap)
+        .or(s_4k.then_some(heap_budget::S_4K_RT_HEAP))
+        .or(wide.map(|(heap, _)| u64::from(heap) << 20))
+    {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
                 println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
@@ -635,7 +674,7 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
@@ -836,6 +875,29 @@ pub fn run(
         let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
+    }
+    // No vignette when aiming or moving fast (DARNER_NO_AIM_VIGNETTE=1), no
+    // lens flare (DARNER_NO_LENS_FLARE=1).
+    #[cfg(windows)]
+    if execute {
+        use darner_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+        let size = image.info().size_of_image as usize;
+        type Apply = unsafe fn(usize, usize) -> Patched;
+        let asked: [(&str, &str, Apply); 2] = [
+            ("DARNER_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+            ("DARNER_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+        ];
+        for (name, what, apply) in asked {
+            if std::env::var(name).as_deref() != Ok("1") {
+                continue;
+            }
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            match unsafe { apply(image.base(), size) } {
+                Patched::Done => println!("title patch    {what} ({name}=1)"),
+                Patched::Differs => println!("title patch    {name} left out: the title's bytes are not the ones expected (another build?)"),
+                Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+            }
+        }
     }
     // Descriptor heap hooks (DARNER_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -1629,6 +1691,14 @@ mod tests {
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"),
         )
         .unwrap();
+        // Wine's version.dll carries its builtin mark after the DOS header,
+        // and Wine's loader answers a file with that mark with the builtin it
+        // already has loaded. Without the mark the copy loads as a DLL of its
+        // own, as it does on Windows, which has no such mark.
+        const WINE_BUILTIN: &[u8] = b"Wine builtin DLL";
+        if bytes.get(0x40..0x40 + WINE_BUILTIN.len()) == Some(WINE_BUILTIN) {
+            bytes[0x40..0x40 + WINE_BUILTIN.len()].fill(0);
+        }
         bytes.extend_from_slice(tag);
         std::fs::write(dir.join(name), bytes).unwrap();
     }
@@ -2301,6 +2371,7 @@ fn apply_title_patches(
     prepared: &mut darner_loader::PreparedImage,
     build: Option<&darner_game::KnownBuild>,
     own_upscaler: bool,
+    ray_reconstruction: bool,
 ) -> Result<()> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
@@ -2312,14 +2383,8 @@ fn apply_title_patches(
             names.push(p.name.to_owned());
         }
     }
-    // `DARNER_TITLE_DENOISERS=0`: both lists; `1`: none; not set: the filters when Ray
-    // Reconstruction denoises in their place (`DARNER_RR=1` with DLSS on).
-    let rr = std::env::var("DARNER_RR").as_deref() == Ok("1") && std::env::var("DARNER_DLSS").as_deref() == Ok("1");
-    let (why, lists) = match std::env::var("DARNER_TITLE_DENOISERS").unwrap_or_default().trim() {
-        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.denoiser_histories])),
-        "" if rr => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, &[][..]])),
-        _ => ("", None),
-    };
+    let denoisers = std::env::var("DARNER_TITLE_DENOISERS").unwrap_or_default();
+    let (why, lists) = denoiser_lists(build, &denoisers, ray_reconstruction);
     if !why.is_empty() && lists.is_none_or(|l| l.iter().all(|l| l.is_empty())) {
         println!("title patch    {why}: the denoisers are not known for this build, they stay");
     }
@@ -2356,6 +2421,37 @@ fn apply_title_patches(
         );
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn denoiser_lists(
+    build: Option<&darner_game::KnownBuild>,
+    setting: &str,
+    ray_reconstruction: bool,
+) -> (&'static str, Option<[&'static [darner_game::CodePatch]; 2]>) {
+    match setting.trim() {
+        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.denoiser_histories])),
+        "" if ray_reconstruction => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, &[][..]])),
+        _ => ("", None),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn keeps_title_filters_when_ray_reconstruction_is_unavailable() {
+    let build = &darner_game::KNOWN_BUILDS[0];
+    assert!(denoiser_lists(Some(build), "", false).1.is_none());
+
+    let (_, lists) = denoiser_lists(Some(build), "", true);
+    let [filters, histories] = lists.unwrap();
+    assert_eq!(filters.len(), build.denoiser_filters.len());
+    assert!(histories.is_empty());
+
+    assert!(denoiser_lists(Some(build), "1", true).1.is_none());
+    let (_, lists) = denoiser_lists(Some(build), "0", false);
+    let [filters, histories] = lists.unwrap();
+    assert_eq!(filters.len(), build.denoiser_filters.len());
+    assert_eq!(histories.len(), build.denoiser_histories.len());
 }
 
 /// Bytes from hex digits.

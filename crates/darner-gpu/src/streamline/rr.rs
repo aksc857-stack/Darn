@@ -66,7 +66,7 @@ pub(crate) fn asked() -> bool {
 }
 
 /// The two files Streamline's Ray Reconstruction loads from the plugin folder.
-pub(crate) const FILES: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
+pub const FILES: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
 
 /// Where roughness is: the normals' alpha, the red channel of a texture of its own, or gloss
 /// (smoothness) in a red channel, roughness being one minus it (`roughness:<n>gloss`).
@@ -540,7 +540,7 @@ pub(super) fn loads(dlss: bool, dir: &std::path::Path) -> bool {
         if !path.is_file() {
             tracing::warn!(
                 folder = %dir.display(),
-                "Ray Reconstruction stays off: no {file} in NVIDIA's folder (DARNER_STREAMLINE_DIR); scripts\\get-nvidia-sdks.ps1 -RayReconstruction fetches it from NVIDIA"
+                "Ray Reconstruction needs {file} in DARNER_STREAMLINE_DIR; run darner get-dlss to download the SDK"
             );
             return false;
         }
@@ -566,7 +566,7 @@ pub(super) fn loads(dlss: bool, dir: &std::path::Path) -> bool {
 
 /// After `slInit`: whether the driver supports the feature (logged with its requirements, and
 /// the tags Streamline itself lists as required).
-pub(super) fn check(sl: &Sl, supported: Result<(), Option<i32>>) {
+pub(super) fn check(sl: &Sl, supported: Result<(), Option<i32>>) -> bool {
     let ok = super::report("DLSS Ray Reconstruction", abi::FEATURE_DLSS_RR, supported, sl).is_ok();
     let mut requirements = super::unsafe_zeroed_requirements();
     // SAFETY: a structure to fill; the tag list it points at belongs to the plugin, which stays loaded.
@@ -578,6 +578,7 @@ pub(super) fn check(sl: &Sl, supported: Result<(), Option<i32>>) {
         tracing::info!(required = ?named, "DLSS Ray Reconstruction: the tags Streamline says it requires");
     }
     SUPPORTED.store(ok, Release);
+    ok && map().is_some_and(Result::is_ok)
 }
 
 /// With the device set: the feature's functions (`slDLSSDGetOptimalSettings`, `slDLSSDSetOptions`).

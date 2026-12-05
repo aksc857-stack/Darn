@@ -20,7 +20,7 @@ user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
 dest=$prefix/drive_c/users/$user/AppData/Local/darner/nvidia-sdk/Streamline
 bin=$dest/bin/x64
-dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssg.dll)
+dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssg.dll sl.dlss_d.dll nvngx_dlssd.dll)
 
 # The tag the files came from is kept beside them. This is no integrity check: it only says
 # whether a fetch is needed (another tag asked for, or a file missing). Delete the folder to fetch again.
@@ -32,7 +32,7 @@ if (( !missing )) && [[ $(cat "$stamp" 2>/dev/null) == "$tag" ]]; then echo "Str
 url="https://github.com/NVIDIA-RTX/Streamline/releases/download/$tag/streamline-sdk-$tag.zip"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-echo "NVIDIA Streamline $tag from github.com/NVIDIA-RTX/Streamline (about 260 MB download, 70 MB kept):"
+echo "NVIDIA Streamline $tag from github.com/NVIDIA-RTX/Streamline (about 260 MB download):"
 curl --fail --location --proto '=https' --tlsv1.2 --progress-bar --output "$work/sl.zip" "$url"
 echo "sha256 $(sha256sum "$work/sl.zip" | cut -d' ' -f1)  streamline-sdk-$tag.zip"
 
