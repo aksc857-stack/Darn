@@ -1207,6 +1207,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_WATER_LIGHT",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
+        "DARNER_GAME_INTERVAL_MS",
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
         "DARNER_TEARING",
         "DARNER_SHARPEN",
@@ -4273,6 +4274,15 @@ DARNER_MENU_S_RES=360
     }
 
     /// Settings read again after `prepare` clears the others survive it.
+    #[test]
+    fn smooth_mode_restart_uses_the_saved_selection_or_the_off_default() {
+        let key = "DARNER_GAME_INTERVAL_MS";
+        assert!(stale_switch(key));
+        let saved = parse_menu("DARNER_GAME_INTERVAL_MS=60");
+        assert_eq!(settings(&options(), &saved, None).0.get(key).map(String::as_str), Some("60"));
+        assert!(!settings(&options(), &[], None).0.contains_key(key));
+    }
+
     #[test]
     fn paths_and_the_named_card_are_kept() {
         for k in [

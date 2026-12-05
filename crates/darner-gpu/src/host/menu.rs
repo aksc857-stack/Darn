@@ -248,6 +248,7 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "menu.help.framegen_restart.2",
     "menu.help.framegen_restart.3",
 ];
+use crate::frame::SMOOTH_MODE;
 const FRAMEGEN: &str = "DARNER_MENU_FRAMEGEN";
 const REFLEX: &str = "DARNER_REFLEX";
 const ABOUT_REFLEX_RESTART: [&str; 3] = [
@@ -291,7 +292,7 @@ fn page_of(var: &str) -> &'static str {
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
-        FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
+        FRAMEGEN | SMOOTH_MODE | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
@@ -609,6 +610,7 @@ const ITEMS: &[Item] = &[
     // The launcher's own choices.
     Item { var: "DARNER_MENU_DLSS", label: "menu.setting.dlss", values: &[("quality", "menu.option.dlss.quality"), ("balanced", "menu.option.dlss.balanced"), ("performance", "menu.option.dlss.performance"), ("ultraperformance", "menu.option.dlss.ultraperformance"), ("dlaa", "menu.option.dlss.dlaa"), ("off", "menu.value.off")], live: false },
     Item { var: "DARNER_MENU_FRAMEGEN", label: "menu.setting.frame_generation", values: &[("0", "menu.value.off"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "menu.option.frame_generation.6")], live: false },
+    Item { var: SMOOTH_MODE, label: "menu.setting.smooth_mode", values: &[("0", "menu.value.off"), ("60", "16.7 FPS"), ("50", "20 FPS"), ("40", "25 FPS")], live: true },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
     Item { var: "DARNER_MENU_FG_TYPE", label: "menu.setting.frame_generation_type", values: &[("auto", "menu.value.auto"), ("dlss", "DLSS"), ("fsr", "menu.option.frame_generation_type.fsr"), ("fsr4", "menu.option.frame_generation_type.fsr4")], live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
@@ -832,6 +834,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.dlss.help.2",
             "menu.setting.dlss.help.3",
         ],
+        SMOOTH_MODE => ["menu.setting.smooth_mode.help.1", "menu.setting.smooth_mode.help.2", "menu.setting.smooth_mode.help.3"],
         FRAMEGEN => [
             "menu.setting.frame_generation.help.1",
             "menu.setting.frame_generation.help.2",
@@ -1521,6 +1524,15 @@ fn live(item: &Item) -> bool {
         || (item.var == REFLEX && crate::streamline::reflex_ready())
 }
 
+fn smooth_mode_available(menu_framegen: &str, runtime_asked: bool) -> bool {
+    match menu_framegen {
+        // A direct darner run can enable FG without supplying the launcher's F1 setting.
+        "" => runtime_asked,
+        "2" | "3" | "4" | "5" | "6" => true,
+        _ => false,
+    }
+}
+
 /// Whether the frame-rate line is shown at the top while the menu is closed
 /// (`DARNER_FPS_LINE=0`: not; the menu changes it).
 /// `DARNER_HUD_SIDE=right` (F1, FPS AND STATS POSITION): the frame-rate line and the stats
@@ -2057,7 +2069,7 @@ enum Row {
     /// A setting: its name, the value shown in `colour`, and its mark (`*`: changed, `LIVE`:
     /// applies at once). `var` names it; an on/off one is drawn as a switch (`toggle`), the
     /// others with their place among the values (`place`, from 1) and arrows.
-    Setting { label: &'static str, value: String, detail: Option<String>, colour: Rgb, mark: &'static str, var: &'static str, toggle: Option<bool>, place: Option<(usize, usize)> },
+    Setting { label: &'static str, value: String, detail: Option<String>, colour: Rgb, mark: &'static str, var: &'static str, toggle: Option<bool>, place: Option<(usize, usize)>, disabled: bool },
     /// A key binding: its name and its keys.
     Bind { label: &'static str, value: String },
     /// A line that does something when picked (an action, a save to import, the way back);
@@ -2383,7 +2395,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         } else {
             c.shade((p(LIST_LEFT), p(top + ROW_H) - hair, p(LIST_RIGHT), p(top + ROW_H)), theme::BORDER, theme::BORDER, 0.9, 0.9);
         }
-        let ink = if picked { theme::TEXT } else { theme::LABEL };
+        let ink = if matches!(row, Row::Setting { disabled: true, .. }) { theme::MUTED } else if picked { theme::TEXT } else { theme::LABEL };
         let face = row_face(picked);
         let label_x = px(LIST_LEFT + 16.0);
         let right = LIST_RIGHT - 16.0;
@@ -2721,7 +2733,9 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == LANGUAGE {
+                if i.var == SMOOTH_MODE {
+                    crate::frame::smooth_ms(&v).to_string()
+                } else if i.var == LANGUAGE {
                     saved_language().filter(|tag| !tag.is_empty()).map_or_else(
                         || "auto".to_owned(),
                         |tag| {
@@ -2760,6 +2774,10 @@ impl Menu {
     /// The value of the setting `var` as the menu holds it now.
     fn value(&self, var: &str) -> &str {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
+    }
+
+    fn disabled(&self, item: &Item) -> bool {
+        item.var == SMOOTH_MODE && !smooth_mode_available(self.value(FRAMEGEN), crate::streamline::framegen_asked())
     }
 
     /// Row `row` is left out: the picture row of the console not picked.
@@ -3018,7 +3036,8 @@ impl Menu {
                             shown = format!("{shown} (NOW: {running})");
                         }
                     }
-                    let mark = if item.var == PAGE {
+                    let disabled = self.disabled(item);
+                    let mark = if item.var == PAGE || disabled {
                         ""
                     } else if *value != self.started[row] { if live(item) { "menu.mark.changed_live" } else { "*" } } else if live(item) { "menu.mark.live" } else { "" };
                     let listed = item.values();
@@ -3026,7 +3045,7 @@ impl Menu {
                     // An on/off setting is a switch: two values, one of them ON or SHOWN.
                     let on_off = listed.len() == 2 && listed.iter().all(|(_, s)| ON_OFF.contains(s));
                     let toggle = (on_off && pick.is_none()).then_some(matches!(label, "menu.value.on" | "menu.value.shown"));
-                    Row::Setting { label: item.label, colour: value_colour(item.var, label), value: shown, detail, mark, var: item.var, toggle, place }
+                    Row::Setting { label: item.label, colour: if disabled { theme::MUTED } else { value_colour(item.var, label) }, value: shown, detail, mark, var: item.var, toggle, place, disabled }
                 } else {
                     let action = row - ITEMS.len();
                     Row::Line { text: menu_text(ACTIONS[action]).to_owned(), colour: action_colour(action, row == self.at), strong: true, action: true }
@@ -3325,6 +3344,7 @@ impl Menu {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "DARNER_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             REFLEX => crate::streamline::set_reflex_mode(value),
+            SMOOTH_MODE => crate::frame::smooth_setting().store(crate::frame::smooth_ms(value), Ordering::Relaxed),
             "DARNER_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             HUD_SIDE => {
                 hud_right().store(hud_side_right(value), Ordering::Relaxed);
@@ -3731,6 +3751,7 @@ impl Menu {
     /// Changes a setting and saves it at once: many players changed settings and closed the
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
+        if self.disabled(&ITEMS[i]) { return; }
         self.change(i, step);
         if ITEMS[i].var == PRESET {
             return;
@@ -4942,6 +4963,41 @@ mod tests {
         }
         assert_eq!(about_hdr(DisplayHdr::On(400)).unwrap().0[0], "THIS DISPLAY: HDR IS ON IN WINDOWS, PEAK 400 NITS.");
         assert!(about_hdr(DisplayHdr::Unknown).is_none());
+    }
+
+    #[test]
+    fn smooth_mode_uses_runtime_fg_when_the_launcher_setting_is_missing() {
+        assert!(smooth_mode_available("", true));
+        assert!(!smooth_mode_available("", false));
+        assert!(!smooth_mode_available("0", true));
+        assert!(smooth_mode_available("2", false));
+    }
+
+    #[test]
+    fn smooth_mode_stays_selected_when_frame_generation_is_off() {
+        let mut menu = settings_test_menu();
+        let row = ITEMS.iter().position(|i| i.var == SMOOTH_MODE).unwrap();
+        let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).unwrap();
+        assert!(live(&ITEMS[row]));
+        assert_eq!(page_of(SMOOTH_MODE), "framegen");
+        menu.values[row] = crate::frame::smooth_ms("").to_string();
+        assert_eq!(shown_value(&ITEMS[row], &menu.values[row]), tr("menu.value.off"));
+        menu.values[fg] = "0".to_owned();
+        menu.change_and_save(row, 1);
+        assert_eq!(menu.values[row], "0");
+        let path = tempfile::tempdir().unwrap();
+        let file = path.path().join("darner-settings.txt");
+        for (index, value) in ["0", "60", "50", "40"].into_iter().enumerate() {
+            assert_eq!(index_of(&ITEMS[row], value), Some(index));
+            menu.values[fg] = "2".to_owned();
+            assert!(!menu.disabled(&ITEMS[row]));
+            menu.values[row] = value.to_owned();
+            menu.values[fg] = "0".to_owned();
+            assert!(menu.disabled(&ITEMS[row]));
+            menu.change_and_save(row, 1);
+            menu.write_settings(&file).unwrap();
+            assert!(std::fs::read_to_string(&file).unwrap().lines().any(|l| l == format!("{SMOOTH_MODE}={value}")));
+        }
     }
 
     fn settings_test_menu() -> Menu {
@@ -6534,6 +6590,7 @@ mod tests {
                         colour: theme::TEXT,
                         mark: if item.var == PAGE { "" } else { "menu.mark.changed_live" },
                         var: item.var,
+                        disabled: false,
                         toggle: on_off.then_some(matches!(*shown, "menu.value.on" | "menu.value.shown")),
                         place: (of > 1).then_some((at + 1, of)),
                     })

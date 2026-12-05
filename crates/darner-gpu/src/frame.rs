@@ -75,10 +75,57 @@ struct Clock {
     first: u64,
 }
 
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+impl Clock {
+    /// Only a cap slower than the title needs a separate tick schedule.
+    fn for_wait<'a>(&'a self, smooth: &'a mut Option<Self>, cap: Duration) -> &'a Self {
+        if cap <= self.interval {
+            *smooth = None;
+            return self;
+        }
+        if smooth.as_ref().is_some_and(|c| c.interval != cap) {
+            *smooth = None;
+        }
+        smooth.get_or_insert_with(|| Self {
+            start: Instant::now(),
+            interval: cap,
+            first: LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0),
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) const SMOOTH_MODE: &str = "DARNER_GAME_INTERVAL_MS";
+
+#[cfg(any(windows, test))]
+fn smooth_cap(ms: u64, shown: impl FnOnce() -> u32) -> Duration {
+    if ms != 0 && shown() > 1 { Duration::from_millis(ms) } else { Duration::ZERO }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn smooth_ms(value: &str) -> u64 {
+    match value.trim() {
+        "40" => 40,
+        "50" => 50,
+        "60" => 60,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn smooth_setting() -> &'static AtomicU64 {
+    static MS: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    MS.get_or_init(|| AtomicU64::new(smooth_ms(&std::env::var(SMOOTH_MODE).unwrap_or_default())))
+}
+
+struct FrameClocks {
+    title: Option<Clock>,
+    smooth: Option<Clock>,
+}
+
+static CLOCK: Mutex<FrameClocks> = Mutex::new(FrameClocks { title: None, smooth: None });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
+fn clock() -> std::sync::MutexGuard<'static, FrameClocks> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -160,7 +207,7 @@ pub(crate) fn frame_drew(draws: u64) {
     };
     let wanted = by_draws(few, fast);
     let mut clock = clock();
-    let Some(c) = clock.as_mut() else { return };
+    let Some(c) = clock.title.as_mut() else { return };
     if c.interval == wanted {
         return;
     }
@@ -191,16 +238,11 @@ pub(crate) extern "system" fn set_interval(
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock() = FrameClocks {
+        title: Some(Clock { start: Instant::now(), interval, first }),
+        smooth: None,
+    };
     S_OK
 }
 
@@ -239,11 +281,17 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
+    let FrameClocks { title, smooth } = &mut *clock;
+    let c = title.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
         first: 0,
     });
+    #[cfg(windows)]
+    let cap = smooth_cap(smooth_setting().load(Ordering::Relaxed), crate::streamline::shown_per_frame);
+    #[cfg(not(windows))]
+    let cap = Duration::ZERO;
+    let c = c.for_wait(smooth, cap);
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
@@ -729,6 +777,35 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smooth_mode_follows_frames_shown_and_live_setting() {
+        assert_eq!(smooth_cap(smooth_ms("0"), || panic!("Off queried frame generation")), Duration::ZERO);
+        for setting in ["40", "50", "60"] {
+            let ms = smooth_ms(setting);
+            assert_eq!(smooth_cap(ms, || 1), Duration::ZERO);
+            assert_eq!(smooth_cap(ms, || 2), Duration::from_millis(ms));
+        }
+    }
+
+    #[test]
+    fn smooth_mode_off_keeps_the_title_clock_including_its_draw_time_origin() {
+        let mut title = Clock { start: Instant::now(), interval: SIXTIETH, first: 0 };
+        let mut smooth = None;
+        assert!(std::ptr::eq(title.for_wait(&mut smooth, Duration::ZERO), &title));
+
+        let cap = Duration::from_millis(smooth_ms("60"));
+        let start = title.for_wait(&mut smooth, cap).start;
+        // A change from frame_drew while capped re-anchors the title clock at the draw.
+        title = Clock { start: Instant::now(), interval: THIRTIETH, first: 42 };
+        let capped = title.for_wait(&mut smooth, cap);
+        assert_eq!((capped.start, capped.interval), (start, cap));
+        assert_eq!(title.for_wait(&mut smooth, Duration::from_millis(50)).interval, Duration::from_millis(50));
+        let off = title.for_wait(&mut smooth, Duration::ZERO);
+        assert!(std::ptr::eq(off, &title));
+        assert_eq!((off.interval, off.first), (THIRTIETH, 42));
+        assert!(smooth.is_none());
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {
