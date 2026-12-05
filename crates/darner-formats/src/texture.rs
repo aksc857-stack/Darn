@@ -1341,6 +1341,38 @@ impl Layout {
         // divisions, in the loop.
         debug_assert!(bw.is_power_of_two() && run.is_power_of_two());
         let bw_log2 = bw.trailing_zeros();
+        // Whole rows of 16-byte runs repeat the same x addresses on every
+        // row. The block offset sits above the XOR bits, so combine it
+        // with x once, then apply the row and slice XOR as each row is read.
+        if DETILE
+            && self.desc.dimension == Dimension::Tex2d
+            && n == 4 && run == 4
+            && m.height > 1
+            && tail_x.is_multiple_of(4) && m.width.is_multiple_of(4)
+            && m.width <= 4096 // At most 8 KiB of temporary offsets.
+        {
+            let mut offsets = Vec::new();
+            if offsets.try_reserve_exact(m.width as usize / 4).is_ok() {
+                for x in (0..m.width).step_by(4) {
+                    let tx = x + tail_x;
+                    offsets.push((u64::from(tx >> bw_log2) << log2) | axis.x(tx));
+                }
+                let (slice, _) = self.split(first);
+                let slice_base = u64::from(slice) * self.slice_size + m.offset;
+                let oz = axis.part(2, first);
+                for y in 0..m.height {
+                    let linear_row = y as usize * row_pitch;
+                    let ty = y + tail_y;
+                    let row_base = slice_base + ((u64::from(ty / bh) * columns) << log2);
+                    let oyz = axis.part(1, ty) ^ oz;
+                    for (k, &offset) in offsets.iter().enumerate() {
+                        let tiled = (row_base + (offset ^ oyz)) as usize;
+                        copy_fixed::<16, true>(src, dst, tiled, linear_row + 16 * k);
+                    }
+                }
+                return;
+            }
+        }
         for z in 0..m.depth {
             let (slice, _) = self.split(first + z);
             let slice_base = u64::from(slice) * self.slice_size + m.offset;
@@ -1765,6 +1797,42 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xor_detile_writes_only_the_addressed_bytes_of_padded_rows() {
+        // Full runs, a partial right edge, BC7's 4x4 blocks, and a row
+        // wider than the temporary column table. Check both array slices
+        // and every mip, including the shifted tail origins.
+        for (format, width, height) in [(28, 260, 133), (28, 259, 133), (98, 259, 133), (28, 4100, 2)] {
+            for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+                let mut texture = Texture::new(&TextureDesc {
+                    dimension: Dimension::Tex2d, width, height, depth_or_array: 2,
+                    mips: 0, format, samples: 1, swizzle: Swizzle::SW_64KB_D_X,
+                }).unwrap();
+                let layout = &mut texture.planes[0].layout;
+                layout.configure_xor(config);
+                let tiled: Vec<u8> = (0..layout.size).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8).collect();
+                let n = layout.desc.element_bytes as usize;
+                for (level, mip) in layout.mips.iter().enumerate() {
+                    let pitch = mip.width as usize * n + 7;
+                    let size = pitch * mip.height as usize;
+                    for slice in 0..2 {
+                        let mut expected = vec![0x91; size + 2];
+                        let mut actual = expected.clone();
+                        for y in 0..mip.height {
+                            for x in 0..mip.width {
+                                let at = layout.offset(level as u32, x, y, slice).unwrap() as usize;
+                                let out = 1 + y as usize * pitch + x as usize * n;
+                                expected[out..out + n].copy_from_slice(&tiled[at..at + n]);
+                            }
+                        }
+                        layout.detile(&tiled, level as u32, slice, &mut actual[1..size + 1], pitch, size).unwrap();
+                        assert!(actual == expected, "{format} {width} {config:?} mip {level} slice {slice}");
                     }
                 }
             }
