@@ -4408,12 +4408,20 @@ impl Guards {
         self.opened_at(block, std::time::Instant::now(), hot());
     }
 
+    /// Drops expired entries from [`Self::opened`] relative to `at`, keeping
+    /// every entry whose age is still within `hot.max(active_rest.max(50 ms))`.
+    fn prune_opened(&mut self, at: std::time::Instant, active_rest: std::time::Duration) {
+        let floor = active_rest.max(std::time::Duration::from_millis(50));
+        self.opened
+            .retain(|_, (opened, hot)| at.saturating_duration_since(*opened) < (*hot).max(floor));
+    }
+
     /// A write fault opened `block` at `at`; `hot`, as the faulting thread
     /// found [`hot`].
     fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
         const MANY: usize = 1 << 13;
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
+            self.prune_opened(at, rest());
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
@@ -10844,5 +10852,45 @@ mod fast_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prune_opened_respects_rest_floor_and_uses_fault_timestamp() {
+        let mut g = Guards {
+            protected: Blocks::new(),
+            soft: Blocks::new(),
+            clean: Blocks::new(),
+            absent: Blocks::new(),
+            held: Blocks::new(),
+            foreign: BTreeSet::new(),
+            kernel: Vec::new(),
+            changing: Vec::new(),
+            aliased: Blocks::new(),
+            opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            streak: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        };
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+
+        // With DARNER_GUARD_REST above 50 ms (e.g. 120 ms), a block opened
+        // 80 ms before `at` is still resting and must survive pruning, while
+        // one opened 150 ms before `at` is dropped.
+        g.opened.insert(1, (t0, ms(0)));
+        g.opened.insert(2, (t0 + ms(70), ms(0)));
+        g.prune_opened(t0 + ms(150), ms(120));
+        assert!(!g.opened.contains_key(&1), "150 ms old entry exceeds 120 ms rest");
+        assert!(g.opened.contains_key(&2), "80 ms old entry is still within 120 ms rest");
+
+        // With default short rest (3 ms), the 50 ms floor applies and `hot`
+        // durations above 50 ms still survive; ages are measured against `at`,
+        // not wall-clock Instant::now().
+        g.opened.clear();
+        g.opened.insert(10, (t0, ms(0)));
+        g.opened.insert(11, (t0 + ms(20), ms(0)));
+        g.opened.insert(12, (t0, ms(100)));
+        g.prune_opened(t0 + ms(60), ms(3));
+        assert!(!g.opened.contains_key(&10), "60 ms old non-hot entry dropped at 50 ms floor");
+        assert!(g.opened.contains_key(&11), "40 ms old entry kept below 50 ms floor");
+        assert!(g.opened.contains_key(&12), "60 ms old hot(100 ms) entry kept");
     }
 }
