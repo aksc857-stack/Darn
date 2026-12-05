@@ -135,8 +135,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // The title's "highest" job threads held at normal, below the submitting thread and those
-    // helpers; time critical (audio) kept (Series S bench, RTX 5070 + Ryzen 5 7500X3D: frame time
-    // in the heavy part 44.7 -> 40.8 ms, p99 55.6 -> 50.5 ms, textures shown in time far more often)
+    // helpers; time critical (audio) kept: frame time in the heavy part of the Series S bench
+    // about 4 ms lower, p99 about 5 ms lower (#199)
     ("DARNER_TITLE_PRIORITY_MAX", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("DARNER_WC_NO_BACK", "1"),
@@ -154,11 +154,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("DARNER_PRELUDE_UPLOADS", "1"),
     ("DARNER_SHOW_NEW_LATER", "1"),
-    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
-    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
-    // The device losses that kept this off are where the switch is read.
-    // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("DARNER_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in blocks of their own with a discrete NVIDIA card: about
+    // 2.4 GB less on the card at the bench, twice as many textures kept while driving.
+    // Other cards keep 64 KiB steps until tested ("1" puts them on any card, "0" off).
+    ("DARNER_POOL_SMALL", "auto"),
     ("DARNER_TABLED_REREAD", "1"),
     ("DARNER_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -342,6 +341,9 @@ fn free_gb(path: &std::path::Path) -> Option<u64> {
 
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 
+/// `DARNER_PRELOAD_KEEP_MARKS=1` (off by default): a translator change keeps `warm-done.txt`.
+const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
+
 const KEPT: &[&str] = &[
     "DARNER_HOME",
     // (Said by `darner_core::folders::apply`: these two came from F1's picks, not from Windows.)
@@ -349,6 +351,7 @@ const KEPT: &[&str] = &[
     "DARNER_CACHE_DIR_PICKED",
     darner_core::i18n::LANGUAGE,
     "DARNER_KEEP_OLD_SHADERS",
+    KEEP_MARKS,
     "DARNER_ADAPTER",
     "DARNER_CONFIG",
     "DARNER_GAME_DIR",
@@ -383,6 +386,16 @@ const AUTO_SWITCHES: &str = "DARNER_AUTO_SWITCHES";
 /// (answered either way), so it is never asked again.
 const AUTO_OFFERED: &str = "DARNER_MENU_AUTO_OFFERED";
 
+/// Whether the player can be asked a question here: what they type comes from a console, and
+/// what we print goes straight to one. A launcher that reads our output line by line
+/// (`Play-MyRig.cmd`, `scripts\play-rig.ps1`) shows a question that ends without a new line
+/// only when something else ends the line, so the start waited, unseen, for an answer (the
+/// first-start offer of auto-detect's picks, 2026-12-03). Not asked, each question's own
+/// no-console path runs.
+fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Whether the first-start offer is still due: auto-detect never wrote to this file (no
 /// `DARNER_MENU_AUTO` mark) and the offer was not made before.
 fn auto_offer_due(lines: &[(String, String)]) -> bool {
@@ -397,7 +410,7 @@ fn auto_offer_due(lines: &[(String, String)]) -> bool {
 fn offer_auto_detect(home: &Path) {
     let file = darner_hle::settings::file_in(home);
     let lines = darner_hle::settings::read(&file).unwrap_or_default();
-    if !auto_offer_due(&lines) || !std::io::stdin().is_terminal() {
+    if !auto_offer_due(&lines) || !can_ask() {
         return;
     }
     let rec = darner_hle::rig::recommend(&darner_hle::rig::detect());
@@ -535,6 +548,7 @@ fn default_bindings(file: &Path) -> std::io::Result<()> {
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
+const REFLEX_MODES: [&str; 3] = ["off", "on", "boost"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
@@ -564,6 +578,8 @@ pub(crate) struct Play {
     no_framegen_ready: bool,
     #[arg(help = i18n::text("cli.play.fg_type"), long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
+    #[arg(help = i18n::text("cli.play.reflex"), long, default_value = "off", value_parser = REFLEX_MODES)]
+    reflex: String,
     #[arg(help = i18n::text("cli.play.fps"), long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
     #[arg(help = i18n::text("cli.play.set"), long = "set", value_name = "NAME=VALUE")]
@@ -637,7 +653,8 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
     let Some(id) = darner_hle::modules::d3d12x::shader_translator_id() else { return };
     let Ok(cfg) = darner_core::Config::load() else { return };
-    match clear_stale_in(&cfg.cache_dir, &id) {
+    let env_is_1 = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    match clear_stale_in(&cfg.cache_dir, &id, keeps_marks(env_is_1(KEEP_MARKS), env_is_1("DARNER_WARM_SHARED"))) {
         Ok(Some(freed)) => println!(
             "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
             freed as f64 / 1e6
@@ -647,10 +664,19 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
 }
 
+/// Whether a translator change keeps the done marks (`DARNER_PRELOAD_KEEP_MARKS=1`). The marks are
+/// named by the translated code (`known::names`) under a fingerprint without the translator, so a
+/// pipeline whose translation changed has a new name and is made again; one that did not keeps its
+/// mark, and the driver's cache (by content) answers for it. Not with `DARNER_WARM_SHARED=1`: those
+/// marks mean "stored in the host pipeline library", which this change deletes.
+fn keeps_marks(switch: bool, shared: bool) -> bool {
+    switch && !shared
+}
+
 /// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
 /// artifacts of another translator than `id` (or had no mark) and they were
 /// deleted; the mark then names `id`.
-fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+fn clear_stale_in(cache: &Path, id: &str, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
     let old = match std::fs::read(&mark) {
         Ok(bytes) => String::from_utf8(bytes).ok(),
@@ -660,7 +686,7 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let freed = clear_stale_artifacts_in(cache)?;
+    let freed = clear_stale_artifacts_in(cache, keep_marks)?;
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
@@ -668,9 +694,9 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
 
 /// Whether a direct entry in `cache/pipelines` is a translator-dependent host
 /// build artifact rather than part of the title's recorded pipeline book.
-fn is_stale_pipeline_entry(name: &str) -> bool {
+fn is_stale_pipeline_entry(name: &str, keep_marks: bool) -> bool {
     name == "adapters"
-        || name == "warm-done.txt"
+        || (name == "warm-done.txt" && !keep_marks)
         || name == "warm-bad.txt"
         || name.starts_with("host-pipelines.")
 }
@@ -680,7 +706,7 @@ fn is_stale_pipeline_entry(name: &str) -> bool {
 /// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
 /// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
 /// present and removed.
-fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+fn clear_stale_artifacts_in(cache: &Path, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mut removed = false;
     let mut freed = 0u64;
     let shaders = cache.join("shaders");
@@ -695,7 +721,7 @@ fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !is_stale_pipeline_entry(name) {
+            if !is_stale_pipeline_entry(name, keep_marks) {
                 continue;
             }
             let path = entry.path();
@@ -749,17 +775,33 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
         Ok(crate::preload_ui::Outcome::PlayNow) => {
+            keep_progress(warmup_mark);
             let minutes = format!("{:.1}", began.elapsed().as_secs_f64() / 60.0);
             println!("{}", tr_format("play.preload.play_now", &[&minutes]));
             return;
         }
         Ok(crate::preload_ui::Outcome::Quit) => {
+            keep_progress(warmup_mark);
             println!("{}", tr("play.preload.quit"));
             std::process::exit(0);
         }
         Err(e) => Err(e),
     };
+    if !matches!(&done, Ok(s) if s.success()) {
+        keep_progress(warmup_mark);
+    }
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+/// `DARNER_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
+/// (`preload_resume`), for the next start to say how much is left. A record that cannot be
+/// written is said and costs nothing: the next start asks as it always did.
+fn keep_progress(mark: Option<&Path>) {
+    let Some(mark) = mark.filter(|_| crate::preload_resume::on()) else { return };
+    let partial = crate::preload_ui::partial();
+    if let Err(e) = crate::preload_resume::write(mark, &partial) {
+        println!("DARNER_PRELOAD_RESUME: could not write {}: {e}", crate::preload_resume::path_for(mark).display());
+    }
 }
 
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
@@ -767,6 +809,9 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
     match done {
         Ok(s) if s.success() => {
             if let Some(mark) = warmup_mark {
+                if crate::preload_resume::on() {
+                    crate::preload_resume::clear(mark);
+                }
                 // The marker records a completed preload. Its presence alone matters.
                 let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
                     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
@@ -1055,6 +1100,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_DUALSENSE",
         "DARNER_DLSS_PRESET",
         "DARNER_MOVIE_GATE",
+        "DARNER_SKIP_BINK",
         "DARNER_MFG_UNLOCKER",
         "DARNER_FORCE_MFG_RTX40",
         "DARNER_TEXTURE_QUALITY",
@@ -1068,6 +1114,7 @@ fn players_own(key: &str) -> bool {
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
         "DARNER_TEARING",
         "DARNER_SHARPEN",
+        "DARNER_REFLEX",
         "DARNER_KEY_STICK_MENU",
         "DARNER_SHOW_CONSOLE",
     ];
@@ -1251,6 +1298,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
         .unwrap_or(o.fps);
+    let reflex = match saved("DARNER_REFLEX") {
+        Some("" | "off") => "off",
+        Some("on") => "on",
+        Some("boost") => "boost",
+        _ => o.reflex.as_str(),
+    };
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1334,9 +1387,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert("DARNER_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
+    if reflex != "off"
+        && let Some(dir) = streamline
+    {
+        s.insert("DARNER_REFLEX".to_owned(), reflex.to_owned());
+        s.entry("DARNER_STREAMLINE_DIR".to_owned()).or_insert_with(|| dir.to_string_lossy().into_owned());
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
-    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_")) {
+    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_") && k != "DARNER_REFLEX") {
         if k == "DARNER_TEXTURE_ROOM_PERCENT" {
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
@@ -1365,6 +1424,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    if s.get("DARNER_REFLEX").is_some_and(|v| matches!(v.as_str(), "" | "off")) {
+        s.remove("DARNER_REFLEX");
     }
     if ultra {
         // Over the rows and `--set`: every pass that costs and can go, goes.
@@ -1448,7 +1510,7 @@ fn s_output_switches(saved: Option<&str>) -> Option<&'static [(&'static str, &'s
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
-fn stamp(seconds: u64) -> String {
+pub(crate) fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     // (Howard Hinnant's civil-from-days.)
     let z = days as i64 + 719_468;
@@ -1624,7 +1686,7 @@ fn offer_dlss(picked: bool) {
         return;
     }
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         println!("{}", tr("play.dlss.missing"));
         return;
     }
@@ -1668,7 +1730,7 @@ pub(crate) fn get_fsr() -> Result<()> {
 fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         println!("{}", tr("play.fsr.missing"));
         return;
     }
@@ -1752,6 +1814,20 @@ fn player_set(menu: &[(String, String)], o: &Play, key: &str) -> bool {
         || std::env::var_os(key).is_some()
 }
 
+/// The breakable glass's alpha prepass pixel shader, left out on AMD cards (see `prepare`).
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// `list` (a DARNER_LEAVE_OUT value, hashes split by commas) with `hash` added once.
+fn with_left_out(list: &str, hash: &str) -> String {
+    if list.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)) {
+        list.to_owned()
+    } else if list.trim().is_empty() {
+        hash.to_owned()
+    } else {
+        format!("{},{hash}", list.trim_end_matches(','))
+    }
+}
+
 /// An AMD Radeon card, by its adapter name ("AMD Radeon RX 9070 XT", "Radeon RX 6600 XT").
 fn amd_card(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -1760,6 +1836,12 @@ fn amd_card(name: &str) -> bool {
 
 /// An AMD RDNA 2 / 3 / 3.5 (e.g. Radeon 8060S, 890M) / 4 card that can use
 /// AMD's PC FidelityFX FSR 4 upscaler (with FSR 3.1 fallback where FSR 4 is absent).
+/// Whether a frame generation type (F1's, or `--fg-type`) is FSR 4 on an AMD card FSR 4 runs
+/// on: AUTO, and FSR 3, which needs DLSS (see `prepare`).
+fn amd_takes_fsr4(fg_type: &str) -> bool {
+    matches!(fg_type, "auto" | "fsr")
+}
+
 fn amd_fsr4_card(name: &str) -> bool {
     if !amd_card(name) {
         return false;
@@ -1809,7 +1891,7 @@ pub(crate) fn get_mfg() -> Result<()> {
 fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     let Ok(to) = mfg_home() else { return false };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         return false;
     }
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
@@ -1849,15 +1931,16 @@ fn force_mfg(s: &mut std::collections::BTreeMap<String, String>) {
     }
 }
 
-/// With MFG Unlocker on: the DLL, fetched first where it is missing (no question: turning it on
-/// was the choice). `None`: not there (the reason said).
+/// With MFG Unlocker on: the DLL. The fetcher runs every start: it checks the installed version
+/// and replaces an older build with v1.7.3 (and does nothing when that release is already there),
+/// so no hash is kept. A failed fetch keeps the copy already installed. `None`: not there (the
+/// reason said).
 fn mfg_dll() -> Option<PathBuf> {
     let to = mfg_home().ok()?;
     let dll = to.join(MFG_DLL);
-    if !dll.is_file() {
-        println!("MFG UNLOCKER is on and not on this PC yet: downloading it.");
-        if let Err(e) = fetch_mfg(&to) {
-            println!("{e:#}");
+    if let Err(e) = fetch_mfg(&to) {
+        println!("{e:#}");
+        if !dll.is_file() {
             return None;
         }
     }
@@ -1913,6 +1996,98 @@ pub(crate) fn load_mfg_from_menu() {
     if let Some(dll) = mfg_dll() {
         load_mfg_dll(&dll);
     }
+}
+
+/// The DLSS 5 DLL MFG Unlocker loads from beside the program, the release's archive, and where
+/// that archive comes from when it is not on the PC yet.
+const DLSS5_DLL: &str = "nvngx_dlssnr.dll";
+const DLSS5_ZIP: &str = "nvngx_dlssnr.zip";
+const DLSS5_URL: &str = "https://github.com/skyflarefox/Optiscaller-20-30-40-50/releases/download/dlss5/nvngx_dlssnr.zip";
+
+/// Every start: puts `nvngx_dlssnr.dll` beside `darner.exe`, replacing an older copy, so MFG
+/// Unlocker (RTXMFG, the Backspace menu) finds DLSS 5 where it looks. The DLL is taken out of
+/// `nvngx_dlssnr.zip` when that sits beside the program (the release's own archive); otherwise the
+/// copy kept in `%LOCALAPPDATA%\darner\dlss5` is copied over. A failure leaves what is already
+/// there.
+pub(crate) fn ensure_dlss5() {
+    let Some(here) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    let target = here.join(DLSS5_DLL);
+    let zip = find_dlss5_zip(&here).or_else(|| {
+        println!("DLSS 5: {DLSS5_ZIP} not found; downloading it (about 114 MB).");
+        download_dlss5_zip(&here)
+    });
+    if let Some(zip) = zip {
+        let command = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            zip.display(),
+            here.display()
+        );
+        let done = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
+            .status()
+            .is_ok_and(|s| s.success());
+        if done && target.is_file() {
+            println!("DLSS 5: {DLSS5_DLL} extracted beside darner.exe ({}).", here.display());
+            return;
+        }
+        println!("DLSS 5: could not extract {DLSS5_ZIP}; keeping the copy already beside darner.exe.");
+    }
+    let cache = home().ok().map(|h| h.join("dlss5").join(DLSS5_DLL));
+    let Some(cache) = cache.filter(|p| p.is_file()) else {
+        return;
+    };
+    let size = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    if target.is_file() && size(&target) == size(&cache) {
+        return;
+    }
+    match std::fs::copy(&cache, &target) {
+        Ok(_) => println!("DLSS 5: {DLSS5_DLL} copied beside darner.exe ({}).", here.display()),
+        Err(e) => println!("DLSS 5: could not copy {DLSS5_DLL} beside darner.exe ({e})."),
+    }
+}
+
+/// `nvngx_dlssnr.zip` beside `here`, in one of the folders above it (a start from
+/// `target\release` finds the release's archive in the repository or game folder), or in the
+/// current folder.
+fn find_dlss5_zip(here: &Path) -> Option<PathBuf> {
+    let mut dir = Some(here);
+    for _ in 0..6 {
+        let d = dir?;
+        let zip = d.join(DLSS5_ZIP);
+        if zip.is_file() {
+            return Some(zip);
+        }
+        dir = d.parent();
+    }
+    let zip = std::env::current_dir().ok()?.join(DLSS5_ZIP);
+    zip.is_file().then_some(zip)
+}
+
+/// Downloads the release's `nvngx_dlssnr.zip` into `here` (curl when Windows has it, else
+/// PowerShell). `None`: it did not arrive.
+fn download_dlss5_zip(here: &Path) -> Option<PathBuf> {
+    let dest = here.join(DLSS5_ZIP);
+    let curl = std::process::Command::new("curl.exe")
+        .args(["--location", "--fail", "--silent", "--show-error", "--output"])
+        .arg(&dest)
+        .arg(DLSS5_URL)
+        .status()
+        .is_ok_and(|s| s.success());
+    if curl && dest.is_file() {
+        return Some(dest);
+    }
+    let command = format!(
+        "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+        DLSS5_URL,
+        dest.display()
+    );
+    let done = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
+        .status()
+        .is_ok_and(|s| s.success());
+    (done && dest.is_file()).then_some(dest)
 }
 
 /// Loads every mod DLL of `%LOCALAPPDATA%\darner\mods`, by name, after MFG Unlocker's own
@@ -2099,7 +2274,7 @@ fn check_shader_model() -> Result<()> {
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
-        let yes = if std::io::stdin().is_terminal() {
+        let yes = if can_ask() {
             print!("{}", tr("play.download_single"));
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
@@ -2238,6 +2413,41 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
+/// `DARNER_WARM_SHARED=1` in this start's settings: the preload's marks leave the program
+/// out (see `warm::run`, "Warm once per translator"). Settings only: `prepare` clears every
+/// `DARNER_*` variable of the environment and sets these, so `warm::shared_on` (environment)
+/// reads the same value afterwards; an environment value not in the settings is cleared.
+fn shared_marks(s: &BTreeMap<String, String>) -> bool {
+    s.get("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
+}
+
+/// The file that says a preload finished for this translator, card and driver,
+/// whatever darner.exe made it: `<home>\warmed\shared-<hash>`. `None`: no translator id.
+fn shared_mark(home: &Path) -> Option<PathBuf> {
+    let id = darner_hle::modules::d3d12x::shader_translator_id()?;
+    let card = darner_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    Some(shared_mark_in(home, &id, &card, darner_shader::emit::host::adapter_driver()))
+}
+
+fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"shared-library");
+    h.update(translator.as_bytes());
+    h.update(&[0]);
+    h.update(card.as_bytes());
+    h.update(&driver.to_le_bytes());
+    home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
+}
+
+/// The mark the window waits for: the content mark (`by_content`) when there is
+/// one and it is not there yet, else this exe's ([`warmup_mark`]).
+fn window_mark(home: &Path, program: &Path, by_content: Option<&Path>) -> Option<PathBuf> {
+    match by_content {
+        Some(mark) => (!mark.is_file()).then(|| mark.to_path_buf()),
+        None => warmup_mark(home, program),
+    }
+}
+
 /// This process was started again by an earlier one (F1's restart, or the title's own).
 fn relaunched() -> bool {
     std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
@@ -2302,8 +2512,18 @@ impl Ready {
 /// pipeline book has no host pipelines made from it (deleted by hand, cleared,
 /// or of an earlier translator).
 pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
-    if ready.warmup_mark.is_some() {
-        return ready.warmup_mark.clone();
+    if let Some(mark) = &ready.warmup_mark {
+        // `DARNER_PRELOAD_RESUME=1`: an earlier preload of this darner.exe stopped and left a record.
+        // It says nothing is left (the library was saved): the mark is written and no window opens.
+        // Otherwise the window opens and says how much was left. No record: as before.
+        match resumed(mark) {
+            Some(crate::preload_resume::Resume::Finished) => {}
+            Some(crate::preload_resume::Resume::Open(left)) => {
+                crate::preload_ui::set_resume(left);
+                return ready.warmup_mark.clone();
+            }
+            None => return ready.warmup_mark.clone(),
+        }
     }
     // A start whose shaders are not fully preloaded opens the preload window (user, 2026-12-02);
     // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart.
@@ -2317,6 +2537,42 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         println!("{}", tr("play.preload.duration"));
     }
     empty.then(|| ready.preload_mark.clone()).flatten()
+}
+
+/// What the progress record beside `mark` decides, with the switch on and a whole record there.
+/// `Finished` writes the mark (and drops the record): the start then goes on to the checks that follow.
+fn resumed(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    if crate::preload_resume::on() { resumed_from_record(mark) } else { None }
+}
+
+/// Whether the start says "not fully preloaded": always, except with `DARNER_PRELOAD_RESUME` on and a
+/// record that saw the end (`preload_needed` then writes the mark and says the preload had finished).
+/// Reads the record only; nothing is written here.
+fn says_not_preloaded(mark: &Path, resume_on: bool) -> bool {
+    !(resume_on
+        && crate::preload_resume::read(mark).is_some_and(|p| p.decide() == crate::preload_resume::Resume::Finished))
+}
+
+/// [`resumed`], whatever the switch says.
+fn resumed_from_record(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    let decision = crate::preload_resume::read(mark)?.decide();
+    if decision == crate::preload_resume::Resume::Finished {
+        let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark).map(drop)
+        });
+        match written {
+            Ok(()) => {
+                crate::preload_resume::clear(mark);
+                println!("DARNER_PRELOAD_RESUME: the earlier preload had finished; not asking again");
+            }
+            // Not written: the window opens as it always did.
+            Err(e) => {
+                println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+                return None;
+            }
+        }
+    }
+    Some(decision)
 }
 
 /// The title's pipeline book is there (what a preload makes from) but no host
@@ -2374,18 +2630,38 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
         println!("{}", tr("play.safe_start"));
     }
-    let picked = menu.iter().rev().find(|(k, _)| k == "DARNER_MENU_DLSS").map(|(_, v)| v.as_str());
+    let picked = menu.iter().rev().find(|(k, _)| k == "DARNER_MENU_DLSS").map(|(_, v)| v.clone());
+    let picked_reflex = menu
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "DARNER_REFLEX")
+        .is_some_and(|(_, v)| matches!(v.as_str(), "on" | "boost"));
     let mut effective = o.clone();
-    if effective.fg_type == "auto"
-        && !menu.iter().any(|(k, _)| k == "DARNER_MENU_FG_TYPE")
-        && darner_hle::streamline::adapter_name().is_some_and(|c| amd_fsr4_card(&c))
-    {
+    // AMD cards FSR 4 runs on: AUTO, or FSR 3 (which needs DLSS for the upscaling and so never
+    // runs on them), is FSR 4. AUTO saved by F1 counted as a choice before, and frame generation
+    // stayed off on those cards (2026-12-03: RX 9070 XT, "FSR 3 frame generation stays off").
+    let fg_chosen = menu
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "DARNER_MENU_FG_TYPE" && FG_TYPES.contains(&v.as_str()))
+        .map_or(effective.fg_type.clone(), |(_, v)| v.clone());
+    if amd_takes_fsr4(&fg_chosen) && darner_hle::streamline::adapter_name().is_some_and(|c| amd_fsr4_card(&c)) {
+        if fg_chosen == "fsr" {
+            println!("AMD card: FSR 3 frame generation needs DLSS, which AMD cards do not have; FSR 4 is used.");
+        }
         effective.fg_type = "fsr4".to_owned();
+        for (k, v) in &mut menu {
+            if k == "DARNER_MENU_FG_TYPE" {
+                *v = "fsr4".to_owned();
+            }
+        }
     }
     let (planned, _) = settings(&effective, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("DARNER_PC_FSR").is_some_and(|v| v == "1");
-    if !uses_pc_fsr && planned.contains_key("DARNER_DLSS") && streamline_dir(&here).is_none() {
-        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+    if ((!uses_pc_fsr && planned.contains_key("DARNER_DLSS")) || planned.contains_key("DARNER_REFLEX"))
+        && streamline_dir(&here).is_none()
+    {
+        offer_dlss(picked.as_deref().is_some_and(|d| DLSS_MODES.contains(&d)) || picked_reflex);
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(&effective, &menu, streamline.as_deref());
@@ -2425,6 +2701,18 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && darner_hle::streamline::adapter_name().is_some_and(|c| amd_card(&c))
     {
         s.insert("DARNER_VIEW_START_REMAINDER".to_owned(), "0".to_owned());
+    }
+    // The breakable glass's alpha prepass (pixel cad3ecfdcdcf2a7d, with vertex 4afb138ba2e54313)
+    // is left out on AMD cards: AMD's shader compiler faulted building its pipeline in every
+    // AMD crash report on v2026.12.03.01 that named one (8 logs, RX 9060 XT, RX 7900 XTX and
+    // others, drivers 26.6.2 and 26.10.44, amdxc64.dll+0xd7d464/+0xd7d274/+0xcde82c), at start.
+    // DARNER_AMD_GLASS_PREPASS=1 keeps it.
+    if std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_none_or(|v| v != "1")
+        && s.get("DARNER_AMD_GLASS_PREPASS").is_none_or(|v| v != "1")
+        && darner_hle::streamline::adapter_name().is_some_and(|c| amd_card(&c))
+    {
+        let list = s.entry("DARNER_LEAVE_OUT".to_owned()).or_default();
+        *list = with_left_out(list, AMD_GLASS_PREPASS);
     }
     // The relay (DARNER_RELAY) at stage 0 on AMD cards unless the player set it (the settings
     // file, F1, `--set` or the environment). Players' AMD runs with ray tracing off, 2026-12-02/03:
@@ -2494,9 +2782,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a
     // restart (F1's, or the title's own): the start before it already asked.
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
-    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
-    let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
-    if warmup_mark.is_some() {
+    // `DARNER_WARM_SHARED=1`: the preload's "done" mark is by content (translator, card, driver), not by
+    // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
+    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
+    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    if let Some(mark) = &warmup_mark
+        && says_not_preloaded(mark, crate::preload_resume::on())
+    {
         println!("{}", tr("play.preload.incomplete"));
         println!("{}", tr("play.preload.skip_hint"));
     }
@@ -2624,6 +2917,9 @@ fn restart_args(o: &Play) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.reflex != "off" {
+        args.extend(["--reflex".to_owned(), quoted(&o.reflex)]);
+    }
     for more in &o.more {
         // The running environment already carries this count. Let F1's saved choice win on restart.
         if darner_core::renamed::new_names(more).split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(PRELOAD_JOBS)) {
@@ -2884,7 +3180,7 @@ mod tests {
             put(file, 9);
         }
         put("images/title.dll", 7);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), Some(29));
         assert!(!cache.join("shaders").exists());
         for gone in [
             "pipelines/host-pipelines.bin",
@@ -2904,27 +3200,61 @@ mod tests {
         // The same translator: what it made is kept.
         put("shaders/00/b.bin", 4);
         put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join("shaders/00/b.bin").is_file());
         assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
         // Another one: deleted again, the pipeline book still kept, and the mark names it.
-        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        assert_eq!(clear_stale_in(&cache, "newer 1", false).unwrap(), Some(12));
         for kept in book {
             assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
         }
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
         // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
         let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
-        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "newest 1", false).unwrap(), None);
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
         for kept in book {
             assert!(cache.join(kept).is_file());
         }
         // No cache yet: nothing to delete, the mark is written.
         let _ = std::fs::remove_dir_all(&cache);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join(TRANSLATOR_MARK).is_file());
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn done_marks_survive_a_translator_change_only_when_asked() {
+        let cache = std::env::temp_dir().join(format!("darner-keep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"0123456789abcdef name
+").unwrap();
+        };
+        let all = ["shaders/00/a.bin", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt", "pipelines/warm-done.txt"];
+        for file in all {
+            put(file);
+        }
+        // Kept: the mark. Everything else of another translator goes as before.
+        assert!(clear_stale_in(&cache, "new 1", true).unwrap().is_some());
+        assert!(cache.join("pipelines/warm-done.txt").is_file());
+        for gone in ["shaders", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt"] {
+            assert!(!cache.join(gone).exists(), "{gone}");
+        }
+        // Off: deleted, exactly as on main.
+        for file in all {
+            put(file);
+        }
+        assert!(clear_stale_in(&cache, "newer 1", false).unwrap().is_some());
+        assert!(!cache.join("pipelines/warm-done.txt").exists());
+        let _ = std::fs::remove_dir_all(&cache);
+        // The switch is off by default and never with shared marks.
+        assert!(!keeps_marks(false, false));
+        assert!(keeps_marks(true, false));
+        assert!(!keeps_marks(true, true));
+        assert!(stale_switch("DARNER_PRELOAD") && !stale_switch(KEEP_MARKS));
     }
 
     #[test]
@@ -2947,6 +3277,83 @@ mod tests {
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    #[test]
+    fn shared_preload_mark_is_by_content_not_by_exe() {
+        let home = Path::new("h");
+        let a = shared_mark_in(home, "t1", "card", 7);
+        assert_eq!(a, shared_mark_in(home, "t1", "card", 7));
+        assert_ne!(a, shared_mark_in(home, "t2", "card", 7), "translator");
+        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7), "card");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 8), "driver");
+        assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+    }
+
+    #[test]
+    fn two_exes_share_the_window_mark_only_when_asked() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
+        std::fs::write(&one, b"build one").unwrap();
+        std::fs::write(&two, b"build two").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        // Off: each exe has its own mark.
+        assert_ne!(window_mark(dir.path(), &one, None), window_mark(dir.path(), &two, None));
+        // On: both wait for the same mark; once one preload wrote it, neither opens the window.
+        assert_eq!(window_mark(dir.path(), &one, Some(&shared)), Some(shared.clone()));
+        assert_eq!(window_mark(dir.path(), &two, Some(&shared)), Some(shared.clone()));
+        finish_preload(Ok(std::process::ExitStatus::from_raw(0)), Some(&shared), 0.0);
+        assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
+        assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+        // Off again: the exe's own mark is still missing.
+        assert!(window_mark(dir.path(), &two, None).is_some());
+    }
+
+    #[test]
+    fn shared_marks_follow_the_setting() {
+        let on = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned())]);
+        let off = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "0".to_owned())]);
+        assert!(shared_marks(&on));
+        assert!(!shared_marks(&off));
+        // Not in the settings: the environment's value is cleared by `prepare`, so it counts for nothing.
+        assert!(!shared_marks(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_record_that_saw_the_end_writes_the_mark_and_another_opens_the_window() {
+        use crate::preload_resume::{Left, Partial, Resume, path_for, read, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert_eq!(resumed_from_record(&mark), None);
+
+        let stopped = Partial { step: 2, done: 100, total: 400, finished: false };
+        write(&mark, &stopped).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Open(Some(Left { count: 300, files: false }))));
+        assert!(!mark.exists());
+        assert_eq!(read(&mark), Some(stopped));
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Finished));
+        assert!(mark.is_file());
+        assert!(!path_for(&mark).exists());
+    }
+
+    #[test]
+    fn the_not_preloaded_warning_is_not_said_for_a_finished_record() {
+        use crate::preload_resume::{Partial, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert!(says_not_preloaded(&mark, true), "no record");
+        assert!(says_not_preloaded(&mark, false));
+
+        write(&mark, &Partial { step: 2, done: 100, total: 400, finished: false }).unwrap();
+        assert!(says_not_preloaded(&mark, true), "unfinished record");
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert!(!says_not_preloaded(&mark, true), "finished record");
+        assert!(says_not_preloaded(&mark, false), "switch off: as on main");
+        assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
@@ -2981,6 +3388,7 @@ mod tests {
             framegen_ready: false,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
+            reflex: "off".to_owned(),
             fps: 1000,
             more: Vec::new(),
             preload: false,
@@ -3402,6 +3810,33 @@ DARNER_THIN=
         assert_eq!(s.get("DARNER_THIN"), None);
     }
 
+    /// A player's own `DARNER_TEX_PARK_LESS_SETTLE=0` in the settings file wins over the
+    /// launcher's frame generation default (players asked how to turn it off, 2026-12-03).
+    #[test]
+    fn auto_and_fsr_3_are_fsr_4_on_amd_cards_that_run_it() {
+        assert!(amd_takes_fsr4("auto") && amd_takes_fsr4("fsr"));
+        assert!(!amd_takes_fsr4("fsr4") && !amd_takes_fsr4("dlss"));
+    }
+
+    #[test]
+    fn the_glass_prepass_is_added_to_a_leave_out_list_once() {
+        assert_eq!(with_left_out("", AMD_GLASS_PREPASS), "cad3ecfdcdcf2a7d");
+        assert_eq!(with_left_out("02384a60fda6f2d0,731a39171b568298", AMD_GLASS_PREPASS), "02384a60fda6f2d0,731a39171b568298,cad3ecfdcdcf2a7d");
+        assert_eq!(with_left_out("a,CAD3ECFDCDCF2A7D", AMD_GLASS_PREPASS), "a,CAD3ECFDCDCF2A7D");
+        assert_eq!(with_left_out("a,", AMD_GLASS_PREPASS), "a,cad3ecfdcdcf2a7d");
+    }
+
+    #[test]
+    fn a_saved_settle_off_beats_the_frame_generation_default() {
+        let menu = parse_menu("DARNER_MENU_FRAMEGEN=2
+DARNER_MENU_DLSS=quality
+DARNER_TEX_PARK_LESS_SETTLE=0
+");
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(s.get("DARNER_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(s.get("DARNER_TEX_PARK_LESS_SETTLE").map(String::as_str), Some("0"));
+    }
+
     #[test]
     fn what_the_menu_saved_goes_over_the_options() {
         let menu = parse_menu(
@@ -3790,5 +4225,25 @@ DARNER_MENU_S_RES=360
         assert!(!auto_offer_due(&parse_menu("DARNER_MENU_AUTO_OFFERED=1\r\n")));
         assert!(!auto_offer_due(&parse_menu("DARNER_MENU_AUTO=tier=2;DARNER_MENU_PRESET=low\r\n")));
         assert!(players_own(AUTO_OFFERED));
+    }
+
+    #[test]
+    fn standalone_reflex_sets_streamline_dir_and_survives_menu_roundtrip() {
+        assert!(players_own("DARNER_REFLEX"));
+        let mut o = options();
+        o.dlss = "off".to_owned();
+        o.reflex = "boost".to_owned();
+        let (s, _) = settings(&o, &[], Some(Path::new("nvidia-sdk")));
+        assert_eq!(s.get("DARNER_REFLEX").map(String::as_str), Some("boost"));
+        assert_eq!(s.get("DARNER_STREAMLINE_DIR").map(String::as_str), Some("nvidia-sdk"));
+        assert!(!s.contains_key("DARNER_DLSS"));
+
+        // Saved empty value in F1 (OFF) overrides CLI --reflex and clears DARNER_REFLEX.
+        let (s, _) = settings(&o, &parse_menu("DARNER_REFLEX=\r\n"), Some(Path::new("nvidia-sdk")));
+        assert!(!s.contains_key("DARNER_REFLEX"));
+
+        // Restart args omit default "off" and preserve explicit "on"/"boost".
+        assert!(!restart_args(&options()).contains("--reflex"));
+        assert!(restart_args(&o).contains("--reflex 'boost'"));
     }
 }
