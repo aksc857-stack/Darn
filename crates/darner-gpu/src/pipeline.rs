@@ -83,8 +83,10 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+type ShaderSlots = HashMap<[u8; 32], Arc<OnceLock<Arc<Shader>>>>;
+
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<ShaderSlots>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -112,32 +114,37 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let slot = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()).or_default();
+        if let Some(shader) = slot.get() {
+            return Arc::clone(shader);
+        }
+        Arc::clone(slot)
+    };
+    // Classification scans and the container copy can run concurrently for
+    // different shaders. The same bytes still get one shader and translation.
+    Arc::clone(slot.get_or_init(|| {
+        KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
+        Arc::new(Shader {
+            stage,
+            hash: full.to_hex()[..16].to_owned(),
+            container: bytes.to_vec(),
             #[cfg(windows)]
-            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-                #[cfg(windows)]
-                masked: false,
-                #[cfg(windows)]
-                masked_twin: OnceLock::new(),
-            })
+            ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+            #[cfg(windows)]
+            mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+            #[cfg(windows)]
+            translated: OnceLock::new(),
+            #[cfg(windows)]
+            masked: false,
+            #[cfg(windows)]
+            masked_twin: OnceLock::new(),
         })
-        .clone()
+    }))
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1356,6 +1363,27 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_lookups_share_the_initialised_shader() {
+        const BYTES: &[u8] = b"synthetic:CS_CacheScreenSpaceRadiance:concurrent shader";
+        let start = std::sync::Barrier::new(8);
+        let shaders = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| {
+                    start.wait();
+                    super::shader("compute", BYTES)
+                }))
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        for shader in &shaders {
+            assert!(std::sync::Arc::ptr_eq(shader, &shaders[0]));
+            assert_eq!(shader.container, BYTES);
+            #[cfg(windows)]
+            assert_eq!(shader.ambient, Some(crate::ambient::Role::Radiance));
+        }
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]
