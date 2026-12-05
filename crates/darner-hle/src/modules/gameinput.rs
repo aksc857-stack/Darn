@@ -2244,6 +2244,67 @@ static MENU_HOVER_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static LAST_LOOK_PULL_US: AtomicU64 = AtomicU64::new(0);
+static IDLE_RIGHT_STICK: Mutex<IdleRightStick> = Mutex::new(IdleRightStick::new());
+
+/// When `LOOK_PULL` has not run for this many microseconds during captured gameplay (e.g.,
+/// lockpicking, safe dials, hotwiring, or object inspection minigames), raw mouse motion
+/// automatically drives the right stick (`right_x`/`right_y`).
+const LOOK_PULL_IDLE_US: u64 = 200_000;
+
+pub(crate) fn note_look_pull() {
+    LAST_LOOK_PULL_US.store(now(), Ordering::Relaxed);
+}
+
+fn look_pull_is_idle(now_us: u64, last_pull_us: u64) -> bool {
+    now_us.saturating_sub(last_pull_us) >= LOOK_PULL_IDLE_US
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IdleRightStick {
+    x: f32,
+    y: f32,
+    last_motion_us: u64,
+}
+
+impl IdleRightStick {
+    const fn new() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            last_motion_us: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x = 0.0;
+        self.y = 0.0;
+        self.last_motion_us = 0;
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, now_us: u64, invert_y: bool) -> (f32, f32) {
+        if dx != 0 || dy != 0 {
+            self.last_motion_us = now_us;
+        }
+        if self.last_motion_us == 0 || now_us.saturating_sub(self.last_motion_us) >= 50_000 {
+            self.x = 0.0;
+            self.y = 0.0;
+            return (0.0, 0.0);
+        }
+        let up = if invert_y { 1.0 } else { -1.0 };
+        let sens = 0.045;
+        self.x = self.x * 0.55 + (dx as f32 * sens) * 0.45;
+        self.y = self.y * 0.55 + (dy as f32 * sens * up) * 0.45;
+        let len = self.x.hypot(self.y);
+        if len < 0.015 {
+            (0.0, 0.0)
+        } else {
+            let floor = 0.25;
+            let mag = floor + (1.0 - floor) * len.min(1.0);
+            ((self.x / len * mag).clamp(-1.0, 1.0), (self.y / len * mag).clamp(-1.0, 1.0))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum UiMode {
@@ -4045,12 +4106,14 @@ mod host {
             match mode {
                 super::InputMode::F1Menu | super::InputMode::Idle => {
                     super::clear_map_inputs();
+                    super::lock(&super::IDLE_RIGHT_STICK).reset();
                     PadOverlay {
                         seat,
                         ..Default::default()
                     }
                 }
                 super::InputMode::Map => {
+                    super::lock(&super::IDLE_RIGHT_STICK).reset();
                     let mut pad = ui_pad;
                     if !crate::mousehook::map_drag_hook_active() {
                         let (dx, dy) = super::take_map_drag_delta();
@@ -4071,6 +4134,7 @@ mod host {
                 }
                 super::InputMode::Menu => {
                     super::clear_map_inputs();
+                    super::lock(&super::IDLE_RIGHT_STICK).reset();
                     PadOverlay {
                         pad: ui_pad,
                         seat,
@@ -4105,9 +4169,11 @@ mod host {
                         super::WHEEL_HOLD_LATCH.store(false, Ordering::Relaxed);
                     }
 
-                    let wheel = {
+                    let now_us = super::now();
+                    let (wheel, idle_stick) = {
                         let mut ws = super::lock(&super::WHEEL_STATE);
                         if wheel_active || ws.active {
+                            super::lock(&super::IDLE_RIGHT_STICK).reset();
                             let dx = super::RAW_DX.swap(0, Ordering::AcqRel);
                             let dy = super::RAW_DY.swap(0, Ordering::AcqRel);
                             *super::lock(&super::BLEND_LATCH) = (0, 0, 0, 0);
@@ -4120,31 +4186,60 @@ mod host {
                                 right_trigger,
                             );
                             let ctx = super::WheelStepCtx {
-                                now_us: super::now(),
+                                now_us,
                                 engine_time_ms: crate::mousehook::engine_time_ms(),
                                 pad_delivered_ts: super::PAD_DELIVERED_TS.load(Ordering::Relaxed),
                                 base_lt,
                                 base_rt,
                             };
-                            super::step_radial_wheel(
-                                &mut ws,
-                                wheel_active,
-                                dx,
-                                dy,
-                                super::wheel_sensitivity(),
-                                ctx,
+                            (
+                                super::step_radial_wheel(
+                                    &mut ws,
+                                    wheel_active,
+                                    dx,
+                                    dy,
+                                    super::wheel_sensitivity(),
+                                    ctx,
+                                ),
+                                (0.0f32, 0.0f32),
                             )
                         } else {
-                            super::RadialWheelOut::default()
+                            // Auto mouse -> right stick fallback when LOOK_PULL is idle (e.g.
+                            // lockpicking, safe dials, hotwiring, inspection minigames).
+                            let last_pull = super::LAST_LOOK_PULL_US.load(Ordering::Relaxed);
+                            let stick = if super::look_pull_is_idle(now_us, last_pull) {
+                                let dx = super::RAW_DX.swap(0, Ordering::AcqRel);
+                                let dy = super::RAW_DY.swap(0, Ordering::AcqRel);
+                                super::lock(&super::IDLE_RIGHT_STICK).step(
+                                    dx,
+                                    dy,
+                                    now_us,
+                                    super::mouse_invert_y(),
+                                )
+                            } else {
+                                super::lock(&super::IDLE_RIGHT_STICK).reset();
+                                (0.0, 0.0)
+                            };
+                            (super::RadialWheelOut::default(), stick)
                         }
+                    };
+                    let right_x = if wheel.right_x != 0.0 {
+                        wheel.right_x
+                    } else {
+                        idle_stick.0
+                    };
+                    let right_y = if wheel.right_y != 0.0 {
+                        wheel.right_y
+                    } else {
+                        idle_stick.1
                     };
                     PadOverlay {
                         pad: PadState {
                             buttons,
                             left_trigger,
                             right_trigger,
-                            right_x: wheel.right_x,
-                            right_y: wheel.right_y,
+                            right_x,
+                            right_y,
                             ..Default::default()
                         },
                         lt_override: wheel.lt_override,
@@ -5703,6 +5798,23 @@ mod tests {
         assert_eq!(pad.right_trigger, 1.0);
         let pad = stand_in_pad(&[key(b'C')], VehicleSeat::Driver, Some(&bound));
         assert_eq!((pad.right_trigger, pad.buttons), (0.0, B));
+    }
+
+    #[test]
+    fn idle_look_pull_drives_right_stick_and_decays() {
+        assert!(!look_pull_is_idle(500_000, 400_000));
+        assert!(look_pull_is_idle(600_000, 400_000));
+        let mut stick = IdleRightStick::new();
+        let (rx, ry) = stick.step(12, -12, 1_000_000, false);
+        assert!(rx > 0.25);
+        assert!(ry > 0.25);
+        // Invert Y flips vertical stick direction.
+        let mut inv = IdleRightStick::new();
+        let (_, inv_y) = inv.step(0, -12, 1_000_000, true);
+        assert!(inv_y < -0.25);
+        // Decays cleanly to zero after 50ms of no motion.
+        let (rx0, ry0) = stick.step(0, 0, 1_060_000, false);
+        assert_eq!((rx0, ry0), (0.0, 0.0));
     }
 
     #[test]

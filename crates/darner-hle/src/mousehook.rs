@@ -240,6 +240,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     if !ptr_ok(block) {
         return;
     }
+    gameinput::note_look_pull();
     LOOK_CALLS.with(|c| c.borrow_mut().push((regs.ret, block)));
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
@@ -250,6 +251,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
+    gameinput::note_look_pull();
 
     if is_radial_wheel_active() {
         return;
