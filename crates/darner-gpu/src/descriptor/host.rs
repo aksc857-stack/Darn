@@ -2350,6 +2350,27 @@ pub(crate) enum Told {
     Held(u64),
 }
 
+/// Ratio of total `fresh` budget taken from newest writes vs oldest writes
+/// (`bot_n = take / FRESH_OLD_DIVISOR`, i.e. 7 newest per 1 oldest). Keeps the
+/// majority of upload bandwidth on newly streamed nearby textures while preventing
+/// permanent starvation of older queued slots.
+const FRESH_OLD_DIVISOR: usize = 8;
+
+fn emit_fresh_interleaved(order: &mut Vec<(u32, u64)>, top: &[(u32, u64)], bot: &[(u32, u64)]) {
+    let stride = FRESH_OLD_DIVISOR - 1;
+    let mut ti = 0;
+    let mut bi = 0;
+    while ti < top.len() || bi < bot.len() {
+        let chunk = (top.len() - ti).min(stride);
+        order.extend_from_slice(&top[ti..ti + chunk]);
+        ti += chunk;
+        if bi < bot.len() {
+            order.push(bot[bi]);
+            bi += 1;
+        }
+    }
+}
+
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
 /// `(slot, write, checked_pos_or_NO_CHECKED)` of those looked at before,
 /// `(slot, write)` of the others, and the side table of [`Checked`] records.
@@ -2453,27 +2474,33 @@ impl Due {
             known.resize(order.len(), None);
         }
 
+        // Partition remaining `again` into un-uploaded retries (`NO_CHECKED`) and
+        // speculative fingerprint rechecks (`FLAG_CHECKED`). Missing textures
+        // (`missing_again` and `fresh`) must always precede already-uploaded
+        // speculative rechecks even when sampled marks are off (`DARNER_SAMPLED_MARKS=0`).
+        let (mut checked_rechecks, mut missing_again): (Vec<_>, Vec<_>) = again.into_iter().partition(|e| e.2 != NO_CHECKED);
+
         let need = max - order.len();
-        if need > 0 && !again.is_empty() {
-            // By the number of the write, counted over the run.
-            if again.len() > need {
-                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
-                again.truncate(need);
+        if need > 0 && !missing_again.is_empty() {
+            if missing_again.len() > need {
+                missing_again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                missing_again.truncate(need);
             }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            for &(index, write, checked_pos) in &again {
+            missing_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, _) in &missing_again {
                 order.push((index, write));
-                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+                known.push(None);
             }
         }
 
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
+            let take = fresh.len().min(need);
+            let bot_n = take / FRESH_OLD_DIVISOR;
+            let top_n = take - bot_n;
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
-                let top_n = need.div_ceil(2);
-                let bot_n = need / 2;
                 fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
                 let (top, rest) = fresh.split_at_mut(top_n);
                 top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
@@ -2481,28 +2508,31 @@ impl Due {
                     rest.select_nth_unstable_by_key(bot_n, |e| e.1);
                     let bot = &mut rest[..bot_n];
                     bot.sort_unstable_by_key(|e| e.1);
-                    for i in 0..bot_n {
-                        order.push(top[i]);
-                        order.push(bot[i]);
-                    }
-                }
-                if top_n > bot_n {
-                    order.push(top[bot_n]);
+                    emit_fresh_interleaved(&mut order, top, bot);
+                } else {
+                    order.extend_from_slice(top);
                 }
             } else {
                 fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                let (mut new, mut old) = (0, fresh.len());
-                while new < old && order.len() < max {
-                    order.push(fresh[new]);
-                    new += 1;
-                    if new < old && order.len() < max {
-                        old -= 1;
-                        order.push(fresh[old]);
-                    }
-                }
+                let (top, tail) = fresh.split_at_mut(top_n);
+                tail.reverse();
+                emit_fresh_interleaved(&mut order, top, tail);
+            }
+            known.resize(order.len(), None);
+        }
+
+        let need = max - order.len();
+        if need > 0 && !checked_rechecks.is_empty() {
+            if checked_rechecks.len() > need {
+                checked_rechecks.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                checked_rechecks.truncate(need);
+            }
+            checked_rechecks.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &checked_rechecks {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
             }
         }
-        known.resize(order.len(), None);
         (order, known)
     }
 }
@@ -10670,8 +10700,8 @@ void main() {
         }
         q.written(5, 9, 0, false);
         let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
-        // newest, oldest, newest, oldest, and so on
-        assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
+        // 7 newest, then 1 oldest anti-starvation, then remaining
+        assert_eq!(order, [5, 17, 16, 15, 14, 13, 12, 10, 11]);
         assert_eq!(q.due(9, 2).len(), 2);
         assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0, 9, 0, 0]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
@@ -11923,33 +11953,52 @@ void main() {
     #[test]
     fn due_ordered_truncation_matches_full_sort() {
         let reference = |q: &TextureQueue, frame: u64, max: usize| -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-            let mut again: Vec<(u32, u64, Option<Checked>)> = Vec::new();
+            let mut missing_again: Vec<(u32, u64)> = Vec::new();
+            let mut checked_rechecks: Vec<(u32, u64, Checked)> = Vec::new();
             let mut fresh: Vec<(u32, u64)> = Vec::new();
             for e in &q.entries {
                 if e.due <= frame {
                     let mapped = e.flags & FLAG_MAPPED != 0;
-                    if e.looks > 0 || mapped {
-                        again.push((e.index, e.write, q.checked(e.index)));
+                    if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+                        if let Some(checked) = q.checked(e.index) {
+                            checked_rechecks.push((e.index, e.write, checked));
+                        } else {
+                            missing_again.push((e.index, e.write));
+                        }
                     } else {
                         fresh.push((e.index, e.write));
                     }
                 }
             }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            missing_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            let mut order: Vec<(u32, u64)> = again.iter().map(|&(i, w, _)| (i, w)).collect();
-            let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.2).collect();
-            let (mut new, mut old) = (0, fresh.len());
-            while new < old && order.len() < max {
-                order.push(fresh[new]);
-                new += 1;
-                if new < old && order.len() < max {
-                    old -= 1;
-                    order.push(fresh[old]);
+            checked_rechecks.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            let mut order: Vec<(u32, u64)> = Vec::new();
+            let mut known: Vec<Option<Checked>> = Vec::new();
+            for item in missing_again {
+                if order.len() == max {
+                    break;
                 }
+                order.push(item);
+                known.push(None);
             }
-            order.truncate(max);
-            known.resize(order.len(), None);
+            let fresh_room = max.saturating_sub(order.len()).min(fresh.len());
+            if fresh_room > 0 {
+                let bot_n = fresh_room / FRESH_OLD_DIVISOR;
+                let top_n = fresh_room - bot_n;
+                let top = &fresh[..top_n];
+                let mut bot: Vec<_> = fresh[fresh.len() - bot_n..].to_vec();
+                bot.reverse();
+                emit_fresh_interleaved(&mut order, top, &bot);
+                known.resize(order.len(), None);
+            }
+            for &(idx, w, c) in &checked_rechecks {
+                if order.len() == max {
+                    break;
+                }
+                order.push((idx, w));
+                known.push(Some(c));
+            }
             (order, known)
         };
 
@@ -12326,13 +12375,45 @@ void main() {
 
         let mut due = Due::default();
         let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
-        let (order, known) = due.ordered_with(3, 0, |slot| slot == 11 || slot == 12);
+        let (order, known) = due.ordered_with(4, 0, |slot| slot == 11 || slot == 12);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
-        // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
-        assert_eq!(slots, vec![12, 11, 10]);
+        // Hot missing/un-uploaded (12 newest, then 11) and cold fresh (13) come before checked recheck (10).
+        assert_eq!(slots, vec![12, 11, 13, 10]);
         assert_eq!(known[0], None);
         assert_eq!(known[1], None);
-        assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+        assert_eq!(known[2], None);
+        assert_eq!(known[3], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+    }
+
+    #[test]
+    fn missing_fresh_textures_precede_checked_rechecks_and_bias_newest() {
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(64)), false);
+        // Slot 10: already uploaded whole, waiting for speculative fingerprint recheck.
+        q.written(10, 1, 1, false);
+        let w10 = q.entry(10).unwrap().write;
+        q.recheck(10, w10, 10, (0x1000, 4096), 0xbeef, 1, 1);
+
+        // Slots 20..36: 16 cold brand-new fresh textures written sequentially (20 oldest .. 35 newest).
+        for slot in 20..36u32 {
+            q.written(slot, u64::from(slot), 10, false);
+        }
+
+        // Slot 40: un-uploaded retry (`later` => NO_CHECKED).
+        q.written(40, 40, 4, false);
+        let w40 = q.entry(40).unwrap().write;
+        q.later(40, w40, 9, 10);
+
+        let mut due = Due::default();
+        let _ = q.collect_due_and_census_with(10, &mut due, false, |_| false);
+        // `hot_slot` always false (mirrors `DARNER_SAMPLED_MARKS=0`): 16-slot pass takes retry 40,
+        // 15 fresh slots (14 newest + 1 oldest anti-starvation, not 1:1), and leaves recheck 10 out.
+        let (order, known) = due.ordered_with(16, 0, |_| false);
+        let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
+        assert_eq!(slots[0], 40);
+        // First 7 fresh slots are the 7 newest writes (35..=29), then the oldest (20), then 28..=22.
+        assert_eq!(&slots[1..9], &[35, 34, 33, 32, 31, 30, 29, 20]);
+        assert_eq!(&slots[9..], &[28, 27, 26, 25, 24, 23, 22]);
+        assert!(known.iter().all(Option::is_none));
     }
 
     #[test]
