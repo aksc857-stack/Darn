@@ -155,6 +155,34 @@ fn report(done: &Written) -> Vec<String> {
     out
 }
 
+/// The settings file's lines in the Darner folder `home`. A file that is there and cannot be
+/// read is an error, not an empty list: the report below prints "now not set" for every row it
+/// has no line for, which claims the player set nothing where nothing was read.
+fn settings_lines(home: &Path) -> Result<Vec<(String, String)>> {
+    let file = settings::file_in(home);
+    settings::read(&file).with_context(|| format!("reading {}", file.display()))
+}
+
+/// The "per start" section: the switches `darner play` works out from the PC at every start and
+/// never saves. Off unless the file has `DARNER_AUTO_SWITCHES=1` (a start's `--set` counts too
+/// and is not known here): the picks are then not listed at all, because the start would not
+/// make them.
+fn per_start_lines(hw: &Hardware, lines: &[(String, String)], frame_gen: u32) -> Vec<String> {
+    let mut out = vec!["per start (not saved; your own value for any of these wins):".to_owned()];
+    if settings::saved(lines, "DARNER_AUTO_SWITCHES") != Some("1") {
+        out.push("  off: darner play makes these picks only with DARNER_AUTO_SWITCHES=1 in the settings file or --set".to_owned());
+        return out;
+    }
+    let per_start = rig::per_start(hw, frame_gen);
+    for (key, value, reason) in &per_start {
+        out.push(format!("  {key}={value}    ({reason})"));
+    }
+    if per_start.is_empty() {
+        out.push("  none for this PC".to_owned());
+    }
+    out
+}
+
 /// `darner rig [--home DIR] [--write] [--apply]`.
 pub(crate) fn run(home: Option<PathBuf>, write_it: bool, apply: bool) -> Result<()> {
     let hw = rig::detect();
@@ -175,7 +203,7 @@ pub(crate) fn run(home: Option<PathBuf>, write_it: bool, apply: bool) -> Result<
         Some(home) => home,
         None => crate::play::home()?,
     };
-    let lines = settings::read(&settings::file_in(&home)).unwrap_or_default();
+    let lines = settings_lines(&home)?;
     let rows = settings::rows();
     for (key, value) in &rec.settings {
         let (label, shown) = rows
@@ -195,18 +223,13 @@ pub(crate) fn run(home: Option<PathBuf>, write_it: bool, apply: bool) -> Result<
     for note in &rec.notes {
         println!("  note: {note}");
     }
-    // What `darner play` adds at every start (never saved; `DARNER_AUTO_SWITCHES=0` turns it off).
+    // What `darner play` adds at every start (never saved; off unless `DARNER_AUTO_SWITCHES=1`).
     let frame_gen = settings::saved(&lines, "DARNER_MENU_FRAMEGEN")
         .or(rec.get("DARNER_MENU_FRAMEGEN"))
         .and_then(|v| v.parse::<u32>().ok())
         .map_or(0, |n| if n == 1 { 2 } else { n });
-    println!("per start (not saved; your own value for any of these wins; DARNER_AUTO_SWITCHES=0 turns them off):");
-    let per_start = rig::per_start(&hw, frame_gen);
-    for (key, value, reason) in &per_start {
-        println!("  {key}={value}    ({reason})");
-    }
-    if per_start.is_empty() {
-        println!("  none for this PC");
+    for line in per_start_lines(&hw, &lines, frame_gen) {
+        println!("{line}");
     }
     if apply {
         let done = detect_again(&home, &rec)?;
@@ -340,5 +363,63 @@ mod tests {
             None
         );
         assert_eq!(settings::saved(&lines, "DARNER_SHARPEN"), Some("1"));
+    }
+
+    /// `darner play` makes the per-start picks only with `DARNER_AUTO_SWITCHES=1` (its own doc,
+    /// and `auto_switches` returns before the picks otherwise). The report used to print the
+    /// picks anyway and say `=0` turned them off, which is not what the start does.
+    #[test]
+    fn per_start_is_off_unless_the_switch_is_one() {
+        // 20 GB of commit free: play-rig's rule gives `DARNER_PIPELINE_WORKERS=2`, so a listing
+        // means the picks were made.
+        let hw = Hardware {
+            commit_free_mb: 20 * 1024,
+            ..Hardware::default()
+        };
+        let off = per_start_lines(&hw, &[], 0);
+        assert_eq!(off.len(), 2, "{off:?}");
+        assert!(
+            off[1].contains("DARNER_AUTO_SWITCHES=1"),
+            "says how they are turned on: {off:?}"
+        );
+        assert!(
+            !off.iter().any(|l| l.contains("DARNER_PIPELINE_WORKERS")),
+            "no switch the start will not set: {off:?}"
+        );
+        // A saved 0 is off too, and still not "none for this PC": that line would claim
+        // something about the PC where this is a claim about the switch.
+        let zero = per_start_lines(&hw, &[("DARNER_AUTO_SWITCHES".to_owned(), "0".to_owned())], 0);
+        assert!(!zero.iter().any(|l| l.contains("DARNER_PIPELINE_WORKERS")), "{zero:?}");
+        assert!(!zero.iter().any(|l| l.contains("none for this PC")), "{zero:?}");
+        // On: the row the rule gives this PC.
+        let on = per_start_lines(&hw, &[("DARNER_AUTO_SWITCHES".to_owned(), "1".to_owned())], 0);
+        assert!(
+            on.iter().any(|l| l.contains("DARNER_PIPELINE_WORKERS=2")),
+            "{on:?}"
+        );
+        // On with no pick for this PC says so, as before.
+        let nothing = per_start_lines(
+            &Hardware::default(),
+            &[("DARNER_AUTO_SWITCHES".to_owned(), "1".to_owned())],
+            0,
+        );
+        assert!(
+            nothing.iter().any(|l| l.contains("none for this PC")),
+            "{nothing:?}"
+        );
+    }
+
+    /// A settings file that is there and cannot be read is an error: reporting every row as
+    /// "now not set" would claim the player set nothing where nothing was read.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        // A directory where the file goes fails `read_to_string` on every platform, so this
+        // needs no ACL work and no title.
+        std::fs::create_dir(settings::file_in(home.path())).unwrap();
+        let error = settings_lines(home.path()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("reading "), "names the read: {text}");
+        assert!(text.contains(settings::FILE_NAME), "names the file: {text}");
     }
 }
