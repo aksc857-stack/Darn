@@ -110,6 +110,12 @@ const MAX_MEETS: usize = 1 << 18;
 #[derive(Debug, Default)]
 pub struct Meets {
     none: Map<Box<[u32]>, usize>,
+    /// Variables with a condition every lane that has them set also meets
+    /// ([`Bools::meet_assuming`]). The search then keeps nothing in `none`:
+    /// what it finds out depends on the case splits made so far.
+    facts: Vec<(u32, Bool)>,
+    /// The case splits of the search under way, kept while there are `facts`.
+    path: Vec<(u32, bool)>,
 }
 
 impl Bools {
@@ -266,6 +272,25 @@ impl Bools {
         self.ite(a, nb, b)
     }
 
+    /// The reverse-postorder index of the block that defines `atom`, if any
+    /// condition of these `Bools` tests it.
+    fn born_of(&self, atom: Atom) -> Option<usize> {
+        self.ids.get(&atom).map(|&v| self.born[v as usize])
+    }
+
+    /// [`Self::meet`], where a lane that has the atom of each `(atom, bound)`
+    /// of `facts` set also satisfies `bound`.
+    pub fn meet_assuming(&self, all: &[(Bool, bool)], facts: &[(Atom, Bool)]) -> bool {
+        let mut seen = Meets {
+            facts: facts
+                .iter()
+                .filter_map(|&(atom, bound)| Some((*self.ids.get(&atom)?, bound)))
+                .collect(),
+            ..Meets::default()
+        };
+        self.meet_within(all, MAX_MEET, &mut seen)
+    }
+
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
     /// `b` where `holds`, its negation where not. Yes when the search grows
     /// too large to finish.
@@ -337,7 +362,8 @@ impl Bools {
             }
         }
         work.truncate(end);
-        if let Some(&splits) = seen.none.get(&work[at..]) {
+        let assuming = !seen.facts.is_empty();
+        if !assuming && let Some(&splits) = seen.none.get(&work[at..]) {
             let within = splits <= *budget;
             *budget = budget.saturating_sub(splits);
             work.truncate(at);
@@ -353,16 +379,45 @@ impl Bools {
                 let (lo, hi) = self.split(Bool(work[i] >> 1), v);
                 work.push((if value { hi } else { lo }).0 << 1 | work[i] & 1);
             }
-            if self.meet_in(end, work, budget, seen) {
+            if assuming {
+                // (The conditions `assume` adds name the variables split so
+                // far, this one among them: a split again of it adds nothing.)
+                if value && !seen.path.contains(&(v, true)) {
+                    seen.path.push((v, true));
+                    self.assume(v, work, seen);
+                } else {
+                    seen.path.push((v, value));
+                }
+            }
+            let met = self.meet_in(end, work, budget, seen);
+            if assuming {
+                seen.path.pop();
+            }
+            if met {
                 found = true;
                 break;
             }
         }
-        if !found && seen.none.len() < MAX_MEETS {
+        if !found && !assuming && seen.none.len() < MAX_MEETS {
             seen.none.insert(work[at..end].into(), before - *budget);
         }
         work.truncate(at);
         found
+    }
+
+    /// Adds to `work` what the facts of `seen` say of a lane that has the
+    /// variable `v` set: each condition, with the case splits made so far
+    /// (a condition that tests a variable already split must see the value
+    /// the split gave it).
+    fn assume(&self, v: u32, work: &mut Vec<u32>, seen: &Meets) {
+        for &(_, bound) in seen.facts.iter().filter(|f| f.0 == v) {
+            work.push(bound.0 << 1 | 1);
+            for &(x, value) in &seen.path {
+                if let Some(&atom) = self.unique.get(&(x, Bool::FALSE, Bool::TRUE)) {
+                    work.push(atom.0 << 1 | u32::from(value));
+                }
+            }
+        }
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -484,6 +539,46 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// [`Bools::meet`] of `all`, for conditions it found some lane can
+    /// satisfy: whether one still can once the lane masks joined at a block
+    /// entry that stay within `bound` ([`Self::stays_within`]) are taken so.
+    pub fn meet_bounded(&self, all: &[(Bool, bool)], bound: Bool) -> bool {
+        let mut facts: Vec<(Atom, Bool)> = Vec::new();
+        for &(b, _) in all {
+            for atom in self.bools.support(b) {
+                if !facts.iter().any(|f| f.0 == atom) && self.stays_within(atom, bound) {
+                    facts.push((atom, bound));
+                }
+            }
+        }
+        facts.is_empty() || self.bools.meet_assuming(all, &facts)
+    }
+
+    /// Whether the lane mask joined by `atom` ([`Atom::Phi`]) is within
+    /// `bound` wherever it is read, by induction over the join: every
+    /// incoming edge is within `bound`, taking the join itself as within
+    /// it on the edges that come back round a loop. `bound` must test only
+    /// atoms defined before the join's block, which a pass of the loop does
+    /// not redefine.
+    fn stays_within(&self, atom: Atom, bound: Bool) -> bool {
+        let Atom::Phi(id) = atom else { return false };
+        let (Some(edges), Some(born)) = (self.phi_masks.get(&id), self.bools.born_of(atom)) else {
+            return false;
+        };
+        if self
+            .bools
+            .support(bound)
+            .into_iter()
+            .any(|a| self.bools.born_of(a).is_none_or(|b| b >= born))
+        {
+            return false;
+        }
+        let assumed = [(atom, bound)];
+        edges
+            .iter()
+            .all(|&e| !self.bools.meet_assuming(&[(e, true), (bound, false)], &assumed))
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -1638,6 +1733,68 @@ mod tests {
             "{none} {some} {gave_up}"
         );
         assert!(seen.none.len() > 100);
+    }
+
+    #[test]
+    fn a_search_assuming_facts_answers_as_every_assignment_does() {
+        // Functions of 8 variables put together at random, conditions of
+        // two to four of them, and one or two facts "this variable set
+        // means that function holds" (the function may test variables the
+        // search has split before): the answer is the one over all 256
+        // assignments.
+        let mut b = Bools::new();
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let atoms: Vec<Bool> = (0..8).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        let mut f = atoms.clone();
+        f.extend([Bool::FALSE, Bool::TRUE]);
+        for _ in 0..60 {
+            let (x, y) = (f[random(f.len())], f[random(f.len())]);
+            let made = match random(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            f.push(made);
+        }
+        let eval = |b: &Bools, mut x: Bool, bits: u32| loop {
+            let (v, low, high) = b.nodes[x.0 as usize];
+            if v == TERMINAL {
+                return x == Bool::TRUE;
+            }
+            x = if bits >> v & 1 != 0 { high } else { low };
+        };
+        let (mut met, mut ruled_out_by_facts) = (0, 0);
+        for _ in 0..800 {
+            let all: Vec<(Bool, bool)> = (0..2 + random(3))
+                .map(|_| (f[random(f.len())], random(2) == 0))
+                .collect();
+            let facts: Vec<(u32, Bool)> = (0..1 + random(2))
+                .map(|_| (random(8) as u32, f[random(f.len())]))
+                .collect();
+            let holds = |bits: u32| all.iter().all(|&(x, want)| eval(&b, x, bits) == want);
+            let assuming = |bits: u32| {
+                facts
+                    .iter()
+                    .all(|&(v, bound)| bits >> v & 1 == 0 || eval(&b, bound, bits))
+            };
+            let any = (0..256).any(|bits| holds(bits) && assuming(bits));
+            let plain = (0..256).any(holds);
+            let named: Vec<(Atom, Bool)> = facts
+                .iter()
+                .map(|&(v, bound)| (Atom::Constant(u64::from(v) + 2), bound))
+                .collect();
+            assert_eq!(b.meet_assuming(&all, &named), any, "{all:?} assuming {facts:?}");
+            met += usize::from(any);
+            ruled_out_by_facts += usize::from(plain && !any);
+        }
+        assert!(met > 100 && ruled_out_by_facts > 20, "{met} {ruled_out_by_facts}");
     }
 
     #[test]

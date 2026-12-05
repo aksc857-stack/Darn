@@ -10,12 +10,13 @@ use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{io, ir, resource, structure};
+use crate::{ShaderError, fold, io, ir, resource, spill, structure};
 
-/// Lowers a wave32 compute program of 32 threads with the table of views at
-/// s0 (textures, or with `buffers` structured buffers of dwords, at entries
-/// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
-fn build(words: &[u32], buffers: bool) -> HostShader {
+/// The wave32 compute program of 32 threads `build` lowers: `words` with
+/// the table of views at s0 (textures, or with `buffers` structured buffers
+/// of dwords, at entries 0 and 1, a raw UAV at entry 2) and the table of
+/// samplers at s1.
+fn native_of(words: &[u32], buffers: bool) -> NativeProgram {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -39,7 +40,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     } else {
         range(ResourceType::Srv, 0, 8, 0, 0)
     };
-    let native = NativeProgram {
+    NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 32,
@@ -54,7 +55,12 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
             threads: [32, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
+    }
+}
+
+/// Lowers a wave32 compute program of 32 threads ([`native_of`]).
+fn build(words: &[u32], buffers: bool) -> HostShader {
+    let native = native_of(words, buffers);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -74,6 +80,40 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     // One access with each lane's own heap index, no wave operation.
     assert_eq!(lowered.nonuniform_handles, 1);
     assert!(!lowered.wave_ops);
+    host_shader(lowered)
+}
+
+/// A console wave64 program (`words`, laid out as [`native_of`] does)
+/// folded for a host of 32 lanes and lowered through the stages
+/// `emit::folded` runs: each host lane runs two console lanes, which the
+/// views of [`sampled_lanes`] then hold 64 results for.
+fn build_folded(words: &[u32]) -> Result<HostShader, ShaderError> {
+    let mut console = resource::tests::console_wave64(words);
+    console.used = native_of(&[], false).used;
+    let (f, _) = fold::fold(&console)
+        .map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    let p = spill::build(&f)?;
+    let st = structure::structure_wide(&p, &resource::tests::exec_branches(&p))?;
+    let res = resource::track(&p, &f.layout, f.stage, Some(&st))?;
+    let io = io::raise(&p, &f)?;
+    let lowered = lower::with_folded(|| {
+        lower::lower(&lower::Parts {
+            native: &f,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    })?;
+    Ok(host_shader(lowered))
+}
+
+/// What the host binds for `lowered`, validated by `dxil.dll` when present.
+fn host_shader(lowered: lower::Lowered) -> HostShader {
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -165,12 +205,18 @@ fn run_with_strides(
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at
 /// heap index 0 and 2.0 at 1.
 fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
+    sampled_lanes(shader, 32)
+}
+
+/// [`sampled`] for a program that stores `lanes` results (the buffer is
+/// zero where a lane stores nothing).
+fn sampled_lanes(shader: &HostShader, lanes: u32) -> Vec<(&'static str, Vec<f32>)> {
     let first = [[1.0f32, 0.0, 0.0, 1.0]];
     let second = [[2.0f32, 0.0, 0.0, 1.0]];
     let views = [
         View::Texture(1, 1, &first),
         View::Texture(1, 1, &second),
-        View::RawUav(32),
+        View::RawUav(lanes),
     ];
     run(shader, &views)
         .into_iter()
@@ -327,6 +373,44 @@ fn lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
         assert!(!results.is_empty());
         for (label, red) in results {
             assert_eq!(red, want, "{label}, folded {folded}");
+        }
+    }
+}
+
+#[test]
+fn lanes_sample_the_texture_a_folded_waterfall_over_scalar_copies_names() {
+    use crate::resource::tests::scalar_descriptor_waterfall;
+    let shader = build_folded(&scalar_descriptor_waterfall(false)).expect("an exact translation");
+    // Every lane below 48 holds the descriptor at entry 0.
+    let want: Vec<f32> = (0..64).map(|l| if l < 48 { 1.0 } else { 0.0 }).collect();
+    let results = sampled_lanes(&shader, 64);
+    assert!(!results.is_empty());
+    for (label, red) in results {
+        assert_eq!(red, want, "{label}");
+    }
+}
+
+#[test]
+fn a_folded_waterfall_over_descriptors_that_differ_between_halves_is_refused_or_exact() {
+    use crate::resource::tests::scalar_descriptor_waterfall;
+    // Console lanes 0..31 hold entry 0, lanes 32..47 entry 1: the twin
+    // halves of a host lane hold different descriptors.
+    let want: Vec<f32> = (0..64)
+        .map(|l| match l {
+            0..32 => 1.0,
+            32..48 => 2.0,
+            _ => 0.0,
+        })
+        .collect();
+    match build_folded(&scalar_descriptor_waterfall(true)) {
+        Err(ShaderError::Unsupported { .. }) => {}
+        Err(e) => panic!("refused for another reason: {e:?}"),
+        Ok(shader) => {
+            let results = sampled_lanes(&shader, 64);
+            assert!(!results.is_empty());
+            for (label, red) in results {
+                assert_eq!(red, want, "{label}");
+            }
         }
     }
 }

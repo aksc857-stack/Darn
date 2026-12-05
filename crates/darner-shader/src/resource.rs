@@ -13,7 +13,7 @@
 //! parameters, by data flow: copies, phis that agree, and additions.
 
 use crate::ShaderError;
-use crate::gfx10::{Fields, NULL, Operand};
+use crate::gfx10::{Encoding, Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
@@ -127,6 +127,18 @@ impl Source {
             s => vec![s],
         }
     }
+
+    /// Whether this source is the same for every lane: no leaf is read per
+    /// lane ([`Source::Fetched`], [`Source::Lanes`], [`Source::LanePhi`]).
+    pub fn is_uniform(&self) -> bool {
+        match self {
+            Source::Phi { args, .. } | Source::Select { args, .. } => {
+                args.iter().all(Source::is_uniform)
+            }
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +215,9 @@ pub enum BvhNodes {
 /// all lanes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Waterfall {
-    /// The compares, true in every lane.
+    /// The compares, true in every lane (and those of a first-lane read
+    /// with the lane's own copy of a dword every lane holds the same of:
+    /// [`Tracer::own_compares`]).
     pub compares: Vec<Site>,
     /// The `v_readfirstlane_b32` results they compare, each the lane's own
     /// source dword.
@@ -382,6 +396,12 @@ pub fn track(
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
+    // The folded form of the same loop (`crate::fold`) reads each dword under
+    // each half of EXEC and picks one: no read is the access's dword itself,
+    // but where the lanes agree on it, the compares are as true.
+    out.waterfall.compares.extend(t.own_compares());
+    out.waterfall.compares.sort_unstable();
+    out.waterfall.compares.dedup();
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
     for (block, (accesses, mut reads, loads)) in offset_at {
@@ -1547,7 +1567,7 @@ impl<'a> Tracer<'a> {
         let Some(scc) = picks.iter().flatten().map(|p| p.0).next() else {
             return Ok(None);
         };
-        if picks.iter().flatten().any(|p| p.0 != scc) {
+        if picks.iter().flatten().any(|p| !self.same_condition(p.0, scc)) {
             return Err("a descriptor chosen by several conditions");
         }
         // Each level doubles the sources; selects count like joins (a
@@ -1574,10 +1594,82 @@ impl<'a> Tracer<'a> {
         };
         let args = [true, false]
             .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
-            .collect::<Result<_, _>>();
+            .map(|set| self.arm(&side(set), joins, known))
+            .collect::<Result<Vec<_>, _>>();
         joins.pop();
-        Ok(Some(Source::Select { scc, args: args? }))
+        let args = args?;
+        // The same descriptor whichever way SCC goes: nothing is chosen.
+        if let [set, clear] = &args[..]
+            && set == clear
+            && set.is_uniform()
+        {
+            return Ok(Some(args.into_iter().next().expect("two arms")));
+        }
+        Ok(Some(Source::Select { scc, args }))
+    }
+
+    /// Whether SCC values `a` and `b` are one condition: the same value, or
+    /// results of one compare (`s_cmp_*`, a pure function of its operands)
+    /// on operands of the same origin. The folded form of a console
+    /// `v_readfirstlane_b32` makes one such compare of EXEC's low dword for
+    /// each dword it reads.
+    fn same_condition(&self, a: Value, b: Value) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(x), Some(y)) = (self.def(a), self.def(b)) else {
+            return false;
+        };
+        x.machine.encoding == Encoding::Sopc
+            && x.machine.words == y.machine.words
+            && x.machine.vgpr_base == y.machine.vgpr_base
+            && x.reads.len() == y.reads.len()
+            && x.reads
+                .iter()
+                .zip(&y.reads)
+                .all(|(p, q)| p.0 == q.0 && self.origin(p.1) == self.origin(q.1))
+    }
+
+    /// The source of one outcome of a [`Self::select`]: the descriptor the
+    /// dwords are for the lanes that access it, or, where that cannot be
+    /// followed, the same for every lane as the lanes that read the first
+    /// lane's dwords hold it. The folded form reads a descriptor under
+    /// each half of EXEC with its own copy of the registers, and the access
+    /// under one half can follow the other half's copy only for the lanes
+    /// that read it.
+    fn arm(
+        &self,
+        words: &[Term],
+        joins: &mut Vec<usize>,
+        known: &mut Known,
+    ) -> Result<Source, &'static str> {
+        let refused = match self.classify(words, joins, known) {
+            Ok(source) => return Ok(source),
+            Err(refused) => refused,
+        };
+        let Some(mut reads) = self.read_known(words).filter(|reads| reads != known) else {
+            return Err(refused);
+        };
+        match self.classify(words, joins, &mut reads) {
+            Ok(source) if source.is_uniform() => Ok(source),
+            _ => Err(refused),
+        }
+    }
+
+    /// What holds in every lane that reads `words`, when they are all
+    /// first-lane reads under the same condition.
+    fn read_known(&self, words: &[Term]) -> Option<Known> {
+        let mut sites = words.iter().map(|w| match *w {
+            Term::Value(v) if self.first_lane_source(v).is_some() => self.defs[v.0 as usize],
+            _ => None,
+        });
+        let known = self.site_known(sites.next()??);
+        for site in sites {
+            if self.site_known(site?) != known {
+                return None;
+            }
+        }
+        (!known.is_empty()).then_some(known)
     }
 
     /// For `v` written by `s_cselect_b32`/`_b64` or `s_cmov_b32`/`_b64`:
@@ -1834,7 +1926,9 @@ impl<'a> Tracer<'a> {
         };
         let mut skips = known.to_vec();
         skips.extend([(lanes.reach[site.0], true), (guard, false)]);
-        if self.meet(lanes, &skips) {
+        // A mask that a loop narrows pass by pass (a waterfall's remaining
+        // lanes) stays within the guard it started in.
+        if self.meet(lanes, &skips) && lanes.meet_bounded(&skips, guard) {
             return Err("a per-lane descriptor written where some lanes may keep the old one");
         }
         Ok(())
@@ -2126,6 +2220,81 @@ impl<'a> Tracer<'a> {
         }
         joins.pop();
         Ok(Some(Source::LanePhi { block, args }))
+    }
+
+    /// The `v_cmp_eq_u32`/`u64` that compare dwords a first-lane read gave
+    /// with the lane's own copy of them, where the lanes that run the
+    /// compare all hold one dword of the code: true in every lane that
+    /// runs them ([`Waterfall::compares`]).
+    fn own_compares(&self) -> Vec<Site> {
+        let insts = self.p.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst))
+        });
+        insts
+            .filter(|&(site, inst)| {
+                matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_eq_u64")
+                    && self.compares_own_dwords(inst, site)
+            })
+            .map(|(site, _)| site)
+            .collect()
+    }
+
+    /// Whether the compare `inst` at `site` is one of [`Self::own_compares`].
+    fn compares_own_dwords(&self, inst: &Inst, site: Site) -> bool {
+        let Fields::Valu(f) = &inst.fields else {
+            return false;
+        };
+        if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+            return false;
+        }
+        let ([
+            Operand::Scalar { code, dwords },
+            Operand::Vector { reg, dwords: n },
+        ]
+        | [
+            Operand::Vector { reg, dwords: n },
+            Operand::Scalar { code, dwords },
+        ]) = f.src[..]
+        else {
+            return false;
+        };
+        let known = self.site_known(site);
+        let dword_holds_own = |k: u8| -> Option<bool> {
+            let read = self.origin(inst.read(Reg::S(code + k))?);
+            let own = Term::Value(inst.read(Reg::V(reg + u16::from(k)))?);
+            Some(self.holds_own(read, own, &known, 0))
+        };
+        dwords == n && (0..dwords).all(|k| dword_holds_own(k) == Some(true))
+    }
+
+    /// Whether the dword `read` (a first-lane read, or the pick of one of
+    /// two) is the dword `own` is in every lane of `known`, which is one the
+    /// code gives the same to all of them.
+    fn holds_own(&self, read: Term, own: Term, known: &Known, depth: usize) -> bool {
+        let Ok(own) = self.lane_value(own, known) else {
+            return false;
+        };
+        !self.varies(own) && self.read_as(read, own, depth)
+    }
+
+    /// Whether `read` is, in every lane that runs the reads it is made of,
+    /// the dword `dword` (a scalar value): a `v_readfirstlane_b32` of VGPRs
+    /// that copy it, or a pick between two such reads.
+    fn read_as(&self, read: Term, dword: Term, depth: usize) -> bool {
+        let Term::Value(v) = read else {
+            return false;
+        };
+        if depth > MAX_JOINS {
+            return false;
+        }
+        if let Some((_, set, clear)) = self.picked(v) {
+            return self.read_as(set, dword, depth + 1) && self.read_as(clear, dword, depth + 1);
+        }
+        let (Some(source), Some(site)) = (self.first_lane_source(v), self.defs[v.0 as usize])
+        else {
+            return false;
+        };
+        self.lane_value(Term::Value(source), &self.site_known(site)) == Ok(dword)
     }
 
     /// Whether a path leads from block `from` to block `to` (to `from`
@@ -4691,6 +4860,158 @@ pub(crate) mod tests {
         let retry = word_at(&words, 0x8A15_7E15);
         words[retry] = 0x8A15_7E6A; // s_andn2_b32 s21, vcc_lo, exec_lo
         assert_eq!(refusal(&words, false), BAD_RETRY);
+    }
+
+    /// A console wave64 compute program (one group of 64 threads) with a
+    /// waterfall over an image descriptor that every lane copies from
+    /// scalar registers into VGPRs with `v_mov_b32`, as the title's
+    /// decal-resolve shaders do. The scalar descriptor comes from one
+    /// `s_load_dwordx8` of the table at s0, taken on either side of a
+    /// scalar branch (joined by phis). Only the lanes below 48 run it. With
+    /// `halves` the lanes from 32 on hold the descriptor at entry 1 instead:
+    /// lanes of the two twin halves of a folded program then differ. The
+    /// sample goes to the buffer at dword 16 of the table, at lane * 4.
+    pub(crate) fn scalar_descriptor_waterfall(halves: bool) -> Vec<u32> {
+        let v_mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
+        let mut w = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+            0xF408_0A02,
+            0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+            0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0003, // s_cbranch_scc0 -> the second load
+            0xF40C_0602,
+            0xFA00_0000, // s_load_dwordx8 s[24:31], s[4:5], 0x0
+            0xBF82_0002, // s_branch -> the join
+            0xF40C_0602,
+            0xFA00_0000, // s_load_dwordx8 s[24:31], s[4:5], 0x0
+        ];
+        if halves {
+            w.extend([
+                0xF40C_0802,
+                0xFA00_0020, // s_load_dwordx8 s[32:39], s[4:5], 0x20
+            ]);
+        }
+        w.extend([
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7D98_00B0, // v_cmp_gt_u32 vcc, 48, v0
+            0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        ]);
+        if halves {
+            w.push(0x7D98_00A0); // v_cmp_gt_u32 vcc, 32, v0
+        }
+        for k in 0..8 {
+            w.push(v_mov(4 + k, 24 + k));
+            if halves {
+                // v_cndmask_b32 v4, s32, v4, vcc
+                w.push(0x0200_0000 | (4 + k) << 17 | (4 + k) << 9 | (32 + k));
+            }
+        }
+        w.push(0xBE94_047E); // s_mov_b64 s[20:21], exec
+        let base = WATERFALL_FETCHED_WAVE64;
+        w.extend(&base[word_at(base, 0x7E18_0504)..=word_at(base, 0xBF89_FFE6)]);
+        w.extend([
+            0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+            0xE070_1000,
+            0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+            S_ENDPGM,
+        ]);
+        w
+    }
+
+    /// `words`, a console wave64 compute program, as [`NativeProgram`] with
+    /// the layout of [`waterfall`].
+    pub(crate) fn console_wave64(words: &[u32]) -> crate::native::NativeProgram {
+        crate::native::NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 20,
+            layout: vec![param(Table, 0, 1), param(Table, 1, 1)],
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The branches `emit::folded` takes wave-wide: those on the folded
+    /// code's EXEC.
+    pub(crate) fn exec_branches(p: &Program) -> std::collections::HashSet<usize> {
+        p.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                matches!(b.exit, Exit::Branch { .. })
+                    && b.insts.last().is_some_and(|i| {
+                        matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz")
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// `words` folded for a host of 32 lanes ([`crate::fold`]), through the
+    /// stages `emit::folded` runs before resource tracking, and tracked.
+    fn folded_waterfall(words: &[u32]) -> Result<Resources, ShaderError> {
+        let (f, _) = crate::fold::fold(&console_wave64(words))
+            .unwrap_or_else(|(at, why)| panic!("not folded: {why} at {at:#x}"));
+        let p = crate::spill::build(&f).unwrap();
+        let st = crate::structure::structure_wide(&p, &exec_branches(&p)).unwrap();
+        track(&p, &f.layout, f.stage, Some(&st))
+    }
+
+    #[test]
+    fn a_folded_waterfall_over_a_descriptor_every_lane_copied_from_scalars_is_exact() {
+        let r = folded_waterfall(&scalar_descriptor_waterfall(false)).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        // Both halves read the same two loads' phi: no choice is left.
+        let Source::Phi { args, .. } = &image.source else {
+            panic!("{:?}", image.source)
+        };
+        assert!(args.iter().all(|a| matches!(a, Source::Loaded { first: 0, .. })));
+        // The four compares of each half are true in every lane.
+        assert_eq!(r.waterfall.compares.len(), 8);
+    }
+
+    #[test]
+    fn a_folded_waterfall_over_descriptors_that_differ_between_halves_proves_no_compare() {
+        // Lanes from 32 on hold another descriptor than the lanes below:
+        // the first lane's dwords are not each lane's own.
+        if let Ok(r) = folded_waterfall(&scalar_descriptor_waterfall(true)) {
+            assert!(r.waterfall.compares.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_folded_waterfall_whose_retry_widens_the_lanes_is_refused() {
+        // The retry sets EXEC to every lane, not the lanes still waiting:
+        // the loop's lanes are not within those that copied the descriptor.
+        let mut words = scalar_descriptor_waterfall(false);
+        let retry = word_at(&words, 0x89FE_167E);
+        words[retry] = 0xBEFE_04C1; // s_mov_b64 exec, -1
+        match folded_waterfall(&words) {
+            Err(ShaderError::Unsupported { what, .. }) => {
+                assert_eq!(
+                    what,
+                    "a per-lane descriptor written where some lanes may keep the old one"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
