@@ -449,6 +449,136 @@ fn lazy() -> bool {
     })
 }
 
+/// Whether landed host lists are reset asynchronously on a background thread
+/// (`DARNER_ASYNC_RECYCLE=1`; off by default until an in-game A/B check).
+#[cfg(windows)]
+fn async_recycle() -> bool {
+    crate::asked_for!("DARNER_ASYNC_RECYCLE")
+}
+
+/// How many newly landed lists may be queued for asynchronous reset without
+/// exceeding `max_idle` across both [`IDLE`] and the pending reset queue.
+#[cfg(any(windows, test))]
+fn async_recycle_room(idle_len: usize, pending_len: usize, max_idle: usize) -> usize {
+    max_idle.saturating_sub(idle_len.saturating_add(pending_len))
+}
+
+#[cfg(windows)]
+struct PendingHost(crate::host::HostList);
+
+// SAFETY: D3D12 command lists/allocators and kept COM interfaces are
+// free-threaded, and each landed list is uniquely owned here until reset
+// (same invariant as `Idle` and `Detached`).
+#[cfg(windows)]
+unsafe impl Send for PendingHost {}
+
+#[cfg(windows)]
+struct Recycler {
+    pending: std::sync::Mutex<std::collections::VecDeque<PendingHost>>,
+    wake: std::sync::Condvar,
+    started: AtomicBool,
+}
+
+#[cfg(windows)]
+static RECYCLER: std::sync::OnceLock<Recycler> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn recycler() -> Option<&'static Recycler> {
+    static START: std::sync::Once = std::sync::Once::new();
+    let r = RECYCLER.get_or_init(|| Recycler {
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        wake: std::sync::Condvar::new(),
+        started: AtomicBool::new(false),
+    });
+    START.call_once(|| {
+        let spawn = std::thread::Builder::new().name("darner-recycle".into()).spawn(move || {
+            let r = RECYCLER.get().expect("initialized above");
+            loop {
+                let host = {
+                    let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = r.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front()
+                };
+                if let Some(PendingHost(host)) = host {
+                    recycle_one(host);
+                }
+            }
+        });
+        if spawn.is_ok() {
+            r.started.store(true, Ordering::Release);
+        }
+    });
+    r.started.load(Ordering::Acquire).then_some(r)
+}
+
+/// Resets one landed host list and returns it to [`IDLE`] if within budget.
+#[cfg(windows)]
+fn recycle_one(host: crate::host::HostList) {
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        // Its submission has run: its prelude and read-backs serve another list.
+        host.give_prelude();
+        host.recycle_read_backs();
+        return;
+    }
+    // As the title's reset does: what the list kept for its commands
+    // goes, its allocators stay (with shared allocators, it gives its
+    // allocator back and stays closed).
+    host.reset_landed();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        let now = crate::host::now_ms();
+        idle.0.push(Idle(host, bytes, now));
+        idle.1 += bytes;
+        // With `DARNER_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+        // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+        // frames did not need for that long are destroyed, with their
+        // allocators. Their submissions have run, as every idle list's.
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            let gone: Vec<Idle> = idle.0.drain(..n).collect();
+            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            drop(idle);
+            drop(gone);
+        }
+    }
+}
+
+/// Hands landed host lists to the background recycler up to [`IDLE_MOST`],
+/// returning any surplus preludes and read-backs immediately. Returns `false`
+/// if the background recycler thread could not be started.
+#[cfg(windows)]
+fn enqueue_async_recycle(to_reset: Vec<crate::host::HostList>) -> Result<(), Vec<crate::host::HostList>> {
+    let Some(r) = recycler() else {
+        return Err(to_reset);
+    };
+    let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    let mut surplus = Vec::new();
+    {
+        let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut room = async_recycle_room(idle_len, q.len(), IDLE_MOST.0);
+        for host in to_reset {
+            if room > 0 {
+                q.push_back(PendingHost(host));
+                room -= 1;
+            } else {
+                surplus.push(host);
+            }
+        }
+        if !q.is_empty() {
+            r.wake.notify_one();
+        }
+    }
+    for host in surplus {
+        host.give_prelude();
+        host.recycle_read_backs();
+    }
+    Ok(())
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one. (With `DARNER_SHARED_ALLOCATORS=1`
 /// closed instead, on no allocator: the title's reset opens it on the
@@ -463,10 +593,19 @@ fn fresh_list() -> Option<crate::host::HostList> {
         }
         taken
     };
-    match idle {
-        Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list_closed().ok()),
+    if let Some(Idle(list, _, _)) = idle {
+        return Some(list);
     }
+    // If the async recycler has a landed list waiting to be reset, steal one
+    // and reset it inline rather than allocating a brand-new command allocator.
+    if async_recycle()
+        && let Some(r) = RECYCLER.get()
+        && let Some(PendingHost(host)) = r.pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    {
+        host.reset_landed();
+        return Some(host);
+    }
+    crate::host::host().and_then(|h| h.new_list_closed().ok())
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -483,6 +622,27 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
+    if async_recycle() {
+        let mut to_reset = Vec::new();
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            // The descriptor slots and the upload memory its commands named.
+            drop(_state);
+            drop(_uploads);
+            if !ran.contains(&i) {
+                continue;
+            }
+            to_reset.push(host);
+        }
+        if to_reset.is_empty() {
+            return;
+        }
+        if let Err(fallback) = enqueue_async_recycle(to_reset) {
+            for host in fallback {
+                recycle_one(host);
+            }
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -490,35 +650,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude and read-backs serve another list.
-            host.give_prelude();
-            host.recycle_read_backs();
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay (with shared allocators, it gives its
-        // allocator back and stays closed).
-        host.reset_landed();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `DARNER_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
-            }
-        }
+        recycle_one(host);
     }
 }
 
@@ -5367,6 +5499,40 @@ mod tests {
         for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
+    }
+
+    #[test]
+    fn async_recycle_room_caps_total_idle_plus_pending() {
+        assert_eq!(async_recycle_room(0, 0, 512), 512);
+        assert_eq!(async_recycle_room(100, 50, 512), 362);
+        assert_eq!(async_recycle_room(512, 0, 512), 0);
+        assert_eq!(async_recycle_room(400, 200, 512), 0);
+        assert_eq!(async_recycle_room(usize::MAX, 1, 512), 0);
+    }
+
+    /// Background `enqueue_async_recycle` resets a landed host list off-thread
+    /// and places it into `IDLE` so `fresh_list()` can reuse it.
+    #[cfg(windows)]
+    #[test]
+    fn async_recycle_resets_landed_host_list_into_idle_pool() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let list = host.new_list().expect("a new host list");
+        list.close();
+        let before = idle().0;
+        assert!(enqueue_async_recycle(vec![list]).is_ok(), "background recycler starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while idle().0 <= before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async recycler did not return the reset host list to IDLE"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Take the recycled host list back out and verify it is open and usable.
+        let reused = fresh_list().expect("reused host list");
+        reused.close();
     }
 }
 
