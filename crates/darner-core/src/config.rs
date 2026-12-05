@@ -109,12 +109,20 @@ impl Config {
                 .collect(),
             _ => file.test_titles.into_iter().filter(|p| !p.as_os_str().is_empty()).collect(),
         };
+        // The working directory is darner's own only until the title changes it:
+        // `SetCurrentDirectoryW` is forwarded to the host
+        // (`darner-hle`'s files module), so a relative `cache_dir`/`data_dir`
+        // would move every later use under the title's folder. Pin both here,
+        // while the working directory is still ours, as `prepare_page_files`
+        // already does for its own directory.
         let cache_dir = env_path("DARNER_CACHE_DIR")
             .or_else(|| file_path(file.cache_dir))
             .map_or_else(|| default_dir("cache", &env), Ok)?;
+        let cache_dir = absolute_dir(cache_dir)?;
         let data_dir = env_path("DARNER_DATA_DIR")
             .or_else(|| file_path(file.data_dir))
             .map_or_else(|| default_dir("data", &env), Ok)?;
+        let data_dir = absolute_dir(data_dir)?;
         let directory = file_path(file.physical_pages_dir);
         let physical_pages_dir = match env("DARNER_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
@@ -184,6 +192,16 @@ fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
     env("DARNER_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Pins a configured directory while the process working directory is still
+/// darner's own. A title can change it after startup, so a relative path would
+/// otherwise point somewhere else for every later use.
+fn absolute_dir(dir: PathBuf) -> Result<PathBuf> {
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    std::path::absolute(&dir).with_context(|| format!("resolving {}", dir.display()))
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -268,6 +286,11 @@ fn default_dir(
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    /// The form `resolve` stores for a relative configured directory.
+    fn absolute(path: impl AsRef<Path>) -> PathBuf {
+        std::path::absolute(path).unwrap()
+    }
 
     fn isolated_paths(dir: &Path) -> impl Fn(&str) -> Option<OsString> {
         move |key| match key {
@@ -389,8 +412,52 @@ mod tests {
         assert!(empty.test_titles.is_empty());
         // A path that is not empty still wins over the default.
         let set = resolve("[paths]\ncache_dir = 'my-cache'\ndata_dir = 'my-data'");
-        assert_eq!(set.cache_dir, Path::new("my-cache"));
-        assert_eq!(set.data_dir, Path::new("my-data"));
+        assert_eq!(set.cache_dir, absolute("my-cache"));
+        assert_eq!(set.data_dir, absolute("my-data"));
+    }
+
+    /// The config file is read while the process working directory is still
+    /// darner's own: a relative `[paths] cache_dir` must be pinned there rather
+    /// than left to follow the title's `SetCurrentDirectoryW`. The child
+    /// process has a working directory of its own, so changing it cannot
+    /// disturb the other tests in this binary.
+    #[test]
+    fn relative_configured_dirs_are_made_absolute_at_load() {
+        const CHILD: &str = "DARNER_TEST_RELATIVE_CONFIG_DIRS";
+        if std::env::var_os(CHILD).is_some() {
+            let start = std::env::current_dir().unwrap();
+            let file: FileConfig =
+                toml::from_str("[paths]\ncache_dir = 'cache'\ndata_dir = 'data'").unwrap();
+            let cfg = Config::resolve(file.paths, None, |_| None).unwrap();
+            assert!(
+                cfg.cache_dir.is_absolute() && cfg.data_dir.is_absolute(),
+                "{cfg:?}"
+            );
+            assert_eq!(cfg.cache_dir, start.join("cache"));
+            assert_eq!(cfg.data_dir, start.join("data"));
+            // What a title does after the config was loaded.
+            std::fs::create_dir(start.join("elsewhere")).unwrap();
+            std::env::set_current_dir(start.join("elsewhere")).unwrap();
+            assert_eq!(
+                cfg.cache_subdir("shaders").unwrap(),
+                start.join("cache/shaders")
+            );
+            assert_eq!(cfg.data_subdir("saves").unwrap(), start.join("data/saves"));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .current_dir(tmp.path())
+            .env(CHILD, "1")
+            .env_remove("DARNER_CONFIG")
+            .env_remove("DARNER_HOME")
+            .env_remove("DARNER_CACHE_DIR")
+            .env_remove("DARNER_DATA_DIR")
+            .env_remove("DARNER_FILE_BACKED_PAGES")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
@@ -411,7 +478,7 @@ mod tests {
         assert_eq!(resolve("[paths]\nphysical_pages_dir = ''", None), None);
         assert_eq!(
             resolve(cache, Some("1")),
-            Some(Path::new("cache").join("physical-pages"))
+            Some(absolute("cache").join("physical-pages"))
         );
         assert_eq!(resolve(disk, None), Some("pool".into()));
         assert_eq!(resolve(disk, Some("0")), None);
@@ -453,7 +520,7 @@ mod tests {
         };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
-        assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
+        assert_eq!(cfg.cache_dir, absolute("cache-from-file"));
     }
 
     #[test]
@@ -509,8 +576,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(base_only.cache_dir, Path::new("appdata/darner/cache"));
-        assert_eq!(base_only.data_dir, Path::new("appdata/darner/data"));
+        assert_eq!(base_only.cache_dir, absolute("appdata/darner/cache"));
+        assert_eq!(base_only.data_dir, absolute("appdata/darner/data"));
 
         let with_home = Config::resolve(FilePaths::default(), None, |k| match k {
             "DARNER_HOME" => Some(OsString::from("d-home")),
@@ -518,8 +585,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(with_home.cache_dir, Path::new("d-home/cache"));
-        assert_eq!(with_home.data_dir, Path::new("d-home/data"));
+        assert_eq!(with_home.cache_dir, absolute("d-home/cache"));
+        assert_eq!(with_home.data_dir, absolute("d-home/data"));
 
         let file_wins = Config::resolve(
             FilePaths {
@@ -531,8 +598,8 @@ mod tests {
             |k| (k == "DARNER_HOME").then(|| OsString::from("d-home")),
         )
         .unwrap();
-        assert_eq!(file_wins.cache_dir, Path::new("toml-cache"));
-        assert_eq!(file_wins.data_dir, Path::new("toml-data"));
+        assert_eq!(file_wins.cache_dir, absolute("toml-cache"));
+        assert_eq!(file_wins.data_dir, absolute("toml-data"));
 
         let env_wins = Config::resolve(
             FilePaths {
@@ -549,8 +616,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(env_wins.cache_dir, Path::new("env-cache"));
-        assert_eq!(env_wins.data_dir, Path::new("env-data"));
+        assert_eq!(env_wins.cache_dir, absolute("env-cache"));
+        assert_eq!(env_wins.data_dir, absolute("env-data"));
     }
 
     #[test]
@@ -561,8 +628,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(cfg.cache_dir, Path::new("/tmp/user/.cache/darner/cache"));
-        assert_eq!(cfg.data_dir, Path::new("/tmp/user/.cache/darner/data"));
+        assert_eq!(cfg.cache_dir, absolute("/tmp/user/.cache/darner/cache"));
+        assert_eq!(cfg.data_dir, absolute("/tmp/user/.cache/darner/data"));
 
         let err = Config::resolve(FilePaths::default(), None, |_| Some(OsString::new()))
             .unwrap_err()
