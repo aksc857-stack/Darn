@@ -1948,40 +1948,35 @@ fn refused_programs_fold_exactly() {
     eprintln!("{seen} of {} programs found", REFUSED.len());
 }
 
-/// The host forms of `emit::cost::Rewrite::LegacyMulForms` against this model's
-/// `v_mul_legacy_f32` ([`legacy_mul`]), bit for bit: the square of every float, and the
-/// product of every float with finite constants of size over 1 of our own choosing
-/// (a few on every float, all on every float
-/// of the three lowest exponents, both signs, which is where a product could round to 0,
-/// and on a spread of the rest). The constant's form is checked twice: as written (a
-/// product, then `+0`) and as a driver may fuse it (one FMA of the product and `+0`), where
-/// only NaN payloads may differ (a host's FMA picks its own).
-#[test]
-fn legacy_mul_forms_are_exact() {
-    use crate::emit::cost::{LegacyForm, legacy_mul_form};
-    let form = |k: f32| legacy_mul_form(true, false, Some(k));
-    let check = |k: f32, x: f32| {
-        let want = legacy_mul(k, x);
-        assert_eq!(want.to_bits(), legacy_mul(x, k).to_bits());
-        let written = k * x + 0.0;
-        assert_eq!(written.to_bits(), want.to_bits(), "k {:#010x} x {:#010x}", k.to_bits(), x.to_bits());
-        let fused = k.mul_add(x, 0.0);
-        assert!(
-            fused.to_bits() == want.to_bits() || fused.is_nan() && want.is_nan(),
-            "fused: k {:#010x} x {:#010x}",
-            k.to_bits(),
-            x.to_bits()
-        );
-    };
-    // every square
-    assert_eq!(legacy_mul_form(true, true, None), LegacyForm::Plain);
-    for bits in 0..=u32::MAX {
-        let x = f(bits);
-        assert_eq!((x * x).to_bits(), legacy_mul(x, x).to_bits(), "{bits:#010x}");
-    }
-    // Constants of our own choosing, of size over 1: every power of two a float's exponent
-    // can be stepped to in eights with three mantissas each (all zero, one low bit, all
-    // ones), in both signs, and the common ones (3, 10, pi, e, 255, 1000).
+/// Ends of the float range and the NaN and infinity encodings, which a strided sweep would
+/// otherwise reach only by luck.
+const LEGACY_MUL_SPECIAL: [u32; 11] = [
+    0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x3F80_0001, 0xBF80_0001, 0x7F80_0000,
+    0xFF80_0000, 0x7FC0_0000, 0xFFC0_0001, 0x7F7F_FFFF,
+];
+
+/// One `(constant, value)` pair of [`legacy_mul_forms_are_exact`]: this model's
+/// `v_mul_legacy_f32` against the three host spellings of the same product — as written (a
+/// product, then `+0`) and as a driver may fuse it (one FMA), where only NaN payloads may
+/// differ.
+fn assert_legacy_mul_forms_match(k: f32, x: f32) {
+    let want = legacy_mul(k, x);
+    assert_eq!(want.to_bits(), legacy_mul(x, k).to_bits());
+    let written = k * x + 0.0;
+    assert_eq!(written.to_bits(), want.to_bits(), "k {:#010x} x {:#010x}", k.to_bits(), x.to_bits());
+    let fused = k.mul_add(x, 0.0);
+    assert!(
+        fused.to_bits() == want.to_bits() || fused.is_nan() && want.is_nan(),
+        "fused: k {:#010x} x {:#010x}",
+        k.to_bits(),
+        x.to_bits()
+    );
+}
+
+/// The constants [`legacy_mul_forms_are_exact`] checks: every power of two a float's
+/// exponent can be stepped to in eights with three mantissas each (all zero, one low bit,
+/// all ones), in both signs, and the common ones (3, 10, pi, e, 255, 1000).
+fn legacy_mul_test_constants() -> Vec<u32> {
     let mut constants: Vec<u32> = Vec::new();
     for exponent in (127u32..=247).step_by(8) {
         for mantissa in [0u32, 1, 0x7F_FFFF] {
@@ -1993,11 +1988,41 @@ fn legacy_mul_forms_are_exact() {
         }
     }
     constants.extend([3.0f32, 10.0, std::f32::consts::PI, std::f32::consts::E, 255.0, 1000.0].map(f32::to_bits));
-    #[allow(non_snake_case)]
-    let CONSTANTS = constants;
+    constants
+}
+
+/// The host forms of `emit::cost::Rewrite::LegacyMulForms` against this model's
+/// `v_mul_legacy_f32` ([`legacy_mul`]), bit for bit: the square of every float, and the
+/// product of every float with finite constants of size over 1 of our own choosing
+/// (a few on every float, all on every float
+/// of the three lowest exponents, both signs, which is where a product could round to 0,
+/// and on a spread of the rest). The constant's form is checked twice: as written (a
+/// product, then `+0`) and as a driver may fuse it (one FMA of the product and `+0`), where
+/// only NaN payloads may differ (a host's FMA picks its own).
+///
+/// This is the exhaustive half: 2^32 floats for the squares and for each of the seven
+/// constants, about 30 billion checks, which in a debug build is over half an hour — most
+/// of this crate's suite. It is `#[ignore]`d for that reason and runs as a runbook step
+/// (`cargo test --release -p darner-shader legacy_mul_forms_are_exact -- --ignored`);
+/// [`legacy_mul_forms_are_exact_on_a_sweep`] runs the same properties on a bounded sweep by
+/// default.
+#[ignore = "2^32 floats per case: release-only, cargo test --release -p darner-shader legacy_mul_forms_are_exact -- --ignored"]
+#[test]
+fn legacy_mul_forms_are_exact() {
+    use crate::emit::cost::{LegacyForm, legacy_mul_form};
+    let form = |k: f32| legacy_mul_form(true, false, Some(k));
+    let check = assert_legacy_mul_forms_match;
+    // every square
+    assert_eq!(legacy_mul_form(true, true, None), LegacyForm::Plain);
+    for bits in 0..=u32::MAX {
+        let x = f(bits);
+        assert_eq!((x * x).to_bits(), legacy_mul(x, x).to_bits(), "{bits:#010x}");
+    }
+    // Constants of our own choosing, of size over 1.
+    let constants = legacy_mul_test_constants();
     // (and the ends of the range: just over 1 either side, the largest finite)
     let ends = [0x3F80_0001u32, 0xBF80_0001, 0x7F7F_FFFF, 0xFF7F_FFFF];
-    for k in CONSTANTS.iter().chain(&ends).map(|&b| f(b)) {
+    for k in constants.iter().chain(&ends).map(|&b| f(b)) {
         assert_eq!(form(k), LegacyForm::PlusZero, "{:#010x}", k.to_bits());
         for e in 0..3u32 {
             for m in 0..(1u32 << 23) {
@@ -2024,4 +2049,37 @@ fn legacy_mul_forms_are_exact() {
     assert_eq!(form(1.0), LegacyForm::Tested);
     assert_eq!(legacy_mul(-0.5, f(1)).to_bits(), 0x8000_0000);
     assert_ne!((-0.5 * f(1) + 0.0).to_bits(), 0x8000_0000);
+}
+
+/// The same properties as [`legacy_mul_forms_are_exact`] on a bounded, deterministic sweep,
+/// so that the default `cargo test` pays seconds rather than over half an hour for them:
+/// every 8192nd float for the squares (half a million, so every exponent is reached and the
+/// mantissa advances by a different step in each), every 131072nd float for each of that
+/// test's constants (32,768 values each), and the ends of the range and the NaN and
+/// infinity encodings, which a stride would reach only by luck. The exhaustive pass stays
+/// available as [`legacy_mul_forms_are_exact`], which is `#[ignore]`d for its run time.
+#[test]
+fn legacy_mul_forms_are_exact_on_a_sweep() {
+    use crate::emit::cost::LegacyForm;
+    assert_eq!(crate::emit::cost::legacy_mul_form(true, true, None), LegacyForm::Plain);
+    let stride = |step: usize| (0..=u32::MAX).step_by(step);
+    for bits in stride(8192) {
+        let x = f(bits);
+        assert_eq!((x * x).to_bits(), legacy_mul(x, x).to_bits(), "{bits:#010x}");
+    }
+    let mut constants = legacy_mul_test_constants();
+    constants.extend([0x3F80_0001u32, 0xBF80_0001, 0x7F7F_FFFF, 0xFF7F_FFFF]);
+    for k in constants.iter().map(|&b| f(b)) {
+        for bits in stride(131_072) {
+            assert_legacy_mul_forms_match(k, f(bits));
+        }
+        for bits in LEGACY_MUL_SPECIAL {
+            assert_legacy_mul_forms_match(k, f(bits));
+        }
+    }
+    // and where it would not be exact, the form is not taken
+    assert_eq!(
+        crate::emit::cost::legacy_mul_form(true, false, Some(-0.5)),
+        LegacyForm::Tested
+    );
 }
