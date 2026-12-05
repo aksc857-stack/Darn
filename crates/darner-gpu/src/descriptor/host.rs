@@ -1265,9 +1265,16 @@ impl RemapQueue {
         false
     }
 
+    /// A heap has seen every range through this sequence. Future writes can
+    /// coalesce only with ranges after it, including before a new heap's first pass.
+    fn publish_cursor(&mut self) -> u64 {
+        self.published = self.latest;
+        self.latest
+    }
+
     /// `None` means the heap missed an evicted range and must rescan.
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
-        self.published = self.latest;
+        self.publish_cursor();
         self.compact_after = 0;
         if cursor < self.evicted {
             return None;
@@ -3519,7 +3526,7 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
-        Self::new_with(sampler, count, None, dynamic_slots_override())
+        Self::new_with(sampler, count, None, dynamic_slots_override(), &REMAPPED)
     }
 
     fn new_with(
@@ -3527,6 +3534,7 @@ impl HostHeap {
         count: u32,
         null_override: Option<u32>,
         requested_dynamic: Option<u32>,
+        remaps: &Mutex<RemapQueue>,
     ) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
@@ -3692,7 +3700,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
-            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            remap_cursor: Mutex::new(remaps.lock().unwrap_or_else(|e| e.into_inner()).publish_cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -11097,6 +11105,76 @@ void main() {
     }
 
     #[test]
+    fn publishing_a_remap_cursor_preserves_pending_ranges_for_older_heaps() {
+        let mut history = RemapQueue::new();
+        let older = history.publish_cursor();
+        history.record(10, 100, 8);
+        let newer = history.publish_cursor();
+        history.record(20, 30, 8);
+        assert_eq!(history.snapshot(newer), Some(vec![(20, 30)]));
+        assert_eq!(history.snapshot(older), Some(vec![(10, 100), (20, 30)]));
+    }
+
+    #[test]
+    fn a_full_texture_queue_only_replays_remaps_after_its_heap_was_created() {
+        const BACKLOG: u32 = 8192;
+        const BYTES: u64 = 0x1000;
+        // The two targets and a pending neighbour on the first 64 KiB page.
+        // Only descriptor ranges are needed; these addresses are never read.
+        let [first, second, neighbour] = [0x1_1000, 0x2_1000, 0x1_9000];
+        let alias = 0x4_1000;
+        let history = Mutex::new(RemapQueue::new());
+        let record = |start, end| {
+            history.lock().unwrap().record(start, end, 4);
+        };
+        // Fill the journal before creating the heap. Without publishing its
+        // cursor, compacting the first new write can reissue these old ranges.
+        for _ in 0..2 {
+            record(first, second + BYTES);
+            record(alias + 4 * BYTES, alias + 5 * BYTES);
+        }
+        let Some(heap) = HostHeap::new_with(false, BACKLOG + 2, Some(0), None, &history) else {
+            return; // no host GPU
+        };
+        for (slot, at) in [first, second, neighbour].into_iter().enumerate() {
+            assert!(heap.placed.lock().unwrap().note(slot as u32, at, at + BYTES, true).is_empty());
+        }
+        for slot in 0..BACKLOG + 2 {
+            heap.queue_texture(slot, true, false, 1);
+        }
+        let write = |slot| heap.queue(super::super::queue_site::OTHER).entry(slot).map(|e| e.write);
+        let initial = [0, 1, 2].map(|slot| write(slot).unwrap());
+        heap.texture_slot_done(0, initial[0], None);
+        heap.texture_slot_done(1, initial[1], None);
+        assert_eq!(heap.refresh_remapped(&history, 2), 0);
+        assert_eq!(heap.texture_slots_due(2, 0).1[0], u64::from(BACKLOG));
+
+        for (slot, at) in [(0, first), (1, second)] {
+            let frame = 3 + 2 * u64::from(slot);
+            record(alias, alias + BYTES);
+            record(at, at + BYTES);
+            assert_eq!(heap.refresh_remapped(&history, frame), 1);
+            let generation = write(slot).unwrap();
+            assert!(generation > initial[slot as usize]);
+            heap.texture_slot_done(slot, initial[slot as usize], None);
+            let (next, census) = heap.texture_slots_due(frame + 1, 1);
+            assert_eq!(census[0], u64::from(BACKLOG) + 1);
+            assert_eq!(next, [(slot, generation)]);
+            heap.texture_slot_done(slot, generation, None);
+            assert_eq!(heap.texture_slots_due(frame + 1, 0).1[0], u64::from(BACKLOG));
+            assert_eq!(write(2), Some(initial[2]));
+        }
+        // The same broad remap after heap creation really does cover all three.
+        record(first, second + BYTES);
+        assert_eq!(heap.refresh_remapped(&history, 7), 3);
+        let (next, census) = heap.texture_slots_due(8, 1);
+        assert_eq!(census[0], u64::from(BACKLOG) + 2);
+        let newest = write(2).unwrap();
+        assert!(newest > initial[2]);
+        assert_eq!(next, [(2, newest)]);
+    }
+
+    #[test]
     fn claim_texture_rechecks_batches_valid_busy_and_stale_slots() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
@@ -12822,7 +12900,7 @@ void main() {
     #[test]
     fn host_heap_honors_dynamic_slots_within_portable_views_cap() {
         let nvidia_null = PORTABLE_VIEWS - 1;
-        let Some(default_heap) = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), None)
+        let Some(default_heap) = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), None, &REMAPPED)
         else {
             return;
         };
@@ -12831,7 +12909,7 @@ void main() {
         assert_eq!(default_heap.dynamic, PORTABLE_DYNAMIC_DEFAULT);
         assert_eq!(default_heap.count, nvidia_null - PORTABLE_DYNAMIC_DEFAULT);
 
-        let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216))
+        let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216), &REMAPPED)
             .expect("PORTABLE_VIEWS heap with 393,216 dynamic slots");
         // SAFETY: live heap query.
         assert_eq!(unsafe { raised.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
@@ -12840,7 +12918,7 @@ void main() {
         assert_eq!(raised.dynamic(393_216), Some(raised.count));
         assert_eq!(raised.dynamic(1), None);
 
-        let capped = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(900_000))
+        let capped = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(900_000), &REMAPPED)
             .expect("PORTABLE_VIEWS heap with capped dynamic slots");
         assert_eq!(capped.dynamic, PORTABLE_DYNAMIC_CAP);
         assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP);
@@ -13520,7 +13598,7 @@ mod bake_flip_tests {
         }
 
         // This small null limit leaves one title slot and 14 dynamic slots.
-        let (Some(device), Some(host_heap)) = (host(), HostHeap::new_with(false, 1, Some(15), None)) else {
+        let (Some(device), Some(host_heap)) = (host(), HostHeap::new_with(false, 1, Some(15), None, &REMAPPED)) else {
             eprintln!("no host adapter or descriptor heap; skipped");
             return;
         };
