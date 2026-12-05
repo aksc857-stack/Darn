@@ -795,7 +795,7 @@ fn give_back_locked(pool: &mut [Option<Heap>], runs: &[(usize, u32, u32)]) {
             if emptied {
                 // [`drain`]: the heap being emptied went back; the next is chosen after a rest.
                 DRAINING.store(usize::MAX, Ordering::Relaxed);
-                DRAIN_REST.store(tenths().wrapping_add(DRAIN_REST_TENTHS), Ordering::Relaxed);
+                DRAIN_REST.store(tenths().wrapping_add(drain_pace().1), Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 DRAINED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -839,7 +839,38 @@ const DRAIN_REST_TENTHS: u32 = 100;
 /// everybody for [`DRAIN_LOOKS`] looks.
 const DRAIN_AGAIN_TENTHS: u32 = 3000;
 // (Longer than the rest between two tries, or it would change nothing.)
-const _: () = assert!(DRAIN_AGAIN_TENTHS > DRAIN_REST_TENTHS);
+/// The longest rest [`drain_pace`] takes, in tenths of a second.
+const DRAIN_REST_MOST_TENTHS: u32 = 600;
+const _: () = assert!(DRAIN_AGAIN_TENTHS > DRAIN_REST_MOST_TENTHS && DRAIN_REST_MOST_TENTHS >= DRAIN_REST_TENTHS);
+
+/// `DARNER_PAGE_DRAIN_LOOKS=<looks>` ([`DRAIN_LOOKS`]) and `DARNER_PAGE_DRAIN_REST_S=<seconds>`
+/// (10), read once: the looks a heap is given to get empty, and the rest after a heap went back
+/// or was given up, in tenths of a second.
+fn drain_pace() -> (u32, u32) {
+    static PACE: OnceLock<(u32, u32)> = OnceLock::new();
+    *PACE.get_or_init(|| {
+        let pace = drain_pace_of(
+            std::env::var("DARNER_PAGE_DRAIN_LOOKS").ok().as_deref(),
+            std::env::var("DARNER_PAGE_DRAIN_REST_S").ok().as_deref(),
+        );
+        if pace != (DRAIN_LOOKS, DRAIN_REST_TENTHS) {
+            tracing::info!(looks = pace.0, rest_tenths = pace.1, "page buffers: the pace heaps are emptied at was set (DARNER_PAGE_DRAIN_LOOKS, DARNER_PAGE_DRAIN_REST_S)");
+        }
+        pace
+    })
+}
+
+/// [`drain_pace`] of the two values as given: looks from 1 on, a rest of 0 to 60 s; anything
+/// else is the value without the setting.
+fn drain_pace_of(looks: Option<&str>, rest: Option<&str>) -> (u32, u32) {
+    let looks = looks.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(DRAIN_LOOKS);
+    let rest = rest
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|s| (s * 10.0).round())
+        .filter(|t| (0.0..=f64::from(DRAIN_REST_MOST_TENTHS)).contains(t))
+        .map_or(DRAIN_REST_TENTHS, |t| t as u32);
+    (looks, rest)
+}
 
 /// Whether a heap given up at `given_up` may be chosen again at `now` ([`tenths`], which wraps).
 fn drain_again(given_up: Option<u32>, now: u32) -> bool {
@@ -869,7 +900,7 @@ pub(crate) fn drain_pick() -> Option<usize> {
     let now = tenths();
     if let Some(place) = draining() {
         match pool.get_mut(place).and_then(Option::as_mut).filter(|h| h.draining != 0) {
-            Some(h) if h.draining < DRAIN_LOOKS => {
+            Some(h) if h.draining < drain_pace().0 => {
                 h.draining += 1;
                 return Some(place);
             }
@@ -882,7 +913,7 @@ pub(crate) fn drain_pick() -> Option<usize> {
             None => {}
         }
         DRAINING.store(usize::MAX, Ordering::Relaxed);
-        DRAIN_REST.store(now.wrapping_add(DRAIN_REST_TENTHS), Ordering::Relaxed);
+        DRAIN_REST.store(now.wrapping_add(drain_pace().1), Ordering::Relaxed);
         return None;
     }
     // (The rest is not over while the time is before it.)
@@ -3505,6 +3536,21 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         let mut state = paged.state.lock().unwrap();
         state.at.fill(NOWHERE);
         state.mapped.fill(0);
+    }
+
+    /// `DARNER_PAGE_DRAIN_LOOKS` and `DARNER_PAGE_DRAIN_REST_S` as given: within their bounds, or
+    /// the values without them.
+    #[test]
+    fn the_pace_heaps_are_emptied_at_is_read_within_its_bounds() {
+        let usual = (DRAIN_LOOKS, DRAIN_REST_TENTHS);
+        assert_eq!(drain_pace_of(None, None), usual);
+        assert_eq!(drain_pace_of(Some("15"), Some("3")), (15, 30));
+        assert_eq!(drain_pace_of(Some(" 10 "), Some("0.5")), (10, 5));
+        assert_eq!(drain_pace_of(Some("1"), Some("0")), (1, 0));
+        assert_eq!(drain_pace_of(Some("1"), Some("60")), (1, DRAIN_REST_MOST_TENTHS));
+        assert_eq!(drain_pace_of(Some("0"), Some("-1")), usual);
+        assert_eq!(drain_pace_of(Some("many"), Some("60.1")), usual);
+        assert_eq!(drain_pace_of(Some("15"), None), (15, DRAIN_REST_TENTHS));
     }
 
     /// `DARNER_PAGE_DEAD_S`, on the CPU: a tile told freed leaves only once its title memory was
