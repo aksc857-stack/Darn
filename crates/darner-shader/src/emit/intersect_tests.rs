@@ -878,6 +878,128 @@ fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
     assert!(ran_devices > 0, "no SM 6.6 device available");
 }
 
+/// A shadow-ray program's node test, with the structures not built, lowers to
+/// a manufactured occluded hit rather than the plain miss an ordinary program
+/// gets: a box enters a triangle that is hit just short of the ray's end, a
+/// triangle node is hit there, and a node of any other kind is the miss. The
+/// same program with the shadow-ray state off, as it is for every non-shadow
+/// program, gets the plain miss.
+#[test]
+fn a_shadow_ray_that_answers_no_hit_is_occluded() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // The translator's switches are thread state: restore them even on a panic.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::lower::intersect::TEST_NO_HIT.set(false);
+            super::lower::intersect::OCCLUSION.set(false);
+        }
+    }
+    let reset = Reset;
+    super::lower::intersect::TEST_NO_HIT.set(true);
+    // A record a thread, as in the no-hit test above: the pointer's low three
+    // bits are the node kind, the extent 100.0 and a unit basis.
+    let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+    for t in 0..THREADS as usize {
+        let base = t * (RECORD / 4) as usize;
+        data[base] = ((t as u32 + 1) << 6) | (t % 8) as u32;
+        data[base + 2] = 100.0f32.to_bits();
+        data[base + 6] = 1.0f32.to_bits();
+        data[base + 9] = 1.0f32.to_bits();
+        data[base + 12] = u32::from(t < 16);
+    }
+    // The stand-in: a triangle (kind 0) one node past the structure's start, hit
+    // at 0.996 of the ray's extent, with the weights of a triangle test.
+    let at = 0.996f32 * 100.0f32;
+    let occluded = [
+        at.to_bits(),
+        1.0f32.to_bits(),
+        0.25f32.to_bits(),
+        0.25f32.to_bits(),
+    ];
+    let boxes = [8, bvh::NONE, bvh::NONE, bvh::NONE];
+    let miss = bvh::MISS.map(f32::to_bits);
+    let none = [bvh::NONE; 4];
+    let mut ran_devices = 0;
+    for wide in [true, false] {
+        super::lower::intersect::OCCLUSION.set(true);
+        let (shadow, _) = build(wide, WHOLE).expect("lowers as a shadow program");
+        super::lower::intersect::OCCLUSION.set(false);
+        let (plain, _) = build(wide, WHOLE).expect("lowers as an ordinary program");
+        assert_ne!(
+            shadow.dxil, plain.dxil,
+            "wide={wide}: the shadow-ray state changes nothing"
+        );
+        // Neither form reads the node or asks the host for its page: the whole
+        // result is the node's kind.
+        for (form, s) in [("shadow", &shadow), ("plain", &plain)] {
+            assert!(
+                !s.root_srvs.contains(&super::SLOT_MEMORY),
+                "wide={wide} {form}: a directory load"
+            );
+            assert!(
+                !s.root_uavs.contains(&super::SLOT_FAULTS),
+                "wide={wide} {form}: a fault note"
+            );
+        }
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            for (form, shader, shadow_rays) in [("shadow", &shadow, true), ("plain", &plain, false)] {
+                let (root, pso) = host.compute_pipeline(shader).unwrap_or_else(|e| {
+                    panic!("{label} wide={wide} {form}: compute_pipeline failed: {e}")
+                });
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label} wide={wide} {form}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let got = &out[0][4 * t..4 * t + 4];
+                    let kind = t % 8;
+                    let want = if t >= 16 {
+                        BEFORE
+                    } else if shadow_rays {
+                        match kind {
+                            4 | 5 => boxes,
+                            0..=3 => occluded,
+                            _ => miss,
+                        }
+                    } else if matches!(kind, 4 | 5) {
+                        none
+                    } else {
+                        miss
+                    };
+                    assert_eq!(
+                        got, want,
+                        "{label} wide={wide} {form} thread {t} (kind={kind}): got {got:x?} want {want:x?}"
+                    );
+                }
+            }
+            ran_devices += 1;
+        }
+    }
+    drop(reset);
+    assert!(ran_devices > 0, "no SM 6.6 device available");
+}
+
 /// With `DARNER_BVH_MISS=1` (the launcher's default) a node test misses
 /// without a look in the directory of title memory: no `SLOT_MEMORY` load
 /// and no `SLOT_FAULTS` note, so the host maps and sends up no page for a
