@@ -29,6 +29,13 @@ use crate::structure::{Atom, LaneExit, Structured};
 /// address addition cannot wrap modulo 2^32.
 const MAX_OFFSET: u64 = 1 << 20;
 
+/// The group-shared window a thread group has on the host: 32 KiB (D3D12 gives a group no
+/// more than that, `HOST_LDS_DWORDS` in the lowering). An LDS address is taken modulo the
+/// group's window, so a lane-privacy argument that leans on addresses keeping their residue
+/// past a wrap only holds when its period divides this window. It divides the console's
+/// 64 KiB window too, so a period that fits here keeps its property on both sides.
+const LDS_WINDOW: u64 = 1 << 15;
+
 /// In [`AddrCtx::counter_bits`]: a bit that is zero.
 const ZERO_BIT: u8 = u8::MAX;
 
@@ -709,9 +716,13 @@ fn region_same_constants(accesses: &[Access]) -> bool {
 /// [`AddrCtx::strided_counter`]: the counter of thread `t` (its linear index in the group)
 /// stays `t` modulo the group size `n` (a power of two), so modulo `m = n << shift` its
 /// accesses stay in bytes `[t << shift, (t + 1) << shift)` when each `off % m` and width fit
-/// one such slot. Two threads then never meet, in any pass of the loop (an address that wraps
-/// keeps its residue, as `m` divides 2^32); a thread meeting itself does so in one host wave,
-/// in program order.
+/// one such slot. Two threads then never meet, in any pass of the loop, as long as `m` divides
+/// the group's LDS window ([`LDS_WINDOW`]): an address that wraps keeps its residue modulo a
+/// multiple of `m` only, and the window divides 2^32, so the 32-bit address wrap keeps it too.
+/// A period past the window proves nothing — a 1 KiB slot in a 64-thread group is a 64 KiB
+/// period, so thread `t` meets thread `t + 32` once the address passes the window — and the
+/// region then keeps its guard. A thread meeting itself does so in one host wave, in program
+/// order.
 fn region_strided_private(accesses: &[Access], threads: [u32; 3]) -> bool {
     let n = threads
         .iter()
@@ -723,7 +734,7 @@ fn region_strided_private(accesses: &[Access], threads: [u32; 3]) -> bool {
         return false;
     };
     let slot = 1u64 << shift;
-    let Some(m) = n.checked_mul(slot).filter(|&m| m <= 1 << 32) else {
+    let Some(m) = n.checked_mul(slot).filter(|&m| m <= LDS_WINDOW) else {
         return false;
     };
     accesses
@@ -4073,6 +4084,32 @@ mod tests {
             lowered_wave(&tile_loop(v_mov_k(2, 0), 64, 256), [64, 1, 1], 2),
             64
         );
+    }
+
+    #[test]
+    fn a_stride_cycle_past_the_lds_window_is_not_lane_private() {
+        let write = |shift: u32| super::Access {
+            kind: super::Kind::Write,
+            width: 4,
+            expr: None,
+            uniform_data: true,
+            data_const: None,
+            strided: Some((ir::Value(1), shift)),
+            ds_off: 0,
+        };
+
+        // 64 threads with a 512-byte slot each: one pass covers the whole 32 KiB window, so
+        // thread `t` touches bytes `512 t` and no other thread's, in any pass (m = 32 KiB).
+        assert!(super::region_strided_private(&[write(9)], [64, 1, 1]));
+
+        // A 1 KiB slot: the period is 64 KiB, twice the window, so thread `t` and thread
+        // `t + 32` are the same dword once the address wraps in the window.
+        assert!(
+            !super::region_strided_private(&[write(10)], [64, 1, 1]),
+            "m = 64 << 10 = 64 KiB is past the 32 KiB LDS window"
+        );
+        // A 2 KiB slot: a 128 KiB period, also past the window.
+        assert!(!super::region_strided_private(&[write(11)], [64, 1, 1]));
     }
 
     #[test]
