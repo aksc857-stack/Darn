@@ -672,6 +672,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: UNSET_ON, live: false },
     Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298"), ("", "menu.option.face_relocation_heat_haze.default")], live: false },
     Item { var: "DARNER_EARLY_DEPTH", label: "menu.setting.early_depth_test", values: ON_UNSET, live: false },
+    // Skips redundant cross-half LDS barriers on Wave32 hosts (NVIDIA); no-op on AMD Wave64.
+    Item { var: "DARNER_WAVE32_LDS_OPT", label: "menu.setting.wave32_lds_opt", values: UNSET_ON, live: false },
     Item { var: "DARNER_WC_NO_BACK", label: "menu.setting.skip_big_copy_backs", values: ON_UNSET, live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
     Item { var: "DARNER_INPLACE_VIEW", label: "menu.setting.card_reads_game_memory", values: &[("", "menu.option.card_reads_game_memory.default"), ("1", "menu.option.card_reads_game_memory.1"), ("2", "menu.option.card_reads_game_memory.2")], live: false },
@@ -1007,6 +1009,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.early_depth_test.help.1",
             "menu.setting.early_depth_test.help.2",
             "menu.setting.early_depth_test.help.3",
+        ],
+        "DARNER_WAVE32_LDS_OPT" => [
+            "menu.setting.wave32_lds_opt.help.1",
+            "menu.setting.wave32_lds_opt.help.2",
+            "menu.setting.wave32_lds_opt.help.3",
         ],
         "DARNER_WC_NO_BACK" => [
             "menu.setting.skip_big_copy_backs.help.1",
