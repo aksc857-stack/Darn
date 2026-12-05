@@ -392,6 +392,49 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+impl Aside {
+    /// Signals the next value behind what was just sent to the queue and
+    /// waits for it, checked. Before, a lost device passed at once (its
+    /// fences read `u64::MAX`, which is not below any value) and a failed
+    /// `WaitForSingleObject` was not looked at, so [`mapped`] and
+    /// [`with_copy_queue_sync`] said the memory was mapped, or the tile
+    /// mappings were done, when nothing had run. Now both are errors, and
+    /// the fence is read again after the wait. (Ported from VIctory-NVIDIA's
+    /// Patch C14; found by reading the code, not in a run.)
+    fn signal_and_wait(&mut self) -> windows::core::Result<()> {
+        use windows::core::Error;
+        use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED};
+
+        self.value += 1;
+        // SAFETY: ASIDE's lock gives this caller exclusive use of the live fence and event.
+        unsafe {
+            self.queue.Signal(&self.fence, self.value)?;
+            let completed = self.fence.GetCompletedValue();
+            if completed == u64::MAX {
+                return Err(Error::from(DXGI_ERROR_DEVICE_REMOVED));
+            }
+            if completed < self.value {
+                self.fence.SetEventOnCompletion(self.value, self.event)?;
+                let status = WaitForSingleObject(self.event, INFINITE);
+                if status == WAIT_FAILED {
+                    return Err(Error::from_thread());
+                }
+                if status != WAIT_OBJECT_0 {
+                    return Err(Error::new(E_FAIL, format!("copy queue fence wait returned {status:?}")));
+                }
+                let after = self.fence.GetCompletedValue();
+                if after == u64::MAX {
+                    return Err(Error::from(DXGI_ERROR_DEVICE_REMOVED));
+                }
+                if after < self.value {
+                    return Err(Error::new(E_FAIL, fence_short("copy queue", after, self.value)));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 static ASIDE: MappedBarrier<Option<Aside>> = MappedBarrier::new(None);
 
 /// New memory of the card is mapped into its address space when this
@@ -452,13 +495,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             }
             let Some(a) = aside.as_mut() else { return Ok(()) };
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-            a.value += 1;
-            a.queue.Signal(&a.fence, a.value)?;
-            if a.fence.GetCompletedValue() < a.value {
-                a.fence.SetEventOnCompletion(a.value, a.event)?;
-                WaitForSingleObject(a.event, INFINITE);
-            }
-            Ok(())
+            a.signal_and_wait()
         }
     })?;
     // (The thread that makes lists' memory ahead counts its own.)
@@ -495,7 +532,6 @@ pub(crate) fn with_copy_queue_sync(
     device: &ID3D12Device,
     f: impl FnOnce(&ID3D12CommandQueue),
 ) -> windows::core::Result<()> {
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     let mut aside = ASIDE.state.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain queue/fence/event initialization and synchronous fence wait.
     unsafe {
@@ -542,14 +578,8 @@ pub(crate) fn with_copy_queue_sync(
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
         f(&a.queue);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
+        a.signal_and_wait()
     }
-    Ok(())
 }
 
 /// Whether new memory the card writes is given a high residency priority
@@ -791,6 +821,13 @@ pub(crate) fn settle() {
     }
 }
 
+/// [`settle`]'s wait: on the CPU for the residency fence, then [`mapped`].
+/// [`SETTLED`] moves only once both are done, and a failure of either ends
+/// the run ([`fail`]). Before, a lost device passed the fence at once (its
+/// fences read `u64::MAX`), the event wait's result was not looked at, and a
+/// failed [`mapped`] was only a warning, so `SETTLED` moved and descriptor
+/// slots naming memory that was not resident were written anyway. (Ported
+/// from VIctory-NVIDIA's Patch C14; found by reading the code, not in a run.)
 #[cold]
 fn wait_asked(asked: u64) {
     // (The event's handle as a number: a handle is not Send.)
@@ -801,28 +838,24 @@ fn wait_asked(asked: u64) {
     if SETTLED.load(Ordering::Acquire) >= asked {
         return;
     }
-    // SAFETY: our fence, an event only this lock's holder waits on.
+    // SAFETY: our fence, and an event only this lock's holder waits on and
+    // that is never closed.
     unsafe {
-        if fence.GetCompletedValue() < asked {
-            if event.is_none() {
-                *event = CreateEventW(None, false, false, None).ok().map(|e| e.0 as usize);
-            }
-            match event.map(|e| HANDLE(e as *mut _)) {
-                Some(e) if fence.SetEventOnCompletion(asked, e).is_ok() => {
-                    WaitForSingleObject(e, INFINITE);
-                }
-                _ => {
-                    while fence.GetCompletedValue() < asked {
-                        std::thread::yield_now();
-                    }
-                }
-            }
+        let completed = fence.GetCompletedValue();
+        if completed == u64::MAX {
+            fail(format_args!("{}", fence_short("deferred residency", completed, asked)));
+        }
+        if completed < asked {
+            let handle = event.get_or_insert_with(|| {
+                CreateEventW(None, false, false, None)
+                    .unwrap_or_else(|e| fail(format_args!("creating the deferred residency event failed ({e})")))
+                    .0 as usize
+            });
+            wait_host_fence(fence, asked, HANDLE(*handle as *mut _), "deferred residency");
         }
     }
-    if let Ok(device) = asker.cast::<ID3D12Device>()
-        && let Err(e) = mapped(&device)
-    {
-        tracing::warn!(error = %e, "new memory not waited for until it is mapped");
+    if let Err(e) = mapped(asker) {
+        fail(format_args!("mapping deferred residency fence {asked} failed ({e})"));
     }
     SETTLED.fetch_max(asked, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
@@ -843,7 +876,10 @@ fn wait_asked(asked: u64) {
 }
 
 /// Lists sent to `queue` after this wait on the card for what
-/// [`resident_soon`] asked for.
+/// [`resident_soon`] asked for. A lost device (the fence reads `u64::MAX`,
+/// which used to look reached) or a failed `Wait` ends the run ([`fail`]):
+/// before, either let the lists go without the wait. (Ported from
+/// VIctory-NVIDIA's Patch C14; found by reading the code, not in a run.)
 pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
     let asked = ASKED.load(Ordering::Acquire);
     if asked == 0 {
@@ -852,8 +888,14 @@ pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
     let Some(Some((_, fence))) = LATER.get() else { return };
     // SAFETY: our fence and a live queue.
     unsafe {
-        if fence.GetCompletedValue() < asked {
-            let _ = queue.Wait(fence, asked);
+        let completed = fence.GetCompletedValue();
+        if completed == u64::MAX {
+            fail(format_args!("{}", fence_short("residency before submission", completed, asked)));
+        }
+        if completed < asked {
+            if let Err(e) = queue.Wait(fence, asked) {
+                fail(format_args!("queue Wait for residency fence {asked} failed ({e})"));
+            }
             LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
         }
     }
