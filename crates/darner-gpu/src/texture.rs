@@ -198,6 +198,8 @@ struct Last {
     /// Until this frame a guarded texture is hashed at every check, after
     /// the hash found a change the guard had not seen ([`hot_textures`]).
     hot_until: u64,
+    /// Consecutive guarded blind-turn hashes that found title memory unchanged.
+    quiet: u32,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -266,8 +268,33 @@ static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check after the hash found a
-/// change the guard did not see.
-const HOT_FRAMES: u64 = 64;
+/// change the guard did not see (`DARNER_VIDEO_HOT_FRAMES`, default 1024).
+fn blind_hot_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("DARNER_VIDEO_HOT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+    })
+}
+
+const BACKOFF_AFTER: u32 = 4;
+const BACKOFF_EVERY: u64 = 16;
+
+/// Whether a guarded texture that stayed unchanged across several blind turns
+/// backs off its hashing period (`DARNER_TEXTURE_HASH_BACKOFF=0`: off).
+fn hash_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TEXTURE_HASH_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// Returns `true` when `quiet >= after` and `frame + phase` is not aligned to
+/// the backed-off `base_every * every` cadence.
+fn turn_skipped(frame: u64, phase: u64, quiet: u32, after: u32, every: u64, base_every: u64) -> bool {
+    let period = base_every.saturating_mul(every.max(1));
+    quiet >= after && period > 0 && !frame.wrapping_add(phase).is_multiple_of(period)
+}
 
 /// Every how many frames a partly mapped texture is read while the guards
 /// see no write to it (reading around unmapped pages is slow).
@@ -292,7 +319,7 @@ fn partial_written() -> bool {
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
-/// ([`HOT_FRAMES`]), not every 64th frame. A title that writes such a
+/// ([`blind_hot_frames`]), not every 64th frame. A title that writes such a
 /// texture through another view of its pages (the guard sees none of it)
 /// every frame, a video's frames in a ring of three, showed each one up
 /// to eight frames late and in turns: the boot logo video and the loading
@@ -1667,6 +1694,84 @@ pub(crate) fn fill_ahead_line(frames: f64) {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("aes") {
+        // SAFETY: `is_x86_feature_detected!("aes")` verifies CPU support for AES-NI and SSE2.
+        return unsafe { digest_aes(bytes) };
+    }
+    digest_folded(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+
+    const SEEDS: [[i64; 2]; 8] = [
+        [0xa076_1d64_78bd_642f_u64 as i64, 0xe703_7ed1_a0b4_28db_u64 as i64],
+        [0x8ebc_6af0_9c88_c6e3_u64 as i64, 0x5899_65cc_7537_4cc3_u64 as i64],
+        [0x1d8e_4e27_c47d_124f_u64 as i64, 0xeb44_acca_b455_d165_u64 as i64],
+        [0x9e37_79b9_7f4a_7c15_u64 as i64, 0xc2b2_ae3d_27d4_eb4f_u64 as i64],
+        [0x243f_6a88_85a3_08d3_u64 as i64, 0x1319_8a2e_0370_7344_u64 as i64],
+        [0xa409_3822_299f_31d0_u64 as i64, 0x082e_fa98_ec4e_6c89_u64 as i64],
+        [0x4528_21e6_38d0_1377_u64 as i64, 0xbe54_66cf_34e9_0c6c_u64 as i64],
+        [0xc0ac_29b7_c97c_50dd_u64 as i64, 0x3f84_d5b5_b547_0917_u64 as i64],
+    ];
+    let mut lanes = [
+        _mm_set_epi64x(SEEDS[0][1], SEEDS[0][0]),
+        _mm_set_epi64x(SEEDS[1][1], SEEDS[1][0]),
+        _mm_set_epi64x(SEEDS[2][1], SEEDS[2][0]),
+        _mm_set_epi64x(SEEDS[3][1], SEEDS[3][0]),
+        _mm_set_epi64x(SEEDS[4][1], SEEDS[4][0]),
+        _mm_set_epi64x(SEEDS[5][1], SEEDS[5][0]),
+        _mm_set_epi64x(SEEDS[6][1], SEEDS[6][0]),
+        _mm_set_epi64x(SEEDS[7][1], SEEDS[7][0]),
+    ];
+
+    let mut chunks = bytes.chunks_exact(128);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_ptr().cast::<__m128i>();
+        // SAFETY: `chunk` has 128 bytes, so all 8 unaligned 128-bit loads are within bounds.
+        unsafe {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                *lane = _mm_aesenc_si128(*lane, _mm_loadu_si128(ptr.add(i)));
+            }
+        }
+    }
+
+    let mut rem = chunks.remainder();
+    let mut lane_idx = 0usize;
+    while rem.len() >= 16 {
+        let ptr = rem.as_ptr().cast::<__m128i>();
+        // SAFETY: `rem` has at least 16 bytes for one unaligned 128-bit load.
+        let block = unsafe { _mm_loadu_si128(ptr) };
+        lanes[lane_idx] = _mm_aesenc_si128(lanes[lane_idx], block);
+        lane_idx += 1;
+        rem = &rem[16..];
+    }
+    if !rem.is_empty() {
+        let mut last = [0u8; 16];
+        last[..rem.len()].copy_from_slice(rem);
+        // SAFETY: `last` is a 16-byte local buffer.
+        let block = unsafe { _mm_loadu_si128(last.as_ptr().cast::<__m128i>()) };
+        lanes[lane_idx] = _mm_aesenc_si128(lanes[lane_idx], block);
+    }
+
+    let len_vec = _mm_set_epi64x(bytes.len() as i64, (bytes.len() as u64).rotate_left(32) as i64);
+    let mut acc = _mm_aesenc_si128(lanes[0], len_vec);
+    for (i, &lane) in lanes.iter().enumerate().skip(1) {
+        let key = _mm_set_epi64x(SEEDS[i][0], SEEDS[i][1]);
+        acc = _mm_aesenc_si128(acc, _mm_xor_si128(lane, key));
+    }
+    acc = _mm_aesenc_si128(acc, len_vec);
+    acc = _mm_aesenc_si128(acc, lanes[0]);
+    let mut out = [0u8; 16];
+    // SAFETY: `out` is a 16-byte writable local buffer.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), acc) };
+    Digest(u128::from_le_bytes(out))
+}
+
+fn digest_folded(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -2838,13 +2943,18 @@ impl Staging {
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
             const HASH_EVERY: u64 = 64;
+            let phase = turn_phase(start);
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
+            if !unwritten {
+                last.quiet = 0;
+            }
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
             let hot = hot_textures() && frame < last.hot_until;
+            let turn = frame.wrapping_add(phase).is_multiple_of(HASH_EVERY)
+                && !(hash_backoff()
+                    && !hot
+                    && turn_skipped(frame, phase, last.quiet, BACKOFF_AFTER, BACKOFF_EVERY, HASH_EVERY));
             if !exact && unwritten && !turn && !hot {
                 return 0;
             }
@@ -2853,10 +2963,16 @@ impl Staging {
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            last.quiet = 0;
             if blind && hot_textures() {
-                last.hot_until = crate::frame::current() + HOT_FRAMES;
+                last.hot_until = crate::frame::current() + blind_hot_frames();
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
+            }
+        };
+        let note_quiet = |last: &mut Last| {
+            if blind {
+                last.quiet = last.quiet.saturating_add(1);
             }
         };
         // From here on the texture's memory may be read in place. Held until
@@ -2875,7 +2991,9 @@ impl Staging {
                     return false;
                 }
                 let hash = digest(bytes);
-                if last.hash != Some(hash) {
+                if last.hash == Some(hash) {
+                    note_quiet(last);
+                } else {
                     // Streamed mip selection still needs the mapping guard.
                     if self.on_demand {
                         return false;
@@ -2951,6 +3069,8 @@ impl Staging {
             }
             if changed {
                 found_blind(last);
+            } else {
+                note_quiet(last);
             }
             return size;
         }
@@ -2964,6 +3084,7 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    note_quiet(last);
                     return size;
                 }
                 last.hash = Some(hash);
@@ -2981,6 +3102,7 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            note_quiet(last);
             return size;
         }
         last.hash = Some(hash);
@@ -4942,5 +5064,42 @@ mod host_written_lifecycle_tests {
         forget(SOURCE);
         // SAFETY: releases the allocation created above.
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn digest_detects_single_byte_and_length_changes() {
+        for len in [0usize, 1, 15, 16, 17, 127, 128, 129, 255, 4103] {
+            let mut buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+            let base = digest(&buf);
+            let base_folded = digest_folded(&buf);
+
+            // Extending with a trailing zero must change the digest.
+            let mut extended = buf.clone();
+            extended.push(0);
+            assert_ne!(digest(&extended), base, "len {len} extended digest collided");
+            assert_ne!(digest_folded(&extended), base_folded, "len {len} extended folded collided");
+
+            if len > 0 {
+                for pos in [0, len / 2, len - 1] {
+                    buf[pos] ^= 1;
+                    assert_ne!(digest(&buf), base, "len {len} pos {pos} bit flip missed");
+                    assert_ne!(digest_folded(&buf), base_folded, "len {len} pos {pos} folded flip missed");
+                    buf[pos] ^= 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_skipped_backs_off_after_quiet_threshold() {
+        let phase = 17;
+        for quiet in 0..4 {
+            assert!(!turn_skipped(64 - phase, phase, quiet, 4, 16, 64));
+        }
+        // Once quiet reaches `after`, intermediate 64-frame turns are skipped
+        // until the 1024-frame backed-off period lines up.
+        assert!(turn_skipped(64 - phase, phase, 4, 4, 16, 64));
+        assert!(turn_skipped(960 - phase, phase, 4, 4, 16, 64));
+        assert!(!turn_skipped(1024 - phase, phase, 4, 4, 16, 64));
     }
 }
