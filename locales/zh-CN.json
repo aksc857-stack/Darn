@@ -823,7 +823,7 @@
     "preload.step.translate": "翻译着色器",
     "preload.title": "正在准备着色器",
     "menu.setting.neural_render": "DLSS 5 神经网络渲染",
-    "menu.setting.neural_render.help.1": "增强游戏画面的细节和影调。",
+    "menu.setting.neural_render.help.1": "仅增强 8 位 SDR 画面，HDR 时跳过增强。",
     "menu.setting.neural_render.help.2": "需要安装社区版 DLSS 5 运行库。",
     "menu.setting.neural_render.help.3": "2X–6X 提高单次推理的增强强度。",
     "menu.setting.neural_intensity": "神经网络强度",

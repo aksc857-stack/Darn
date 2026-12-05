@@ -20274,7 +20274,7 @@ impl Host {
         }
         // The bridge reads the frame back before recording; the GPU backend
         // reads the scene texture and leaves it on the card.
-        let neural_gameplay = !video && crate::world_started(frame);
+        let neural_gameplay = !video && crate::world_started(frame) && !hdr::frame_is_hdr(p.color_space);
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         let original = (texture, state);
         let source_overlay = planes.and_then(|(_, over)| over);

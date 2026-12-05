@@ -34,6 +34,16 @@ pub(crate) fn set_plane_color_space(color_space: Option<u32>) {
     PLANE_COLOR_SPACE.store(color_space.unwrap_or(u32::MAX), Ordering::Relaxed);
 }
 
+fn is_hdr_color_space(space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    matches!(space, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 | DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+}
+
+/// Both colour spaces matter to an SDR-only pass, even if setting the output failed.
+pub(super) fn frame_is_hdr(output: DXGI_COLOR_SPACE_TYPE) -> bool {
+    let scene = DXGI_COLOR_SPACE_TYPE(PLANE_COLOR_SPACE.load(Ordering::Relaxed) as i32);
+    is_hdr_color_space(scene) || is_hdr_color_space(output)
+}
+
 /// How bright SDR content (the game's interface, our F1/F3 text) is shown
 /// on an HDR output, in nits (`DARNER_HDR_PAPER_WHITE`, 80 to 500, default 150).
 pub(crate) fn paper_white() -> f32 {
@@ -301,10 +311,7 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color_space: &mut D
     // SAFETY: as above.
     match unsafe { swap_chain.SetColorSpace1(want) } {
         Ok(()) => {
-            HDR_ACTIVE.store(
-                want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-                Ordering::Relaxed,
-            );
+            HDR_ACTIVE.store(is_hdr_color_space(want), Ordering::Relaxed);
             tracing::info!(color_space = want.0, format = format.0, support, frame, "swap chain color space set");
         }
         Err(e) => {
@@ -328,6 +335,14 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color_space: &mut D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_and_scrgb_are_hdr_but_sdr_and_unspecified_are_not() {
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+        assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+        assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_TYPE(-1)));
+    }
 
     #[test]
     fn pq_ends_and_order() {

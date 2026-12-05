@@ -465,7 +465,8 @@ Neither file is part of this repository and nothing of them ships here: they are
 community builds published at `github.com/JDui/GUI-DLSS5`, fetched at your
 request from that project, which sets their terms. `SOURCE.txt` beside them
 records the commit fetched and each file's SHA-256. The pass accepts 8-bit
-`R8G8B8A8` or `B8G8R8A8` frames.
+`R8G8B8A8` or `B8G8R8A8` SDR frames. HDR10 and scRGB scenes and outputs
+bypass the pass. The selected strength applies again when SDR resumes.
 
 ### Switches
 
