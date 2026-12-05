@@ -370,28 +370,69 @@ impl Bools {
         self.and(a, nb) == Bool::FALSE
     }
 
+    /// The nodes `b` depends on that `memo` does not answer yet, in ascending
+    /// node order. [`Self::mk`] makes a node only after both its children, so
+    /// a node's index is above theirs, and ascending order is one in which a
+    /// node's children have their results before it is read.
+    ///
+    /// `keep` leaves out the nodes above what a caller needs: [`Self::restrict`]
+    /// takes the cofactor at `v` and leaves the subtree above it as it is.
+    fn bottom_up(
+        &self,
+        b: Bool,
+        keep: impl Fn(u32) -> bool,
+        memo: &Map<Bool, Bool>,
+    ) -> Vec<Bool> {
+        let mut order = Vec::new();
+        let mut seen: HashSet<Bool, BuildHasherDefault<Fx>> = HashSet::default();
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            let (v, lo, hi) = self.nodes[x.0 as usize];
+            if v == TERMINAL || memo.contains_key(&x) || !seen.insert(x) || !keep(v) {
+                continue;
+            }
+            order.push(x);
+            stack.extend([lo, hi]);
+        }
+        order.sort_unstable();
+        order
+    }
+
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
+    ///
+    /// Walks the diagram instead of recursing into it, for the reason
+    /// [`Self::ite`] gives: a diagram's depth is the length of the chain of
+    /// mask steps that made it, and [`Self::paths`] calls this once per back
+    /// edge on every round, so native frames would be as tall as a title's
+    /// straight-line region is long.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (v, lo, hi) = self.nodes[b.0 as usize];
-        if v == TERMINAL {
-            return b;
-        }
         if let Some(&r) = memo.get(&b) {
             return r;
         }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
-        } else {
-            self.mk(v, lo, hi)
-        };
-        memo.insert(b, r);
-        r
+        for x in self.bottom_up(b, |_| true, memo) {
+            let (v, lo, hi) = self.nodes[x.0 as usize];
+            let lo = memo.get(&lo).copied().unwrap_or(lo);
+            let hi = memo.get(&hi).copied().unwrap_or(hi);
+            let r = if self.born[v as usize] >= from {
+                self.or(lo, hi)
+            } else {
+                self.mk(v, lo, hi)
+            };
+            memo.insert(x, r);
+        }
+        memo.get(&b).copied().unwrap_or(b)
     }
 
+    /// `b` with the atom `v` replaced by `value`.
+    ///
+    /// Walks the diagram as [`Self::forget`] does, for the same reason: `v`
+    /// can be the first of a long chain of mask steps, and the frames below it
+    /// would be one per step.
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -399,14 +440,18 @@ impl Bools {
         if bv == v {
             return if value { hi } else { lo };
         }
-        if let Some(&r) = memo.get(&b) {
-            return r;
+        for x in self.bottom_up(b, |u| u <= v, memo) {
+            let (bv, lo, hi) = self.nodes[x.0 as usize];
+            let r = if bv == v {
+                if value { hi } else { lo }
+            } else {
+                let lo = memo.get(&lo).copied().unwrap_or(lo);
+                let hi = memo.get(&hi).copied().unwrap_or(hi);
+                self.mk(bv, lo, hi)
+            };
+            memo.insert(x, r);
         }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
-        let r = self.mk(bv, l, h);
-        memo.insert(b, r);
-        r
+        memo.get(&b).copied().unwrap_or(b)
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
@@ -2105,5 +2150,58 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn a_diagram_as_deep_as_its_mask_chain_is_walked_without_the_native_stack() {
+        // A chain of `DEPTH` mask steps, each an `s_and_saveexec` on the one
+        // before: the diagram of their conjunction tests every atom in turn,
+        // so it is `DEPTH` nodes deep. `forget` (once per back edge on every
+        // round) and `restrict` (once per atom of `given`) used to walk that
+        // depth as native frames, so a long straight-line region of a title
+        // put them past the translating thread's stack — an abort, not the
+        // `TOO_LARGE` such a shader should be refused with. The
+        // `darner-pipelines-*` workers are spawned without a `stack_size`, so
+        // the walk here is bounded to the 2 MiB they get: the test is about
+        // the recursion, not about what the harness gives a test thread.
+        const DEPTH: u32 = 128 * 1024;
+        std::thread::Builder::new()
+            .name("structure-depth".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut b = Bools::new();
+                // Alternate the defining blocks: `forget(.., 1, ..)` below
+                // then leaves exactly the even atoms.
+                for i in 0..DEPTH {
+                    b.atom(Atom::Lane(Value(i)), (i % 2) as usize);
+                }
+                // Each node is made after its children, as `mk` requires.
+                let mut chain = Bool::TRUE;
+                for v in (0..DEPTH).rev() {
+                    chain = b.mk(v, Bool::FALSE, chain);
+                }
+                let mut kept = Bool::TRUE;
+                for v in (0..DEPTH).rev().filter(|v| v % 2 == 0) {
+                    kept = b.mk(v, Bool::FALSE, kept);
+                }
+                let mut below = Bool::TRUE;
+                for v in (0..DEPTH - 1).rev() {
+                    below = b.mk(v, Bool::FALSE, below);
+                }
+
+                assert_eq!(
+                    b.forget(chain, 1, &mut Map::default()),
+                    kept,
+                    "forget kept an atom it was told to drop"
+                );
+                assert_eq!(
+                    b.restrict(chain, DEPTH - 1, true, &mut Map::default()),
+                    below,
+                    "restrict did not take the cofactor"
+                );
+            })
+            .expect("spawn a thread with a pipeline worker's stack")
+            .join()
+            .expect("a deep diagram is walked without the native stack");
     }
 }
