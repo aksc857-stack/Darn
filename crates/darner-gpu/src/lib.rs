@@ -78,6 +78,7 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+mod vrs;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;

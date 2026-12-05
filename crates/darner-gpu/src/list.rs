@@ -3037,19 +3037,58 @@ extern "system" fn depth_force_z_order_x(_: This, force: i32) {
 /// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
 /// state, is logged once (the first eight), to show whether the title
 /// shades coarsely at all.
-// shortcut: not applied; every pixel is shaded at full rate.
-extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
-    static NOTED: Noted = Noted::new();
+// With `DARNER_VRS=1` (`crate::vrs`) the rate goes to the host list through
+// the draw state ([`crate::draw::State::set_shading_rate`]); otherwise not
+// applied: every pixel is shaded at full rate.
+extern "system" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
     // SAFETY: the title passes null or two combiners.
     let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
+    shading_rate_words(this, rate, u64::from(first) | u64::from(second) << 32);
+}
+
+/// [`shading_rate`] with the two combiners packed in one word (the low and
+/// the high half), the form the thin lists write down.
+extern "system" fn shading_rate_words(this: This, rate: u32, combiners: u64) {
+    let (first, second) = (combiners as u32, (combiners >> 32) as u32);
+    #[cfg(windows)]
+    if crate::vrs::on() {
+        with_set_state(this, |list, s| s.set_shading_rate(list, rate, [first, second]));
+        return;
+    }
+    static NOTED: Noted = Noted::new();
     let setting =
         u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
     if setting != 0 && NOTED.first(setting) {
         tracing::warn!(
             rate = format_args!("{rate:#x}"),
             combiners = ?[first, second],
-            "RSSetShadingRate: a shading rate the host does not apply"
+            "RSSetShadingRate: a shading rate the host does not apply (DARNER_VRS=1 applies it)"
         );
+    }
+}
+
+/// `RSSetShadingRateImage(image)` (0x3f8 on newer lists): with `DARNER_VRS=1`
+/// the image's host copy goes to the host list through the draw state;
+/// otherwise noted once and not applied.
+extern "system" fn shading_rate_image(this: This, image: This) {
+    #[cfg(windows)]
+    if crate::vrs::on() {
+        with_set_state(this, |list, s| s.set_rate_image(list, image));
+        return;
+    }
+    static NOTED: Noted = Noted::new();
+    if !image.is_null() && NOTED.first(image as u64) {
+        tracing::warn!(image = ?image, "RSSetShadingRateImage: a shading-rate image the host does not apply (DARNER_VRS=1 applies it)");
+    }
+}
+
+/// `RSSetShadingRateX` (0x400 on newer lists): the console's extension
+/// (`{1, packed rate}` from the title's per-pass control, +0x248c1b0); its
+/// meaning is not known, so it does nothing here and is noted once.
+extern "system" fn shading_rate_x(_: This, a: u64, b: u64) {
+    static NOTED: Noted = Noted::new();
+    if NOTED.first(a ^ b.rotate_left(32)) {
+        tracing::info!(a = format_args!("{a:#x}"), b = format_args!("{b:#x}"), "RSSetShadingRateX: the console's shading-rate extension, not applied");
     }
 }
 
@@ -4525,7 +4564,9 @@ const fn newer_slot(slot: usize) -> usize {
 /// barriers)` and 40-byte buffer barriers (title+0x95e0 builds them).
 /// 0x470: `OMSetSampleMaskX(quad sample mask)`, from the title's state
 /// flush. 0x4a0: `AllocateFromCommandAllocatorX`.
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 5] = [
+    (127, shading_rate_image as *const ()), // 0x3f8 RSSetShadingRateImage
+    (128, shading_rate_x as *const ()),     // 0x400 RSSetShadingRateX
     (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -4665,6 +4706,8 @@ mod tests {
             (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
             (0x328, driver_hint as *const (), "DriverHintX"),
             (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
+            (0x3f8, shading_rate_image as *const (), "RSSetShadingRateImage"),
+            (0x400, shading_rate_x as *const (), "RSSetShadingRateX"),
             (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
             (0x418, sync as *const (), "SyncTopOfPipeX"),
             (0x420, sync as *const (), "SyncBottomOfPipeX"),

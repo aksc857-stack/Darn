@@ -754,6 +754,12 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// The shading rate and its two combiners the title set last
+    /// (`DARNER_VRS=1`, `crate::vrs`), kept for the host list that continues
+    /// this one after a cut.
+    shading_rate: Option<(u32, [u32; 2])>,
+    /// The title's shading-rate image set last (null: none), as above.
+    rate_image: Option<This>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -2618,6 +2624,19 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// The title's `RSSetShadingRate` (`DARNER_VRS=1`): set on the host list
+    /// now and kept for a host list that continues this one.
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32, combiners: [u32; 2]) {
+        self.shading_rate = Some((rate, combiners));
+        crate::draw::shading_rate(list, rate, combiners);
+    }
+
+    /// The title's `RSSetShadingRateImage` (`DARNER_VRS=1`), as above.
+    pub(crate) fn set_rate_image(&mut self, list: &HostList, image: This) {
+        self.rate_image = Some(image);
+        crate::draw::rate_image(list, image);
+    }
+
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
@@ -2649,6 +2668,12 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.shading_rate {
+            crate::draw::shading_rate(list, rate, combiners);
+        }
+        if let Some(image) = self.rate_image {
+            crate::draw::rate_image(list, image);
         }
     }
 
@@ -8944,6 +8969,38 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+/// The title's base shading rate and combiners on the host list
+/// (`DARNER_VRS=1`; the values mean the same on the PC: 1x1 = 0, 1x2 = 1,
+/// 2x1 = 4, 2x2 = 5, 2x4 = 6, 4x2 = 9, 4x4 = 10; combiners passthrough = 0,
+/// override = 1, min = 2, max = 3, sum = 4).
+pub(crate) fn shading_rate(list: &HostList, rate: u32, combiners: [u32; 2]) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SHADING_RATE, D3D12_SHADING_RATE_COMBINER};
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || format!("SHADING RATE {rate:#x} {combiners:?}"));
+    let Some(l7) = list.list7() else { return };
+    let combiners = [D3D12_SHADING_RATE_COMBINER(combiners[0] as i32), D3D12_SHADING_RATE_COMBINER(combiners[1] as i32)];
+    // SAFETY: an open list on a device with variable-rate shading tier 2
+    // (the title asked OPTIONS6 for it); two combiners, as the call takes.
+    unsafe { l7.RSSetShadingRate(D3D12_SHADING_RATE(rate as i32), Some(combiners.as_ptr())) };
+}
+
+/// The title's shading-rate image on the host list (`DARNER_VRS=1`): its
+/// host copy, moved to the shading-rate-source state in `list`; null takes
+/// the image off.
+pub(crate) fn rate_image(list: &HostList, image: This) {
+    const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+    let Some(l7) = list.list7() else { return };
+    let texture = if image.is_null() { None } else { crate::external::host_texture(list, image, SHADING_RATE_SOURCE).map(|(t, _)| t) };
+    if !image.is_null() && texture.is_none() {
+        once!("the title's shading-rate image has no host copy: shading at full rate");
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || format!("SHADING RATE IMAGE {image:?}"));
+    // SAFETY: an open list; the image's host copy is in the state the call needs.
+    unsafe { l7.RSSetShadingRateImage(texture.as_ref()) };
 }
 
 /// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs

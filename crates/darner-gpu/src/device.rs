@@ -481,8 +481,12 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
         27 => fixed(&[1, 0, 11]),
         // OPTIONS6, as the console has it: no additional shading
         // rates, per-primitive rates with viewport indexing, variable rate
-        // shading tier 2, 8x8 shading rate tiles, no background processing.
-        30 => fixed(&[0, 1, 2, 8, 0]),
+        // shading tier 2, 8x8 shading rate tiles (the host's own with
+        // `DARNER_VRS=1`, `crate::vrs`), no background processing.
+        30 => answer(5, &|w| {
+            w.copy_from_slice(&[0, 1, 2, crate::vrs::tile_size(), 0]);
+            S_OK
+        }),
         // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
         32 => fixed(&[10, 100]),
         _ => {

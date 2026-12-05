@@ -692,6 +692,8 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+    SHADING_RATE record_shading_rate = super::shading_rate_words, (rate: u32, combiners: u64);
+    SHADING_RATE_IMAGE shading_rate_image = super::shading_rate_image, (image: This);
     BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
     END_QUERY record_end_query = super::end_query, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
@@ -710,6 +712,14 @@ fn hold_query_objects(this: This, heap: This, kind: u32, buffer: This) {
             inner.query_objects.entry(buffer as usize).or_insert_with(|| crate::query::Reference::buffer(buffer));
         }
     }
+}
+
+/// `RSSetShadingRate` written down with its two combiners packed in one word
+/// (`super::shading_rate_words` runs it later).
+extern "system" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
+    // SAFETY: the title passes null or two combiners.
+    let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
+    record_shading_rate(this, rate, u64::from(first) | u64::from(second) << 32);
 }
 
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
@@ -1188,6 +1198,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[127] = shading_rate_image as *const (); // 0x3f8 RSSetShadingRateImage
         f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
@@ -1195,8 +1206,9 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 55] = [
+const MINE: [(usize, *const ()); 56] = [
     (9, list_close as *const ()),
+    (124, shading_rate as *const ()), // 0x3e0 (0x3f0 on newer lists) RSSetShadingRate
     (10, list_reset as *const ()),
     (11, clear_state as *const ()),
     (12, draw as *const ()),

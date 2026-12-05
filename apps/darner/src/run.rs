@@ -965,6 +965,11 @@ pub fn run(
                 eprintln!("frame rate: invalid DARNER_TITLE_FPS with {from}={ms} ms");
             }
         }
+        // The title's own variable-rate shading switched on (`DARNER_VRS_GATE`,
+        // `DARNER_VRS_PASSES`, `DARNER_VRS_CAP`; `darner_loader::vrs`).
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { darner_loader::vrs::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
