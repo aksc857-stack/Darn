@@ -1469,7 +1469,8 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         return Err((0, "an empty thread group"));
     }
     let ids = cs.thread_id_vgprs();
-    // console thread ids from the flat index: x, y by bit fields
+    // console thread ids from the flat index: x, y, z by bit fields (`y` by a shift alone
+    // when the group has one z, a group of sides that need not be powers of two)
     let pow2 = |k: u32| k.is_power_of_two();
     let flat_x = ty * tz == 1;
     if !flat_x && !(pow2(tx) && (pow2(ty) || tz == 1)) {
@@ -1557,7 +1558,13 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
             }
             if ids >= 3 {
                 o.based(base, tb);
-                o.vop3("v_lshrrev_b32", 2, 0, &[int(lx + ly), vgpr(flat)]);
+                if tz == 1 {
+                    // one z: `flat < tx * ty` gives every thread z = 0, and the width of
+                    // `tx * ty` is not a shift unless `ty` is a power of two
+                    o.vop1("v_mov_b32", 2, int(0));
+                } else {
+                    o.vop3("v_lshrrev_b32", 2, 0, &[int(lx + ly), vgpr(flat)]);
+                }
             }
             o.based(base, tb);
             o.vop3("v_bfe_u32", 0, 0, &[vgpr(flat), int(0), int(lx)]);

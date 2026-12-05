@@ -1948,6 +1948,67 @@ fn refused_programs_fold_exactly() {
     eprintln!("{seen} of {} programs found", REFUSED.len());
 }
 
+/// The console thread id each host thread stands for, three at a time: a console wave64
+/// compute program of `threads` is given its three ids in v0..v2 and stores them; the
+/// model runs it as the console's program and its fold as the host's, and both must leave
+/// the same words. A group of 8 x 3 x 1 has sides that are not powers of two: its third id
+/// is 0 for every thread (`flat < tx * ty`), which the fold's prologue writes there, not a
+/// shift by `ty`'s own width.
+#[test]
+fn a_thread_group_of_no_power_of_two_folds_the_consoles_three_ids() {
+    // `buffer_store_dword v<data>, v<addr>, s[0:3], offset` (offset enabled, no index):
+    // the four user SGPRs hold the buffer's descriptor, so both runs write the one place.
+    fn store(a: &mut crate::fold::Asm, data: u8, addr: u8, offset: u32) {
+        let op = u32::from(gfx10::opcode(gfx10::Encoding::Mubuf, "buffer_store_dword").unwrap());
+        a.words.push(0x38 << 26 | op << 18 | 1 << 12 | offset);
+        a.words.push(0x80 << 24 | u32::from(data) << 8 | u32::from(addr));
+    }
+    // a console program of `threads` threads (`rsrc2`: three id VGPRs) storing x at `4x`,
+    // y at `1024 + 4y` and z at `2048 + 4z`
+    let program = |threads: [u32; 3]| {
+        let mut a = crate::fold::Asm::default();
+        for (id, base) in [(0u8, 0u32), (1, 1024), (2, 2048)] {
+            a.vop3("v_lshlrev_b32", 3, 0, &[crate::fold::int(2), crate::fold::vgpr(id)]);
+            store(&mut a, id, 3, base);
+        }
+        a.words.push(0xBF81_0000); // s_endpgm
+        crate::native::NativeProgram {
+            stage: crate::native::HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 4 << 1 | 2 << 11, threads }),
+            code: a.words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+    for threads in [[8, 3, 1], [4, 2, 2]] {
+        let native = program(threads);
+        let (folded, report) =
+            crate::fold::fold(&native).unwrap_or_else(|(at, why)| panic!("{threads:?}: fold at {at:#x}: {why}"));
+        let [tx, ty, tz] = threads;
+        let group = tx * ty * tz;
+        assert_eq!(report.host_threads, group.div_ceil(64) * 32, "{threads:?}: host threads");
+        let world = World { seed: 0x51D5_1E55 };
+        let d = Dispatch { group: [0, 0, 0], user: vec![1, 2, 3, 4] };
+        let console = run(&native, world, &d, 2_000_000).unwrap_or_else(|e| panic!("{threads:?}: console run: {e}"));
+        let host = run(&folded, world, &d, 4_000_000).unwrap_or_else(|e| panic!("{threads:?}: folded run: {e}"));
+        let key = console.memory.words.keys().next().map(|&(space, _)| space).unwrap_or_else(|| panic!("{threads:?}: nothing written"));
+        let mut want = BTreeMap::new();
+        for flat in 0..group {
+            let (x, y, z) = (flat % tx, flat / tx % ty, flat / (tx * ty));
+            want.insert((key, u64::from(4 * x)), x);
+            want.insert((key, 1024 + u64::from(4 * y)), y);
+            want.insert((key, 2048 + u64::from(4 * z)), z);
+        }
+        assert_eq!(console.memory.words, want, "{threads:?}: the console model writes the ids the group gives it");
+        assert_eq!(
+            host.memory.words, want,
+            "{threads:?}: the folded program writes the console's ids per host thread"
+        );
+    }
+}
+
 /// The host forms of `emit::cost::Rewrite::LegacyMulForms` against this model's
 /// `v_mul_legacy_f32` ([`legacy_mul`]), bit for bit: the square of every float, and the
 /// product of every float with finite constants of size over 1 of our own choosing
