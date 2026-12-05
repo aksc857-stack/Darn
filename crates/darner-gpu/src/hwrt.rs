@@ -536,11 +536,33 @@ fn soft_reads() -> bool {
     crate::toggled!("DARNER_HW_RT_SOFT_READS")
 }
 
+/// The most bytes one BLAS input read copies out of title memory.
+///
+/// The counts behind these reads are the title's own descriptor fields
+/// (`vertex_count`, `vertex_stride & 0x7FFF`, `icount`, the meshlet header's
+/// `num_packed_tris`), read without validation (`read_geometries` does a
+/// `read_unaligned` of the title's descriptors), so one of them read wrong asks
+/// for a copy of up to 140 TB. `vec![0u8; len]` on such a length is not a panic
+/// the caller can answer: the default allocator aborts the process, on the
+/// title's recording thread, where the layer's failure path never sees it.
+///
+/// A geometry past this many bytes cannot be built from anyway: a frame's
+/// builds are given `BUILD_BYTES_PER_FRAME` (64 MiB) of inputs and the largest
+/// live BLAS budget is `BLAS_BUDGET_MOST_BIG` (4 GiB). A count past a few times
+/// the former is a descriptor read wrong, so the geometry is dropped, as when
+/// its pages are not there.
+const READ_MOST: usize = 256 << 20;
+
 /// `len` bytes of title memory at `addr`, read as the GPU side reads it
 /// ([`crate::host::read_into`]: views in the runtime's books alone from
-/// their pages, no view of the host's made); `None` if a page is not there.
+/// their pages, no view of the host's made); `None` if a page is not there or
+/// `len` is past [`READ_MOST`], whose allocation would take the process down
+/// before any page is asked about.
 fn read_title(addr: u64, len: usize) -> Option<Vec<u8>> {
     if addr == 0 || len == 0 {
+        return None;
+    }
+    if len > READ_MOST {
         return None;
     }
     let mut bytes = vec![0u8; len];
@@ -629,6 +651,12 @@ fn decode_title_meshlet_ib_read(
     }
     let packed_tris_off = 12usize + num_meshlets as usize * 16;
     let used_end = packed_tris_off + tris as usize * 4;
+    // A count read wrong (the title's header, not ours) asks for a copy of
+    // gigabytes: drop the geometry now, as when its pages are not there
+    // ([`READ_MOST`]), rather than let the allocator abort the process.
+    if used_end > READ_MOST {
+        return Some(None);
+    }
     let vertex_indices_off = (packed_tris_off as u64).checked_add(u64::from(num_packed_tris) * 4)?;
     let body = read_title(ib, used_end)?;
     let base_of = |meshlet_id: u32| {
@@ -835,6 +863,12 @@ fn decode_title_quant24_vb_read(
         return Some(None);
     }
     let vbytes = (vcount as usize - 1).checked_mul(actual_stride)?.checked_add(8)?;
+    // As the mapped decode checks the pages before reading them, this checks
+    // the length before it is allocated ([`READ_MOST`]): a count past a mesh's
+    // is the title's descriptor read wrong, and drops the geometry.
+    if vbytes > READ_MOST - 0x20 {
+        return Some(None);
+    }
     let b = read_title(vb_va - 0x20, 0x20 + vbytes)?;
     let f = |i: usize| f32::from_bits(word_at(&b, i * 4));
     let (bias, swizzle, scale) = ([f(0), f(1), f(2)], word_at(&b, 12), [f(4), f(5), f(6)]);
@@ -6329,6 +6363,43 @@ mod tests {
         assert_eq!(ra.map(|r| r.0), rb.map(|r| r.0));
         assert!(ra.is_some());
         assert_eq!(a, b);
+    }
+
+    /// A title count read wrong must cost its geometry, not the process: the
+    /// copies are bounded before one is allocated ([`READ_MOST`]).
+    #[test]
+    fn copy_decoders_refuse_a_count_that_is_not_a_mesh() {
+        use super::{READ_MOST, decode_title_meshlet_ib_read, decode_title_quant24_vb_read};
+        // A local buffer stands for title memory, as in the test above; the
+        // meshlet decode reads its 12-byte header from it.
+        let mut bytes: Vec<u8> = vec![0; 64];
+        let va = bytes.as_ptr() as u64;
+        let mut stage = Vec::new();
+        // `vertex_count` of four billion at the title's widest stride asks for
+        // a copy of ~131 TB; `icount` of four billion past a header that claims
+        // as many packed triangles asks for 5.7 GB. Either would abort the
+        // process in `vec![0u8; len]`; both are dropped instead, with the
+        // answer `prepare_triangles` gives the geometry inactive on.
+        assert_eq!(
+            decode_title_quant24_vb_read(va + 0x20, 4_000_000_000, 0x7FFF, &mut stage),
+            Some(None),
+            "a vertex count that is not a mesh: dropped, not allocated for"
+        );
+        // `num_meshlets = 1`, `num_packed_tris = u32::MAX`: the triangles the
+        // title asks for are all of the header's.
+        bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_title_meshlet_ib_read(va, u32::MAX, 3, false, &mut stage),
+            Some(None),
+            "an index count that is not a mesh: dropped, not allocated for"
+        );
+        assert!(stage.is_empty(), "nothing was staged for either");
+        // The bound itself, which the plain-index scan of `prepare_triangles`
+        // and any future caller reach: past it no copy is made, so no page is
+        // asked about.
+        assert_eq!(super::read_title(va, READ_MOST + 1), None);
+        assert!(super::read_title(va, 64).is_some(), "a small copy still reads");
     }
 
     #[test]
