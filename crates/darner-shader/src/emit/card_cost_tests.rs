@@ -20,6 +20,7 @@ fn translate_hot_programs() {
     };
     let hashes = std::env::var("CARD_COST_HASHES").unwrap_or_default();
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    #[cfg(windows)]
     let mut validator = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).ok();
     for name in hashes.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         let Ok(bytes) = std::fs::read(dir.join(format!("{name}.cdxil"))) else {
@@ -50,6 +51,7 @@ fn translate_hot_programs() {
         match super::bitcode::census::counting(|| super::translate(&bytes)) {
             Ok(host) => {
                 std::fs::write(out.join(format!("{name}.dxil")), &host.dxil).unwrap();
+                #[cfg(windows)]
                 let valid = match validator.as_mut() {
                     Some(v) => match v.validate(&mut host.dxil.clone()) {
                         Ok(()) => "valid".to_string(),
@@ -57,6 +59,8 @@ fn translate_hot_programs() {
                     },
                     None => "no validator".to_string(),
                 };
+                #[cfg(not(windows))]
+                let valid = "no validator";
                 let counts = super::bitcode::census::take(&host.dxil)
                     .map(|c| {
                         super::bitcode::census::KINDS
