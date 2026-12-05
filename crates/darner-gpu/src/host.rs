@@ -19199,6 +19199,19 @@ fn exit_after_world() {
         }
         // (The log writer drains and flushes in this time.)
         std::thread::sleep(std::time::Duration::from_millis(400));
+        darner_core::logging::flush(std::time::Duration::from_secs(2));
+        // Ended at once, as the menu's quit ends it (`host::menu::restart_as` says why):
+        // std::process::exit runs the DLLs' unloading, and with Streamline loaded its frame
+        // generation threads are still running while nvngx_dlssg is torn down - an access
+        // violation in nvngx_dlssg.dll - and the crash reporter's panic hook then calls
+        // std::thread::current() on a thread whose local data is already destroyed, which
+        // aborts. (Seen in all four frame-generation benchmark runs with this switch,
+        // 2026-12-05, RTX 5080.)
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
         std::process::exit(0);
     }
 }
