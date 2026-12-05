@@ -358,6 +358,40 @@ mod tests {
     }
 
     #[test]
+    fn a_config_file_that_does_not_parse_is_refused() {
+        // The `?` on the parse in `load_from` is the only thing that keeps a
+        // broken `darner.toml` from silently becoming the defaults: without it
+        // a misspelt key or a wrong type would change where every run looks
+        // and say nothing. Both shapes of breakage must fail and name the file
+        // the user has to fix.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("darner.toml");
+        let refused = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let error = Config::load_from(&path, isolated_paths(tmp.path())).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("parsing"), "{message}");
+            assert!(message.contains("darner.toml"), "{message}");
+            format!("{error:?}")
+        };
+
+        // A syntax error: the table header never closes.
+        let syntax = refused("[paths\ncache_dir = 'x'\n");
+        assert!(syntax.contains("TOML parse error"), "{syntax}");
+
+        // A wrong type: `cache_dir` is a path in the schema, not a number.
+        let wrong_type = refused("[paths]\ncache_dir = 5\n");
+        assert!(wrong_type.contains("invalid type"), "{wrong_type}");
+
+        // A missing file stays optional, as the module documents for the
+        // default `./darner.toml`; only an explicitly named missing file is an
+        // error (`missing_explicit_config_does_not_fall_back_to_default`).
+        std::fs::remove_file(&path).unwrap();
+        let cfg = Config::load_from(&path, isolated_paths(tmp.path())).unwrap();
+        assert!(cfg.source.is_none());
+    }
+
+    #[test]
     fn an_empty_path_in_the_file_means_unset() {
         // The defaults are the user's directories. Answer for them through the
         // injected environment, so that this test holds whether `default_dir`
