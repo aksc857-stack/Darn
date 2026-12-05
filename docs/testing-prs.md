@@ -62,14 +62,16 @@ Git prints a note about a "detached HEAD" after the checkout. That is expected.
 
 ## 3. Build and play
 
-Put the path to **your own** `game_scarlett_master.exe` in the second line.
-The first line keeps this test's settings, logs and shader caches in a
-`test-home` folder inside the clone, so your normal Darner folder is not touched.
-Run both lines in the same window as step 2.
+Put the path to **your own** `game_scarlett_master.exe` in the last line.
+Run the block in the same window as step 2. It keeps this test's settings,
+logs and shader caches in `test-home` inside the clone and uses the launcher
+from the verified commit. Older commits call it `play-nvidia.ps1`.
 
 ```powershell
 $env:DARNER_HOME = "$PWD\test-home"
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More '<SWITCH>'
+$launcher = '.\scripts\build-darner.ps1'
+if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { $launcher = '.\scripts\play-nvidia.ps1' }
+powershell -ExecutionPolicy Bypass -File $launcher -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More '<SWITCH>'
 ```
 
 On an AMD or Intel card, delete the `.\Get-NVIDIA-DLSS.cmd` line from the
