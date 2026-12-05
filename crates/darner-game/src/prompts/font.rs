@@ -256,7 +256,7 @@ mod tests {
             .iter()
             .flat_map(|(_, controls)| controls.iter())
             .filter_map(|&control| key_label(fallback_key(control)))
-            .flat_map(str::chars)
+            .flat_map(|label| label.text().chars())
             .collect();
 
         for character in characters {

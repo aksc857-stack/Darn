@@ -10,6 +10,10 @@ pub const VK_BACK: u8 = 0x08;
 pub const VK_TAB: u8 = 0x09;
 /// The Windows virtual key of Enter.
 pub const VK_RETURN: u8 = 0x0D;
+/// Pseudo key for a mouse-wheel notch up.
+pub const WHEEL_UP: u8 = 0x0E;
+/// Pseudo key for a mouse-wheel notch down.
+pub const WHEEL_DOWN: u8 = 0x0F;
 /// The Windows virtual key of Esc.
 pub const VK_ESCAPE: u8 = 0x1B;
 /// The Windows virtual key of the left arrow.

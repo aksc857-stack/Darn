@@ -3,7 +3,7 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use darner_core::pad::PadControl;
+use darner_core::pad::{PadControl, WHEEL_DOWN, WHEEL_UP};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -80,10 +80,6 @@ const BUTTONS: &[(&str, u32)] = &[
 const AXES: [&str; 10] =
     ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
 
-/// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
-/// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
 /// One wheel notch, as `WM_MOUSEWHEEL` counts (`WHEEL_DELTA`).
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its pseudo key this long, then lets go for `WHEEL_GAP_MS`: a few polls of

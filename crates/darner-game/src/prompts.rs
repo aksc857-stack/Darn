@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use darner_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
+    WHEEL_DOWN, WHEEL_UP, fallback_key,
 };
 use darner_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
@@ -166,22 +166,24 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
-/// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
+/// What a prompt shows for a virtual key; `None` for a key without one.
+/// Mouse buttons, wheel notches and the modifiers are there
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
-fn key_label(virtual_key: u8) -> Option<&'static str> {
+fn key_label(virtual_key: u8) -> Option<KeyLabel> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
-    Some(match virtual_key {
-        0x01 => "LMB",
-        0x02 => "RMB",
-        0x04 => "MMB",
+    Some(KeyLabel::Text(match virtual_key {
+        0x01 => return Some(KeyLabel::Mouse(MouseButton::Left)),
+        0x02 => return Some(KeyLabel::Mouse(MouseButton::Right)),
+        0x04 => return Some(KeyLabel::Mouse(MouseButton::Middle)),
         0x05 => "M4",
         0x06 => "M5",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
+        WHEEL_UP => return Some(KeyLabel::Mouse(MouseButton::WheelUp)),
+        WHEEL_DOWN => return Some(KeyLabel::Mouse(MouseButton::WheelDown)),
         0x10 | 0xA0 | 0xA1 => "Shift",
         0x11 | 0xA2 | 0xA3 => "Ctrl",
         0x12 | 0xA4 | 0xA5 => "Alt",
@@ -202,7 +204,36 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             LETTERS.get(at..=at)?
         }
         _ => return None,
-    })
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyLabel {
+    Text(&'static str),
+    Mouse(MouseButton),
+}
+
+impl KeyLabel {
+    /// Combined prompts still pack the key labels into one cap.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Text(text) => text,
+            Self::Mouse(MouseButton::Left) => "LMB",
+            Self::Mouse(MouseButton::Right) => "RMB",
+            Self::Mouse(MouseButton::Middle) => "MMB",
+            Self::Mouse(MouseButton::WheelUp) => "Wheel\u{2191}",
+            Self::Mouse(MouseButton::WheelDown) => "Wheel\u{2193}",
+        }
+    }
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -223,22 +254,18 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
+/// (for example, the right stick is the mouse and has no bound key)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
-}
-
-/// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
+/// With bindings, a control shows the first of its keys that has a label;
+/// without, it shows the stand-in pad's key.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
-) -> Option<Vec<&'static str>> {
+) -> Option<Vec<KeyLabel>> {
     controls
         .iter()
         .map(|&control| match bound {
@@ -255,25 +282,69 @@ fn labels_for(
 /// The key cap: a rounded square, clockwise.
 fn cap() -> Contour {
     let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
+    rounded_rect(low, low, high, high, CAP_RADIUS_TWIPS)
+}
+
+fn rounded_rect(left: i32, top: i32, right: i32, bottom: i32, radius: i32) -> Contour {
+    let (x0, x1) = (left + radius, right - radius);
+    let (y0, y1) = (top + radius, bottom - radius);
     let point = |x, y| Point { x, y };
     let corner = |cx, cy, x, y| Edge::Curve {
         control: point(cx, cy),
         to: point(x, y),
     };
     Contour {
-        start: point(near, low),
+        start: point(x0, top),
         edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
+            Edge::Line(point(x1, top)),
+            corner(right, top, right, y0),
+            Edge::Line(point(right, y1)),
+            corner(right, bottom, x1, bottom),
+            Edge::Line(point(x0, bottom)),
+            corner(left, bottom, left, y1),
+            Edge::Line(point(left, y0)),
+            corner(left, top, x0, top),
         ],
     }
+}
+
+/// A mouse silhouette and its highlighted button, in the same two layers
+/// as a cap and label. No font is needed for a single mouse button.
+fn mouse_button(button: MouseButton) -> (Contour, Vec<Contour>) {
+    let body = rounded_rect(248, 90, 1032, 1190, 325);
+    let mut detail = vec![rounded_rect(274, 544, 1006, 600, 28)];
+    match button {
+        MouseButton::Middle => detail.push(rounded_rect(550, 238, 730, 484, 85)),
+        MouseButton::WheelUp | MouseButton::WheelDown => {
+            detail.push(rounded_rect(566, 238, 714, 484, 65));
+            let points = match button {
+                MouseButton::WheelUp => [(640, 680), (829, 920), (451, 920)],
+                _ => [(451, 720), (829, 720), (640, 960)],
+            };
+            let [start, tip, other] = points.map(|(x, y)| Point { x, y });
+            detail.push(Contour {
+                start,
+                edges: vec![Edge::Line(tip), Edge::Line(other), Edge::Line(start)],
+            });
+        }
+        MouseButton::Left | MouseButton::Right => {
+            detail.push(rounded_rect(615, 170, 665, 524, 25));
+            let mut points = [(348, 503), (348, 409), (389, 326), (469, 260), (559, 226), (559, 503)]
+                .map(|(x, y)| Point { x, y });
+            if button == MouseButton::Right {
+                for point in &mut points {
+                    point.x = CELL_TWIPS - point.x;
+                }
+                points.reverse(); // Mirroring flips the contour's winding.
+            }
+            let [start, rest @ ..] = points;
+            detail.push(Contour {
+                start,
+                edges: rest.into_iter().chain([start]).map(Edge::Line).collect(),
+            });
+        }
+    }
+    (body, detail)
 }
 
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
@@ -473,8 +544,8 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// `movie` with each known icon drawn as a key cap using `glyph`'s outlines,
+/// or as a mouse pictogram for a single button or wheel direction.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -483,40 +554,50 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_with_bindings(movie, glyph, BOUND_KEYS.get().map(Vec::as_slice))
+}
+
+fn key_caps_with_bindings(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
-    for character in icons
-        .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
-        .flatten()
-        .flat_map(str::chars)
-    {
-        if asked.insert(character)
-            && let Some(found) = glyph(character)
-        {
-            glyphs.insert(character, found);
-        }
-    }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
-        // The back shape becomes the cap, the next one the label, and any
-        // further ones nothing.
+        // The back and front shapes become the two layers of the prompt.
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|controls| labels_for(bound, controls)) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
-        else {
+        let (background, foreground) = if let [KeyLabel::Mouse(button)] = keys.as_slice() {
+            mouse_button(*button)
+        } else {
+            let keys: Vec<_> = keys.into_iter().map(KeyLabel::text).collect();
+            for character in keys.iter().flat_map(|key| key.chars()) {
+                if asked.insert(character)
+                    && let Some(found) = glyph(character)
+                {
+                    glyphs.insert(character, found);
+                }
+            }
+            let Some(outlines) = label(&keys, &glyphs) else {
+                continue;
+            };
+            (cap(), outlines)
+        };
+        let Some(front) = gfx::shape(*front, BLACK, &foreground) else {
             continue;
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
-        bodies.push(label);
+        bodies.push(gfx::shape(*back, WHITE, &[background]).ok_or(Refusal::Unreadable)?);
+        bodies.push(front);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
         }
@@ -664,24 +745,28 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
-    use darner_core::pad::{PadControl, VK_BACK, VK_RETURN, fallback_key};
+    use darner_core::pad::{PadControl, VK_BACK, VK_RETURN, WHEEL_DOWN, WHEEL_UP, fallback_key};
     use darner_formats::gfx::{Contour, Edge, Point};
 
     use super::fixtures::{
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::KeyLabel::Text;
+    use super::{
+        Glyph, ICONS, KeyLabel, MouseButton, Refusal, controls, icon_number, key_caps,
+        key_caps_with_bindings, key_label, label, labels_for,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(labels_for(None, &move_right_stick), Some(vec![Text("I"), Text("J")]));
+        assert_eq!(labels_for(None, &[C::RightStick]), Some(vec![Text("H")]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -789,6 +874,42 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(others(&redrawn), others(&original));
+    }
+
+    #[test]
+    fn mouse_buttons_and_wheel_directions_draw_distinct_icons_without_font_glyphs() {
+        let original = icon_movie(&known_icons());
+        // Mouse buttons may be rebound to any control, not just triggers.
+        let bound = [
+            (PadControl::A, vec![0x01]),
+            (PadControl::B, vec![0x02]),
+            (PadControl::X, vec![0x04]),
+            (PadControl::Y, vec![WHEEL_UP]),
+            (PadControl::LeftShoulder, vec![WHEEL_DOWN]),
+        ];
+        let redrawn = key_caps_with_bindings(&original, &|_| None, Some(&bound)).unwrap();
+        redrawn_only(&redrawn, |id| matches!(id / 100, 30..=34));
+
+        let bodies: HashMap<_, _> = shape_bodies(&redrawn).into_iter().collect();
+        let ids = [3000, 3100, 3200, 3300, 3400];
+        for id in ids {
+            assert_eq!(fill(bodies[&id]), WHITE_FILL);
+            assert_eq!(fill(bodies[&(id + 1)]), BLACK_FILL);
+        }
+        let details: HashSet<_> = ids.into_iter().map(|id| &bodies[&(id + 1)][2..]).collect();
+        assert_eq!(details.len(), ids.len());
+    }
+
+    #[test]
+    fn a_mouse_button_does_not_override_an_earlier_keyboard_binding() {
+        let original = icon_movie(&known_icons());
+        let draw = |keys| {
+            key_caps_with_bindings(&original, &square, Some(&[(PadControl::A, keys)])).unwrap()
+        };
+        assert_eq!(draw(vec![b'E', 0x01]), draw(vec![b'E']));
+        assert_eq!(draw(vec![b'E', WHEEL_UP]), draw(vec![b'E']));
+        assert_eq!(draw(vec![WHEEL_UP, 0x01, b'E']), draw(vec![WHEEL_UP]));
+        assert_eq!(draw(vec![0x70, 0x01, b'E']), draw(vec![0x01]));
     }
 
     #[test]
@@ -1000,8 +1121,8 @@ mod tests {
 
         redrawn_only(&enter, |id| id / 100 == 30);
         redrawn_only(&backspace, |id| id / 100 == 31);
-        assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
-        assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
+        assert_eq!(key_label(VK_RETURN), Some(Text("\u{21B5}")));
+        assert_eq!(key_label(VK_BACK), Some(Text("\u{232B}")));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
         assert_eq!(controls(31), Some(&[PadControl::B][..]));
     }
@@ -1025,27 +1146,32 @@ mod tests {
         for control in ICONS.iter().flat_map(|(_, controls)| controls.iter()) {
             assert!(key_label(fallback_key(*control)).is_some(), "{control:?}");
         }
-        assert_eq!(key_label(0x1B), Some("Esc"));
-        assert_eq!(key_label(b'Q'), Some("Q"));
+        assert_eq!(key_label(0x1B), Some(Text("Esc")));
+        assert_eq!(key_label(b'Q'), Some(Text("Q")));
         assert_eq!(key_label(0x70), None);
     }
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use super::labels_for;
         let bound = vec![
-            (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::A, vec![0x70, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec![Text("Shift")]));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightTrigger]),
+            Some(vec![KeyLabel::Mouse(MouseButton::Left)])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
+            Some(vec![Text("Space"), Text("5")])
+        );
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec![Text("\u{21B5}")]));
     }
 
     fn line(x: i32, y: i32) -> Edge {
