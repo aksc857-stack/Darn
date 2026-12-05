@@ -3751,7 +3751,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("DARNER_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak_settled(most, targets, peak, now.saturating_sub(since), settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -3811,6 +3811,21 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
     peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
+/// [`targets_kept_from_peak`] with the settle timer (`DARNER_CARD_ROOM_FOR_TARGETS_SETTLE_MS`):
+/// once a real set of render targets (`>= 256 MiB`) has not grown by 64 MiB for `settle` ms,
+/// drop the speculative `+50%` growth margin and keep only `peak.min(most) - targets` so
+/// transient target drops during menus/cutscenes remain protected while steady-state world
+/// targets return their unused headroom to textures.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak_settled(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
+    const LEAST: u64 = 256 << 20;
+    if settle > 0 && targets >= LEAST && still_ms >= settle {
+        peak.min(most).saturating_sub(targets)
+    } else {
+        targets_kept_from_peak(most, targets, peak)
+    }
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -10862,6 +10877,24 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+    }
+
+    #[test]
+    fn room_for_targets_from_peak_settles_speculative_margin() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Still growing: keep the full +50% growth margin.
+        assert_eq!(targets_kept_from_peak_settled(most, 1800 * MIB, 1800 * MIB, 5_000, 20_000), 900 * MIB);
+        // Settled in-world at peak: drop speculative +50% margin to 0.
+        assert_eq!(targets_kept_from_peak_settled(most, 1800 * MIB, 1800 * MIB, 20_000, 20_000), 0);
+        // Settled on Series S / 8 GB: drop 195 MiB speculative margin to 0.
+        assert_eq!(targets_kept_from_peak_settled(most, 390 * MIB, 390 * MIB, 25_000, 20_000), 0);
+        // Transient drop (menu/cutscene) while settled: preserve `peak - targets`.
+        assert_eq!(targets_kept_from_peak_settled(most, 1200 * MIB, 1800 * MIB, 25_000, 20_000), 600 * MIB);
+        // Before targets exist: still keep at least 256 MiB.
+        assert_eq!(targets_kept_from_peak_settled(most, 0, 0, 60_000, 20_000), 256 * MIB);
+        // Settling disabled (`DARNER_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`): keep full margin.
+        assert_eq!(targets_kept_from_peak_settled(most, 1800 * MIB, 1800 * MIB, 600_000, 0), 900 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
