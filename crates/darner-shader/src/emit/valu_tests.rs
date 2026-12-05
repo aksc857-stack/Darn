@@ -2893,6 +2893,63 @@ fn cbv_rows_past_4095_read_zeros() {
     }
 }
 
+/// Constant reads past the size the slot's word gives
+/// ([`super::shader::VIEW_CONSTANT_UNITS`]) give 0, below 64 KB too: row 181
+/// (byte 0xb50) by a scalar load at a fixed offset, one at an offset the
+/// program computes, and a per-lane one, with row 0 read beside them.
+/// - A 4 KiB view whose word says so: they read its bytes.
+/// - The same view, its word saying 256 bytes: zeros (the bound is the
+///   word's, not the card's).
+/// - A 256-byte view whose word says so: zeros. Before the bound, a read of
+///   row 181 of such a view (pixel shader Aftermath 0x9a79a83dfea74ef8,
+///   2026-12-05) stopped NVIDIA cards ("Shader Instruction Error").
+#[test]
+fn cbv_rows_past_the_words_size_read_zeros() {
+    if !super::shader::cbv_slot_guard() {
+        return;
+    }
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // constants at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    body.extend([
+        0x340e_0082, // v_lshlrev_b32 v7, 2, v0
+        0x4a02_0eff, 0x0000_0b50, // v_add_nc_u32 v1, 0xb50, v7
+        0x7e0c_0501, // v_readfirstlane_b32 s6, v1
+        0xe030_1000, 0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+        0xf420_0404, 0xfa00_0b50, // s_buffer_load_dword s16, s[8:11], 0xb50
+        0xf420_0444, 0x0c00_0000, // s_buffer_load_dword s17, s[8:11], s6
+        0xf420_0484, 0xfa00_0000, // s_buffer_load_dword s18, s[8:11], 0
+        0x7e06_0210, // v_mov_b32 v3, s16
+        0x7e08_0211, // v_mov_b32 v4, s17
+        0x7e0a_0212, // v_mov_b32 v5, s18
+        0x340c_0084, // v_lshlrev_b32 v6, 4, v0
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xe078_1000, 0x8003_0206, // buffer_store_dwordx4 v[2:5], v6, s[12:15], 0 offen
+    ]);
+    let used = vec![table_buffer(ResourceType::Cbv, 0), table_buffer(ResourceType::Uav, 1)];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let mut big = vec![0u32; 1024]; // a 4 KiB D3D12 CBV
+    big[0] = 0x1111;
+    for lane in 0..4 {
+        big[0xb50 / 4 + lane] = 0xb500 + lane as u32;
+    }
+    let mut small = [0u32; 64]; // a 256-byte one
+    small[0] = 0x1111;
+    let read: Vec<u32> = (0..4).flat_map(|lane| [0xb500 + lane, 0xb500, 0xb500, 0x1111]).collect();
+    let zeros: Vec<u32> = (0..4).flat_map(|_| [0, 0, 0, 0x1111]).collect();
+    let word = super::shader::view_constant_word;
+    for (label, data, word, expected) in [
+        ("4 KiB, word 4 KiB", &big[..], word(4096), &read),
+        ("4 KiB, word 256 B", &big[..], word(256), &zeros),
+        ("256 B, word 256 B", &small[..], word(256), &zeros),
+    ] {
+        let results = super::waterfall_tests::run_with_strides(&shader, &[View::Cbv(data), View::RawUav(16)], &[word, 1]);
+        assert!(!results.is_empty(), "no SM 6.6 device available");
+        for (backend, mut words) in results {
+            assert_eq!(&words.remove(0), expected, "{backend} {label} readback");
+        }
+    }
+}
+
 /// Constant reads whose 32-bit address wraps past `u32::MAX` give 0, not the
 /// bytes of the row they wrap to (`DARNER_CB_ROWS`): the second dword of a
 /// scalar and of a per-lane `dwordx2` at byte 0xfffffffc, and a halfword at

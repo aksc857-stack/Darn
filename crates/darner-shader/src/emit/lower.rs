@@ -541,6 +541,10 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// While a guarded constant read is lowered: the bytes the host's word
+    /// says the view has ([`Lower::constant_slot_guard`]). A row past them
+    /// reads 0 ([`Lower::cbuffer_dword`]).
+    constant_bytes: Option<V>,
     view_slots: HashMap<V, viewstart::ViewSlot>,
     view_bounds: HashMap<V, (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
@@ -1982,6 +1986,7 @@ impl<'a> Lower<'a> {
             block_marks: Vec::new(),
             emitted_real_discard: false,
             strides: HashMap::new(),
+            constant_bytes: None,
             view_slots: HashMap::new(),
             view_bounds: HashMap::new(),
             edges: HashMap::new(),
@@ -8359,9 +8364,10 @@ impl<'a> Lower<'a> {
         // A table entry, declared a constant buffer or not: read only where
         // the host's word says one is there ([`Lower::constant_slot_guard`]).
         let only_constants = self.constant_slot_guard(src)?;
-        let at = self.begin_guarded(only_constants);
+        let at = self.begin_constant_guard(only_constants);
         let c = self.cur;
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        self.bound_constant_rows(only_constants);
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -8370,7 +8376,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, (V, Option<V>)> = HashMap::new();
         let mut read = Vec::with_capacity(count as usize);
         for k in 0..count {
             let x = match constant {
@@ -8382,10 +8388,23 @@ impl<'a> Lower<'a> {
                     // (Past `u32::MAX` only with `DARNER_CB_ROWS=0`: the
                     // check above gives 0 there otherwise.)
                     let byte = base.wrapping_add(4 * k);
-                    let row = match rows.get(&(byte >> 4)) {
+                    let (row, inside) = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
+                            // Past the guarded view's size: row 0, read as 0
+                            // ([`Lower::begin_constant_guard`]).
+                            let inside = self.constant_bytes.map(|bytes| {
+                                let first = self.s.m.i32(byte & !15);
+                                self.s.m.cmp(c, pred::IULT, first, bytes)
+                            });
                             let ri = self.s.m.i32(byte >> 4);
+                            let ri = match inside {
+                                Some(inside) => {
+                                    let zero = self.s.m.i32(0);
+                                    self.s.m.select(c, inside, ri, zero)
+                                }
+                                None => ri,
+                            };
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",
@@ -8394,11 +8413,18 @@ impl<'a> Lower<'a> {
                                 59,
                                 &[h, ri],
                             );
-                            rows.insert(byte >> 4, r);
-                            r
+                            rows.insert(byte >> 4, (r, inside));
+                            (r, inside)
                         }
                     };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    match inside {
+                        Some(inside) => {
+                            let zero = self.s.m.i32(0);
+                            self.s.m.select(c, inside, x, zero)
+                        }
+                        None => x,
+                    }
                 }
                 None => self.cbuffer_dword_at(h, addr, 4 * k),
             };
@@ -8406,7 +8432,7 @@ impl<'a> Lower<'a> {
         }
         let zero = self.s.m.i32(0);
         let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
-        for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
+        for (k, x) in self.end_constant_guard(at, &read).into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -8535,9 +8561,10 @@ impl<'a> Lower<'a> {
     /// NVIDIA's constant loads carry the view's size and stop the card
     /// ("Invalid Constant Address LDC") on a row past it, and row 4095 is
     /// past every view under 64 KB (RTX 4090, 2026-12-04, compute
-    /// be6ce5d849d51127 reading a 768-byte view at row 4095). Rows past a
-    /// view's real size below 64 KB stay unchecked (root views, and table
-    /// views read at a uniform address or without a start bias).
+    /// be6ce5d849d51127 reading a 768-byte view at row 4095). A table entry's
+    /// view read under [`Lower::begin_constant_guard`] is bounded by the size
+    /// in its host word too; rows past the real size of other views below
+    /// 64 KB stay unchecked (root views, and views picked from the heap).
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         self.cbuffer_dword_unless(h, a, None)
     }
@@ -8572,18 +8599,33 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
-        let (ri, inside) = if super::shader::cb_rows_bounded() {
+        let inside = if super::shader::cb_rows_bounded() {
             let last = self.s.m.i32(4095);
             let inside = self.s.m.cmp(c, pred::IULE, ri, last);
-            let inside = match fits {
+            Some(match fits {
                 Some(fits) => self.s.m.bin(c, Bin::And, inside, fits),
                 None => inside,
-            };
-            let zero = self.s.m.i32(0);
-            let ri = self.s.m.select(c, inside, ri, zero);
-            (ri, Some(inside))
+            })
         } else {
-            (ri, None)
+            None
+        };
+        // Inside the guarded view's size too ([`Lower::begin_constant_guard`]).
+        let inside = match (self.constant_bytes, inside) {
+            (Some(bytes), inside) => {
+                let within = self.s.m.cmp(c, pred::IULT, a, bytes);
+                Some(match inside {
+                    Some(inside) => self.s.m.bin(c, Bin::And, inside, within),
+                    None => within,
+                })
+            }
+            (None, inside) => inside,
+        };
+        let ri = match inside {
+            Some(inside) => {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, inside, ri, zero)
+            }
+            None => ri,
         };
         let r = self.s.op(
             c,
@@ -9032,10 +9074,12 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::VIEW_CONSTANT`]), the condition to read under. The
     /// title may leave such an entry empty or put a buffer view there, and a
     /// constant read through either stops NVIDIA cards; the console reads
-    /// any buffer descriptor. `None`: read as before (not a table entry, or
+    /// any buffer descriptor. With it, the bytes the word says the view has
+    /// ([`super::shader::VIEW_CONSTANT_UNITS`]): a row past them stops
+    /// NVIDIA cards too. `None`: read as before (not a table entry, or
     /// `DARNER_CBV_SLOT_GUARD=0`,
     /// [`super::shader::cbv_slot_guard`]).
-    fn constant_slot_guard(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    fn constant_slot_guard(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
         if !super::shader::cbv_slot_guard() {
             return Ok(None);
         }
@@ -9088,7 +9132,39 @@ impl<'a> Lower<'a> {
         let bits = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_SIGNED);
         let kind = self.s.m.bin(c, Bin::And, word, bits);
         let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
-        Ok(Some(self.s.m.cmp(c, pred::EQ, kind, constant)))
+        let is = self.s.m.cmp(c, pred::EQ, kind, constant);
+        // Its size, [`super::shader::view_constant_bytes`]:
+        // ((word - 1) & units) + 1, in 256-byte units.
+        let one = self.s.m.i32(1);
+        let units = self.s.m.i32(super::shader::VIEW_CONSTANT_UNITS);
+        let eight = self.s.m.i32(8);
+        let x = self.s.m.bin(c, Bin::Sub, word, one);
+        let x = self.s.m.bin(c, Bin::And, x, units);
+        let x = self.s.m.bin(c, Bin::Add, x, one);
+        let bytes = self.s.m.bin(c, Bin::Shl, x, eight);
+        Ok(Some((is, bytes)))
+    }
+
+    /// Starts a constant read under [`Lower::constant_slot_guard`]'s
+    /// condition (`guard`); [`Lower::bound_constant_rows`] then bounds its
+    /// rows by the view's size until [`Lower::end_constant_guard`].
+    fn begin_constant_guard(&mut self, guard: Option<(V, V)>) -> Option<(usize, usize)> {
+        self.constant_bytes = None;
+        self.begin_guarded(guard.map(|g| g.0))
+    }
+
+    /// From here to [`Lower::end_constant_guard`], constant rows read past
+    /// the guarded view's size (`guard`'s bytes) read row 0 and give 0. Set
+    /// once the handle is made, so nothing else read on the way (the
+    /// program's root constants) is bounded by it.
+    fn bound_constant_rows(&mut self, guard: Option<(V, V)>) {
+        self.constant_bytes = guard.map(|g| g.1);
+    }
+
+    /// Ends [`Lower::begin_constant_guard`].
+    fn end_constant_guard(&mut self, at: Option<(usize, usize)>, values: &[(V, V)]) -> Vec<V> {
+        self.constant_bytes = None;
+        self.end_guarded(at, values)
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -9627,13 +9703,22 @@ impl<'a> Lower<'a> {
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
+            let c = self.cur;
             let bits = if super::shader::view_start_remainder() {
                 super::shader::VIEW_STRIDE_BITS
             } else {
                 (1 << 30) - 1
             };
             let bits = self.s.m.i32(bits);
-            self.s.m.bin(self.cur, Bin::And, word, bits)
+            let stride = self.s.m.bin(c, Bin::And, word, bits);
+            // A constant buffer view's word holds its size where a stride
+            // goes ([`super::shader::VIEW_CONSTANT_UNITS`]): its stride is 0.
+            let kind = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_SIGNED);
+            let kind = self.s.m.bin(c, Bin::And, word, kind);
+            let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+            let constant = self.s.m.cmp(c, pred::EQ, kind, constant);
+            let zero = self.s.m.i32(0);
+            self.s.m.select(c, constant, zero, stride)
         }))
     }
 
@@ -14220,11 +14305,12 @@ impl<'a> Lower<'a> {
                 Some(_) => None,
                 None => self.constant_slot_guard(src)?,
             };
-            let at = self.begin_guarded(only_constants);
+            let at = self.begin_constant_guard(only_constants);
             let h = match raw {
                 Some(h) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
+            self.bound_constant_rows(only_constants);
             let mut read = Vec::new();
             if let Some((bits, signed)) = narrow {
                 read.push(self.load_subword(byte, bits, signed, true, |l, at| l.cbuffer_dword(h, at)));
@@ -14243,7 +14329,7 @@ impl<'a> Lower<'a> {
             }
             let zero = self.s.m.i32(0);
             let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
-            for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
+            for (k, x) in self.end_constant_guard(at, &read).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());

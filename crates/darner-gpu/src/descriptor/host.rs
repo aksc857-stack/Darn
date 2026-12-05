@@ -279,7 +279,8 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
-    /// Slots whose word in `strides` is [`VIEW_CONSTANT`]: known without
+    /// Slots whose word in `strides` is [`VIEW_CONSTANT`] (by its kind bits,
+    /// whatever size it holds): known without
     /// reading the table back (upload memory, uncached).
     ///
     /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
@@ -3067,15 +3068,18 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
-/// A constant buffer view: [`VIEW_CONSTANT`] with no stride, if it has bytes
-/// (one of 0 is made null-sized, and a constant read through it stops NVIDIA
-/// cards at its first row).
+/// A constant buffer view: no stride, and as the second value its whole word,
+/// [`VIEW_CONSTANT`] with the size of its host view
+/// ([`view_constant_word`]), if it has bytes (one of 0 is made null-sized,
+/// and a constant read through it stops NVIDIA cards at its first row).
 ///
 /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+/// [`view_constant_word`]: darner_shader::emit::view_constant_word
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use darner_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     if let &View::Constant(_, size) = view {
-        return (None, if size > 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 });
+        // (With the size `make_twinned` gives its host view.)
+        return (None, darner_shader::emit::view_constant_word(constant_bytes(size)));
     }
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
@@ -6741,10 +6745,9 @@ impl HostHeap {
             self.twin_made(index, false);
         }
         // (A constant buffer view: shaders read a table entry as constants
-        // only where this says so; not one of 0 bytes, which stops NVIDIA
-        // cards at its first row too.)
-        let word = if desc.SizeInBytes > 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 };
-        self.write_stride(index, word);
+        // only where this says so, and only rows inside its size; not one of
+        // 0 bytes, which stops NVIDIA cards at its first row too.)
+        self.write_stride(index, darner_shader::emit::view_constant_word(desc.SizeInBytes));
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
@@ -6774,7 +6777,8 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, true);
         // (A null constant buffer view where the bytes are not on 256.)
-        self.write_stride(index, if cbv.BufferLocation != 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 });
+        let bytes = if cbv.BufferLocation != 0 { cbv.SizeInBytes } else { 0 };
+        self.write_stride(index, darner_shader::emit::view_constant_word(bytes));
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -12677,10 +12681,16 @@ void main() {
     /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
     #[test]
     fn constant_buffer_views_of_no_bytes_have_no_constant_word() {
-        use darner_shader::emit::VIEW_CONSTANT;
-        assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 256)), (None, VIEW_CONSTANT));
+        use darner_shader::emit::{VIEW_CONSTANT, view_constant_bytes};
+        assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 256)), (None, VIEW_CONSTANT | 1));
         assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 0)), (None, 0));
         assert_eq!(view_stride_word(&View::Constant(0x0000_0010_4321_0000, 0)), 0);
+        // The size its host view is made with (`constant_bytes`), which
+        // shaders bound their rows by.
+        for size in [16, 480, 768, 4096, 65536, 70000] {
+            let word = view_stride_word(&View::Constant(0x0000_0010_4321_0000, size));
+            assert_eq!(view_constant_bytes(word), constant_bytes(size), "{size}");
+        }
     }
 
     /// Which slots' words are [`VIEW_CONSTANT`] is kept beside the table

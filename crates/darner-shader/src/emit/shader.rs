@@ -54,15 +54,41 @@ pub fn view_start_remainder() -> bool {
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// A [`SLOT_STRIDES`] dword of exactly this (its stride 0, [`VIEW_SIGNED`]
-/// alone, which no buffer view has): the slot holds a constant buffer view
-/// with bytes behind it. A shader reads a table entry as a constant buffer,
+/// A [`SLOT_STRIDES`] dword whose kind bits are exactly this ([`VIEW_SIGNED`]
+/// without [`VIEW_INTEGER`], which no buffer view has; its low bits the
+/// view's size, [`VIEW_CONSTANT_UNITS`], not a stride): the slot holds a
+/// constant buffer view with bytes behind it. A shader reads a table entry as a constant buffer,
 /// declared one or not, only then (zeros otherwise, [`cbv_slot_guard`]): a
 /// constant read through another kind of view, or a null one, stops NVIDIA
 /// cards ("Invalid Constant Address LDC", 2026-12-03, indirect mesh draws
 /// whose tables the host never sees: the title's slots held a null or a
 /// buffer view there).
 pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
+/// With [`VIEW_CONSTANT`]: the view's size in 256-byte units, 0 for all
+/// 256 of them (64 KiB, as a word of [`VIEW_CONSTANT`] alone said before).
+/// A read past the size gives 0, as the console's scalar buffer loads do
+/// past their view: NVIDIA cards stop at a constant row past the view's
+/// size even where the slot holds a real constant buffer view (2026-12-05,
+/// pixel shader Aftermath 0x9a79a83dfea74ef8 on an RTX 4090 and a 4080
+/// SUPER, rows 65 and 181 of a table entry the guard passed).
+pub const VIEW_CONSTANT_UNITS: u32 = 0xFF;
+
+/// The [`SLOT_STRIDES`] word of a constant buffer view of `bytes` (its host
+/// `SizeInBytes`): [`VIEW_CONSTANT`] with the size in
+/// [`VIEW_CONSTANT_UNITS`], or 0 for a view of no bytes, which stops NVIDIA
+/// cards at its first row too.
+pub fn view_constant_word(bytes: u32) -> u32 {
+    if bytes == 0 {
+        return 0;
+    }
+    VIEW_CONSTANT | (bytes.min(64 << 10).div_ceil(256) & VIEW_CONSTANT_UNITS)
+}
+
+/// The bytes a [`VIEW_CONSTANT`] word says its view has (64 KiB for units
+/// of 0, [`VIEW_CONSTANT_UNITS`]).
+pub fn view_constant_bytes(word: u32) -> u32 {
+    ((word.wrapping_sub(1) & VIEW_CONSTANT_UNITS) + 1) << 8
+}
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
@@ -1420,6 +1446,23 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A constant buffer view's word gives back the size it was made with
+    /// (in 256-byte units, 64 KiB as 0); one of no bytes has word 0; the word
+    /// stays [`VIEW_CONSTANT`] by its kind bits and keeps clear of the start
+    /// remainder; and [`VIEW_CONSTANT`] alone still means 64 KiB.
+    #[test]
+    fn constant_words_carry_the_views_size() {
+        assert_eq!(view_constant_word(0), 0);
+        for (bytes, held) in [(1, 256), (256, 256), (257, 512), (768, 768), (4096, 4096), (65280, 65280), (65536, 65536), (1 << 20, 65536)] {
+            let word = view_constant_word(bytes);
+            assert_eq!(word & (VIEW_INTEGER | VIEW_SIGNED), VIEW_CONSTANT, "{bytes}");
+            assert_eq!(word & VIEW_START_MASK, 0, "{bytes}");
+            assert_eq!(view_constant_bytes(word), held, "{bytes}");
+        }
+        assert_eq!(view_constant_word(65536), VIEW_CONSTANT);
+        assert_eq!(view_constant_bytes(VIEW_CONSTANT), 65536);
+    }
 
     fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
         SigElement {
