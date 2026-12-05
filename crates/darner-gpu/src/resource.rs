@@ -1986,8 +1986,12 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
-    /// The bytes the host gives it.
+    /// The bytes the host gives it (zero for zero-byte aliased/tiled textures).
     bytes: u64,
+    /// Card-local VRAM bytes held (`0` for parked L0, aliased, and tiled textures);
+    /// tracked in [`HOST_TEXTURES`]`[1]` and [`KINDS`]`[1]` so L0 parked textures
+    /// never inflate VRAM texture counters or trigger false `SOFT_SWEEPS`.
+    vram_bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
@@ -3192,7 +3196,7 @@ fn hosted_with(
         host.filled = fills(&r.desc);
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
-            KINDS[1].fetch_add(host.bytes, Relaxed);
+            KINDS[1].fetch_add(host.vram_bytes, Relaxed);
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -3446,20 +3450,45 @@ fn keep_free_bytes() -> u64 {
     })
 }
 
+#[cfg(any(windows, test))]
+fn dynamic_cap_for(memory: Option<[u64; 4]>, keep: u64, total: u64) -> Option<u64> {
+    if keep == 0 {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    let others = used.saturating_sub(total);
+    Some(budget.saturating_sub(keep).saturating_sub(others))
+}
+
+#[cfg(any(windows, test))]
+fn dynamic_cap_allows_first_upload(
+    cap: Option<u64>,
+    total: u64,
+    reserve: u64,
+    free_blocks: u64,
+    widest_free: u64,
+) -> bool {
+    let Some(cap) = cap else {
+        return true;
+    };
+    let new_card_bytes = reserve.saturating_sub(free_blocks);
+    if total.saturating_add(new_card_bytes) <= cap {
+        return true;
+    }
+    // An upload that fits in an existing free texture-heap range asks the card
+    // for no new heap block, so keep-free headroom only blocks uploads that
+    // commit fresh card bytes or exceed the widest free range.
+    new_card_bytes == 0 && reserve <= widest_free
+}
+
 /// The bytes of host texture copies the dynamic reserve leaves room for:
 /// the card's budget less \`DARNER_TEXTURE_KEEP_FREE_MB\` and the bytes the
 /// title holds on the card that are not host copies (render targets,
 /// buffers, scratch). \`None\` with the reserve off or no card query.
 #[cfg(windows)]
 fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
-    let keep = keep_free_bytes();
-    if keep == 0 {
-        return None;
-    }
-    let [budget, used, ..] = memory?;
     let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
-    Some(budget.saturating_sub(keep).saturating_sub(others))
+    dynamic_cap_for(memory, keep_free_bytes(), total)
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -3499,6 +3528,23 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
             return false;
         }
     }
+    // One look at the free part of the texture heaps: the same bytes are
+    // subtracted from `used` below, and are what a placed texture takes before
+    // a new block is asked for (pool.rs `texture_room`).
+    let free_blocks = crate::pool::texture_room();
+    let cap = dynamic_texture_cap(memory);
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    let new_card_bytes = reserve.saturating_sub(free_blocks);
+    // Only scan pool block ranges when `used >= budget` or when the dynamic
+    // keep-free cap is tight enough that admission depends on fitting cleanly
+    // inside an existing free range without allocating a new heap block.
+    let widest_free = if memory.is_some_and(|[budget, used, ..]| used >= budget)
+        || cap.is_some_and(|c| total.saturating_add(new_card_bytes) > c && new_card_bytes == 0)
+    {
+        crate::pool::texture_widest_free(reserve)
+    } else {
+        0
+    };
     // A card that runs out of its budget mid-frame has the driver refuse a
     // command list and the run ends there (2026-11-30: 8 GiB card, texture
     // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
@@ -3507,18 +3553,11 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // host copies is what the budget leaves after the other card bytes
     // (render targets, buffers, scratch) and that reserve, so it moves with
     // the scene instead of a fixed byte count.
-    if let Some(cap) = dynamic_texture_cap(memory) {
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-        if total.saturating_add(reserve) > cap {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
-        }
+    if !dynamic_cap_allows_first_upload(cap, total, reserve, free_blocks, widest_free) {
+        FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
     }
-    // One look at the free part of the texture heaps: the same bytes are
-    // subtracted from `used` below, and are what a placed texture takes before
-    // a new block is asked for (pool.rs `texture_room`).
-    let free_blocks = crate::pool::texture_room();
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
@@ -3531,11 +3570,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         filled,
         counted,
         free_blocks,
-        // Only looked at over budget (issue #1496); a walk of every block's
-        // ranges under the pool's lock otherwise.
-        // ponytail: a scan per over-budget decision; keep a running widest in
-        // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free(reserve) } else { 0 },
+        widest_free,
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -4494,6 +4529,22 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
     if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
 }
 
+/// Picks the `(measured_vram_bytes, cap_bytes)` pair for the soft idle sweep:
+/// `DARNER_TEXTURE_SOFT_MB` caps VRAM title-filled textures (`KINDS[1]` + tiled)
+/// so render/depth targets and parked L0 textures never trigger false 5 s sweeps;
+/// otherwise `dynamic_texture_cap` caps total VRAM host textures (`HOST_TEXTURES[1]`).
+fn soft_sweep_target(
+    soft_cap: Option<u64>,
+    dynamic_cap: Option<u64>,
+    filled_vram: u64,
+    host_vram: u64,
+) -> Option<(u64, u64)> {
+    match soft_cap {
+        Some(soft) => Some((filled_vram, soft)),
+        None => dynamic_cap.map(|cap| (host_vram, cap)),
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -4574,10 +4625,14 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
-        Some(soft) => {
-            let filled = HOST_TEXTURES[1].load(Relaxed);
-            let kept = soft_keep(filled, soft, (idle_ms, most));
+    let (idle_ms, most) = match soft_sweep_target(
+        soft_budget(),
+        dynamic_texture_cap(memory),
+        KINDS[1].load(Relaxed) + crate::tiles::given_total(),
+        HOST_TEXTURES[1].load(Relaxed),
+    ) {
+        Some((measured, cap)) => {
+            let kept = soft_keep(measured, cap, (idle_ms, most));
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
             }
@@ -6869,14 +6924,16 @@ impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
+        let vram_bytes = if crate::pool::is_parked(&texture) == Some(true) { 0 } else { bytes };
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
-        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        HOST_TEXTURES[1].fetch_add(vram_bytes, Relaxed);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            vram_bytes,
             filled: false,
             tiled: None,
             base: 0,
@@ -6915,6 +6972,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            vram_bytes: 0,
             filled: false,
             tiled: None,
             base: 0,
@@ -6943,6 +7001,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            vram_bytes: 0,
             filled: false,
             tiled: Some(tiled),
             base: 0,
@@ -6963,13 +7022,13 @@ impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
-        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        HOST_TEXTURES[1].fetch_sub(self.vram_bytes, Relaxed);
         if let Some(fp) = &self.aliased_rt {
             crate::alias_rt::dropped(self.serial, fp);
         }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
-            KINDS[1].fetch_sub(self.bytes, Relaxed);
+            KINDS[1].fetch_sub(self.vram_bytes, Relaxed);
         }
         if self.cut_saved > 0 {
             quality::gone(self.cut_saved);
@@ -11905,5 +11964,49 @@ mod alias_share_tests {
         assert!(!super::plausible_object(0xc000_0002_58a9_8ace));
         assert!(!super::plausible_object(0x0000_0258_aae7_2b04));
         assert!(super::plausible_object(0x0000_0258_aae7_2b00));
+    }
+
+    #[test]
+    fn soft_sweep_target_uses_filled_vram_for_soft_budget() {
+        const MIB: u64 = 1 << 20;
+        let soft = Some(3000 * MIB);
+        let dynamic = Some(5000 * MIB);
+        let filled_vram = 2500 * MIB;
+        let host_vram = 4100 * MIB;
+
+        // With `DARNER_TEXTURE_SOFT_MB=3000`, measure title-filled VRAM (2500 MiB)
+        // rather than all host textures including ~1600 MiB of render targets.
+        let picked = super::soft_sweep_target(soft, dynamic, filled_vram, host_vram);
+        assert_eq!(picked, Some((filled_vram, 3000 * MIB)));
+        let kept = super::soft_keep(picked.unwrap().0, picked.unwrap().1, (600_000, u64::MAX));
+        assert_eq!(kept, (600_000, u64::MAX));
+
+        // Without explicit soft budget, `dynamic_texture_cap` tracks total host VRAM.
+        assert_eq!(
+            super::soft_sweep_target(None, dynamic, filled_vram, host_vram),
+            Some((host_vram, 5000 * MIB))
+        );
+        assert_eq!(super::soft_sweep_target(None, None, filled_vram, host_vram), None);
+    }
+
+    #[test]
+    fn dynamic_cap_admits_first_upload_fitting_in_free_blocks() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6000 * MIB;
+        let keep = 512 * MIB;
+        // Card usage is inside the 512 MiB keep-free zone (`used > budget - 512 MiB`),
+        // with 128 MiB of free holes remaining inside existing texture heap blocks.
+        let used = 5700 * MIB;
+        let total = 4000 * MIB;
+        let free_blocks = 128 * MIB;
+        let cap = super::dynamic_cap_for(Some([budget, used, 0, 0]), keep, total);
+
+        // A 16 MiB first-upload texture that fits in a 32 MiB free range commits
+        // 0 new card bytes and must be admitted instead of flashing black.
+        assert!(super::dynamic_cap_allows_first_upload(cap, total, 16 * MIB, free_blocks, 32 * MIB));
+        // If holes are too fragmented (`widest_free` < `reserve`) or `reserve > free_blocks`,
+        // a new heap block would be needed, so keep-free refuses it.
+        assert!(!super::dynamic_cap_allows_first_upload(cap, total, 16 * MIB, free_blocks, 8 * MIB));
+        assert!(!super::dynamic_cap_allows_first_upload(cap, total, 160 * MIB, free_blocks, 32 * MIB));
     }
 }
