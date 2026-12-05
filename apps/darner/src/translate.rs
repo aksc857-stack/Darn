@@ -707,17 +707,33 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
         }
     }
-    let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    // A progress line is printed each time the share of bytes read passes the next half
-    // percent (counting the jobs of the file being worked on as they finish), not only when
-    // the count of new shaders reaches a multiple of 1000: duplicates and shaders that do not
-    // translate never moved that count, so the last lines could be printed long before the
-    // end and the window looked stuck on one file.
+    // The share done is counted in jobs (the containers a file holds), not in bytes: a few big
+    // files hold nearly all the shaders and most of the bytes are in files with none, so a
+    // bytes bar sat at 25 % while nothing was made, jumped to 85 % over the files with no
+    // shaders and then crawled through the real work. Each file is scanned once first (read
+    // and `sources`, nothing translated) to count them; a file finished by an earlier run
+    // counts none. The line keeps its "% of bytes" wording, which the window reads.
+    let started_scan = std::time::Instant::now();
+    println!("{}", progress_line(0, 0, 0, 0.0));
+    let mut work: Vec<u64> = Vec::with_capacity(files.len());
+    for (path, _, stamp) in &files {
+        let finished = if let (Some(stamps), Some((size, nanos))) = (&stamps, stamp) {
+            stamps.is_done(path, *size, *nanos)
+        } else {
+            false
+        };
+        work.push(if finished { 0 } else { std::fs::read(path).map_or(0, |data| sources(&data).len() as u64) });
+    }
+    let total_work: u64 = work.iter().sum();
+    println!("{total_work} containers in {} files, counted in {:.0} s", files.len(), started_scan.elapsed().as_secs_f64());
+    // A progress line is printed each time the share of jobs done passes the next half
+    // percent, not only when the count of new shaders reaches a multiple of 1000: duplicates
+    // and shaders that do not translate never moved that count.
     let last_step = AtomicU64::new(0);
-    let mut bytes_before = 0u64;
-    for (path, len, stamp) in &files {
-        let file_start = bytes_before;
-        bytes_before += len;
+    let mut work_before = 0u64;
+    for ((path, _, stamp), weight) in files.iter().zip(&work) {
+        let file_start = work_before;
+        work_before += weight;
         // A finished file prints nothing and is not read.
         if let (Some(stamps), Some((size, nanos))) = (&stamps, stamp)
             && stamps.is_done(path, *size, *nanos)
@@ -735,10 +751,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             d3d12x::shader_cache_unstored,
             |_| {},
             |k, of| {
-                let so_far = file_start + *len * k as u64 / (of as u64).max(1);
-                let step = so_far * 200 / total_bytes.max(1);
+                let so_far = file_start + *weight * k as u64 / (of as u64).max(1);
+                let step = so_far * 200 / total_work.max(1);
                 if step > last_step.fetch_max(step, Ordering::Relaxed) {
-                    println!("{}", progress_line(run.done.load(Ordering::Relaxed), so_far, total_bytes, started.elapsed().as_secs_f64()));
+                    println!("{}", progress_line(run.done.load(Ordering::Relaxed), so_far, total_work, started.elapsed().as_secs_f64()));
                 }
             },
         );
