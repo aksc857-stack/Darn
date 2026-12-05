@@ -2206,6 +2206,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_args.clear_all();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.trim();
@@ -2251,6 +2252,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_args.clear_all();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
     }
@@ -2301,6 +2303,7 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
+        self.root_args.clear_all();
         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2572,7 +2575,7 @@ impl State {
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.root_args.clear();
+        self.root_args.clear_all();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2903,11 +2906,9 @@ impl State {
                 StrideInBytes: v.stride,
             };
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
+        if count > 0 && (!crate::root_args::on() || self.root_args.vertex_buffers(&views[..count])) {
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
         }
         if indexed {
             let v = self.index;
@@ -2920,8 +2921,10 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !crate::root_args::on() || self.root_args.index_buffer(&view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
@@ -2983,6 +2986,7 @@ impl State {
             self.host_list = list_now;
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
+            self.root_args.clear_all();
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
         }
@@ -3093,10 +3097,11 @@ impl State {
             unsafe {
                 if compute {
                     l.SetComputeRootSignature(&p.root);
+                    self.root_args.clear_side(true);
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
                     // Every root argument is undefined now.
-                    self.root_args.clear();
+                    self.root_args.clear_side(false);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -3212,13 +3217,15 @@ impl State {
                 }
                 // (`DARNER_ROOT_ARG_SKIP=1`: not when the list holds these
                 // very dwords there already.)
-                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
+                let skip = crate::root_args::on() && !self.root_args.constants(compute, param, values);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else if !skip {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    if !skip {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -3333,13 +3340,10 @@ impl State {
                     continue;
                 }
                 if slot == darner_shader::emit::SLOT_MEET {
-                    if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
-                        // SAFETY: an open list; the buffer lives for the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                    if compute
+                        && let Some(gpu) = crate::host::bind_defrag_counter(&list.list)
+                    {
+                        self.root_arg(l, true, param, crate::root_args::Kind::Uav, gpu);
                     }
                     continue;
                 }
@@ -3383,7 +3387,7 @@ impl State {
     /// [`crate::root_args`]).
     fn root_arg(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, kind: crate::root_args::Kind, value: u64) {
         use crate::root_args::Kind;
-        if !compute && crate::root_args::on() && !self.root_args.view(param, kind, value) {
+        if crate::root_args::on() && !self.root_args.view(compute, param, kind, value) {
             return;
         }
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
@@ -5506,6 +5510,7 @@ impl State {
             if let Some((param, word)) = compute_word(p, darner_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                self.root_args.clear_side(true);
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
@@ -5530,6 +5535,7 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_args.clear_side(true);
         }
         self.finish_depth_writes(list);
     }
@@ -7106,7 +7112,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -7157,6 +7163,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.root_args.clear_vb();
         }
         true
     }
@@ -7412,6 +7419,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.root_args.clear_side(true);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
         if batches() >= 2 {
@@ -7433,13 +7441,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // (`DARNER_ROOT_ARG_SKIP`: the passes of ours an indirect execution
-        // records around it are not followed argument by argument, so what
-        // the host list held before it and after it is not known.)
-        self.root_args.clear();
-        let ran = self.execute_indirect_inner(list, signature, arguments, count);
-        self.root_args.clear();
-        ran
+        // Indirect argument clamping runs only compute root signatures/passes
+        // (`clear_side(true)` is called in `batched`/`bound`), preserving
+        // graphics root arguments and VB/IB bindings across indirect draws.
+        self.execute_indirect_inner(list, signature, arguments, count)
     }
 
     fn execute_indirect_inner(
@@ -7629,6 +7634,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.root_args.clear_side(true);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -7783,6 +7789,7 @@ impl State {
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.root_args.clear_side(true);
             }
         }
         self.finish_depth_writes(list);
