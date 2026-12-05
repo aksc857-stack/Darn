@@ -490,6 +490,10 @@ of F1 wins over the menu.
 | --- | --- |
 | `DARNER_REMOTE` | A name: opens the kit's shared block of that name (scripted pads, memory pins, route tags), layout in `crates/darner-gpu/src/remote.rs` |
 | `DARNER_BENCH_CSV` | A file path: one CSV row per frame (frame time, draws, pipelines, shader cache, memory), columns in `crates/darner-gpu/src/bench.rs`. The file must not exist yet |
+| `DARNER_BENCH_ROUTE` | A route file: with `DARNER_REMOTE`, the layer flies the player along the kit's route itself once the kit's tool starts it (no outside memory reads or writes during the flight); the block then says version 4. Phases and rows in `crates/darner-gpu/src/route.rs` |
+| `DARNER_BENCH_ROUTE_UP` | Metres every route point is raised (default 50: the player's body stays in the air) |
+| `DARNER_BENCH_ROUTE_CAMERA` | `1`: the dev camera flies the route and the player is held above it |
+| `DARNER_BENCH_ROUTE_CHAR_Z` | With `DARNER_BENCH_ROUTE_CAMERA=1`: the height the player is held at, in metres (default 90) |
 
 ## What this build is
 

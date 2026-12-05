@@ -8,8 +8,10 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Records where the title's main image is mapped. The title expects
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+/// The bench kit's in-game route (`darner_gpu::remote`) is told it too.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    darner_gpu::remote::set_title_image(base as u64);
 }
 
 pub fn main_image() -> Option<usize> {

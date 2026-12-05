@@ -12,16 +12,20 @@
 //! (the kit's `vremote.py`); either side may be first. When the mapping
 //! cannot be made, one warning is logged and the run goes on without it.
 //!
-//! The layout is the kit's version 3, unchanged, so the kit's tools work as
-//! they are. All fields are little-endian. The layer writes only the first
-//! part, the tool only the second.
+//! The layout is the kit's version 4, unchanged, so the kit's tools work as
+//! they are. Version 4 adds only the in-game route's two words (route_state,
+//! route_go; `crate::route`) to version 3, in two words 3 left free. The block
+//! says 4 only when `DARNER_BENCH_ROUTE` is set; otherwise it says 3, which
+//! the kit's tools before the route accept and the route's own tool refuses.
+//! All fields are little-endian. The layer writes only the first part, the
+//! tool only the second.
 //!
 //! Layer writes, tool reads:
 //!
 //! | Offset | Type | Field |
 //! |---|---|---|
 //! | 0x000 | u32 | magic 0x314D5256 (`VRM1`), stored last when the block is opened |
-//! | 0x004 | u32 | version, 3 |
+//! | 0x004 | u32 | version: 4 with `DARNER_BENCH_ROUTE` set, else 3 (3 has no route) |
 //! | 0x008 | u32 | the process id |
 //! | 0x00C | u32 | pad slots, 4 |
 //! | 0x010 | u64 | frames: the title's Presents so far, stored once per Present after its pins were written |
@@ -34,6 +38,7 @@
 //! | 0x050 | u64 | drawn: draws run on the host so far, as of that Present |
 //! | 0x058 | u32 x 8 | patch_status: always 0 (no code patches here) |
 //! | 0x078 | u32 | tags_seen: the tags_seq of the last tag record taken |
+//! | 0x07C | u32 | route_state: the route the layer flies itself (`crate::route`): phase in the low byte (0 idle, 1 holding the first point, 2 flying, 3 holding the last point, 4 done, 5 given up, 6 no route file), above it the share of the checked steps that had the player's body, in thousandths |
 //! | 0x080 | 64 x { u32 status; u32 applied } | pin_status: 0 never tried, 1 written, 2 refused (outside the window, len 0 or over 64), 3 the store faulted (memory not there or not writable); applied counts successful writes, wrapping |
 //!
 //! Tool writes, layer reads:
@@ -42,6 +47,7 @@
 //! |---|---|---|
 //! | 0x400 | 4 x 40 bytes | pad: { u32 seq; u32 mode; u32 buttons; f32 lt, rt, lx, ly, rx, ry; u32 reserved } |
 //! | 0x600 | u32 | shot_request |
+//! | 0x604 | u32 | route_go: a new nonzero value (other than the one at the block's opening) starts the route `DARNER_BENCH_ROUTE` names (`crate::route`) |
 //! | 0x608 | u8 x 1016 | shot_path |
 //! | 0xA00 | u32 | pins_seq: the seqlock of the whole pin table |
 //! | 0xA40 | 64 x 80 bytes | pin: { u64 address; u32 len (1 to 64); u32 on (bit 0: written at every Present; bit 1: at every pad poll); u8 bytes[64] } |
@@ -84,6 +90,12 @@
 //! not taken). The last few are kept with the Present they were first taken
 //! at; the record's row of Present n takes the newest taken at or before n.
 //!
+//! Route. With `DARNER_BENCH_ROUTE` set, a pad poll and a Present after
+//! the pins also take one step of the in-game route (`crate::route`),
+//! started by route_go; at a Present the route gives the tag record itself,
+//! taken as one the tool wrote. route_go left from an earlier run (the value
+//! at the block's opening) does not start it.
+//!
 //! Not here (the camera route does not use them): code patches
 //! (the patch table is not read; patch_status stays 0) and screenshots
 //! (shot_taken follows shot_request with a warning and no picture: a kit
@@ -100,8 +112,10 @@ use std::sync::{Mutex, OnceLock};
 pub const SIZE: usize = 0x2000;
 /// `VRM1`, little-endian.
 pub const MAGIC: u32 = 0x314D_5256;
-/// The kit's version 3 (with the tag record).
-pub const VERSION: u32 = 3;
+/// The kit's version 4 (with the route), said with `DARNER_BENCH_ROUTE` set.
+pub const VERSION: u32 = 4;
+/// Version 3 (the tag record, no route), said without it.
+pub const VERSION_WITHOUT_ROUTE: u32 = 3;
 /// Pad slots in the block.
 pub const PADS: usize = 4;
 /// Entries in the pin table.
@@ -126,17 +140,22 @@ const DRAWN_AT: usize = 0x050;
 const PATCH_STATUS_AT: usize = 0x058;
 const PATCHES: usize = 8;
 const TAGS_SEEN_AT: usize = 0x078;
+const ROUTE_STATE_AT: usize = 0x07C;
 const PIN_STATUS_AT: usize = 0x080;
 const PIN_STATUS_LEN: usize = 8;
 const PAD_AT: usize = 0x400;
 const PAD_LEN: usize = 40;
 const SHOT_REQUEST_AT: usize = 0x600;
+const ROUTE_GO_AT: usize = 0x604;
 const PINS_SEQ_AT: usize = 0xA00;
 const PIN_AT: usize = 0xA40;
 const PIN_LEN: usize = 80;
 const TAGS_SEQ_AT: usize = 0x1FC0;
 
+const _: () = assert!(PATCH_STATUS_AT + 4 * PATCHES <= TAGS_SEEN_AT);
+const _: () = assert!(TAGS_SEEN_AT + 4 <= ROUTE_STATE_AT && ROUTE_STATE_AT + 4 <= PIN_STATUS_AT);
 const _: () = assert!(PIN_STATUS_AT + PIN_STATUS_LEN * PINS <= PAD_AT);
+const _: () = assert!(SHOT_REQUEST_AT + 4 <= ROUTE_GO_AT && ROUTE_GO_AT + 4 <= 0x608); // shot_path
 const _: () = assert!(PAD_AT + PAD_LEN * PADS <= SHOT_REQUEST_AT);
 const _: () = assert!(PIN_AT + PIN_LEN * PINS <= 0x1E40);
 const _: () = assert!(TAGS_SEQ_AT + 32 <= SIZE);
@@ -292,6 +311,12 @@ pub struct Block {
     tags: Mutex<TagsTaken>,
     /// Shot requests seen, for one warning.
     shots: AtomicU32,
+    /// Whether the in-game route is on (`DARNER_BENCH_ROUTE` set): version
+    /// 4, and the route's step at each poll and Present.
+    route: bool,
+    /// route_go as it was when the block was opened: that value does not
+    /// start the route.
+    route_opened: AtomicU32,
 }
 
 // SAFETY: the shared bytes are reached only atomically or volatilely; our
@@ -313,7 +338,14 @@ impl Block {
             tags_opened: AtomicU32::new(0),
             tags: Mutex::new(TagsTaken::default()),
             shots: AtomicU32::new(0),
+            route: false,
+            route_opened: AtomicU32::new(0),
         }
+    }
+
+    /// The same block with the in-game route on or off.
+    fn with_route(self, route: bool) -> Block {
+        Block { route, ..self }
     }
 
     fn u32_at(&self, offset: usize) -> &AtomicU32 {
@@ -347,9 +379,13 @@ impl Block {
             self.u32_at(PATCH_STATUS_AT + 4 * i).store(0, Ordering::Relaxed);
         }
         self.u32_at(TAGS_SEEN_AT).store(0, Ordering::Relaxed);
+        self.u32_at(ROUTE_STATE_AT).store(0, Ordering::Relaxed);
+        let go = self.u32_at(ROUTE_GO_AT).load(Ordering::Acquire);
+        self.route_opened.store(go, Ordering::Relaxed);
         let opened = self.u32_at(TAGS_SEQ_AT).load(Ordering::Acquire);
         self.tags_opened.store(opened, Ordering::Relaxed);
-        self.u32_at(VERSION_AT).store(VERSION, Ordering::Relaxed);
+        let version = if self.route { VERSION } else { VERSION_WITHOUT_ROUTE };
+        self.u32_at(VERSION_AT).store(version, Ordering::Relaxed);
         self.u32_at(PID_AT).store(std::process::id(), Ordering::Relaxed);
         self.u32_at(PADS_AT).store(PADS as u32, Ordering::Relaxed);
         self.u64_at(WINDOW_LO_AT).store(self.window.0, Ordering::Relaxed);
@@ -381,7 +417,8 @@ impl Block {
         (self.u32_at(at).load(Ordering::Relaxed) == seq).then_some(record)
     }
 
-    /// At a pad poll: what each slot is; the pins for polls; polls counted.
+    /// At a pad poll: what each slot is; the pins for polls and a route
+    /// step; polls counted.
     fn poll(&self) -> [Slot; PADS] {
         let mut last = self.pads.lock().unwrap_or_else(|e| e.into_inner());
         let slots = std::array::from_fn(|slot| {
@@ -393,6 +430,7 @@ impl Block {
         });
         drop(last);
         self.apply_pins(PIN_AT_POLL);
+        self.route_step(None);
         let polls = self.u64_at(POLLS_AT);
         polls.store(polls.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
         slots
@@ -509,6 +547,32 @@ impl Block {
         self.u32_at(TAGS_SEEN_AT).store(tags[0], Ordering::Release);
     }
 
+    /// Whether the tool has asked for the route: route_go nonzero and not
+    /// the value it had when the block was opened.
+    fn route_asked(&self) -> bool {
+        let go = self.u32_at(ROUTE_GO_AT).load(Ordering::Acquire);
+        go != 0 && go != self.route_opened.load(Ordering::Relaxed)
+    }
+
+    /// With the route on, one route step (`crate::route::step`) at title
+    /// Present `frame` (or a pad poll with `None`): route_state follows,
+    /// and at a Present the route's tag record is taken as if the tool had
+    /// written it.
+    fn route_step(&self, frame: Option<u64>) {
+        if !self.route {
+            return;
+        }
+        let Some((state, tags)) = crate::route::step(self.route_asked(), title_image(), frame)
+        else {
+            return;
+        };
+        self.u32_at(ROUTE_STATE_AT).store(state, Ordering::Release);
+        if let (Some(frame), Some(tags)) = (frame, tags) {
+            self.tags.lock().unwrap_or_else(|e| e.into_inner()).push((frame, tags));
+            self.u32_at(TAGS_SEEN_AT).store(tags[0], Ordering::Release);
+        }
+    }
+
     fn tags(&self, present: u64) -> Option<(u64, Tags)> {
         self.tags.lock().unwrap_or_else(|e| e.into_inner()).at(present)
     }
@@ -599,7 +663,7 @@ fn install() {
 
 /// Stores `bytes` at `address` in our own process as the title would; false
 /// when a fault no handler of the layer served stopped it.
-fn store(address: u64, bytes: &[u8]) -> bool {
+pub(crate) fn store(address: u64, bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
@@ -614,6 +678,37 @@ fn store(address: u64, bytes: &[u8]) -> bool {
     }
 }
 
+/// Reads `out.len()` bytes at `address` in our own process by the same
+/// copy; false when a fault stopped it (part of `out` may be written).
+pub(crate) fn load(address: u64, out: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        // SAFETY: the destination is our own slice; a fault at the source
+        // that the layer's handlers do not serve goes to the failure return.
+        unsafe { darner_remote_store(out.as_mut_ptr(), address as *const u8, out.len()) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (address, out);
+        false
+    }
+}
+
+/// The title's image base, once the loader side has said (0 before).
+static TITLE_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the loader side once the title's own executable image is
+/// mapped, with its base: the in-game route (`crate::route`) finds the
+/// title's values from it.
+pub fn set_title_image(base: u64) {
+    TITLE_IMAGE.store(base, Ordering::Release);
+}
+
+fn title_image() -> Option<u64> {
+    Some(TITLE_IMAGE.load(Ordering::Acquire)).filter(|&base| base != 0)
+}
+
 static BLOCK: OnceLock<Option<Block>> = OnceLock::new();
 
 /// The block `DARNER_REMOTE` names, opened on first use; `None` when the
@@ -626,9 +721,15 @@ fn block() -> Option<&'static Block> {
                 Ok(mapping) => {
                     // SAFETY: a page-aligned view of `SIZE` bytes, never
                     // unmapped.
-                    let block = unsafe { Block::new(mapping.view, WINDOW) };
+                    let block = unsafe { Block::new(mapping.view, WINDOW) }
+                        .with_route(crate::route::wanted());
                     block.announce();
-                    tracing::info!(name = %name.to_string_lossy(), size = SIZE, "remote block open");
+                    tracing::info!(
+                        name = %name.to_string_lossy(),
+                        size = SIZE,
+                        route = block.route,
+                        "remote block open"
+                    );
                     Some(block)
                 }
                 Err(error) => {
@@ -658,12 +759,14 @@ pub(crate) fn tags(present: u64) -> Option<(u64, Tags)> {
 }
 
 /// At the title's Present number `frame`, on its presenting thread: the
-/// pins, the tags, a shot request, then drawn, frame_micros and frames.
+/// pins, a route step, the tags, a shot request, then drawn, frame_micros
+/// and frames.
 pub(crate) fn presented(frame: u64) {
     let Some(block) = block() else {
         return;
     };
     block.apply_pins(PIN_AT_PRESENT);
+    block.route_step(Some(frame));
     block.take_tags(frame);
     block.shot();
     let micros = std::time::SystemTime::now()
@@ -690,8 +793,35 @@ mod tests {
         let (_b, block) = block();
         block.announce();
         assert_eq!(block.u32_at(MAGIC_AT).load(Ordering::Relaxed), MAGIC);
-        assert_eq!(block.u32_at(VERSION_AT).load(Ordering::Relaxed), VERSION);
+        assert_eq!(block.u32_at(VERSION_AT).load(Ordering::Relaxed), VERSION_WITHOUT_ROUTE);
         assert_eq!(block.u64_at(WINDOW_HI_AT).load(Ordering::Relaxed), 0x2000);
+    }
+
+    #[test]
+    fn the_version_says_whether_the_route_is_on() {
+        let (_a, off) = block();
+        off.announce();
+        assert_eq!(off.u32_at(VERSION_AT).load(Ordering::Relaxed), 3);
+        let (_b, on) = block();
+        let on = on.with_route(true);
+        on.announce();
+        assert_eq!(on.u32_at(VERSION_AT).load(Ordering::Relaxed), 4);
+        assert_eq!((ROUTE_STATE_AT, ROUTE_GO_AT), (0x07C, 0x604));
+    }
+
+    #[test]
+    fn route_go_left_from_a_past_run_does_not_start_the_route() {
+        let (_b, block) = block();
+        let block = block.with_route(true);
+        block.u32_at(ROUTE_GO_AT).store(7, Ordering::Relaxed);
+        block.u32_at(ROUTE_STATE_AT).store(0x0003_e804, Ordering::Relaxed);
+        block.announce();
+        assert_eq!(block.u32_at(ROUTE_STATE_AT).load(Ordering::Relaxed), 0);
+        assert!(!block.route_asked());
+        block.u32_at(ROUTE_GO_AT).store(8, Ordering::Relaxed);
+        assert!(block.route_asked());
+        block.u32_at(ROUTE_GO_AT).store(0, Ordering::Relaxed);
+        assert!(!block.route_asked());
     }
 
     #[test]
@@ -763,5 +893,9 @@ mod tests {
         assert_eq!(target[..3], [1, 2, 3]);
         // Page 0 is never mapped.
         assert!(!store(0x10, &[1]));
+        let mut back = [0u8; 3];
+        assert!(load(target.as_ptr() as u64, &mut back));
+        assert_eq!(back, [1, 2, 3]);
+        assert!(!load(0x10, &mut back));
     }
 }

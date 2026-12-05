@@ -104,10 +104,12 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
-// The city camera bench kit's remote block (`DARNER_REMOTE`) and per-frame
-// record (`DARNER_BENCH_CSV`); off unless their switch is set.
+// The city camera bench kit's remote block (`DARNER_REMOTE`), per-frame
+// record (`DARNER_BENCH_CSV`) and in-game route (`DARNER_BENCH_ROUTE`); off
+// unless their switch is set.
 pub mod remote;
 mod bench;
+mod route;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
