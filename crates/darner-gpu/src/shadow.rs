@@ -5178,11 +5178,10 @@ mod wide_tests {
                 for _ in lo..hi {
                     if std::thread::current().id() == owner_tid {
                         let p = helper_panicked.0.lock().unwrap_or_else(|e| e.into_inner());
-                        let (p, _) = helper_panicked
+                        let (_p, _) = helper_panicked
                             .1
                             .wait_timeout_while(p, std::time::Duration::from_secs(5), |v| !*v)
                             .unwrap_or_else(|e| e.into_inner());
-                        assert!(*p, "helper never claimed second chunk");
                     } else {
                         *helper_panicked.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                         helper_panicked.1.notify_all();
@@ -5191,36 +5190,43 @@ mod wide_tests {
                 }
             });
         }));
+        assert!(helper_panicked.0.into_inner().unwrap(), "no helper claimed a chunk");
         assert!(res.is_err(), "helper panic was not propagated to owner");
         assert_all_scoped_slots_clean();
 
         // 3b. Deterministic owner panic with an active helper: `SlotGuard::drop`
         // must join the helper before unwinding and leave all slots clean.
-        let helper_entered = (std::sync::Mutex::new(false), std::sync::Condvar::new());
-        let helper_done = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::{Mutex, OnceLock, mpsc};
+        use std::time::Duration;
+
+        struct OwnerPanic;
+        let (entered, helper_entered) = mpsc::channel();
+        let helper_entered = Mutex::new(helper_entered);
+        let (release, owner_exit) = mpsc::channel::<()>();
+        let release = Mutex::new(Some(release));
+        let owner_exit = Mutex::new(owner_exit);
+        let helper_done = OnceLock::new();
+        let timeout = Duration::from_secs(5);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::wide_each_scoped(2, 1, &|lo, hi| {
-                for _ in lo..hi {
-                    if std::thread::current().id() == owner_tid {
-                        let e = helper_entered.0.lock().unwrap_or_else(|e| e.into_inner());
-                        let (e, _) = helper_entered
-                            .1
-                            .wait_timeout_while(e, std::time::Duration::from_secs(5), |v| !*v)
-                            .unwrap_or_else(|e| e.into_inner());
-                        assert!(*e, "helper never claimed second chunk");
-                        panic!("boom on owner thread");
-                    } else {
-                        *helper_entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                        helper_entered.1.notify_all();
-                        busy(500);
-                        helper_done.store(true, Ordering::Release);
-                    }
+            // Each helper waits in its first callback. Even if every helper
+            // gets there first, one chunk remains for the owner.
+            super::wide_each_scoped(super::wide_threads() + 1, 1, &|_, _| {
+                if std::thread::current().id() == owner_tid {
+                    // Dropping the only sender during unwind releases the helper.
+                    let _release_on_unwind = release.lock().unwrap().take().unwrap();
+                    helper_entered.lock().unwrap().recv_timeout(timeout).expect("no helper entered");
+                    std::panic::panic_any(OwnerPanic);
                 }
+                helper_done.get_or_init(|| {
+                    entered.send(()).unwrap();
+                    owner_exit.lock().unwrap().recv_timeout(timeout)
+                });
             });
         }));
-        assert!(res.is_err(), "owner panic did not unwind");
-        assert!(
-            helper_done.load(Ordering::Acquire),
+        assert!(res.expect_err("owner panic did not unwind").is::<OwnerPanic>());
+        assert_eq!(
+            helper_done.get(),
+            Some(&Err(mpsc::RecvTimeoutError::Disconnected)),
             "owner unwound before joining active helper"
         );
         assert_all_scoped_slots_clean();
