@@ -1725,6 +1725,8 @@ struct Tells<'a> {
     host: &'a crate::descriptor::host::HostHeap,
     told: Vec<(u32, u64, u64, crate::descriptor::host::Told)>,
     rechecks: Vec<crate::descriptor::host::TextureRecheck<'a>>,
+    in_fresh: bool,
+    fresh_serviced: usize,
 }
 
 impl Tells<'_> {
@@ -1734,6 +1736,10 @@ impl Tells<'_> {
     const BATCH: usize = 64;
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
+        if self.in_fresh {
+            self.fresh_serviced += 1;
+            self.in_fresh = false;
+        }
         use crate::descriptor::host::Told;
         let host = self.host;
         if !queue_batch() {
@@ -4578,7 +4584,7 @@ impl State {
         // reads a slot it took out (`crate::texture::hoist`).
         let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
         // (And what the queue knew of each, `known`: see `Tells`.)
-        let (mut due, mut known, census) =
+        let (mut due, mut known, census, mut fresh_range) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
         if due.is_empty() {
             drop(hoisting.take());
@@ -4590,7 +4596,7 @@ impl State {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
                 let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                let (ahead, ahead_known, _, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
                 for (slot, knew) in ahead.into_iter().zip(ahead_known) {
                     if !taken.contains(&slot.0) {
                         due.push(slot);
@@ -4609,8 +4615,14 @@ impl State {
                 let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
                 let (mut first, mut first_known) = (Vec::new(), Vec::new());
                 let (mut rest, mut rest_known) = (Vec::with_capacity(due.len()), Vec::with_capacity(due.len()));
-                for (slot, knew) in due.drain(..).zip(known.drain(..)) {
+                let (mut inside_pulled, mut after_pulled) = (0usize, 0usize);
+                for (idx, (slot, knew)) in due.drain(..).zip(known.drain(..)).enumerate() {
                     if wanted_set.contains(&slot.0) && urgent.insert(slot.0) {
+                        if fresh_range.contains(&idx) {
+                            inside_pulled += 1;
+                        } else if idx >= fresh_range.end {
+                            after_pulled += 1;
+                        }
                         first.push(slot);
                         first_known.push(knew);
                     } else {
@@ -4618,6 +4630,7 @@ impl State {
                         rest_known.push(knew);
                     }
                 }
+                fresh_range = (fresh_range.start + inside_pulled + after_pulled)..(fresh_range.end + after_pulled);
                 first.extend(rest);
                 first_known.extend(rest_known);
                 (due, known) = (first, first_known);
@@ -4637,6 +4650,7 @@ impl State {
                         let mut first_known: Vec<_> = (0..n).map(|_| None).collect();
                         first_known.append(&mut known);
                         (due, known) = (first, first_known);
+                        fresh_range = (fresh_range.start + n)..(fresh_range.end + n);
                     }
                     let still: Vec<u32> = missed.into_iter().filter(|index| !urgent.contains(index)).collect();
                     if !still.is_empty() {
@@ -4744,7 +4758,13 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
+        let mut tells = Tells {
+            host,
+            told: Vec::with_capacity(Tells::BATCH),
+            rechecks: Vec::new(),
+            in_fresh: false,
+            fresh_serviced: 0,
+        };
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
@@ -4754,6 +4774,7 @@ impl State {
         let mut slot_claims = (frame_pass && crate::texture::claim::on())
             .then(|| crate::texture::claim::RunClaims::new(&crate::texture::claim::CLAIMS, std::ptr::from_ref(host) as usize));
         for pos in 0..due.len() {
+            tells.in_fresh = false;
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
             } else {
@@ -4781,6 +4802,7 @@ impl State {
                 continue;
             }
             outcome(slot_outcome::TAKEN);
+            tells.in_fresh = fresh_range.contains(&pos);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -5434,6 +5456,9 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if !baking && sync.is_none() {
+            host.advance_fresh_phase(tells.fresh_serviced);
+        }
         if let Some(mut slot_claims) = slot_claims.take() {
             slot_claims.release();
             crate::texture::claim::PASSED.fetch_add(slot_claims.passed, Ordering::Relaxed);
