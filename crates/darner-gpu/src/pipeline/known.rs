@@ -494,17 +494,17 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
             .map(|t| {
                 s.spawn(move || {
                     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
-                    let mut read = |hash: &[u8; 32]| {
+                    let mut loader = ShaderLoader::new(|hash: &[u8; 32]| {
                         let &(at, len) = places.get(hash)?;
                         let mut bytes = vec![0; len as usize];
                         file.seek(SeekFrom::Start(at)).ok()?;
                         file.read_exact(&mut bytes).ok()?;
                         Some(bytes)
-                    };
+                    });
                     (t..entries.len())
                         .step_by(threads)
                         .map(|i| {
-                            let name = parse(&entries[i], &mut read)
+                            let name = parse(&entries[i], &mut |stage_id, hash| loader.load(stage_id, hash))
                                 .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
                             (i, name)
                         })
@@ -562,18 +562,18 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     }).is_err() { return }
-    let mut read = |hash: &[u8; 32]| {
+    let mut loader = ShaderLoader::new(|hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
-    };
+    });
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
+        let made = parse(entry, &mut |stage_id, hash| loader.load(stage_id, hash))
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
@@ -597,20 +597,50 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
             entries.push(bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    let mut loader = ShaderLoader::new(|hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
-    };
-    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+    });
+    entries
+        .iter()
+        .filter_map(|entry| parse(entry, &mut |stage_id, hash| loader.load(stage_id, hash)))
+        .collect()
+}
+
+/// Per-batch `(stage_id, shader_hash) -> Arc<Shader>` cache for [`names`],
+/// [`make`], and [`recipes`]: avoids re-seeking `known-shaders.bin`,
+/// re-reading bytes, re-hashing with blake3, and relocking `SHADERS` when
+/// pipelines in a batch share shaders.
+struct ShaderLoader<R> {
+    read: R,
+    cache: HashMap<(u8, [u8; 32]), Arc<Shader>>,
+}
+
+impl<R: FnMut(&[u8; 32]) -> Option<Vec<u8>>> ShaderLoader<R> {
+    fn new(read: R) -> Self {
+        Self { read, cache: HashMap::new() }
+    }
+
+    fn load(&mut self, stage_id: u8, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+        let key = (stage_id, *hash);
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        let stage = STAGES.get(usize::from(stage_id))?;
+        let bytes = (self.read)(hash)?;
+        let shader = super::shader(stage, &bytes);
+        self.cache.insert(key, Arc::clone(&shader));
+        Some(shader)
+    }
 }
 
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    load_shader: &mut impl FnMut(u8, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -621,7 +651,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(load_shader(head[0], &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -1205,6 +1235,83 @@ mod tests {
         let locked = book.lock().unwrap_or_else(|e| e.into_inner());
         assert!(locked.pending.is_empty());
         assert_eq!(locked.pending_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compute_entry(key: [u8; 16], shaders: &[(u8, [u8; 32])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&key);
+        out.push(shaders.len() as u8);
+        for &(stage_id, ref hash) in shaders {
+            out.push(stage_id);
+            out.extend_from_slice(hash);
+        }
+        out.push(0); // compute (no graphics state)
+        out
+    }
+
+    #[test]
+    fn shader_loader_caches_shared_shaders_per_stage_and_hash() {
+        let shared = b"known shader cache shared payload";
+        let other = b"known shader cache second payload";
+        let h_shared = *blake3::hash(shared).as_bytes();
+        let h_other = *blake3::hash(other).as_bytes();
+        let reads: std::cell::RefCell<HashMap<[u8; 32], usize>> = std::cell::RefCell::new(HashMap::new());
+        let mut loader = ShaderLoader::new(|hash: &[u8; 32]| {
+            *reads.borrow_mut().entry(*hash).or_insert(0) += 1;
+            if *hash == h_shared {
+                Some(shared.to_vec())
+            } else if *hash == h_other {
+                Some(other.to_vec())
+            } else {
+                None
+            }
+        });
+
+        let e0 = compute_entry([1; 16], &[(0, h_shared), (1, h_other)]);
+        let e1 = compute_entry([2; 16], &[(0, h_shared)]);
+        let e2 = compute_entry([3; 16], &[(0, h_shared), (1, h_other)]);
+        let (s0, _) = parse(&e0, &mut |st, h| loader.load(st, h)).expect("e0 parses");
+        let (s1, _) = parse(&e1, &mut |st, h| loader.load(st, h)).expect("e1 parses");
+        let (s2, _) = parse(&e2, &mut |st, h| loader.load(st, h)).expect("e2 parses");
+
+        assert!(Arc::ptr_eq(&s0[0], &s1[0]));
+        assert!(Arc::ptr_eq(&s0[0], &s2[0]));
+        assert!(Arc::ptr_eq(&s0[1], &s2[1]));
+        assert_eq!(reads.borrow().get(&h_shared).copied(), Some(1), "shared shader must be read once");
+        assert_eq!(reads.borrow().get(&h_other).copied(), Some(1), "second shader must be read once");
+
+        // An invalid stage id fails before invoking the reader.
+        let bad_stage = compute_entry([4; 16], &[(u8::MAX, [9; 32])]);
+        assert!(parse(&bad_stage, &mut |st, h| loader.load(st, h)).is_none());
+        assert!(!reads.borrow().contains_key(&[9; 32]));
+
+        // Same hash under a different stage id is cached under its own key.
+        let e_stage = compute_entry([5; 16], &[(5, h_shared)]);
+        let (s_stage, _) = parse(&e_stage, &mut |st, h| loader.load(st, h)).expect("stage 5 parses");
+        assert_eq!(s_stage[0].container, shared);
+        assert_eq!(reads.borrow().get(&h_shared).copied(), Some(2));
+    }
+
+    #[test]
+    fn recipes_reuses_cached_shader_arc_across_pipelines() {
+        let dir = flush_test_dir("shader-cache-recipes");
+        let shader = super::super::shader("compute", b"known recipes shared compute payload");
+        let book = book_with(dir.clone(), []);
+        {
+            let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            locked.note([0x11; 16], std::slice::from_ref(&shader), None);
+            locked.note([0x22; 16], std::slice::from_ref(&shader), None);
+        }
+        flush(&book);
+
+        let wanted: HashSet<String> = [[0x11u8; 16], [0x22u8; 16]]
+            .into_iter()
+            .map(|k| k.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        let got = recipes(&dir, &wanted);
+        assert_eq!(got.len(), 2);
+        assert!(Arc::ptr_eq(&got[0].0[0], &got[1].0[0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
