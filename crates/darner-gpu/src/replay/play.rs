@@ -438,8 +438,14 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             if here < lists.0 || here > lists.1 {
                 continue;
             }
+            // A capture is read from a file someone else may have written: the id
+            // a submission names is checked against the list table, not trusted.
+            let list = frame
+                .lists
+                .get(l as usize)
+                .ok_or_else(|| anyhow!("the capture has no list {l}"))?;
             line(&format!("list {here} of submission {i}"));
-            for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
+            for (n, c) in Cmd::all(&list.commands.0)?.iter().enumerate() {
                 match c {
                     Cmd::Pipeline { pso } => {
                         line(&format!("{n} Pipeline {pso} {}", pipelines.get(pso).copied().unwrap_or_default()));
@@ -3806,5 +3812,38 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+    }
+
+    #[test]
+    fn a_capture_that_names_no_list_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // One submission naming list 0 of an empty list table: `--listing` must
+        // answer with its error, not index the table.
+        let frame = Frame {
+            adapter: String::new(),
+            vendor: 0,
+            device: 0,
+            notes: Vec::new(),
+            heaps: Vec::new(),
+            resources: Vec::new(),
+            roots: Vec::new(),
+            codes: Vec::new(),
+            pipelines: Vec::new(),
+            signatures: Vec::new(),
+            descriptor_heaps: Vec::new(),
+            query_heaps: Vec::new(),
+            lists: Vec::new(),
+            submits: vec![wire::Submit {
+                frame: 0,
+                lists: vec![0],
+                deltas: Vec::new(),
+                views: Vec::new(),
+            }],
+            contents: Vec::new(),
+            presents: Vec::new(),
+        };
+        frame.write(&dir.path().join("frame.bin")).unwrap();
+        let e = listing(dir.path(), (0, 0), &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("no list 0"), "{e:#}");
     }
 }
