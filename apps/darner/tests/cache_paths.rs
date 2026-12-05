@@ -1,4 +1,8 @@
-use std::{fs, process::Command};
+mod folder_env;
+
+use std::fs;
+
+use folder_env::command;
 
 #[test]
 fn warming_an_empty_folder_uses_the_configured_cache() {
@@ -8,15 +12,10 @@ fn warming_an_empty_folder_uses_the_configured_cache() {
     let input = tmp.path().join("empty");
     fs::create_dir(&input).unwrap();
 
-    let mut warm = Command::new(env!("CARGO_BIN_EXE_darner"));
-    warm.current_dir(tmp.path())
-        .args(["translate", "--warm", "all"])
+    let mut warm = command(tmp.path(), &local);
+    warm.args(["translate", "--warm", "all"])
         .arg(input)
-        .env("LOCALAPPDATA", &local)
-        .env("DARNER_HOME", &home)
-        .env_remove("DARNER_CONFIG")
-        .env_remove("DARNER_CACHE_DIR")
-        .env_remove("DARNER_LOG_FILE");
+        .env("DARNER_HOME", &home);
 
     let output = warm.output().unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -36,11 +35,9 @@ fn a_play_error_before_tracing_is_saved_under_the_configured_home() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("Darner 空 é");
     let title = tmp.path().join("missing.exe");
-    let output = Command::new(env!("CARGO_BIN_EXE_darner"))
-        .current_dir(tmp.path())
+    let output = command(tmp.path(), &tmp.path().join("AppData"))
         .arg("play")
         .arg(&title)
-        .env("LOCALAPPDATA", tmp.path().join("AppData"))
         .env("DARNER_HOME", &home)
         .env("DARNER_MENU_LANGUAGE", "en")
         .output()

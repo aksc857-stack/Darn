@@ -2,21 +2,11 @@
 //! picked folders and moves the old ones' files once; a folder set in Windows wins and moves
 //! nothing.
 
+mod folder_env;
+
 use std::{fs, path::Path, process::Command};
 
-fn command(tmp: &Path, local: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_darner"));
-    c.current_dir(tmp)
-        .env("LOCALAPPDATA", local)
-        .env_remove("DARNER_HOME")
-        .env_remove("DARNER_HOME_PICKED")
-        .env_remove("DARNER_CACHE_DIR_PICKED")
-        .env_remove("DARNER_CONFIG")
-        .env_remove("DARNER_CACHE_DIR")
-        .env_remove("DARNER_DATA_DIR")
-        .env_remove("DARNER_LOG_FILE");
-    c
-}
+use folder_env::command;
 
 fn darner(tmp: &Path, local: &Path) -> Command {
     let input = tmp.join("empty");
