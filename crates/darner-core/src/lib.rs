@@ -6,6 +6,8 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod config;
 pub mod dlss5;
 pub mod folders;
