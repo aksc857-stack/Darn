@@ -39,10 +39,10 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -71,6 +71,10 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `DARNER_AB=15,DARNER_GPU_OWNED`), or `DARNER_LAZY_BACK=1`, which
 /// is this trap with blocks eager for a while after a touch ([`lazy_back`]).
 pub(crate) fn on() -> bool {
+    requested() && ENGINE_READY.load(Ordering::Acquire)
+}
+
+fn requested() -> bool {
     crate::asked_for!("DARNER_GPU_OWNED") || lazy_back::on()
 }
 
@@ -359,7 +363,6 @@ struct ReadbackEngine {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
-    event: HANDLE,
     value: u64,
     staging: ID3D12Resource,
     bytes: *mut u8,
@@ -371,6 +374,10 @@ unsafe impl Send for ReadbackEngine {}
 
 impl ReadbackEngine {
     fn new(device: &ID3D12Device) -> windows::core::Result<ReadbackEngine> {
+        #[cfg(test)]
+        if TEST_NO_ENGINE.load(Ordering::Relaxed) {
+            return Err(E_FAIL.into());
+        }
         // SAFETY: plain object creation on a live device; the `READBACK`
         // buffer stays mapped for as long as the engine lives.
         unsafe {
@@ -407,7 +414,6 @@ impl ReadbackEngine {
                 allocator,
                 list,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 staging,
                 bytes: bytes.cast(),
@@ -415,32 +421,59 @@ impl ReadbackEngine {
         }
     }
 
-    /// Copies `BLOCK` bytes of `source` from `offset` into the staging buffer
-    /// and waits for the `COPY` queue.
-    fn copy(&mut self, source: &ID3D12Resource, offset: u64) -> bool {
-        let made = (|| -> windows::core::Result<()> {
-            // SAFETY: the list is ours, closed and not in the air; the queue
-            // has run everything recorded before it.
-            unsafe {
-                self.allocator.Reset()?;
-                self.list.Reset(&self.allocator, None)?;
-                self.list.CopyBufferRegion(&self.staging, 0, source, offset, BLOCK as u64);
-                self.list.Close()?;
-                let lists = [Some(self.list.cast::<ID3D12CommandList>()?)];
-                self.queue.ExecuteCommandLists(&lists);
-                self.value += 1;
-                self.queue.Signal(&self.fence, self.value)?;
-                if self.fence.GetCompletedValue() < self.value {
-                    self.fence.SetEventOnCompletion(self.value, self.event)?;
-                    WaitForSingleObject(self.event, INFINITE);
-                }
+    fn record(&mut self, source: &ID3D12Resource, offset: u64) -> windows::core::Result<ID3D12CommandList> {
+        #[cfg(test)]
+        if TEST_RECORD_FAILURES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
+            return Err(E_FAIL.into());
+        }
+        // SAFETY: our previous use finished. No work reaches the queue until this list is closed.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            self.list.CopyBufferRegion(&self.staging, 0, source, offset, BLOCK as u64);
+            self.list.Close()?;
+            self.list.cast()
+        }
+    }
+
+    /// Copies one block. An unsubmitted list can be rebuilt once on a healthy
+    /// device. After submission its allocator and staging buffer stay alive
+    /// until completion is proven or the host's GPU failure path ends the run.
+    fn copy(&mut self, source: &ID3D12Resource, offset: u64) -> windows::core::Result<()> {
+        let list = match self.record(source, offset) {
+            Ok(list) => list,
+            Err(_) => {
+                let mut device: Option<ID3D12Device> = None;
+                // SAFETY: plain queries on the live resource.
+                unsafe { source.GetDevice(&mut device)? };
+                let device = device.ok_or_else(windows::core::Error::empty)?;
+                unsafe { device.GetDeviceRemovedReason()? };
+                *self = Self::new(&device)?;
+                self.record(source, offset)?
             }
-            Ok(())
-        })();
-        made.is_ok()
+        };
+        // SAFETY: one closed list, a fresh fence value, and no reset until the wait finishes.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value)?;
+        }
+        #[cfg(test)]
+        if TEST_AFTER_SUBMIT.load(Ordering::Relaxed) {
+            return Err(E_FAIL.into());
+        }
+        wait_for_fence(&self.fence, self.value)
     }
 }
 
+#[cfg(test)]
+pub(crate) static TEST_NO_ENGINE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static TEST_RECORD_FAILURES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static TEST_AFTER_SUBMIT: AtomicBool = AtomicBool::new(false);
+
+static ENGINE_READY: AtomicBool = AtomicBool::new(false);
 static ENGINE: Mutex<Option<ReadbackEngine>> = Mutex::new(None);
 
 /// The direct queue's fence the readbacks wait for.
@@ -450,7 +483,7 @@ static HOST_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
 /// once the device and its fence are there. Does nothing when the switch is
 /// off, so a machine that never asks for it pays nothing.
 pub(crate) fn init(device: &ID3D12Device, host_fence: &ID3D12Fence) {
-    if !on() {
+    if !requested() {
         return;
     }
     let _ = HOST_FENCE.set(host_fence.clone());
@@ -459,15 +492,12 @@ pub(crate) fn init(device: &ID3D12Device, host_fence: &ID3D12Fence) {
         return;
     }
     match ReadbackEngine::new(device) {
-        Ok(made) => *engine = Some(made),
+        Ok(made) => {
+            *engine = Some(made);
+            ENGINE_READY.store(true, Ordering::Release);
+        }
         Err(e) => tracing::warn!(error = %e, "GPU_OWNED: no dedicated COPY queue for lazy readback; copies stay eager"),
     }
-}
-
-/// Whether the readback engine was made: without it a block is given back
-/// with the bytes title memory had, and the trouble is said once.
-fn engine_ready() -> bool {
-    ENGINE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 fn install_veh_once() {
@@ -500,24 +530,23 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
 }
 
-/// Waits for the direct queue to reach `value`, with an event of its own: the
-/// faulting thread may be any of the title's.
-fn wait_host(value: u64) {
-    let Some(fence) = HOST_FENCE.get() else {
-        return;
-    };
-    // SAFETY: our fence and a fresh event, given back after the wait.
+/// A null event blocks this thread. Device removal reports u64::MAX even when
+/// the requested fence value was never reached.
+fn wait_for_fence(fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    // SAFETY: plain queries and a synchronous wait on a live fence.
     unsafe {
-        if fence.GetCompletedValue() >= value {
-            return;
+        let mut completed = fence.GetCompletedValue();
+        if completed < value {
+            fence.SetEventOnCompletion(value, HANDLE::default())?;
+            completed = fence.GetCompletedValue();
         }
-        let Ok(event) = CreateEventW(None, false, false, None) else {
-            return;
-        };
-        if fence.SetEventOnCompletion(value, event).is_ok() {
-            let _ = WaitForSingleObject(event, INFINITE);
+        if completed == u64::MAX {
+            Err(DXGI_ERROR_DEVICE_REMOVED.into())
+        } else if completed < value {
+            Err(E_FAIL.into())
+        } else {
+            Ok(())
         }
-        let _ = CloseHandle(event);
     }
 }
 
@@ -534,47 +563,41 @@ fn unreserve(aliases: &[(usize, u32)]) {
 /// Copies the block from the card into title memory and the copy's CPU side,
 /// through the staging buffer, and gives the page its protection back before
 /// the bytes go in (a write to a page still `PAGE_NOACCESS` would fault
-/// again, in this very handler). Whether it was copied.
-fn read_back(entry: &Entry, at: usize, was_write: bool, aliases: &[(usize, u32)]) -> bool {
-    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    let copied = 'read: {
-        let Some(engine) = engine.as_mut() else {
-            break 'read false;
-        };
-        if !engine.copy(&entry.shadow.buffer, entry.card_off as u64) {
-            break 'read false;
-        }
-        // SAFETY: the staging buffer is `BLOCK` bytes, mapped for the
-        // engine's life, and the `COPY` queue has finished.
-        let bytes = unsafe { std::slice::from_raw_parts(engine.bytes.cast_const(), BLOCK) };
-        unreserve(aliases);
-        // `DARNER_LAZY_BACK`: merged as a landing merges, only the bytes
-        // the card changed against those sent up, into title memory and the
-        // copy's CPU side; a title write made after the copy was sent up and
-        // before the block was armed stays.
-        let merged = lazy_back::on() && entry.shadow.merge_from_gpu_owned(at, bytes);
-        if !merged {
-            // SAFETY: `at` is the first byte of a 64 KiB block of committed
-            // title memory, its protection just given back.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
-        }
-        // The write-watch learns of the bytes after they are in, so the
-        // copy's notes can be made newer than it.
-        if was_write {
-            crate::watch::wrote(at, BLOCK);
-        }
-        if merged {
-            entry.shadow.stamp_from_gpu_owned(at, BLOCK);
-        } else {
-            entry.shadow.sync_from_gpu_owned(at, bytes);
-        }
-        lazy_back::brought();
-        true
+/// again, in this very handler).
+fn read_back(entry: &Entry, at: usize, was_write: bool, aliases: &[(usize, u32)]) {
+    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = guard.as_mut() else {
+        crate::host::fail(format_args!("GPU-owned readback has no COPY queue for a protected block"));
     };
-    if !copied {
-        unreserve(aliases);
+    if let Err(error) = engine.copy(&entry.shadow.buffer, entry.card_off as u64) {
+        drop(guard);
+        crate::host::fail(format_args!("GPU-owned readback failed at offset {}: {error}", entry.card_off));
     }
-    copied
+    // SAFETY: the staging buffer is `BLOCK` bytes, mapped for the
+    // engine's life, and the `COPY` queue has finished.
+    let bytes = unsafe { std::slice::from_raw_parts(engine.bytes.cast_const(), BLOCK) };
+    unreserve(aliases);
+    // `DARNER_LAZY_BACK`: merged as a landing merges, only the bytes
+    // the card changed against those sent up, into title memory and the
+    // copy's CPU side; a title write made after the copy was sent up and
+    // before the block was armed stays.
+    let merged = lazy_back::on() && entry.shadow.merge_from_gpu_owned(at, bytes);
+    if !merged {
+        // SAFETY: `at` is the first byte of a 64 KiB block of committed
+        // title memory, its protection just given back.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
+    }
+    // The write-watch learns of the bytes after they are in, so the
+    // copy's notes can be made newer than it.
+    if was_write {
+        crate::watch::wrote(at, BLOCK);
+    }
+    if merged {
+        entry.shadow.stamp_from_gpu_owned(at, BLOCK);
+    } else {
+        entry.shadow.sync_from_gpu_owned(at, bytes);
+    }
+    lazy_back::brought();
 }
 
 /// Brings `block` back from the card, gives the page its protection, and
@@ -596,22 +619,20 @@ fn materialize_block(block: usize, demote: bool, was_write: bool) -> bool {
     let aliases = entry.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let fence = entry.fence.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // The card's bytes, once it has them.
-    let mut copied = false;
     if let Some(signal) = wait_submitted(&fence) {
         let value = signal.max(LATEST_SUBMITTED_FENCE.load(Ordering::Acquire));
         if value > 0 {
-            wait_host(value);
+            let Some(fence) = HOST_FENCE.get() else {
+                crate::host::fail(format_args!("GPU-owned readback has no producer fence"));
+            };
+            if let Err(error) = wait_for_fence(fence, value) {
+                crate::host::fail(format_args!("GPU-owned readback producer fence {value} failed: {error}"));
+            }
         }
-        copied = read_back(&entry, at, was_write, &aliases);
+        read_back(&entry, at, was_write, &aliases);
     } else {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         unreserve(&aliases);
-    }
-    // (`read_back` put the bytes in; a page it could not copy keeps what it
-    // had, and is said once below.)
-    if !copied && !engine_ready() {
-        static SAID: Once = Once::new();
-        SAID.call_once(|| tracing::warn!("GPU_OWNED: a block came back without a COPY queue; its bytes stay as they were"));
     }
     if demote && lazy_back::on() {
         // Eager for a while after any touch, then lazy again.
@@ -913,6 +934,15 @@ mod tests {
         assert!(bits.any(63, 65));
         bits.clear(64);
         assert!(!bits.any(63, 65));
+    }
+
+    #[test]
+    fn a_removed_fence_value_cannot_complete_readback() {
+        let Some(host) = crate::host::host() else { return };
+        // A private fence at the documented removal sentinel. No work is submitted
+        // and the adapter stays healthy.
+        let fence = unsafe { host.device.CreateFence(u64::MAX, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        assert_eq!(wait_for_fence(&fence, 1).unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
     }
 
     #[test]

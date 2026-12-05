@@ -673,6 +673,93 @@ fn look(host: &Host) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Separate processes give each case its own device, switch cache and fatal reporter.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn gpu_owned_readback_failure_paths() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use crate::gpu_owned::{TEST_AFTER_SUBMIT, TEST_NO_ENGINE, TEST_RECORD_FAILURES};
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery};
+        static PATCH_AT: AtomicUsize = AtomicUsize::new(0);
+        const BLOCK: usize = 65536;
+        let Ok(case) = std::env::var("DARNER_TEST_READBACK_CASE") else {
+            for (case, expected) in [("no-engine", 0), ("one-record-failure", 0), ("two-record-failures", 71), ("after-submit", 71)] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                for (key, _) in std::env::vars_os() {
+                    if key.to_string_lossy().starts_with("DARNER_") {
+                        child.env_remove(key);
+                    }
+                }
+                let output = child
+                    .args(["--ignored", "--exact", "host::upcheck::tests::gpu_owned_readback_failure_paths", "--nocapture"])
+                    .env("DARNER_TEST_READBACK_CASE", case)
+                    .env("DARNER_GPU_OWNED", "1")
+                    .env("DARNER_CARD_ALL", "1")
+                    .env("DARNER_CARD_BUFFERS_MIN_KB", "64")
+                    .env("DARNER_RELAY", "2")
+                    .env("DARNER_RELAY_COPY", "1")
+                    .output().unwrap();
+                assert_eq!(
+                    output.status.code(), Some(expected), "{case}: {} {}",
+                    String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        // A regressed fault handler might keep retrying the same instruction.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(45));
+            std::process::exit(73);
+        });
+        TEST_NO_ENGINE.store(case == "no-engine", Relaxed);
+        let host = host().expect("D3D12 adapter");
+        let (cpu, base, shadow) = title_of(0x6aa553, false, 32 << 20);
+        assert!(shadow.gpu_owned_ready());
+        let mut expected: Vec<u8> = (0..2 * BLOCK).map(|i| (i % 251 + 1) as u8).collect();
+        let list = host.new_list().unwrap();
+        shadow.refresh(&list, base as u64, expected.len() as u64);
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        let list = host.new_list().unwrap();
+        shadow.gpu_writes(&list, base as u64, expected.len() as u64);
+        write(host, &list, &shadow, 0, &expected);
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        assert_eq!(crate::gpu_owned::all_owned_by(shadow.id(), base, base + expected.len()), case != "no-engine");
+        PATCH_AT.store(base + BLOCK + 37, Relaxed);
+        crate::host::on_failure(|reason| {
+            // SAFETY: VirtualQuery only inspects page state and fills a correctly sized structure.
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            let len = unsafe { VirtualQuery(PATCH_AT.load(Relaxed) as _, &mut info, std::mem::size_of_val(&info)) };
+            let protected = len != 0 && info.Protect == PAGE_NOACCESS;
+            std::process::exit(if protected && reason.contains("GPU-owned readback failed") { 71 } else { 72 });
+        });
+        match case.as_str() {
+            "no-engine" => (),
+            "one-record-failure" => TEST_RECORD_FAILURES.store(1, Relaxed),
+            "two-record-failures" => TEST_RECORD_FAILURES.store(2, Relaxed),
+            "after-submit" => TEST_AFTER_SUBMIT.store(true, Relaxed),
+            _ => panic!("unknown case"),
+        }
+        expected[BLOCK + 37] ^= 0x77;
+        // SAFETY: the title owns this allocation. Its first access to the second
+        // block is a one-byte store, so the readback must preserve all other bytes.
+        unsafe { std::ptr::write_volatile(cpu.as_mut_ptr().add(BLOCK + 37), expected[BLOCK + 37]) };
+        assert_eq!(&cpu[..expected.len()], &expected);
+        assert_eq!(TEST_RECORD_FAILURES.load(Relaxed), 0);
+        let (out, mapped) = host.shared_buffer(expected.len() as u64).unwrap();
+        let list = host.new_list().unwrap();
+        read_out(&list, &shadow, 0, expected.len(), (&out, 0));
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        // SAFETY: the consumer finished, and out keeps its mapping alive.
+        assert_eq!(unsafe { std::slice::from_raw_parts(mapped, expected.len()) }, &expected);
+    }
+
     #[test]
     fn private_upload_fallback_snapshots_only_dirty_bytes() {
         let Some(host) = host() else { return };
