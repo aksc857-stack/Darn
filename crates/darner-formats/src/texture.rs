@@ -1241,6 +1241,18 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(pattern) = self.xor {
+            if DETILE
+                && self.desc.dimension == Dimension::Tex2d
+                && self.desc.swizzle == Swizzle::SW_64KB_D_X
+                && n == 4
+                && m.height > 1
+                && m.width <= 4096
+                && m.width.is_multiple_of(4)
+                && m.tail.is_none_or(|t| t.x.is_multiple_of(4))
+                && self.detile_xor_rows(pattern, src, dst, m, first, row_pitch)
+            {
+                return Ok(());
+            }
             self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch);
             return Ok(());
         }
@@ -1298,6 +1310,52 @@ impl Layout {
         Ok(())
     }
 
+    /// Four 4-byte elements form one contiguous read. The block address
+    /// sits above the XOR bits: combine it with each column once and
+    /// apply the row and array slice contributions when reading the row.
+    /// Returns false for other run sizes or if the temporary table cannot
+    /// be allocated. The caller bounds the table to 8 KiB.
+    fn detile_xor_rows(
+        &self, pattern: &XorPattern, src: &[u8], dst: &mut [u8],
+        m: &Mip, first: u32, row_pitch: usize,
+    ) -> bool {
+        let bits = self.alignment.trailing_zeros();
+        let axis = XorAxes::new(pattern, bits);
+        // The two low x bits must supply just address bits 2 and 3, and
+        // nothing else may supply either bit. An aligned group of four
+        // elements then occupies 16 consecutive bytes on every row.
+        if pattern[2] != [1, 0, 0] || pattern[3] != [2, 0, 0]
+            || axis.x(1) != 4 || axis.x(2) != 8
+        {
+            return false;
+        }
+        let mut offsets = Vec::new();
+        if offsets.try_reserve_exact(m.width as usize / 4).is_err() {
+            return false;
+        }
+        let [bw, bh, _] = self.block;
+        let bw_log2 = bw.trailing_zeros();
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        for x in (0..m.width).step_by(4) {
+            let tx = x + tail_x;
+            offsets.push((u64::from(tx >> bw_log2) << bits) | axis.x(tx));
+        }
+        let columns = u64::from(m.pitch / bw);
+        let (slice, _) = self.split(first);
+        let base = u64::from(slice) * self.slice_size + m.offset;
+        let oz = axis.part(2, first);
+        for y in 0..m.height {
+            let ty = y + tail_y;
+            let row = base + ((u64::from(ty / bh) * columns) << bits);
+            let oyz = axis.part(1, ty) ^ oz;
+            let linear = y as usize * row_pitch;
+            for (k, &offset) in offsets.iter().enumerate() {
+                copy_fixed::<16, true>(src, dst, (row + (offset ^ oyz)) as usize, linear + 16 * k);
+            }
+        }
+        true
+    }
+
     /// [`Layout::walk`] for an XOR mode: runs of elements whose x bits land
     /// on consecutive address bits, the rest one element at a time.
     #[allow(clippy::too_many_arguments)]
@@ -1341,38 +1399,6 @@ impl Layout {
         // divisions, in the loop.
         debug_assert!(bw.is_power_of_two() && run.is_power_of_two());
         let bw_log2 = bw.trailing_zeros();
-        // Whole rows of 16-byte runs repeat the same x addresses on every
-        // row. The block offset sits above the XOR bits, so combine it
-        // with x once, then apply the row and slice XOR as each row is read.
-        if DETILE
-            && self.desc.dimension == Dimension::Tex2d
-            && n == 4 && run == 4
-            && m.height > 1
-            && tail_x.is_multiple_of(4) && m.width.is_multiple_of(4)
-            && m.width <= 4096 // At most 8 KiB of temporary offsets.
-        {
-            let mut offsets = Vec::new();
-            if offsets.try_reserve_exact(m.width as usize / 4).is_ok() {
-                for x in (0..m.width).step_by(4) {
-                    let tx = x + tail_x;
-                    offsets.push((u64::from(tx >> bw_log2) << log2) | axis.x(tx));
-                }
-                let (slice, _) = self.split(first);
-                let slice_base = u64::from(slice) * self.slice_size + m.offset;
-                let oz = axis.part(2, first);
-                for y in 0..m.height {
-                    let linear_row = y as usize * row_pitch;
-                    let ty = y + tail_y;
-                    let row_base = slice_base + ((u64::from(ty / bh) * columns) << log2);
-                    let oyz = axis.part(1, ty) ^ oz;
-                    for (k, &offset) in offsets.iter().enumerate() {
-                        let tiled = (row_base + (offset ^ oyz)) as usize;
-                        copy_fixed::<16, true>(src, dst, tiled, linear_row + 16 * k);
-                    }
-                }
-                return;
-            }
-        }
         for z in 0..m.depth {
             let (slice, _) = self.split(first + z);
             let slice_base = u64::from(slice) * self.slice_size + m.offset;
