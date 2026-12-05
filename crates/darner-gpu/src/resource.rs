@@ -22,6 +22,9 @@ mod demote;
 #[cfg(windows)]
 mod texres;
 
+#[cfg(windows)]
+mod idle_sweep;
+
 /// `DARNER_TEX_PARK=2`: host copies moved whole between the card and the
 /// PC's memory to keep the card under its target.
 #[cfg(windows)]
@@ -4770,62 +4773,19 @@ pub(crate) fn let_go_idle() {
     let began = std::time::Instant::now();
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("DARNER_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let full_scan = flush != 0 || whole;
-    let from = if full_scan { 0 } else { FROM.load(Relaxed) };
-    // With a limit, the longest idle first (bounded by `PART` unless forced/whole).
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        if full_scan {
-            for &at in all.iter() {
-                // SAFETY: as below.
-                let r = unsafe { &*(at as *const Resource) };
-                let used = r.host.used.load(Relaxed);
-                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                    by_age.push((used & 0xffff_ffff, at));
-                }
-            }
-        } else {
-            let (mut scanned, mut last_at) = (0usize, 0usize);
-            for &at in all.range(from..).take(PART) {
-                scanned += 1;
-                last_at = at;
-                // SAFETY: as below.
-                let r = unsafe { &*(at as *const Resource) };
-                let used = r.host.used.load(Relaxed);
-                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                    by_age.push((used & 0xffff_ffff, at));
-                }
-            }
-            FROM.store(if scanned == PART { last_at + 1 } else { 0 }, Relaxed);
-        }
-        by_age.sort_unstable();
-    }
-    // Without one, a bounded slice of textures at each look (`DARNER_TEXTURE_SWEEP=whole`: all).
-    let part = if most != u64::MAX {
-        0
-    } else if full_scan {
-        usize::MAX
-    } else {
-        PART
-    };
-    let mut looked = 0usize;
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if !full_scan && most == u64::MAX {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
-        if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
-            if most == u64::MAX {
-                FROM.store(at + 1, Relaxed);
-            }
-            break;
-        }
+    static CURSOR: std::sync::Mutex<idle_sweep::Cursor> = std::sync::Mutex::new(idle_sweep::Cursor::new());
+    let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let (considered, mut candidates) = cursor.candidates(&all, full_scan, most != u64::MAX, PART, |at| {
+        // SAFETY: this address was read from `all` under its lock.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        (used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)).then_some(used & 0xffff_ffff)
+    }, || began.elapsed().as_micros() >= MAX_SWEEP_US);
+    while bytes < most {
+        let Some(at) = candidates.next() else { break };
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -4917,6 +4877,8 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    drop(candidates);
+    drop(cursor);
     if let Some(sparse) = sparse {
         compact_sparse(&all, &sparse);
     }
@@ -4931,7 +4893,7 @@ pub(crate) fn let_go_idle() {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
-        SWEEP_LIMITED[3].fetch_add(by_age.len() as u64, Relaxed);
+        SWEEP_LIMITED[3].fetch_add(considered as u64, Relaxed);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
