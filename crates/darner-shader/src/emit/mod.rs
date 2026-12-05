@@ -1685,10 +1685,14 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// indoors on an RTX 5070, where many lights meet many particles.
 ///
 /// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
-/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
-/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
-/// boat scene, picture unchanged (2026-12-02).
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
+/// (`CS_GenerateShadowMasks_HairOnly`) are folded. Unfolded they fall to local waves, which
+/// are not exact for them. `CS_ShadowRenderTiledCascadesCB` votes on its 8x8 tile
+/// (`v_readfirstlane` of the shadow estimate, `v_cmp_eq`, then EXEC counted with `s_bcnt1`)
+/// and skips the filtering where all 64 lanes agree. Each 32-lane half then votes alone, and
+/// sun shadows on faces and roads come out in half-tile blocks. Folding them cost 0.2 ms or
+/// less of a 38 ms frame on an RTX 4080 (2026-12-05); unfolded they had saved 1.3 ms of an
+/// RTX 2080 Ti's replayed frame (2026-12-02).
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 
 /// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
 /// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
