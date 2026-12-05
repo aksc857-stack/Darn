@@ -707,6 +707,49 @@ mod tests {
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
     }
 
+    // The key alone decides whether a stored translation is reused, so two
+    // different (id, version, input) triples must never hash the same bytes:
+    // they would be served each other's output. Both pairs below collide if
+    // the fields lose their boundaries — by dropping the 0x00 separator that
+    // follows the id, or by reordering the fields. Nothing here names the
+    // hash, so bumping blake3 cannot break the assertions.
+    #[test]
+    fn cache_key_keeps_the_fields_apart() {
+        struct Named(&'static str, u32);
+        impl Converter for Named {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn version(&self) -> u32 {
+                self.1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                Ok(input.to_vec())
+            }
+        }
+
+        assert_eq!(
+            CacheKey::new(&Named("test.named", 3), b"input"),
+            CacheKey::new(&Named("test.named", 3), b"input"),
+            "one converter over one input must always reuse its key",
+        );
+        // Without the 0x00, both of these hash 61 62 00 00 00 00 00 78: the id
+        // runs into the version, so the prefix id "a" steals the entry of "ab".
+        assert_ne!(
+            CacheKey::new(&Named("a", 0x62), b"\x00x"),
+            CacheKey::new(&Named("ab", 0), b"x"),
+            "the separator must keep a prefix id out of the longer id's bytes",
+        );
+        // With the version hashed first, both of these start 07 00 00 00 61 62:
+        // the trailing b"b" stands in for the id "ab", so the order is
+        // load-bearing as well.
+        assert_ne!(
+            CacheKey::new(&Named("ab", 7), b""),
+            CacheKey::new(&Named("a", 7), b"b"),
+            "the field order must keep the id and the version apart",
+        );
+    }
+
     #[test]
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
