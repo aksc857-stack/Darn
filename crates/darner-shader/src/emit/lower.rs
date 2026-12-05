@@ -1728,6 +1728,10 @@ impl<'a> Lower<'a> {
             }
             console_lanes = true;
             s.wave_size = Some(32);
+            // (`split_lds` stays false in this form: it is set in the branch below, for a console
+            // wave as two host waves, and for a folded program, which `with_paired_lanes` never
+            // lowers. So the meetings of `lds_batch` and `one_half` are not reached: a console
+            // wave's LDS accesses are one host wave's, ordered by fences.)
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (a lifted program whose only LDS was the traversal's stack has none)

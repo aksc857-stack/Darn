@@ -1841,11 +1841,17 @@ fn paired_only() -> Option<&'static [String]> {
     (!list.is_empty()).then_some(list.as_slice())
 }
 
+/// Programs `DARNER_WAVE_PAIRS=1` without a `DARNER_PAIRED_ONLY` list leaves out of the paired
+/// form: `sr_tracing:CS_Tiling_Generate_Opaque` draws dark slabs in it (Whiplash-NVIDIA, where
+/// the form comes from, keeps it to a curated list for that). A list naming one still gives it
+/// the form, to look at.
+const PAIRS_REFUSED: [&str; 1] = ["CS_Tiling_Generate_Opaque"];
+
 /// Whether `c` takes the paired form when [`pairs_on`]: every program without a
-/// `DARNER_PAIRED_ONLY` list, else the ones it names.
+/// `DARNER_PAIRED_ONLY` list but those of [`PAIRS_REFUSED`], else the ones it names.
 fn pairs_for(c: &Container) -> bool {
     match paired_only() {
-        None => true,
+        None => !PAIRS_REFUSED.iter().any(|t| paired_entry_names(t, c)),
         Some(list) => list.iter().any(|t| paired_entry_names(t, c)),
     }
 }
