@@ -317,9 +317,11 @@ fn mouse_button(button: MouseButton) -> (Contour, Vec<Contour>) {
         MouseButton::Middle => detail.push(rounded_rect(550, 238, 730, 484, 85)),
         MouseButton::WheelUp | MouseButton::WheelDown => {
             detail.push(rounded_rect(566, 238, 714, 484, 65));
+            // Fill more of the lower body so the direction survives a 12 px
+            // prompt. The two triangles are vertical mirrors in the same space.
             let points = match button {
-                MouseButton::WheelUp => [(640, 680), (829, 920), (451, 920)],
-                _ => [(451, 720), (829, 720), (640, 960)],
+                MouseButton::WheelUp => [(640, 680), (920, 1056), (360, 1056)],
+                _ => [(360, 680), (920, 680), (640, 1056)],
             };
             let [start, tip, other] = points.map(|(x, y)| Point { x, y });
             detail.push(Contour {
@@ -757,8 +759,8 @@ mod tests {
     };
     use super::KeyLabel::Text;
     use super::{
-        Glyph, ICONS, KeyLabel, MouseButton, Refusal, controls, icon_number, key_caps,
-        key_caps_with_bindings, key_label, label, labels_for,
+        CELL_TWIPS, Glyph, ICONS, KeyLabel, MouseButton, Refusal, controls, icon_number, key_caps,
+        key_caps_with_bindings, key_label, label, labels_for, mouse_button,
     };
 
     #[test]
@@ -898,6 +900,44 @@ mod tests {
         }
         let details: HashSet<_> = ids.into_iter().map(|id| &bodies[&(id + 1)][2..]).collect();
         assert_eq!(details.len(), ids.len());
+    }
+
+    #[test]
+    fn wheel_directions_stay_distinct_in_a_twelve_pixel_cell() {
+        let triangle = |button| {
+            let (_, details) = mouse_button(button);
+            let Contour { start, edges } = details.last().unwrap();
+            let [Edge::Line(b), Edge::Line(c), Edge::Line(end)] = edges.as_slice() else {
+                panic!("expected a closed triangle");
+            };
+            assert_eq!(start, end);
+            [*start, *b, *c]
+        };
+        let coverage = |[a, b, c]: [Point; 3], x: i32, y: i32| {
+            // Four by four samples within one pixel, in eighths of a pixel.
+            [1, 3, 5, 7]
+                .into_iter()
+                .flat_map(|sy| [1, 3, 5, 7].map(|sx| (sx, sy)))
+                .filter(|&(sx, sy)| {
+                    let px = ((x + sx) * CELL_TWIPS).div_euclid(8 * 12);
+                    let py = ((y + sy) * CELL_TWIPS).div_euclid(8 * 12);
+                    [(a, b), (b, c), (c, a)].into_iter().all(|(p, q)| {
+                        (q.x - p.x) * (py - p.y) >= (q.y - p.y) * (px - p.x)
+                    })
+                })
+                .count()
+        };
+        let up = triangle(MouseButton::WheelUp);
+        let down = triangle(MouseButton::WheelDown);
+        for dx in [0, 2, 4, 6] {
+            for dy in [0, 2, 4, 6] {
+                let different = (0..12)
+                    .flat_map(|y| (0..12).map(move |x| (x * 8 - dx, y * 8 - dy)))
+                    .filter(|&(x, y)| coverage(up, x, y).abs_diff(coverage(down, x, y)) >= 4)
+                    .count();
+                assert!(different >= 12, "only {different} pixels differ at {dx}/8, {dy}/8");
+            }
+        }
     }
 
     #[test]
