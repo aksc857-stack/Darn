@@ -1961,7 +1961,7 @@ impl DueBuckets {
                 } else {
                     NO_CHECKED
                 };
-                due.again.push((e.index, e.write, checked_pos));
+                due.push_again(e, checked_pos);
             } else {
                 due.fresh.push((e.index, e.write));
             }
@@ -2251,7 +2251,7 @@ impl TextureQueue {
                     } else {
                         NO_CHECKED
                     };
-                    due.again.push((e.index, e.write, checked_pos));
+                    due.push_again(e, checked_pos);
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -2358,6 +2358,8 @@ struct Due {
     again: Vec<(u32, u64, u32)>,
     fresh: Vec<(u32, u64)>,
     checked: Vec<Checked>,
+    /// Oldest remap of a previously streamed-out slot still waiting for its first look.
+    returned: Option<(u32, u64)>,
 }
 
 const _: () = assert!(std::mem::size_of::<(u32, u64, u32)>() == 16);
@@ -2369,6 +2371,14 @@ impl Due {
             again: Vec::with_capacity(again),
             fresh: Vec::with_capacity(fresh),
             checked: Vec::with_capacity(checked),
+            returned: None,
+        }
+    }
+
+    fn push_again(&mut self, e: &Entry, checked_pos: u32) {
+        self.again.push((e.index, e.write, checked_pos));
+        if e.flags == FLAG_SOON && e.looks == 0 && self.returned.is_none_or(|(_, write)| e.write < write) {
+            self.returned = Some((e.index, e.write));
         }
     }
 
@@ -2397,7 +2407,7 @@ impl Due {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
+        let Due { mut again, mut fresh, checked, returned } = self;
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
@@ -2461,6 +2471,20 @@ impl Due {
                 again.truncate(need);
             }
             again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            // Keep the checked and hot slots in their places. Give one previously
+            // streamed-out texture whose pages returned the first ordinary retry:
+            // newer slots still missing their pages can otherwise fill every short pass.
+            if let Some((slot, write)) = returned && !order.contains(&(slot, write)) {
+                let mut next = (slot, write, NO_CHECKED);
+                for entry in &mut again {
+                    if entry.2 == NO_CHECKED {
+                        std::mem::swap(entry, &mut next);
+                        if next.1 == write {
+                            break;
+                        }
+                    }
+                }
+            }
             for &(index, write, checked_pos) in &again {
                 order.push((index, write));
                 known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
@@ -12306,6 +12330,75 @@ void main() {
         assert_eq!(di.fresh, vec![(1, 1)]);
         assert_eq!(df.again, vec![(4, 5, NO_CHECKED)]);
         assert_eq!(di.again, vec![(4, 5, NO_CHECKED)]);
+    }
+
+    #[test]
+    fn returned_texture_reaches_a_short_pass_among_unmapped_retries() {
+        for indexed in [false, true] {
+            for serviced in [0, 1, 2, 8] {
+                let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(257)), indexed);
+                q.changed_soon(0, 0, 1);
+                for slot in 1..=256 {
+                    q.written(slot, 0, 0, false);
+                    let write = q.entry(slot).unwrap().write;
+                    q.later(slot, write, 0, 16);
+                }
+                let mut returned_at = None;
+                let mut retries = 0;
+                for frame in 1..=120 {
+                    let mut due = Due::default();
+                    q.collect_due_and_census_with(frame, &mut due, false, |_| false);
+                    let (order, _) = due.ordered_with(4096, 0, |_| false);
+                    for &(slot, write) in order.iter().take(serviced) {
+                        if slot == 0 {
+                            returned_at = Some(frame);
+                            q.done(slot, write);
+                        } else {
+                            retries += 1;
+                            q.later(slot, write, frame, 16);
+                        }
+                    }
+                }
+                assert_eq!(returned_at, (serviced > 0).then_some(1), "indexed={indexed}, serviced={serviced}");
+                assert_eq!(retries + usize::from(returned_at.is_some()), 120 * serviced);
+            }
+        }
+    }
+
+    #[test]
+    fn returned_priority_is_limited_to_one_unchecked_retry_until_looked_at() {
+        for indexed in [false, true] {
+            let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(8)), indexed);
+            q.changed_soon(1, 0, 1);
+            q.changed_soon(2, 0, 1);
+            for slot in 3..=6 {
+                q.written(slot, 0, 0, false);
+                let write = q.entry(slot).unwrap().write;
+                if slot == 5 {
+                    q.recheck(slot, write, 1, (0x1000, 4096), 7, 1, 0);
+                } else if slot != 6 {
+                    q.later(slot, write, 0, 16);
+                }
+            }
+            let order = |q: &TextureQueue, frame, max| {
+                let mut due = Due::default();
+                q.collect_due_and_census_with(frame, &mut due, false, |_| false);
+                let (entries, known) = due.ordered_with(max, 1, |slot| slot == 3);
+                assert_eq!(entries.len(), known.len());
+                assert!(entries.iter().zip(known).all(|(&(slot, _), known)| known == q.checked(slot)));
+                entries.into_iter().map(|(slot, _)| slot).collect::<Vec<_>>()
+            };
+            assert!(order(&q, 1, 0).is_empty());
+            assert_eq!(order(&q, 1, 4), [5, 3, 1, 4]);
+            assert_eq!(order(&q, 1, 6), [5, 3, 1, 4, 2, 6]);
+            let original = q.entry(1).unwrap().write;
+            q.later(1, original, 1, 16);
+            assert_eq!(order(&q, 2, 4), [5, 3, 2, 4]);
+            let replaced = q.entry(2).unwrap().write;
+            q.changed(2, 2, 3);
+            q.done(2, replaced);
+            assert_eq!(order(&q, 3, 4), [5, 3, 4, 1]);
+        }
     }
 
     #[test]
