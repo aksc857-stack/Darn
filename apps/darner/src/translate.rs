@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use darner_shader::emit::host::{self, Host};
@@ -564,14 +564,11 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
     }
 }
 
-/// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
-/// the files before it out of all their bytes.
-pub(crate) fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
-    let (file, files, bytes_before, total_bytes) = at;
+/// `precompile`'s progress: the bytes of the files read so far out of all their bytes.
+pub(crate) fn progress_line(shaders: usize, bytes_done: u64, total_bytes: u64, secs: f64) -> String {
     format!(
-        "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
-        file * 100 / files.max(1),
-        bytes_before * 100 / total_bytes.max(1),
+        "{shaders} shaders in the cache, {} % of bytes, {secs:.0} s",
+        bytes_done * 100 / total_bytes.max(1),
     )
 }
 
@@ -587,16 +584,28 @@ struct Run {
     new: AtomicUsize,
 }
 
+/// Runs its closure when dropped: the early `return`s of a job still count it as visited.
+struct Defer<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// One title file's shaders, translated with `translate` (whether it was in the cache
 /// already, or why not); `unstored` counts the translations that were not kept. Returns
 /// whether the file came out clean: no shader of it failed or panicked, none it shares with
-/// an earlier file failed there, and every translation was stored.
+/// an earlier file failed there, and every translation was stored. `progress` gets the count
+/// of shaders done; `visited(k, of)` runs after each of the file's `of` jobs, a duplicate or a
+/// failure too, so a caller can show how far through the file's bytes it is.
 fn precompile_file(
     run: &Run,
     data: &[u8],
     translate: impl Fn(&[u8]) -> Result<bool, String> + Sync,
     unstored: impl Fn() -> u64,
     progress: impl Fn(usize) + Sync,
+    visited: impl Fn(usize, usize) + Sync,
 ) -> bool {
     let clean = AtomicBool::new(true);
     // The shaders this file saw first: if a translation was not kept, which one it was is
@@ -604,7 +613,9 @@ fn precompile_file(
     let fresh = Mutex::new(Vec::new());
     let unstored_before = unstored();
     let jobs = sources(data);
+    let in_file = AtomicUsize::new(0);
     for_sources(&jobs, run.threads, |job| {
+        let _count = Defer(|| visited(in_file.fetch_add(1, Ordering::Relaxed) + 1, jobs.len()));
         // Not a shader: not a failure either.
         let Some(bytes) = job.bytes() else { return };
         let hash = blake3::hash(&bytes);
@@ -696,11 +707,33 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
         }
     }
-    let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    let mut bytes_before = 0;
-    for (index, (path, len, stamp)) in files.iter().enumerate() {
-        let at = (index + 1, files.len(), bytes_before, total_bytes);
-        bytes_before += len;
+    // The share done is counted in jobs (the containers a file holds), not in bytes: a few big
+    // files hold nearly all the shaders and most of the bytes are in files with none, so a
+    // bytes bar sat at 25 % while nothing was made, jumped to 85 % over the files with no
+    // shaders and then crawled through the real work. Each file is scanned once first (read
+    // and `sources`, nothing translated) to count them; a file finished by an earlier run
+    // counts none. The line keeps its "% of bytes" wording, which the window reads.
+    let started_scan = std::time::Instant::now();
+    println!("{}", progress_line(0, 0, 0, 0.0));
+    let mut work: Vec<u64> = Vec::with_capacity(files.len());
+    for (path, _, stamp) in &files {
+        let finished = if let (Some(stamps), Some((size, nanos))) = (&stamps, stamp) {
+            stamps.is_done(path, *size, *nanos)
+        } else {
+            false
+        };
+        work.push(if finished { 0 } else { std::fs::read(path).map_or(0, |data| sources(&data).len() as u64) });
+    }
+    let total_work: u64 = work.iter().sum();
+    println!("{total_work} containers in {} files, counted in {:.0} s", files.len(), started_scan.elapsed().as_secs_f64());
+    // A progress line is printed each time the share of jobs done passes the next half
+    // percent, not only when the count of new shaders reaches a multiple of 1000: duplicates
+    // and shaders that do not translate never moved that count.
+    let last_step = AtomicU64::new(0);
+    let mut work_before = 0u64;
+    for ((path, _, stamp), weight) in files.iter().zip(&work) {
+        let file_start = work_before;
+        work_before += weight;
         // A finished file prints nothing and is not read.
         if let (Some(stamps), Some((size, nanos))) = (&stamps, stamp)
             && stamps.is_done(path, *size, *nanos)
@@ -708,9 +741,6 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             skipped += 1;
             continue;
         }
-        // Before the read: the first files hold no shaders, so the count of shaders alone
-        // printed nothing for the first 15 to 20 s and the preload window looked stuck.
-        println!("{}", progress_line(run.done.load(Ordering::Relaxed), at, started.elapsed().as_secs_f64()));
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
@@ -719,9 +749,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             &data,
             d3d12x::precompile,
             d3d12x::shader_cache_unstored,
-            |n| {
-                if n.is_multiple_of(1000) {
-                    println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+            |_| {},
+            |k, of| {
+                let so_far = file_start + *weight * k as u64 / (of as u64).max(1);
+                let step = so_far * 200 / total_work.max(1);
+                if step > last_step.fetch_max(step, Ordering::Relaxed) {
+                    println!("{}", progress_line(run.done.load(Ordering::Relaxed), so_far, total_work, started.elapsed().as_secs_f64()));
                 }
             },
         );
@@ -1333,6 +1366,7 @@ mod tests {
             },
             || unstored.load(std::sync::atomic::Ordering::Relaxed),
             |_| (),
+            |_, _| (),
         )
     }
 
@@ -1376,12 +1410,12 @@ mod tests {
     #[test]
     fn progress_line_prints_against_the_totals() {
         assert_eq!(
-            super::progress_line(25000, (812, 2410, 41, 100), 173.2),
-            "25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s"
+            super::progress_line(25000, 41, 100, 173.2),
+            "25000 shaders in the cache, 41 % of bytes, 173 s"
         );
         assert_eq!(
-            super::progress_line(1000, (1, 1, 0, 0), 0.0),
-            "1000 shaders in the cache, file 1 of 1 (100 %, 0 % of bytes), 0 s"
+            super::progress_line(1000, 0, 0, 0.0),
+            "1000 shaders in the cache, 0 % of bytes, 0 s"
         );
     }
 

@@ -828,6 +828,7 @@
     "preload.progress.count": "{0}／{1} {2}（{3}%）",
     "preload.progress.counting": "正在统计数量",
     "preload.progress.files": "个文件",
+    "preload.progress.shader_count": "缓存中有 {0} 个着色器（{1}%）",
     "preload.progress.minute_left": "预计剩余约 1 分钟",
     "preload.progress.minutes_left": "预计剩余约 {0} 分钟",
     "preload.progress.pipelines": "条管线",

@@ -843,6 +843,7 @@
     "preload.progress.count": "{0} of {1} {2}  ({3} %)",
     "preload.progress.counting": "Counting",
     "preload.progress.files": "files",
+    "preload.progress.shader_count": "{0} shaders in cache ({1}%)",
     "preload.progress.minute_left": "about a minute left",
     "preload.progress.minutes_left": "about {0} min left",
     "preload.progress.pipelines": "pipelines",
