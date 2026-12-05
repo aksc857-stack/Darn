@@ -4259,3 +4259,225 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+/// RDNA2 flushes subnormals (`|x| < 2^-126`) to zero in legacy float products,
+/// whereas DXIL hosts such as NVIDIA keep FP32 denormals unless guarded. Checks
+/// both operand orders, signed subnormals, `±0`, `±Inf`, `qNaN`/`sNaN`, and
+/// `±f32::MIN_POSITIVE` across the default path and `rdna::LEGACY` (including
+/// the constant shortcut and `DARNER_LEGACY_MIN`).
+#[test]
+fn legacy_mul_flushes_subnormal_factors_to_positive_zero() {
+    use crate::emit::census::{self, KINDS};
+    use crate::emit::cost::{self, Rewrite};
+
+    const V_MUL_LEGACY_F32: u16 = 0x107;
+    const V_MUL_F32: u16 = 0x108;
+    const V_MAD_LEGACY_F32: u16 = 0x140;
+    const V_ADD_F32: u16 = 0x103;
+    const LITERAL: u16 = 255;
+
+    let count_kind = |c: &census::Census, kind: &str| {
+        c.counts[KINDS.iter().position(|k| *k == kind).expect("a kind")]
+    };
+    let build_mode = |rdna_bits: u32, rewrites: u32, body: &[u32]| {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        cost::with(rewrites, || {
+            census::counting(|| {
+                let was = lower::TEST_RDNA.replace(Some(rdna_bits));
+                let shader = build_valu_cs(body);
+                lower::TEST_RDNA.set(was);
+                let c = census::take(&shader.dxil).expect("the module was counted");
+                let selects = count_kind(&c, "select");
+                let math_calls = count_kind(&c, "math_call");
+                (shader, selects, math_calls)
+            })
+        })
+    };
+    let (_, base_selects, _) =
+        build_mode(0, 0, &vop3(V_MUL_F32, 0, vgpr(1), vgpr(2), 0));
+
+    // 1. Constant-shortcut boundary under `rdna::LEGACY`: normal constants
+    // (`|k| >= 2^-126`) omit the guard (`select == base_selects`), whereas
+    // subnormal constants (`0 < |k| < 2^-126`) keep it (`base_selects + 1`).
+    for normal_bits in [0x0080_0000u32, 0x8080_0000, 1.5f32.to_bits()] {
+        for (a, b) in [(vgpr(1), LITERAL), (LITERAL, vgpr(1))] {
+            let mut body = vop3(V_MUL_LEGACY_F32, 0, a, b, 0).to_vec();
+            body.push(normal_bits);
+            let (_, selects, _) = build_mode(super::rdna::LEGACY, 0, &body);
+            assert_eq!(
+                selects, base_selects,
+                "normal constant {normal_bits:#010x} ({a}, {b}) should skip select under rdna::LEGACY"
+            );
+        }
+    }
+    for sub_bits in [0x0000_0001u32, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF] {
+        for (a, b) in [(vgpr(1), LITERAL), (LITERAL, vgpr(1))] {
+            let mut body = vop3(V_MUL_LEGACY_F32, 0, a, b, 0).to_vec();
+            body.push(sub_bits);
+            let (_, selects, _) = build_mode(super::rdna::LEGACY, 0, &body);
+            assert_eq!(
+                selects,
+                base_selects + 1,
+                "subnormal constant {sub_bits:#010x} ({a}, {b}) must keep select under rdna::LEGACY"
+            );
+        }
+    }
+
+    // 2. One-finite-factor path (`v5 = saturate(v1 + 0)`, `v0 = mul_legacy(v5, v2)`):
+    // `LegacyMin` off emits 1 `FAbs` (`|v5| < 2^-126`); `LegacyMin` on emits
+    // Mesa's `min(|v5|, |v2|) == 0` form (2 `FAbs` + 1 `FMin`, +2 math calls).
+    let mut sat_mul = vop3_mod(V_ADD_F32, 5, vgpr(1), 128, 0, 0, 0, 0, true).to_vec();
+    sat_mul.extend(vop3(V_MUL_LEGACY_F32, 0, vgpr(5), vgpr(2), 0));
+    let (sat_off_sh, sat_off_sel, sat_off_calls) = build_mode(super::rdna::LEGACY, 0, &sat_mul);
+    let (_, sat_min_sel, sat_min_calls) =
+        build_mode(super::rdna::LEGACY, Rewrite::LegacyMin as u32, &sat_mul);
+    assert_eq!(
+        (sat_off_sel, sat_min_sel),
+        (base_selects + 1, base_selects + 1)
+    );
+    assert_eq!(sat_min_calls, sat_off_calls + 2);
+
+    // 3. Build dynamic `mul_legacy` (both orders), literal subnormal `mul_legacy`,
+    // `mac_legacy`, and `mad_legacy` for both `TEST_RDNA = 0` and `rdna::LEGACY`.
+    let mul_ab = vop3(V_MUL_LEGACY_F32, 0, vgpr(1), vgpr(2), 0).to_vec();
+    let mul_ba = vop3(V_MUL_LEGACY_F32, 0, vgpr(2), vgpr(1), 0).to_vec();
+    let mut mul_sub_lit = vop3(V_MUL_LEGACY_F32, 0, vgpr(1), LITERAL, 0).to_vec();
+    mul_sub_lit.push(0x007F_FFFF);
+    let mac_body = vec![
+        vop1(0x001, 0, vgpr(3)),
+        (0x06u32 << 25) | (2 << 9) | (256 + 1), // v_mac_legacy_f32 v0, v1, v2
+    ];
+    let mad_body = vop3(V_MAD_LEGACY_F32, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec();
+
+    let (mul_def, sel_def, _) = build_mode(0, 0, &mul_ab);
+    let (mul_rev_def, _, _) = build_mode(0, 0, &mul_ba);
+    let (mul_sub_def, _, _) = build_mode(0, 0, &mul_sub_lit);
+    let (mac_def, _, _) = build_mode(0, 0, &mac_body);
+    let (mad_def, _, _) = build_mode(0, 0, &mad_body);
+    let (mul_rdna, sel_rdna, _) = build_mode(super::rdna::LEGACY, 0, &mul_ab);
+    let (mul_rev_rdna, _, _) = build_mode(super::rdna::LEGACY, 0, &mul_ba);
+    let (mul_sub_rdna, _, _) = build_mode(super::rdna::LEGACY, 0, &mul_sub_lit);
+    let (mac_rdna, _, _) = build_mode(super::rdna::LEGACY, 0, &mac_body);
+    let (mad_rdna, _, _) = build_mode(super::rdna::LEGACY, 0, &mad_body);
+    assert_eq!((sel_def, sel_rdna), (base_selects + 1, base_selects + 1));
+
+    // 4. Execute on hardware and WARP whenever SM 6.6 devices are available.
+    let warp_ok = {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        Host::new(true).is_ok()
+    };
+    let devices: &[(&str, bool)] = if warp_ok {
+        &[("hardware", false), ("warp", true)]
+    } else {
+        &[("hardware", false)]
+    };
+
+    let min_sub = f32::from_bits(0x0000_0001);
+    let max_sub = f32::from_bits(0x007F_FFFF);
+    let min_norm = f32::from_bits(0x0080_0000);
+    let qnan = f32::from_bits(0x7FC0_0000);
+    let snan = f32::from_bits(0x7F80_0001);
+
+    // (a, b, c, expected_mul_bits_or_nan)
+    let cases: &[(f32, f32, f32, Option<u32>)] = &[
+        (0.0, f32::INFINITY, 2.0, Some(0)),
+        (-0.0, f32::NEG_INFINITY, -1.5, Some(0)),
+        (0.0, qnan, 3.0, Some(0)),
+        (-0.0, snan, 3.0, Some(0)),
+        (min_sub, f32::INFINITY, 2.0, Some(0)),
+        (-min_sub, f32::NEG_INFINITY, 2.0, Some(0)),
+        (max_sub, qnan, -1.0, Some(0)),
+        (-max_sub, snan, 1.5, Some(0)),
+        (min_sub, 4.0, 1.0, Some(0)),
+        (-max_sub, -3.5, 0.5, Some(0)),
+        (min_norm, 2.0, 1.0, Some((min_norm * 2.0).to_bits())),
+        (-min_norm, 2.0, 1.0, Some((-min_norm * 2.0).to_bits())),
+        (min_norm, f32::INFINITY, 1.0, Some(f32::INFINITY.to_bits())),
+        (-min_norm, f32::INFINITY, 1.0, Some(f32::NEG_INFINITY.to_bits())),
+        (min_norm, qnan, 1.0, None),
+        (2.0, -3.5, 1.25, Some((-7.0f32).to_bits())),
+    ];
+    let inputs: Vec<[u32; 4]> = cases
+        .iter()
+        .map(|&(a, b, c, _)| [a.to_bits(), b.to_bits(), c.to_bits(), 0])
+        .collect();
+
+    for (mode, mul_s, rev_s, sub_s, mac_s, mad_s) in [
+        ("default", &mul_def, &mul_rev_def, &mul_sub_def, &mac_def, &mad_def),
+        ("rdna_legacy", &mul_rdna, &mul_rev_rdna, &mul_sub_rdna, &mac_rdna, &mad_rdna),
+    ] {
+        for (order, sh) in [("ab", mul_s), ("ba", rev_s)] {
+            run_cases_on(sh, &inputs, devices, |backend, i, _, got| {
+                let (a, b, _, want) = cases[i];
+                match want {
+                    Some(bits) => assert_eq!(
+                        got, bits,
+                        "{backend}/{mode}/{order}: legacy_mul({:#010x}, {:#010x}) = {got:#010x}, want {bits:#010x}",
+                        a.to_bits(),
+                        b.to_bits(),
+                    ),
+                    None => assert!(
+                        f32::from_bits(got).is_nan(),
+                        "{backend}/{mode}/{order}: expected NaN, got {got:#010x}",
+                    ),
+                }
+            });
+        }
+        run_cases_on(sub_s, &inputs, devices, |backend, i, _, got| {
+            let (a, _, _, _) = cases[i];
+            assert_eq!(
+                got, 0,
+                "{backend}/{mode}/sub_lit: legacy_mul({:#010x}, max_sub) = {got:#010x}, want +0.0",
+                a.to_bits(),
+            );
+        });
+        for (op_name, sh) in [("mac_legacy", mac_s), ("mad_legacy", mad_s)] {
+            run_cases_on(sh, &inputs, devices, |backend, i, _, got| {
+                let (a, b, c, want_mul) = cases[i];
+                match want_mul {
+                    Some(mul_bits) => {
+                        let want = (f32::from_bits(mul_bits) + c).to_bits();
+                        assert_eq!(
+                            got, want,
+                            "{backend}/{mode}/{op_name}({:#010x}, {:#010x}, {c}) = {got:#010x}, want {want:#010x}",
+                            a.to_bits(),
+                            b.to_bits(),
+                        );
+                    }
+                    None => assert!(
+                        f32::from_bits(got).is_nan(),
+                        "{backend}/{mode}/{op_name}: expected NaN, got {got:#010x}",
+                    ),
+                }
+            });
+        }
+    }
+
+    // Saturated finite factor `[0, 1]` * `b` on `rdna::LEGACY` (checks `ZeroTest::A`
+    // with `a` clamped into `[0, 1]`, including `min_sub` and `max_sub` in `[0, 1]`).
+    let sat_inputs: Vec<[u32; 4]> = [
+        (min_sub, f32::INFINITY, Some(0u32)),
+        (max_sub, qnan, Some(0)),
+        (0.0, f32::NEG_INFINITY, Some(0)),
+        (min_norm, f32::INFINITY, Some(f32::INFINITY.to_bits())),
+        (0.5, -3.0, Some((-1.5f32).to_bits())),
+    ]
+    .into_iter()
+    .map(|(a, b, w)| ([a.to_bits(), b.to_bits(), 0, 0], w))
+    .map(|(inp, _)| inp)
+    .collect();
+    let sat_wants = [
+        Some(0u32),
+        Some(0),
+        Some(0),
+        Some(f32::INFINITY.to_bits()),
+        Some((-1.5f32).to_bits()),
+    ];
+    run_cases_on(&sat_off_sh, &sat_inputs, devices, |backend, i, inp, got| {
+        assert_eq!(
+            Some(got),
+            sat_wants[i],
+            "{backend}/sat_rdna_legacy case {i} ({inp:#010x?})"
+        );
+    });
+}

@@ -4781,18 +4781,28 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0/subnormal × anything = +0`, as on RDNA2 (whose default shader FP32
+    /// mode flushes subnormals to zero before the legacy zero check, whereas
+    /// DXIL hosts such as NVIDIA preserve FP32 subnormals unless guarded).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        const SMALLEST_NORMAL_F32_BITS: u32 = 0x0080_0000;
+        let smallest_f = f32::from_bits(SMALLEST_NORMAL_F32_BITS);
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
+            // A product is not 0 only where one factor is 0 (or an un-flushed
+            // subnormal on a host that keeps denormals) and the other an
             // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
+            // finite ones, and only where the finite one of two is below the
+            // smallest normal float.
             let k = legacy_finite();
             let (fa, fb) = (self.s.m.assumed_finite(a, k, 8), self.s.m.assumed_finite(b, k, 8));
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            let not_zero = |l: &Self, x: V| {
+                l.s.m
+                    .float_k(x)
+                    .is_some_and(|k| k.abs() >= smallest_f && k.is_finite())
+            };
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
@@ -4801,17 +4811,26 @@ impl<'a> Lower<'a> {
             // Mesa's NIR folds only `min(|a|, |b|) == 0 ? 0 : a * b` into one
             // `v_mul_dx9_zero_f32`; the test of the finite factor stayed a compare and
             // a select after the multiply. The zero is +0 either way
-            // (`emit::cost::tests::legacy_min_form_is_the_legacy_product`). Off: the
-            // test of the finite factor alone, or the min form where neither is known.
-            let asked = match super::cost::legacy_zero_test(fa, fb, super::cost::on(super::cost::Rewrite::LegacyMin)) {
-                super::cost::ZeroTest::A => a,
-                super::cost::ZeroTest::B => b,
+            // (`emit::cost::tests::legacy_min_form_is_the_legacy_product`). Off: test
+            // `< 2^-126` on the finite factor's magnitude alone, or on `min(|a|, |b|)`
+            // where neither is known, catching subnormals on hosts that preserve them.
+            let min_on = super::cost::on(super::cost::Rewrite::LegacyMin);
+            let asked = match super::cost::legacy_zero_test(fa, fb, min_on) {
+                super::cost::ZeroTest::A if min_on => a,
+                super::cost::ZeroTest::B if min_on => b,
+                super::cost::ZeroTest::A => self.unary(6, a),
+                super::cost::ZeroTest::B => self.unary(6, b),
                 super::cost::ZeroTest::Min => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
                 }
             };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            let z = if min_on {
+                self.s.m.cmp(c, pred::OEQ, asked, zero)
+            } else {
+                let smallest = self.s.m.f32(SMALLEST_NORMAL_F32_BITS);
+                self.s.m.cmp(c, pred::OLT, asked, smallest)
+            };
             return self.s.m.select(c, z, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -4822,8 +4841,11 @@ impl<'a> Lower<'a> {
             super::cost::LegacyForm::PlusZero => return self.s.m.bin(c, Bin::Add, m, zero),
             super::cost::LegacyForm::Tested => {}
         }
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let smallest = self.s.m.f32(SMALLEST_NORMAL_F32_BITS);
+        let aa = self.unary(6, a);
+        let bb = self.unary(6, b);
+        let az = self.s.m.cmp(c, pred::OLT, aa, smallest);
+        let bz = self.s.m.cmp(c, pred::OLT, bb, smallest);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
     }
