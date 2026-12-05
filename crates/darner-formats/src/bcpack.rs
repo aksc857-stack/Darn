@@ -3214,7 +3214,7 @@ mod tests {
         assert!(decode(4, &src, &mut dst[..12], &t).is_err());
         assert!(decode(4, &src, &mut [], &t).is_err());
         assert!(decode(4, &src, &mut vec![0u8; 65 * 8], &t).is_err());
-        // Unsupported formats, bad tables.
+        // A stream in another format's lane layout, and bad tables.
         assert!(decode(2, &src, &mut dst, &t).is_err());
         assert!(Tables::parse(&[0; 16]).is_err());
         let mut no_tiling = tables();
@@ -3236,7 +3236,7 @@ mod tests {
                     seed as u8
                 })
                 .collect();
-            for bc in [1, 3, 4, 5, 6, 7] {
+            for bc in [1, 2, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 40)];
                 let _ = decode(bc, &src, &mut dst, &t);
             }
@@ -3402,10 +3402,11 @@ mod tests {
             .collect()
     }
 
-    /// Pseudo-random valid records for any BC format (1, 3, 4, 5, 6, 7) and any `Tables`.
+    /// Pseudo-random valid records for any BC format (1 through 7) and any `Tables`.
     fn valid_records_for(bc: u8, t: &Tables, blocks: usize, seed_init: u64) -> Vec<Vec<u8>> {
         let (widths, per): (&[u8], usize) = match bc {
             1 => (&BC1_WIDTHS, 1),
+            2 => (&BC2_WIDTHS, 2),
             3 => (&BC3_WIDTHS, 2),
             4 => (&BC4_WIDTHS, 1),
             5 => (&BC5_WIDTHS, 2),
@@ -3476,11 +3477,42 @@ mod tests {
                 }};
             }
             check_layout!(BC1_WIDTHS, 12, 1, 12);
+            check_layout!(BC2_WIDTHS, 15, 2, 30);
             check_layout!(BC3_WIDTHS, 12, 2, 24);
             check_layout!(BC4_WIDTHS, 12, 1, 12);
             check_layout!(BC5_WIDTHS, 12, 2, 24);
             check_layout!(BC6_WIDTHS, 16, 2, 32);
             check_layout!(BC7_WIDTHS, 16, 2, 32);
+        }
+    }
+
+    /// BC2 is the only format with fifteen lanes, and until now the only one no
+    /// test decoded from a stream this repository builds itself: the sweeps
+    /// either skip it or drive `lanes_strip` directly, and its only coverage is
+    /// the imported goldens. The bytes of a multi-fragment request over the
+    /// synthetic tables are pinned here (no reference data), so a change to its
+    /// header parsing, drain/reset or terminal-state rejection is caught.
+    #[test]
+    fn bc2_sweep_bytes_are_pinned() {
+        let raw = tables();
+        let t = Tables::parse(&raw).unwrap();
+        let rt = ref_oracle::RefTables::parse(&raw).unwrap();
+        let blocks = 300;
+        let records = valid_records_for(2, &t, blocks, 0x6a09_e667_f3bc_c909);
+        let src = stream_multi_fragment(&rt, &BC2_WIDTHS, 2, &records, 100);
+        let mut got = vec![0u8; blocks * 16];
+        decode(2, &src, &mut got, &t).unwrap();
+        assert_eq!(
+            (got.len(), goldens::fnv(&got)),
+            (4800, 0x0671_2a7b_157b_5473),
+            "BC2 {blocks} synthetic blocks"
+        );
+        for cut in [0, 1, src.len() / 2] {
+            let mut short = vec![0u8; blocks * 16];
+            assert!(
+                decode(2, &src[..cut], &mut short, &t).is_err(),
+                "BC2 truncated at {cut}"
+            );
         }
     }
 

@@ -16,7 +16,8 @@ fn hex(text: &str) -> Vec<u8> {
     }).collect()
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
+/// FNV-1a over a decode's output bytes, as the sweep tests pin them.
+pub(super) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })
