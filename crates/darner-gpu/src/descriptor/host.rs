@@ -1773,9 +1773,9 @@ fn entry_census_kind(e: &Entry) -> Option<usize> {
 /// the write they were held as, their hold's frame not reached, and not
 /// taken early by the pass for a shader having sampled them lately (those
 /// are due in that pass; the census without the pass, at `max` 0, wakes
-/// none and so counts them here). (The held set itself is emptied only when
-/// the card has room again, so it also names slots written again, gone, or
-/// past their hold's frame and due.)
+/// none and so counts them here). A hold is kept with its write until the
+/// slot changes, leaves the queue, or the card has room again. The set can
+/// still include a live write whose hold's frame has passed.
 /// The last three are counted only for the record (`bench` true): the
 /// census runs under the queue's lock, which every descriptor copy of the
 /// title's recording threads takes, and stay 0 otherwise.
@@ -2098,6 +2098,13 @@ impl TextureQueue {
         }
     }
 
+    /// Drops the hold for a write that left the queue.
+    fn remove_hold(&mut self, index: u32) {
+        if self.held.remove(&index).is_some() && self.held.is_empty() {
+            self.marks.set_held(false);
+        }
+    }
+
     /// Slot `index` holds fresh `entry` (`flags == 0`) now.
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
@@ -2111,9 +2118,7 @@ impl TextureQueue {
             if old_flags & FLAG_MAPPED != 0 {
                 self.mapped.remove(&index);
             }
-            return;
-        }
-        if let Some(&pos) = self.by_slot.get(&index) {
+        } else if let Some(&pos) = self.by_slot.get(&index) {
             let slot = &mut self.entries[pos as usize];
             let old_flags = slot.flags;
             *slot = entry;
@@ -2128,6 +2133,7 @@ impl TextureQueue {
             self.entries.push(entry);
             self.by_slot.insert(index, pos);
         }
+        self.remove_hold(index);
     }
 
     /// Slot `index` leaves the queue; whether it was there.
@@ -2155,6 +2161,7 @@ impl TextureQueue {
             self.mapped.remove(&index);
         }
         self.marks.set(index, 0);
+        self.remove_hold(index);
         true
     }
 
@@ -11800,6 +11807,49 @@ void main() {
     /// The queue's marks say which slots it holds, by the write of each
     /// entry: set by writes and memory made due, kept by looks, uploads in
     /// part and makes of a slot it holds, cleared when the slot leaves.
+    #[test]
+    fn removing_held_texture_writes_retires_their_marks() {
+        for indexed in [false, true] {
+            let marks = std::sync::Arc::new(QueueMarks::new(8));
+            let mut queue = TextureQueue::with_marks_and_index(marks.clone(), indexed);
+            let first = queue.written_returning(1, 1, 1, false).unwrap();
+            let last = queue.written_returning(2, 1, 1, false).unwrap();
+            queue.hold(1, first, 30);
+            queue.hold(2, last, 30);
+
+            assert!(queue.done_if(1, first));
+            assert_eq!(queue.held.get(&1), None, "indexed={indexed}");
+            assert_eq!(queue.held.get(&2), Some(&last), "indexed={indexed}");
+            assert!(marks.has_held());
+
+            queue.remove(2);
+            assert!(queue.held.is_empty(), "indexed={indexed}");
+            assert!(!marks.has_held(), "indexed={indexed}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_held_texture_write_retires_the_previous_mark() {
+        for indexed in [false, true] {
+            let marks = std::sync::Arc::new(QueueMarks::new(8));
+            let mut queue = TextureQueue::with_marks_and_index(marks.clone(), indexed);
+            let old = queue.written_returning(1, 1, 1, false).unwrap();
+            queue.hold(1, old, 30);
+            assert_eq!(queue.written_returning(1, 2, 2, true), None);
+            assert_eq!(queue.held.get(&1), Some(&old));
+
+            let current = queue.written_returning(1, 3, 3, false).unwrap();
+            assert!(queue.held.is_empty(), "indexed={indexed}");
+            assert!(!marks.has_held(), "indexed={indexed}");
+            assert_eq!(queue.entry(1).unwrap().due, 3);
+
+            queue.hold(1, current, 31);
+            assert!(!queue.done_if(1, old));
+            assert_eq!(queue.held.get(&1), Some(&current));
+            assert!(marks.has_held());
+        }
+    }
+
     #[test]
     fn the_texture_queue_marks_what_it_holds() {
         let marks = std::sync::Arc::new(QueueMarks::new(32));
