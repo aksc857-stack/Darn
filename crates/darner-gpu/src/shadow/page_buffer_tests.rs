@@ -17,8 +17,21 @@ const BYTES: usize = TILES * TILE;
 /// title's list is (the sends ahead of it, the compare and the landing
 /// behind it) and waited for.
 fn submit(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Resource, record: impl FnOnce(&crate::host::HostList), step: &str) -> Vec<u8> {
+    submit_of(host, shadow, readback, BYTES, record, step)
+}
+
+/// [`submit`], with the first `bytes` of the copy refreshed alone: the title wrote nothing
+/// further on, so nothing there is looked at.
+fn submit_of(
+    host: &crate::host::Host,
+    shadow: &Arc<Shadow>,
+    readback: &ID3D12Resource,
+    bytes: usize,
+    record: impl FnOnce(&crate::host::HostList),
+    step: &str,
+) -> Vec<u8> {
     let commands = host.new_list().expect("command list");
-    shadow.refresh(&commands, shadow.start, BYTES as u64);
+    shadow.refresh(&commands, shadow.start, bytes as u64);
     record(&commands);
     // SAFETY: an open list; live buffers; states put back; everything is held until the list has run.
     unsafe {
@@ -445,10 +458,12 @@ fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
 /// names: of a window written straight into its tiles, the tiles wholly under
 /// memory the title freed that long ago give their memory back at the next send, with nothing
 /// written (they read zeros; the pool has their tiles again once the submissions have run). A
-/// tile written anything but zeros since its memory was freed stays, a tile freed in part stays,
-/// nothing leaves before its time, and a tile that left gets memory again, whole from title
-/// memory, when a refresh finds bytes there. Run with `DARNER_PAGE_BUFFERS=3` and
-/// `DARNER_PAGE_DEAD_S=1` (else skipped).
+/// tile whose title memory still holds a byte when its time has come stays, card and title
+/// alike (the notice comes before the title's call, which may fail or only change a protection),
+/// and leaves once that memory is gone for good. A tile written anything but zeros since its
+/// memory was freed stays, a tile freed in part stays, nothing leaves before its time, and a
+/// tile that left gets memory again, whole from title memory, when a refresh finds bytes there.
+/// Run with `DARNER_PAGE_BUFFERS=3` and `DARNER_PAGE_DEAD_S=1` (else skipped).
 #[test]
 #[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=3 and DARNER_PAGE_DEAD_S=1: run it by name with --ignored --nocapture"]
 fn tiles_under_freed_title_memory_give_their_memory_back_in_mode_three() {
@@ -514,44 +529,53 @@ fn tiles_under_freed_title_memory_give_their_memory_back_in_mode_three() {
         card[tile * TILE + 777] == 0xee
     };
     let wait = || std::thread::sleep(std::time::Duration::from_millis(u64::from(after) * 100 + 250));
+    // A submission that refreshes tiles 0 to 5 alone.
+    let low = |step: &str| submit_of(host, &shadow, &readback, 6 * TILE, |_| {}, step);
     let sent = stat(25);
 
-    // 1. Tiles 1, 2, 3 and 5 hold bytes.
-    for tile in [1usize, 2, 3, 5] {
+    // 1. Tiles 1, 2, 3, 5, 6 and 7 hold bytes (tile 7 in its last bytes alone).
+    for tile in [1usize, 2, 3, 5, 6] {
         title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, 1, 2, 3, 4, 5, 6, 7]);
     }
-    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1, 2, 3 and 5");
-    equal(&card, "tiles 1, 2, 3 and 5");
-    assert_eq!(given(), 4);
+    title(8 * TILE - 2, 2).copy_from_slice(&[7, 7]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1, 2, 3, 5, 6 and 7");
+    equal(&card, "tiles 1, 2, 3, 5, 6 and 7");
+    assert_eq!(given(), 6);
     let leaving = stat(18);
     let (cpu1, cpu2) = (paged.cpu_of(1), paged.cpu_of(2));
     assert!(reads(cpu1, 1, "tile 1 with memory"), "shaders read tile 1 where the CPU writes it");
 
     // 2. The title frees the memory of tiles 1 to 3 and of half of tile 5; what is there next
-    // shows zeros in tiles 1 and 2 (fresh pages), and tile 3 is written again. Nothing leaves
-    // before its time.
+    // shows zeros in tiles 1 and 2 (fresh pages), and tile 3 is written again. Tiles 6 and 7
+    // are told as well, and their bytes stay (a protection changed, a free that failed); from
+    // here on the title writes nothing there, so no refresh reaches them. Nothing leaves before
+    // its time.
     crate::inplace::title_memory_freeing(base + TILE, 3 * TILE);
     crate::inplace::title_memory_freeing(base + 5 * TILE, TILE / 2);
+    crate::inplace::title_memory_freeing(base + 6 * TILE, 2 * TILE);
     title(TILE, 2 * TILE).fill(0);
     title(3 * TILE + 9000, 4).copy_from_slice(&[7, 7, 7, 7]);
-    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1 to 3 freed, 3 written again");
+    let card = low("tiles 1 to 3 freed, 3 written again");
     equal(&card, "tiles 1 to 3 freed, 3 written again");
-    assert_eq!(given(), 4, "nothing leaves before its time");
+    assert_eq!(given(), 6, "nothing leaves before its time");
     super::paged_dead_sweep(30);
-    let card = submit(host, &shadow, &readback, |_| {}, "a look before the time");
+    let card = low("a look before the time");
     equal(&card, "a look before the time");
-    assert_eq!(given(), 4, "nothing leaves before its time, looked at or not");
+    assert_eq!(given(), 6, "nothing leaves before its time, looked at or not");
     assert!(reads(cpu1, 1, "tile 1 before the time"), "tile 1 still maps its memory");
 
     // 3. After the time, with nothing written: the look puts the window on the next send's list,
-    // and tiles 1 and 2 give their memory back (3 was written again; 5 was freed in part).
+    // and tiles 1 and 2 give their memory back (3 was written again; 5 was freed in part; the
+    // title memory of 6 and 7 still holds bytes).
     wait();
     let unmapped = stat(6);
     super::paged_dead_sweep(60);
-    let card = submit(host, &shadow, &readback, |_| {}, "after the time");
-    assert_eq!(given(), 2, "tiles 1 and 2 left");
+    let card = low("after the time");
     equal(&card, "after the time");
-    assert_eq!(paged.placed(), (0, 2), "in the PC's memory");
+    assert_eq!(given(), 4, "tiles 1 and 2 left; 6 and 7, whose title memory holds bytes, stay");
+    assert_eq!(paged.placed(), (0, 4), "in the PC's memory");
+    assert!(reads(paged.cpu_of(6), 6, "tile 6 after the time"), "tile 6 still maps its memory");
+    assert!(reads(paged.cpu_of(7), 7, "tile 7 after the time"), "tile 7 still maps its memory");
     assert!(stat(6) > unmapped, "their mapping went on the queue");
     assert_eq!((paged.cpu_of(1), paged.cpu_of(2)), (0, 0), "no memory");
     assert_ne!((paged.cpu_of(3), paged.cpu_of(5)), (0, 0), "tiles 3 and 5 stay");
@@ -562,9 +586,9 @@ fn tiles_under_freed_title_memory_give_their_memory_back_in_mode_three() {
     // it waits for.
     wait();
     super::paged_dead_sweep(90);
-    let card = submit(host, &shadow, &readback, |_| {}, "a later look");
+    let card = low("a later look");
     equal(&card, "a later look");
-    assert_eq!(given(), 2);
+    assert_eq!(given(), 4);
     // (Things let go wait some submissions more: `crate::host` `bury_lag`.)
     for _ in 0..200 {
         if stat(18) == leaving {
@@ -578,11 +602,26 @@ fn tiles_under_freed_title_memory_give_their_memory_back_in_mode_three() {
     // shaders read it there. Tile 2 stays without.
     title(TILE + 30000, 4).copy_from_slice(&[4, 3, 2, 1]);
     title(2 * TILE - 4, 4).copy_from_slice(&[9, 8, 7, 6]);
-    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 written again");
+    let card = low("tile 1 written again");
     equal(&card, "tile 1 written again");
-    assert_eq!(given(), 3);
+    assert_eq!(given(), 5);
     assert_eq!(paged.cpu_of(2), 0);
     assert!(reads(paged.cpu_of(1), 1, "tile 1 with memory again"), "shaders read tile 1 where the CPU writes it now");
+
+    // 5b. Tile 6's title memory goes for good (told again, zeros there): now it leaves. Tile 7,
+    // told again with its last bytes still there, stays. (Until its time tile 6 keeps the bytes
+    // it had: no refresh reaches it.)
+    crate::inplace::title_memory_freeing(base + 6 * TILE, 2 * TILE);
+    title(6 * TILE, TILE).fill(0);
+    low("tile 6 freed for good");
+    assert_eq!(given(), 5, "nothing leaves before its time");
+    wait();
+    super::paged_dead_sweep(90);
+    let card = low("tile 6 freed for good, after the time");
+    equal(&card, "tile 6 freed for good, after the time");
+    assert_eq!(given(), 4, "tile 6 left, tile 7 stays");
+    assert_eq!(paged.cpu_of(6), 0);
+    assert_ne!(paged.cpu_of(7), 0);
 
     // 6. The whole window freed and showing zeros: every tile leaves. Then every tile is
     // written: all of them have memory again.

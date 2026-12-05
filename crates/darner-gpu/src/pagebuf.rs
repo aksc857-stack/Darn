@@ -165,6 +165,15 @@ static DEAD_AGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the start: tiles counted in [`DEAD`] that gave their memory back (`DARNER_PAGE_DEAD_S`).
 #[cfg(feature = "diagnostics")]
 static DEAD_BACK: AtomicU64 = AtomicU64::new(0);
+/// Since the start: tiles whose title memory was read before they could leave
+/// ([`Paged::dead_confirm`]), those that stayed because it still held bytes, and the
+/// microseconds the reads took.
+#[cfg(feature = "diagnostics")]
+static DEAD_LOOKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Tiles whose title memory one look reads at most ([`Paged::dead_confirm`]): 16 MiB, so that
+/// many tiles noted at once do not hold a frame; the others wait for the next looks.
+pub(crate) const DEAD_LOOKS: u32 = 256;
 
 /// The time in tenths of a second, for `State::dead_at`.
 fn tenths() -> u32 {
@@ -174,8 +183,9 @@ fn tenths() -> u32 {
 /// `DARNER_PAGE_DEAD_S=<seconds>` (off; under test), mode 3: a tile of a window written straight
 /// in that lies wholly under title memory the title freed (or mapped other pages at) that long
 /// ago, and that was not written anything but zeros since, gives its memory back
-/// ([`Paged::take_dead`]). It reads zeros, as a tile that never held anything, until a refresh
-/// finds bytes there again. In tenths of a second.
+/// ([`Paged::take_dead`]) once its title memory has been read and holds nothing but zeros
+/// ([`Paged::dead_confirm`]). It reads zeros, as a tile that never held anything, until a
+/// refresh finds bytes there again. In tenths of a second.
 pub(crate) fn dead_after() -> Option<u32> {
     static AFTER: OnceLock<Option<u32>> = OnceLock::new();
     *AFTER.get_or_init(|| {
@@ -863,6 +873,9 @@ struct State {
     dead: Vec<u64>,
     /// Mode 3: when each tile got its bit in `dead` ([`tenths`]); read only with its bit.
     dead_at: Vec<u32>,
+    /// Mode 3, as `dead`: a bit a tile of `dead` whose title memory read all zeros since it
+    /// was last told freed ([`Paged::dead_confirm`]); only such a tile leaves.
+    gone: Vec<u64>,
     /// Mode 3, a buffer written straight into ([`Paged::write_direct`]): where the CPU sees each
     /// tile's memory (0: none); empty for other buffers.
     cpu: Vec<usize>,
@@ -1020,6 +1033,7 @@ impl Paged {
                 at: vec![NOWHERE; tiles as usize],
                 dead: if dead_noted() { bits() } else { Vec::new() },
                 dead_at: if dead_noted() { vec![0; tiles as usize] } else { Vec::new() },
+                gone: if dead_noted() { bits() } else { Vec::new() },
                 cpu: Vec::new(),
                 pending: Vec::new(),
                 hot: Vec::new(),
@@ -1573,6 +1587,7 @@ impl Paged {
                 let written = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
                 if !zeros(written) && bit(&state.dead, tile) {
                     clear_bit(&mut state.dead, tile);
+                    clear_bit(&mut state.gone, tile);
                     self.dead_tiles.fetch_sub(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -1657,7 +1672,11 @@ impl Paged {
             if state.at[tile as usize] != NOWHERE {
                 let (a, b) = self.span(tile);
                 kept += (to.min(b) - from.max(a)) as u64;
-                // Wholly freed: noted until it is written again.
+                // Wholly freed: noted until it is written again. (Told again: what its title
+                // memory holds is read again before it leaves.)
+                if noted && from <= a && b <= to {
+                    clear_bit(&mut state.gone, tile);
+                }
                 if noted && from <= a && b <= to && !bit(&state.dead, tile) {
                     set_bit(&mut state.dead, tile);
                     state.dead_at[tile as usize] = tenths();
@@ -1673,20 +1692,74 @@ impl Paged {
         kept
     }
 
-    /// Mode 3, [`dead_after`]: whether a tile noted under freed title memory has been so for
-    /// `after` tenths of a second or more (then the copy is to be looked at by the next take:
-    /// [`Paged::take_dead`]).
-    pub(crate) fn dead_due(&self, after: u32) -> bool {
+    /// Mode 3, [`dead_after`]: reads the title memory (`title`: the title address of offset 0)
+    /// under the tiles noted under freed title memory for `after` tenths of a second or more,
+    /// `most` tiles at most, as a refresh reads it (pages that are not there read as zeros). The
+    /// notice comes before the title's call, which may fail or only change a protection: a tile
+    /// whose title memory holds anything but zeros stays, and its note is dropped; one whose
+    /// title memory is all zeros may leave at the next take ([`Paged::take_dead`]), where it
+    /// reads zeros as well. Returns the tiles read, and whether a tile may leave (then the copy
+    /// is to be looked at by the next take). No lock is held while title memory is read.
+    pub(crate) fn dead_confirm(&self, after: u32, title: usize, most: u32) -> (u32, bool) {
         if self.dead_tiles.load(Ordering::Relaxed) == 0 || !self.direct.load(Ordering::Acquire) {
-            return false;
+            return (0, false);
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = tenths();
-        (0..self.tiles).any(|tile| bit(&state.dead, tile) && now.wrapping_sub(state.dead_at[tile as usize]) >= after)
+        // (tile, when it was noted)
+        let due: Vec<(u32, u32)> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = tenths();
+            (0..self.tiles)
+                .filter(|&tile| {
+                    bit(&state.dead, tile) && !bit(&state.gone, tile) && now.wrapping_sub(state.dead_at[tile as usize]) >= after
+                })
+                .map(|tile| (tile, state.dead_at[tile as usize]))
+                .take(most as usize)
+                .collect()
+        };
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let mut scratch = vec![0u8; if due.is_empty() { 0 } else { TILE as usize }];
+        let empty: Vec<bool> = due
+            .iter()
+            .map(|&(tile, _)| {
+                let (a, b) = self.span(tile);
+                let bytes = &mut scratch[..b - a];
+                bytes.fill(0);
+                crate::host::copy_mapped(bytes.as_mut_ptr(), (title + a) as *const u8, b - a, false);
+                zeros(bytes)
+            })
+            .collect();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stay = 0u32;
+        for (&(tile, at), empty) in due.iter().zip(empty) {
+            // (Written or told again meanwhile: read again at a later look.)
+            if !bit(&state.dead, tile) || state.dead_at[tile as usize] != at {
+                continue;
+            }
+            if empty {
+                set_bit(&mut state.gone, tile);
+            } else {
+                clear_bit(&mut state.dead, tile);
+                stay += 1;
+            }
+        }
+        if stay != 0 {
+            self.dead_tiles.fetch_sub(stay, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            DEAD.fetch_sub(u64::from(stay) * TILE, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        if !due.is_empty() {
+            DEAD_LOOKED[0].fetch_add(due.len() as u64, Ordering::Relaxed);
+            DEAD_LOOKED[1].fetch_add(u64::from(stay), Ordering::Relaxed);
+            DEAD_LOOKED[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        (due.len() as u32, state.gone.iter().any(|&w| w != 0))
     }
 
     /// Mode 3, [`dead_after`]: the tiles with memory noted under freed title memory for `after`
-    /// tenths of a second or more lose their memory here, and are returned for the take's plan
+    /// tenths of a second or more, whose title memory read all zeros ([`Paged::dead_confirm`]),
+    /// lose their memory here, and are returned for the take's plan
     /// ([`Plan::unmap`]): they map nothing from the take's send on, and their memory goes back
     /// to the pool once the submissions in the air have finished. `mapping` (sorted) are the
     /// tiles whose mapping the same plan puts on the queue: they stay. No write straight in may
@@ -1704,7 +1777,7 @@ impl Paged {
         let mut out: Vec<(u32, u32, bool)> = Vec::new();
         for tile in 0..self.tiles {
             let i = tile as usize;
-            if !bit(&state.dead, tile) || now.wrapping_sub(state.dead_at[i]) < after {
+            if !bit(&state.dead, tile) || !bit(&state.gone, tile) || now.wrapping_sub(state.dead_at[i]) < after {
                 continue;
             }
             // (Not a tile whose mapping is still to come, nor a hot one of mode 4.)
@@ -1717,6 +1790,7 @@ impl Paged {
                 continue;
             }
             clear_bit(&mut state.dead, tile);
+            clear_bit(&mut state.gone, tile);
             clear_bit(&mut state.mapped, tile);
             let was = std::mem::replace(&mut state.at[i], NOWHERE);
             state.cpu[i] = 0;
@@ -2327,7 +2401,8 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
     let again: Vec<u64> = DEAD_AGES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     format!(
         "page buffers, tiles under freed title memory by how long: dead now under 1 s {} MB, 1-10 s {} MB, 10-60 s {} MB,          60 s and more {} MB; written again since the start after under 1 s {} tiles, 1-10 s {}, 10-60 s {}, 60 s and more {}; \
-         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB",
+         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB; title memory read before that under {} tiles in {} ms, \
+         {} of them stayed (bytes there)",
         mb(now[0]),
         mb(now[1]),
         mb(now[2]),
@@ -2337,7 +2412,10 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
         again[2],
         again[3],
         DEAD_BACK.load(Ordering::Relaxed),
-        mb(DEAD_BACK.load(Ordering::Relaxed))
+        mb(DEAD_BACK.load(Ordering::Relaxed)),
+        DEAD_LOOKED[0].load(Ordering::Relaxed),
+        DEAD_LOOKED[2].load(Ordering::Relaxed) / 1000,
+        DEAD_LOOKED[1].load(Ordering::Relaxed)
     )
 }
 
@@ -3174,6 +3252,65 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         let mut state = paged.state.lock().unwrap();
         state.at.fill(NOWHERE);
         state.mapped.fill(0);
+    }
+
+    /// `DARNER_PAGE_DEAD_S`, on the CPU: a tile told freed leaves only once its title memory was
+    /// read and held nothing but zeros; one whose title memory holds a byte, be it its last,
+    /// stays and is no longer noted; a tile told again is read again; a look reads so many tiles
+    /// at most.
+    #[test]
+    fn a_tile_leaves_only_once_its_title_memory_read_all_zeros() {
+        if !dead_noted() {
+            eprintln!("tiles under freed title memory are not noted in this build; skipped");
+            return;
+        }
+        let t = TILE as usize;
+        let paged = Paged::new((6 * t) as u64, Class::Windows);
+        // Title memory under the buffer: tile 1 holds a byte in its last place, tile 2 in its
+        // first.
+        let mut title = vec![0u8; 6 * t];
+        title[2 * t - 1] = 1;
+        title[2 * t] = 1;
+        let base = title.as_ptr() as usize;
+        {
+            let mut state = paged.state.lock().unwrap();
+            state.cpu = vec![0; 6];
+            for tile in 0..6u32 {
+                state.at[tile as usize] = pack(0, tile);
+                state.cpu[tile as usize] = 0x1000 * (tile as usize + 1);
+                set_bit(&mut state.mapped, tile);
+            }
+        }
+        paged.given.store(6, Ordering::Relaxed);
+        paged.direct.store(true, Ordering::Release);
+        let noted = || paged.dead_tiles.load(Ordering::Relaxed);
+        let left = |out: Vec<(u32, u32, bool)>| out.into_iter().map(|(tile, _, _)| tile).collect::<Vec<u32>>();
+        paged.freed_kept(0, 5 * t);
+        assert_eq!(noted(), 5);
+        // Not read yet: nothing leaves, whatever its age.
+        assert_eq!(left(paged.take_dead(0, &[])), Vec::<u32>::new());
+        // Not old enough: nothing is read.
+        assert_eq!(paged.dead_confirm(u32::MAX, base, 8), (0, false));
+        // Two tiles a look: tile 0 may leave, tile 1 holds a byte and stays.
+        assert_eq!(paged.dead_confirm(0, base, 2), (2, true));
+        assert_eq!(noted(), 4);
+        // Tile 0 is told again before the take: it is read again first.
+        paged.freed_kept(0, t);
+        assert_eq!(left(paged.take_dead(0, &[])), Vec::<u32>::new());
+        // The others: tile 0 again, 2 (a byte: stays), 3 and 4.
+        assert_eq!(paged.dead_confirm(0, base, 8), (4, true));
+        assert_eq!(noted(), 3);
+        assert_eq!(left(paged.take_dead(0, &[])), vec![0, 3, 4]);
+        assert_eq!(noted(), 0);
+        assert_eq!(paged.dead_confirm(0, base, 8), (0, false));
+        // Tiles 1 and 2 kept their memory; tile 5 was never told.
+        let mut state = paged.state.lock().unwrap();
+        assert!([1usize, 2, 5].iter().all(|&i| state.cpu[i] != 0 && state.at[i] != NOWHERE));
+        assert!([0usize, 3, 4].iter().all(|&i| state.cpu[i] == 0 && state.at[i] == NOWHERE));
+        // (Nothing of the pool's: nothing to give back.)
+        state.at.fill(NOWHERE);
+        state.mapped.fill(0);
+        paged.given.store(0, Ordering::Relaxed);
     }
 
     /// Copies a buffer, 16 bytes a thread, through a shader: what shaders read of it.

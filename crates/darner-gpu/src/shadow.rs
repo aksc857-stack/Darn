@@ -1039,10 +1039,12 @@ pub(crate) fn paged_sweep(frame: u64) {
 }
 
 /// Mode 3, once in 30 frames, with `DARNER_PAGE_DEAD_S` (`crate::pagebuf::dead_after`): the
-/// windows written straight in that hold tiles under title memory freed that long ago are put
-/// on the list of copies the next send looks at, with nothing to send: its take makes those
-/// tiles give their memory back (`crate::pagebuf::Paged::take_dead`). A window nobody writes
-/// any more is not looked at otherwise.
+/// title memory under the tiles of windows written straight in that was freed that long ago is
+/// read (`crate::pagebuf::Paged::dead_confirm`: a tile whose title memory still holds a byte
+/// stays), and the windows with a tile that may leave are put on the list of copies the next
+/// send looks at, with nothing to send: its take makes those tiles give their memory back
+/// (`crate::pagebuf::Paged::take_dead`). A window nobody writes any more is not looked at
+/// otherwise.
 pub(crate) fn paged_dead_sweep(frame: u64) {
     let Some(after) = crate::pagebuf::dead_after() else {
         return;
@@ -1052,6 +1054,7 @@ pub(crate) fn paged_dead_sweep(frame: u64) {
     }
     let copies: Vec<Arc<Shadow>> =
         PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    let mut looks = crate::pagebuf::DEAD_LOOKS;
     for shadow in copies {
         let Some(card) = &shadow.card else {
             continue;
@@ -1059,7 +1062,10 @@ pub(crate) fn paged_dead_sweep(frame: u64) {
         let Some(paged) = card.paged.as_ref() else {
             continue;
         };
-        if paged.dead_due(after)
+        // A tile leaves only once its title memory was read and holds nothing but zeros.
+        let (looked, leaving) = paged.dead_confirm(after, shadow.start as usize, looks);
+        looks -= looked;
+        if leaving
             && !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
