@@ -1129,6 +1129,15 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// The most pages the title can hold ([`PAGE`] each in the window up to
+/// [`TITLE_TOP_BITS`]), and so the most page numbers one call can mean: the
+/// buffers the title maps pages into all live in that window, and a longer
+/// list could only show the same pages over and over. A count past it is
+/// garbage, and the `Vec` both calls that take a page-number list size from
+/// that count before reading it would abort the process on the allocation
+/// ([`XMemFreePhysicalPages`], [`map_pages`]).
+const MOST_PAGES: usize = (1 << TITLE_TOP_BITS) / PAGE;
+
 /// An explicitly configured directory for Wine's sparse physical-page
 /// section files. Set before title code starts.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
@@ -1992,6 +2001,19 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // The count is the title's own, and the list below is copied into a `Vec`
+    // sized from it before a page is looked at: a count of garbage asks the
+    // allocator for a list no call can mean, and a failed allocation aborts
+    // the process instead of failing the call. A count past the pages the
+    // title can hold is refused as a null list is, and frees nothing.
+    if n > MOST_PAGES {
+        tracing::warn!(
+            n,
+            most = MOST_PAGES,
+            "XMemFreePhysicalPages: page count past the title's pages, nothing freed"
+        );
+        return 0;
+    }
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -2593,15 +2615,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // that ends outside the address space is refused the way an unknown page
     // is below, before anything is touched. The bytes asked for are bounded
     // with it: the page count times the page is what is added, and the
-    // product can wrap first.
+    // product can wrap first. The count is bounded with them too: it is what
+    // sizes the list of page numbers read below, and a count past the pages
+    // the title can hold ([`MOST_PAGES`]) asks the allocator for a `Vec` no
+    // call can mean, whose failed allocation aborts the process.
     let Some(len) = n
         .checked_mul(PAGE)
-        .filter(|&len| base.checked_add(len).is_some())
+        .filter(|&len| len <= MOST_PAGES * PAGE && base.checked_add(len).is_some())
     else {
         tracing::warn!(
             n,
             address = format_args!("{base:#x}"),
-            "XMemMapPhysicalPages: range past the top of the address space, nothing changed"
+            "XMemMapPhysicalPages: page count or range past the title's address space, nothing changed"
         );
         return std::ptr::null_mut();
     };
@@ -5763,6 +5788,46 @@ mod tests {
             0
         );
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A page count the title gives that no call can mean is refused before
+    /// its page numbers are read: the copy sizes a `Vec` from the count, and
+    /// a count of garbage asks the allocator for a list it never gives, so
+    /// the failure aborts the process instead of failing the call. Refused,
+    /// the books are as they were: the page still maps, and a free frees it.
+    #[test]
+    fn a_mapping_page_count_past_the_title_pages_is_refused() {
+        let mut pages = [0usize; 1];
+        let mut n = 1;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        // 2^44 page numbers are 128 TiB of them: no call can mean that, and
+        // the `Vec` sized from them asks the allocator for more than it has.
+        assert!(XMemMapPhysicalPages(a, 1 << 44, pages.as_ptr()).is_null());
+        // One past the most the title's pages could fill is refused too.
+        assert!(XMemMapPhysicalPages(a, MOST_PAGES + 1, pages.as_ptr()).is_null());
+        // Nothing was touched: the page is still in the books, and maps.
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// A free takes a page-number list the same way, and copies it into a
+    /// `Vec` sized from the title's count as well: the same count of garbage
+    /// is refused before the allocation, and frees nothing, so the books keep
+    /// every page and it still maps afterwards.
+    #[test]
+    fn a_free_page_count_past_the_title_pages_is_refused() {
+        let mut pages = [0usize; 1];
+        let mut n = 1;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1 << 44, pages.as_ptr()), 0);
+        assert_eq!(XMemFreePhysicalPages(MOST_PAGES + 1, pages.as_ptr()), 0);
+        // Nothing was freed: the page is still in the books, and maps.
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     /// A remap that cannot be served (a page number not in the table, as one
