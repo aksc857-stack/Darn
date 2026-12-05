@@ -8988,12 +8988,28 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 /// Effective per-frame texture pass cap in milliseconds from the configured
 /// `DARNER_TEXSPK_PASS_MS` baseline.
 ///
-/// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
-/// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`on_time >= 1024`, `room`, not pressured) triples the baseline cap
-/// instead of being clamped back down to the calm-frame cap. Cards at
-/// `<= 12 GiB`, full cards (`!room`), or pressured host RAM keep the baseline
-/// cap.
+/// Cards with > 12 GiB VRAM start from twice the baseline: the floor a full
+/// card (`!room`) or pressured host RAM falls back to. On top of that floor,
+/// free room doubles it again (so larger staging budgets can drain) and an
+/// active catch-up burst (`on_time >= 1024`, `room`, not pressured) triples
+/// it instead of being clamped back down to the calm-frame cap. Cards at
+/// `<= 12 GiB` keep the baseline as their floor. All capped at 1000 ms.
+///
+/// Why the floor is doubled on large cards: in the city flight (cam-city60,
+/// RTX 5070 Ti 16 GB, Ryzen 7 7800X3D, DLSS Quality 1080p to 1440p, frame
+/// generation 2x, 2026-12-05) the card was past its line for half the flight
+/// or more, and the 8 ms baseline stopped 45-60 % of the passes at their time
+/// with 345-620 slots due on average waiting for the layer
+/// (`tex_due_layer_late`, three runs). Most of those slots bring textures
+/// already on the card up to date, which needs no room: room only decides
+/// whether new host copies are made (`resource::room`), and the pass checks
+/// it for each one. With twice the cap everywhere (`DARNER_TEXSPK_PASS_MS=16`,
+/// the caps this gives such cards; four runs) 197-251 waited, 11-21 % of the
+/// passes stopped at their time, the pass's median per frame fell from
+/// 10-16.6 ms to 5.5-12.5 ms as its queue drained, and the median frame rate
+/// was 26.8 against 25.5 (spread 2.1 and 0.9 fps). The 8 ms baseline was
+/// measured on the walking route (+7.6 fps on an RTX 4090): cards at 12 GiB
+/// and below keep it.
 fn texspk_cap_ms(
     base_cap_ms: u64,
     vram_budget: Option<u64>,
@@ -9002,15 +9018,17 @@ fn texspk_cap_ms(
     catchup_active: bool,
 ) -> u64 {
     const GIB: u64 = 1 << 30;
+    let large = vram_budget.is_some_and(|b| b > 12 * GIB);
+    let floor = if large { base_cap_ms.saturating_mul(2) } else { base_cap_ms };
     if !room || pressured {
-        return base_cap_ms;
+        return floor.min(1000);
     }
     let scaled = if catchup_active {
-        base_cap_ms.saturating_mul(3)
-    } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
-        base_cap_ms.saturating_mul(2)
+        floor.saturating_mul(3)
+    } else if large {
+        floor.saturating_mul(2)
     } else {
-        base_cap_ms
+        floor
     };
     scaled.min(1000)
 }
@@ -9202,12 +9220,18 @@ mod tests {
         // 12 GiB baseline keeps 8 ms when calm and scales to 24 ms on catchup.
         assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 8);
         assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 24);
-        // >12 GiB (e.g. 16 GiB RTX 5080) with room doubles calm cap to 16 ms, 24 ms on catchup.
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
-        // Full card or host-RAM pressure never expands the cap.
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 8);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);
+        // ...and a full card or host-RAM pressure keeps the baseline there.
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), false, false, true), 8);
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, true, true), 8);
+        // >12 GiB (e.g. 16 GiB RTX 5080): a floor of 16 ms, 32 ms with room, 48 ms on catchup
+        // (what DARNER_TEXSPK_PASS_MS=16 gave such cards before).
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 32);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 48);
+        // Full card or host-RAM pressure keeps the floor, never more.
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 16);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 16);
+        // No memory reading: the baseline.
+        assert_eq!(texspk_cap_ms(8, None, false, false, false), 8);
         // Clamped at 1000 ms.
         assert_eq!(texspk_cap_ms(600, Some(16 * GIB), true, false, true), 1000);
     }
