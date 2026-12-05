@@ -15,9 +15,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use darner_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
+/// Default pipelines a process makes before another takes its place: the
+/// compiler's and the translations' memory goes with it. `DARNER_WARM_BATCH`
+/// overrides (1..=[`BATCH_MAX`], bounded by Windows' 32 KiB command-line limit)
+/// so higher-RAM machines can avoid repeated D3D12 init and book re-scans.
 const AT_ONCE: usize = 40;
+const BATCH_MAX: usize = 4000;
+
+fn parse_batch_size(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(AT_ONCE, |n| n.clamp(1, BATCH_MAX))
+}
+
+fn batch_size() -> usize {
+    parse_batch_size(std::env::var("DARNER_WARM_BATCH").ok().as_deref())
+}
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -272,8 +285,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // times"). Those go round again here, until every one is answered (made,
     // refused by the driver, or named in warm-bad.txt) or a round answers none.
     let mut todo = all;
+    let batch = batch_size();
     for round in 1..=ROUNDS {
-        let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+        let chunks: Vec<&[usize]> = todo.chunks(batch).collect();
         let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let answered = Mutex::new(HashSet::<usize>::new());
         let threads = jobs.min(chunks.len());
@@ -1144,5 +1158,18 @@ mod tests {
         assert_eq!(run(&[0, 0, 0, 0, 1]), 0);
         assert_eq!(run(&[0, 0, 0, 0, 0]), STARTS);
         assert_eq!(run(&[0, 0, 1, 0, 0]), 2);
+    }
+
+    #[test]
+    fn warm_batch_size_defaults_and_clamps() {
+        assert_eq!(parse_batch_size(None), AT_ONCE);
+        assert_eq!(parse_batch_size(Some("")), AT_ONCE);
+        assert_eq!(parse_batch_size(Some("not-a-number")), AT_ONCE);
+        assert_eq!(parse_batch_size(Some("-5")), AT_ONCE);
+        assert_eq!(parse_batch_size(Some("0")), 1);
+        assert_eq!(parse_batch_size(Some("1")), 1);
+        assert_eq!(parse_batch_size(Some(" 400 ")), 400);
+        assert_eq!(parse_batch_size(Some("4000")), BATCH_MAX);
+        assert_eq!(parse_batch_size(Some("999999")), BATCH_MAX);
     }
 }
