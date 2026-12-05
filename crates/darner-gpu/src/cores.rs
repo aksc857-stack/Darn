@@ -62,43 +62,74 @@ fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
     sets.iter().filter(|c| c.2 >= from && fast.contains(&c.0)).map(|c| c.0).collect()
 }
 
-/// Group 0's last-level caches: the logical processors under each (a mask)
-/// and its bytes.
-fn last_level_caches() -> Vec<(usize, u32)> {
-    use windows_sys::Win32::System::SystemInformation::{
-        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
-    };
+/// The bodies of the records of one kind (caches, dies) that
+/// `GetLogicalProcessorInformationEx` gives, each as its own bytes.
+fn processor_records(relationship: windows_sys::Win32::System::SystemInformation::LOGICAL_PROCESSOR_RELATIONSHIP) -> Vec<Vec<u8>> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
     let mut bytes = 0u32;
     // SAFETY: a size query, then the call into a buffer of that size.
-    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    unsafe { GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut bytes) };
     let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
     // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let ok = unsafe { GetLogicalProcessorInformationEx(relationship, buffer.as_mut_ptr().cast(), &mut bytes) };
     let (start, bytes) = (buffer.as_ptr().cast::<u8>(), bytes as usize);
-    // A record is shorter than its type (a union of the kinds): its fields are read one by one.
+    // A record is shorter than its type (a union of the kinds): its body is copied out as bytes.
     let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
-    let mut caches: Vec<(u8, usize, u32)> = Vec::new();
+    let mut records = Vec::new();
     let mut at = 0usize;
     while ok != 0 && at + body <= bytes {
         // SAFETY: a record's relationship and size, inside the buffer.
-        let (relationship, size) = unsafe { (start.add(at).cast::<i32>().read_unaligned(), start.add(at + 4).cast::<u32>().read_unaligned() as usize) };
-        if size == 0 || at + size > bytes {
+        let (kind, size) = unsafe { (start.add(at).cast::<i32>().read_unaligned(), start.add(at + 4).cast::<u32>().read_unaligned() as usize) };
+        if size < body || at + size > bytes {
             break;
         }
-        if relationship == RelationCache && size >= body + size_of::<CACHE_RELATIONSHIP>() {
-            // SAFETY: a cache's record, whole inside the buffer; its first mask.
+        if kind == relationship {
+            // SAFETY: the record's body, whole inside the buffer.
+            records.push(unsafe { std::slice::from_raw_parts(start.add(at + body), size - body) }.to_vec());
+        }
+        at += size;
+    }
+    records
+}
+
+/// Group 0's last-level caches: the logical processors under each (a mask)
+/// and its bytes.
+fn last_level_caches() -> Vec<(usize, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{CACHE_RELATIONSHIP, RelationCache};
+    let mut caches: Vec<(u8, usize, u32)> = Vec::new();
+    for record in processor_records(RelationCache) {
+        if record.len() >= size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: a cache's record, whole in `record`; its first mask.
             let (cache, mask) = unsafe {
-                let cache = start.add(at + body).cast::<CACHE_RELATIONSHIP>().read_unaligned();
+                let cache = record.as_ptr().cast::<CACHE_RELATIONSHIP>().read_unaligned();
                 (cache, cache.Anonymous.GroupMask)
             };
             if mask.Group == 0 {
                 caches.push((cache.Level, mask.Mask, cache.CacheSize));
             }
         }
-        at += size;
     }
     let last = caches.iter().map(|c| c.0).max().unwrap_or(0);
     caches.into_iter().filter(|c| c.0 == last).map(|c| (c.1, c.2)).collect()
+}
+
+/// Group 0's processor dies as Windows reports them (`RelationProcessorDie`):
+/// the logical processors on each (a mask). On a 5900X, one die for each CCD,
+/// the same 12 logical processors as its L3. Empty where Windows reports none.
+fn processor_dies() -> Vec<usize> {
+    use windows_sys::Win32::System::SystemInformation::{PROCESSOR_RELATIONSHIP, RelationProcessorDie};
+    let mut dies = Vec::new();
+    for record in processor_records(RelationProcessorDie) {
+        if record.len() >= size_of::<PROCESSOR_RELATIONSHIP>() {
+            // SAFETY: a die's record, whole in `record`.
+            let die = unsafe { record.as_ptr().cast::<PROCESSOR_RELATIONSHIP>().read_unaligned() };
+            let mask = die.GroupMask[0];
+            if die.GroupCount == 1 && mask.Group == 0 && mask.Mask != 0 {
+                dies.push(mask.Mask);
+            }
+        }
+    }
+    dies
 }
 
 /// The sets (id, logical processor) under the largest last-level cache, if
@@ -125,11 +156,15 @@ fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32
 
 /// The sets (id, class, logical processor, core index) of the first two
 /// last-level caches (by their lowest logical processor) of a processor of two
-/// or more like dies and one class of core, four sets or more on each: die 0
-/// and die 1 of a two-die Ryzen without 3D V-Cache (5900X, 5950X, 7900X,
-/// 9950X). None otherwise: one last-level cache, two kinds of cores (hybrid
-/// Intel), or caches of two sizes (V-Cache, [`split`]).
-fn two_dies(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+/// or more like dies and one class of core, four sets or more on each, when
+/// each of the two lies on one of `dies` (masks, as Windows reports them) and
+/// not the same one: die 0 and die 1 of a two-die Ryzen without 3D V-Cache
+/// (5900X, 5950X, 7900X, 9950X). None otherwise: one last-level cache, two
+/// kinds of cores (hybrid Intel), caches of two sizes (V-Cache, [`split`]), or
+/// two caches not shown to be on two dies. Some processors have two
+/// last-level caches on one die (Zen 2: two CCXs on each CCD, 16 MB each), and
+/// there the first two would be on one die, the rest of the processor left out.
+fn two_dies(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)], dies: &[usize]) -> Option<(Vec<u32>, Vec<u32>)> {
     let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
     if !fast_of(&classes).is_empty() || caches.len() < 2 || caches.iter().any(|c| c.1 != caches[0].1) {
         return None;
@@ -139,7 +174,12 @@ fn two_dies(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<
     let under = |mask: usize| -> Vec<u32> {
         sets.iter().filter(|s| u32::from(s.2) < usize::BITS && mask >> s.2 & 1 != 0).map(|s| s.0).collect()
     };
-    let (first, second) = (under(*masks.first()?), under(*masks.get(1)?));
+    let (a, b) = (*masks.first()?, *masks.get(1)?);
+    let die_of = |mask: usize| dies.iter().position(|die| mask & !die == 0);
+    if !matches!((die_of(a), die_of(b)), (Some(x), Some(y)) if x != y) {
+        return None;
+    }
+    let (first, second) = (under(a), under(b));
     (first.len() >= 4 && second.len() >= 4 && first.iter().all(|id| !second.contains(id))).then_some((first, second))
 }
 
@@ -236,8 +276,8 @@ fn ccd_dies() -> Option<&'static Dies> {
             tracing::info!("DARNER_CCD_SPLIT: a core is kept for the submitting thread alone (DARNER_SUBMIT_CORE_ALONE=1), nothing is placed");
             return None;
         }
-        let Some((die0, die1)) = two_dies(&cpu_sets(), &last_level_caches()) else {
-            tracing::info!("DARNER_CCD_SPLIT: not a processor of two like dies of one kind of core, nothing is placed");
+        let Some((die0, die1)) = two_dies(&cpu_sets(), &last_level_caches(), &processor_dies()) else {
+            tracing::info!("DARNER_CCD_SPLIT: not a processor of two like dies of one kind of core (with one last-level cache on each die Windows reports), nothing is placed");
             return None;
         };
         let (title, layer) = if mode == SplitMode::TitleOnDie0 { (die0, die1) } else { (die1, die0) };
@@ -1035,17 +1075,39 @@ mod tests {
         let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
         let low = |n: u8| (1usize << n) - 1;
         let l3 = |m: usize| (m, 32u32 << 20);
-        let (die0, die1) = two_dies(&like(24), &[l3(low(24) & !low(12)), l3(low(12))]).unwrap();
+        let dies = [low(12), low(24) & !low(12)];
+        let (die0, die1) = two_dies(&like(24), &[l3(low(24) & !low(12)), l3(low(12))], &dies).unwrap();
         assert_eq!(die0, (256..268).collect::<Vec<_>>());
         assert_eq!(die1, (268..280).collect::<Vec<_>>());
         // One cache, two sizes (V-Cache), two classes of core (hybrid), dies too small: none.
-        assert_eq!(two_dies(&like(24), &[l3(low(24))]), None);
-        assert_eq!(two_dies(&like(24), &[(low(12), 96 << 20), (low(24) & !low(12), 32 << 20)]), None);
+        assert_eq!(two_dies(&like(24), &[l3(low(24))], &dies), None);
+        assert_eq!(two_dies(&like(24), &[(low(12), 96 << 20), (low(24) & !low(12), 32 << 20)], &dies), None);
         let mut hybrid = like(24);
         hybrid[23].1 = 1;
-        assert_eq!(two_dies(&hybrid, &[l3(low(12)), l3(low(24) & !low(12))]), None);
-        assert_eq!(two_dies(&like(6), &[l3(low(3)), l3(low(6) & !low(3))]), None);
-        assert_eq!(two_dies(&[], &[]), None);
+        assert_eq!(two_dies(&hybrid, &[l3(low(12)), l3(low(24) & !low(12))], &dies), None);
+        assert_eq!(two_dies(&like(6), &[l3(low(3)), l3(low(6) & !low(3))], &[low(3), low(6) & !low(3)]), None);
+        assert_eq!(two_dies(&[], &[], &[]), None);
+        // No dies reported, or both caches on one: none.
+        assert_eq!(two_dies(&like(24), &[l3(low(12)), l3(low(24) & !low(12))], &[]), None);
+        assert_eq!(two_dies(&like(24), &[l3(low(12)), l3(low(24) & !low(12))], &[low(24)]), None);
+    }
+
+    #[test]
+    fn two_caches_on_one_die_are_not_two_dies() {
+        // Two CCDs of two 16 MB L3 caches each (Zen 2), numbered by CCD: the
+        // first two caches are both on CCD 0, so nothing is split.
+        let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
+        let span = |from: u8, to: u8| ((1usize << to) - 1) & !((1usize << from) - 1);
+        let l3 = |m: usize| (m, 16u32 << 20);
+        let ccds = [span(0, 16), span(16, 32)];
+        let four = [l3(span(0, 8)), l3(span(8, 16)), l3(span(16, 24)), l3(span(24, 32))];
+        assert_eq!(two_dies(&like(32), &four, &ccds), None);
+        // One die of two caches (3700X): none.
+        assert_eq!(two_dies(&like(16), &[l3(span(0, 8)), l3(span(8, 16))], &[span(0, 16)]), None);
+        // The control: one cache on each CCD splits 0-15 and 16-31.
+        let (die0, die1) = two_dies(&like(32), &[l3(span(0, 16)), l3(span(16, 32))], &ccds).unwrap();
+        assert_eq!(die0, (256..272).collect::<Vec<_>>());
+        assert_eq!(die1, (272..288).collect::<Vec<_>>());
     }
 
     #[test]
