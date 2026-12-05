@@ -72,6 +72,9 @@ mod stadia;
 #[cfg(any(windows, test))]
 mod menu_pad;
 
+/// The controller for mods in our process (`darner_controller`, exported by darner.exe).
+pub mod modpad;
+
 /// Whether a PlayStation pad is connected now (DualSense, DualSense Edge or
 /// DualShock 4, on USB or Bluetooth), for the runner's prompt choice
 /// (unless `DARNER_PROMPTS` names a family). False with `DARNER_DUALSENSE=0`.
@@ -1087,6 +1090,8 @@ impl Hub {
             for pad in pads.iter_mut().flatten() {
                 pad.buttons &= !held;
             }
+            // A mod's menu reads the pads and holds what it uses ([`modpad`]).
+            modpad::exchange(&mut pads);
             let keys = source.keys();
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);

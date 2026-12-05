@@ -2199,7 +2199,10 @@ close" after 4-20 minutes.
   panel, and the menu in pages with presets
   ([the F1 guide](#the-f1-menu-every-setting-explained) describes it).
 - **A mods folder**: every DLL in `%LOCALAPPDATA%\darner\mods` is loaded at
-  start.
+  start. A mod can use the controller through `darner_controller`, which
+  darner.exe exports: read the pads, keep buttons from the game while its
+  menu is open, watch for a button combination, and add input of its own
+  (`crates/darner-hle/src/modules/gameinput/modpad.rs`).
 - **Command-line tools**: `darner.exe play --help`, `preload`, `get-dlss`,
   `get-fsr`, `get-d3d12` and `get-mfg`.
 - **For testers**: controller recording and replay

@@ -1,7 +1,8 @@
 //! darner.exe exports `D3D12SDKVersion` and `D3D12SDKPath` (main.rs): Windows'
 //! Direct3D 12 reads them from the process's executable to load Microsoft's
 //! newer runtime from `D3D12\` beside it. An executable exports nothing by
-//! itself, so the linker is told to.
+//! itself, so the linker is told to. It also exports `darner_controller`, for mods in the
+//! process (main.rs).
 //!
 //! Direct3D 12 reads `D3D12SDKVersion` when `d3d12.dll` is loaded. Imported the
 //! usual way, it is loaded before `main` runs, so the version `main` sets from
@@ -26,13 +27,14 @@ fn main() {
             icon();
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+            println!("cargo:rustc-link-arg-bins=/EXPORT:darner_controller");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
         }
         _ => {
             let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
             let def = std::path::Path::new(&out).join("darner-exports.def");
-            std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\n")
+            std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\ndarner_controller\n")
                 .expect("the .def is written into OUT_DIR");
             println!("cargo:rustc-link-arg-bins={}", def.display());
         }

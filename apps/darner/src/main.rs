@@ -63,6 +63,15 @@ use darner_core::i18n;
 #[allow(non_upper_case_globals)]
 pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
 
+/// The controller for mods (`darner_hle::modules::gameinput::modpad`): a mod DLL in our process
+/// finds it with `GetProcAddress(GetModuleHandleW(NULL), "darner_controller")`, so build.rs
+/// exports it. Returns the table for `version`, or null for a version this build does not serve.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn darner_controller(version: u32) -> *const darner_hle::modules::gameinput::modpad::Api {
+    darner_hle::modules::gameinput::modpad::controller(version)
+}
+
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
 fn agility_version(dll: &[u8]) -> Option<u32> {
