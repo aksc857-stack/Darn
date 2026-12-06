@@ -232,7 +232,6 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
 /// The bit every handle has set and no address has.
@@ -905,7 +904,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
         }
     });
     if slot != 0 {
-        crate::descriptor::write_mip_view(slot, View::Placed(false, *resource, *desc));
+        crate::descriptor::write_mip_view(slot, *resource, *desc);
     }
 }
 

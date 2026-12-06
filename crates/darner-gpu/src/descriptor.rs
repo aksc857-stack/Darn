@@ -447,6 +447,21 @@ pub(crate) enum View {
 }
 
 impl View {
+    /// Keep a stable shape key for placed views. The resource description
+    /// has two padding words, and a D3D12 buffer view's union ends in a
+    /// padding word. An SRV also has padding before its union. The title
+    /// can leave different stack values in those words on each call.
+    fn placed(unordered: bool, resource: [u32; 14], mut desc: [u32; 16]) -> Self {
+        const BUFFER: u32 = 1;
+        if resource[0] == BUFFER && desc[1] == BUFFER {
+            if !unordered {
+                desc[3] = 0;
+            }
+            desc[9] = 0;
+        }
+        Self::Placed(unordered, crate::resource::placed_desc_key(&resource), desc)
+    }
+
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory): such views get host slots only for
     /// draws. So does an unordered-access view of a texture the title
@@ -1424,7 +1439,7 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
-        let view = View::Placed(false, resource, desc);
+        let view = View::placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
         if crate::texevents::takes(&view) {
@@ -1441,8 +1456,8 @@ pub(crate) extern "system" fn create_placed_srv(
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
-pub(crate) fn write_mip_view(handle: u64, view: View) {
-    event_record(handle, view);
+pub(crate) fn write_mip_view(handle: u64, resource: [u32; 14], desc: [u32; 16]) {
+    event_record(handle, View::placed(false, resource, desc));
 }
 
 /// The record of a texture event's `view` (a placed texture of
@@ -1506,7 +1521,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        placed_record(handle, View::Placed(true, resource, desc));
+        placed_record(handle, View::placed(true, resource, desc));
     }
 }
 
@@ -1713,3 +1728,49 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BUFFER_SRV, D3D12_BUFFER_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    };
+
+    #[test]
+    fn placed_buffer_shapes_ignore_abi_padding() {
+        assert_eq!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        assert_eq!(std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
+        assert_eq!(std::mem::offset_of!(D3D12_BUFFER_SRV, Flags), 16);
+        assert_eq!(std::mem::offset_of!(D3D12_BUFFER_UAV, Flags), 24);
+
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut srv = [0; 16];
+        srv[1] = 1;
+        let clean = View::placed(false, resource, srv);
+        resource[1] = u32::MAX;
+        resource[13] = u32::MAX;
+        srv[3] = u32::MAX;
+        srv[9] = u32::MAX;
+        assert_eq!(View::placed(false, resource, srv), clean);
+
+        srv[8] = 1;
+        assert_ne!(View::placed(false, resource, srv), clean);
+        srv[8] = 0;
+        srv[12] = 1;
+        assert_ne!(View::placed(false, resource, srv), clean);
+    }
+
+    #[test]
+    fn placed_uav_preserves_the_high_word_of_first_element() {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut uav = [0; 16];
+        uav[1] = 1;
+        let clean = View::placed(true, resource, uav);
+        uav[9] = u32::MAX;
+        assert_eq!(View::placed(true, resource, uav), clean);
+        uav[3] = 1;
+        assert_ne!(View::placed(true, resource, uav), clean);
+    }
+}
