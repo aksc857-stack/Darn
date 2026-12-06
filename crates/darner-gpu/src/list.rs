@@ -3451,15 +3451,28 @@ pub(crate) fn take_counts() -> (u64, u64) {
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// A 32-bit wait has a `mask` for the word it reads (not for the
+/// reference, as larp v1.1.0 has it); a 64-bit wait has none.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
+    /// A wait as `wait_for` records it, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn new(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        ValueWait {
+            address,
+            comparison,
+            reference,
+            mask,
+        }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -3491,7 +3504,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
+        let bytes = if self.mask.is_some() { 4 } else { 8 };
         if self.address == 0 {
             return true;
         }
@@ -3512,17 +3525,15 @@ impl ValueWait {
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+        (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Whether the wait is met with `value` at its address (its low half,
+    /// masked, for a 32-bit wait). The reference is compared as given, so
+    /// one with bits outside the mask is never equal.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -3580,12 +3591,12 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -3593,7 +3604,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
-            wide,
+            ?mask,
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -3602,7 +3613,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
                 wait.met()
             )
         });
@@ -3618,11 +3629,32 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
+/// The title's 32-bit wait, `(address, comparison, reference, mask,
+/// flags)` (larp v1.1.0). `DARNER_WAIT_MASK=1` (off by default) compares
+/// the word through the title's mask; off, the whole word is compared, as
+/// before.
+extern "system" fn wait_value_masked(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    #[cfg(windows)]
+    let masked = crate::asked_for!("DARNER_WAIT_MASK");
+    #[cfg(not(windows))]
+    let masked = false;
+    let mask = if masked { mask } else { u32::MAX };
+    wait_for(this, address, comparison, u64::from(reference), Some(mask));
+}
+/// The 32-bit wait without its mask, as thin lists record and replay it
+/// (`thin::wait_value`): the whole word is compared.
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+    wait_for(this, address, comparison, u64::from(reference as u32), Some(u32::MAX));
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, None);
 }
 
 /// One of the title's barrier groups, laid out as the PC's
@@ -4500,7 +4532,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
     (69, write32 as *const ()),                   // 0x228
     (70, write64 as *const ()),                   // 0x230
-    (71, wait_value as *const ()),                // 0x238, 32 bits
+    (71, wait_value_masked as *const ()),         // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
     (73, depth_force_z_order_x as *const ()),     // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
@@ -4582,6 +4614,9 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 const _: () = assert!(object::slots(&THIN_FUNCTIONS) >= object::console_slots::LIST);
 #[cfg(windows)]
 const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_slots::LIST);
+
+#[cfg(all(test, windows))]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4672,7 +4707,7 @@ mod tests {
             (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),
             (0x238, write32 as *const (), "Write32BitValueBottomOfPipeX"),
             (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
-            (0x248, wait_value as *const (), "Wait32BitValueX"),
+            (0x248, wait_value_masked as *const (), "Wait32BitValueX"),
             (0x250, wait_value64 as *const (), "Wait64BitValueX"),
             (0x258, depth_force_z_order_x as *const (), "SetPixelShaderDepthForceZOrderX"),
             (0x280, dispatch_x as *const (), "DispatchX"),

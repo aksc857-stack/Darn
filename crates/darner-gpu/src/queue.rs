@@ -445,6 +445,94 @@ static RELEASING: Mutex<()> = Mutex::new(());
 #[cfg(windows)]
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
+/// Whether a queue stands at a wait for a memory value that is not met
+/// ([`release_where`] says so each time it has looked, with
+/// `DARNER_VALUE_WATCH=1`), and the word for the thread that watches such
+/// memory ([`watch_values`]).
+#[cfg(windows)]
+static STANDS_AT_VALUE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// How often the memory of a value wait a queue stands at is read.
+#[cfg(windows)]
+const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// `DARNER_VALUE_WATCH=1` (off by default; larp v1.1.0's value watcher): a
+/// thread reads the memory value a queue stands at, while one does, and has
+/// the queues looked at once it is met. The title may store such a value
+/// with its CPU, with no call of ours behind the store, and then spin on a
+/// fence the queue holds behind that wait; without a look nothing runs.
+/// Only on the path without [`behind`]'s line, whose thread looks itself.
+#[cfg(windows)]
+fn watch_values() {
+    loop {
+        {
+            let mut stands = lock(&STANDS_AT_VALUE.0);
+            while !*stands {
+                stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        std::thread::sleep(VALUE_WATCH);
+        {
+            // The queues that stood were released, with no look after
+            // ([`release_where`] does not look at no queues): none stands.
+            // Under the word, so a look that lists one again comes after.
+            let mut stands = lock(&STANDS_AT_VALUE.0);
+            if WAITING.try_lock().is_ok_and(|waiting| waiting.is_empty()) {
+                *stands = false;
+                continue;
+            }
+        }
+        // Without a wait for a lock a looker holds: it looks itself.
+        let met = WAITING.try_lock().is_ok_and(|waiting| stands_at_met_value(&waiting));
+        if met {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen <= 4 || seen.is_power_of_two() {
+                tracing::info!(
+                    times = seen,
+                    "a memory value a queue stood at was stored with no call behind it: the queues are looked at"
+                );
+            }
+            release_held(false);
+        }
+    }
+}
+
+/// Whether one of `lines` stands at a wait for a memory value that is met
+/// now. Lines another thread has locked are skipped; no lock is kept.
+#[cfg(windows)]
+fn stands_at_met_value(lines: &[(usize, Arc<QueueLine>)]) -> bool {
+    lines.iter().any(|(_, line)| {
+        line.commands
+            .try_lock()
+            .is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+    })
+}
+
+/// Says whether a queue stands at an unmet wait for a memory value
+/// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
+#[cfg(windows)]
+fn stands_at_value(stands: bool) {
+    let mut now = lock(&STANDS_AT_VALUE.0);
+    if *now == stands {
+        return;
+    }
+    *now = stands;
+    drop(now);
+    if stands {
+        static WATCHER: std::sync::Once = std::sync::Once::new();
+        WATCHER.call_once(|| {
+            if let Err(e) = std::thread::Builder::new()
+                .name("darner-value-wait".into())
+                .spawn(watch_values)
+            {
+                tracing::warn!(error = %e, "no thread to watch the memory values queues wait for");
+            }
+        });
+        STANDS_AT_VALUE.1.notify_one();
+    }
+}
+
 /// [`release_held`], running all that queue `q` holds where `force(q)`.
 /// `try_only`: if another thread holds [`RELEASING`], leave the run to it
 /// ([`RECHECK`]) instead of waiting. Whoever holds it looks again after
@@ -487,9 +575,11 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
     RECHECK.store(false, Ordering::SeqCst);
     let never = |_: usize| false;
     let mut force = force;
+    let mut at_value;
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
+        at_value = false;
         for (q, line) in queues {
             let all = force(q);
             // The line is ours to read whatever the title does meanwhile; a
@@ -503,7 +593,10 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !all && !value_met(wait) => {
+                        at_value = true;
+                        break;
+                    }
                     Some(_) => {}
                 }
                 *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
@@ -613,6 +706,9 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
             RECHECK.store(false, Ordering::SeqCst);
             force = &never;
         }
+    }
+    if crate::asked_for!("DARNER_VALUE_WATCH") {
+        stands_at_value(at_value);
     }
 }
 
@@ -2078,6 +2174,32 @@ const _: () = assert!(object::slots(&NEWER_FUNCTIONS) >= object::console_slots::
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The value watcher (`DARNER_VALUE_WATCH=1`) has the queues looked at
+    /// only when a line stands first at a wait whose memory is met; a line
+    /// another thread holds is skipped, and no lock is kept.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_sees_only_a_met_value_at_a_lines_front() {
+        let word = 7u32;
+        let at = std::ptr::from_ref(&word) as u64;
+        let line = |first: Held| {
+            let line = Arc::new(QueueLine::default());
+            lock(&line.commands).push(first);
+            (0usize, line)
+        };
+        let met = crate::list::ValueWait::new(at, 3, 7, Some(u32::MAX));
+        let unmet = crate::list::ValueWait::new(at, 3, 8, Some(u32::MAX));
+        assert!(!stands_at_met_value(&[]));
+        assert!(!stands_at_met_value(&[line(Held::Value(unmet))]));
+        let lines = [line(Held::Value(unmet)), line(Held::Value(met))];
+        assert!(stands_at_met_value(&lines));
+        {
+            let _busy = lock(&lines[1].1.commands);
+            assert!(!stands_at_met_value(&lines));
+        }
+        assert!(lines.iter().all(|(_, l)| l.commands.try_lock().is_ok()));
+    }
 
     #[test]
     fn the_queue_table_has_room_after_its_last_method() {
