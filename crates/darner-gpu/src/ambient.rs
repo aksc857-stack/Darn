@@ -271,8 +271,8 @@ fn hold() -> f32 {
 /// level falls four times slower than it rises, as with `DARNER_AMBIENT_HOLD`. The bound is
 /// never under 0.001, so a room whose level went to nothing can rise again: when fewer than
 /// half the cells are under the bound, the mean takes all of them (bounded), up to that multiple
-/// higher a frame. Not measured in the game: the multiple is for an A/B (8: what #583 calls a
-/// bright cell).
+/// higher a frame. Tried in the game on one scene (#784, RTX 5070); the multiple (8: what #583
+/// calls a bright cell) is not tuned.
 fn room() -> f32 {
     static ROOM: OnceLock<f32> = OnceLock::new();
     *ROOM.get_or_init(|| {
