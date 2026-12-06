@@ -40,6 +40,7 @@ mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
+mod taps;
 
 /// `darner pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `DARNER_PAD_BUTTONS`).
@@ -987,6 +988,8 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
+    /// Per-pad-slot rising-edge latch for short digital KB/M taps (`taps`).
+    taps: [taps::Taps; PADS + 1],
 }
 
 pub struct Hub {
@@ -1041,6 +1044,7 @@ impl Hub {
                 running: Vec::new(),
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
+                taps: std::array::from_fn(|_| taps::Taps::default()),
             }),
             returned: Condvar::new(),
         }));
@@ -1179,11 +1183,16 @@ impl State {
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let kbm_active = !routing.menu_open && !routing.scripted;
         if routing.one_pad {
+            for slot in 0..PADS {
+                let _ = self.taps[slot].poll(PadState::default(), false, now);
+            }
+            let kbm_pad = self.taps[FALLBACK].poll(merged(base_fallback, overlay.pad), kbm_active, now);
             let pad = pads
                 .into_iter()
                 .flatten()
-                .fold(merged(merged(base_fallback, look), overlay.pad), merged);
+                .fold(merged(kbm_pad, look), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, (!routing.pads_only).then_some(Value::Keys(keys)), now, &mut events);
@@ -1210,11 +1219,13 @@ impl State {
                 }
             };
             any_pad |= pad.is_some();
+            let merged_here = pad.is_some() && !first_merged;
+            let latched_overlay = self.taps[slot].poll(overlay.pad, kbm_active && merged_here, now);
             let pad = pad.map(|p| {
                 if !first_merged {
                     first_merged = true;
                     apply_trigger_overrides(
-                        merged(p, overlay.pad),
+                        merged(p, latched_overlay),
                         overlay.lt_override,
                         overlay.rt_override,
                     )
@@ -1224,9 +1235,14 @@ impl State {
             });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        let latched_fallback = self.taps[FALLBACK].poll(
+            merged(base_fallback, overlay.pad),
+            kbm_active && !any_pad,
+            now,
+        );
         let fallback = (!any_pad).then(|| {
             Value::Pad(apply_trigger_overrides(
-                merged(merged(base_fallback, look), overlay.pad),
+                merged(latched_fallback, look),
                 overlay.lt_override,
                 overlay.rt_override,
             ))
@@ -1464,7 +1480,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1489,7 +1505,18 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+        && slot <= FALLBACK
+    {
+        state.taps[slot].read(pad);
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
