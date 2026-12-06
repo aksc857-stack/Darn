@@ -89,13 +89,26 @@ impl Config {
                 (Some(path.to_path_buf()), parsed)
             }
         };
-        Self::resolve(parsed.paths, source, env)
+        Self::resolve_with(parsed.paths, source, env, wine::cache_on_a_disk)
     }
 
+    /// [`Self::resolve_with`] off Wine, as the tests resolve.
+    #[cfg(test)]
     fn resolve(
         file: FilePaths,
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        Self::resolve_with(file, source, env, |_| false)
+    }
+
+    /// `wine_disk` says whether file-backed pages are the default for this
+    /// cache folder: under Wine on a disk ([`wine::cache_on_a_disk`]).
+    fn resolve_with(
+        file: FilePaths,
+        source: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        wine_disk: impl Fn(&Path) -> bool,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         // An empty path in the file means unset, as it does in the environment:
@@ -116,10 +129,13 @@ impl Config {
             .or_else(|| file_path(file.data_dir))
             .map_or_else(|| default_dir("data", &env), Ok)?;
         let directory = file_path(file.physical_pages_dir);
+        // Unset and no folder in the file: on under Wine when the cache is on a disk
+        // (#800: about 6 GB less commit, 7 GB more available RAM, fps and stutter unchanged).
         let physical_pages_dir = match env("DARNER_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
             Some(_) => None,
-            None => directory,
+            None => directory
+                .or_else(|| wine_disk(&cache_dir).then(|| cache_dir.join("physical-pages"))),
         };
         if is_within(&data_dir, &cache_dir)? {
             anyhow::bail!(
@@ -148,6 +164,9 @@ impl Config {
     /// will use it, and returns an absolute path that remains valid if the
     /// title changes the process working directory.
     pub fn prepare_page_files(&self) -> Result<Option<PathBuf>> {
+        if let Some(choice) = wine::CHOICE.get() {
+            println!("physical pages : {choice}");
+        }
         self.physical_pages_dir
             .as_ref()
             .map(|dir| checked_dir(std::path::absolute(dir)?))
@@ -254,6 +273,141 @@ fn default_dir(
         .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set DARNER_CACHE_DIR and DARNER_DATA_DIR")?;
     Ok(base.join("darner").join(name))
+}
+
+/// The default of `DARNER_FILE_BACKED_PAGES` under Wine (Proton included): the
+/// game's physical pool in sparse files in the cache folder, not in the page
+/// file, when that folder is on a disk of this PC. On tmpfs the files would sit
+/// in RAM all the same, and on a network share every page would cross the network.
+mod wine {
+    // Only Windows builds (which run under Wine) and the tests read the mount table.
+    #![cfg_attr(not(any(windows, test)), allow(dead_code))]
+
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    /// What the default came to and why, for the run's log (set once, under Wine only).
+    pub(super) static CHOICE: OnceLock<String> = OnceLock::new();
+
+    /// File systems whose files are not on a disk of this PC.
+    const NOT_A_DISK: &[&str] = &[
+        "tmpfs", "ramfs", "devtmpfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "virtiofs",
+        "ceph", "glusterfs", "afs", "fuse.sshfs", "fuse.rclone",
+    ];
+
+    pub(super) fn is_a_disk(fs: &str) -> bool {
+        !NOT_A_DISK.contains(&fs)
+    }
+
+    /// The file system type of the mount that holds `unix` (an absolute Linux
+    /// path), from the text of `/proc/self/mountinfo`: the longest mount point
+    /// that contains it.
+    pub(super) fn fs_type_of(mountinfo: &str, unix: &str) -> Option<String> {
+        let mut best: Option<(usize, &str)> = None;
+        for line in mountinfo.lines() {
+            let Some((left, right)) = line.split_once(" - ") else { continue };
+            let (Some(point), Some(fs)) = (left.split(' ').nth(4), right.split(' ').next()) else {
+                continue;
+            };
+            let point = unescape(point);
+            let inside = point == "/"
+                || unix == point
+                || unix.strip_prefix(point.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if inside && best.is_none_or(|(len, _)| point.len() > len) {
+                best = Some((point.len(), fs));
+            }
+        }
+        best.map(|(_, fs)| fs.to_owned())
+    }
+
+    /// Mount points write a space, tab, newline or backslash as an octal escape (`\040`).
+    fn unescape(field: &str) -> String {
+        let bytes = field.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let octal = bytes.get(i + 1..i + 4).filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+            match (bytes[i], octal) {
+                (b'\\', Some(d)) => {
+                    out.push(d.iter().fold(0u8, |v, b| v.wrapping_mul(8).wrapping_add(b - b'0')));
+                    i += 4;
+                }
+                (b, _) => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Under Wine, whether `cache` is on a disk; notes the choice in [`CHOICE`].
+    /// Off Wine, or when the folder's file system can't be told, false.
+    #[cfg(windows)]
+    pub(super) fn cache_on_a_disk(cache: &Path) -> bool {
+        let Some(unix) = unix_path(cache) else { return false };
+        // Wine maps the Linux root to Z:.
+        let fs = std::fs::read_to_string(r"Z:\proc\self\mountinfo")
+            .ok()
+            .and_then(|text| fs_type_of(&text, &unix));
+        let (on, why) = match fs.as_deref() {
+            Some(fs) if is_a_disk(fs) => {
+                (true, format!("in files in the cache folder ({fs}), on by default under Wine (DARNER_FILE_BACKED_PAGES=0: the page file)"))
+            }
+            Some(fs) => (false, format!("in the page file: the cache folder is on {fs}, not a disk (DARNER_FILE_BACKED_PAGES=1: files there anyway)")),
+            None => (false, format!("in the page file: the cache folder's file system ({unix}) could not be told (DARNER_FILE_BACKED_PAGES=1: files)")),
+        };
+        let _ = CHOICE.set(why);
+        on
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn cache_on_a_disk(_: &Path) -> bool {
+        false
+    }
+
+    /// The Linux path of `path` (or of its nearest folder that has one), from
+    /// Wine's `kernel32!wine_get_unix_file_name`; none off Wine.
+    #[cfg(windows)]
+    fn unix_path(path: &Path) -> Option<String> {
+        use core::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+            fn GetProcessHeap() -> *mut c_void;
+            fn HeapFree(heap: *mut c_void, flags: u32, memory: *mut c_void) -> i32;
+        }
+        type ToUnix = unsafe extern "system" fn(*const u16) -> *mut u8;
+        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: both names end in NUL; kernel32 is loaded in every process.
+        let found = unsafe {
+            GetProcAddress(GetModuleHandleW(kernel32.as_ptr()), c"wine_get_unix_file_name".as_ptr().cast())
+        };
+        if found.is_null() {
+            return None;
+        }
+        // SAFETY: Wine's export has this signature: a NUL-terminated wide path in,
+        // a NUL-terminated string from the process heap (or null) out.
+        let to_unix = unsafe { std::mem::transmute::<*const c_void, ToUnix>(found) };
+        let path = std::path::absolute(path).ok()?;
+        path.ancestors().find_map(|dir| {
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: `wide` ends in NUL and outlives the call.
+            let unix = unsafe { to_unix(wide.as_ptr()) };
+            if unix.is_null() {
+                return None;
+            }
+            // SAFETY: a NUL-terminated string Wine allocated on the process heap,
+            // read once and then freed there.
+            unsafe {
+                let text = std::ffi::CStr::from_ptr(unix.cast()).to_string_lossy().into_owned();
+                HeapFree(GetProcessHeap(), 0, unix.cast());
+                Some(text)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +562,55 @@ mod tests {
         assert_eq!(resolve(disk, None), Some("pool".into()));
         assert_eq!(resolve(disk, Some("0")), None);
         assert_eq!(resolve(disk, Some("1")), Some("pool".into()));
+    }
+
+    #[test]
+    fn page_files_default_on_where_the_cache_is_on_a_disk_under_wine() {
+        let resolve = |text: &str, switch: Option<&str>, disk: bool| {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            Config::resolve_with(
+                file.paths,
+                None,
+                |key| match key {
+                    "DARNER_FILE_BACKED_PAGES" => switch.map(OsString::from),
+                    "DARNER_HOME" => Some(OsString::from("home")),
+                    _ => None,
+                },
+                |_| disk,
+            )
+            .unwrap()
+            .physical_pages_dir
+        };
+        let cache = "[paths]\ncache_dir = 'cache'";
+        let pool = "[paths]\nphysical_pages_dir = 'pool'";
+        let pages = Some(Path::new("cache").join("physical-pages"));
+        assert_eq!(resolve(cache, None, true), pages);
+        assert_eq!(resolve(cache, None, false), None);
+        // The switch and the file's folder still win.
+        assert_eq!(resolve(cache, Some("0"), true), None);
+        assert_eq!(resolve(cache, Some("1"), false), pages);
+        assert_eq!(resolve(pool, None, true), Some("pool".into()));
+        assert_eq!(resolve(pool, Some("0"), true), None);
+    }
+
+    #[test]
+    fn the_mount_that_holds_a_path_is_the_longest_that_contains_it() {
+        let mountinfo = "\
+21 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+25 21 0:22 / /dev/shm rw,nosuid shared:3 - tmpfs tmpfs rw
+30 21 0:40 / /home/me/net\\040share rw shared:9 - cifs //nas/share rw
+31 21 259:3 / /home/me/games rw shared:10 - btrfs /dev/nvme1n1p1 rw
+";
+        let fs = |path: &str| wine::fs_type_of(mountinfo, path);
+        assert_eq!(fs("/home/me/darner/cache").as_deref(), Some("ext4"));
+        assert_eq!(fs("/dev/shm/darner").as_deref(), Some("tmpfs"));
+        assert_eq!(fs("/home/me/games/darner/cache").as_deref(), Some("btrfs"));
+        // A longer name that only starts with a mount point is not inside it.
+        assert_eq!(fs("/home/me/gamesx/cache").as_deref(), Some("ext4"));
+        assert_eq!(fs("/home/me/net share/cache").as_deref(), Some("cifs"));
+        assert_eq!(wine::fs_type_of("", "/x"), None);
+        assert!(wine::is_a_disk("ext4") && wine::is_a_disk("btrfs") && wine::is_a_disk("xfs"));
+        assert!(!wine::is_a_disk("tmpfs") && !wine::is_a_disk("cifs") && !wine::is_a_disk("nfs4"));
     }
 
     #[test]
