@@ -1324,6 +1324,16 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// The view recorded in already-read 32-byte slot `words`, if one is (and
+/// its resource is alive).
+pub(crate) fn view_from(words: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -1358,14 +1368,20 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// The staged-view record in already-read 32-byte slot `words` (not a
+/// constant buffer view).
+pub(crate) fn staged_record_from(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from(read_record::<8>(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1713,3 +1729,27 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_record_from_and_view_from_decode_inline_constant() {
+        let addr = 0x1234_5678_9AB0u64;
+        let size = 512u32;
+        let [i, generation] = constant_words(addr, size).expect("inline constant");
+        let words = [VIEW_TAG, i, generation, 1, 2, 3, 4, 5];
+        assert!(staged_record_from(words).is_none());
+        assert_eq!(view_from(words), Some(View::Constant(addr, size)));
+    }
+
+    #[test]
+    fn staged_record_from_keeps_non_constant_and_rejects_bad_tag() {
+        let words = [VIEW_TAG, 7, 11, 100, 200, 300, 400, 500];
+        let rec = staged_record_from(words).expect("non-constant tag should yield staged record");
+        assert_eq!((rec.i, rec.generation, rec.carried), (7, 11, [100, 200, 300, 400, 500]));
+        assert!(staged_record_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
+        assert!(view_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
+    }
+}
