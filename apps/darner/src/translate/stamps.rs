@@ -14,11 +14,29 @@
 //! written beside and renamed over, so a process appending to the old one loses at most a
 //! line (the file is then read again), never gains a wrong one. A torn line is dropped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{Metadata, OpenOptions};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The key of a finished-file list includes the effective limits of named
+/// programs. The new key also separates older lists whose limits are unknown.
+pub(super) fn key_for_build(build: &str, limits: &[(String, u32)]) -> String {
+    // Translation uses the first limit for each program.
+    let mut by_program = BTreeMap::new();
+    for (program, limit) in limits {
+        by_program.entry(program.as_str()).or_insert(*limit);
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"darner-precompile-program-loop-limits\0");
+    hash.update(build.as_bytes());
+    hash.update(b"\0");
+    for (program, limit) in by_program {
+        hash.update(program.as_bytes()).update(&limit.to_le_bytes());
+    }
+    hash.finalize().to_hex().to_string()
+}
 
 /// The list's name for `key`, in the shader cache's folder.
 pub fn file_for(key: &str) -> String {
@@ -157,6 +175,37 @@ mod tests {
         assert!(second.is_done(file, 10, 5));
         // Windows paths are not case-sensitive.
         assert!(second.is_done(Path::new("c:\\title\\A.PACK"), 10, 5));
+    }
+
+    #[test]
+    fn changing_a_named_loop_limit_reopens_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = Path::new("synthetic.pack");
+        let build = "translator-1";
+        let program = "0123456789abcdef".to_owned();
+        let before = key_for_build(build, &[(program.clone(), 32)]);
+        let after = key_for_build(build, &[(program, 64)]);
+
+        let mut legacy = Stamps::open(dir.path(), build, "0");
+        legacy.record(file, 10, 5);
+        let empty = key_for_build(build, &[]);
+        assert!(!Stamps::open(dir.path(), &empty, "0").is_done(file, 10, 5));
+
+        let mut stamps = Stamps::open(dir.path(), &before, "0");
+        stamps.record(file, 10, 5);
+        assert!(Stamps::open(dir.path(), &before, "0").is_done(file, 10, 5));
+        assert!(!Stamps::open(dir.path(), &after, "0").is_done(file, 10, 5));
+    }
+
+    #[test]
+    fn the_key_uses_each_programs_first_limit_in_any_order() {
+        let first = "0123456789abcdef".to_owned();
+        let second = "fedcba9876543210".to_owned();
+        let key = key_for_build("translator-1", &[(first.clone(), 32), (second.clone(), 64)]);
+        let reordered = [(second.clone(), 64), (first.clone(), 32), (first.clone(), 128)];
+        assert_eq!(key_for_build("translator-1", &reordered), key);
+        let first_wins = [(first.clone(), 128), (second, 64), (first, 32)];
+        assert_ne!(key_for_build("translator-1", &first_wins), key);
     }
 
     #[test]

@@ -667,7 +667,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             Some((d3d12x::shader_build_key()?, d3d12x::shader_cache_generation()?))
         })
         .flatten()
-        .map(|(key, generation)| stamps::Stamps::open(&shaders, &key, &generation));
+        .map(|(build, generation)| {
+            let key = stamps::key_for_build(&build, emit::program_loop_limits());
+            stamps::Stamps::open(&shaders, &key, &generation)
+        });
     let (mut skipped, mut unlisted) = (0, 0);
     let paths = crate::default_paths(paths)?;
     let threads =
