@@ -123,6 +123,10 @@ or pass -Build.
 .\scripts\bench.ps1 -Label rt0-dlssq -RayTracing off -Dlss quality -Seconds 360 -CaptureEvery 0
 
 .EXAMPLE
+# The roadmap's "Done means" preset: Series X, native 1440p, DLSS off, ray tracing on.
+.\scripts\bench.ps1 -Goal -Label goal-baseline
+
+.EXAMPLE
 # Summarise an earlier run again, over another window.
 .\scripts\bench.ps1 -From <run folder> -Warmup 60 -Seconds 120
 #>
@@ -130,6 +134,10 @@ or pass -Build.
 param(
     # A name for the run folder and the summary.
     [string]$Label = 'run',
+    # Preset for what the roadmap's "Done means" measures: Series X profile,
+    # native 1440p, -Dlss off, -RayTracing on (and -FrameGen off). Recorded in
+    # the summary as preset 'goal'.
+    [switch]$Goal,
     # Switches for this run: @{ DARNER_RELAY = '0' }, or 'DARNER_RELAY=0'
     # (several as a list), which also passes through `powershell -File`.
     # A comma after a value, with no '=' in what follows, is part of the value ('A=1,2,3');
@@ -214,6 +222,22 @@ if ($Switches -isnot [hashtable]) {
     }
     $Switches = $table
 }
+$preset = $null
+if ($Goal -and -not $From -and -not $Compare) {
+    if ($PSBoundParameters.ContainsKey('Dlss') -and $Dlss -ne 'off') {
+        throw "-Goal measures native 1440p with -Dlss off, not -Dlss $Dlss"
+    }
+    if ($PSBoundParameters.ContainsKey('RayTracing') -and $RayTracing -ne 'on') {
+        throw "-Goal measures with -RayTracing on, not -RayTracing $RayTracing"
+    }
+    if ($PSBoundParameters.ContainsKey('FrameGen') -and $FrameGen -ne 'off') {
+        throw "-Goal measures rendered frames with -FrameGen off, not -FrameGen $FrameGen"
+    }
+    $preset = 'goal'
+    $Dlss = 'off'
+    $RayTracing = 'on'
+    $FrameGen = 'off'
+}
 # -Soak: 7200 s, or what -Seconds says (said here, and never called a two-hour soak); the route repeats.
 if ($Soak -and -not $PSBoundParameters.ContainsKey('Seconds')) { $Seconds = 7200 }
 if ($Soak -and -not $From -and -not $Compare) {
@@ -279,7 +303,10 @@ function Show-Compare([string[]]$dirs) {
     ('|' + ('---|' * ($metrics.Count + 11)))
     foreach ($r in $runs) {
         $cells = ($metrics | ForEach-Object { Format-Number $r.median.($_.key) }) -join ' | '
-        $setup = if ($r.config) { 'RT ' + $r.config.ray_tracing + ', DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation } else { '-' }
+        $setup = if ($r.config) {
+            $p = if ($r.config.preset) { $r.config.preset + ': ' } else { '' }
+            $p + 'RT ' + $r.config.ray_tracing + ', DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation
+        } else { '-' }
         ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
             (Format-Number $r.load.vram_mb) + ' (' + (Format-Number $r.load.vram_peak_mb) + ') | ' +
@@ -333,6 +360,7 @@ function Show-Compare([string[]]$dirs) {
     # Runs not set up alike are not compared as if they were: say where they differ.
     $traits = [ordered]@{
         window   = { param($r) $r.window }
+        preset   = { param($r) if ($r.config -and $r.config.preset) { $r.config.preset } else { 'none' } }
         route    = { param($r) $r.config.route }
         setup    = { param($r) if ($r.config) { ($r.config.ray_tracing, $r.config.dlss, $r.config.frame_generation, $r.config.pipeline_book, $r.config.flicker_detect) -join '/' } }
         switches = { param($r) (@($r.switches.PSObject.Properties | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
@@ -1054,7 +1082,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('- switches: ' + $switchText)
     if ($facts.config) {
         $c = $facts.config
-        $md.Add('- setup: ray tracing ' + $c.ray_tracing + ', DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
+        $presetText = if ($c.preset) { $c.preset } else { 'none' }
+        $profileText = if ($c.console -and $c.resolution) { ', ' + $c.console + ' native ' + $c.resolution + 'p' } else { '' }
+        $md.Add('- setup: preset ' + $presetText + $profileText + ', ray tracing ' + $c.ray_tracing + ', DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
             ', pipeline book ' + $c.pipeline_book + '; fps and frame times are frames the title renders (not generated ones)')
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
@@ -1313,7 +1343,7 @@ if ($Route) {
     }
 }
 foreach ($k in $Switches.Keys) { $playSet[$k] = [string]$Switches[$k] }
-$playArgs = @('play', "`"$Exe`"", '--dlss', $Dlss)
+$playArgs = @('play', "`"$Exe`"", '--res', '1440', '--dlss', $Dlss)
 if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
@@ -1333,6 +1363,9 @@ if ($soakRoute) {
     if ($CaptureEvery -gt 0) { Write-Host "soak: a frame is also captured every $CaptureEvery s for the whole run (-CaptureEvery 0: none)" }
 }
 $config = [ordered]@{
+    preset           = $preset
+    console          = 'series-x'
+    resolution       = '1440'
     ray_tracing      = $RayTracing
     dlss             = $Dlss
     frame_generation = $FrameGen
@@ -1360,6 +1393,9 @@ if (Test-Path -LiteralPath $menuFile) {
     }
     foreach ($k in $expect.Keys) {
         if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add("$k=$($saved[$k]) (the run wants $($expect[$k]))") }
+    }
+    if ($saved['DARNER_MENU_PRESET'] -eq 'ultra' -or (-not $saved.ContainsKey('DARNER_MENU_PRESET') -and $saved['DARNER_MENU_ULTRA'] -eq '1')) {
+        $clash.Add('ultra performance preset is saved in the F1 menu (forces series-s and DLSS performance)')
     }
     if ($saved.ContainsKey('DARNER_MENU_FRAMEGEN')) {
         $fg = $saved['DARNER_MENU_FRAMEGEN']
@@ -1622,6 +1658,7 @@ function Complete-Run {
     $crashCutoff = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     # What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
     $effective = [ordered]@{}
+    $header = $null
     try {
         $named = @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Where-Object { $_ -match '^Log: (.+)$' })
         if ($named.Count) {
@@ -1641,6 +1678,14 @@ function Complete-Run {
         $bvh = $effective['DARNER_BVH_BUILDER']
         if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's DARNER_BVH_BUILDER is '$bvh'") }
         if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's DARNER_BVH_BUILDER is 1") }
+        if ($Goal) {
+            if ($header -and $header -notmatch '\bconsole=series-x\b') {
+                $menuNotes.Add("preset 'goal' asked for console=series-x, but play's log header did not record it")
+            }
+            if ($effective['DARNER_NATIVE_1440P'] -ne '1' -or $effective['DARNER_NATIVE_SIZE']) {
+                $menuNotes.Add("preset 'goal' asked for native 1440p, but play's effective resolution switches differed")
+            }
+        }
     }
     $cards = @(Get-CimInstance Win32_VideoController)
     # `-dirty`: the build may hold changes that are not in the commit. No git (or
