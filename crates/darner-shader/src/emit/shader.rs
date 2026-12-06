@@ -451,6 +451,34 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // A buffer offset or element index stays below 2 GiB of bytes (ported from larp v1.1.0,
+        // `crates/larp-shader/src/emit/shader.rs:448-480`). Wrapped offsets near 2^32 (e.g.
+        // `(x - 1) * stride`) read zeros on console and bounded hosts, but can fault or hang
+        // when added to the buffer's address without bounding (NVIDIA under vkd3d-proton).
+        // Clamped, the access still lands past every host buffer and is bounded as before.
+        let bounded: Vec<V>;
+        let args = match opcode {
+            // rawBufferLoad (139), rawBufferStore (140): byte offset at arg 1.
+            // bufferLoad (68), bufferStore (69): element index (elements <= 16 B) at arg 1.
+            // atomicCompareExchange (79): first coordinate at arg 1.
+            // atomicBinOp (78): first coordinate at arg 2 (arg 1 is atomicOp).
+            139 | 140 | 68 | 69 | 79 | 78 => {
+                let at = if opcode == 78 { 2 } else { 1 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let i32t = self.t.i32;
+                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                    let last = self.m.i32(most);
+                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    let mut all = args.to_vec();
+                    all[at] = v;
+                    bounded = all;
+                    &bounded[..]
+                } else {
+                    args
+                }
+            }
+            _ => args,
+        };
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -1411,5 +1439,40 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn buffer_ops_clamp_offset_below_2_gib() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.m.undef(s.t.handle);
+        let off = s.m.i32(0xffff_ff00);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let inst = |v| match v {
+            V::Inst(i) => i,
+            other => panic!("expected V::Inst, got {other:?}"),
+        };
+
+        // Non-buffer op (binary.i32 = 40): does not insert a clamp or recurse.
+        let v0 = inst(s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[off, zero]));
+        let v1 = inst(s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[V::Inst(v0), zero]));
+        assert_eq!(v1 - v0, 1);
+
+        // rawBufferLoad (139): inserts one umin clamp (opcode 40) on arg 1 before the call.
+        let v2 = inst(s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.i32, 139, &[h, off, undef, zero, zero]));
+        assert_eq!(v2 - v1, 2);
+
+        // bufferLoad (68): inserts one umin clamp (opcode 40) on arg 1 before the call.
+        let v3 = inst(s.op(b, "bufferLoad.i32", Attr::ReadOnly, s.t.i32, 68, &[h, off, undef]));
+        assert_eq!(v3 - v2, 2);
+
+        // atomicBinOp (78): inserts one umin clamp (opcode 40) on arg 2 (first coordinate).
+        let v4 = inst(s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[h, zero, off, undef, undef, zero]));
+        assert_eq!(v4 - v3, 2);
+
+        // atomicCompareExchange (79): inserts one umin clamp (opcode 40) on arg 1.
+        let v5 = inst(s.op(b, "atomicCompareExchange.i32", Attr::NoUnwind, s.t.i32, 79, &[h, off, undef, undef, zero, zero]));
+        assert_eq!(v5 - v4, 2);
     }
 }
