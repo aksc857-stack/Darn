@@ -269,6 +269,12 @@ fn slow_sticks(sticks: &[Stick]) -> Option<(u32, u32)> {
     if desktop.is_empty() || desktop.len() != sticks.len() {
         return None;
     }
+    // DDR5 with more than two sticks runs two per channel, and boards rarely train a kit's
+    // rated speed that way (4 x 32 GB of a 6000 kit held 3600 on AM5, #540): the gap is the
+    // board's limit, not XMP/EXPO left off, so the BIOS hint would send the owner the wrong way.
+    if desktop.len() > 2 && desktop.iter().any(|s| s.kind == DDR5) {
+        return None;
+    }
     // The slowest stick's speed is the one they all run at.
     let running = desktop.iter().map(|s| s.configured).filter(|&v| v > 0).min()?;
     // What all of them are made for: the lowest any one of them says.
@@ -462,6 +468,19 @@ mod tests {
         assert_eq!(slow_sticks(&[stick(DDR5, 0x0D, 4800, 4800, "KF560S40IB-16")]), None);
         assert_eq!(slow_sticks(&[stick(0x23, 0x0B, 6400, 6400, "")]), None);
         assert_eq!(slow_sticks(&[]), None);
+    }
+
+    #[test]
+    fn four_ddr5_sticks_below_their_rating_are_not_called_xmp_off() {
+        // #540: 4 x 32 GB of a Kingston Fury 6000 kit at 3600, two per channel on AM5.
+        let four: [Stick; 4] = std::array::from_fn(|_| stick(DDR5, DIMM, 4800, 3600, "KF560C36-32"));
+        assert_eq!(part_speed("KF560C36-32"), Some(6000));
+        assert_eq!(slow_sticks(&four), None);
+        // The same kit as two sticks at 3600 is still a rated speed left unused.
+        assert_eq!(slow_sticks(&four[..2]), Some((3600, 6000)));
+        // Four DDR4 sticks commonly run their XMP speed, so they are still checked.
+        let ddr4: [Stick; 4] = std::array::from_fn(|_| stick(DDR4, DIMM, 2133, 2133, "F4-3600C16-16GTZNC"));
+        assert_eq!(slow_sticks(&ddr4), Some((2133, 3600)));
     }
 
     #[test]
