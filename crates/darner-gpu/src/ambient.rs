@@ -49,6 +49,10 @@
 //! `DARNER_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `DARNER_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
+//! `DARNER_AMBIENT_ROOM=<multiple>`: lamps, windows and glass doors in view
+//! count no brighter than that multiple of the room's level, and the room's
+//! slow mean is of the rest, so turning the camera does not carry the light
+//! of the walls with it ([`room`], #583).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `DARNER_AMBIENT_AIR`
@@ -257,6 +261,35 @@ fn hold() -> f32 {
     })
 }
 
+/// `DARNER_AMBIENT_ROOM=<multiple>` (over 1, at most 1000; unset, 0 or 1 and under: off) (#583):
+/// a sample of what the visible surfaces send out counts no brighter than that multiple of the
+/// room's level (the slow mean) instead of the fixed 20, and the slow mean leaves out the cells
+/// at half that bound or more, so it is the level of the walls, not of the lamps, windows and
+/// glass doors in view. Off, a glass door coming into view raised the estimate on every other
+/// surface 24 times, and turning away took it back within a second (#583's records: the bright
+/// cells are 0.5 % to 32 % of the cells and 50 % to 95 % of their light). With it the room's
+/// level falls four times slower than it rises, as with `DARNER_AMBIENT_HOLD`. The bound is
+/// never under 0.001, so a room whose level went to nothing can rise again: when fewer than
+/// half the cells are under the bound, the mean takes all of them (bounded), up to that multiple
+/// higher a frame. Not measured in the game: the multiple is for an A/B (8: what #583 calls a
+/// bright cell).
+fn room() -> f32 {
+    static ROOM: OnceLock<f32> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let multiple = room_from(std::env::var("DARNER_AMBIENT_ROOM").ok().as_deref());
+        if multiple > 0.0 {
+            tracing::info!(multiple, "the stand-in bounds bright surfaces by the room's level (DARNER_AMBIENT_ROOM)");
+        }
+        multiple
+    })
+}
+
+/// [`room`] from its setting.
+fn room_from(set: Option<&str>) -> f32 {
+    let multiple = set.and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+    if multiple.is_finite() && multiple > 1.0 { multiple.min(1000.0) } else { 0.0 }
+}
+
 fn bounds() -> (f32, f32) {
     match band_now() {
         Some(band) => bounds_of(Some(band), crate::pipeline::rays_found()),
@@ -412,6 +445,17 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define HOLD 0.0
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
+// `DARNER_AMBIENT_ROOM` (#583): a sample counts no brighter than ROOM times
+// the room's level (the slow mean, from the frames before), and the slow mean
+// leaves out the cells at half that or more. 0: the fixed bound of 20.
+#ifndef ROOM
+#define ROOM 0.0
+#endif
+// How bright a sample may count. Never under 0.001, so that a room whose
+// level went to nothing can rise again.
+float room_bound(float4 room) {
+    return ROOM > 0.0 && room.a > 0.0 ? clamp(ROOM * dot(room.rgb, LUMA), 0.001, 20.0) : 20.0;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -428,13 +472,14 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+    float bound = room_bound(cells[CELLS]);
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / bound);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -444,11 +489,21 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+    // With ROOM, the cells at half the bound or more (lamps, windows, glass)
+    // are left out: what is left is the level of the room.
+    float top = ROOM > 0.0 && was.a > 0.0 ? 0.5 * room_bound(was) : 1e30;
+    float3 sum = 0, kept = 0;
+    float n = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 L = cells[i].rgb;
+        sum += L;
+        if (dot(L, LUMA) < top) { kept += L; n += 1.0; }
+    }
+    // Fewer than half under it: the room is brighter than its level says
+    // (a lamp came on, the door to the street opened), so all of them count.
+    float3 now = ROOM > 0.0 && n >= 0.5 * CELLS ? kept / n : sum / CELLS;
+    float rate = (HOLD > 0.0 || ROOM > 0.0) && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
 #endif
@@ -792,7 +847,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{SOURCE}", hold()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n#define ROOM {:?}\n{SOURCE}", hold(), room()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1301,6 +1356,8 @@ mod tests {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP\n#define ROOM 8.0", s!("keep")),
+            ("KEEP\n#define ROOM 8.0", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
@@ -2066,5 +2123,178 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no D3D12 device available for ambient chroma test");
+    }
+
+    #[test]
+    fn room_setting_is_a_multiple_over_one() {
+        for set in [None, Some(""), Some("0"), Some("1"), Some("0.5"), Some("-8"), Some("nan"), Some("inf"), Some("off")] {
+            assert_eq!(room_from(set), 0.0, "{set:?}");
+        }
+        assert_eq!(room_from(Some(" 8 ")), 8.0);
+        assert_eq!(room_from(Some("1e9")), 1000.0);
+    }
+
+    /// `keep` then `mean` on WARP with `ROOM` at `room`, a frame for each picture in `frames`
+    /// (each cell's luminance, grey, one texel a cell), the slow mean following at once
+    /// (`follow` 1): the room's level after each frame, and the cells of the last frame.
+    /// `None` without a WARP adapter.
+    fn keep_and_mean(room: f32, frames: &[Vec<f32>]) -> Option<(Vec<f32>, Vec<f32>)> {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
+
+        if crate::resource::on_wine() {
+            return None;
+        }
+        let mut gpu = WarpHarness::new()?;
+        let source = |entry| {
+            crate::host::compile(&format!("#define KEEP\n#define ROOM {room:?}\n{SOURCE}"), entry, s!("cs_5_1")).unwrap()
+        };
+        let (keep_code, mean_code) = (source(s!("keep")), source(s!("mean")));
+        let (cx, cy) = (64usize, 36usize);
+        let (_cells, cells_at, cells_gpu) = gpu.shared_buffer(CELL_BYTES);
+        let pitch = cx as u32 * 16;
+        let (upload, upload_at, _) = gpu.upload_buffer(u64::from(pitch) * cy as u64);
+        // SAFETY: plain D3D12 creations on the harness's device; the mapped buffers and the
+        // texture live until `submit_and_wait` has seen the list complete, and the CPU reads
+        // and writes them only between submissions.
+        unsafe {
+            std::ptr::write_bytes(cells_at, 0, CELL_BYTES as usize);
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &keep_code).unwrap();
+            let pipeline = |code: &[u8]| -> ID3D12PipelineState {
+                gpu.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let (keep, mean) = (pipeline(&keep_code), pipeline(&mean_code));
+            let heap: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let (cpu0, gpu0) = (heap.GetCPUDescriptorHandleForHeapStart(), heap.GetGPUDescriptorHandleForHeapStart());
+            // The depth: keep and mean do not read it, a null view.
+            let null_depth = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            gpu.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_depth as *const _), cpu0);
+            let mut levels = Vec::new();
+            for frame in frames {
+                for (i, &l) in frame.iter().enumerate() {
+                    std::ptr::copy_nonoverlapping([l, l, l, 1.0f32].as_ptr(), upload_at.cast::<f32>().add(i * 4), 4);
+                }
+                let mut texture: Option<ID3D12Resource> = None;
+                gpu.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: cx as u64,
+                            Height: cy as u32,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut texture,
+                    )
+                    .unwrap();
+                let texture = texture.unwrap();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step as usize };
+                gpu.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, cpu1);
+                let placed = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: cx as u32,
+                                Height: cy as u32,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let image = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let l = &gpu.list;
+                l.CopyTextureRegion(&image, 0, 0, 0, &placed, None);
+                crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&root);
+                let mut words = [0u32; WORDS];
+                words[8] = 1.0f32.to_bits(); // follow: the slow mean is this frame's
+                l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, gpu0);
+                l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + u64::from(step) });
+                l.SetComputeRootUnorderedAccessView(3, cells_gpu);
+                // The points: neither pass reads them.
+                l.SetComputeRootUnorderedAccessView(4, cells_gpu);
+                l.SetPipelineState(&keep);
+                l.Dispatch((cx / 8) as u32, (cy / 4) as u32, 1);
+                uav_barrier(l);
+                l.SetPipelineState(&mean);
+                l.Dispatch(1, 1, 1);
+                gpu.submit_and_wait();
+                // Grey: green is the luminance.
+                levels.push(*cells_at.cast::<f32>().add(CELLS as usize * 4 + 1));
+            }
+            let last = (0..CELLS as usize).map(|i| *cells_at.cast::<f32>().add(i * 4 + 1)).collect();
+            Some((levels, last))
+        }
+    }
+
+    /// #583: with `ROOM`, a glass door coming into view (a sixth of the cells at 20, the walls
+    /// at 0.011, as #583 measured) leaves the room's level where the walls put it, and the
+    /// door's cells count no brighter than ROOM times it; without it the level is the door's.
+    /// And a room whose level went to nothing rises again when the lamps come on.
+    #[test]
+    fn room_bound_keeps_a_bright_door_from_setting_the_level() {
+        let cells = CELLS as usize;
+        let walls = vec![0.011f32; cells];
+        // The door: the left 11 columns of cells (396 of 2304).
+        let door: Vec<f32> = (0..cells).map(|i| if i % 64 < 11 { 20.0 } else { 0.011 }).collect();
+        let Some((with, last)) = keep_and_mean(8.0, &[walls.clone(), door.clone()]) else {
+            eprintln!("no WARP adapter; skipped");
+            return;
+        };
+        assert!((with[0] - 0.011).abs() < 1e-4, "walls only: {with:?}");
+        assert!((with[1] - 0.011).abs() < 1e-4, "the door set the room's level: {with:?}");
+        assert!(last[0] <= 8.0 * 0.011 * 1.01 && last[0] > 0.011, "a door cell counts {}", last[0]);
+        assert!((last[11] - 0.011).abs() < 1e-4, "a wall cell counts {}", last[11]);
+
+        // The same without it: what #583 measured.
+        let (without, last_without) = keep_and_mean(0.0, &[walls, door]).unwrap();
+        assert!(without[1] > 100.0 * 0.011, "the door does not set the level without ROOM: {without:?}");
+        assert!((last_without[0] - 20.0).abs() < 0.01, "a door cell counts {}", last_without[0]);
+
+        // Night: the level went to nothing, then the lamps light every surface at 0.05.
+        let dark = vec![1e-5f32; cells];
+        let lit = vec![0.05f32; cells];
+        let frames = [dark, lit.clone(), lit.clone(), lit.clone(), lit.clone(), lit];
+        let (rise, _) = keep_and_mean(8.0, &frames).unwrap();
+        assert!((rise[5] - 0.05).abs() < 1e-3, "the level did not rise again: {rise:?}");
     }
 }
