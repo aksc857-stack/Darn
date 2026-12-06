@@ -917,6 +917,10 @@ pub(crate) fn warm() -> bool {
     OPENED.load(Ordering::Relaxed) == 2
 }
 
+pub(super) fn open_saved() -> bool {
+    library().is_some_and(|library| library.warm)
+}
+
 /// `DARNER_LIBRARY_SHARDS=n` (2 to 16): loads spread over `n` host
 /// libraries by name, so that they do not all wait in one library object's
 /// own synchronisation. The first is the library; the others are made from

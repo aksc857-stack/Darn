@@ -207,13 +207,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    // A shared mark means "stored in the library": without the library's file it is not trusted.
-    let library_dir = library_folder(&dir, std::env::var_os("DARNER_LIBRARY_DIR"));
-    let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
-    if !library_there {
-        println!("DARNER_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
+    // Shared marks were written for pipelines stored in the host library. Use
+    // the same adapter selection and library validation as the writer.
+    let reuse_marks = !shared || (!again && !listed.is_empty() && known::use_saved_library(dir.with_file_name("shaders")));
+    if shared && !again && !listed.is_empty() && !reuse_marks {
+        let root = library_folder(&dir, std::env::var_os("DARNER_LIBRARY_DIR"));
+        println!("DARNER_WARM_SHARED: no usable host pipeline library in {}, earlier marks do not count", root.display());
     }
-    let done = if library_there { done_names(&listed, &marks) } else { HashSet::new() };
+    let done = if reuse_marks { done_names(&listed, &marks) } else { HashSet::new() };
     // `--again` and `DARNER_WARM_BAD=0`: those that ended a process are tried again too.
     let listed_bad = if again || std::env::var_os("DARNER_WARM_BAD").is_some_and(|v| v == "0") {
         String::new()
@@ -390,9 +391,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
     Ok(())
 }
-
-/// The library's file in the pipelines folder (`pipeline/library.rs`).
-const LIBRARY_FILE: &str = "host-pipelines.bin";
 
 /// The folder that holds the library's file: `DARNER_LIBRARY_DIR` when it names one (a
 /// library shared by several cache folders, as proposed upstream in #1583), else the

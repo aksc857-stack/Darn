@@ -535,6 +535,13 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// Opens the library for the selected device and reports whether it accepted
+/// the saved contents. Shared warm marks are trusted only in that case.
+pub fn use_saved_library(shaders: PathBuf) -> bool {
+    use_library(shaders);
+    super::library::open_saved()
+}
+
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);
