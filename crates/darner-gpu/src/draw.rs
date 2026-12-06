@@ -2979,6 +2979,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = darner_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _rec = crate::framewaits::rec(crate::framewaits::Rec::Bind);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3957,7 +3958,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                let _rec = crate::framewaits::rec(crate::framewaits::Rec::D3dDraw);
+                unsafe { list.list.Dispatch(x, y, z) };
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4764,7 +4768,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            {
+                let _rec = crate::framewaits::rec(crate::framewaits::Rec::D3dDraw);
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -4882,6 +4889,7 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let _rec = crate::framewaits::rec(crate::framewaits::Rec::TableLists);
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -6166,10 +6174,13 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _rec = crate::framewaits::rec(crate::framewaits::Rec::D3dDraw);
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6337,10 +6348,13 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            {
+                let _rec = crate::framewaits::rec(crate::framewaits::Rec::D3dDraw);
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

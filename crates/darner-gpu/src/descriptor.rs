@@ -1393,6 +1393,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -1407,6 +1408,7 @@ pub(crate) extern "system" fn create_srv(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1419,6 +1421,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1433,6 +1436,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
@@ -1495,12 +1499,12 @@ fn event_record(handle: u64, view: View) {
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, _)) = shader_slot(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return f();
     };
     if let Some(host) = heap.host.get() {
         return match host {
-            Some(host) => host.apart(f),
+            Some(host) => host.apart(index, f),
             None => f(),
         };
     }
@@ -1508,7 +1512,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(f)
+            host.apart(index, f)
         }
         _ => f(),
     }
@@ -1521,6 +1525,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         placed_record(handle, View::Placed(true, resource, desc));
     }
@@ -1558,6 +1563,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = darner_tracy::zone_fine!("views: the title copies views");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {

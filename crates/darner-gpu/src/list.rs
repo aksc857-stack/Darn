@@ -843,6 +843,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = darner_tracy::zone!("list: close");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ListClose);
     if let Some(host) = host_list(this) {
         host.close();
     }
@@ -854,6 +855,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     darner_tracy::title_thread_name("title: records lists");
     let _zone = darner_tracy::zone!("list: reset");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ListReset);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -961,6 +963,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::Barriers);
     let _zone = darner_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -2466,6 +2469,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = darner_tracy::zone_fine!("list: barrier groups");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::Barriers);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {
