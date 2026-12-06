@@ -86,9 +86,9 @@ Every setting of the in-game **F1** menu, what it does and what it costs, is exp
 
 Use **F1 > Display and Info > Interface Language** to select a language, then save and
 restart. Choose System Language or a bundled language: English (`en`), Simplified Chinese
-(`zh-CN`), Traditional Chinese (`zh-TW`), French (`fr`), German (`de`), Polish (`pl`), or
-Turkish (`tr`). For a single CLI session, use `--language` with one of these tags, or set
-`DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
+(`zh-CN`), Traditional Chinese (`zh-TW`), French (`fr`), German (`de`), Polish (`pl`),
+Russian (`ru-RU`), or Turkish (`tr`). For a single CLI session, use `--language` with one
+of these tags, or set `DARNER_MENU_LANGUAGE`. An explicit CLI language takes precedence over the environment,
 the saved setting and the system language. Untranslated messages use English.
 
 To add a language, copy `locales/en.json` to a new JSON file under `locales/`. Set its
