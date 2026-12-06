@@ -687,6 +687,9 @@ pub(crate) fn live_section_bytes() -> u64 {
 /// In particular, disk-backed mappings under Wine are never eligible even
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
+    // (Views of ours for flights still to land, `land_old_pages`, are of
+    // the section the number named before.)
+    redirects().section_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: keep old views tied to their old
@@ -765,14 +768,9 @@ pub fn title_memory_section_gone(section: usize) {
     crate::port::section_gone(section);
     #[cfg(feature = "diagnostics")]
     crate::backing::section_gone(section);
-    // Flights still to land in its pages (`land_old_pages`): our view of it
-    // stays, for them to write through (the section with it).
-    if REDIRECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.2 == section) {
-        let mut v = views_mut();
-        v.sections.retain(|s| s.0 != section);
-        v.committed.retain(|c| c.0 != section);
-        return;
-    }
+    // Flights still to land in its pages (`land_old_pages`) land through
+    // views of ours held apart from [`beside`]'s, which goes as before.
+    redirects().section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -1306,82 +1304,213 @@ pub(crate) fn land_old_pages() -> bool {
 }
 
 /// Remapped title memory whose flights land in the pages it showed before
-/// ([`land_old_pages`]): address, bytes, the section, the offset in it, and the
-/// count of the line's items after which every flight of then has landed.
-static REDIRECTS: std::sync::Mutex<Vec<(usize, usize, usize, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+/// ([`land_old_pages`]), and the views of ours they land through.
+///
+/// Each section noted has a view of ours of the whole of it, mapped when the
+/// first note of it is made and held by the notes alone: not [`beside`]'s
+/// (`Views::whole`), which goes with the section and is found by a handle
+/// the runtime may give out again. A view keeps its section's pages for as
+/// long as it is mapped, the handle closed or not; it is unmapped once the
+/// last note through it goes (review of #58: the first version only noted
+/// the section and mapped it at the landing, which a section gone in
+/// between no longer allowed, and the landing wrote the new pages).
+struct Redirects {
+    notes: Vec<Note>,
+    /// Our views (section handle, base), the handle 0 once the section is gone.
+    pins: Vec<(usize, usize)>,
+}
+
+/// A run of remapped title memory: address, bytes, the base of our view of
+/// its section and the offset there, and the count of the line's items after
+/// which every flight that may write it has landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Note {
+    at: usize,
+    len: usize,
+    base: usize,
+    offset: u64,
+    mark: u64,
+}
+
+/// Where a landing writes a piece of title memory ([`redirected`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Redirect {
+    /// Not remapped under its flights: where it would have anyway.
+    No,
+    /// Remapped: here, in the pages of before.
+    To(usize),
+    /// Only part of it is noted. Not made by [`redirect_remap`], which notes
+    /// whole 64 KiB blocks and a piece lies in one; neither address is right
+    /// for all of it, and nothing is written.
+    Torn,
+}
+
+impl Redirects {
+    /// Notes `[from, to)`, widened to whole 64 KiB blocks, as `views` show
+    /// it, with a view through `map` (section, bytes; 0: none) for each
+    /// section not held yet. False, with nothing noted, unless the views
+    /// hold all of it in runs that start and end on blocks, none of it is
+    /// noted already (a second remap waits for the flights of the first, as
+    /// without this), and every section could be mapped.
+    fn note(
+        &mut self,
+        views: &BTreeMap<usize, (usize, usize, u64)>,
+        bytes: impl Fn(usize) -> Option<u64>,
+        (from, to): (usize, usize),
+        mark: u64,
+        mut map: impl FnMut(usize, u64) -> usize,
+    ) -> bool {
+        let (from, to) = (from & !(K64 - 1), to.next_multiple_of(K64));
+        if from >= to || self.notes.iter().any(|n| n.at < to && from < n.at + n.len) {
+            return false;
+        }
+        let mut got: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let mut here = from;
+        let first = views.range(..=from).next_back().map_or(from, |(&a, _)| a);
+        for (&va, &(vlen, section, offset)) in views.range(first..to) {
+            if va + vlen <= here {
+                continue;
+            }
+            if va > here {
+                return false;
+            }
+            let end = (va + vlen).min(to);
+            // (The bytes past `to` and before `from` show what they did, so
+            // the pages of before are theirs too.)
+            if !end.is_multiple_of(K64) {
+                return false;
+            }
+            got.push((here, end - here, section, offset + (here - va) as u64));
+            here = end;
+            if here >= to {
+                break;
+            }
+        }
+        if here < to {
+            return false;
+        }
+        let mut notes = Vec::with_capacity(got.len());
+        for (at, len, section, offset) in got {
+            let base = match self.pins.iter().find(|p| p.0 == section && section != 0) {
+                Some(p) => p.1,
+                None => {
+                    let base = match bytes(section) {
+                        Some(b) if offset + len as u64 <= b => map(section, b),
+                        _ => 0,
+                    };
+                    if base == 0 {
+                        return false;
+                    }
+                    self.pins.push((section, base));
+                    base
+                }
+            };
+            notes.push(Note { at, len, base, offset, mark });
+        }
+        self.notes.extend(notes);
+        true
+    }
+
+    /// Where a landing that began after `first` items writes `[at, at + len)`.
+    fn find(&self, at: usize, len: usize, first: u64) -> Redirect {
+        let end = at.saturating_add(len.max(1));
+        let mut torn = false;
+        for n in self.notes.iter().filter(|n| n.mark > first && n.at < end && at < n.at + n.len) {
+            if n.at <= at && end <= n.at + n.len {
+                return Redirect::To(n.base + n.offset as usize + (at - n.at));
+            }
+            torn = true;
+        }
+        if torn { Redirect::Torn } else { Redirect::No }
+    }
+
+    /// The flights up to item `landed` have landed: their notes go, and each
+    /// view of ours no note is left in, through `unmap`.
+    fn landed(&mut self, landed: u64, unmap: impl FnMut(usize)) {
+        self.notes.retain(|n| n.mark > landed);
+        self.prune(unmap);
+    }
+
+    fn prune(&mut self, mut unmap: impl FnMut(usize)) {
+        let notes = &self.notes;
+        self.pins.retain(|&(_, base)| {
+            let kept = notes.iter().any(|n| n.base == base);
+            if !kept {
+                unmap(base);
+            }
+            kept
+        });
+    }
+
+    /// The runtime let go of `section` (or gave its handle out again): our
+    /// views of it stay for the notes in them, but no new note finds them.
+    fn section_gone(&mut self, section: usize) {
+        for p in self.pins.iter_mut().filter(|p| p.0 == section) {
+            p.0 = 0;
+        }
+    }
+}
+
+static REDIRECTS: std::sync::Mutex<Redirects> = std::sync::Mutex::new(Redirects { notes: Vec::new(), pins: Vec::new() });
+
+fn redirects() -> std::sync::MutexGuard<'static, Redirects> {
+    REDIRECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unmap_ours(base: usize) {
+    // SAFETY: a view of ours ([`Redirects::pins`]) no note leads to any more:
+    // only a landing writes through one, and the landings of its notes are done.
+    unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+}
 
 /// The count of the line's items landed when the landing under way began.
 pub(crate) static LANDING_FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// Title memory `[from, to)` is about to show other pages while flights up to
-/// item `mark` may write it: notes the pages it shows now. False (and nothing
-/// noted) unless views of sections hold all of it.
+/// item `mark` may write it: notes the pages it shows now, with a view of ours
+/// of each section they are in held until those flights have landed. False
+/// (and nothing noted) unless that could be done for all of it
+/// ([`Redirects::note`]); the remap then waits for the flights as before.
 pub(crate) fn redirect_remap(from: usize, to: usize, mark: u64) -> bool {
-    let v = views();
-    let mut got = Vec::new();
-    let mut here = from;
-    let first = v.views.range(..=from).next_back().map_or(from, |(&a, _)| a);
-    for (&va, &(vlen, section, offset)) in v.views.range(first..to) {
-        if va + vlen <= here {
-            continue;
-        }
-        if va > here {
-            return false;
-        }
-        let end = (va + vlen).min(to);
-        got.push((here, end - here, section, offset + (here - va) as u64, mark));
-        here = end;
-        if here >= to {
-            break;
-        }
-    }
-    drop(v);
-    if here < to {
-        return false;
-    }
-    REDIRECTS.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
-    true
-}
-
-/// Where a landing that began after `first` items writes `[at, at + len)`, if
-/// it is remapped memory whose flights land in the pages of before.
-pub(crate) fn redirected(at: usize, len: usize) -> Option<usize> {
-    let first = LANDING_FIRST.load(Ordering::Acquire);
-    let (section, offset) = {
-        let r = REDIRECTS.lock().unwrap_or_else(|e| e.into_inner());
-        if r.is_empty() {
-            return None;
-        }
-        r.iter()
-            .rev()
-            .find(|e| e.4 > first && e.0 <= at && at + len <= e.0 + e.1)
-            .map(|e| (e.2, e.3 + (at - e.0) as u64))?
+    let mut r = redirects();
+    let noted = {
+        let v = views();
+        let bytes = |section: usize| v.sections.iter().find(|s| s.0 == section).map(|s| s.1);
+        r.note(&v.views, bytes, (from, to), mark, |section, bytes| {
+            // SAFETY: the whole of a section the runtime made; a view the
+            // title sees is of it until the remap this comes before, so its
+            // handle is open.
+            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+            if base == 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "DARNER_LAND_OLD_PAGES: no view of a remapped section; the remap waits for its flights");
+            }
+            base
+        })
     };
-    section_view(section).map(|base| base + offset as usize)
+    if !noted {
+        // (Views mapped for a note that was not made.)
+        r.prune(unmap_ours);
+    }
+    noted
 }
 
-/// The flights up to item `landed` have landed: their notes go.
+/// Where a landing writes `[at, at + len)`, if it is remapped memory whose
+/// flights land in the pages of before.
+pub(crate) fn redirected(at: usize, len: usize) -> Redirect {
+    let r = redirects();
+    if r.notes.is_empty() {
+        return Redirect::No;
+    }
+    r.find(at, len, LANDING_FIRST.load(Ordering::Acquire))
+}
+
+/// The flights up to item `landed` have landed: their notes go, and the
+/// views of ours no note is left in are unmapped.
 pub(crate) fn redirects_landed(landed: u64) {
-    let mut r = REDIRECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !r.is_empty() {
-        r.retain(|e| e.4 > landed);
+    let mut r = redirects();
+    if !r.pins.is_empty() {
+        r.landed(landed, unmap_ours);
     }
-}
-
-/// Our view of the whole section `section` ([`beside`]'s).
-fn section_view(section: usize) -> Option<usize> {
-    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
-        return (w.1 != 0).then_some(w.1);
-    }
-    let mut v = views_mut();
-    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
-        return (w.1 != 0).then_some(w.1);
-    }
-    let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
-    // SAFETY: the whole of a section the runtime made, its handle open.
-    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-    v.whole.push((section, base));
-    (base != 0).then_some(base)
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of
@@ -2155,6 +2284,62 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `DARNER_LAND_OLD_PAGES`: a remap noted holds a view of ours of each
+    /// section in it until the last flight of it lands, through the section
+    /// going and its handle given out again; a landing finds the pages of
+    /// before through it, and a remap that cannot be noted whole is not
+    /// noted at all.
+    #[test]
+    fn remapped_memory_lands_through_a_view_held_until_its_flights_land() {
+        let at = 0x7ff2_0000_0000_usize;
+        // Two views of section 7 (the second from 0x30000 in it) and one of 9.
+        let views: BTreeMap<usize, (usize, usize, u64)> =
+            [(at, (2 * K64, 7, 0)), (at + 2 * K64, (K64, 7, 3 * K64 as u64)), (at + 3 * K64, (K64, 9, 0))].into();
+        let bytes = |section: usize| Some(if section == 7 { 8 * K64 as u64 } else { K64 as u64 });
+        let mut r = Redirects { notes: Vec::new(), pins: Vec::new() };
+        let mapped = std::cell::RefCell::new(Vec::new());
+        let map = |section: usize, _: u64| {
+            mapped.borrow_mut().push(section);
+            0x1000_0000 * section
+        };
+        // A page in the middle of the second view: the whole block is noted.
+        assert!(r.note(&views, bytes, (at + 2 * K64 + 0x3000, at + 2 * K64 + 0x5000), 10, map));
+        assert_eq!(r.find(at + 2 * K64 + 0x100, 8, 4), Redirect::To(0x7000_0000 + 3 * K64 + 0x100));
+        // Not for a landing begun after the flights of then.
+        assert_eq!(r.find(at + 2 * K64 + 0x100, 8, 10), Redirect::No);
+        assert_eq!(r.find(at, 8, 4), Redirect::No);
+        // Overlapping what is noted: refused, so the remap waits as before.
+        assert!(!r.note(&views, bytes, (at + K64, at + 3 * K64), 12, map));
+        // Section 7 already held: its view is used again; 9 is mapped.
+        assert!(r.note(&views, bytes, (at, at + K64), 12, map));
+        assert!(r.note(&views, bytes, (at + 3 * K64, at + 4 * K64), 12, map));
+        assert_eq!(*mapped.borrow(), [7, 9]);
+        assert_eq!(r.find(at + 3 * K64 + 16, 16, 4), Redirect::To(0x9000_0000 + 16));
+        // A piece only partly noted is neither address.
+        assert_eq!(r.find(at + K64 - 8, 16, 4), Redirect::Torn);
+        // Section 7 goes and its number names another: the view stays for
+        // the notes, but a new note maps the new section anew.
+        r.section_gone(7);
+        assert_eq!(r.find(at + 2 * K64, 8, 4), Redirect::To(0x7000_0000 + 3 * K64));
+        let mut unmapped = Vec::new();
+        r.landed(10, |base| unmapped.push(base));
+        assert!(unmapped.is_empty(), "notes up to 12 are still in both views");
+        r.landed(12, |base| unmapped.push(base));
+        unmapped.sort();
+        assert_eq!(unmapped, [0x7000_0000, 0x9000_0000]);
+        assert!(r.notes.is_empty() && r.pins.is_empty());
+        // Not noted unless the views hold all of it, in whole blocks, and
+        // the section can be mapped; a view mapped for a note not made goes.
+        assert!(!r.note(&views, bytes, (at + 4 * K64, at + 5 * K64), 14, map));
+        let odd: BTreeMap<usize, (usize, usize, u64)> = [(at, (K64 + 0x1000, 7, 0)), (at + K64 + 0x1000, (K64 - 0x1000, 7, K64 as u64 + 0x1000))].into();
+        assert!(!r.note(&odd, bytes, (at + K64, at + K64 + 0x800), 14, map));
+        assert!(!r.note(&views, bytes, (at + 3 * K64, at + 4 * K64), 14, |_, _| 0));
+        assert!(!r.note(&views, |_| Some(K64 as u64), (at + 2 * K64, at + 3 * K64), 14, map));
+        let mut gone = Vec::new();
+        r.prune(|base| gone.push(base));
+        assert!(gone.is_empty() && r.pins.is_empty());
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

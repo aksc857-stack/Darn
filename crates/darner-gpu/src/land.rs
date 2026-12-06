@@ -648,7 +648,17 @@ unsafe fn piece_at(
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     // Remapped since its flight was given it: the pages it showed then
     // (`crate::inplace::land_old_pages`), and nothing noted of the title's.
-    let old = crate::inplace::redirected(title, end);
+    // Never the title's own address for a piece the remap went ahead of: the
+    // pages it shows now are another's.
+    let old = match crate::inplace::redirected(title, end) {
+        crate::inplace::Redirect::No => None,
+        crate::inplace::Redirect::To(at) => Some(at),
+        crate::inplace::Redirect::Torn => {
+            static TORN: std::sync::Once = std::sync::Once::new();
+            TORN.call_once(|| tracing::warn!("DARNER_LAND_OLD_PAGES: a landing piece only partly in remapped memory is left out"));
+            return 0;
+        }
+    };
     let redirected = old.is_some();
     let beside = if old.is_some() {
         old
