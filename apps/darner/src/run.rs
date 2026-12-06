@@ -834,6 +834,13 @@ pub fn run(
     if execute {
         crate::subrender::recording_threads(&hash, image.base());
     }
+    // The title's range allocator: its slot ensure under its own lock and
+    // -1 refused as a free node (#571's endless walk, #437's crash). After the
+    // recording threads' moves (they re-aim instructions this compares).
+    #[cfg(windows)]
+    if execute {
+        crate::range_allocator::install(&hash, image.base());
+    }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
     // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
