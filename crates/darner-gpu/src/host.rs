@@ -3716,7 +3716,12 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// On this 2560x1440 DLSS 5/4x-FG driving run (2026-12-06, Composed Flip),
+/// 128 rather than 256 brought base-frame P99 from 67.85 to 45.39 ms,
+/// median adjacent-frame change from 25.92 to 0.46 ms, and median
+/// present-to-display latency from 56.63 to 44.51 ms. Base rate was 23.16
+/// rather than 22.09 FPS. This is a workload-specific pacing trade-off.
+const LATE_MOST: usize = 128;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
