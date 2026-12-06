@@ -71,6 +71,8 @@ const NAMES: [&str; CALLS] = [
 pub(crate) enum Rec {
     Bind,
     TableLists,
+    BindUd,
+    BindRoots,
     D3dDraw,
     ViewCreate,
     Mirror,
@@ -79,10 +81,12 @@ pub(crate) enum Rec {
     Barriers,
 }
 
-const RECS: usize = 8;
+const RECS: usize = 10;
 const REC_NAMES: [&str; RECS] = [
     "bind",
     "table_lists",
+    "bind_ud",
+    "bind_roots",
     "d3d_draw",
     "view_create",
     "mirror",

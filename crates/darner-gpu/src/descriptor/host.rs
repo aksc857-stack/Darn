@@ -1033,18 +1033,16 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    /// The title address range `(start, end)` covered by this heap's fed-heap
+    /// raw view (initializing it once on first call).
+    pub(crate) fn heap_view_range(&self) -> Option<(u64, u64)> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
         if end != 0 {
-            return within(start, end);
+            return Some((start, end));
         }
         // (Tried and not made.)
         if start == u64::MAX {
@@ -1068,7 +1066,7 @@ impl HostHeap {
         let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
         if *tried {
             let (end, start) = (range[1].load(Acquire), range[0].load(Acquire));
-            return if end != 0 { within(start, end) } else { None };
+            return (end != 0).then_some((start, end));
         }
         // The heap fed in the card's memory (`crate::heapfeed`): a raw view
         // of its card buffer, from the heap's title buffer's start. Its
@@ -1087,7 +1085,13 @@ impl HostHeap {
         );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
-        within(from, from + len)
+        Some((from, from + len))
+    }
+
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let (start, end) = self.heap_view_range()?;
+        (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+            .then(|| ((address - start) / 16) as u32)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a

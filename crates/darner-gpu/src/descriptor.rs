@@ -587,8 +587,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+/// Places of a thread's [`SHAPE_NUMBERS`]: 1024 compact `(hash, shape + 1)`
+/// entries (16 KiB/thread) so the cache stays L1-resident across all
+/// recording threads while `shape_at(n)` verifies exact shape equality.
+const SHAPE_NUMBERS_KEPT: usize = 1 << 10;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -607,10 +609,12 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, each `(hash, n + 1)`
+    /// at the place its words hash to: a shape's number never changes, so the
+    /// title's creates of placed views mostly find it here, with no lock and
+    /// an L1-sized footprint.
+    static SHAPE_NUMBERS: [std::cell::Cell<(u64, u32)>; SHAPE_NUMBERS_KEPT] =
+        const { [const { std::cell::Cell::new((0, 0)) }; SHAPE_NUMBERS_KEPT] };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -620,15 +624,12 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
-    if known.is_some() {
+    let at = (h as usize) & (SHAPE_NUMBERS_KEPT - 1);
+    let (cached_h, cached_n) = SHAPE_NUMBERS.with(|kept| kept[at].get());
+    if cached_n != 0 && cached_h == h && shape_at(cached_n as usize - 1) == Some(&shape) {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(cached_n - 1);
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -642,12 +643,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    SHAPE_NUMBERS.with(|kept| kept[at].set((h, n + 1)));
     Some(n)
 }
 
@@ -784,8 +780,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -810,7 +806,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1035,7 +1031,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1480,9 +1476,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1539,9 +1534,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     mirror(handle, host::By::Write);
 }
