@@ -2285,9 +2285,8 @@ close" after 4-20 minutes.
 - **Scams and game requests removed**: fake "PC port download" guides and
   malware "crash fixes" are removed, and so are posts asking where to get the
   game, with a reply that says why.
-- **Tags in titles**: `[tags]` at the start of a title say what an issue or
-  pull request is about. This host has no labels yet, so they stay in the
-  title.
+- **Labels from titles**: `[tags]` at the start of a title
+  become labels.
 - **Issue forms** for a crash, a graphics problem, performance, a feature
   request and a test report, plus a pull request template and a short
   `CONTRIBUTING.md`.
