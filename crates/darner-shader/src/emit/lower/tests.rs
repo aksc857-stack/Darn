@@ -1361,3 +1361,81 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn dynamic_cbv_vector_loads_coalesce_shared_rows() {
+    use super::super::validator;
+
+    // Lower a compute shader that performs `s_buffer_load_dwordx{4|16}` from a
+    // table CBV at a dynamic offset `s2 = s0 << shift_bits`, returning
+    // (total cbufferLoadLegacy calls including 1 user-data load, select count).
+    let lower_cbv = |smem_op: u32, count: u32, shift_bits: u32| -> (usize, usize) {
+        // Layout: s0 = table (1 sgpr), s2 = constants (1 sgpr; s1=0 high half for s[0:1])
+        let mut words = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xF408_0200,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0 (CBV)
+            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+            // s_lshl_b32 s3, s2, shift_bits
+            0x8F03_0002 | ((0x80 + shift_bits) << 8),
+            // s_buffer_load_dwordx{4|16} s[16..], s[8:11], s3
+            (0x3D << 26) | (smem_op << 18) | (16 << 6) | 4,
+            3 << 25,
+            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+            0x7E02_0210, // v_mov_b32 v1, s16
+        ];
+        for k in 1..count {
+            // v_xor_b32 v1, s(16+k), v1
+            words.push((0x1D << 25) | (1 << 17) | (1 << 9) | (16 + k));
+        }
+        words.extend([0xD834_0000, 0x0000_0100, S_ENDPGM]); // ds_write_b32 v0, v1; s_endpgm
+
+        static CBUF_LOADS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        INSPECT_OFFSETS.set(Some(|m| {
+            let n = m.call_args("dx.op.cbufferLoadLegacy.i32").count();
+            CBUF_LOADS.store(n, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let lowered = lower_with(
+            &words,
+            vec![
+                root(RootType::Table, 0, 0),
+                root(RootType::Constants, 2, 1),
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        // Subtract the 1 user-data CBV load (table/constants root) to count data CBV rows.
+        let total = CBUF_LOADS.load(std::sync::atomic::Ordering::SeqCst);
+        (total, lowered.selects)
+    };
+
+    // 16B aligned (`<< 4`): x4 = 1 data row (0 CBV selects), x16 = 4 data rows (0 CBV selects).
+    let (x4_16, sel_x4_16) = lower_cbv(0x00a, 4, 4);
+    let (x4_8, sel_x4_8) = lower_cbv(0x00a, 4, 3);
+    let (x4_4, sel_x4_4) = lower_cbv(0x00a, 4, 2);
+    assert_eq!(x4_16 + 1, x4_8, "x4 16B aligned ({x4_16}) vs 8B aligned ({x4_8})");
+    assert_eq!(x4_8, x4_4, "x4 8B aligned ({x4_8}) and 4B dynamic ({x4_4}) both load 2 rows");
+    assert_eq!(sel_x4_8, sel_x4_16 + 4, "8B-aligned x4 adds 1 select per dword");
+    assert_eq!(sel_x4_4, sel_x4_16 + 12, "4B-aligned x4 adds 3 selects per dword");
+
+    let (x16_16, sel_x16_16) = lower_cbv(0x00c, 16, 4);
+    let (x16_4, sel_x16_4) = lower_cbv(0x00c, 16, 2);
+    assert_eq!(x16_16 + 1, x16_4, "x16 16B aligned (4 rows: {x16_16}) vs 4B dynamic (5 rows: {x16_4})");
+    assert_eq!(sel_x16_16, sel_x4_16, "16B-aligned x16 adds 0 CBV selects");
+    assert_eq!(sel_x16_4, sel_x16_16 + 48, "4B-aligned x16 adds 3 selects per dword (5 rows vs 16 before)");
+}

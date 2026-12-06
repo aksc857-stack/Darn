@@ -4259,3 +4259,65 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn dynamic_cbv_row_coalescing_matches_hardware() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let cbv_data: Vec<u32> = (0..64u32).map(|i| 0xA000_0000 | (i * 0x0101 + 7)).collect();
+
+    // Test 16B-aligned (`v0 << 4`), 8B-aligned (`v0 << 3`), and 4B-aligned (`v0 << 2`)
+    // `buffer_load_dwordx4` from a table CBV across 4 lanes (covering every intra-row lane
+    // 0, 1, 2, 3 and cross-row straddles).
+    for shift in [4u32, 3, 2] {
+        let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+        body.extend(s_load_dwordx4_off(12, 4, 32));
+        // v1 = v0 << shift (byte offset into CBV)
+        body.push(0x3402_0000 | (0x80 + shift)); // v_lshlrev_b32 v1, shift, v0
+        // buffer_load_dwordx4 v[2:5], v1, s[8:11], 0 offen
+        body.extend([0xE038_1000, 0x8002_0201]);
+        // v6 = v0 << 4 (output byte offset)
+        body.push(0x340C_0084); // v_lshlrev_b32 v6, 4, v0
+        // buffer_store_dwordx4 v[2:5], v6, s[12:15], 0 offen
+        body.extend([0xE078_1000, 0x8003_0206]);
+
+        let mut used = vec![
+            table_buffer(ResourceType::Cbv, 0),
+            table_buffer(ResourceType::Uav, 1),
+        ];
+        used[0].stride = 0;
+        used[1].stride = 0;
+        let shader = build_table_typed_cs(&body, used).expect("lower");
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        let mut want = Vec::with_capacity(16);
+        for lane in 0..4usize {
+            let start = (lane << shift) / 4;
+            want.extend_from_slice(&cbv_data[start..start + 4]);
+        }
+        for (label, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+            let ud = vec![0; shader.user_data_dwords().max(1) as usize];
+            let words = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (1, Root::View { srv: true, data: vec![0, 0] }),
+                        ],
+                        views: &[View::Cbv(&cbv_data), View::RawUav(16)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} shift={shift}: dispatch: {e}"));
+            assert_eq!(&words[0][..16], &want[..], "{label} shift={shift}");
+        }
+    }
+}

@@ -8281,25 +8281,13 @@ impl<'a> Lower<'a> {
             } else {
                 self.handle(site, src, false, (13, 0x1_0000))?
             };
-            let mut both = Vec::new();
             let bounds = self.view_bounds(h, src);
             let dwords = if as_raw {
                 self.view_dwords(h, addr, raw.len() as u32, bounds)
             } else {
-                Vec::new()
+                self.cbuffer_dwords(h, addr, raw.len() as u32)
             };
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let x = match dwords.get(k) {
-                    Some(&x) => x,
-                    None => {
-                        let off = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(b, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
-                    }
-                };
-                both.push((x, r));
-            }
+            let both: Vec<(V, V)> = dwords.into_iter().zip(raw).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -8370,10 +8358,10 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
+        match constant {
+            Some(base) => {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
                     let byte = base + 4 * k;
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
@@ -8391,15 +8379,15 @@ impl<'a> Lower<'a> {
                             r
                         }
                     };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+            }
+            None => {
+                for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
-            };
-            self.write(inst, Reg::S(code + k as u8), x, None);
+            }
         }
         Ok(())
     }
@@ -8531,10 +8519,20 @@ impl<'a> Lower<'a> {
             59,
             &[h, ri],
         );
+        if self.s.m.is_aligned_pow2(a, 16) {
+            return self.s.m.extract(c, r, 0);
+        }
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
         let comp = self.s.m.bin(c, Bin::LShr, a, two);
         let comp = self.s.m.bin(c, Bin::And, comp, three);
+        if self.s.m.is_aligned_pow2(a, 8) {
+            let zero = self.s.m.i32(0);
+            let is2 = self.s.m.cmp(c, pred::NE, comp, zero);
+            let e0 = self.s.m.extract(c, r, 0);
+            let e2 = self.s.m.extract(c, r, 2);
+            return self.s.m.select(c, is2, e2, e0);
+        }
         let mut x = self.s.m.extract(c, r, 0);
         for j in 1..4 {
             let e = self.s.m.extract(c, r, j);
@@ -8543,6 +8541,100 @@ impl<'a> Lower<'a> {
             x = self.s.m.select(c, is, e, x);
         }
         x
+    }
+
+    /// `count` consecutive dwords starting at a computed byte address `addr` of
+    /// constant buffer `h`, coalescing shared 16-byte CBV rows:
+    /// - 16-byte aligned `addr`: `ceil(count / 4)` loads, 0 compares, 0 selects.
+    /// - 8-byte aligned `addr`: `floor((count + 1) / 4) + 1` loads, 1 compare,
+    ///   1 select per dword.
+    /// - General dynamic `addr`: `floor((count + 2) / 4) + 1` loads (e.g. 2 for
+    ///   `x4`, 3 for `x8`, 5 for `x16`) with 3 shared compares.
+    fn cbuffer_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        if count <= 1 {
+            return if count == 1 {
+                vec![self.cbuffer_dword(h, addr)]
+            } else {
+                Vec::new()
+            };
+        }
+        let c = self.cur;
+        let load_row = |l: &mut Self, ri: V| {
+            l.s.op(
+                c,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                l.s.t.cbuf_ret,
+                59,
+                &[h, ri],
+            )
+        };
+        let four = self.s.m.i32(4);
+        let base_row = self.s.m.bin(c, Bin::LShr, addr, four);
+        if self.s.m.is_aligned_pow2(addr, 16) {
+            let n_rows = count.div_ceil(4);
+            let mut out = Vec::with_capacity(count as usize);
+            for r_off in 0..n_rows {
+                let ri = if r_off == 0 {
+                    base_row
+                } else {
+                    let k = self.s.m.i32(r_off);
+                    self.s.m.bin(c, Bin::Add, base_row, k)
+                };
+                let row = load_row(self, ri);
+                for j in 0..4 {
+                    if out.len() == count as usize {
+                        break;
+                    }
+                    out.push(self.s.m.extract(c, row, j));
+                }
+            }
+            return out;
+        }
+        let aligned8 = self.s.m.is_aligned_pow2(addr, 8);
+        let max_lane = if aligned8 { 2 } else { 3 };
+        let max_dword = max_lane + count - 1;
+        let n_rows = (max_dword >> 2) + 1;
+        let mut flat = Vec::with_capacity((max_dword + 1) as usize);
+        for r_off in 0..n_rows {
+            let ri = if r_off == 0 {
+                base_row
+            } else {
+                let k = self.s.m.i32(r_off);
+                self.s.m.bin(c, Bin::Add, base_row, k)
+            };
+            let row = load_row(self, ri);
+            for j in 0..4 {
+                if flat.len() > max_dword as usize {
+                    break;
+                }
+                flat.push(self.s.m.extract(c, row, j));
+            }
+        }
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let lane0 = self.s.m.bin(c, Bin::LShr, addr, two);
+        let lane0 = self.s.m.bin(c, Bin::And, lane0, three);
+        let mut out = Vec::with_capacity(count as usize);
+        if aligned8 {
+            let zero = self.s.m.i32(0);
+            let is2 = self.s.m.cmp(c, pred::NE, lane0, zero);
+            for k in 0..count as usize {
+                out.push(self.s.m.select(c, is2, flat[k + 2], flat[k]));
+            }
+        } else {
+            let (k1, k2, k3) = (self.s.m.i32(1), self.s.m.i32(2), self.s.m.i32(3));
+            let is1 = self.s.m.cmp(c, pred::EQ, lane0, k1);
+            let is2 = self.s.m.cmp(c, pred::EQ, lane0, k2);
+            let is3 = self.s.m.cmp(c, pred::EQ, lane0, k3);
+            for k in 0..count as usize {
+                let x = self.s.m.select(c, is1, flat[k + 1], flat[k]);
+                let x = self.s.m.select(c, is2, flat[k + 2], x);
+                let x = self.s.m.select(c, is3, flat[k + 3], x);
+                out.push(x);
+            }
+        }
+        out
     }
 
     /// Read a byte or halfword through aligned dword loads.
@@ -14074,6 +14166,12 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let bounds = self.view_bounds(h, src);
+            if raw.is_none() && bounds.is_none() {
+                for (k, x) in self.cbuffer_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let a = self.view_byte(bounds, byte, 4 * k, 4);
                 let x = match raw {
