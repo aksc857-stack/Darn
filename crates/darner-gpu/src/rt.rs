@@ -3010,13 +3010,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                let groups = triangles.div_ceil(2).div_ceil(64).clamp(1, MOST_GROUPS);
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, groups * 64];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
                 at += decoded_indices(triangles);
@@ -3028,13 +3029,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
+                let groups = vertices.div_ceil(64).clamp(1, MOST_GROUPS);
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, groups * 64];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -3088,9 +3090,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        let groups = job.count.div_ceil(64).clamp(1, MOST_GROUPS);
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, (table.len() / 2) as u32, bias, groups * 64];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -3104,7 +3107,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The array may be written again in place: after any dispatch on this list that
             // read it.
             l.list.ResourceBarrier(&[uav_barrier()]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            l.list.Dispatch(groups, 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3797,9 +3800,9 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
-/// stride bit 15).
+/// stride bit 15). The threads step by `threads`.
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint threads; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -3821,14 +3824,15 @@ uint3 corners(uint t, uint first, uint words) {
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint p = id.x;
-    if (2u * p >= triangles) return;
+    if (2u * id.x >= triangles) return;
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    for (uint p = id.x; 2u * p < triangles; p += threads) {
+        uint3 a = corners(2u * p, first, words);
+        uint3 b = corners(2u * p + 1u, first, words);
+        outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    }
 }
 ";
 
@@ -3856,23 +3860,24 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// floats) at -16. A vertex is two dwords d0, d1 at the stride's step: a = d0 bits 31:8, b = d1
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
-/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2). The threads step by `threads`.
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint threads; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint v = id.x;
-    if (v >= vertices) return;
+    if (id.x >= vertices) return;
     uint4 head = vb.Load4(bias);
     float3 offset = asfloat(head.xyz);
     float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
-    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    for (uint v = id.x; v < vertices; v += threads) {
+        uint2 d = vb.Load2(bias + 32u + stride * v);
+        float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+        float3 p = q * scale + offset;
+        float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+        outb.Store3(12u * v, asuint(o));
+    }
 }
 ";
 
@@ -3885,8 +3890,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
+/// The threads step by `threads`.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint threads; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -3894,10 +3900,7 @@ RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
-    if (i >= count) return;
+void instance(uint i) {
     uint at = bias + 64u * i;
     uint4 d0 = src.Load4(at);
     uint4 d1 = src.Load4(at + 16u);
@@ -3934,6 +3937,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 32u, d2);
     outb.Store4(64u * i + 48u, d3);
     arrayb.Store(4u * i, copy);
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    for (uint i = id.x; i < count; i += threads) instance(i);
 }
 ";
 
@@ -5045,5 +5052,321 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+
+    /// The tests' device of WARP, Windows' adapter without a card (none where it cannot be
+    /// made), made once, and a lock the test holds while it uses it. Tests that made, used and
+    /// dropped their own devices at the same time crashed the test process now and then on a
+    /// loaded machine: 6 times in 2,160 runs with 24 test processes at a time, and none in 4,320
+    /// runs this way.
+    fn warp() -> Option<(std::sync::MutexGuard<'static, ()>, &'static ID3D12Device)> {
+        static DEVICE: OnceLock<Option<ID3D12Device>> = OnceLock::new();
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let device = DEVICE.get_or_init(|| {
+            // SAFETY: plain creations.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+                device
+            }
+        });
+        Some((one, device.as_ref()?))
+    }
+
+    /// A buffer of `bytes` on a heap of `kind`, starting in `state` (shaders may write it on the
+    /// default heap).
+    fn made(
+        device: &ID3D12Device,
+        kind: D3D12_HEAP_TYPE,
+        bytes: u64,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let flags = if kind == D3D12_HEAP_TYPE_DEFAULT {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: kind,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes.max(256).next_multiple_of(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut made,
+            )
+        }
+        .expect("a buffer");
+        made.expect("a buffer")
+    }
+
+    /// Runs `source`, a pass of ours of root `shape`, in one thread group (64 threads) with
+    /// `constants`, a root view of each of `srvs` (those bytes) and of each of `uavs` (zeroed
+    /// buffers of those bytes); the bytes of `uavs` after.
+    fn run(
+        device: &ID3D12Device,
+        source: &str,
+        shape: &RootShape,
+        constants: &[u32],
+        srvs: &[&[u8]],
+        uavs: &[u64],
+    ) -> Vec<Vec<u8>> {
+        let pass = pass(device, "a test", source, shape).expect("the pass");
+        let inputs: Vec<ID3D12Resource> = srvs
+            .iter()
+            .map(|bytes| {
+                let b = made(
+                    device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    bytes.len() as u64,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut data = std::ptr::null_mut();
+                // SAFETY: upload memory of at least `bytes.len()` bytes, mapped while written.
+                unsafe {
+                    b.Map(0, None, Some(&mut data)).expect("mapped");
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+                    b.Unmap(0, None);
+                }
+                b
+            })
+            .collect();
+        let outputs: Vec<ID3D12Resource> = uavs
+            .iter()
+            .map(|&n| {
+                made(
+                    device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    n,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+            })
+            .collect();
+        let backs: Vec<ID3D12Resource> = uavs
+            .iter()
+            .map(|&n| {
+                made(
+                    device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    n,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            })
+            .collect();
+        // SAFETY: plain creations; a list of live buffers, run to its end before they go.
+        unsafe {
+            let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: kind,
+                    ..Default::default()
+                })
+                .expect("a queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(kind).expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, kind, &allocator, &pass.pso)
+                .expect("a list");
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(
+                0,
+                constants.len() as u32,
+                constants.as_ptr().cast(),
+                0,
+            );
+            for (i, b) in inputs.iter().enumerate() {
+                list.SetComputeRootShaderResourceView(1 + i as u32, b.GetGPUVirtualAddress());
+            }
+            for (i, b) in outputs.iter().enumerate() {
+                list.SetComputeRootUnorderedAccessView(
+                    1 + shape.srvs + i as u32,
+                    b.GetGPUVirtualAddress(),
+                );
+            }
+            list.Dispatch(1, 1, 1);
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = outputs
+                .iter()
+                .map(|b| {
+                    transition(
+                        b,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )
+                })
+                .collect();
+            list.ResourceBarrier(&barriers);
+            for (b, back) in outputs.iter().zip(&backs) {
+                list.CopyResource(back, b);
+            }
+            list.Close().expect("closed");
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().expect("a list"))]);
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            queue.Signal(&fence, 1).expect("signalled");
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().expect("the device stays");
+        }
+        backs
+            .iter()
+            .zip(uavs)
+            .map(|(back, &n)| {
+                let mut data = std::ptr::null_mut();
+                // SAFETY: readback memory of at least `n` bytes the finished list wrote.
+                unsafe {
+                    back.Map(0, None, Some(&mut data)).expect("mapped");
+                    let bytes = std::slice::from_raw_parts(data.cast::<u8>(), n as usize).to_vec();
+                    back.Unmap(0, None);
+                    bytes
+                }
+            })
+            .collect()
+    }
+
+    fn bytes_of(dwords: &[u32]) -> Vec<u8> {
+        dwords.iter().flat_map(|d| d.to_le_bytes()).collect()
+    }
+
+    fn dwords_of(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// [`DECODE`] run in fewer threads than pairs of triangles, as a dispatch held to
+    /// [`MOST_GROUPS`] is for more than `MOST_GROUPS * 64` pairs: every pair is written.
+    #[test]
+    fn decode_steps_by_the_threads_dispatched() {
+        let Some((_one, device)) = warp() else {
+            eprintln!("no WARP device here: not run");
+            return;
+        };
+        let triangles = 300u32;
+        let corners = |t: u32| [t % 128, (3 * t + 1) % 128, (7 * t + 2) % 128];
+        // The header (one block record, a triangle dword a triangle), the block's record (base
+        // 0), the triangle dwords (block 0), then 128 16-bit indices, index k 1000 + k.
+        let mut ib = vec![1, triangles, 0, 0, 0, 0, 0];
+        ib.extend((0..triangles).map(|t| {
+            let [a, b, c] = corners(t);
+            a | b << 7 | c << 14
+        }));
+        ib.extend((0..64).map(|k| (1000 + 2 * k) | (1001 + 2 * k) << 16));
+        let out = run(
+            device,
+            DECODE,
+            &DECODE_ROOT,
+            &[triangles, 0, 0, 64],
+            &[&bytes_of(&ib)],
+            &[decoded_indices(triangles)],
+        );
+        let out = dwords_of(&out[0]);
+        for p in 0..triangles / 2 {
+            let [a, b] = [corners(2 * p), corners(2 * p + 1)].map(|c| c.map(|k| 1000 + k));
+            let at = 3 * p as usize;
+            assert_eq!(
+                out[at..at + 3],
+                [a[0] | a[1] << 16, a[2] | b[0] << 16, b[1] | b[2] << 16],
+                "pair {p}"
+            );
+        }
+    }
+
+    /// [`POSITIONS`] run in fewer threads than vertices: every vertex is written.
+    #[test]
+    fn positions_step_by_the_threads_dispatched() {
+        let Some((_one, device)) = warp() else {
+            eprintln!("no WARP device here: not run");
+            return;
+        };
+        let vertices = 200u32;
+        // The header: offset (1, 2, 3), mode 2 (the components in their order), scale (0.5, 1,
+        // 2); then vertex v at a stride of 8: a = v, b = 3, c = 5.
+        let mut vb = [1.0f32, 2.0, 3.0].map(f32::to_bits).to_vec();
+        vb.push(2);
+        vb.extend([0.5f32, 1.0, 2.0].map(f32::to_bits));
+        vb.push(0);
+        vb.extend((0..vertices).flat_map(|v| [v << 8 | 3, 5 << 16]));
+        let out = run(
+            device,
+            POSITIONS,
+            &DECODE_ROOT,
+            &[vertices, 8, 0, 64],
+            &[&bytes_of(&vb)],
+            &[u64::from(vertices) * 12],
+        );
+        let out = dwords_of(&out[0]);
+        for v in 0..vertices {
+            let at = 3 * v as usize;
+            assert_eq!(
+                out[at..at + 3],
+                [v as f32 * 0.5 + 1.0, 5.0, 13.0].map(f32::to_bits),
+                "vertex {v}"
+            );
+        }
+    }
+
+    /// [`INSTANCES`] run in fewer threads than instances: every instance and its dword of the
+    /// instance array are written.
+    #[test]
+    fn instances_step_by_the_threads_dispatched() {
+        let Some((_one, device)) = warp() else {
+            eprintln!("no WARP device here: not run");
+            return;
+        };
+        let count = 200u32;
+        // Instances that name no bottom level (+56 is 0), their other dwords all different.
+        let src: Vec<u32> = (0..count)
+            .flat_map(|i| (0..16).map(move |k| if k >= 14 { 0 } else { 16 * i + k + 1 }))
+            .collect();
+        let empty = [0u8; 16];
+        let out = run(
+            device,
+            INSTANCES,
+            &INSTANCES_ROOT,
+            &[count, 0, 0, 64],
+            &[&bytes_of(&src), &empty, &empty],
+            &[u64::from(count) * 64, 16, u64::from(count) * 4],
+        );
+        let (descs, array) = (dwords_of(&out[0]), dwords_of(&out[2]));
+        for i in 0..count as usize {
+            let mut want = src[16 * i..16 * i + 16].to_vec();
+            want[13] &= 0x0FFF_FFFF;
+            assert_eq!(descs[16 * i..16 * i + 16], want[..], "instance {i}");
+            assert_eq!(array[i], NONE, "instance {i}'s copy");
+        }
     }
 }
