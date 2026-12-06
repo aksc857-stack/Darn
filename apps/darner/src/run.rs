@@ -399,31 +399,47 @@ pub fn run(
         asked.mode = mode;
     }
     // Series S with the larger output (`DARNER_NATIVE_1440P`, and `DARNER_NATIVE_SIZE=3840x2160`)
-    // and DLSS: a scene no larger than the 1280x720 the title has room for.
+    // and a host upscaler (DLSS or PC FidelityFX): a scene no larger than the 1280x720 the title
+    // has room for.
     let s_output = [native_1440p::width(), native_1440p::height()];
-    let s_larger = asked.series_s && asked.dlss && output_1440p;
-    let mode = if s_larger { asked.mode.for_series_s_output(s_output) } else { asked.mode };
-    if mode != asked.mode {
+    let pc_fsr_asked = execute && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1");
+    let s_larger = asked.series_s && (asked.dlss || pc_fsr_asked) && output_1440p;
+    let mode = series_s_larger_output_mode(
+        asked.series_s,
+        output_1440p,
+        asked.dlss || pc_fsr_asked,
+        asked.mode,
+        s_output,
+    );
+    let mode_asked = std::mem::replace(&mut asked.mode, mode);
+    let available = darner_hle::streamline::init(&asked);
+    let pc_fsr = pc_fsr_asked
+        && !available.dlss
+        && darner_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_fg4 = pc_fsr
+        && asked.fsr_framegen
+        && darner_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
+    let host_upscaler = available.dlss || pc_fsr;
+    if s_larger && host_upscaler && mode != mode_asked {
         println!(
             "upscaling      Series S at a {}x{} output: {} instead of {} (a scene of 1280x720 at most)",
             s_output[0],
             s_output[1],
             mode.name(),
-            asked.mode.name()
+            mode_asked.name()
         );
     }
-    let mode_asked = std::mem::replace(&mut asked.mode, mode);
-    let available = darner_hle::streamline::init(&asked);
-    if s_larger && !available.dlss {
-        // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
+    if s_larger && !host_upscaler {
+        // Without a host upscaler (DLSS or PC FidelityFX) the title's own FidelityFX sizes the scene (`upscaler_mode`).
         asked.mode = mode_asked;
     }
-    // Series S with a larger output but no DLSS (not asked, off, or not available): the scene
-    // would be 2560x1440 and the title stops at boot with a scene of 1080 lines or more (cafe,
-    // #313). Keep the game's 1920x1080: the output patch is not written. Known here, before
-    // any patch: `available.dlss` is what `streamline::init` made of the files and the request.
-    if series_s_larger_output_left_out(asked.series_s, output_1440p, available.dlss) {
-        println!("display        Series S: DARNER_NATIVE_1440P left out: a larger output needs DLSS (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
+    // Series S with a larger output but no host upscaler (neither DLSS nor PC FidelityFX
+    // available): the scene would be 2560x1440 and the title stops at boot with a scene of
+    // 1080 lines or more (cafe, #313). Keep the game's 1920x1080: the output patch is not
+    // written. Known here, before any patch: `available.dlss` and `pc_fsr` are what
+    // `streamline::init` and `fidelityfx::init_pc` made of the files and the request.
+    if series_s_larger_output_left_out(asked.series_s, output_1440p, host_upscaler) {
+        println!("display        Series S: DARNER_NATIVE_1440P left out: a larger output needs DLSS or PC FidelityFX (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
         // SAFETY: nothing else runs yet; the later readers (the patch below, the draw path) see it unset.
         unsafe {
             for v in ["DARNER_NATIVE_1440P", "DARNER_RENDER_1080P", "DARNER_NATIVE_SIZE"] {
@@ -431,12 +447,6 @@ pub fn run(
             }
         }
     }
-    let pc_fsr = execute
-        && !available.dlss
-        && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1")
-        && darner_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
-    let pc_fg4 = pc_fsr && asked.fsr_framegen
-        && darner_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
     // `DARNER_FSR_PATH=1`: the title's FidelityFX path at DARNER_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison (Series S only: see `upscaler_mode`).
@@ -1761,11 +1771,33 @@ mod absent_tests {
     }
 }
 
+/// Settles the upscaler mode for Series S when a larger output (`DARNER_NATIVE_1440P` /
+/// `DARNER_NATIVE_SIZE`) is requested with DLSS or PC FidelityFX: clamps the scene to
+/// 1280x720 at most so Series S does not stop at boot.
+#[cfg(windows)]
+fn series_s_larger_output_mode(
+    series_s: bool,
+    output_1440p: bool,
+    host_upscaler_asked: bool,
+    mode: darner_hle::streamline::Mode,
+    output: [u32; 2],
+) -> darner_hle::streamline::Mode {
+    if series_s && host_upscaler_asked && output_1440p {
+        mode.for_series_s_output(output)
+    } else {
+        mode
+    }
+}
+
 /// Whether Series S's larger output (`DARNER_NATIVE_1440P`, `DARNER_RENDER_1080P`) is left out:
-/// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
-/// a scene of 1080 lines or more). Series X is not affected.
-fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
-    series_s && output_1440p && !dlss_available
+/// it needs a host upscaler (DLSS or PC FidelityFX; without one the scene is the output's size,
+/// and the title stops at boot with a scene of 1080 lines or more). Series X is not affected.
+fn series_s_larger_output_left_out(
+    series_s: bool,
+    output_1440p: bool,
+    host_upscaler_available: bool,
+) -> bool {
+    series_s && output_1440p && !host_upscaler_available
 }
 
 #[cfg(test)]
@@ -1773,10 +1805,10 @@ mod larger_output_tests {
     use super::series_s_larger_output_left_out as left_out;
 
     #[test]
-    fn series_s_larger_output_needs_dlss() {
-        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS: left out");
-        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS: applied");
-        assert!(!left_out(false, true, false), "Series X, no DLSS: unchanged");
+    fn series_s_larger_output_needs_host_upscaler() {
+        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS or PC FSR: left out");
+        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS or PC FSR available: applied");
+        assert!(!left_out(false, true, false), "Series X, no host upscaler: unchanged");
         assert!(!left_out(true, false, false), "Series S, no larger output asked: nothing to leave out");
     }
 }
@@ -2333,6 +2365,31 @@ mod tests {
             assert!(matches!(s, Mode::Dlaa | Mode::Quality), "{mode:?} -> {s:?}");
             assert!([[1920, 1080], [1280, 720]].contains(&s.render_size([1920, 1080])), "{s:?}");
             assert_eq!(why.is_some(), s != mode, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn series_s_larger_output_clamps_scene_to_720p_for_host_upscalers() {
+        use super::series_s_larger_output_mode as settle;
+        use darner_hle::streamline::Mode;
+
+        for (output, want_from_quality) in [
+            ([2560, 1440], Mode::Performance),
+            ([3840, 2160], Mode::UltraPerformance),
+        ] {
+            for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+                let settled = settle(true, true, true, mode, output);
+                let [rw, rh] = settled.render_size(output);
+                assert!(
+                    rw <= 1280 && rh <= 720,
+                    "output={output:?}, mode={mode:?} -> {settled:?} ({rw}x{rh}) exceeds 1280x720"
+                );
+            }
+            assert_eq!(settle(true, true, true, Mode::Quality, output), want_from_quality);
+            // Series X, 1080p Series S, or no host upscaler asked: mode stays unchanged.
+            assert_eq!(settle(false, true, true, Mode::Quality, output), Mode::Quality);
+            assert_eq!(settle(true, false, true, Mode::Quality, output), Mode::Quality);
+            assert_eq!(settle(true, true, false, Mode::Quality, output), Mode::Quality);
         }
     }
 
