@@ -1,6 +1,7 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons and no
-//! add-on licences; what needs the store service (catalog and product
+//! local and active (a full, owned game); two named durables have licences,
+//! but no add-on packages are installed; what needs the store service
+//! (catalog and product
 //! queries, licence checks for what is not installed, consumables, purchase
 //! and update pages, collection ids, update checks and downloads) fails
 //! with the documented store network error.
@@ -163,18 +164,22 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Durable licences listed by the local offline configuration.
+const OWNED_DURABLES: &[&str] = &[
+    "9PN4LLBR8RCH", // Ultimate Edition Upgrade
+    "9PLVSSH8849X", // Vintage Vice City Pack
+];
+
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id);
+    let owned = id.as_deref().is_some_and(|s| OWNED_DURABLES.contains(&s));
+    tracing::info!(store_id = id.as_deref().unwrap_or_default(), owned, "durable licence requested");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -808,6 +813,22 @@ mod tests {
         assert!(!method::<extern "system" fn(This, Handle) -> bool>(
             &OBJECT, 0xb0
         )(this, l));
+    }
+
+    #[test]
+    fn configured_durable_licences_are_valid() {
+        type Durable = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        type IsValid = extern "system" fn(This, Handle) -> bool;
+        let this: This = &OBJECT;
+        for id in [c"9PN4LLBR8RCH", c"9PLVSSH8849X"] {
+            let mut b = block();
+            assert_eq!(method::<Durable>(&OBJECT, 0x238)(this, handle(&CONTEXT), id.as_ptr(), &mut b), S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+            let mut license = std::ptr::null();
+            assert_eq!(method::<License>(&OBJECT, 0x240)(this, &mut b, &mut license), S_OK);
+            assert!(method::<IsValid>(&OBJECT, 0xb0)(this, license));
+        }
     }
 
     /// Every slot the 2610 library calls is served: none is the E_NOTIMPL
