@@ -1040,11 +1040,28 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
 /// fits no hole then is parked. The parked pools' blocks are the PC's memory
 /// ([`parked_heap`]): `D3D12_HEAP_TYPE_CUSTOM`, `MEMORY_POOL_L0`, no CPU
 /// access, which a discrete card's shaders sample from like its own.
+/// Whether texture parking should run given the user's `DARNER_TEX_PARK`
+/// switch and whether the process is running under Wine/Proton.
+///
+/// Under Wine/Proton (`vkd3d-proton`), [`parked_properties`] (`CUSTOM` +
+/// `MEMORY_POOL_L0` + `CPU_PAGE_PROPERTY_NOT_AVAILABLE`) lands in device-local
+/// card VRAM rather than host RAM, so parking adds card memory pressure instead
+/// of relieving it.
+pub(crate) fn park_enabled_for(asked: bool, on_wine: bool) -> bool {
+    asked && !on_wine
+}
+
 pub(crate) fn park_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("DARNER_TEX_PARK");
-        if on {
+        let asked = crate::switch::on("DARNER_TEX_PARK");
+        let wine = crate::resource::on_wine();
+        let on = park_enabled_for(asked, wine);
+        if asked && wine {
+            tracing::info!(
+                "texture park: disabled under Wine/Proton (DARNER_TEX_PARK requested, but CUSTOM/L0/NOT_AVAILABLE heaps land in card memory under vkd3d-proton rather than relieving it)"
+            );
+        } else if on {
             tracing::info!(
                 "texture park: a texture the card has no room for is made whole in the PC's memory, never from its small levels; \
                  texture blocks on the card are made only while the card has room and is under {} MB (DARNER_TEX_PARK=1)",
@@ -4901,6 +4918,14 @@ mod tests {
             D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
             D3D12_MEMORY_POOL_L0
         ));
+    }
+
+    #[test]
+    fn park_is_disabled_under_wine() {
+        assert!(!park_enabled_for(false, false));
+        assert!(park_enabled_for(true, false));
+        assert!(!park_enabled_for(false, true));
+        assert!(!park_enabled_for(true, true));
     }
 
     /// On the card (`DARNER_ADAPTER`): a block of the PC's memory takes a

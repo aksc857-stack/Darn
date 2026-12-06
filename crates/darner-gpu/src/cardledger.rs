@@ -963,13 +963,29 @@ mod object {
     /// Where a resource of heap properties `heap` is counted when its caller
     /// says `kind`: memory of the PC is [`Kind::Shared`] whatever the caller
     /// says, and card memory the CPU maps is never one of the card-only kinds.
-    pub(super) fn kind_in(heap: &D3D12_HEAP_PROPERTIES, kind: Kind) -> Kind {
+    ///
+    /// Under Wine/Proton (`vkd3d-proton`), a `CUSTOM` heap with `MEMORY_POOL_L0`
+    /// and `CPU_PAGE_PROPERTY_NOT_AVAILABLE` has no host-visibility requirement
+    /// and is placed in device-local VRAM rather than system RAM, so it is
+    /// booked as card memory (`kind`) instead of [`Kind::Shared`]. CPU-mapped
+    /// `L0` heaps (`WRITE_BACK` / `WRITE_COMBINE`) remain [`Kind::Shared`].
+    pub(super) fn kind_in_for(heap: &D3D12_HEAP_PROPERTIES, kind: Kind, on_wine: bool) -> Kind {
         match heap.Type {
             D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => Kind::Shared,
-            D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => Kind::Shared,
+            D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => {
+                if on_wine && heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE {
+                    kind
+                } else {
+                    Kind::Shared
+                }
+            }
             D3D12_HEAP_TYPE_GPU_UPLOAD if !mapped(kind) => Kind::OtherMapped,
             _ => kind,
         }
+    }
+
+    pub(super) fn kind_in(heap: &D3D12_HEAP_PROPERTIES, kind: Kind) -> Kind {
+        kind_in_for(heap, kind, crate::resource::on_wine())
     }
 
     /// Where memory of heap properties `heap` that is [`Kind::Shared`] was
@@ -1894,6 +1910,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(object::kind_in(&l0, Kind::RtArena), Kind::Shared);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wine_unmapped_l0_custom_heap_is_counted_on_the_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let custom_l0 = |cpu| D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: cpu,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let unmapped = custom_l0(D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+        let write_back = custom_l0(D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        let write_combine = custom_l0(D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE);
+        assert_eq!(object::kind_in_for(&unmapped, Kind::TextureBlockSpare, false), Kind::Shared);
+        assert_eq!(object::kind_in_for(&unmapped, Kind::TextureBlockSpare, true), Kind::TextureBlockSpare);
+        assert_eq!(object::kind_in_for(&write_back, Kind::PagedSpare, true), Kind::Shared);
+        assert_eq!(object::kind_in_for(&write_combine, Kind::RtArena, true), Kind::Shared);
     }
 
     #[test]
