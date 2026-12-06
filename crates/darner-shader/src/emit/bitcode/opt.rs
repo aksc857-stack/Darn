@@ -39,6 +39,11 @@
 //!   (`space 3`) read phases bounded by a covering group+TGSM barrier before
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
+//! - [`SINK`]: pure instructions and pure calls whose every use lies in a
+//!   single dominated child block with sole predecessor `a` (`preds[b] == [a]`)
+//!   sink from `a` into the start of `b`, shortening VGPR live ranges across
+//!   branches and skipping work on untaken paths without sinking into loops or
+//!   across `Phi` operands.
 //!
 //! Which passes run is `emit::shader_opt()` (`DARNER_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -78,12 +83,14 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// Single-consumer pure instruction and pure-call sinking across single-predecessor edges.
+pub const SINK: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | SINK;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one, [`WIDE`] too
-/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
+/// The passes that run when nothing says which: every one, [`WIDE`] and [`SINK`] too
+/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `511` leaves out `SINK`).
 pub const DEFAULT: u32 = ALL;
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
@@ -495,6 +502,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & SINK != 0 {
+            self.sink_single_use();
         }
     }
 
@@ -3601,6 +3611,123 @@ impl Module {
     }
 
     /// Whether instruction `i` must stay whatever reads it.
+    /// [`SINK`]: whether a call instruction `i` calling `f` is pure and safe
+    /// to sink along a single-predecessor edge `a -> b`.
+    ///
+    /// Keeps binding handles (`createHandleFromBinding`, `createHandle`) pinned
+    /// in entry control flow, and never sinks lane-dependent (`Effect::Lanes`),
+    /// side-effecting (`Effect::Writes`), or mutable-memory (`Effect::Reads`
+    /// without `Tag::ViewMetadata`) calls.
+    fn is_sinkable_call(&self, effects: &[Effect], i: u32, f: u32) -> bool {
+        let name = self.funcs[f as usize]
+            .name
+            .strip_prefix("dx.op.")
+            .unwrap_or(&self.funcs[f as usize].name);
+        if matches!(name, "createHandleFromBinding" | "createHandle") {
+            return false;
+        }
+        match effects[f as usize] {
+            Effect::Pure => true,
+            Effect::Reads => self.tags.get(&i) == Some(&Tag::ViewMetadata),
+            Effect::Lanes | Effect::Writes => false,
+        }
+    }
+
+    /// [`SINK`]: sinks pure instructions and sinkable pure calls whose every
+    /// use lies in a single dominated child block `b` with sole predecessor `a`
+    /// (`preds[b] == [a]`) from `a` into the start of `b`.
+    ///
+    /// Because `preds[b] == [a]` rejects every loop header (which has at least
+    /// preheader + back-edge) and every join block, this never sinks into loops
+    /// (preserving `LICM`) and never moves `Phi` operands (pinned via `usize::MAX`).
+    fn sink_single_use(&mut self) {
+        if self.blocks.len() <= 1 {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let n_insts = self.insts.len();
+        let mut use_block: Vec<Option<usize>> = vec![None; n_insts];
+        let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
+        for _ in 0..4 {
+            use_block.fill(None);
+            let note = |ub: &mut [Option<usize>], v: V, blk: usize| {
+                let V::Inst(i) = v else { return };
+                let slot = &mut ub[i as usize];
+                match *slot {
+                    None => *slot = Some(blk),
+                    Some(prev) if prev == blk => {}
+                    Some(_) => *slot = Some(usize::MAX),
+                }
+            };
+            for &b in &tree.order {
+                let blk = &self.blocks[b];
+                // Phi operands must remain in/dominating their predecessor block.
+                for &p in &blk.phis {
+                    for_each_operand(&self.insts[p as usize].op, |v| {
+                        note(&mut use_block, v, usize::MAX);
+                    });
+                }
+                for &i in &blk.body {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        note(&mut use_block, v, b);
+                    });
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    note(&mut use_block, c, b);
+                }
+            }
+            let mut changed = false;
+            for &a in tree.order.iter().rev() {
+                if self.blocks[a].body.is_empty() {
+                    continue;
+                }
+                let mut touched: Vec<usize> = Vec::new();
+                let mut kept = Vec::with_capacity(self.blocks[a].body.len());
+                for &i in self.blocks[a].body.iter().rev() {
+                    let sinkable = match &self.insts[i as usize].op {
+                        Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..)
+                        | Op::Gep(..) => true,
+                        Op::Call(f, _) => self.is_sinkable_call(&effects, i, *f),
+                        _ => false,
+                    };
+                    if sinkable
+                        && let Some(b) = use_block[i as usize]
+                        && b != a
+                        && b != usize::MAX
+                        && tree.preds[b].len() == 1
+                        && tree.preds[b][0] == a
+                    {
+                        if prepend[b].is_empty() {
+                            touched.push(b);
+                        }
+                        prepend[b].push(i);
+                        changed = true;
+                        continue;
+                    }
+                    kept.push(i);
+                }
+                if !touched.is_empty() {
+                    kept.reverse();
+                    self.blocks[a].body = kept;
+                    for b in touched {
+                        let mut moved = std::mem::take(&mut prepend[b]);
+                        moved.reverse();
+                        moved.extend_from_slice(&self.blocks[b].body);
+                        self.blocks[b].body = moved;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
@@ -8235,6 +8362,76 @@ mod tests {
                 ("ret".into(), vec![]),
             ]
         );
+        k.m.write();
+    }
+
+    #[test]
+    fn sink_moves_single_branch_pure_chains_and_respects_loops_handles_and_lanes() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let cbuf_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let cbuf = k.m.function("dx.op.cbufferLoadLegacy.i32", cbuf_ty, Some(Attr::ReadOnly), false);
+        let bind_ty = k.m.func_ty(i32t, vec![i32t]);
+        let bind = k.m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let wave_ty = k.m.func_ty(i32t, vec![i32t]);
+        let wave = k.m.function("dx.op.waveReadLaneFirst.i32", wave_ty, Some(Attr::ReadOnly), false);
+        let load_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let load_in = k.m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let flag = k.m.call(k.b, load_in, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::NE, flag, k0);
+        // Binding handle must stay pinned in entry even though only used in `then_b`.
+        let h_bind = k.m.call(k.b, bind, vec![k0]);
+        // Pure CBV load + pure ALU chain used only in `then_b` -> must sink into `then_b`.
+        let c_val = k.m.call(k.b, cbuf, vec![h_bind, k1]);
+        let shifted = k.m.bin(k.b, Bin::Shl, c_val, k1);
+        let sum = k.m.bin(k.b, Bin::Add, shifted, k4);
+        // Wave op (Effect::Lanes) used only in `then_b` -> must NOT sink into divergent branch!
+        let lane_val = k.m.call(k.b, wave, vec![flag]);
+        // Loop invariant used inside a loop header (2 preds) -> must NOT sink into loop!
+        let loop_inv = k.m.bin(k.b, Bin::Add, flag, k4);
+
+        let then_b = k.m.new_block();
+        let loop_h = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, then_b, loop_h));
+
+        let out_then = k.m.bin(then_b, Bin::Xor, sum, lane_val);
+        k.m.call(then_b, k.writes, vec![k0, out_then]);
+        k.m.terminate(then_b, Term::Br(exit));
+
+        let iv = k.m.phi(loop_h, i32t);
+        let step = k.m.bin(loop_h, Bin::Add, iv, loop_inv);
+        let more = k.m.cmp(loop_h, pred::IULT, step, k4);
+        k.m.terminate(loop_h, Term::CondBr(more, loop_h, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (step, loop_h)]);
+
+        k.m.call(exit, k.writes, vec![k1, k0]);
+        k.m.terminate(exit, Term::Ret);
+
+        let V::Inst(h_bind_id) = h_bind else { unreachable!() };
+        let V::Inst(c_val_id) = c_val else { unreachable!() };
+        let V::Inst(shifted_id) = shifted else { unreachable!() };
+        let V::Inst(sum_id) = sum else { unreachable!() };
+        let V::Inst(lane_val_id) = lane_val else { unreachable!() };
+        let V::Inst(loop_inv_id) = loop_inv else { unreachable!() };
+
+        k.m.optimise(SINK);
+
+        // Sunk into `then_b` in dependency order: c_val -> shifted -> sum.
+        assert!(!k.m.blocks[k.b].body.contains(&c_val_id));
+        assert!(!k.m.blocks[k.b].body.contains(&shifted_id));
+        assert!(!k.m.blocks[k.b].body.contains(&sum_id));
+        let p_c = k.m.blocks[then_b].body.iter().position(|&id| id == c_val_id).unwrap();
+        let p_sh = k.m.blocks[then_b].body.iter().position(|&id| id == shifted_id).unwrap();
+        let p_sum = k.m.blocks[then_b].body.iter().position(|&id| id == sum_id).unwrap();
+        assert!(p_c < p_sh && p_sh < p_sum, "sunk chain must preserve SSA order");
+
+        // Negative controls: binding handle, wave op, and loop invariant stay in entry.
+        assert!(k.m.blocks[k.b].body.contains(&h_bind_id), "createHandleFromBinding must stay pinned");
+        assert!(k.m.blocks[k.b].body.contains(&lane_val_id), "wave op must not sink into branch");
+        assert!(k.m.blocks[k.b].body.contains(&loop_inv_id), "loop invariant must not sink into loop");
         k.m.write();
     }
 }
