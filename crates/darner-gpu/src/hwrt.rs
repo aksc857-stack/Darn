@@ -44,6 +44,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod sparse;
+
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
@@ -2019,6 +2021,9 @@ struct HostAs {
     /// instead of allocating an unbuilt TLAS and calling `refresh_tlas_views`
     /// while earlier frames are tracing it (MMU fault).
     copied: std::sync::atomic::AtomicBool,
+    /// When backed by a reserved buffer (`DARNER_HW_RT_SPARSE=1`), keeps its
+    /// tile span and virtual arena slice alive until retirement.
+    sparse: Option<Arc<sparse::Allocation>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2031,9 +2036,11 @@ impl Drop for HostAs {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions; a BLAS's
         // bytes are counted freed then too.
-        match self.memory.take() {
-            Some(memory) => retire((self.buffer.clone(), memory)),
-            None => retire_resource(self.buffer.clone()),
+        match (self.memory.take(), self.sparse.take()) {
+            (Some(memory), Some(sparse)) => retire((self.buffer.clone(), memory, sparse)),
+            (Some(memory), None) => retire((self.buffer.clone(), memory)),
+            (None, Some(sparse)) => retire((self.buffer.clone(), sparse)),
+            (None, None) => retire_resource(self.buffer.clone()),
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
@@ -2403,6 +2410,7 @@ pub(crate) fn report_line(frames: f64) {
         MESHLET_MISSES[1].load(Ordering::Relaxed) / 1000,
     );
     blas_heap_line();
+    sparse::report_line();
     tracing::info!(
         "hardware RT decoded meshlet index blocks: {} entries written, {} blocks of {} MB ({} MB in use)",
         ARENA_STATS[0].load(Ordering::Relaxed),
@@ -3458,6 +3466,7 @@ impl HwRtManager {
             // Built above, and waited for.
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             copied: std::sync::atomic::AtomicBool::new(false),
+            sparse: None,
         }))
     }
 
@@ -3604,6 +3613,15 @@ impl HwRtManager {
     /// filled is full. Its GPU address.
     fn work(&self, list: &HostList, work: &mut Work, bytes: u64) -> Option<u64> {
         let bytes = bytes.next_multiple_of(16);
+        if sparse::enabled()
+            && let Some((buffer, va, alloc)) = sparse::alloc_positions(bytes)
+        {
+            list.hold(Box::new(alloc));
+            if !work.touched.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                work.touched.push(buffer);
+            }
+            return Some(va);
+        }
         if let Some((buffer, va, cap)) = &work.piece
             && work.used + bytes <= *cap
         {
@@ -3724,6 +3742,9 @@ impl HwRtManager {
                 return Some(existing.clone());
             }
         }
+        if sparse::enabled() {
+            sparse::sweep_idle();
+        }
         // Round TLAS capacity up to a power of two so per-frame instance count
         // fluctuations reuse the same VRAM buffer and host GPU VA in place.
         let alloc_size = if kind == AsKind::Tlas {
@@ -3733,21 +3754,50 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = if kind == AsKind::Blas {
-            create_blas_buffer(&self.device, alloc_size, allow_update)
+        let (buffer, gpu_va, sparse_alloc) = if sparse::enabled() {
+            let reserved = if kind == AsKind::Blas && allow_update && refit_committed() {
+                None
+            } else {
+                sparse::alloc_structure(alloc_size)
+            };
+            if let Some((buffer, gpu_va, alloc)) = reserved {
+                (buffer, gpu_va, Some(alloc))
+            } else {
+                let buffer = if kind == AsKind::Blas {
+                    create_blas_buffer(&self.device, alloc_size, allow_update)
+                } else {
+                    create_default_buffer(
+                        &self.device,
+                        alloc_size,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    )
+                }
+                .ok()?;
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+                name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
+                // SAFETY: live resource.
+                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                (buffer, gpu_va, None)
+            }
         } else {
-            create_default_buffer(
-                &self.device,
-                alloc_size,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            )
-        }
-        .ok()?;
-        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
-        name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
-        // SAFETY: live resource.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            let buffer = if kind == AsKind::Blas {
+                create_blas_buffer(&self.device, alloc_size, allow_update)
+            } else {
+                create_default_buffer(
+                    &self.device,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+            }
+            .ok()?;
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+            name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
+            // SAFETY: live resource.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, gpu_va, None)
+        };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
@@ -3763,6 +3813,7 @@ impl HwRtManager {
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             copied: std::sync::atomic::AtomicBool::new(false),
+            sparse: sparse_alloc,
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -4031,8 +4082,14 @@ impl HwRtManager {
 
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
+            if let Some(ref s) = r.dest_as.sparse {
+                list.hold(Box::new(s.clone()));
+            }
             if let Some(ref src) = r.src_as {
                 list.keep(&src.buffer);
+                if let Some(ref s) = src.sparse {
+                    list.hold(Box::new(s.clone()));
+                }
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -5215,6 +5272,9 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            if let Some(ref s) = dest_as.sparse {
+                list.hold(Box::new(s.clone()));
+            }
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -5855,6 +5915,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             list.keep(&entry.buffer);
+            if let Some(ref s) = entry.sparse {
+                list.hold(Box::new(s.clone()));
+            }
             return entry.gpu_va;
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
