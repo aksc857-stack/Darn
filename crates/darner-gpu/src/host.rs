@@ -2364,8 +2364,16 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+/// The most bytes of chunks kept while no list holds them (256 MiB for large-BAR cards).
+const SPARE_MOST: u64 = 256 << 20;
+
+/// Upload buffers routed directly into ReBAR VRAM (`DARNER_REBAR_UPLOAD=0` to disable): count, bytes.
+static REBAR_UPLOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn rebar_upload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_REBAR_UPLOAD").is_none_or(|v| v != "0"))
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -11638,6 +11646,15 @@ impl Host {
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        // ReBAR fast-path: route CPU-write / GPU-read-only upload & staging buffers directly into
+        // pooled `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM while the card has budget headroom.
+        if rebar_upload_enabled() && crate::cardmem::may_place(size)
+            && let Some(made) = self.card_mapped_buffer(pool, size)
+        {
+            REBAR_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+            REBAR_UPLOADS[1].fetch_add(size, Ordering::Relaxed);
+            return Some(made);
+        }
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
         if let Some(buffer) = crate::heaps::buffer(
@@ -11983,6 +12000,17 @@ impl Meter {
         {
             let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);
             let c = |i: usize| SCRATCH_ON_CARD[i].load(Ordering::Relaxed);
+            let u = |i: usize| REBAR_UPLOADS[i].load(Ordering::Relaxed);
+            tracing::info!(
+                "ReBAR GPU_UPLOAD: windows {} MB alive ({} made, {} spilled to PC), scratch {} chunks ({} MB), rebar-uploads {} ({} MB)",
+                m(0) >> 20,
+                m(1),
+                m(2),
+                c(0),
+                c(1) >> 20,
+                u(0),
+                u(1) >> 20,
+            );
             tracing::debug!(
                 "buffers in the card's memory that the CPU maps (GPU upload heaps), since the start: windows outside buffers \
                  {} MB alive ({} made, {} left in the PC's memory for room), {} declarations of \
@@ -12945,6 +12973,27 @@ impl Host {
         });
         if !supported {
             return None;
+        }
+        // Non-UAV card-mapped buffers (scratch chunks, bind tables, ReBAR upload/staging) write
+        // every byte before GPU read, so placing them in pooled 128 MiB `GPU_UPLOAD` heaps avoids
+        // per-buffer WDDM kernel allocations. UAV buffers (mapped title windows) stay committed so
+        // D3D12 guarantees zeroed memory for unmapped holes.
+        if !uav
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::GpuUpload,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live GPU_UPLOAD placed buffer, mapped whole.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("mapped in the card's memory (pooled)", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
