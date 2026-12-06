@@ -94,12 +94,17 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`darner run
 /// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
+/// is lower. The texture cache uses the new target at its next budget check.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The requested ceiling, or zero when it follows the system.
+pub fn requested_mib() -> u64 {
+    ASKED.load(Relaxed) >> 20
 }
 
 /// The card's memory as the layer goes by it, in bytes.

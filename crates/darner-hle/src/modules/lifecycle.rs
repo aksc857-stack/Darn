@@ -176,8 +176,6 @@ fn hook(hwnd: HWND) {
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             crate::settings::player::window_made(hwnd);
-            // Full screen from the start (`DARNER_FULLSCREEN`).
-            darner_gpu::fullscreen::at_start(hwnd);
         }
     }
 }
@@ -188,9 +186,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // Programmatic closes can send WM_CLOSE directly. Handle both routes
+    // so the title and its audio stop as well as the window.
+    if message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }

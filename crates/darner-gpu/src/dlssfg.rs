@@ -876,6 +876,7 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    neural: crate::neural::Pass,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -920,6 +921,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            neural: crate::neural::Pass::default(),
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1443,6 +1445,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.neural.interrupt();
         false
     };
     if plain {
@@ -1519,6 +1522,9 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let mut neural = std::mem::take(&mut p.neural);
+    let mut neural_resources = None;
+    let mut enhanced = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1544,6 +1550,12 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            if generator == Generator::Dlss {
+                if reset {
+                    neural.interrupt();
+                }
+                enhanced = neural.record(host, list, &pictures.kept, size, format, &mut neural_resources);
+            }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1611,6 +1623,15 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if let Some(resources) = neural_resources {
+        p.retire(resources);
+    }
+    if !ran {
+        neural.discard();
+    } else {
+        neural.submitted(enhanced);
+    }
+    p.neural = neural;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     match made {
@@ -1651,6 +1672,13 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    tracing::trace!(target: "darner_gpu::base_present", enhanced, generated = each, "DLSS frame-generation present");
+    if enhanced {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(width = size[0], height = size[1], generated = each, "DLSS 5: enhanced scene supplied to DLSS frame generation");
+        }
+    }
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
@@ -1675,6 +1703,7 @@ pub(crate) fn before_resize() {
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
+    p.neural.interrupt();
     p.wait();
 }
 

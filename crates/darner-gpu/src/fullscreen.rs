@@ -21,9 +21,9 @@
 //! the system scales them to the window.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -37,12 +37,48 @@ pub(crate) enum Fill {
     Stretch,
 }
 
-/// `DARNER_FULLSCREEN`: `Some` with full screen from the start.
-fn asked() -> Option<Fill> {
-    match std::env::var("DARNER_FULLSCREEN").ok()?.trim() {
+fn parse(value: &str) -> Option<Fill> {
+    match value.trim() {
         "1" | "on" | "bars" => Some(Fill::Bars),
         "stretch" => Some(Fill::Stretch),
         _ => None,
+    }
+}
+
+// 0 follows the launcher, 1 is windowed, 2 keeps the shape, 3 stretches.
+static REQUESTED: AtomicU8 = AtomicU8::new(0);
+
+/// `Some` when the setting calls for full screen.
+pub(crate) fn asked() -> Option<Fill> {
+    match REQUESTED.load(Ordering::Acquire) {
+        1 => None,
+        2 => Some(Fill::Bars),
+        3 => Some(Fill::Stretch),
+        _ => std::env::var("DARNER_FULLSCREEN").ok().and_then(|value| parse(&value)),
+    }
+}
+
+/// F1 can change the window on its own thread without resizing the swap chain.
+pub fn ask(value: &str) {
+    let requested = match parse(value) {
+        None => 1,
+        Some(Fill::Bars) => 2,
+        Some(Fill::Stretch) => 3,
+    };
+    REQUESTED.store(requested, Ordering::Release);
+    if let Some(hwnd) = crate::host::shown_window() {
+        post_apply(hwnd);
+    }
+}
+
+/// The window's current mode, including changes made by Alt+Enter.
+pub fn current() -> String {
+    if !crate::host::borderless() {
+        String::new()
+    } else if fill() == Fill::Stretch {
+        "stretch".to_owned()
+    } else {
+        "1".to_owned()
     }
 }
 
@@ -193,25 +229,21 @@ pub(crate) fn remove_backdrop(hwnd: HWND) {
     }
 }
 
-/// A top-level window the title has just made: full screen at once with
-/// `DARNER_FULLSCREEN` (`darner_hle`'s window hook, on the window's thread).
-pub fn at_start(hwnd: *mut std::ffi::c_void) {
-    if asked().is_none() || hwnd.is_null() {
-        return;
+pub(crate) const APPLY_FULLSCREEN: u32 = WM_APP + 0x29D;
+
+/// Apply fullscreen on the swap-chain window's own thread once the first
+/// plane supplies its aspect ratio and the title has shown its window.
+pub(crate) fn post_start(hwnd: HWND) {
+    if asked().is_some() {
+        post_apply(hwnd);
     }
-    // Not a small helper window the title makes first: the one it shows
-    // its picture in has the picture's size.
-    let mut client = RECT::default();
-    // SAFETY: a plain query of a window of this process.
-    let sized = unsafe { GetClientRect(HWND(hwnd), &mut client) }.is_ok();
-    if !sized || client.right - client.left < 640 || client.bottom - client.top < 360 {
-        return;
+}
+
+fn post_apply(hwnd: HWND) {
+    // SAFETY: `hwnd` is the presenter window and handles this message.
+    if let Err(error) = unsafe { PostMessageW(Some(hwnd), APPLY_FULLSCREEN, WPARAM(0), LPARAM(0)) } {
+        tracing::warn!(%error, "fullscreen: could not notify the presenter window");
     }
-    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ONCE.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    crate::host::switch_borderless(HWND(hwnd));
 }
 
 #[cfg(test)]

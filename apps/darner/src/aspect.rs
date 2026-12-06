@@ -1,5 +1,6 @@
 //! The output's shape (aspect ratio, ultrawide) and the title's interface
-//! laid out for an output of other than 3840x2160 on Series X. Ported from
+//! laid out for an output of other than 3840x2160 on Series X, and the
+//! larger interface pool needed for 2560x1440 on Series S. Ported from
 //! Darner's apps/darner/src/native_1440p.rs (its UI layout part; the scene's
 //! scale and the renderer are left as CNF has them).
 //!
@@ -52,6 +53,9 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value.
 const UI_POOL: usize = 0x0247_ad4a;
 const STOCK_UI_POOL: [u8; 5] = [0xb9, 0, 0, 0, 4];
+/// The Series S pool, selected by the UI setup's conditional move.
+const UI_POOL_SERIES_S: usize = 0x0247_ad45;
+const STOCK_UI_POOL_SERIES_S: [u8; 5] = [0xb8, 0, 0, 0x20, 5];
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through: its last store of the video block and the `vzeroupper`
 /// after it (11 bytes). The video settings start at collection `+0x450`, so
@@ -197,12 +201,6 @@ fn wanted() -> Option<(u32, u32)> {
         },
         None => darner_hle::settings::output_size()?,
     };
-    if darner_hle::console::current() == darner_hle::console::Console::SeriesS {
-        if aspect.is_some() {
-            println!("display        DARNER_ASPECT is left out on Series S (a Series X choice; Series S lays its interface out itself)");
-        }
-        return None;
-    }
     if output == (3840, 2160) {
         return None;
     }
@@ -226,6 +224,10 @@ fn wanted() -> Option<(u32, u32)> {
 /// settings are loaded (`darner_hle::settings::load`) and before the title
 /// runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    if darner_hle::console::current() == darner_hle::console::Console::SeriesS {
+        install_series_s_pool(blake3_hex, base);
+        return;
+    }
     let Some(output) = wanted() else { return };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         println!("display        the interface layout for {}x{} is only known for the retail build; left out", output.0, output.1);
@@ -281,6 +283,26 @@ pub fn install(blake3_hex: &str, base: usize) {
         ui_pool_bytes(output) >> 20,
         if display_mode(output).is_some() { ", listed as the display mode" } else { "" }
     );
+}
+
+/// Series S already selects the legacy UI layout. Its stock 82 MiB pool
+/// fits 1080p targets and hits the allocator's assertion with 1440p ones.
+fn install_series_s_pool(blake3_hex: &str, base: usize) {
+    if std::env::var("DARNER_UI_LAYOUT").as_deref() == Ok("0")
+        || darner_hle::settings::output_size() != Some(DEFAULT)
+        || !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD)
+    {
+        return;
+    }
+    let bytes = ui_pool_bytes(DEFAULT);
+    let mut replacement = STOCK_UI_POOL_SERIES_S;
+    replacement[1..].copy_from_slice(&bytes.to_le_bytes());
+    // SAFETY: the build matches the table, the patch checks the instruction,
+    // and the title has not started yet.
+    match unsafe { darner_loader::patch(base + UI_POOL_SERIES_S, &STOCK_UI_POOL_SERIES_S, &replacement) } {
+        Ok(()) => println!("display        Series S 2560x1440: interface pool {} MiB", bytes >> 20),
+        Err(e) => tracing::warn!("display: could not size the Series S interface pool for 2560x1440: {e}"),
+    }
 }
 
 #[cfg(test)]

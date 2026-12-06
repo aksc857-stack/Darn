@@ -766,6 +766,10 @@ pub(super) fn menu_takes(taken: bool) {
     MENU_TAKES.store(taken, Relaxed);
 }
 
+pub(super) fn menu_has_input() -> bool {
+    MENU_TAKES.load(Relaxed)
+}
+
 /// The mouse as a right stick: where the look hook is not placed, and for
 /// the title's weapon wheel.
 #[derive(Default)]

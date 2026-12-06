@@ -30,8 +30,8 @@
 //! - the switches `darner play` reads at every start from
 //!   `%LOCALAPPDATA%\darner\darner-settings.txt` (full screen, HDR, the
 //!   output's shape, the console, force MFG on RTX 40, the video memory
-//!   limit, the precompile workers): at the next start; the stats panel's
-//!   and the advisor's are given at once too (`darner_gpu::overlay::stats`);
+//!   limit, the precompile workers). Window mode, the memory budget,
+//!   DLSS 5 and the stats switches also reach the running game;
 //! - the data and shader cache folders (`super::folders`, the file of
 //!   `darner folders`): moved at the next start;
 //! - KEY BINDINGS opens `bindings.ini` in Notepad.
@@ -41,9 +41,7 @@
 //! shortcut from darner-hle's menu_pad.rs); Darner's rendering and lighting
 //! switches, presets, auto-detect, shader preload, adapter, sharpener, FPS
 //! line, see-through and language rows are not ported, the layer has none
-//! of them. The row names, values, descriptions and buttons are Darner's
-//! English texts (its locales/en.json) where Darner had the row; the
-//! layer's own rows say theirs in the same style.
+//! of them. The playable build displays its settings in Simplified Chinese.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -52,9 +50,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use darner_game::settings::{Page, SETTINGS, When};
-use darner_gpu::overlay::f1::{self, Rgb, Row, View, theme};
+use darner_gpu::overlay::f1::{self, Apply, Rgb, Row, View, theme};
 
 use super::{Pick, QUEUED, State, player, save, state};
+
+#[path = "menu_zh.rs"]
+mod zh;
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -76,7 +77,7 @@ const REPEAT_AFTER: Duration = Duration::from_millis(300);
 const REPEAT_EVERY: Duration = Duration::from_millis(60);
 
 /// The box's title, and the foot's link to where this comes from.
-const TITLE: &str = "DARNER SETTINGS";
+const TITLE: &str = "Darner 设置";
 const LINK: &str = "GIT.GTAHUB.ST/TRUSTNO1/DARNER";
 
 /// The pages, in the tabs' order.
@@ -94,15 +95,15 @@ enum Tab {
 }
 
 const TABS: [(Tab, &str); 9] = [
-    (Tab::Picture, "PICTURE"),
-    (Tab::Effects, "EFFECTS"),
-    (Tab::Memory, "MEMORY"),
-    (Tab::FrameGen, "FRAME GEN"),
-    (Tab::Display, "DISPLAY"),
-    (Tab::Stats, "STATS"),
-    (Tab::Controls, "CONTROLS"),
-    (Tab::Tools, "TOOLS"),
-    (Tab::Advanced, "ADVANCED"),
+    (Tab::Picture, "画质"),
+    (Tab::Effects, "特效"),
+    (Tab::Memory, "显存"),
+    (Tab::FrameGen, "帧生成"),
+    (Tab::Display, "显示"),
+    (Tab::Stats, "统计"),
+    (Tab::Controls, "操作"),
+    (Tab::Tools, "工具"),
+    (Tab::Advanced, "高级"),
 ];
 
 /// A switch of the switches file `darner play` reads at every start: its
@@ -122,8 +123,8 @@ struct Switch {
 const FULLSCREEN: Switch = Switch {
     var: "DARNER_FULLSCREEN",
     values: &[("", "OFF"), ("1", "ON"), ("stretch", "ON, STRETCHED")],
-    live: None,
-    now: None,
+    live: Some(fullscreen_live),
+    now: Some(darner_gpu::fullscreen::current),
 };
 const HDR: Switch = Switch { var: "DARNER_HDR", values: &[("", "OFF"), ("1", "ON")], live: None, now: None };
 const ASPECT: Switch = Switch {
@@ -153,9 +154,9 @@ const FORCE_MFG: Switch =
 /// The card memory budget (`darner run --card-budget`, `darner_gpu::cardmem`).
 const VRAM: Switch = Switch {
     var: "DARNER_CARD_BUDGET_MB",
-    values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")],
-    live: None,
-    now: None,
+    values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB"), ("14336", "14 GB")],
+    live: Some(vram_live),
+    now: Some(vram_now),
 };
 /// The pipeline workers the preload and the title's creations use
 /// (`darner_gpu::pipeline`'s make.rs).
@@ -191,8 +192,28 @@ const PANEL_COST: Switch =
 /// darner-gpu/src/host/menu.rs RT item (its SOFTWARE value has no builder here).
 const RAYS: Switch =
     Switch { var: "DARNER_RT", values: &[("off", "OFF"), ("", "HARDWARE")], live: None, now: Some(rays_now) };
+const NEURAL: Switch = Switch {
+    var: "DARNER_NR",
+    values: &[("", "OFF"), ("1", "1X"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X")],
+    live: Some(neural_live),
+    now: None,
+};
+const UNIT: &[(&str, &str)] = &[
+    ("0", "0%"), ("0.25", "25%"), ("0.5", "50%"), ("0.75", "75%"), ("1", "100%"),
+];
+const fn neural_control(var: &'static str, values: &'static [(&'static str, &'static str)]) -> Switch {
+    Switch { var, values, live: Some(neural_live), now: None }
+}
+const NR_STYLE: Switch = neural_control("DARNER_NR_STYLE", &[("0", "0"), ("1", "1"), ("2", "2"), ("3", "3")]);
+const NR_INTENSITY: Switch = neural_control("DARNER_NR_INTENSITY", UNIT);
+const NR_TONE: Switch = neural_control("DARNER_NR_TONE", &[
+    ("-1", "-100%"), ("-0.75", "-75%"), ("-0.5", "-50%"), ("-0.25", "-25%"),
+    ("0", "0%"), ("0.25", "25%"), ("0.5", "50%"), ("0.75", "75%"), ("1", "100%"),
+]);
+const NR_STRUCTURE: Switch = neural_control("DARNER_NR_STRUCTURE", UNIT);
+const NR_SKIN: Switch = neural_control("DARNER_NR_SKIN", UNIT);
 
-const SWITCHES: [&Switch; 19] = [
+const SWITCHES: [&Switch; 25] = [
     &FULLSCREEN,
     &HDR,
     &ASPECT,
@@ -212,6 +233,12 @@ const SWITCHES: [&Switch; 19] = [
     &PANEL_GRAPHS,
     &PANEL_COST,
     &RAYS,
+    &NEURAL,
+    &NR_STYLE,
+    &NR_INTENSITY,
+    &NR_TONE,
+    &NR_STRUCTURE,
+    &NR_SKIN,
 ];
 /// [`SWITCHES`]' places, for the rows.
 const SW_FULLSCREEN: usize = 0;
@@ -227,6 +254,31 @@ const SW_PANEL: usize = 8;
 const SW_PARTS: usize = 9;
 /// After the panel's nine parts.
 const SW_RAYS: usize = 18;
+const SW_NEURAL: usize = 19;
+
+fn neural_live(var: &'static str, value: &str) {
+    darner_gpu::neural::set_control(var, value);
+}
+
+fn fullscreen_live(_: &'static str, value: &str) {
+    darner_gpu::fullscreen::ask(value);
+}
+
+fn vram_live(_: &'static str, value: &str) {
+    darner_gpu::cardmem::ask(value.parse::<u64>().ok().map(|mib| mib << 20));
+}
+
+fn vram_now() -> String {
+    match darner_gpu::cardmem::requested_mib() {
+        0 => String::new(),
+        mib => mib.to_string(),
+    }
+}
+
+fn neural_ready() -> bool {
+    darner_gpu::neural::registered()
+        && darner_gpu::dlssfg::running() == Some(darner_gpu::dlssfg::Generator::Dlss)
+}
 
 fn console_now() -> String {
     if crate::console::current() == crate::console::Console::SeriesS { "series-s" } else { "" }.to_owned()
@@ -277,8 +329,8 @@ enum What {
     Bindings,
 }
 
-/// A row of a page: what it changes, its name and what it does (in
-/// capitals, as Darner's), and whether its switch shows the opposite of the
+/// A row of a page: what it changes, its name and what it does, and
+/// whether its switch shows the opposite of the
 /// option (on: the effect is there; the option takes it away).
 struct Item {
     what: What,
@@ -292,107 +344,62 @@ struct Item {
 /// not named here is on ADVANCED.
 #[rustfmt::skip]
 const ROWS: &[(Tab, What, &str, &str, bool)] = &[
-    (Tab::Picture, What::Opt("resolution"), "RESOLUTION",
-     "THE SIZE THE GAME DRAWS AT (SERIES X SIZES, SERIES S HAS ITS OWN). SMALLER IS FASTER.", false),
-    (Tab::Picture, What::Switch(SW_CONSOLE), "CONSOLE",
-     "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON SMALLER CARDS.", false),
-    (Tab::Picture, What::Switch(SW_ASPECT), "ASPECT RATIO",
-     "THE SHAPE OF THE PICTURE (SERIES X AT 1440 LINES; NOT AT 3840X2160). PICK YOUR MONITOR'S SHAPE TO FILL IT; ANOTHER SHAPE IS SHOWN WITH BLACK BARS. 16:9 IS 2560X1440.", false),
-    (Tab::Picture, What::Opt("upscaler"), "UPSCALER",
-     "WHAT UPSCALES THE PICTURE: NVIDIA DLSS (RTX), OR AMD FSR (FSR 4 ON THE CARDS THAT HAVE IT). THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. OFF: THE GAME'S OWN.", false),
-    (Tab::Picture, What::Opt("upscaler_mode"), "DLSS/FSR4",
-     "DLSS (RTX) OR FSR 4 (AMD): THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. QUALITY LOOKS BEST, PERFORMANCE: FASTER.", false),
-    (Tab::Picture, What::Opt("dlss_preset"), "DLSS MODEL",
-     "THE DLSS MODEL THAT UPSCALES. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE. OR PICK ONE YOURSELF.", false),
-    (Tab::Picture, What::Opt("upscaler_sharpening"), "SHARPEN AMOUNT",
-     "SHARPENS THE UPSCALED PICTURE: FSR'S OWN UNDER FSR, NIS UNDER DLSS. HIGHER IS SHARPER. ONLY WITH DLSS OR FSR ON.", false),
-    (Tab::Picture, What::Switch(SW_RAYS), "RAY TRACING",
-     "THE GAME'S RAY TRACED LIGHT, SHADOWS AND REFLECTIONS. HARDWARE: ON THE CARD'S RAY TRACING CORES (DXR 1.1). OFF: NO RAY IS TRACED: FASTER, FLATTER LIGHT. APPLIES AT NEXT START.", false),
-    (Tab::Picture, What::Opt("reflex"), "NVIDIA REFLEX",
-     "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY, RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP.", false),
-    (Tab::Picture, What::Opt("frame_rate"), "FRAME RATE CAP",
-     "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD COOLER. NONE: AS MANY AS THE PC MAKES.", false),
-    (Tab::Memory, What::Opt("texture_detail"), "TEXTURE QUALITY",
-     "LESS VIDEO MEMORY, BLURRIER UP CLOSE: STREAMED TEXTURES ONE OR TWO LEVELS COARSER. FOR A CARD WHOSE MEMORY FILLS (THE VRAM ROW OF F3).", false),
-    (Tab::Memory, What::Switch(SW_VRAM), "VIDEO MEMORY LIMIT",
-     "THE MOST VIDEO MEMORY THE GAME AIMS TO USE. LOWER LEAVES ROOM FOR OTHER APPS, BUT TEXTURES MAY LOAD LATER. AUTO: WHAT WINDOWS SAYS THE CARD HAS.", false),
-    (Tab::Effects, What::Opt("no_aim_vignette"), "AIM AND SPEED VIGNETTE",
-     "OFF: NONE WHEN AIMING OR MOVING FAST; EXPOSURE STAYS TOO.", true),
-    (Tab::Effects, What::Opt("no_lens_flare"), "LENS FLARE",
-     "OFF: NO LENS FLARE.", true),
-    (Tab::Effects, What::Opt("motion_blur"), "MOTION BLUR",
-     "THE GAME'S MOTION BLUR.", false),
-    (Tab::Effects, What::Opt("motion_blur_scale"), "MOTION BLUR STRENGTH",
-     "HOW STRONG THE MOTION BLUR IS, A FACTOR ON ITS LENGTH (THE GAME'S IS 1).", false),
-    (Tab::Effects, What::Opt("motion_blur_limit"), "MOTION BLUR LIMIT",
-     "THE LONGEST BLUR (THE GAME'S IS 16).", false),
-    (Tab::Effects, What::Opt("taa"), "TEMPORAL ANTI-ALIASING",
-     "THE GAME'S TAA: 0 TURNS IT OFF, 1 IS THE GAME'S OWN.", false),
-    (Tab::Effects, What::Opt("gamma"), "GAMMA",
-     "THE PICTURE'S GAMMA: 15 IS THE GAME'S OWN, LOWER IS DARKER.", false),
-    (Tab::FrameGen, What::Opt("frame_generation"), "FRAME GENERATION",
-     "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).", false),
-    (Tab::FrameGen, What::Opt("frame_generator"), "FRAME GEN TYPE",
-     "WHICH FRAME GENERATION: NVIDIA DLSS (RTX 40 AND LATER) OR AMD FSR. EITHER WORKS WITH EITHER UPSCALER.", false),
-    (Tab::FrameGen, What::Opt("movie_frame_generation"), "FRAME GEN PAUSED IN MOVIES",
-     "ON: NO FRAMES ARE MADE WHILE A MOVIE PLAYS FULL SCREEN (THEY MAKE ITS BORDERS AND CUTS FLICKER). A VIDEO ON A SCREEN IN THE WORLD DOES NOT PAUSE IT.", false),
-    (Tab::FrameGen, What::Opt("mfg_unlocker"), "MFG UNLOCKER (MOD, RTX 20/30)",
-     "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS, LOADED AT THE START WITH FRAME GEN ON. NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.", false),
-    (Tab::FrameGen, What::Switch(SW_FORCE_MFG), "FORCE 3X ON RTX 40 (MOD)",
-     "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD). NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X. IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.", false),
-    (Tab::Display, What::Switch(SW_FULLSCREEN), "FULLSCREEN (NO BORDER)",
-     "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER, BLACK BARS WHERE THE SCREEN IS ANOTHER SHAPE; STRETCHED: NO BARS. OFF: A WINDOW (ALT+ENTER STILL FILLS THE SCREEN).", false),
-    (Tab::Display, What::Switch(SW_HDR), "HDR (TURN ON WINDOWS HDR)",
-     "ON: THE GAME RENDERS HDR FOR YOUR SCREEN'S BRIGHTNESS. TURN ON HDR IN WINDOWS FIRST. OFF: SDR, AS BEFORE.", false),
-    (Tab::Display, What::Opt("skip_intro_movies"), "SKIP INTRO VIDEOS",
-     "SKIPS THE LOGOS AND INTRO VIDEOS AT THE START. VIDEOS DURING PLAY STILL PLAY.", false),
-    (Tab::Display, What::Switch(SW_ADVISOR), "WHAT LIMITS FPS (F2)",
-     "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK (THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.", false),
-    (Tab::Stats, What::Switch(SW_PANEL), "STATS PANEL (F3)",
-     "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE, WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR OFF WHILE YOU PLAY.", false),
-    (Tab::Stats, What::Switch(SW_PARTS), "FPS AND FRAME TIME",
-     "FRAMES A SECOND, HOW LONG A FRAME TAKES, AND THE LONGEST FRAME LATELY (A STUTTER SHOWS UP THERE).", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 1), "CONSOLE AND BUILD",
-     "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S) AND WHICH BUILD OF DARNER THIS IS.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 2), "RESOLUTION, DLSS, RAYS",
-     "THE SIZE THE GAME DRAWS AT AND THE SIZE SHOWN, DLSS AND ITS MODEL, FRAME GENERATION, AND WHICH RAY TRACING RUNS.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 3), "GPU TIME AND DRAWS",
-     "HOW LONG THE GPU WORKS ON A FRAME AND HOW LONG THE GAME WAITS FOR IT. DRAWS A FRAME, AND DRAWS SKIPPED. A BUSY GPU MEANS THE GPU LIMITS YOUR FPS.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 4), "GAME RAM AND VRAM",
-     "THE RAM THE GAME USES, AND THE VIDEO MEMORY IT USES OUT OF WHAT WINDOWS GIVES IT, PLUS SHARED MEMORY.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 5), "CPU USE AND FREE RAM",
-     "HOW BUSY THE CPU IS: THE GAME AND THE WHOLE PC. FREE RAM ON THE PC AND HOW MUCH MORE CAN BE COMMITTED.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 6), "PC SPECS (CPU, RAM, GPU)",
-     "THE CPU AND ITS CLOCK NOW, THE RAM AND ITS SPEED, THE GPU AND ITS VIDEO MEMORY.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 7), "GRAPHS",
-     "THE LAST TWO MINUTES AS GRAPHS: FPS, THE GAME CPU USE, ITS RAM AND ITS VIDEO MEMORY. BARS: SUBMIT THREAD TIME (LINE AT 30 FPS) AND WHAT FILLS VRAM. POINT AT A PART.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 8), "WHAT THE PANEL COSTS",
-     "HOW MANY MICROSECONDS THE PANEL ITSELF TAKES A FRAME. FOR TESTING. OFF BY DEFAULT.", false),
-    // MOUSE AND KEYBOARD (crate::modules::gameinput::mnk; keys in bindings.ini).
-    (Tab::Controls, What::Opt("controls"), "MOUSE AND KEYBOARD",
-     "MOUSE AND KEYBOARD: THE KEYS OF BINDINGS.INI (BESIDE THE SETTINGS FILE) PRESS THE PAD, THE MOUSE AIMS 1:1 AND IS HELD IN THE WINDOW. GAMEPAD: CONTROLLERS, AND THE KEYBOARD'S OWN STAND-IN PAD.", false),
-    (Tab::Controls, What::Opt("button_prompts"), "BUTTON PROMPTS",
-     "THE PICTURES OF THE GAME'S BUTTON PROMPTS: XBOX BUTTONS, A PLAYSTATION PAD'S SYMBOLS, OR THE KEYS BINDINGS.INI BINDS.", false),
-    (Tab::Controls, What::Opt("vehicle_auto_centre"), "VEHICLE AUTO-CENTER",
-     "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.", false),
-    (Tab::Controls, What::Opt("mouse_sensitivity"), "MOUSE SENSITIVITY",
-     "HOW FAR THE CAMERA TURNS FOR THE MOUSE'S MOVE, AS A MULTIPLE OF THE 1:1 AIM.", false),
-    (Tab::Controls, What::Opt("mouse_invert_y"), "INVERT MOUSE UP/DOWN",
-     "ON: MOUSE FORWARD LOOKS DOWN.", false),
-    (Tab::Controls, What::Player(player::IME), "ENGLISH KEYBOARD",
-     "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.", false),
-    (Tab::Controls, What::Player(player::KEY_SPEED), "MAP KEY SPEED",
-     "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED, AS THE GAME HAS IT. DEFAULT 0.5. ON FOOT KEYS ARE NOT CHANGED.", false),
-    (Tab::Controls, What::Player(player::MOUSE_CAPTURE), "MOUSE CAPTURE",
-     "ON: WHILE YOU PLAY WITH A CONTROLLER THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER IS HIDDEN. OFF: THE POINTER STAYS FREE. MOUSE AND KEYBOARD ALWAYS HOLDS IT.", false),
-    (Tab::Controls, What::Bindings, "KEY BINDINGS",
-     "ENTER OPENS BINDINGS.INI IN NOTEPAD: THE KEYS AND MOUSE BUTTONS OF EACH ACTION FOR MOUSE AND KEYBOARD. SAVE IT AND THE GAME READS IT AGAIN AT ONCE.", false),
-    (Tab::Tools, What::Switch(SW_WORKERS), "PRECOMPILE WORKERS",
-     "THREADS THAT MAKE THE SHADER PIPELINES: THE PRELOAD BEFORE THE GAME AND THOSE IT MAKES WHILE IT RUNS. AUTO: THREE QUARTERS OF THE CPU'S THREADS. FEWER USE LESS MEMORY. AT THE NEXT START.", false),
-    (Tab::Tools, What::Folder(false), "DARNER FOLDER",
-     "WHERE SAVES, THE SETTINGS FILE AND LOGS ARE KEPT. THE NEXT START COPIES THEM OVER (THE OLD FOLDER IS KEPT). A DARNER_DATA_DIR SET IN WINDOWS WINS OVER THIS.", false),
-    (Tab::Tools, What::Folder(true), "SHADER CACHE FOLDER",
-     "WHERE TRANSLATED SHADERS AND PIPELINES ARE KEPT (SEVERAL GB). THE NEXT START MOVES THE CACHE THERE. A DARNER_CACHE_DIR SET IN WINDOWS WINS OVER THIS.", false),
+    (Tab::Picture, What::Opt("resolution"), "输出分辨率", "设定游戏输出尺寸。Series X 和 Series S 可选的尺寸不同。", false),
+    (Tab::Picture, What::Switch(SW_CONSOLE), "主机模式", "Series X 保留较高分辨率和细节。Series S 降低渲染负载。", false),
+    (Tab::Picture, What::Switch(SW_ASPECT), "画面比例", "适用于 Series X 的 1440 线模式。16:9 对应 2560×1440。画面比例与屏幕不同时会留黑边。", false),
+    (Tab::Picture, What::Opt("upscaler"), "超分辨率技术", "可选 NVIDIA DLSS、AMD FSR 或游戏原生方案。", false),
+    (Tab::Picture, What::Opt("upscaler_mode"), "DLSS / FSR 模式", "DLAA 按输出分辨率渲染。质量、平衡和性能模式逐步降低内部渲染分辨率。", false),
+    (Tab::Picture, What::Opt("dlss_preset"), "DLSS 模型", "选择用于超分辨率的模型。自动使用当前模式推荐的模型。", false),
+    (Tab::Picture, What::Opt("upscaler_sharpening"), "超分辨率锐化", "数值越大，边缘越锐利。亮边明显时可试着调低。DLSS 使用 NIS，FSR 使用内置锐化。", false),
+    (Tab::Picture, What::Switch(SW_RAYS), "光线追踪", "使用显卡的硬件光追核心计算游戏的光照、阴影和反射。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL), "DLSS 5", "倍率调整单次神经渲染的效果强度。需要本地模型、SDR 和 DLSS 帧生成。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL + 1), "DLSS 5 风格", "切换模型的画面风格。开启 DLSS 5 后可见。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL + 2), "DLSS 5 强度", "调整神经渲染对画面的整体增强强度。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL + 3), "DLSS 5 局部明暗", "调整模型对局部光照和对比度的改动。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL + 4), "DLSS 5 细节", "调整模型重建表面纹理和边缘细节的程度。", false),
+    (Tab::Picture, What::Switch(SW_NEURAL + 5), "DLSS 5 肤质细节", "调整模型重建皮肤细节的程度。", false),
+    (Tab::Picture, What::Opt("reflex"), "NVIDIA Reflex", "调节 CPU 提交帧的时机以减少输入延迟。增强模式还会维持较高的 GPU 频率。", false),
+    (Tab::Picture, What::Opt("frame_rate"), "基础帧率上限", "限制游戏实际渲染的帧率。开启帧生成时，屏幕显示帧率可高于这个数值。", false),
+    (Tab::Memory, What::Opt("texture_detail"), "流式纹理质量", "降一档或两档可减轻显存压力。游戏会在后续加载和替换纹理时使用新设置。", false),
+    (Tab::Memory, What::Switch(SW_VRAM), "显存使用上限", "设定纹理缓存管理的目标上限。自动跟随 Windows 预算，数值模式取两者中较低的一项。", false),
+    (Tab::Effects, What::Opt("no_aim_vignette"), "瞄准与高速暗角", "控制瞄准和高速移动时的边缘暗角与对应曝光效果。", true),
+    (Tab::Effects, What::Opt("no_lens_flare"), "镜头光晕", "控制强光在镜头中产生的光晕。", true),
+    (Tab::Effects, What::Opt("motion_blur"), "动态模糊", "控制游戏中的运动模糊效果。", false),
+    (Tab::Effects, What::Opt("motion_blur_scale"), "动态模糊强度", "控制模糊的长度倍率。游戏默认值为 1。", false),
+    (Tab::Effects, What::Opt("motion_blur_limit"), "动态模糊上限", "限制模糊的最大长度。游戏默认值为 16。", false),
+    (Tab::Effects, What::Opt("taa"), "时间抗锯齿", "控制游戏自身的时间抗锯齿。0 为关闭，1 为游戏默认。", false),
+    (Tab::Effects, What::Opt("gamma"), "伽马", "调整画面明暗。游戏默认值为 15，数值越低越暗。", false),
+    (Tab::FrameGen, What::Opt("frame_generation"), "帧生成倍率", "在游戏帧之间生成画面。2× 每帧插入一帧。3× 及以上需要支持多帧生成的设备或模组。", false),
+    (Tab::FrameGen, What::Opt("frame_generator"), "帧生成技术", "可选 NVIDIA DLSS 或 AMD FSR。本地 DLSS 5 增强画面接入 DLSS 帧生成。", false),
+    (Tab::FrameGen, What::Opt("movie_frame_generation"), "过场时暂停帧生成", "暂停全屏视频的帧生成，减轻切镜和画面边框的闪烁。场景内的屏幕不受影响。", false),
+    (Tab::FrameGen, What::Opt("mfg_unlocker"), "MFG Unlocker（RTX 20／30）", "第三方模组，可在部分 RTX 20／30 上启用 DLSS 帧生成。", false),
+    (Tab::FrameGen, What::Switch(SW_FORCE_MFG), "RTX 40 强制 3×", "通过第三方模组尝试在 RTX 40 上使用 3×。出帧间隔可能比 2× 更不均匀。", false),
+    (Tab::Display, What::Switch(SW_FULLSCREEN), "无边框全屏", "保留比例时会在需要处留黑边。拉伸会铺满整个屏幕。也可用 Alt+Enter 切换。", false),
+    (Tab::Display, What::Switch(SW_HDR), "高动态范围（HDR）", "需要先在 Windows 中开启 HDR。本地 DLSS 5 增强目前使用 SDR。", false),
+    (Tab::Display, What::Opt("skip_intro_movies"), "跳过片头", "跳过启动标志和开场视频。游玩中的过场仍正常播放。", false),
+    (Tab::Display, What::Switch(SW_ADVISOR), "帧率瓶颈提示（F2）", "显示当前的性能瓶颈及对应建议。", false),
+    (Tab::Stats, What::Switch(SW_PANEL), "统计面板（F3）", "显示帧率、帧时间、GPU、内存和显存用量。", false),
+    (Tab::Stats, What::Switch(SW_PARTS), "帧率与帧时间", "显示基础帧率、每帧耗时及最近的最长帧。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 1), "主机模式与版本", "显示当前主机模式和 Darner 构建版本。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 2), "分辨率与渲染技术", "显示渲染和输出分辨率、超分辨率、帧生成和光追状态。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 3), "GPU 耗时与绘制", "显示 GPU 处理和等待耗时、每帧绘制数及跳过的数量。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 4), "游戏内存与显存", "显示游戏内存、显存预算及共享内存用量。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 5), "CPU 与可用内存", "显示游戏和系统的 CPU 使用率，以及当前可用内存。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 6), "电脑配置", "显示 CPU、内存和显卡规格。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 7), "性能曲线", "显示最近两分钟的帧率、CPU、内存和显存走势。", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 8), "统计面板耗时", "显示统计面板自身占用的每帧耗时，单位为微秒。", false),
+    (Tab::Controls, What::Opt("controls"), "输入设备", "键鼠模式使用 bindings.ini 的按键映射，并把鼠标用于直接瞄准。", false),
+    (Tab::Controls, What::Opt("button_prompts"), "按键提示图标", "选择 Xbox、PlayStation 或键鼠按键图标。", false),
+    (Tab::Controls, What::Opt("vehicle_auto_centre"), "车辆视角自动回正", "驾驶时自动把镜头转回车身后方。", false),
+    (Tab::Controls, What::Opt("mouse_sensitivity"), "鼠标灵敏度", "调整鼠标移动对应的镜头旋转幅度。", false),
+    (Tab::Controls, What::Opt("mouse_invert_y"), "反转鼠标纵轴", "开启后，鼠标向前移时镜头向下。", false),
+    (Tab::Controls, What::Player(player::IME), "游戏内使用英文键盘", "让游戏窗口使用英文键盘布局，避免其他输入法截获按键。", false),
+    (Tab::Controls, What::Player(player::KEY_SPEED), "地图按键移动速度", "调整键盘推动地图和菜单光标的幅度。默认 0.5，正常步行时不受影响。", false),
+    (Tab::Controls, What::Player(player::MOUSE_CAPTURE), "限制鼠标指针", "在手柄模式下控制是否锁定并隐藏鼠标指针。键鼠模式会锁定鼠标。", false),
+    (Tab::Controls, What::Bindings, "按键绑定", "在记事本中编辑 bindings.ini。保存后游戏自动读取。", false),
+    (Tab::Tools, What::Switch(SW_WORKERS), "预编译线程数", "着色器管线编译的工作线程数。线程少时占用内存较低。", false),
+    (Tab::Tools, What::Folder(false), "Darner 数据目录", "存档、设置和日志目录。移动时保留原目录。启动器指定的数据目录优先。", false),
+    (Tab::Tools, What::Folder(true), "着色器缓存目录", "保存已转换的着色器和管线。启动器指定的缓存目录优先。", false),
 ];
 
 /// Every row: [`ROWS`], then the settings file's other options on ADVANCED.
@@ -408,20 +415,15 @@ fn items() -> &'static [Item] {
             if ROWS.iter().any(|(_, what, ..)| matches!(what, What::Opt(key) if *key == s.key)) {
                 continue;
             }
+            let (label, about) = zh::advanced(s.key).unwrap_or((s.label, s.about));
             let about = match s.page {
-                Page::Untested => format!("UNTESTED: {}", darner_style(s.about)),
-                _ => darner_style(s.about),
+                Page::Untested => format!("实验选项，实际效果取决于游戏。{about}"),
+                _ => about.to_owned(),
             };
-            all.push(Item { what: What::Opt(s.key), tab: Tab::Advanced, label: darner_style(s.label), about, invert: false });
+            all.push(Item { what: What::Opt(s.key), tab: Tab::Advanced, label: label.to_owned(), about, invert: false });
         }
         all
     })
-}
-
-/// A text of the settings file's in Darner's style: in capitals, saying
-/// "the game" where the file says "the title".
-fn darner_style(text: &str) -> String {
-    text.to_ascii_uppercase().replace("(TITLE'S)", "(THE GAME'S)").replace("THE TITLE", "THE GAME")
 }
 
 /// The buttons: the TOOLS page's, then those on every page.
@@ -439,23 +441,23 @@ enum Action {
 }
 
 const ACTIONS: [(Action, &str, &str, Rgb); 9] = [
-    (Action::ClearShaders, "CLEAR SHADER CACHE (RESTARTS THE GAME)",
-     "DELETES THE TRANSLATED SHADERS AND PIPELINES MADE SO FAR AND RESTARTS. THEY ARE MADE AGAIN AS THE GAME NEEDS THEM: EXPECT STUTTER FOR A WHILE. SAVES ARE KEPT.", theme::AMBER),
-    (Action::Reset, "RESET ALL TO PLAY DEFAULTS",
-     "EVERY SETTING OF EVERY PAGE BACK TO ITS DEFAULT, WRITTEN AT ONCE. SOME APPLY AT THE NEXT START. YOUR GAME SAVES ARE KEPT.", theme::AMBER),
-    (Action::Export, "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
-     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF THE GAME'S EXECUTABLE. SEND THAT ZIP TO SHARE IT. YOUR SAVE STAYS AS IT IS; GAME SETTINGS ARE LEFT OUT.", theme::CYAN),
-    (Action::Import, "IMPORT SAVE (PICK FROM SAVES)",
-     "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF THE GAME'S EXECUTABLE, THEN PRESS ENTER HERE AND PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.", theme::CYAN),
-    (Action::ZipLogs, "ZIP LOGS FOR A BUG REPORT",
-     "ZIPS THE NEWEST PLAY LOG AND CRASH LOGS AND SHOWS THE ZIP IN FILE EXPLORER: ATTACH THAT ZIP TO YOUR ISSUE REPORT. NO SAVES, SETTINGS OR GAME FILES GO IN IT.", theme::CYAN),
-    (Action::Close, "CLOSE", "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.", theme::LABEL),
-    (Action::SaveQuit, "SAVE AND CLOSE GAME",
-     "SAVES THESE SETTINGS AND CLOSES THE GAME. PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.", theme::PINK),
-    (Action::SaveRestart, "SAVE AND RESTART NOW",
-     "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM. PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.", theme::PINK),
-    (Action::Save, "SAVE FOR NEXT START",
-     "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.", theme::CYAN),
+    (Action::ClearShaders, "清除着色器缓存",
+     "清除已转换的着色器和管线后重启。首次重新编译可能卡顿，存档会保留。", theme::AMBER),
+    (Action::Reset, "恢复全部默认值",
+     "将各页设置恢复为默认值。部分设置在下次启动时生效，存档会保留。", theme::AMBER),
+    (Action::Export, "导出存档",
+     "把存档压缩到游戏目录下的 Saves 文件夹。", theme::CYAN),
+    (Action::Import, "导入存档",
+     "把存档 ZIP 放进游戏目录下的 Saves 文件夹，再从列表中选择。", theme::CYAN),
+    (Action::ZipLogs, "打包诊断日志",
+     "打包最新运行和崩溃日志，在资源管理器中显示。", theme::CYAN),
+    (Action::Close, "关闭菜单", "每次调整都会自动保存。", theme::LABEL),
+    (Action::SaveQuit, "保存设置并退出",
+     "保存当前设置并关闭游戏。尚未存档的游玩进度会丢失。", theme::PINK),
+    (Action::SaveRestart, "保存设置并重启",
+     "保存当前设置并重启游戏。尚未存档的游玩进度会丢失。", theme::PINK),
+    (Action::Save, "保存设置",
+     "将当前设置写入设置文件。", theme::CYAN),
 ];
 /// The first button shown on every page (the ones before it are on TOOLS).
 const EVERY_PAGE: usize = 5;
@@ -463,10 +465,10 @@ const EVERY_PAGE: usize = 5;
 /// The second Enter each of these asks for.
 fn confirm_text(action: Action) -> Option<&'static str> {
     match action {
-        Action::ClearShaders => Some("ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS"),
-        Action::Reset => Some("ENTER AGAIN: EVERY SETTING BACK TO ITS DEFAULT"),
-        Action::SaveQuit => Some("ENTER AGAIN: SAVE AND CLOSE THE GAME"),
-        Action::SaveRestart => Some("ENTER AGAIN: SAVE AND RESTART THE GAME"),
+        Action::ClearShaders => Some("再次确认将清除着色器缓存并重启"),
+        Action::Reset => Some("再次确认将恢复全部默认值"),
+        Action::SaveQuit => Some("再次确认将保存设置并退出"),
+        Action::SaveRestart => Some("再次确认将保存设置并重启"),
         _ => None,
     }
 }
@@ -619,7 +621,9 @@ fn open(s: &mut State) {
     let file = switches_read();
     s.menu.switches = SWITCHES
         .iter()
-        .map(|sw| match (sw.live, sw.now, file.iter().rev().find(|(k, _)| k == sw.var)) {
+        .enumerate()
+        .map(|(w, sw)| match (sw.live, sw.now, file.iter().rev().find(|(k, _)| k == sw.var)) {
+            _ if w >= SW_NEURAL => darner_gpu::neural::control(sw.var),
             // Given at once: what this run has (F2 and F3 change it too).
             (Some(_), Some(now), _) => now(),
             (_, _, Some((_, v))) => v.clone(),
@@ -855,6 +859,27 @@ fn opt_on(s: &State, o: usize) -> bool {
     }
 }
 
+fn option_apply(opt: &super::Opt, live: bool) -> Apply {
+    if opt.env.is_some() {
+        return Apply::Locked;
+    }
+    match opt.when(live) {
+        When::Now => Apply::Live,
+        When::Reset => Apply::Reset,
+        When::Start(_) => Apply::Restart,
+    }
+}
+
+fn switch_apply(w: usize) -> Apply {
+    if w >= SW_NEURAL && !neural_ready() {
+        Apply::Unavailable
+    } else if SWITCHES[w].live.is_some() {
+        Apply::Live
+    } else {
+        Apply::Restart
+    }
+}
+
 /// Changes row `i` by `step` through its values, written at once.
 fn change(s: &mut State, i: usize, step: isize) {
     let item = &items()[i];
@@ -867,7 +892,7 @@ fn change(s: &mut State, i: usize, step: isize) {
         What::Opt(key) => {
             let Some(o) = opt_of(s, key) else { return };
             if let (Some(var), Some(_)) = (s.opts[o].def.env, &s.opts[o].env) {
-                s.menu.note = format!("FIXED BY {var} IN THE ENVIRONMENT: NOT CHANGED HERE");
+                s.menu.note = format!("由启动参数 {var} 指定");
                 return;
             }
             let picks = opt_picks(s, o);
@@ -877,13 +902,12 @@ fn change(s: &mut State, i: usize, step: isize) {
             };
             let to = picks[next(at, picks.len())];
             let saved = set_opt(s, o, to);
-            let live = matches!(s.opts[o].when(s.live), When::Now | When::Reset);
-            saved_note(saved, live)
+            saved_note(saved, option_apply(&s.opts[o], s.live))
         }
         What::Player(p) => {
             let v = &player::VALUES[p];
             if s.player.env[p].is_some() {
-                s.menu.note = format!("FIXED BY {} IN THE ENVIRONMENT: NOT CHANGED HERE", v.env);
+                s.menu.note = format!("由启动参数 {} 指定", v.env);
                 return;
             }
             // The default is one of the choices, shown as it (Darner's rows).
@@ -891,28 +915,22 @@ fn change(s: &mut State, i: usize, step: isize) {
             let now = s.player.picks[p].unwrap_or(v.default);
             let at = picks.iter().position(|&x| x == Some(now));
             let to = picks[next(at, picks.len())];
-            saved_note(player::set(s, p, to), true)
+            saved_note(player::set(s, p, to), Apply::Live)
         }
         What::Switch(w) => {
             let sw = SWITCHES[w];
             let at = sw.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(&s.menu.switches[w]));
             let to = sw.values[next(at, sw.values.len())].0;
-            s.menu.switches[w] = to.to_owned();
-            if let Some(live) = sw.live {
-                live(sw.var, to);
-            }
             match switches_write(sw.var, to) {
-                Ok(file) if sw.live.is_some() => {
-                    println!("settings       menu: {}={to} in {}, at once", sw.var, file.display());
-                    "SAVED. ON NOW".to_owned()
-                }
                 Ok(file) => {
-                    println!("settings       menu: {}={to} in {}, at the next start", sw.var, file.display());
-                    if crate::modules::lifecycle::can_restart() {
-                        "SAVED. APPLIES AT THE NEXT START".to_owned()
+                    s.menu.switches[w] = to.to_owned();
+                    if let Some(live) = sw.live {
+                        live(sw.var, to);
+                        println!("settings       menu: {}={to} in {}, requested live", sw.var, file.display());
                     } else {
-                        "SAVED. APPLIES WHEN DARNER.EXE STARTS THE GAME".to_owned()
+                        println!("settings       menu: {}={to} in {}, at the next start", sw.var, file.display());
                     }
+                    saved_note(Ok(()), switch_apply(w))
                 }
                 Err(e) => {
                     tracing::warn!("settings: the switches file not written ({e})");
@@ -933,27 +951,30 @@ fn open_bindings() -> String {
         Ok(path) => path,
         Err(e) => {
             tracing::warn!("settings: bindings.ini not written ({e})");
-            return "COULD NOT WRITE BINDINGS.INI".to_owned();
+            return "无法写入 bindings.ini".to_owned();
         }
     };
     match std::process::Command::new("notepad.exe").arg(&path).spawn() {
         Ok(_) => {
             println!("settings       menu: {} opened in Notepad", path.display());
-            "OPENED IN NOTEPAD: SAVE IT, THE GAME READS IT AGAIN AT ONCE".to_owned()
+            "已在记事本打开。保存后即更新按键绑定。".to_owned()
         }
         Err(e) => {
             tracing::warn!("settings: Notepad not started for {} ({e})", path.display());
-            "COULD NOT START NOTEPAD".to_owned()
+            "无法打开记事本".to_owned()
         }
     }
 }
 
-fn saved_note(saved: Result<(), String>, live: bool) -> String {
-    match (saved, live) {
-        (Ok(()), true) => "SAVED. ON NOW".to_owned(),
-        (Ok(()), false) => "SAVED. APPLIES AT THE NEXT START".to_owned(),
-        (Err(_), _) => "COULD NOT SAVE THE SETTINGS FILE".to_owned(),
-    }
+fn saved_note(saved: Result<(), String>, apply: Apply) -> String {
+    match (saved, apply) {
+        (Err(_), _) => "设置文件写入失败",
+        (Ok(()), Apply::Live) => "已保存，正在应用",
+        (Ok(()), Apply::Reset) => "已保存，等待渲染资源重建",
+        (Ok(()), Apply::Restart) => "已保存，下次启动生效",
+        (Ok(()), Apply::Unavailable) => "已保存，当前渲染条件不满足",
+        (Ok(()), Apply::Locked) => "由启动参数指定",
+    }.to_owned()
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -1057,8 +1078,8 @@ fn run(s: &mut State, action: Action, armed: Option<Armed>) {
     match action {
         Action::Save => {
             s.menu.note = match save(&s.path, &s.file.text()) {
-                Ok(()) => "SAVED. APPLIES AT THE NEXT START".to_owned(),
-                Err(_) => "COULD NOT SAVE THE SETTINGS FILE".to_owned(),
+                Ok(()) => "设置已保存".to_owned(),
+                Err(_) => "设置文件写入失败".to_owned(),
             };
         }
         Action::SaveRestart => {
@@ -1066,7 +1087,7 @@ fn run(s: &mut State, action: Action, armed: Option<Armed>) {
             println!("settings       menu: saved, restarting");
             match player::restart("settings menu: save and restart") {
                 Ok(()) => close(s),
-                Err(e) => s.menu.note = format!("SAVED, BUT THE RESTART FAILED: {}", e.to_ascii_uppercase()),
+                Err(e) => s.menu.note = format!("设置已保存，重启失败（{e}）"),
             }
         }
         Action::SaveQuit => {
@@ -1084,7 +1105,7 @@ fn run(s: &mut State, action: Action, armed: Option<Armed>) {
             println!("settings       menu: saved; the shader cache is cleared at the restart");
             match player::restart("settings menu: clear shader cache") {
                 Ok(()) => close(s),
-                Err(e) => s.menu.note = format!("CLEARED AT THE NEXT START, BUT THE RESTART FAILED: {}", e.to_ascii_uppercase()),
+                Err(e) => s.menu.note = format!("将在下次启动时清理缓存，重启失败（{e}）"),
             }
         }
         Action::Reset => reset(s),
@@ -1120,28 +1141,28 @@ fn reset(s: &mut State) {
     }
     println!("settings       menu: every option back to its default");
     s.menu.note = if failed {
-        "COULD NOT SAVE THE SETTINGS FILE".to_owned()
+        "设置文件写入失败".to_owned()
     } else {
-        "RESET. EVERY SETTING AT ITS DEFAULT; SOME APPLY AT THE NEXT START".to_owned()
+        "已恢复默认值。部分设置在下次启动时生效。".to_owned()
     };
 }
 
 fn export(s: &mut State) {
     use crate::save_share;
     let (Some(data), Some(share)) = (save_share::data(), save_share::share()) else {
-        s.menu.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+        s.menu.note = "本次运行没有找到存档目录".to_owned();
         return;
     };
     let name = format!("save {}", save_share::stamp());
     s.menu.note = match save_share::export(&data, &share, &name) {
         Ok(to) => {
             println!("save export    {}", to.display());
-            format!("EXPORTED TO SAVES: {}.ZIP", name.to_ascii_uppercase())
+            format!("已导出至 Saves 文件夹：{name}.zip")
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "游戏尚未生成可导出的存档".to_owned(),
         Err(e) => {
             tracing::warn!("save export: not written to {} ({e})", share.display());
-            "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN".to_owned()
+            "导出失败，无法写入游戏目录".to_owned()
         }
     };
 }
@@ -1166,7 +1187,7 @@ fn pick_act(s: &mut State, act: u32, armed: Option<Armed>) {
     } else if act & CONFIRM != 0 {
         if armed != Some(Armed::Import(at)) {
             s.menu.armed = Some(Armed::Import(at));
-            s.menu.note = "ENTER AGAIN: IMPORT IT AND RESTART THE GAME".to_owned();
+            s.menu.note = "再次确认将导入所选存档并重启".to_owned();
             return;
         }
         let name = p.names[at].clone();
@@ -1197,7 +1218,7 @@ fn import(s: &mut State, name: &str) {
         Ok(()) => close(s),
         Err(_) => {
             s.menu.picking = None;
-            s.menu.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
+        s.menu.note = "已暂存待导入的存档。自动重启失败，请手动退出游戏。".to_owned();
         }
     }
 }
@@ -1212,21 +1233,21 @@ fn zip_logs(s: &mut State) {
             None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no data folder")),
         };
         let note = match made {
-            Ok((_, names)) if names.is_empty() => "NO LOG FOUND: NOTHING WAS ZIPPED".to_owned(),
+            Ok((_, names)) if names.is_empty() => "未找到可打包的日志".to_owned(),
             Ok((zip, names)) => {
                 println!("logs zip       {} ({})", zip.display(), names.join(", "));
                 log_zip::show(&zip);
-                "FILE EXPLORER OPENS WITH THE ZIP".to_owned()
+                "已在资源管理器中打开压缩包".to_owned()
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "NO LOG FOUND: NOTHING WAS ZIPPED".to_owned(),
             Err(e) => {
                 tracing::warn!("logs zip: not written ({e})");
                 let why = match e.kind() {
-                    std::io::ErrorKind::PermissionDenied => "ACCESS DENIED",
-                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "DISK FULL",
-                    _ => "SEE THE LOG FILE",
+                    std::io::ErrorKind::PermissionDenied => "访问被拒绝",
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "磁盘空间不足",
+                    _ => "请查看日志",
                 };
-                format!("ZIP FAILED: {why}")
+                format!("日志打包失败（{why}）")
             }
         };
         let mut guard = state();
@@ -1236,8 +1257,8 @@ fn zip_logs(s: &mut State) {
         }
     });
     s.menu.note = match zipping {
-        Ok(_) => "ZIPPING THE LOGS, ONE MOMENT".to_owned(),
-        Err(_) => "ZIP FAILED: SEE THE LOG FILE".to_owned(),
+        Ok(_) => "正在打包日志".to_owned(),
+        Err(_) => "日志打包失败，请查看日志文件".to_owned(),
     };
 }
 
@@ -1246,11 +1267,11 @@ fn zip_logs(s: &mut State) {
 /// How the box closes, by what drives it.
 fn hint(s: &State) -> &'static str {
     if std::env::var("DARNER_MENU_PAD").is_ok_and(|v| v.trim() == "1") {
-        "F1/ESC OR L3+R3 OR B/CIRCLE CLOSES"
+        "F1／Esc、L3+R3 或 B／○ 关闭"
     } else if s.menu.pad {
-        "F1/ESC OR B/CIRCLE CLOSES"
+        "F1／Esc 或 B／○ 关闭"
     } else {
-        "F1 OR ESC CLOSES"
+        "F1 或 Esc 关闭"
     }
 }
 
@@ -1277,24 +1298,27 @@ fn row_of(s: &State, i: usize) -> Row {
                 return Row::Line { text: label, colour: theme::MUTED, strong: false, action: false };
             };
             let opt = &s.opts[o];
-            let live = matches!(opt.when(s.live), When::Now | When::Reset);
+            let apply = option_apply(opt, s.live);
+            let changed = apply == Apply::Restart && opt.wanted != opt.running;
             let mut detail = None;
             let toggle = on_off(opt.def.choices).map(|_| opt_on(s, o) != item.invert);
             let value = match (&opt.env, toggle) {
                 (Some((text, _)), _) => {
-                    detail = opt.def.env.map(|var| format!("FIXED BY {var}={} IN THE ENVIRONMENT", text.to_ascii_uppercase()));
+                    detail = opt.def.env.map(|var| format!("启动参数 {var}={text}"));
                     text.to_ascii_uppercase()
                 }
                 (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
                 (None, None) => opt_shown(s, o, opt.wanted),
             };
             if detail.is_none() {
-                let status = if !live && opt.wanted != opt.running {
-                    format!("THIS RUN: {}", opt_shown(s, o, opt.running))
+                let status = if changed {
+                    format!("本次运行  {}", zh::value(&opt_shown(s, o, opt.running)))
+                } else if opt.queued.is_some() {
+                    "等待游戏应用新设置。".to_owned()
                 } else if s.manager.is_none() && opt.def.target.in_block() {
-                    "NO HOOKS FOR THIS BUILD: THE GAME'S SETTINGS ARE NOT CHANGED".to_owned()
+                    "此版本未接管游戏设置。".to_owned()
                 } else {
-                    super::ours_status(opt.def.target).to_ascii_uppercase()
+                    zh::status(&super::ours_status(opt.def.target))
                 };
                 detail = (!status.is_empty()).then_some(status);
             }
@@ -1306,7 +1330,7 @@ fn row_of(s: &State, i: usize) -> Row {
                     opt_at(s, o, &picks).map(|at| (at + 1, picks.len()))
                 }
             };
-            Row::Setting { label, value, detail, colour, changed: !live && opt.wanted != opt.running, live, toggle, place }
+            Row::Setting { label, value: zh::value(&value), detail, colour, changed, apply, toggle, place }
         }
         What::Player(p) => {
             let v = &player::VALUES[p];
@@ -1316,13 +1340,14 @@ fn row_of(s: &State, i: usize) -> Row {
                 (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
                 (None, None) => player_shown(p, s.player.picks[p].unwrap_or(v.default)),
             };
-            let detail = s.player.env[p].as_ref().map(|(text, _)| format!("FIXED BY {}={} IN THE ENVIRONMENT", v.env, text.to_ascii_uppercase()));
+            let detail = s.player.env[p].as_ref().map(|(text, _)| format!("启动参数 {}={text}", v.env));
             let colour = if s.player.env[p].is_some() { theme::AMBER } else { value_colour(v.key, &value) };
             let place = match toggle {
                 Some(_) => None,
                 None => Some((s.player.picks[p].unwrap_or(v.default) + 1, v.choices.len())),
             };
-            Row::Setting { label, value, detail, colour, changed: false, live: true, toggle, place }
+            let apply = if s.player.env[p].is_some() { Apply::Locked } else { Apply::Live };
+            Row::Setting { label, value: zh::value(&value), detail, colour, changed: false, apply, toggle, place }
         }
         What::Switch(w) => {
             let sw = SWITCHES[w];
@@ -1336,28 +1361,34 @@ fn row_of(s: &State, i: usize) -> Row {
                 Some(this_run) => this_run(),
                 None => std::env::var(sw.var).unwrap_or_default(),
             };
-            let live = sw.live.is_some();
-            let changed = !live && !running.trim().eq_ignore_ascii_case(now);
-            let detail = changed.then(|| {
-                let shown = sw.values.iter().find(|(v, _)| v.eq_ignore_ascii_case(running.trim())).map_or(running.trim().to_ascii_uppercase(), |x| x.1.to_owned());
-                format!("THIS RUN: {shown}")
-            });
+            let apply = switch_apply(w);
+            let changed = sw.live.is_none() && !running.trim().eq_ignore_ascii_case(now);
+            let detail = match apply {
+                Apply::Unavailable => Some("需要本地 DLSS 5 模型、SDR 和 DLSS 帧生成。".to_owned()),
+                _ if changed => {
+                    let shown = sw.values.iter().find(|(v, _)| v.eq_ignore_ascii_case(running.trim()))
+                        .map_or(running.trim().to_ascii_uppercase(), |x| x.1.to_owned());
+                    Some(format!("本次运行  {}", zh::value(&shown)))
+                }
+                _ => None,
+            };
             let colour = value_colour(sw.var, &value);
             let place = if toggle.is_some() { None } else { at.map(|a| (a + 1, sw.values.len())) };
-            Row::Setting { label, value, detail, colour, changed, live, toggle, place }
+            Row::Setting { label, value: zh::value(&value), detail, colour, changed, apply, toggle, place }
         }
         What::Folder(cache) => {
             let f = super::folders::row(cache);
             let colour = if f.outside { theme::AMBER } else { theme::TEXT };
-            Row::Setting { label, value: f.value, detail: f.detail, colour, changed: f.changed, live: false, toggle: None, place: f.place }
+            let apply = if f.outside { Apply::Locked } else { Apply::Restart };
+            Row::Setting { label, value: zh::value(&f.value), detail: f.detail, colour, changed: f.changed, apply, toggle: None, place: f.place }
         }
         What::Bindings => Row::Setting {
             label,
-            value: "ENTER OPENS".to_owned(),
+            value: "按 Enter 打开".to_owned(),
             detail: Some(crate::modules::gameinput::mnk::bindings_path().display().to_string().to_ascii_uppercase()),
             colour: theme::CYAN,
             changed: false,
-            live: true,
+            apply: Apply::Live,
             toggle: None,
             place: None,
         },
@@ -1380,20 +1411,20 @@ fn show(s: &State) {
                     strong: l == p.at,
                     action: false,
                 },
-                None => Row::Line { text: "BACK TO THE SETTINGS".to_owned(), colour: theme::PINK, strong: true, action: false },
+                None => Row::Line { text: "返回设置".to_owned(), colour: theme::PINK, strong: true, action: false },
             })
             .collect();
         f1::show(View {
-            title: "IMPORT SAVE".to_owned(),
-            hint: if s.menu.pad { "ESC OR B/CIRCLE GOES BACK" } else { "ESC GOES BACK" }.to_owned(),
-            help: if s.menu.pad { "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT" } else { "UP/DOWN PICK  ENTER TWICE IMPORTS IT" }
+            title: "导入存档".to_owned(),
+            hint: if s.menu.pad { "Esc 或 B／○ 返回" } else { "Esc 返回" }.to_owned(),
+            help: if s.menu.pad { "上下选择，按两次 Enter 或 A／× 导入" } else { "上下选择，按两次 Enter 导入" }
                 .to_owned(),
-            lead: p.names.is_empty().then(|| "NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER".to_owned()),
+            lead: p.names.is_empty().then(|| "列表为空。请将存档 ZIP 放入游戏目录的 Saves 文件夹。".to_owned()),
             picked: p.at.checked_sub(p.top).filter(|&i| i < rows.len()),
             rows,
-            about: "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST. ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED. YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT."
+            about: "按最新到最旧显示存档。确认导入后游戏会重启，并先把当前存档备份到 Saves 文件夹。"
                 .to_owned(),
-            note: note_or(&format!("{} IN SAVES", p.names.len())),
+            note: note_or(&format!("找到 {} 份存档", p.names.len())),
             tabs: None,
             scroll: (p.top, lines),
             build,
@@ -1417,28 +1448,28 @@ fn show(s: &State) {
         .collect();
     let picked = shown.iter().position(|l| *l == s.menu.at);
     let about = match s.menu.at {
-        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT TURN THE PAGE. PICTURE, SCREEN EFFECTS, MEMORY, FRAME GEN, DISPLAY, STATS PANEL, CONTROLS, TOOLS AND ADVANCED.".to_owned(),
+        Line::Tabs => "用 Q、E 或左右键切换分类，按下键选择设置。".to_owned(),
         Line::Item(i) => items()[i].about.clone(),
         Line::Action(a) => ACTIONS[a].2.to_owned(),
     };
     let help = if s.menu.pad {
-        "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS"
+        "方向键选择或调整，A／× 或 Enter 确认"
     } else {
-        "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"
+        "上下选择，左右调整，Enter 确认"
     };
     f1::show(View {
         // A test build says so in the header too.
-        title: if crate::build::is_test() { format!("{TITLE}  TEST BUILD") } else { TITLE.to_owned() },
+        title: TITLE.to_owned(),
         hint: hint(s).to_owned(),
         help: help.to_owned(),
         lead: list.is_empty().then(|| match TABS[tab].0 {
-            Tab::Tools => "THE TOOLS ARE THE BUTTONS BELOW".to_owned(),
-            _ => "NOTHING ON THIS PAGE".to_owned(),
+            Tab::Tools => "在下方选择工具".to_owned(),
+            _ => "本页没有设置".to_owned(),
         }),
         rows,
         picked,
         about,
-        note: note_or("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"),
+        note: note_or("修改自动保存。带 * 的项目在下次启动生效。"),
         tabs: Some((TABS.iter().map(|(_, name)| (*name).to_owned()).collect(), tab, s.menu.at == Line::Tabs)),
         scroll: (top, list.len()),
         build,

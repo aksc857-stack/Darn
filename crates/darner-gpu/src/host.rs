@@ -12881,6 +12881,7 @@ impl Host {
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             crate::fullscreen::picture(width, height);
+            crate::fullscreen::post_start(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13526,6 +13527,18 @@ extern "system" fn window_proc(
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == crate::fullscreen::APPLY_FULLSCREEN && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        match (borderless(), crate::fullscreen::asked().is_some()) {
+            (true, true) => {
+                if let Some(monitor) = borderless_monitor(HWND(hwnd)) {
+                    place_borderless(HWND(hwnd), monitor);
+                }
+            }
+            (false, true) | (true, false) => switch_borderless(HWND(hwnd)),
+            (false, false) => {}
+        }
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -13560,12 +13573,46 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
+pub(crate) fn borderless() -> bool {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|was| was.hwnd == hwnd)
+}
+
+fn borderless_monitor(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: query the monitor of the window and fill the sized structure.
+    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }
+        .as_bool()
+        .then_some(monitor.rcMonitor)
+}
+
+fn place_borderless(hwnd: HWND, monitor: RECT) {
+    let (area, bars) = crate::fullscreen::area(hwnd, monitor);
+    // SAFETY: the caller is the window's thread.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        )
+    };
+    if let Some(screen) = bars {
+        crate::fullscreen::backdrop(hwnd, screen);
+    } else {
+        crate::fullscreen::remove_backdrop(hwnd);
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 /// How the picture fills the monitor, the area covered and the black bars:
 /// `crate::fullscreen`.
 pub(crate) fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -13593,41 +13640,19 @@ pub(crate) fn switch_borderless(hwnd: HWND) {
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        let Some(monitor) = borderless_monitor(hwnd).filter(|_| GetWindowPlacement(hwnd, &mut placement).is_ok()) else {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
-        }
+        };
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let (m, bars) = crate::fullscreen::area(hwnd, monitor.rcMonitor);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        if let Some(screen) = bars {
-            crate::fullscreen::backdrop(hwnd, screen);
-        }
+        place_borderless(hwnd, monitor);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
     }
 }
 

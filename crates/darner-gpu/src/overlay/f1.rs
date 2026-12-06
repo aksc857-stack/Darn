@@ -27,13 +27,23 @@ use super::{Content, Picture, Place};
 /// The rows of the list shown at once.
 pub const ROWS: usize = 9;
 
+/// When a change can reach the running game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Apply {
+    Live,
+    Reset,
+    Restart,
+    Unavailable,
+    Locked,
+}
+
 /// A row of the list as it is drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     /// A setting: its name, the value shown in `colour`, a line said under
     /// its description (`detail`), whether it was changed for the next start
-    /// (`changed`, a `*` after its name), whether a change applies at once
-    /// (`live`), a switch for an on/off one (`toggle`), else its place among
+    /// (`changed`, a `*` after its name), when a change takes effect
+    /// (`apply`), a switch for an on/off one (`toggle`), else its place among
     /// its values (`place`, from 1) and arrows.
     Setting {
         label: String,
@@ -41,7 +51,7 @@ pub enum Row {
         detail: Option<String>,
         colour: Rgb,
         changed: bool,
-        live: bool,
+        apply: Apply,
         toggle: Option<bool>,
         place: Option<(usize, usize)>,
     },
@@ -222,6 +232,9 @@ const CAPITALS: &[&str] = &[
 /// letter before a digit (F1, L3) and a single letter stay as they are; a
 /// letter after a digit (2X, 2560X1440) is made small, but not the K of 4K.
 fn cased(text: &str, title: bool) -> String {
+    if !text.is_ascii() {
+        return text.to_owned();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut start_of_sentence = true;
@@ -284,16 +297,51 @@ fn button_name(text: &str) -> &str {
 fn wrapped(c: &mut Canvas, text: &str, face: Face, room: i32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
-    for word in text.split_whitespace() {
-        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
-        if !line.is_empty() && c.text_width(&tried, face) > room {
-            lines.push(std::mem::replace(&mut line, word.to_owned()));
+    // Treat a run of ASCII letters as a word and allow breaks between
+    // Chinese glyphs. Keep closing punctuation on the preceding line.
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let first = rest.chars().next().unwrap();
+        let len = if first.is_ascii_graphic() {
+            rest.bytes().take_while(|b| b.is_ascii_graphic()).count()
         } else {
-            line = tried;
+            first.len_utf8()
+        };
+        let token = &rest[..len];
+        at += len;
+        if first.is_whitespace() {
+            if !line.is_empty() && !line.ends_with(' ') {
+                line.push(' ');
+            }
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(token);
+            if c.text_width(&line, face) > room {
+                let end = line.len() - len;
+                line.truncate(end);
+                let trimmed = line.trim_end();
+                let move_last = if "，。；、：！？）】％".contains(first) {
+                    trimmed.char_indices().next_back().filter(|(_, last)| !last.is_ascii())
+                } else {
+                    None
+                };
+                if let Some((last, _)) = move_last {
+                    lines.push(trimmed[..last].to_owned());
+                    line = format!("{}{token}", &trimmed[last..]);
+                } else {
+                    lines.push(trimmed.to_owned());
+                    line.clear();
+                    line.push_str(token);
+                }
+            }
+        } else {
+            line.push_str(token);
         }
     }
     if !line.is_empty() {
-        lines.push(line);
+        lines.push(line.trim_end().to_owned());
     }
     lines
 }
@@ -497,9 +545,9 @@ fn render(view: &View, pct: u32) -> Option<(Canvas, Hits)> {
 
     // Beside the list: what the row picked is and does.
     let picked = view.picked.and_then(|i| view.rows.get(i));
-    let (heading, now, live) = match picked {
-        None if view.tabs.as_ref().is_some_and(|t| t.2) => (sentence("PAGES: Q AND E, OR LEFT AND RIGHT"), None, None),
-        Some(Row::Setting { label, value, live, .. }) => (nice(label), Some(value.clone()), Some(*live)),
+    let (heading, now, apply) = match picked {
+        None if view.tabs.as_ref().is_some_and(|t| t.2) => ("切换分类".to_owned(), None, None),
+        Some(Row::Setting { label, value, apply, .. }) => (nice(label), Some(value.clone()), Some(*apply)),
         Some(Row::Line { text, .. }) => (sentence(text), None, None),
         None => (nice(&view.title), None, None),
     };
@@ -522,14 +570,16 @@ fn render(view: &View, pct: u32) -> Option<(Canvas, Hits)> {
         top += lh + px(2.0);
     }
     top += px(12.0);
-    if let Some(live) = live {
-        let (said, colour) = if live {
-            (sentence("APPLIES AT ONCE"), theme::MINT)
-        } else {
-            (sentence("APPLIES AT THE NEXT START"), theme::AMBER)
+    if let Some(apply) = apply {
+        let (said, colour) = match apply {
+            Apply::Live => ("即时生效", theme::MINT),
+            Apply::Reset => ("重建渲染资源后生效（无需重启）", theme::MINT),
+            Apply::Restart => ("下次启动生效", theme::AMBER),
+            Apply::Unavailable => ("本场景暂不可用", theme::AMBER),
+            Apply::Locked => ("由启动参数指定", theme::AMBER),
         };
-        let lh = c.text_size(&said, body).1;
-        c.text_mid(left, top + lh / 2, &said, body, colour, false);
+        let lh = c.text_size(said, body).1;
+        c.text_mid(left, top + lh / 2, said, body, colour, false);
         top += lh + px(4.0);
     }
     if let Some(Row::Setting { detail: Some(detail), .. }) = picked {
@@ -539,7 +589,7 @@ fn render(view: &View, pct: u32) -> Option<(Canvas, Hits)> {
             top += lh + px(2.0);
         }
     } else if let Some(now) = now {
-        let said = format!("{} {}", sentence("NOW:"), nice(&now));
+        let said = format!("当前  {}", nice(&now));
         let said = c.fitted(&said, body, right - left).to_owned();
         let lh = c.text_size(&said, body).1;
         c.text_mid(left, top + lh / 2, &said, body, theme::CYAN, false);

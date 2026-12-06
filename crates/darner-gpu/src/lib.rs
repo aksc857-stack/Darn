@@ -52,6 +52,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod neural;
 pub mod mfg;
 pub mod ffx;
 pub mod fsr;

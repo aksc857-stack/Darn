@@ -409,6 +409,8 @@ of F1 wins over the menu.
 | `DARNER_CARD_BUDGET_MB` | VIDEO MEMORY LIMIT in MB (1024 or more) |
 | `DARNER_FRAME_GENERATION` | FRAME GENERATION: `off`, `2x`, `3x`, `4x` |
 | `DARNER_FRAME_GENERATOR` | FRAME GEN TYPE: `dlss`, `fsr` |
+| `DARNER_NR` | DLSS 5 enhancement strength, `0` (off) or `1` through `6`. Requires DLSS frame generation, the local model and SDR output. |
+| `DARNER_NR_STYLE`, `DARNER_NR_INTENSITY`, `DARNER_NR_TONE`, `DARNER_NR_STRUCTURE`, `DARNER_NR_SKIN` | DLSS 5 picture controls. Adjust these from F1 during play. |
 | `DARNER_MOVIE_FRAME_GENERATION` | FRAME GEN PAUSED IN MOVIES: `paused`, `on` |
 | `DARNER_MFG_UNLOCKER` | MFG UNLOCKER: `on` |
 | `DARNER_FORCE_MFG_RTX40` | `1`: FORCE 3X ON RTX 40 |
@@ -436,9 +438,12 @@ of F1 wins over the menu.
 | `DARNER_DATA_DIR` | The data folder (saves, settings, crash logs) |
 | `DARNER_CACHE_DIR` | The cache folder (translated shaders, pipelines) |
 | `DARNER_PRELOAD` | `0` no preload window, `1` the window at every start |
+| `DARNER_FULL_WARMUP` | `1`: keep the title waiting for outstanding render-phase pipelines after the launcher preload. |
+| `DARNER_SKIP_START` | `1`: confirm the title's startup screen automatically while it is loading. |
 | `DARNER_UPDATE_CHECK` | `0`: no check for a newer release |
 | `DARNER_SHADER_REPLACE` | Another `shader-replace` folder |
 | `DARNER_DLSS_PATH` | The folder with NVIDIA's DLSS files |
+| `DARNER_NR_RUNTIME` | Absolute path to the local signed `nvngx_dlssnr.dll`. |
 | `DARNER_FSR_PATH` | The folder with AMD's FidelityFX files |
 | `DARNER_MFG_UNLOCKER_DLL` | The MFG Unlocker DLL's path |
 | `DARNER_KEEP_AWAKE` | `0`: the power plan may turn the screen off during play |

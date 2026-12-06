@@ -714,8 +714,12 @@ pub fn prepare() -> Result<String, String> {
     // The model's folder, searched after the program's own.
     let model = std::env::var("DARNER_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
     // Kept for the run: NGX may look in the folder after init returns.
+    let neural = crate::neural::runtime_dir();
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model.as_deref().map(wide).into_iter().chain(neural.map(|dir| {
+            use std::os::windows::ffi::OsStrExt;
+            dir.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
+        })).map(|path| Box::leak(path.into_boxed_slice()).as_ptr()).collect(),
     );
     let log = std::env::var_os("DARNER_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {

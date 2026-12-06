@@ -384,6 +384,26 @@ fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Op
     }
 }
 
+/// Confirm the startup screen while the title is waiting and the launcher
+/// has asked to continue. Stop once the world appears, or after two minutes.
+fn continue_start() -> bool {
+    static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    let Some(start) = START.get_or_init(|| {
+        std::env::var_os("DARNER_SKIP_START").is_some_and(|value| value == "1").then(|| {
+            tracing::info!("startup: automatically confirming the start screen");
+            Instant::now()
+        })
+    }) else {
+        return false;
+    };
+    let elapsed = start.elapsed();
+    elapsed < Duration::from_secs(120)
+        && darner_gpu::capture::world_since().is_none()
+        && !mnk::menu_has_input()
+        && !darner_gpu::pipeline::holding_input()
+        && elapsed.as_millis() % 2000 >= 1800
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -751,11 +771,14 @@ impl State {
         // hands the keyboard is a keyboard.
         // With mouse and keyboard on, `bindings.ini`'s pad (`mnk`) in place
         // of the keyboard's own table, whether a host pad was used or not.
-        let typed = match mnk_pad {
+        let mut typed = match mnk_pad {
             Some(pad) => pad,
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => menu_key_speed(fallback(&keys)),
         };
+        if continue_start() {
+            typed.buttons |= A;
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
