@@ -81,7 +81,7 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
-    /// See [`super::HostShader::tlas_srvs`].
+    /// See [`super::RayQueries::tlas_srvs`].
     pub tlas_srvs: Vec<(u8, u8, u32)>,
     /// Ray queries lifted to `RayQuery`, of the traversal loops found
     /// ([`rayquery::Plan::counts`]), and why the first one left was not.

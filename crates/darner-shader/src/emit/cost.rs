@@ -2,8 +2,9 @@
 //! host (the `DARNER_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
 //! that apply only on the console's own kind of hardware). Each rewrite is exact (the program stores the same bits
 //! with it as without) and on unless its switch is `0`; every switch is read
-//! by the translation, so each is part of [`super::translation_fingerprint`]
-//! (`build.rs` lists the `DARNER_*` names in this crate's source).
+//! by the translation, so each needs an entry in `darner-gpu`'s shader cache key
+//! (`KEYED` in `shader_cache.rs`; the test `every_switch_of_the_translator_is_in_the_key`
+//! checks it against the `DARNER_*` names `build.rs` lists in this crate's source).
 //!
 //! | Switch | Rewrite |
 //! |--------|---------|

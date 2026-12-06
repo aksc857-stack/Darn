@@ -1,4 +1,5 @@
-//! Offline conversion of the user's game data into host formats.
+//! Content-addressed cache of data converted into host formats (today the
+//! translated shaders, written and read as the title creates pipelines).
 //!
 //! Everything here runs on the user's machine, reads the user's files and
 //! writes into the user's cache. Nothing produced here is ever committed:

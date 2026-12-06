@@ -4,9 +4,7 @@
 //! the import, then list it with `hle_export!` in the module's `module()`.
 //! Run `darner census` over your titles to see what is still missing.
 //!
-//! Planned areas (driven by census results, not by completeness):
-//! `file` (package paths), `thread` (TLS callbacks for title threads),
-//! `xaudio2`, `xstore` stubs.
+//! Areas are added as census results ask for them, not for completeness.
 
 #[cfg(windows)]
 pub mod apu;

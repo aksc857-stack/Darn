@@ -42,8 +42,8 @@ Converting them ahead of time from files is only a warm-up.
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
-Everything except `darner-game` is platform-level and can be tested with
-any Xbox Series title.
+Everything except `darner-game` and the title hooks of `darner-hle` (`mousehook`,
+`gameinput::playstation`) is platform-level, testable with any Xbox Series title.
 
 ## Import resolution
 
