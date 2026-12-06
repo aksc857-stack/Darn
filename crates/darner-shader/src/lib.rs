@@ -89,6 +89,8 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`DARNER_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "DARNER_JOIN_EDGES",
+    "DARNER_LOOP_EXIT",
     "DARNER_LOOP_REPORT",
     "DARNER_MESH_EDGE_FLAGS",
     "DARNER_SHADER_LOOP_LIMIT",
