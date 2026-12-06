@@ -110,6 +110,34 @@ const NIBBLES: [[i8; 2]; 256] = {
     t
 };
 
+/// Packed `[odd, even]` signed 4-bit zigzag pairs (`i8`s packed into `u16`)
+/// for 16-wide AVX2 index reconstruction in BC6H and BC7.
+#[cfg(target_arch = "x86_64")]
+const NIBBLES_ODD_U16: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let [e, o] = NIBBLES[b];
+        t[b] = u16::from_le_bytes([o as u8, e as u8]);
+        b += 1;
+    }
+    t
+};
+
+/// Packed `[even, odd]` signed 4-bit zigzag pairs (`i8`s packed into `u16`)
+/// for the last two index bytes in BC6H and BC7.
+#[cfg(target_arch = "x86_64")]
+const NIBBLES_EVEN_U16: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let [e, o] = NIBBLES[b];
+        t[b] = u16::from_le_bytes([e as u8, o as u8]);
+        b += 1;
+    }
+    t
+};
+
 /// SWAR masks for 16 packed 3-bit lanes in bits `0..48` of a `u64`.
 const M3_LO2: u64 = 0o3333_3333_3333_3333;
 const M3_HI1: u64 = 0o4444_4444_4444_4444;
@@ -1303,6 +1331,63 @@ impl Bits {
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static FORCE_SCALAR_PACKERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(test)]
+    if FORCE_SCALAR_PACKERS.get() {
+        return false;
+    }
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
+/// 16-wide AVX2 variant of [`decode_index_set`]: unpacks 8 nibble bytes into
+/// 16 signed `i16` values, adds `ref_ix` aligned to `bits`, and returns the
+/// sign-extended 16×`i16` vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_index_set_avx2(
+    bytes: [u8; 8],
+    bits: u8,
+    ref_ix: &[i16; 16],
+    ref_bits: u8,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let lo = u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[0])))
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[1]))) << 16)
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[2]))) << 32)
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[3]))) << 48);
+        let hi = u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[4])))
+            | (u64::from(*NIBBLES_ODD_U16.get_unchecked(usize::from(bytes[5]))) << 16)
+            | (u64::from(*NIBBLES_EVEN_U16.get_unchecked(usize::from(bytes[6]))) << 32)
+            | (u64::from(*NIBBLES_EVEN_U16.get_unchecked(usize::from(bytes[7]))) << 48);
+        let vraw16 = _mm256_cvtepi8_epi16(_mm_set_epi64x(hi as i64, lo as i64));
+        let sh_cur = _mm_cvtsi32_si128(16 - i32::from(bits));
+        let vsum = if ref_bits == 0 || ref_bits > 16 {
+            _mm256_sll_epi16(vraw16, sh_cur)
+        } else if ref_bits == bits {
+            let vref = _mm256_loadu_si256(ref_ix.as_ptr().cast());
+            _mm256_sll_epi16(_mm256_add_epi16(vraw16, vref), sh_cur)
+        } else {
+            let vref = _mm256_loadu_si256(ref_ix.as_ptr().cast());
+            let sh_ref = _mm_cvtsi32_si128(16 - i32::from(ref_bits));
+            _mm256_add_epi16(
+                _mm256_sll_epi16(vraw16, sh_cur),
+                _mm256_sll_epi16(vref, sh_ref),
+            )
+        };
+        _mm256_sra_epi16(vsum, sh_cur)
+    }
+}
+
 /// Reconstructs 16 signed index values from 8 packed nibble bytes (first 6 bytes
 /// odd-first, last 2 bytes even-first) plus the reference indices.
 #[inline(always)]
@@ -1433,6 +1518,215 @@ fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc7_strip_avx2(
+    recs: &[[u8; 32]],
+    out_strip: &mut [u8],
+    block_base: usize,
+    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+    dict: &[(Bc7Ep, Bc7Ix)],
+    ctrl7_meta: &[Ctrl7Meta; 512],
+) -> Result<(), Error> {
+    use std::arch::x86_64::*;
+
+    let zero = (Bc7Ep::default(), Bc7Ix::default());
+    let vzero = _mm_setzero_si128();
+    let v1_16 = _mm_set1_epi16(1);
+    let vshift_m6 = _mm_setr_epi16(256, 256, 512, 512, 512, 512, 512, 512);
+    let vmask_m6 = _mm_setr_epi16(
+        0xff00u16 as i16,
+        0xff00u16 as i16,
+        0xfe00u16 as i16,
+        0xfe00u16 as i16,
+        0xfe00u16 as i16,
+        0xfe00u16 as i16,
+        0xfe00u16 as i16,
+        0xfe00u16 as i16,
+    );
+    let v0f_8 = _mm_set1_epi8(0x0f);
+    let v1001_16 = _mm_set1_epi16(0x1001);
+
+    for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
+        let i = block_base + k;
+        let (ep_ref, ix_ref) = references_paired(s);
+        let meta = &ctrl7_meta[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+        if meta.ctrl == 0 {
+            return Err(Error("unused BC7 control code"));
+        }
+
+        // Register-resident AVX2 fast path for Mode 6 (1 subset, 4-bit indices).
+        if meta.mode == 6 && meta.subsets == 1 {
+            let ref_row0 = unsafe {
+                _mm_loadu_si128(pick(i, ep_ref, history, dict, &zero).0.rows[0].as_ptr().cast())
+            };
+            let rx = &pick(i, ix_ref, history, dict, &zero).1;
+            let row0 = unsafe {
+                let vraw = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().add(4).cast()));
+                let half = _mm_srli_epi16(vraw, 1);
+                let neg = _mm_sub_epi16(vzero, _mm_and_si128(vraw, v1_16));
+                let zz = _mm_xor_si128(half, neg);
+                let res = _mm_mullo_epi16(zz, vshift_m6);
+                _mm_add_epi16(_mm_and_si128(ref_row0, vmask_m6), res)
+            };
+            let vix16 = unsafe {
+                decode_index_set_avx2(
+                    [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]],
+                    4,
+                    &rx.ix[0],
+                    rx.bits[0],
+                )
+            };
+
+            let dst_slot = &mut history[i & (HISTORY - 1)];
+            dst_slot.0.ctrl = meta.ctrl;
+            dst_slot.1.bits = [4, 0];
+            unsafe {
+                _mm_storeu_si128(dst_slot.0.rows[0].as_mut_ptr().cast(), row0);
+                _mm256_storeu_si256(dst_slot.1.ix[0].as_mut_ptr().cast(), vix16);
+
+                let a = _mm_cvtsi128_si64(row0) as u64;
+                let b = _mm_extract_epi64::<1>(row0) as u64;
+                let r0 = (a >> 8) & 0xff;
+                let r1 = (a >> 24) & 0xff;
+                let g0 = (a >> 41) & 0x7f;
+                let g1 = a >> 57;
+                let b0 = (b >> 9) & 0x7f;
+                let b1 = (b >> 25) & 0x7f;
+                let a0 = (b >> 41) & 0x7f;
+                let a1 = b >> 57;
+                let lo = (1u64 << 6)
+                    | ((r0 >> 1) << 7)
+                    | ((r1 >> 1) << 14)
+                    | (g0 << 21)
+                    | (g1 << 28)
+                    | (b0 << 35)
+                    | (b1 << 42)
+                    | (a0 << 49)
+                    | (a1 << 56)
+                    | ((r0 & 1) << 63);
+
+                let vix8 = _mm_packs_epi16(
+                    _mm256_castsi256_si128(vix16),
+                    _mm256_extracti128_si256(vix16, 1),
+                );
+                let nib = _mm_and_si128(vix8, v0f_8);
+                let packed = _mm_packus_epi16(_mm_maddubs_epi16(nib, v1001_16), vzero);
+                let packed64 = _mm_cvtsi128_si64(packed) as u64;
+                let hi = (packed64 & !0xfu64) | ((packed64 & 7) << 1) | (r1 & 1);
+
+                block[..8].copy_from_slice(&lo.to_le_bytes());
+                block[8..16].copy_from_slice(&hi.to_le_bytes());
+            }
+            continue;
+        }
+
+        let subsets = usize::from(meta.subsets);
+        let prec = meta.prec;
+        let columns = usize::from(meta.columns);
+        let r = &pick(i, ep_ref, history, dict, &zero).0;
+        let mut ep = Bc7Ep {
+            ctrl: meta.ctrl,
+            rows: [[0; 8]; 3],
+        };
+        let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+        match subsets {
+            1 => {
+                for c in 0..columns {
+                    let p = prec[c / 2];
+                    if p == 0 {
+                        continue;
+                    }
+                    let sh = 16 - u32::from(p);
+                    let mask = 0xffffu16 << sh;
+                    ep.rows[0][c] = (r.rows[0][c] & mask).wrapping_add(zz_u16(s[4 + c]) << sh);
+                }
+            }
+            2 => {
+                let r1 = usize::from(common >= 2);
+                for c in 0..columns {
+                    let p = prec[c / 2];
+                    if p == 0 {
+                        continue;
+                    }
+                    let sh = 16 - u32::from(p);
+                    let mask = 0xffffu16 << sh;
+                    ep.rows[0][c] = (r.rows[0][c] & mask).wrapping_add(zz_u16(s[4 + c]) << sh);
+                    ep.rows[1][c] = (r.rows[r1][c] & mask).wrapping_add(zz_u16(s[12 + c]) << sh);
+                }
+            }
+            3 => {
+                let r1 = usize::from(common >= 2);
+                let r2 = if common >= 3 { 2 } else { 0 };
+                let s0 = [s[4], s[5], s[6], s[7], s[8], s[9], 0, 0];
+                let s1 = [s[12], s[13], s[14], s[15], s[16], s[17], 0, 0];
+                let s2 = [s[20], s[21], s[10], s[11], s[18], s[19], 0, 0];
+                for c in 0..columns {
+                    let p = prec[c / 2];
+                    if p == 0 {
+                        continue;
+                    }
+                    let sh = 16 - u32::from(p);
+                    let mask = 0xffffu16 << sh;
+                    ep.rows[0][c] = (r.rows[0][c] & mask).wrapping_add(zz_u16(s0[c]) << sh);
+                    ep.rows[1][c] = (r.rows[r1][c] & mask).wrapping_add(zz_u16(s1[c]) << sh);
+                    ep.rows[2][c] = (r.rows[r2][c] & mask).wrapping_add(zz_u16(s2[c]) << sh);
+                }
+            }
+            _ => {}
+        }
+
+        let bits = meta.idx_bits;
+        let rx = &pick(i, ix_ref, history, dict, &zero).1;
+        let mut ix = Bc7Ix {
+            bits,
+            ix: [[0; 16]; 2],
+        };
+        if bits[0] != 0 {
+            let v0 = unsafe {
+                decode_index_set_avx2(
+                    [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]],
+                    bits[0],
+                    &rx.ix[0],
+                    rx.bits[0],
+                )
+            };
+            unsafe { _mm256_storeu_si256(ix.ix[0].as_mut_ptr().cast(), v0) };
+        }
+        if bits[1] != 0 {
+            let v1 = unsafe {
+                decode_index_set_avx2(
+                    [s[12], s[13], s[14], s[15], s[16], s[17], s[20], s[21]],
+                    bits[1],
+                    &rx.ix[1],
+                    rx.bits[1],
+                )
+            };
+            unsafe { _mm256_storeu_si256(ix.ix[1].as_mut_ptr().cast(), v1) };
+        }
+        let dst_slot = &mut history[i & (HISTORY - 1)];
+        dst_slot.0.ctrl = ep.ctrl;
+        match subsets {
+            0 => dst_slot.0.rows[0] = [0; 8],
+            1 => dst_slot.0.rows[0] = ep.rows[0],
+            2 => {
+                dst_slot.0.rows[0] = ep.rows[0];
+                dst_slot.0.rows[1] = ep.rows[1];
+            }
+            _ => dst_slot.0.rows = ep.rows,
+        }
+        dst_slot.1.bits = ix.bits;
+        if bits[0] != 0 {
+            dst_slot.1.ix[0] = ix.ix[0];
+        }
+        if bits[1] != 0 {
+            dst_slot.1.ix[1] = ix.ix[1];
+        }
+        bc7_pack(&ep, &ix, meta, block);
+    }
+    Ok(())
+}
+
 #[inline(always)]
 fn decode_bc7_with(
     src: &[u8],
@@ -1447,11 +1741,22 @@ fn decode_bc7_with(
     let dict = &t.bc7;
     let ctrl7_meta = &t.ctrl7_meta;
     let mut block_base = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
 
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
         lanes_strip::<16, 2, 32>(t, &BC7_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe {
+                decode_bc7_strip_avx2(recs, out_strip, block_base, history, dict, ctrl7_meta)?;
+            }
+            block_base += n;
+            continue;
+        }
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1804,6 +2109,142 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc6_strip_avx2(
+    recs: &[[u8; 32]],
+    out_strip: &mut [u8],
+    block_base: usize,
+    history: &mut [(Bc6Ep, Bc6Ix); HISTORY],
+    dict: &[(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
+    use std::arch::x86_64::*;
+
+    let zero = (
+        Bc6Ep::default(),
+        Bc6Ix {
+            mode: 11,
+            ix: [0; 16],
+        },
+    );
+    let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
+
+    for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
+        let i = block_base + k;
+        let (ep_ref, ix_ref) = references_paired(s);
+        let mode = s[30].wrapping_add(1);
+        if !(1..=14).contains(&mode) {
+            return Err(Error("BC6H mode out of range"));
+        }
+        let two = mode < 11;
+        let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+        let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
+        let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
+        let r = &pick(i, ep_ref, history, dict, &zero).0;
+        let mut ep = Bc6Ep::default();
+        let m0 = 0xffffu16 << shift[0];
+        let m1 = [
+            0xffffu16 << shift[1],
+            0xffffu16 << shift[2],
+            0xffffu16 << shift[3],
+        ];
+        for c in 0..3 {
+            ep.e[0][c] = r.e[0][c].wrapping_add(e0[c] << shift[0]) & m0;
+            ep.e[1][c] = r.e[1][c].wrapping_add(e1[c] << shift[1 + c]) & m1[c];
+        }
+        if two {
+            let e2 = [
+                z(u16::from(s[16])),
+                z(u16::from(s[18])),
+                z(u16::from(s[20])),
+            ];
+            let e3 = [
+                z(u16::from(s[17])),
+                z(u16::from(s[19])),
+                z(u16::from(s[21])),
+            ];
+            for c in 0..3 {
+                ep.e[2][c] = r.e[2][c].wrapping_add(e2[c] << shift[1 + c]) & m1[c];
+                ep.e[3][c] = r.e[3][c].wrapping_add(e3[c] << shift[1 + c]) & m1[c];
+            }
+        } else {
+            for c in 0..3 {
+                ep.e[2][c] = (ep.e[0][c] >> shift[0]) << shift[1];
+            }
+            ep.e[3] = ep.e[1];
+        }
+
+        let rx = &pick(i, ix_ref, history, dict, &zero).1;
+        let bits = bc6_index_bits(mode);
+        let mut ix = Bc6Ix { mode, ix: [0; 16] };
+        let idx_bytes = [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]];
+        let rx_bits = bc6_index_bits(rx.mode);
+        unsafe {
+            let v = decode_index_set_avx2(idx_bytes, bits, &rx.ix, rx_bits);
+            _mm256_storeu_si256(ix.ix.as_mut_ptr().cast(), v);
+        }
+        history[i & (HISTORY - 1)] = (ep, ix);
+
+        let f = [
+            [
+                u64::from((ep.e[0][0] ^ 0x8000) >> shift[0]),
+                u64::from((ep.e[0][1] ^ 0x8000) >> shift[0]),
+                u64::from((ep.e[0][2] ^ 0x8000) >> shift[0]),
+            ],
+            [
+                u64::from((ep.e[1][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[1][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[1][2] ^ 0x8000) >> shift[3]),
+            ],
+            [
+                u64::from((ep.e[2][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[2][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[2][2] ^ 0x8000) >> shift[3]),
+            ],
+            [
+                u64::from((ep.e[3][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[3][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[3][2] ^ 0x8000) >> shift[3]),
+            ],
+        ];
+        let (code, code_len) = BC6_CODE[usize::from(mode)];
+        let mut w = Bits {
+            lo: code,
+            hi: 0,
+            at: code_len,
+        };
+        let part = s[31] & 31;
+        for run in BC6_LAYOUT[usize::from(mode)] {
+            if run.ch == 3 {
+                w.put_unmasked(u64::from(part), 5);
+            } else {
+                w.put(
+                    f[usize::from(run.ep)][usize::from(run.ch)] >> run.first,
+                    u32::from(run.len),
+                );
+            }
+        }
+        let anchor_mask = if two {
+            1u16 | (1u16 << ANCHOR2[usize::from(part)])
+        } else {
+            1u16
+        };
+        let bias = 1u16 << (bits - 1);
+        let bits_u32 = u32::from(bits);
+        let mut hi = w.hi;
+        let mut sh = w.at - 64;
+        for p in 0..16usize {
+            let n = bits_u32 - u32::from((anchor_mask >> p) & 1);
+            let v = u64::from((ix.ix[p] as u16).wrapping_add(bias)) & ((1u64 << n) - 1);
+            hi |= v << sh;
+            sh += n;
+        }
+        w.hi = hi;
+        w.write_to(block);
+    }
+    Ok(())
+}
+
 #[inline(always)]
 fn decode_bc6_with(
     src: &[u8],
@@ -1824,11 +2265,22 @@ fn decode_bc6_with(
     let dict = &t.bc6;
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
     let mut block_base = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
 
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
         lanes_strip::<16, 2, 32>(t, &BC6_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe {
+                decode_bc6_strip_avx2(recs, out_strip, block_base, history, dict)?;
+            }
+            block_base += n;
+            continue;
+        }
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -3964,6 +4416,36 @@ mod tests {
                 assert_eq!(ix.ix[0][0], widths, "entry {k}");
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
+    }
+
+    /// The AVX2 BC6H/BC7 index decoder and BC7 Mode 6 fast path must match the
+    /// scalar path bit-for-bit across all BC6H modes (1..=14) and all BC7 modes
+    /// (0..=7, rotations, subsets, and partitions).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_bc6_bc7_packers_match_scalar() {
+        let t = Tables::builtin().unwrap();
+        let rt = ref_oracle::RefTables::builtin().unwrap();
+        struct ResetForce;
+        impl Drop for ResetForce {
+            fn drop(&mut self) {
+                FORCE_SCALAR_PACKERS.set(false);
+            }
+        }
+        let _guard = ResetForce;
+
+        for (bc, widths) in [(6u8, &BC6_WIDTHS[..]), (7u8, &BC7_WIDTHS[..])] {
+            let blocks = 513usize;
+            let recs = valid_records_for(bc, &t, blocks, 0xface_b00c ^ u64::from(bc));
+            let src = stream_multi_fragment(&rt, widths, 2, &recs, 128);
+            let mut hw = vec![0u8; blocks * 16];
+            let mut sc = vec![0u8; blocks * 16];
+            FORCE_SCALAR_PACKERS.set(false);
+            decode(bc, &src, &mut hw, &t).unwrap();
+            FORCE_SCALAR_PACKERS.set(true);
+            decode(bc, &src, &mut sc, &t).unwrap();
+            assert_eq!(hw, sc, "BC{bc} AVX2 vs scalar block output mismatch");
         }
     }
 }
