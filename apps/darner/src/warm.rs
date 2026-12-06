@@ -592,6 +592,130 @@ fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) 
     }
 }
 
+#[derive(Clone, Copy)]
+struct ThreadTicks {
+    kernel: u64,
+    user: u64,
+}
+
+impl ThreadTicks {
+    fn delta(self, before: Self) -> Option<u64> {
+        self.kernel.checked_sub(before.kernel)?.checked_add(self.user.checked_sub(before.user)?)
+    }
+}
+
+#[derive(Default)]
+struct ThreadClock {
+    #[cfg(test)]
+    successful_samples: AtomicUsize,
+}
+
+impl ThreadClock {
+    fn sample(&self) -> Option<ThreadTicks> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the pseudo-handle names this thread, and all four output pointers are valid.
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        #[cfg(test)]
+        self.successful_samples.fetch_add(1, Ordering::Relaxed);
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(ThreadTicks { kernel: ticks(kernel), user: ticks(user) })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorkerCpu {
+    started: usize,
+    valid: usize,
+    ticks: Option<u64>,
+}
+
+impl WorkerCpu {
+    const EMPTY: Self = Self { started: 0, valid: 0, ticks: Some(0) };
+
+    fn milliseconds(self) -> Option<u64> {
+        self.ticks.filter(|_| self.valid == self.started).map(|ticks| ticks / 10_000)
+    }
+}
+
+/// Both readings belong to the worker on which this guard lives. No per-pipeline sampling.
+struct WorkerSample<'a, F: FnMut() -> Option<ThreadTicks>> {
+    total: &'a Mutex<WorkerCpu>,
+    before: Option<ThreadTicks>,
+    sample: F,
+}
+
+impl<'a, F: FnMut() -> Option<ThreadTicks>> WorkerSample<'a, F> {
+    fn start(total: &'a Mutex<WorkerCpu>, mut sample: F) -> Self {
+        {
+            let mut cpu = lock(total);
+            match cpu.started.checked_add(1) {
+                Some(started) => cpu.started = started,
+                None => cpu.ticks = None,
+            }
+        }
+        Self { total, before: sample(), sample }
+    }
+}
+
+impl<F: FnMut() -> Option<ThreadTicks>> Drop for WorkerSample<'_, F> {
+    fn drop(&mut self) {
+        let after = (self.sample)();
+        let delta = self.before.zip(after).and_then(|(before, after)| after.delta(before));
+        let mut total = lock(self.total);
+        let (Some(delta), Some(valid)) = (delta, total.valid.checked_add(1)) else {
+            total.ticks = None;
+            return;
+        };
+        total.valid = valid;
+        total.ticks = total.ticks.and_then(|ticks| ticks.checked_add(delta));
+    }
+}
+
+struct Stage3Stats {
+    scheduled: usize,
+    completed: usize,
+    succeeded: usize,
+    worker_phase_wall: Duration,
+    cpu: WorkerCpu,
+}
+
+impl Stage3Stats {
+    /// `elapsed` uses the original step timer for the legacy completion line. The two
+    /// adjacent readings bracket only the final library call, including any wait it incurs.
+    fn finish<T, E>(
+        self,
+        elapsed: impl Fn() -> Duration,
+        save: impl FnOnce() -> std::result::Result<T, E>,
+        mut write: impl FnMut(std::fmt::Arguments<'_>),
+    ) -> std::result::Result<T, E> {
+        let before = elapsed();
+        let result = save();
+        let finished = elapsed();
+        let final_ms = finished.saturating_sub(before).as_millis();
+        let cpu_ms = self.cpu.milliseconds().map_or_else(|| "UNKNOWN".to_owned(), |ms| ms.to_string());
+        let status = if result.is_ok() { "ok" } else { "err" };
+        let mut line = |args: std::fmt::Arguments<'_>| write(format_args!("{args}\n"));
+        line(format_args!(
+            "preload_stage3_stats scheduled={} completed={} succeeded={} worker_phase_wall_ms={} \
+             worker_cpu_ms_sum={cpu_ms} cpu_pairs={}/{} final_call_wall_ms={final_ms} final_call_status={status}",
+            self.scheduled, self.completed, self.succeeded, self.worker_phase_wall.as_millis(), self.cpu.valid, self.cpu.started
+        ));
+        if result.is_ok() {
+            line(format_args!(
+                "{} of {} in the pipeline library in {:.0} s",
+                self.succeeded, self.scheduled, finished.as_secs_f64()
+            ));
+        }
+        result
+    }
+}
+
 /// `darner preload`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
@@ -634,12 +758,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let throttle = Throttle::new(began, all.len());
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
+    let cpu = Mutex::new(WorkerCpu::EMPTY);
+    let clock = ThreadClock::default();
+    let workers_began = Instant::now();
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
             let (count, made, dir, alive, throttle, queue, all) = (&count, &made, &dir, &alive, &throttle, &queue, &all);
+            let (cpu, clock) = (&cpu, &clock);
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
+                let _cpu = WorkerSample::start(cpu, || clock.sample());
                 let _gone = WorkerGone(alive);
                 let each = |_: usize, came: Option<(f64, bool)>| {
                     let Some((_, there)) = came else {
@@ -670,14 +799,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
         Ok(())
     })?;
+    let worker_phase_wall = workers_began.elapsed();
     println!("saving the pipeline library");
-    known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
-    println!(
-        "{} of {} in the pipeline library in {:.0} s",
-        made.load(Ordering::Relaxed),
-        all.len(),
-        began.elapsed().as_secs_f64()
-    );
+    let stats = Stage3Stats {
+        scheduled: all.len(),
+        completed: count.load(Ordering::Relaxed),
+        succeeded: made.load(Ordering::Relaxed),
+        worker_phase_wall,
+        cpu: *lock(&cpu),
+    };
+    stats.finish(|| began.elapsed(), known::keep_preloaded_library, |text| print!("{text}"))
+        .context("saving the preloaded host pipeline library")?;
     Ok(())
 }
 
@@ -830,6 +962,157 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn preload_worker_accounting() {
+        use super::{Stage3Stats, ThreadClock, ThreadTicks, WorkerCpu, WorkerSample, lock};
+        use std::cell::Cell;
+        use std::fmt::Write;
+        use std::io;
+        use std::sync::{Mutex, RwLock, mpsc};
+        use std::thread;
+
+        assert!(cfg!(windows));
+
+        fn collect(pairs: &[[Option<ThreadTicks>; 2]], with_saver: bool) -> WorkerCpu {
+            let total = Mutex::new(WorkerCpu::EMPTY);
+            let gate = RwLock::new(());
+            let wait = |ready: mpsc::Sender<()>| {
+                ready.send(()).unwrap();
+                drop(ready);
+                drop(gate.read().unwrap());
+            };
+            thread::scope(|scope| {
+                // Keep every sample open until all participants have entered. Dropping the
+                // write guard also releases existing threads if spawning a later one fails.
+                let hold = gate.write().unwrap();
+                let (ready, entered) = mpsc::channel();
+                for pair in pairs {
+                    let mut readings = pair.iter().copied();
+                    let (total, ready, wait) = (&total, ready.clone(), &wait);
+                    scope.spawn(move || {
+                        let _cpu = WorkerSample::start(total, || readings.next().flatten());
+                        wait(ready);
+                    });
+                }
+                if with_saver {
+                    let (ready, wait) = (ready.clone(), &wait);
+                    scope.spawn(move || wait(ready));
+                }
+                drop(ready);
+                assert_eq!(entered.iter().count(), pairs.len() + usize::from(with_saver));
+                drop(hold);
+            });
+            total.into_inner().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn output(
+            stats: Stage3Stats,
+            before_save: Duration,
+            save_time: Duration,
+            saved: io::Result<usize>,
+            expected: &str,
+        ) {
+            let success = saved.is_ok();
+            let clock = Cell::new(before_save);
+            let mut bytes = String::new();
+            let result = stats.finish(
+                || clock.get(),
+                || {
+                    clock.set(clock.get() + save_time);
+                    saved
+                },
+                |text| bytes.write_fmt(text).unwrap(),
+            );
+            assert_eq!(bytes.as_bytes(), expected.as_bytes());
+            crate::preload_ui::check_stage3_output(&bytes, success);
+            match result {
+                Ok(count) => { assert!(success); assert_eq!(count, 0); }
+                Err(e) => {
+                    assert!(!success);
+                    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(e.to_string(), "stage-3 fixture save denied");
+                }
+            }
+        }
+
+        let ms = Duration::from_millis;
+        let ticks = |kernel, user| Some(ThreadTicks { kernel, user });
+        let pair = |kernel: u64, user: u64| [ticks(100, 200), ticks(100 + kernel, 200 + user)];
+        let workers = [pair(120_000, 180_000), pair(50_000, 450_000)];
+        let stats = |cpu| Stage3Stats { scheduled: 3, completed: 2, succeeded: 1, worker_phase_wall: ms(100), cpu };
+        let ok = |cpu, final_ms, expected: &str| output(stats(cpu), ms(100), ms(final_ms), Ok(0), expected);
+        const GOLDEN: &str = concat!(
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=80 cpu_pairs=2/2 final_call_wall_ms=7 final_call_status=ok\n",
+            "1 of 3 in the pipeline library in 0 s\n",
+        );
+        let cpu = collect(&workers, false);
+        ok(cpu, 7, GOLDEN);
+        ok(collect(&workers, true), 7, GOLDEN);
+        ok(cpu, 70, concat!(
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=80 cpu_pairs=2/2 final_call_wall_ms=70 final_call_status=ok\n",
+            "1 of 3 in the pipeline library in 0 s\n",
+        ));
+        ok(collect(&[pair(300_000, 500_000); 2], false), 7, concat!(
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=160 cpu_pairs=2/2 final_call_wall_ms=7 final_call_status=ok\n",
+            "1 of 3 in the pipeline library in 0 s\n",
+        ));
+        let fractional = Stage3Stats {
+            worker_phase_wall: Duration::from_micros(100_900),
+            ..stats(collect(&[pair(2_000, 4_000); 3], false))
+        };
+        output(fractional, Duration::from_micros(1_590_900), Duration::from_micros(7_900), Ok(0), concat!(
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=1 cpu_pairs=3/3 final_call_wall_ms=7 final_call_status=ok\n",
+            "1 of 3 in the pipeline library in 2 s\n",
+        ));
+        for invalid in [
+            [None, ticks(300, 500)], [ticks(100, 200), None],
+            [ticks(100, 200), ticks(99, 500)], [ticks(100, 200), ticks(500, 199)],
+            [ticks(0, 0), ticks(u64::MAX, 1)],
+        ] {
+            ok(collect(&[workers[0], invalid], false), 7, concat!(
+                "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=UNKNOWN cpu_pairs=1/2 final_call_wall_ms=7 final_call_status=ok\n",
+                "1 of 3 in the pipeline library in 0 s\n",
+            ));
+        }
+        let overflow = [[ticks(0, 0), ticks(u64::MAX, 0)], pair(1, 0)];
+        ok(collect(&overflow, false), 7, concat!(
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=UNKNOWN cpu_pairs=2/2 final_call_wall_ms=7 final_call_status=ok\n",
+            "1 of 3 in the pipeline library in 0 s\n",
+        ));
+        let empty = Stage3Stats {
+            scheduled: 0, completed: 0, succeeded: 0, worker_phase_wall: Duration::ZERO, cpu: collect(&[], false),
+        };
+        output(empty, Duration::ZERO, Duration::ZERO, Ok(0), concat!(
+            "preload_stage3_stats scheduled=0 completed=0 succeeded=0 worker_phase_wall_ms=0 worker_cpu_ms_sum=0 cpu_pairs=0/0 final_call_wall_ms=0 final_call_status=ok\n",
+            "0 of 0 in the pipeline library in 0 s\n",
+        ));
+        output(stats(cpu), ms(100), ms(7), Err(io::Error::new(io::ErrorKind::PermissionDenied, "stage-3 fixture save denied")),
+            "preload_stage3_stats scheduled=3 completed=2 succeeded=1 worker_phase_wall_ms=100 worker_cpu_ms_sum=80 cpu_pairs=2/2 final_call_wall_ms=7 final_call_status=err\n");
+
+        let native = ThreadClock::default();
+        let total = Mutex::new(WorkerCpu::EMPTY);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut readings = Vec::with_capacity(2);
+                    {
+                        let _cpu = WorkerSample::start(&total, || {
+                            let reading = native.sample();
+                            readings.push(reading);
+                            reading
+                        });
+                    }
+                    let [Some(first), Some(last)] = readings.as_slice() else { panic!("expected two Win32 samples") };
+                    assert!(last.kernel >= first.kernel && last.user >= first.user);
+                });
+            }
+        });
+        assert_eq!(native.successful_samples.load(Ordering::Relaxed), 4);
+        let cpu = lock(&total);
+        assert_eq!((cpu.valid, cpu.started), (2, 2));
+        assert!(cpu.milliseconds().is_some());
+    }
 
     #[test]
     fn a_progress_line_is_due_by_time_or_by_a_hundredth_whichever_comes_first() {

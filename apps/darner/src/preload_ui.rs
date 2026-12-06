@@ -203,6 +203,44 @@ fn saved_line(line: &str) -> bool {
     })
 }
 
+/// Exercise the same two parsers as the stdout reader, without touching its global state.
+#[cfg(test)]
+pub(super) fn check_stage3_output(output: &str, success: bool) {
+    let snapshot = |p: &Progress| {
+        let Progress { step, done, total, since, step_since, changed, activity, compiling } = *p;
+        (step, done, total, since, step_since, changed, activity, compiling)
+    };
+    let mut building = Progress::NEW;
+    note("into the pipeline library: 3 pipelines (loading and slow ones), 2 threads", &mut building);
+    note("1 of 3 in the library, 0 s", &mut building);
+    assert_eq!((building.step, building.done, building.total, building.activity), (3, 1, 3, Activity::Building));
+    let mut saving = building.clone();
+    note("compile memory", &mut saving);
+    note("saving the pipeline library", &mut saving);
+    assert_eq!(saving.activity, Activity::Saving);
+    let mut finished = saving.clone();
+    note("3 of 3 in the pipeline library in 1 s", &mut finished);
+    assert_eq!((finished.step, finished.done, finished.total), (3, 3, 3));
+
+    let mut lines = output.lines();
+    let diagnostic = lines.next().expect("stage-3 diagnostic");
+    for initial in [building, saving, finished] {
+        let mut p = initial.clone();
+        assert!(!saved_line(diagnostic));
+        note(diagnostic, &mut p);
+        assert_eq!(snapshot(&p), snapshot(&initial));
+    }
+    if success {
+        let marker = lines.next().expect("legacy completion marker");
+        assert!(saved_line(marker));
+        let mut p = Progress::NEW;
+        note(marker, &mut p);
+        assert_eq!(p.step, 3);
+        assert_eq!(Some((p.done, p.total)), count_of(marker));
+    }
+    assert!(lines.next().is_none());
+}
+
 /// Where the preload stands now, as the record `DARNER_PRELOAD_RESUME` keeps (`preload_resume`).
 pub(crate) fn partial() -> crate::preload_resume::Partial {
     let p = progress();
