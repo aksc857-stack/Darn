@@ -219,6 +219,11 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    #[cfg(test)]
+    pub fn has_function(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
