@@ -117,6 +117,16 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`lock`] if no other thread holds the mutex now.
+#[cfg(windows)]
+fn try_lock<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Whether queues wait for fences. `DARNER_QUEUE_WAIT=0`: they do not,
 /// and every submission runs when it is made (as before).
 #[cfg(windows)]
@@ -472,18 +482,23 @@ fn watch_values() {
             }
         }
         std::thread::sleep(VALUE_WATCH);
-        {
-            // The queues that stood were released, with no look after
-            // ([`release_where`] does not look at no queues): none stands.
-            // Under the word, so a look that lists one again comes after.
+        let met = {
+            // Under the word, so a look that says a queue stands comes
+            // after this one's word, not before.
             let mut stands = lock(&STANDS_AT_VALUE.0);
-            if WAITING.try_lock().is_ok_and(|waiting| waiting.is_empty()) {
+            // Without a wait for a lock a looker holds: it looks itself.
+            let Some(waiting) = try_lock(&WAITING) else {
+                continue;
+            };
+            // The queues that stood were released with no look after
+            // ([`release_where`] does not look at no queues), or the switch
+            // went off (`DARNER_AB`): none is watched.
+            if waiting.is_empty() || !crate::asked_for!("DARNER_VALUE_WATCH") {
                 *stands = false;
                 continue;
             }
-        }
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| stands_at_met_value(&waiting));
+            stands_at_met_value(&waiting)
+        };
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -503,9 +518,7 @@ fn watch_values() {
 #[cfg(windows)]
 fn stands_at_met_value(lines: &[(usize, Arc<QueueLine>)]) -> bool {
     lines.iter().any(|(_, line)| {
-        line.commands
-            .try_lock()
-            .is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+        try_lock(&line.commands).is_some_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
     })
 }
 
@@ -575,11 +588,10 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
     RECHECK.store(false, Ordering::SeqCst);
     let never = |_: usize| false;
     let mut force = force;
-    let mut at_value;
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
-        at_value = false;
+        let mut at_value = false;
         for (q, line) in queues {
             let all = force(q);
             // The line is ours to read whatever the title does meanwhile; a
@@ -694,6 +706,11 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
             }
         }
         if !moved {
+            // Said while this look still holds the run: a later look's
+            // word is not overwritten with this one's.
+            if crate::asked_for!("DARNER_VALUE_WATCH") {
+                stands_at_value(at_value);
+            }
             drop(one);
             if !RECHECK.load(Ordering::SeqCst) {
                 break;
@@ -706,9 +723,6 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
             RECHECK.store(false, Ordering::SeqCst);
             force = &never;
         }
-    }
-    if crate::asked_for!("DARNER_VALUE_WATCH") {
-        stands_at_value(at_value);
     }
 }
 

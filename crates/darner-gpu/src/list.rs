@@ -3613,7 +3613,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:x?} met {}",
                 wait.met()
             )
         });
