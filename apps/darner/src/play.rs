@@ -2598,6 +2598,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // skips it, and the next start asks again until one preload completes.
     // `--set DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a
     // restart (F1's, or the title's own): the start before it already asked.
+    // Before the `set_var` loop below puts `DARNER_MENU_PLAY` here too (so `Ready` carries it).
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
     let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
@@ -3341,14 +3342,23 @@ mod tests {
         std::fs::write(card.join("host-pipelines.bin"), [1u8; 8]).unwrap();
         let ours = darner_hle::modules::d3d12x::shader_translator_id().unwrap_or_default();
         std::fs::write(card.join("host-pipelines.translator"), ours).unwrap();
+        // The caller's own switches would decide instead of these folders: kept aside meanwhile.
+        let names = ["DARNER_FIRST_START_PRELOAD", "DARNER_LIBRARY_KEEP_OLD", "DARNER_LIBRARY_DIR"];
+        let kept: Vec<_> = names.iter().map(std::env::var_os).collect();
         // SAFETY: no test in this binary reads `DARNER_MENU_PLAY` (only `prepare`, `one_at_a_time`
-        // and `console_is_ours` do, none of them called from a test).
-        unsafe { std::env::set_var("DARNER_MENU_PLAY", "darner.exe") };
+        // and `console_is_ours` do, none of them called from a test), nor the three above.
+        unsafe {
+            std::env::set_var("DARNER_MENU_PLAY", "darner.exe");
+            names.iter().for_each(|k| std::env::remove_var(k));
+        }
         let first = preload_needed_in(&ready(true), Some(pipelines.clone()));
         let restart = preload_needed_in(&ready(false), Some(pipelines));
         let later = preload_needed_in(&ready(true), Some(made));
         // SAFETY: as above.
-        unsafe { std::env::remove_var("DARNER_MENU_PLAY") };
+        unsafe {
+            std::env::remove_var("DARNER_MENU_PLAY");
+            names.iter().zip(&kept).for_each(|(k, v)| if let Some(v) = v { std::env::set_var(k, v) });
+        }
         assert_eq!(first, Some(mark));
         assert_eq!(restart, None);
         assert_eq!(later, None);
