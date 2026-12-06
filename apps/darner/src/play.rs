@@ -277,7 +277,7 @@ fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     if wanted(&s, "DARNER_FSR_PATH").is_none() {
-        if fsr_dir(&here).is_none() && (nvidia == Some(false) || asked(&s, "fsr")) {
+        if fsr_dir(&here).is_none() && (nvidia == Some(false) || asked(&s, "fsr") || f1_asks(&exe, "fsr")) {
             offer_fsr();
         }
         if let Some(dir) = fsr_dir(&here) {
@@ -746,6 +746,21 @@ pub(crate) fn get_fsr() -> Result<()> {
     let to = amd_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_fsr(&to)
+}
+
+/// Whether the title's settings file (F1's, `<data>\<title id>\settings.ini`)
+/// picks `value` as its upscaler or frame generator, so that a choice made in
+/// F1 is offered its files as the switches' are. False where there is no
+/// manifest, no file or no such line.
+fn f1_asks(exe: &Path, value: &str) -> bool {
+    let game = exe.parent().unwrap_or(Path::new("."));
+    let Ok(manifest) = std::fs::read_to_string(game.join("MicrosoftGame.config")) else { return false };
+    let title = darner_hle::runtime::Title::from_manifest(&manifest);
+    let Some(data) = darner_hle::log_zip::home().filter(|_| title.id != 0) else { return false };
+    let Ok(text) = std::fs::read_to_string(data.join(format!("{:08X}", title.id)).join("settings.ini")) else { return false };
+    text.lines().filter_map(|line| line.split_once('=')).any(|(k, v)| {
+        matches!(k.trim(), "upscaler" | "frame_generator") && v.split(['#', ';']).next().unwrap_or("").trim().eq_ignore_ascii_case(value)
+    })
 }
 
 /// Asks once, at a start that would use FSR without AMD's files, whether to
