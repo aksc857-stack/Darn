@@ -486,18 +486,15 @@ fn watch_values() {
             // Under the word, so a look that says a queue stands comes
             // after this one's word, not before.
             let mut stands = lock(&STANDS_AT_VALUE.0);
-            // Without a wait for a lock a looker holds: it looks itself.
-            let Some(waiting) = try_lock(&WAITING) else {
-                continue;
-            };
-            // The queues that stood were released with no look after
-            // ([`release_where`] does not look at no queues), or the switch
-            // went off (`DARNER_AB`): none is watched.
-            if waiting.is_empty() || !crate::asked_for!("DARNER_VALUE_WATCH") {
-                *stands = false;
-                continue;
+            let waiting = try_lock(&WAITING);
+            match watch_round(waiting.as_deref().map(Vec::as_slice), crate::asked_for!("DARNER_VALUE_WATCH")) {
+                WatchRound::Skip => continue,
+                WatchRound::Reset => {
+                    *stands = false;
+                    continue;
+                }
+                WatchRound::Look(met) => met,
             }
-            stands_at_met_value(&waiting)
         };
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -510,6 +507,31 @@ fn watch_values() {
             }
             release_held(false);
         }
+    }
+}
+
+/// What the value watcher does after a sleep ([`watch_round`]).
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum WatchRound {
+    /// [`WAITING`] is busy: a looker holds it and looks itself.
+    Skip,
+    /// Nothing is watched: no queue waits (those that stood were released
+    /// with no look after, and [`release_where`] does not look at no
+    /// queues), or the switch went off (`DARNER_AB`).
+    Reset,
+    /// The queues were looked at: whether one stands at a met value.
+    Look(bool),
+}
+
+/// The watcher's decision, from the waiting lines (`None`: [`WAITING`]
+/// was busy) and whether `DARNER_VALUE_WATCH` is on.
+#[cfg(windows)]
+fn watch_round(waiting: Option<&[(usize, Arc<QueueLine>)]>, on: bool) -> WatchRound {
+    match waiting {
+        None => WatchRound::Skip,
+        Some(lines) if lines.is_empty() || !on => WatchRound::Reset,
+        Some(lines) => WatchRound::Look(stands_at_met_value(lines)),
     }
 }
 
@@ -2213,6 +2235,29 @@ mod tests {
             assert!(!stands_at_met_value(&lines));
         }
         assert!(lines.iter().all(|(_, l)| l.commands.try_lock().is_ok()));
+    }
+
+    /// The watcher's round after a sleep, every branch: a busy list is
+    /// skipped (switch on or off), no queues or the switch off resets the
+    /// word, and otherwise it says whether a line stands at a met value.
+    #[cfg(windows)]
+    #[test]
+    fn the_watchers_round_resets_skips_or_looks() {
+        let word = 7u32;
+        let at = std::ptr::from_ref(&word) as u64;
+        let line = |wait| {
+            let line = Arc::new(QueueLine::default());
+            lock(&line.commands).push(Held::Value(wait));
+            (0usize, line)
+        };
+        let met = [line(crate::list::ValueWait::new(at, 3, 7, Some(u32::MAX)))];
+        let unmet = [line(crate::list::ValueWait::new(at, 3, 8, Some(u32::MAX)))];
+        assert_eq!(watch_round(None, true), WatchRound::Skip);
+        assert_eq!(watch_round(None, false), WatchRound::Skip);
+        assert_eq!(watch_round(Some(&[]), true), WatchRound::Reset);
+        assert_eq!(watch_round(Some(&met), false), WatchRound::Reset);
+        assert_eq!(watch_round(Some(&unmet), true), WatchRound::Look(false));
+        assert_eq!(watch_round(Some(&met), true), WatchRound::Look(true));
     }
 
     #[test]
