@@ -2289,6 +2289,137 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     true
 }
 
+/// What the one question for DLSS frame generation on RTX 20 and 30 cards ([`offer_dlss_framegen`])
+/// writes into the saved choices when it is answered yes: MFG Unlocker on, the frame generation
+/// type DLSS, frame generation at 2x, DLSS on (quality) if it was off, and Reflex on with boost
+/// (`DARNER_REFLEX=boost`) if no Reflex choice is saved, `off` included. A choice that already
+/// holds is not written again, so the notice names only what changed. `menu`: the saved choices
+/// (the last line of a key counts); `o`: what the start was asked for, where nothing is saved.
+fn dlss_framegen_choices(o: &Play, menu: &[(String, String)]) -> Vec<(&'static str, String)> {
+    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let mut set = vec![("DARNER_MFG_UNLOCKER", "1".to_owned())];
+    if saved("DARNER_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type) != "dlss" {
+        set.push(("DARNER_MENU_FG_TYPE", "dlss".to_owned()));
+    }
+    let times = match saved("DARNER_MENU_FRAMEGEN") {
+        Some(n) => n.parse::<u32>().ok().filter(|n| (2..=6).contains(n)),
+        None => o.framegen.filter(|n| (2..=6).contains(n)),
+    };
+    if times.is_none() {
+        set.push(("DARNER_MENU_FRAMEGEN", "2".to_owned()));
+    }
+    if saved("DARNER_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss) == "off" {
+        set.push(("DARNER_MENU_DLSS", "quality".to_owned()));
+    }
+    // Reflex On with Boost, where the player has saved no Reflex value (off is a value) and
+    // asked for none with `--reflex`: it offsets the latency frame generation adds.
+    if saved("DARNER_REFLEX").is_none() && o.reflex == "off" {
+        set.push(("DARNER_REFLEX", "boost".to_owned()));
+    }
+    set
+}
+
+/// Whether the start asks the one question for DLSS frame generation on an RTX 20 or 30 card:
+/// the card is one of those ([`older_rtx`]), the player has made no choice about MFG Unlocker
+/// (`mfg_set`: a line of the settings file, `--set` or the environment), no mod DLL sits beside
+/// us (`mods`), and the player has not picked AMD's frame generation (F1 or `--fg-type`), which
+/// MFG Unlocker does not serve. Anything else keeps the earlier path: `offer_dlss` and
+/// `offer_mfg`, each asked where it was.
+fn asks_dlss_framegen(card: &str, o: &Play, menu: &[(String, String)], mfg_set: bool, mods: bool) -> bool {
+    let fg_type = menu
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "DARNER_MENU_FG_TYPE" && FG_TYPES.contains(&v.as_str()))
+        .map_or(o.fg_type.as_str(), |(_, v)| v.as_str());
+    older_rtx(card) && !mfg_set && !mods && !matches!(fg_type, "fsr" | "fsr4")
+}
+
+/// `text` (the settings file) with `set` added as lines at its end, as the F1 menu writes them.
+fn with_choices(text: &str, set: &[(&str, String)]) -> String {
+    let mut out = text.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str("\r\n");
+    }
+    for (k, v) in set {
+        out.push_str(&format!("{k}={v}\r\n"));
+    }
+    out
+}
+
+/// The start notice after the question was answered yes: what was set, whether NVIDIA's files
+/// are there, and when it counts. `files`: NVIDIA's files are on this PC now.
+fn dlss_framegen_notice(set: &[(&str, String)], files: bool) -> Vec<String> {
+    let names: Vec<&str> = set
+        .iter()
+        .map(|(k, v)| match (*k, v.as_str()) {
+            ("DARNER_MFG_UNLOCKER", _) => "MFG Unlocker on",
+            ("DARNER_MENU_FG_TYPE", _) => "frame generation type DLSS",
+            ("DARNER_MENU_FRAMEGEN", _) => "frame generation 2x",
+            ("DARNER_REFLEX", _) => "Reflex on with boost",
+            _ => "DLSS quality",
+        })
+        .collect();
+    let mut lines = vec![format!("DLSS frame generation set up and saved (F1 shows it): {}.", names.join(", "))];
+    if files {
+        lines.push("This start uses it. A change in F1 (MFG UNLOCKER, frame generation type) counts from the next start:".to_owned());
+        lines.push("MFG Unlocker loads before the game's graphics do. A blank screen of a few seconds when frame".to_owned());
+        lines.push("generation starts is expected; a stall of many seconds is not (#739).".to_owned());
+    } else {
+        lines.push("NVIDIA's files did not arrive, so this start runs without DLSS; `darner get-dlss` fetches them,".to_owned());
+        lines.push("then start again: the choices above are saved.".to_owned());
+    }
+    lines
+}
+
+/// Asks once, on an RTX 20 or 30 card, the one question for what DLSS frame generation needs
+/// there: NVIDIA's DLSS and frame generation files, and MFG Unlocker (someone else's mod). It
+/// is asked before the settings are planned, so a yes counts on this start. Yes: the choices of
+/// [`dlss_framegen_choices`] are saved in `menu_file` (as the F1 menu would) and added to `menu`,
+/// and NVIDIA's files are fetched where missing (MFG Unlocker is fetched by `prepare`, as
+/// when it is turned on in F1). No (the default): left off and not asked again; the earlier
+/// questions (`offer_dlss`, `offer_mfg`) go on as before. Not asked where nobody can answer.
+fn offer_dlss_framegen(card: &str, here: &Path, o: &Play, menu: &mut Vec<(String, String)>, menu_file: &Path) {
+    let Ok(to) = mfg_home() else { return };
+    let declined = to.join("declined");
+    if declined.exists() || !can_ask() {
+        return;
+    }
+    println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
+    println!("One yes sets it up: NVIDIA's DLSS and frame generation files (NVIDIA's own, github.com/NVIDIA-RTX/Streamline,");
+    println!("about 70 MB) where they are missing, and MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker,");
+    println!("MIT licence, about 5 MB), which unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was");
+    println!("not tested with this game. It also saves frame generation 2x with type DLSS, DLSS on (quality) if it is");
+    println!("off, and Reflex on with boost where you have saved no Reflex choice (a saved one, off included, stays).");
+    println!("F1, MFG UNLOCKER turns it off again. No: AMD's FSR 3 frame generation (2x) is used on this card.");
+    print!("Set up DLSS frame generation? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let answer = answer(None).unwrap_or_default();
+    let _ = std::fs::create_dir_all(&to);
+    if !answer.trim().to_ascii_lowercase().starts_with('y') {
+        let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
+        println!("{}", tr("play.mfg.skipped"));
+        return;
+    }
+    let set = dlss_framegen_choices(o, menu);
+    let text = with_choices(&std::fs::read_to_string(menu_file).unwrap_or_default(), &set);
+    if let Err(e) = write_whole(menu_file, &text) {
+        println!("Could not save the choices ({e}); on for this start only.");
+    }
+    menu.extend(set.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+    if streamline_dir(here).is_none()
+        && let Ok(nvidia) = nvidia_home()
+    {
+        let _ = std::fs::remove_file(nvidia.join("declined"));
+        println!("{}", tr("play.dlss.source"));
+        if let Err(e) = fetch(&nvidia) {
+            println!("{e:#}");
+        }
+    }
+    for line in dlss_framegen_notice(&set, streamline_dir(here).is_some()) {
+        println!("{line}");
+    }
+}
+
 /// What FORCE 3X ON RTX 40 turns on in the start's settings: MFG Unlocker, and 3x frame
 /// generation where it is on at 2x (off stays off; 4x to 6x stay).
 fn force_mfg(s: &mut std::collections::BTreeMap<String, String>) {
@@ -2897,6 +3028,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
         println!("{}", tr("play.safe_start"));
     }
+    // DLSS frame generation on RTX 20 and 30 cards: one question for NVIDIA's files and MFG
+    // Unlocker, asked here, before the settings are planned, so the answer counts on this start.
+    let mods = mod_dlls(&here);
+    if let Some(card) = darner_hle::streamline::adapter_name()
+        && asks_dlss_framegen(&card, o, &menu, player_set(&menu, o, "DARNER_MFG_UNLOCKER"), !mods.is_empty())
+    {
+        offer_dlss_framegen(&card, &here, o, &mut menu, &menu_file);
+    }
     let picked = menu.iter().rev().find(|(k, _)| k == "DARNER_MENU_DLSS").map(|(_, v)| v.clone());
     let picked_reflex = menu
         .iter()
@@ -3024,7 +3163,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
     // on such a card with DLSS on, where the choice was never made and no mod DLL is beside us.
-    let mods = mod_dlls(&here);
     if s.contains_key("DARNER_DLSS")
         && !menu.iter().any(|(k, _)| k == "DARNER_MFG_UNLOCKER")
         && !s.contains_key("DARNER_MFG_UNLOCKER")
@@ -4544,6 +4682,115 @@ DARNER_MENU_S_RES=360
             let other = runtime_in_place_advice(build);
             assert!(other.contains("so it is the graphics driver") && !other.contains("1909"), "{other}");
         }
+    }
+
+    fn pairs(text: &str) -> Vec<(String, String)> {
+        parse_menu(text)
+    }
+
+    /// The one question is for RTX 20 and 30 cards only, and only where nothing says otherwise.
+    #[test]
+    fn dlss_framegen_question_goes_to_rtx_20_and_30_only() {
+        let o = options();
+        let ask = |card: &str, menu: &str, mfg_set: bool, mods: bool| asks_dlss_framegen(card, &o, &pairs(menu), mfg_set, mods);
+        assert!(ask("NVIDIA GeForce RTX 2070 SUPER", "", false, false));
+        assert!(ask("NVIDIA GeForce RTX 3060", "DARNER_MENU_FG_TYPE=dlss\r\n", false, false));
+        assert!(ask("NVIDIA GeForce RTX 3080", "DARNER_MENU_FG_TYPE=auto\r\n", false, false));
+        // Other cards keep the earlier path.
+        for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 5090", "NVIDIA GeForce GTX 1080", "AMD Radeon RX 7900 XTX", "NVIDIA RTX 2000 Ada Generation", ""] {
+            assert!(!ask(card, "", false, false), "{card}");
+        }
+        // A choice already made, a mod DLL beside us, or AMD's frame generation picked.
+        assert!(!ask("NVIDIA GeForce RTX 3080", "", true, false));
+        assert!(!ask("NVIDIA GeForce RTX 3080", "", false, true));
+        assert!(!ask("NVIDIA GeForce RTX 3080", "DARNER_MENU_FG_TYPE=fsr\r\n", false, false));
+        assert!(!ask("NVIDIA GeForce RTX 3080", "DARNER_MENU_FG_TYPE=fsr4\r\n", false, false));
+        let mut fsr = options();
+        fsr.fg_type = "fsr".to_owned();
+        assert!(!asks_dlss_framegen("NVIDIA GeForce RTX 3080", &fsr, &[], false, false));
+    }
+
+    /// A yes writes the unlocker, type DLSS, 2x and DLSS quality; what already holds is left.
+    #[test]
+    fn dlss_framegen_yes_writes_the_choices() {
+        let o = options();
+        let keys = |menu: &str| dlss_framegen_choices(&o, &pairs(menu));
+        let all = keys("DARNER_MENU_DLSS=off\r\nDARNER_MENU_FG_TYPE=auto\r\nDARNER_MENU_FRAMEGEN=0\r\n");
+        assert_eq!(
+            all,
+            vec![
+                ("DARNER_MFG_UNLOCKER", "1".to_owned()),
+                ("DARNER_MENU_FG_TYPE", "dlss".to_owned()),
+                ("DARNER_MENU_FRAMEGEN", "2".to_owned()),
+                ("DARNER_MENU_DLSS", "quality".to_owned()),
+                ("DARNER_REFLEX", "boost".to_owned()),
+            ]
+        );
+        // Nothing saved: DLSS comes from the start's options (quality), type auto and no frame generation change.
+        let fresh = keys("");
+        assert_eq!(fresh.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["DARNER_MFG_UNLOCKER", "DARNER_MENU_FG_TYPE", "DARNER_MENU_FRAMEGEN", "DARNER_REFLEX"]);
+        // 3x, DLSS balanced, type DLSS and Reflex on are the player's: only the unlocker is added.
+        let kept = keys("DARNER_MENU_DLSS=balanced\r\nDARNER_MENU_FG_TYPE=dlss\r\nDARNER_MENU_FRAMEGEN=3\r\nDARNER_REFLEX=on\r\n");
+        assert_eq!(kept, vec![("DARNER_MFG_UNLOCKER", "1".to_owned())]);
+        // The last line of a key counts, as in `settings`.
+        let last = keys("DARNER_MENU_DLSS=off\r\nDARNER_MENU_DLSS=performance\r\n");
+        assert!(!last.iter().any(|(k, _)| *k == "DARNER_MENU_DLSS"));
+        // The same through the start's settings: frame generation is DLSS's, at 2x, with the unlocker.
+        let menu = pairs(&with_choices("DARNER_MENU_DLSS=off\r\n", &all));
+        let (s, _) = settings(&o, &menu, Some(Path::new("nvidia-sdk")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("DARNER_MFG_UNLOCKER"), get("DARNER_FRAMEGEN"), get("DARNER_FRAMEGEN_X"), get("DARNER_DLSS")), (Some("1"), Some("1"), Some("2"), Some("1")));
+        assert_eq!(get("DARNER_FSR_FRAMEGEN"), None);
+        assert!(mfg_loaded(&s));
+    }
+
+    /// A yes saves Reflex on with boost where no Reflex value is saved; a saved one, `off` too, is never changed;
+    /// a No saves nothing (`offer_dlss_framegen` returns before `dlss_framegen_choices` is called).
+    #[test]
+    fn dlss_framegen_yes_defaults_reflex_to_boost_but_keeps_a_saved_choice() {
+        let o = options();
+        let reflex = |menu: &str| dlss_framegen_choices(&o, &pairs(menu)).into_iter().find(|(k, _)| *k == "DARNER_REFLEX").map(|(_, v)| v);
+        assert_eq!(reflex(""), Some("boost".to_owned()));
+        assert_eq!(reflex("DARNER_MENU_DLSS=quality\r\n"), Some("boost".to_owned()));
+        for saved in ["off", "on", "boost", ""] {
+            assert_eq!(reflex(&format!("DARNER_REFLEX={saved}\r\n")), None, "{saved:?}");
+        }
+        // The file after a yes with `off` saved still says off, and the start keeps Reflex off.
+        let text = with_choices("DARNER_REFLEX=off\r\n", &dlss_framegen_choices(&o, &pairs("DARNER_REFLEX=off\r\n")));
+        assert_eq!(text.matches("DARNER_REFLEX").count(), 1);
+        let (s, _) = settings(&o, &pairs(&text), Some(Path::new("nvidia-sdk")));
+        assert!(!s.contains_key("DARNER_REFLEX"));
+        // After a yes with nothing saved, the start runs Reflex on with boost (and mfg_loaded holds).
+        let text = with_choices("", &dlss_framegen_choices(&o, &[]));
+        let (s, _) = settings(&o, &pairs(&text), Some(Path::new("nvidia-sdk")));
+        assert_eq!(s.get("DARNER_REFLEX").map(String::as_str), Some("boost"));
+        assert!(mfg_loaded(&s));
+        // `--reflex` given for this start counts as a choice.
+        let mut asked = options();
+        asked.reflex = "on".to_owned();
+        assert!(!dlss_framegen_choices(&asked, &[]).iter().any(|(k, _)| *k == "DARNER_REFLEX"));
+        // The notice names it.
+        let set = dlss_framegen_choices(&o, &[]);
+        assert!(dlss_framegen_notice(&set, true).join("\n").contains("Reflex on with boost"));
+    }
+
+    /// The choices are added to the file's end, on their own lines.
+    #[test]
+    fn dlss_framegen_choices_are_appended_to_the_file() {
+        let set = [("DARNER_MFG_UNLOCKER", "1".to_owned()), ("DARNER_MENU_FRAMEGEN", "2".to_owned())];
+        assert_eq!(with_choices("", &set), "DARNER_MFG_UNLOCKER=1\r\nDARNER_MENU_FRAMEGEN=2\r\n");
+        assert_eq!(with_choices("A=1", &set), "A=1\r\nDARNER_MFG_UNLOCKER=1\r\nDARNER_MENU_FRAMEGEN=2\r\n");
+        assert_eq!(with_choices("A=1\r\n", &[]), "A=1\r\n");
+    }
+
+    /// The notice names what was set, and says what to do when NVIDIA's files did not arrive.
+    #[test]
+    fn dlss_framegen_notice_says_what_was_set() {
+        let set = dlss_framegen_choices(&options(), &[]);
+        let with_files = dlss_framegen_notice(&set, true).join("\n");
+        assert!(with_files.contains("MFG Unlocker on") && with_files.contains("frame generation type DLSS") && with_files.contains("next start"));
+        let without = dlss_framegen_notice(&set, false).join("\n");
+        assert!(without.contains("get-dlss") && without.contains("start again"));
     }
 
     /// MFG Unlocker is offered only to RTX 20 and 30 cards.
