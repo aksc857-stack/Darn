@@ -46,8 +46,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V,
+    for_each_operand, pred, successors,
 };
 
 /// Dead-code elimination.
@@ -478,6 +478,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
+                    changed |= self.eliminate_select_phi_bitcasts();
                     if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
@@ -3364,6 +3365,485 @@ impl Module {
                 if let Op::Phi(incoming) = &mut insts[p as usize].op {
                     incoming.retain(|&(_, from)| reached[from]);
                 }
+            }
+        }
+        true
+    }
+
+    /// Finds the existing `Ty` for `i32` and `f32` without mutating the type
+    /// table if either is absent.
+    fn find_i32_f32_types(&self) -> Option<(Ty, Ty)> {
+        let mut i32_ty = None;
+        let mut f32_ty = None;
+        for (idx, td) in self.types.iter().enumerate() {
+            match td {
+                TypeDef::Int(32) => i32_ty = Some(Ty(idx as u32)),
+                TypeDef::Float => f32_ty = Some(Ty(idx as u32)),
+                _ => {}
+            }
+        }
+        Some((i32_ty?, f32_ty?))
+    }
+
+    /// If `v` (of type `i32`) can be converted to `f32` with zero new
+    /// instructions (it is a `Bitcast` from `f32`, an already-converted value,
+    /// a 32-bit integer constant, or `Undef`), returns
+    /// `Some((unpacked_f32, source_bitcast_inst))`.
+    fn unpack_i32_to_f32_free(
+        &mut self,
+        v: V,
+        f32_ty: Ty,
+        repl_f32: &[Option<V>],
+    ) -> Option<(V, Option<u32>)> {
+        match v {
+            V::Inst(k) => {
+                if let Some(already) = repl_f32.get(k as usize).copied().flatten() {
+                    return Some((already, None));
+                }
+                if let Op::Cast(Cast::Bitcast, inner) = self.insts[k as usize].op
+                    && self.type_of(inner) == f32_ty
+                {
+                    return Some((inner, Some(k)));
+                }
+                None
+            }
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Int(bits) if self.int_bits(self.consts[c as usize].0) == Some(32) => {
+                    Some((self.f32(bits as u32), None))
+                }
+                Const::Undef => Some((self.undef(f32_ty), None)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// [`FOLD`]: converts connected webs of `i32` `Select` and `Phi` nodes
+    /// sitting inside `f32 -> i32 -> Select/Phi -> f32` round-trips (including
+    /// loop-carried guarded float registers) into native `f32` operations
+    /// whenever doing so strictly reduces `Bitcast` count.
+    ///
+    /// Exact for every 32-bit pattern (including NaN payloads and `-0.0`):
+    /// `Select` and `Phi` transfer raw bits without canonicalisation.
+    fn eliminate_select_phi_bitcasts(&mut self) -> bool {
+        let Some((i32_ty, f32_ty)) = self.find_i32_f32_types() else {
+            return false;
+        };
+        let reached = self.reached();
+        let n_insts = self.insts.len();
+        if n_insts == 0 {
+            return false;
+        }
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut is_phi_node = vec![false; n_insts];
+        let mut candidate = vec![false; n_insts];
+        let mut total_uses = vec![0u32; n_insts];
+        let mut bc_f32_uses = vec![0u32; n_insts];
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                let idx = p as usize;
+                def_block[idx] = b;
+                is_phi_node[idx] = true;
+                if self.insts[idx].ty == i32_ty
+                    && let Op::Phi(inc) = &self.insts[idx].op
+                    && !inc.is_empty()
+                    && inc.iter().all(|&(_, from)| reached[from])
+                {
+                    candidate[idx] = true;
+                }
+            }
+            for &i in &blk.body {
+                let idx = i as usize;
+                def_block[idx] = b;
+                if self.insts[idx].ty == i32_ty && matches!(self.insts[idx].op, Op::Select(..)) {
+                    candidate[idx] = true;
+                }
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let is_bc_to_f32 = self.insts[i as usize].ty == f32_ty
+                    && matches!(self.insts[i as usize].op, Op::Cast(Cast::Bitcast, _));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        total_uses[u as usize] = total_uses[u as usize].saturating_add(1);
+                        if is_bc_to_f32 {
+                            bc_f32_uses[u as usize] = bc_f32_uses[u as usize].saturating_add(1);
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                total_uses[c as usize] = total_uses[c as usize].saturating_add(1);
+            }
+        }
+
+        // Build undirected adjacency among candidate `i32` Select/Phi data edges.
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
+        for u in 0..n_insts {
+            if !candidate[u] {
+                continue;
+            }
+            let mut link = |v: V| {
+                if let V::Inst(k) = v
+                    && (k as usize) < n_insts
+                    && candidate[k as usize]
+                    && k as usize != u
+                {
+                    adj[u].push(k);
+                    adj[k as usize].push(u as u32);
+                }
+            };
+            match &self.insts[u].op {
+                Op::Select(_, t, f) => {
+                    link(*t);
+                    link(*f);
+                }
+                Op::Phi(inc) => {
+                    for &(v, _) in inc {
+                        link(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Partition candidates into connected components (webs) and evaluate
+        // each web's exact bitcast delta before rewriting.
+        let mut comp_id = vec![u32::MAX; n_insts];
+        let mut next_comp = 0u32;
+        let mut webs_to_convert: Vec<Vec<u32>> = Vec::new();
+        let mut stack: Vec<u32> = Vec::new();
+        let mut in_web_uses = vec![0u32; n_insts];
+        let mut touched_inputs: Vec<u32> = Vec::new();
+
+        for start in 0..n_insts {
+            if !candidate[start] || comp_id[start] != u32::MAX {
+                continue;
+            }
+            let cid = next_comp;
+            next_comp += 1;
+            let mut web: Vec<u32> = Vec::new();
+            comp_id[start] = cid;
+            stack.push(start as u32);
+            while let Some(u) = stack.pop() {
+                web.push(u);
+                for &v in &adj[u as usize] {
+                    if comp_id[v as usize] == u32::MAX {
+                        comp_id[v as usize] = cid;
+                        stack.push(v);
+                    }
+                }
+            }
+            // Fast skip: no node in the web feeds any `Bitcast(-> f32)`.
+            let saved_out: u32 = web.iter().map(|&u| bc_f32_uses[u as usize]).sum();
+            if saved_out == 0 {
+                continue;
+            }
+            // Count internal uses (data operands from within `web`), external
+            // non-bitcast uses per node, and external input bitcast costs.
+            let mut internal_uses: HashMap<u32, u32> = HashMap::new();
+            let mut added = 0u32;
+            touched_inputs.clear();
+            let inspect_input = |v: V,
+                                 duplicate: bool,
+                                 internal_uses: &mut HashMap<u32, u32>,
+                                 added: &mut u32,
+                                 in_web_uses: &mut [u32],
+                                 touched_inputs: &mut Vec<u32>| {
+                if let V::Inst(k) = v
+                    && (k as usize) < n_insts
+                    && comp_id[k as usize] == cid
+                {
+                    *internal_uses.entry(k).or_insert(0) += 1;
+                    return;
+                }
+                if duplicate {
+                    return;
+                }
+                match v {
+                    V::Inst(k) => {
+                        if let Op::Cast(Cast::Bitcast, inner) = self.insts[k as usize].op
+                            && self.type_of(inner) == f32_ty
+                        {
+                            if in_web_uses[k as usize] == 0 {
+                                touched_inputs.push(k);
+                            }
+                            in_web_uses[k as usize] = in_web_uses[k as usize].saturating_add(1);
+                        } else {
+                            *added += 1;
+                        }
+                    }
+                    V::Const(c) => match self.consts[c as usize].1 {
+                        Const::Int(_)
+                            if self.int_bits(self.consts[c as usize].0) == Some(32) => {}
+                        Const::Undef => {}
+                        _ => *added += 1,
+                    },
+                    _ => *added += 1,
+                }
+            };
+            for &u in &web {
+                match &self.insts[u as usize].op {
+                    Op::Select(_, t, f) => {
+                        inspect_input(
+                            *t,
+                            false,
+                            &mut internal_uses,
+                            &mut added,
+                            &mut in_web_uses,
+                            &mut touched_inputs,
+                        );
+                        inspect_input(
+                            *f,
+                            *f == *t,
+                            &mut internal_uses,
+                            &mut added,
+                            &mut in_web_uses,
+                            &mut touched_inputs,
+                        );
+                    }
+                    Op::Phi(inc) => {
+                        for &(v, _) in inc {
+                            inspect_input(
+                                v,
+                                false,
+                                &mut internal_uses,
+                                &mut added,
+                                &mut in_web_uses,
+                                &mut touched_inputs,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut saved = saved_out;
+            for &k in &touched_inputs {
+                if in_web_uses[k as usize] == total_uses[k as usize] {
+                    saved += 1;
+                }
+                in_web_uses[k as usize] = 0;
+            }
+            for &u in &web {
+                let int_u = internal_uses.get(&u).copied().unwrap_or(0);
+                let ext_other = total_uses[u as usize]
+                    .saturating_sub(bc_f32_uses[u as usize])
+                    .saturating_sub(int_u);
+                if ext_other > 0 {
+                    added += 1;
+                }
+            }
+            if saved > added {
+                webs_to_convert.push(web);
+            }
+        }
+
+        if webs_to_convert.is_empty() {
+            return false;
+        }
+
+        // First allocate the f32 SSA ID for every node in every winning web:
+        // - `ext_other == 0`: mutate node in-place (`f32_id = u`).
+        // - `ext_other > 0`: allocate a new `f32` instruction `f32_id`, and
+        //   turn `u` itself into `Bitcast(f32_id -> i32)` so all remaining
+        //   external `i32` users stay type-valid.
+        let mut converted_to_f32: Vec<Option<V>> = vec![None; n_insts];
+        let mut has_ext_other = vec![false; n_insts];
+        for web in &webs_to_convert {
+            let cid = comp_id[web[0] as usize];
+            let mut internal_uses: HashMap<u32, u32> = HashMap::new();
+            for &u in web {
+                match &self.insts[u as usize].op {
+                    Op::Select(_, t, f) => {
+                        for v in [*t, *f] {
+                            if let V::Inst(k) = v
+                                && (k as usize) < n_insts
+                                && comp_id[k as usize] == cid
+                            {
+                                *internal_uses.entry(k).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    Op::Phi(inc) => {
+                        for &(v, _) in inc {
+                            if let V::Inst(k) = v
+                                && (k as usize) < n_insts
+                                && comp_id[k as usize] == cid
+                            {
+                                *internal_uses.entry(k).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for &u in web {
+                let int_u = internal_uses.get(&u).copied().unwrap_or(0);
+                let ext_other = total_uses[u as usize]
+                    .saturating_sub(bc_f32_uses[u as usize])
+                    .saturating_sub(int_u);
+                if ext_other > 0 {
+                    has_ext_other[u as usize] = true;
+                    let f32_id = self.insts.len() as u32;
+                    let orig_op = self.insts[u as usize].op.clone();
+                    self.insts.push(Inst {
+                        ty: f32_ty,
+                        op: orig_op,
+                    });
+                    converted_to_f32[u as usize] = Some(V::Inst(f32_id));
+                } else {
+                    converted_to_f32[u as usize] = Some(V::Inst(u));
+                }
+            }
+        }
+
+        // Rewrite Phi webs first (may prepend a back-cast `p` to `b.body` if
+        // `has_ext_other[p]`, or append an input bitcast to `from.body`).
+        let mut prepend_to_block: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut select_pre_casts: HashMap<u32, Vec<u32>> = HashMap::new();
+
+        for web in &webs_to_convert {
+            for &u in web {
+                let V::Inst(f32_id) = converted_to_f32[u as usize].unwrap() else {
+                    unreachable!()
+                };
+                if is_phi_node[u as usize] {
+                    let Op::Phi(inc) = self.insts[u as usize].op.clone() else {
+                        unreachable!()
+                    };
+                    let mut new_inc = Vec::with_capacity(inc.len());
+                    for (v, from) in inc {
+                        let val = if let Some((unpacked, _)) =
+                            self.unpack_i32_to_f32_free(v, f32_ty, &converted_to_f32)
+                        {
+                            unpacked
+                        } else {
+                            let bc_id = self.insts.len() as u32;
+                            self.insts.push(Inst {
+                                ty: f32_ty,
+                                op: Op::Cast(Cast::Bitcast, v),
+                            });
+                            self.blocks[from].body.push(bc_id);
+                            V::Inst(bc_id)
+                        };
+                        new_inc.push((val, from));
+                    }
+                    self.insts[f32_id as usize].ty = f32_ty;
+                    self.insts[f32_id as usize].op = Op::Phi(new_inc);
+                    if has_ext_other[u as usize] {
+                        let b = def_block[u as usize];
+                        for slot in &mut self.blocks[b].phis {
+                            if *slot == u {
+                                *slot = f32_id;
+                                break;
+                            }
+                        }
+                        self.insts[u as usize].op = Op::Cast(Cast::Bitcast, V::Inst(f32_id));
+                        prepend_to_block.entry(b).or_default().push(u);
+                    }
+                } else {
+                    let Op::Select(c, t, f) = self.insts[u as usize].op else {
+                        unreachable!()
+                    };
+                    let mut pre = Vec::new();
+                    let new_t = if let Some((unpacked, _)) =
+                        self.unpack_i32_to_f32_free(t, f32_ty, &converted_to_f32)
+                    {
+                        unpacked
+                    } else {
+                        let bc_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: f32_ty,
+                            op: Op::Cast(Cast::Bitcast, t),
+                        });
+                        pre.push(bc_id);
+                        V::Inst(bc_id)
+                    };
+                    let new_f = if f == t {
+                        new_t
+                    } else if let Some((unpacked, _)) =
+                        self.unpack_i32_to_f32_free(f, f32_ty, &converted_to_f32)
+                    {
+                        unpacked
+                    } else {
+                        let bc_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: f32_ty,
+                            op: Op::Cast(Cast::Bitcast, f),
+                        });
+                        pre.push(bc_id);
+                        V::Inst(bc_id)
+                    };
+                    self.insts[f32_id as usize].ty = f32_ty;
+                    self.insts[f32_id as usize].op = Op::Select(c, new_t, new_f);
+                    if has_ext_other[u as usize] {
+                        self.insts[u as usize].op = Op::Cast(Cast::Bitcast, V::Inst(f32_id));
+                        pre.push(f32_id);
+                    }
+                    if !pre.is_empty() {
+                        select_pre_casts.insert(u, pre);
+                    }
+                }
+            }
+        }
+
+        // Splice any prepended Phi back-casts and Select pre-casts / split f32 Selects.
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let pre_phi = prepend_to_block.remove(&b);
+            let has_sel_insert = blk.body.iter().any(|id| select_pre_casts.contains_key(id));
+            if pre_phi.is_none() && !has_sel_insert {
+                continue;
+            }
+            let old = std::mem::take(&mut blk.body);
+            let mut new_body = Vec::with_capacity(old.len() + 4);
+            if let Some(p) = pre_phi {
+                new_body.extend(p);
+            }
+            for id in old {
+                if let Some(pre) = select_pre_casts.remove(&id) {
+                    new_body.extend(pre);
+                }
+                new_body.push(id);
+            }
+            blk.body = new_body;
+        }
+
+        // Replace every `Bitcast(src -> f32)` whose `src` was converted to `f32`
+        // directly with `converted_to_f32[src]`.
+        let total_now = self.insts.len();
+        let mut bc_repl: Vec<Option<V>> = vec![None; total_now];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if self.insts[i as usize].ty == f32_ty
+                    && let Op::Cast(Cast::Bitcast, V::Inst(src)) = self.insts[i as usize].op
+                    && (src as usize) < n_insts
+                    && let Some(new_f32) = converted_to_f32[src as usize]
+                {
+                    bc_repl[i as usize] = Some(new_f32);
+                }
+            }
+        }
+
+        let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+        for (b, blk) in blocks.iter_mut().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            blk.body.retain(|&i| bc_repl[i as usize].is_none());
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&bc_repl, v));
+            }
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&bc_repl, c), t, f));
             }
         }
         true
@@ -8236,5 +8716,121 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn select_and_phi_bitcast_webs_rewrite_to_native_f32() {
+        let count_bitcasts = |m: &Module| -> usize {
+            let reached = m.reached();
+            m.blocks
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| reached[*b])
+                .flat_map(|(_, blk)| blk.body.iter())
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+                .count()
+        };
+
+        // 1. Loop Phi + chained Select web carrying f32 values through i32 registers.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let f32t = k.m.float();
+        let voidt = k.m.void();
+        let f_fn_ty = k.m.func_ty(f32t, vec![f32t, f32t]);
+        let f_op = k.m.function("dx.op.binary.f32", f_fn_ty, Some(Attr::ReadNone), false);
+        let f_store_ty = k.m.func_ty(voidt, vec![f32t]);
+        let f_store = k.m.function("dx.op.bufferStore.f32", f_store_ty, None, false);
+
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let a_i = k.m.call(k.b, k.reads, vec![k0]);
+        let b_i = k.m.call(k.b, k.reads, vec![k1]);
+        let lim = k.m.call(k.b, k.reads, vec![k2]);
+        let a_f = k.m.cast(k.b, Cast::Bitcast, a_i, f32t);
+        let b_f = k.m.cast(k.b, Cast::Bitcast, b_i, f32t);
+        let init_f = k.m.call(k.b, f_op, vec![a_f, b_f]);
+        let init_i = k.m.cast(k.b, Cast::Bitcast, init_f, i32t);
+
+        let head = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(head));
+
+        let iv = k.m.phi(head, i32t);
+        let acc_i = k.m.phi(head, i32t);
+        let acc_f = k.m.cast(head, Cast::Bitcast, acc_i, f32t);
+        let stepped_f = k.m.call(head, f_op, vec![acc_f, b_f]);
+        let stepped_i = k.m.cast(head, Cast::Bitcast, stepped_f, i32t);
+        let c1 = k.m.cmp(head, pred::EQ, iv, k0);
+        let s1 = k.m.select(head, c1, stepped_i, acc_i);
+        let c2 = k.m.cmp(head, pred::NE, iv, k1);
+        let s2 = k.m.select(head, c2, s1, init_i);
+        let next_iv = k.m.bin(head, Bin::Add, iv, k1);
+        let more = k.m.cmp(head, pred::IULT, next_iv, lim);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (next_iv, head)]);
+        k.m.set_phi(acc_i, vec![(init_i, k.b), (s2, head)]);
+
+        let out_f = k.m.cast(exit, Cast::Bitcast, acc_i, f32t);
+        k.m.call(exit, f_store, vec![out_f]);
+        k.m.terminate(exit, Term::Ret);
+
+        let before_bc = count_bitcasts(&k.m);
+        k.m.optimise(ALL);
+        let after_bc = count_bitcasts(&k.m);
+        // Only the 2 input bitcasts (`a_i -> a_f`, `b_i -> b_f`) remain;
+        // all 4 round-trip bitcasts (`init_i`, `acc_f`, `stepped_i`, `out_f`) are gone!
+        assert_eq!(before_bc, 6);
+        assert_eq!(
+            after_bc, 2,
+            "phi + chained select web must drop all 4 round-trip bitcasts (left {after_bc})"
+        );
+        assert_eq!(k.m.type_of(acc_i), f32t, "phi converted in place to f32");
+        assert_eq!(k.m.type_of(s1), f32t, "inner select converted in place to f32");
+        assert_eq!(k.m.type_of(s2), f32t, "outer select converted in place to f32");
+        k.m.write();
+
+        // 2. Mixed i32 + f32 consumer on a Select: emits native f32 Select while
+        // preserving exact bit parity for both integer and float consumers (incl. -0.0 / NaN).
+        let mut km = kit();
+        let i32t = km.m.int(32);
+        let f32t = km.m.float();
+        let voidt = km.m.void();
+        let f_store_ty = km.m.func_ty(voidt, vec![i32t, f32t]);
+        let f_store = km.m.function("dx.op.bufferStore.f32", f_store_ty, None, false);
+
+        let load_ty = km.m.func_ty(i32t, vec![i32t, i32t]);
+        let load_in = km.m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+        let (m0, m1, m2, mask_xor) = (km.m.i32(0), km.m.i32(1), km.m.i32(2), km.m.i32(0x5555_5555));
+        let flag = km.m.call(km.b, load_in, vec![m0, m0]);
+        let x_i = km.m.call(km.b, load_in, vec![m1, m0]);
+        let y_i = km.m.call(km.b, load_in, vec![m2, m0]);
+        let x_f = km.m.cast(km.b, Cast::Bitcast, x_i, f32t);
+        let y_f = km.m.cast(km.b, Cast::Bitcast, y_i, f32t);
+        let fx = km.m.bin(km.b, Bin::Add, x_f, y_f);
+        let fy = km.m.bin(km.b, Bin::Sub, y_f, x_f);
+        let ix = km.m.cast(km.b, Cast::Bitcast, fx, i32t);
+        let iy = km.m.cast(km.b, Cast::Bitcast, fy, i32t);
+        let cond = km.m.cmp(km.b, pred::NE, flag, m0);
+        let sel = km.m.select(km.b, cond, ix, iy);
+        // Two f32 consumers (via bitcast) AND one i32 consumer -> saved=4 (2 out + 2 in), added=1!
+        let f_use1 = km.m.cast(km.b, Cast::Bitcast, sel, f32t);
+        let f_use2 = km.m.cast(km.b, Cast::Bitcast, sel, f32t);
+        let f_sum = km.m.bin(km.b, Bin::Add, f_use1, f_use2);
+        km.m.call(km.b, f_store, vec![m1, f_sum]);
+        let i_xor = km.m.bin(km.b, Bin::Xor, sel, mask_xor);
+        km.m.call(km.b, km.writes, vec![m0, i_xor]);
+        km.m.terminate(km.b, Term::Ret);
+
+        let before_mix = count_bitcasts(&km.m);
+        let baseline_0 = run(&km.m, &[0, 0x8000_0000, 0x7FC0_1234]);
+        let baseline_1 = run(&km.m, &[1, 0x8000_0000, 0x7FC0_1234]);
+        km.m.optimise(ALL);
+        let after_mix = count_bitcasts(&km.m);
+        assert!(
+            after_mix < before_mix,
+            "mixed select web should reduce bitcasts ({before_mix} -> {after_mix})"
+        );
+        assert_eq!(run(&km.m, &[0, 0x8000_0000, 0x7FC0_1234]), baseline_0);
+        assert_eq!(run(&km.m, &[1, 0x8000_0000, 0x7FC0_1234]), baseline_1);
+        km.m.write();
     }
 }
