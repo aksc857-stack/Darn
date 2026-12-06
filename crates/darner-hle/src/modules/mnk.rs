@@ -244,6 +244,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
         }
         let keys = input
             .split(',')
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some((_, bit)) = BUTTONS
@@ -612,6 +614,16 @@ mod tests {
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
+    }
+
+    #[test]
+    fn empty_binding_unbinds_and_trailing_comma_parses() {
+        let b = parse("RB =\nMoveLeft = A,\nLookUp =   \n").unwrap();
+        assert!(!b.buttons.iter().any(|&(_, bit)| bit == RIGHT_SHOULDER));
+        assert_eq!(b.axes[2], [b'A']);
+        assert!(b.axes[9].is_empty());
+        assert!(parse("NotAControl =").is_err());
+        assert!(parse("RT = Mouse1, NotAKey").is_err());
     }
 
     /// A file that did not read at the start is read again once KEY BINDINGS wrote it, not
