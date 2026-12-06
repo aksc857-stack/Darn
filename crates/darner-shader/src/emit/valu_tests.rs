@@ -4259,3 +4259,132 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn native_int_bfe_and_minmax_match_rdna2_hardware() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let ref_bfe = |val: u32, off: u32, w: u32, signed: bool| -> u32 {
+        let off = off & 31;
+        let w = w & 31;
+        if w == 0 {
+            0
+        } else if off + w < 32 {
+            let sh = 32 - (off + w);
+            let t = val << sh;
+            if signed {
+                ((t as i32) >> (32 - w)) as u32
+            } else {
+                t >> (32 - w)
+            }
+        } else if signed {
+            ((val as i32) >> off) as u32
+        } else {
+            val >> off
+        }
+    };
+    let vop2 = |op: u32, vdst: u32, s0: u32, vs1: u32| -> u32 {
+        (op << 25) | (vdst << 17) | (vs1 << 9) | s0
+    };
+
+    // Table SRV s[8:11] holds 4 tuples of (a, b, c, off_w); UAV s[12:15] stores 10 results/lane.
+    // Input per lane: [a, b, c, off] (4 dwords = 16 bytes), width = c.
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+    body.extend(s_load_dwordx4_off(12, 4, 32));
+    // v1 = v0 << 4 (input byte offset)
+    body.push(0x3402_0084); // v_lshlrev_b32 v1, 4, v0
+    // buffer_load_dwordx4 v[2:5], v1, s[8:11], 0 offen (v2=a, v3=b, v4=c, v5=off)
+    body.extend([0xE038_1000, 0x8002_0201]);
+    // v6 = v_bfe_u32(v2, v5, v4), v7 = v_bfe_i32(v2, v5, v4)
+    body.extend(vop3(0x148, 6, 258, 261, 260));
+    body.extend(vop3(0x149, 7, 258, 261, 260));
+    // v8 = v_min_i32(v2, v3), v9 = v_max_i32(v2, v3)
+    body.push(vop2(0x11, 8, 258, 3));
+    body.push(vop2(0x12, 9, 258, 3));
+    // v10 = v_min_u32(v2, v3), v11 = v_max_u32(v2, v3)
+    body.push(vop2(0x13, 10, 258, 3));
+    body.push(vop2(0x14, 11, 258, 3));
+    // v12 = v_med3_i32(v2, v3, v4), v13 = v_med3_u32(v2, v3, v4)
+    body.extend(vop3(0x158, 12, 258, 259, 260));
+    body.extend(vop3(0x159, 13, 258, 259, 260));
+    // Store v[6:9] at lane*32 + 0, v[10:13] at lane*32 + 16
+    body.push(0x3402_0085); // v_lshlrev_b32 v1, 5, v0
+    body.extend([0xE078_1000, 0x8003_0601]); // buffer_store_dwordx4 v[6:9], v1, s[12:15], 0 offen
+    body.extend([0xE078_1010, 0x8003_0A01]); // buffer_store_dwordx4 v[10:13], v1, s[12:15], 16 offen
+
+    let mut used = vec![
+        table_buffer(ResourceType::Srv, 0),
+        table_buffer(ResourceType::Uav, 1),
+    ];
+    used[0].stride = 0;
+    used[1].stride = 0;
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    if let Ok(mut v) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+
+    // 4 lanes: cover w=0, w=5+off=28 (overflow past 31), w=37 (masks to 5) + off=35 (masks to 3),
+    // and signed extremes i32::MIN / i32::MAX / u32::MAX.
+    let cases: [(u32, u32, u32, u32); 4] = [
+        (0x89AB_CDEF, 0x7FFF_FFFF, 0, 7),
+        (0xF123_4567, 0x8000_0000, 5, 28),
+        (0x00F0_8001, 0xFFFF_FFFF, 37, 35),
+        (0x8000_0000, 0x0000_0005, 16, 12),
+    ];
+    let input: Vec<u32> = cases
+        .iter()
+        .flat_map(|&(a, b, c, off)| [a, b, c, off])
+        .collect();
+    let mut want = Vec::with_capacity(32);
+    for &(a, b, c, off) in &cases {
+        let med_i = |x: i32, y: i32, z: i32| -> u32 {
+            let mut arr = [x, y, z];
+            arr.sort();
+            arr[1] as u32
+        };
+        let med_u = |x: u32, y: u32, z: u32| -> u32 {
+            let mut arr = [x, y, z];
+            arr.sort();
+            arr[1]
+        };
+        want.extend([
+            ref_bfe(a, off, c, false),
+            ref_bfe(a, off, c, true),
+            (a as i32).min(b as i32) as u32,
+            (a as i32).max(b as i32) as u32,
+            a.min(b),
+            a.max(b),
+            med_i(a as i32, b as i32, c as i32),
+            med_u(a, b, c),
+        ]);
+    }
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::View { srv: true, data: vec![0, 0] }),
+                    ],
+                    views: &[
+                        View::Buffer {
+                            data: &input,
+                            stride: super::host::Stride::Raw,
+                        },
+                        View::RawUav(32),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+        assert_eq!(&words[0][..32], &want[..], "{label}");
+    }
+}

@@ -1361,3 +1361,89 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn native_int_bfe_and_minmax_emit_dxil_intrinsics() {
+    use super::super::validator;
+
+    let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | vdst,
+            (s2 << 18) | (s1 << 9) | s0,
+        ]
+    };
+    let vop2 = |op: u32, vdst: u32, s0: u32, vs1: u32| -> u32 {
+        (op << 25) | (vdst << 17) | (vs1 << 9) | s0
+    };
+    let sop2 = |op: u32, sdst: u32, s0: u32, s1: u32| -> u32 {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (s1 << 8) | s0
+    };
+
+    let mut words = Vec::new();
+    // v_bfe_u32 v1, v0, s0, s1 -> Ubfe(52)
+    words.extend(vop3(0x148, 1, 256, 0, 1));
+    // v_bfe_i32 v2, v0, s0, s1 -> Ibfe(51)
+    words.extend(vop3(0x149, 2, 256, 0, 1));
+    // s_bfe_u32 s2, s0, literal(width=8, off=4) -> Ubfe(52)
+    words.push(sop2(0x27, 2, 0, 0xFF));
+    words.push((8 << 16) | 4);
+    // s_bfe_i32 s3, s0, literal(width=32, off=4) -> width >= 32 stays software bfe
+    words.push(sop2(0x28, 3, 0, 0xFF));
+    words.push((32 << 16) | 4);
+    // v_min_i32 / v_max_i32 / v_min_u32 / v_max_u32
+    words.push(vop2(0x11, 3, 256, 1));
+    words.push(vop2(0x12, 4, 256, 2));
+    words.push(vop2(0x13, 5, 256, 3));
+    words.push(vop2(0x14, 6, 256, 4));
+    // v_med3_i32 v7, v3, v4, v5 -> 4 binary.i32 ops
+    words.extend(vop3(0x158, 7, 259, 260, 261));
+    // v_med3_u32 v8, v5, v6, v7 -> 4 binary.i32 ops
+    words.extend(vop3(0x159, 8, 261, 262, 263));
+    // Keep all values live via LDS write of XOR chain
+    words.push(vop2(0x1D, 1, 257, 2)); // v_xor_b32 v1, v1, v2
+    words.push(vop2(0x1D, 1, 257, 7)); // v_xor_b32 v1, v1, v7
+    words.push(vop2(0x1D, 1, 257, 8)); // v_xor_b32 v1, v1, v8
+    words.push(vop2(0x1D, 1, 2, 1)); // v_xor_b32 v1, s2, v1
+    words.push(vop2(0x1D, 1, 3, 1)); // v_xor_b32 v1, s3, v1
+    words.extend([0xD834_0000, 0x0000_0100]); // ds_write_b32 v0, v1
+    words.push(S_ENDPGM);
+
+    static STATS: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0));
+    INSPECT_OFFSETS.set(Some(|m| {
+        let ubfe = m
+            .call_args("dx.op.tertiary.i32")
+            .filter(|a| m.int_value(a[0]) == Some(52))
+            .count();
+        let ibfe = m
+            .call_args("dx.op.tertiary.i32")
+            .filter(|a| m.int_value(a[0]) == Some(51))
+            .count();
+        let minmax = m
+            .call_args("dx.op.binary.i32")
+            .filter(|a| matches!(m.int_value(a[0]), Some(37..=40)))
+            .count();
+        *STATS.lock().unwrap() = (ubfe, ibfe, minmax);
+    }));
+
+    let lowered = lower_with(
+        &words,
+        vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        }],
+        vec![],
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+    let (ubfe, ibfe, minmax) = *STATS.lock().unwrap();
+    assert_eq!(ubfe, 2, "expected 2 Ubfe calls (v_bfe_u32 + s_bfe_u32 w=8)");
+    assert_eq!(ibfe, 1, "expected 1 Ibfe call (v_bfe_i32; s_bfe_i32 w=32 uses fallback)");
+    assert_eq!(
+        minmax, 12,
+        "expected 12 binary.i32 min/max calls (4 binary + 4 med3_i32 + 4 med3_u32)"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut lowered.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+}
