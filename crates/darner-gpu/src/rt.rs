@@ -2608,6 +2608,8 @@ struct Described {
     vb: u64,
     stride: u64,
     swap: bool,
+    /// The packed index format with fewer than 3 indices: no triangle, and no buffer read.
+    empty: bool,
 }
 
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
@@ -2616,7 +2618,9 @@ struct Described {
 /// ([`prebuild`]), so that the title is told the sizes of what the host builds. The host's
 /// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12,
 /// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
-/// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
+/// tells its prebuilds: 57 and that count); with fewer than 3 indices it has no triangle, and is
+/// a geometry with none: no index buffer (D3D12 takes an index format only with one), so no
+/// vertices either (they would be triangles). D3D12's prebuild may look at whether an address is
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
@@ -2643,12 +2647,15 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     // What the build reads: the decoded positions of format 16, else the title's vertices.
     let (vertex_host, stride_host) =
         if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
+    let empty = index_format == 53 && indices < 3;
     let (index_host, count_host) = match index_format {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
+        53 if empty => (DXGI_FORMAT_UNKNOWN, 0),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
     };
+    let vertices_host = if empty { 0 } else { vertices };
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -2659,16 +2666,16 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
                 IndexFormat: index_host,
                 VertexFormat: vertex_host,
                 IndexCount: count_host,
-                VertexCount: vertices,
-                IndexBuffer: present(index_format != 0),
+                VertexCount: vertices_host,
+                IndexBuffer: present(index_host != DXGI_FORMAT_UNKNOWN),
                 VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: present(vertices > 0),
+                    StartAddress: present(vertices_host > 0),
                     StrideInBytes: stride_host,
                 },
             },
         },
     };
-    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap, empty })
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2778,7 +2785,7 @@ fn geometry(
     ),
     Refusal,
 > {
-    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
+    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap, empty } =
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
@@ -2801,7 +2808,7 @@ fn geometry(
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
-    let vertex_gpu = if vertices > 0 {
+    let vertex_gpu = if vertices > 0 && !empty {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let gpu = if quantised {
             let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
@@ -2831,6 +2838,8 @@ fn geometry(
     };
     let (index_gpu, decode) = match index_format {
         0 => (0, None),
+        // (the packed format with no triangle: its geometry has none, [`describe`])
+        _ if empty => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
             let gpu = copy_of(ib, u64::from(indices) * size)?;
@@ -5045,5 +5054,67 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A geometry description (56 bytes, [`describe`]) as the title writes one: triangles, no
+    /// flags, no transform, vertex format 6 (R32G32B32_FLOAT) at a stride of 12.
+    fn description(index_format: u32, indices: u32, vertices: u32, ib: u64, vb: u64) -> [u64; 7] {
+        let formats = u64::from(index_format) | 6 << 32;
+        [
+            0,
+            0,
+            formats,
+            u64::from(indices) | u64::from(vertices) << 32,
+            ib,
+            vb,
+            12,
+        ]
+    }
+
+    /// The packed index format 53 with fewer than 3 indices has no triangle: the host's
+    /// geometry has none, with no index buffer and no vertices, in the prebuild's description
+    /// and the build's, and the build reads neither buffer. Here neither has a host copy and
+    /// the packed one is not readable, which must not refuse the bottom level.
+    #[test]
+    fn packed_indices_short_of_a_triangle_are_an_empty_geometry() {
+        let positions = [0f32; 9];
+        for indices in 0..3 {
+            let d = description(53, indices, 3, 0, positions.as_ptr() as u64);
+            let at = d.as_ptr() as u64;
+            let prebuild = describe(at, 0x1000).expect("described");
+            let mut copies = Vec::new();
+            let (built, decode, quantised, _, _) = geometry(at, &mut copies).expect("not refused");
+            assert!(
+                decode.is_none() && quantised.is_none(),
+                "{indices} indices: a decode"
+            );
+            assert!(copies.is_empty(), "{indices} indices: a buffer read");
+            for desc in [prebuild.desc, built] {
+                // SAFETY: triangle descriptions (`describe` makes only those).
+                let t = unsafe { desc.Anonymous.Triangles };
+                assert_eq!(t.IndexFormat, DXGI_FORMAT_UNKNOWN, "{indices} indices");
+                assert_eq!((t.IndexCount, t.IndexBuffer), (0, 0), "{indices} indices");
+                assert_eq!(t.VertexCount, 0, "{indices} indices");
+                assert_eq!(t.VertexBuffer.StartAddress, 0, "{indices} indices");
+                assert_eq!(triangles_of(&desc), 0);
+            }
+        }
+        // Three are a triangle: decoded from the packed buffer, which the build reads.
+        let d = description(53, 3, 0, 0, 0);
+        let at = d.as_ptr() as u64;
+        let prebuild = describe(at, 0x1000).expect("described");
+        // SAFETY: triangle descriptions (`describe` makes only those).
+        let t = unsafe { prebuild.desc.Anonymous.Triangles };
+        assert_eq!(t.IndexFormat, DXGI_FORMAT_R16_UINT);
+        assert_eq!((t.IndexCount, t.IndexBuffer), (3, 0x1000));
+        assert_eq!(
+            geometry(at, &mut Vec::new()).err(),
+            Some(Refusal::Unreadable)
+        );
     }
 }
