@@ -794,6 +794,42 @@ pub(crate) fn settle() {
     }
 }
 
+/// How many times [`settle_mapped`] tries [`mapped`] before it gives up for
+/// this wait.
+const MAP_TRIES: u32 = 3;
+/// Waits of [`wait_asked`] that left what was asked unsettled, the mapping
+/// having failed.
+static LATER_UNMAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `settled` goes up to `asked` only once `map` (our [`mapped`]) has come
+/// back Ok, tried at most [`MAP_TRIES`] times; otherwise it is left as it
+/// was and the last error is returned.
+///
+/// Settling on a failed mapping (as the first version did, with a warning)
+/// let every later send and descriptor write pass as though the memory were
+/// mapped, and nothing tried again for that value (review of #57). Left
+/// unsettled, the next [`before_send`] or [`settle`] waits again: the fence
+/// is passed by then, so that is another try of the mapping and nothing
+/// more. Neither waits forever nor fails the device: a mapping that keeps
+/// failing (the device lost, no memory for our copy queue) costs a few
+/// quick failed tries per send, and the send goes on as it would have
+/// without `DARNER_RESIDENT_LATER`, which is off by default.
+fn settle_mapped(
+    settled: &std::sync::atomic::AtomicU64,
+    asked: u64,
+    mut map: impl FnMut() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    let mut last = Ok(());
+    for _ in 0..MAP_TRIES {
+        last = map();
+        if last.is_ok() {
+            settled.fetch_max(asked, Ordering::Release);
+            break;
+        }
+    }
+    last
+}
+
 #[cold]
 fn wait_asked(asked: u64) {
     // (The event's handle as a number: a handle is not Send.)
@@ -822,12 +858,16 @@ fn wait_asked(asked: u64) {
             }
         }
     }
-    if let Ok(device) = asker.cast::<ID3D12Device>()
-        && let Err(e) = mapped(&device)
-    {
-        tracing::warn!(error = %e, "new memory not waited for until it is mapped");
+    let device = asker.cast::<ID3D12Device>();
+    if let Err(e) = settle_mapped(&SETTLED, asked, || device.clone().and_then(|d| mapped(&d))) {
+        let n = LATER_UNMAPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                error = %e,
+                "new memory asked to be resident (DARNER_RESIDENT_LATER=1) not known to be mapped after {MAP_TRIES} tries ({n} times since the start): left unsettled, the next send or descriptor write waits and tries again"
+            );
+        }
     }
-    SETTLED.fetch_max(asked, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     let n = LATER_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
     LATER_STATS[3].fetch_add(us, Ordering::Relaxed);
@@ -2495,6 +2535,34 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asked_memory_settles_only_once_it_is_mapped() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let failed = || Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        // A mapping that keeps failing: tried a bounded number of times, the
+        // value stays unsettled and the error comes back.
+        let settled = AtomicU64::new(4);
+        let mut tries = 0;
+        let back = super::settle_mapped(&settled, 7, || {
+            tries += 1;
+            failed()
+        });
+        assert!(back.is_err());
+        assert_eq!((tries, settled.load(Ordering::Relaxed)), (super::MAP_TRIES, 4));
+        // The next wait tries again; a mapping that comes through settles it.
+        let mut tries = 0;
+        let back = super::settle_mapped(&settled, 7, || {
+            tries += 1;
+            if tries == 1 { failed() } else { Ok(()) }
+        });
+        assert!(back.is_ok());
+        assert_eq!((tries, settled.load(Ordering::Relaxed)), (2, 7));
+        // Never backwards: a wait for an older value that another thread
+        // already passed leaves the newer one.
+        assert!(super::settle_mapped(&settled, 5, || Ok(())).is_ok());
+        assert_eq!(settled.load(Ordering::Relaxed), 7);
+    }
+
     #[test]
     fn the_removal_report_names_waits_for_the_card_apart_from_preparing() {
         assert_eq!(super::landing_waits_text(&[], 5_000, 7), "");
