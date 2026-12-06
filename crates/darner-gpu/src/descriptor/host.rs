@@ -206,6 +206,21 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Picks the host view heap size: [`PORTABLE_VIEWS`] (1,000,000) by default on all hosts —
+/// including Tier 3 AMD GPUs that allow [`UNCAPPED_VIEWS`] (`1 << 21`) — because the precompiled
+/// replacement shaders in `shaders/replace/` hardcode the 1M heap layout (`view_title_limit` =
+/// `606_782`, `HEAP_VIEW_SLOT` = `606_783`, `view_heap_limit` = `999_999`). With `UNCAPPED_VIEWS`,
+/// single/staged views sit at `1_703_935..2_097_150` and get clamped to `999_999`, and placed CBVs
+/// read slot `606_783` instead of `1_703_935`. `DARNER_UNCAPPED_VIEWS=1` opts back in for A/B
+/// testing.
+fn select_view_heap_size(want_uncapped: bool, fits_uncapped: impl FnOnce() -> bool) -> u32 {
+    if want_uncapped && fits_uncapped() {
+        UNCAPPED_VIEWS
+    } else {
+        PORTABLE_VIEWS
+    }
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -236,11 +251,8 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        let want_uncapped = std::env::var("DARNER_UNCAPPED_VIEWS").as_deref() == Ok("1");
+        let views = select_view_heap_size(want_uncapped, || fits(UNCAPPED_VIEWS));
         tracing::info!(
             views,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
@@ -3633,4 +3645,29 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, select_view_heap_size, title_end};
+
+    #[test]
+    fn portable_views_matches_replacement_shader_layout() {
+        assert_eq!(PORTABLE_VIEWS - 1, 999_999);
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
+        assert_eq!(title_end(PORTABLE_VIEWS) + 1, 606_783);
+    }
+
+    #[test]
+    fn select_view_heap_size_defaults_to_portable() {
+        let mut probed = false;
+        let views = select_view_heap_size(false, || {
+            probed = true;
+            true
+        });
+        assert_eq!(views, PORTABLE_VIEWS);
+        assert!(!probed, "default path must not allocate an uncapped probe heap");
+        assert_eq!(select_view_heap_size(true, || true), UNCAPPED_VIEWS);
+        assert_eq!(select_view_heap_size(true, || false), PORTABLE_VIEWS);
+    }
 }
