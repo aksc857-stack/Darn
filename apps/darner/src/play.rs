@@ -2335,6 +2335,9 @@ pub(crate) struct Ready {
     /// That mark's path even when it is there (`None` with the warm-up restart):
     /// a cache without made pipelines is preloaded too ([`preload_needed`]).
     pub(crate) preload_mark: Option<PathBuf>,
+    /// Not a restart, nor `DARNER_FIRST_START_PRELOAD=0`: decided before `prepare` put
+    /// `DARNER_MENU_PLAY` (for F1's restart) into this process's own environment.
+    first_start: bool,
     log: PathBuf,
 }
 
@@ -2354,19 +2357,25 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
     }
+    preload_needed_in(ready, darner_core::Config::load().ok().map(|cfg| cfg.cache_dir.join("pipelines")))
+}
+
+/// [`preload_needed`] past this exe's first start, with the cache's `pipelines` folder given
+/// (`None`: no config).
+fn preload_needed_in(ready: &Ready, pipelines: Option<PathBuf>) -> Option<PathBuf> {
     // A start whose shaders are not fully preloaded opens the preload window (user, 2026-12-02);
-    // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart.
-    if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched() {
+    // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart:
+    // `ready.first_start`, since `relaunched()` is true here on every start once `prepare` ran.
+    if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || !ready.first_start {
         return None;
     }
-    let cfg = darner_core::Config::load().ok()?;
+    let pipelines = pipelines?;
     // `DARNER_LIBRARY_KEEP_OLD=1`: the game loads a library whoever made it.
     let ours = if std::env::var_os("DARNER_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1") {
         None
     } else {
         darner_hle::modules::d3d12x::shader_translator_id()
     };
-    let pipelines = cfg.cache_dir.join("pipelines");
     let library = crate::warm::library_folder(&pipelines, std::env::var_os("DARNER_LIBRARY_DIR"));
     let empty = needs_pipelines(&pipelines, &library, ours.as_deref());
     if empty && ready.preload_mark.is_some() {
@@ -2629,7 +2638,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, warmup_mark, preload_mark, log })
+    Ok(Ready { exe, series_s, warmup_mark, preload_mark, first_start, log })
 }
 
 /// `DARNER_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -3305,6 +3314,44 @@ mod tests {
         assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
         std::fs::write(scoped.join("host-pipelines.next"), [1u8; 8]).unwrap();
         assert!(!needs_pipelines(&pipelines, &shared, Some("ours 1")));
+    }
+
+    /// `prepare` puts `DARNER_MENU_PLAY` into its own process's environment for F1's restart, so
+    /// the check after it must not read that as a restart: the library check was never reached.
+    #[test]
+    fn the_preload_check_runs_after_prepare_set_the_restart_switch() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipelines = temp.path().join("pipelines");
+        std::fs::create_dir(&pipelines).unwrap();
+        std::fs::write(pipelines.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        let mark = temp.path().join("mark");
+        let ready = |first_start| Ready {
+            exe: PathBuf::new(),
+            series_s: false,
+            warmup_mark: None,
+            preload_mark: Some(mark.clone()),
+            first_start,
+            log: PathBuf::new(),
+        };
+        // A later start, after a preload made this build's library.
+        let made = temp.path().join("made");
+        let card = made.join("adapters/gpu0");
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::copy(pipelines.join("known-pipelines.bin"), made.join("known-pipelines.bin")).unwrap();
+        std::fs::write(card.join("host-pipelines.bin"), [1u8; 8]).unwrap();
+        let ours = darner_hle::modules::d3d12x::shader_translator_id().unwrap_or_default();
+        std::fs::write(card.join("host-pipelines.translator"), ours).unwrap();
+        // SAFETY: no test in this binary reads `DARNER_MENU_PLAY` (only `prepare`, `one_at_a_time`
+        // and `console_is_ours` do, none of them called from a test).
+        unsafe { std::env::set_var("DARNER_MENU_PLAY", "darner.exe") };
+        let first = preload_needed_in(&ready(true), Some(pipelines.clone()));
+        let restart = preload_needed_in(&ready(false), Some(pipelines));
+        let later = preload_needed_in(&ready(true), Some(made));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("DARNER_MENU_PLAY") };
+        assert_eq!(first, Some(mark));
+        assert_eq!(restart, None);
+        assert_eq!(later, None);
     }
 
     #[test]
