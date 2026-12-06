@@ -8546,11 +8546,16 @@ impl<'a> Lower<'a> {
     }
 
     /// Read a byte or halfword through aligned dword loads.
+    ///
+    /// When `even` is true for a 16-bit load, `byte` is guaranteed to be even
+    /// (at byte 0 or 2 of its dword), so it cannot straddle into the next dword
+    /// and the second dword load is omitted.
     fn load_subword(
         &mut self,
         byte: V,
         bits: u32,
         signed: bool,
+        even: bool,
         dword: impl Fn(&mut Self, V) -> V,
     ) -> V {
         let c = self.cur;
@@ -8560,7 +8565,7 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.bin(c, Bin::Shl, within, three);
         let low = dword(self, aligned);
         let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-        if bits == 16 {
+        if bits == 16 && !even {
             // Address the dword containing the last byte. This also stays in
             // bounds for a halfword wholly inside the final dword of a CBV.
             let one = self.s.m.i32(1);
@@ -14069,7 +14074,8 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                let even = bits == 16 && self.s.m.is_aligned_pow2(byte, 2);
+                let x = self.load_subword(byte, bits, signed, even, |l, at| l.cbuffer_dword(h, at));
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -14131,6 +14137,9 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            // `buffer_byte` adds a 4-byte-aligned prefix remainder (0, 4, 8, or 12)
+            // or substitutes `VIEW_START_OUTSIDE` (`!15`), so parity is preserved.
+            let even = bits == 16 && self.s.m.is_aligned_pow2(byte, 2);
             let byte = self.buffer_byte(h, src, byte, bits / 8);
             if !store {
                 let mask = self.s.m.i8(1);
@@ -14147,7 +14156,7 @@ impl<'a> Lower<'a> {
                     let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let x = self.load_subword(byte, bits, signed, dword);
+                let x = self.load_subword(byte, bits, signed, even, dword);
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };

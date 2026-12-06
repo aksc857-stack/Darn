@@ -1361,3 +1361,136 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn aligned_halfword_load_elides_second_dword() {
+    use super::super::bitcode::{Bin, Module};
+    use super::super::validator;
+
+    // Unit-check `Module::is_aligned_pow2` across shifts, masks, sums, selects, and odd values.
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let void = m.void();
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let ext_ty = m.func_ty(i32t, vec![]);
+    let ext = m.function("dx.op.threadId.i32", ext_ty, None, false);
+    let x = m.call(b0, ext, vec![]);
+    let k1 = m.i32(1);
+    let k2 = m.i32(2);
+    let k3 = m.i32(3);
+    let k4 = m.i32(4);
+    let k31 = m.i32(31);
+    let sh1_masked = m.bin(b0, Bin::And, k1, k31);
+    let even_shl = m.bin(b0, Bin::Shl, x, sh1_masked);
+    let even_add = m.bin(b0, Bin::Add, even_shl, k4);
+    let odd_add = m.bin(b0, Bin::Add, even_shl, k3);
+    let even_mul = m.bin(b0, Bin::Mul, x, k2);
+    let mask_even = m.i32(!1u32);
+    let even_and = m.bin(b0, Bin::And, x, mask_even);
+    let cmp = m.cmp(b0, pred::EQ, x, k1);
+    let even_sel = m.select(b0, cmp, even_shl, even_mul);
+    let mixed_sel = m.select(b0, cmp, even_shl, odd_add);
+    assert!(m.is_aligned_pow2(k4, 2));
+    assert!(m.is_aligned_pow2(k4, 4));
+    assert!(!m.is_aligned_pow2(k3, 2));
+    assert!(m.is_aligned_pow2(even_shl, 2));
+    assert!(!m.is_aligned_pow2(even_shl, 4));
+    assert!(m.is_aligned_pow2(even_add, 2));
+    assert!(!m.is_aligned_pow2(odd_add, 2));
+    assert!(m.is_aligned_pow2(even_mul, 2));
+    assert!(m.is_aligned_pow2(even_and, 2));
+    assert!(m.is_aligned_pow2(even_sel, 2));
+    assert!(!m.is_aligned_pow2(mixed_sel, 2));
+    assert!(!m.is_aligned_pow2(x, 2));
+
+    // Lower `buffer_load_ushort` and `buffer_load_sshort` from a table raw SRV:
+    // - Even dynamic offset (`v1 = v0 << 1`): 1 rawBufferLoad (second dword elided).
+    // - Unaligned dynamic offset (`v1 = v0`): 2 rawBufferLoads (straddle preserved).
+    let lower_buf_short = |op: u32, shift_even: bool| -> (Lowered, usize) {
+        let mut words = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0 (high half of table address)
+            0xF408_0200,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0 (SRV)
+            0xF408_0300,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[0:1], 32 (UAV)
+            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+        ];
+        if shift_even {
+            words.push(0x3402_0081); // v_lshlrev_b32 v1, 1, v0
+        } else {
+            words.push(0x7E02_0300); // v_mov_b32 v1, v0
+        }
+        // buffer_load_{ushort|sshort} v2, v1, s[8:11], 0 offen
+        words.push(0xE000_1000 | (op << 18));
+        words.push(0x8002_0201);
+        words.push(0xBF8C_0F70); // s_waitcnt vmcnt(0)
+        // buffer_store_dword v2, v0, s[12:15], 0 idxen
+        words.push(0xE070_2000);
+        words.push(0x8003_0200);
+        words.push(S_ENDPGM);
+        let load_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_slot = std::sync::Arc::clone(&load_count);
+        static LAST_LOADS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        INSPECT_OFFSETS.set(Some(|m| {
+            let n = m
+                .call_args("dx.op.rawBufferLoad.f32")
+                .count();
+            LAST_LOADS.store(n, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let lowered = lower_with(
+            &words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 1,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+        let n = LAST_LOADS.load(std::sync::atomic::Ordering::SeqCst);
+        count_slot.store(n, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        (lowered, load_count.load(std::sync::atomic::Ordering::SeqCst))
+    };
+
+    for op in [0x00au32, 0x00bu32] {
+        // 0x00a = buffer_load_ushort, 0x00b = buffer_load_sshort
+        let (even_l, even_loads) = lower_buf_short(op, true);
+        let (odd_l, odd_loads) = lower_buf_short(op, false);
+        assert_eq!(
+            even_loads + 1,
+            odd_loads,
+            "op {op:#x}: proven-even offset must elide the second rawBufferLoad ({even_loads} vs {odd_loads})"
+        );
+        assert!(
+            even_l.selects < odd_l.selects,
+            "op {op:#x}: proven-even offset must eliminate the straddle select ({} vs {})",
+            even_l.selects,
+            odd_l.selects
+        );
+    }
+}

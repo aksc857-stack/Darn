@@ -4259,3 +4259,91 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn aligned_and_unaligned_halfword_loads_match_hardware() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let run_case = |op: u32, shift_even: bool| -> Option<Vec<u32>> {
+        let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+        body.extend(s_load_dwordx4_off(12, 4, 32));
+        if shift_even {
+            body.push(0x3402_0081); // v_lshlrev_b32 v1, 1, v0
+        } else {
+            body.push(vop1(1, 1, 256)); // v_mov_b32 v1, v0
+        }
+        // buffer_load_{ushort|sshort} v2, v1, s[8:11], 0 offen
+        body.push(0xE000_1000 | (op << 18));
+        body.push(0x8002_0201);
+        // buffer_store_dword v2, v0, s[12:15], 0 idxen
+        body.extend(mubuf_idxen(0x1c, 2, 0, 12));
+        let mut used = vec![
+            table_buffer(ResourceType::Srv, 0),
+            table_buffer(ResourceType::Uav, 1),
+        ];
+        used[0].stride = 0;
+        used[1].stride = 4;
+        let shader = build_table_typed_cs(&body, used).expect("lower");
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        // 2 dwords = 8 bytes -> even offsets 0, 2, 4, 6 (incl. final halfword)
+        // and unaligned offsets 0, 1, 2, 3 (incl. cross-dword straddle at byte 3).
+        let input = vec![0x8001_007Fu32, 0xFFFE_1234u32];
+        let mut got_hw: Option<Vec<u32>> = None;
+        for (label, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+            let ud = vec![0; shader.user_data_dwords().max(1) as usize];
+            let words = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (1, Root::View { srv: true, data: vec![0, 4] }),
+                        ],
+                        views: &[
+                            View::Buffer {
+                                data: &input,
+                                stride: super::host::Stride::Raw,
+                            },
+                            View::RawUav(8),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+            if let Some(prev) = &got_hw {
+                assert_eq!(&words[0][..4], &prev[..4], "{label} mismatch");
+            }
+            got_hw = Some(words[0].clone());
+        }
+        got_hw
+    };
+
+    let bytes: [u8; 8] = [0x7F, 0x00, 0x01, 0x80, 0x34, 0x12, 0xFE, 0xFF];
+    for (op, signed) in [(0x00au32, false), (0x00bu32, true)] {
+        for shift_even in [true, false] {
+            if let Some(got) = run_case(op, shift_even) {
+                for lane in 0..4usize {
+                    let off = if shift_even { lane * 2 } else { lane };
+                    let u = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    let want = if signed {
+                        (u as i16) as i32 as u32
+                    } else {
+                        u as u32
+                    };
+                    assert_eq!(
+                        got[lane], want,
+                        "op={op:#x} signed={signed} shift_even={shift_even} lane={lane} off={off}"
+                    );
+                }
+            }
+        }
+    }
+}
