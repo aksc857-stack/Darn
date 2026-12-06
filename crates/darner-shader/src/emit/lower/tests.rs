@@ -1361,3 +1361,81 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn f16_rtz_rewrite_elides_round_trip_on_bounded_inputs_only() {
+    use super::super::cost::{self, Rewrite};
+    use super::super::validator;
+
+    let vop3_clamp = |op: u32, vdst: u32, s0: u32| -> [u32; 2] {
+        [0xD400_8000 | (op << 16) | vdst, s0]
+    };
+    let vop1 = |op: u32, vdst: u32, s0: u32| -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | s0
+    };
+    let vop2 = |op: u32, vdst: u32, s0: u32, vs1: u32| -> u32 {
+        (op << 25) | (vdst << 17) | (vs1 << 9) | s0
+    };
+
+    let count_f16_to_f32 = |words: &[u32], rewrites: u32| -> usize {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        INSPECT_OFFSETS.set(Some(|m| {
+            let n = m.call_args("dx.op.legacyF16ToF32").count();
+            CALLS.store(n, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let lowered = cost::with(rewrites, || {
+            lower_with(
+                words,
+                vec![RootParam {
+                    sgprs: 2,
+                    ..root(RootType::Constants, 0, 0)
+                }],
+                vec![],
+            )
+            .unwrap()
+        });
+        assert!(INSPECT_OFFSETS.get().is_none());
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        CALLS.load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    // Tier 1: saturated inputs (bounded <= 0.0 <= 15.0)
+    let mut tier1 = Vec::new();
+    tier1.extend(vop3_clamp(0x181, 1, 0)); // v_mov_b32_e64 v1, s0 clamp
+    tier1.extend(vop3_clamp(0x181, 2, 1)); // v_mov_b32_e64 v2, s1 clamp
+    tier1.push(vop2(0x2F, 3, 257, 2)); // v_cvt_pkrtz_f16_f32 v3, v1, v2
+    tier1.extend([0xD834_0000, 0x0000_0300, S_ENDPGM]);
+    assert_eq!(count_f16_to_f32(&tier1, 0), 2, "off: exact round-trip runs twice");
+    assert_eq!(
+        count_f16_to_f32(&tier1, Rewrite::F16Rtz as u32),
+        0,
+        "Tier 1 bounded <= 15.0 elides both legacyF16ToF32 round trips"
+    );
+
+    // Tier 2: finite integer-to-float inputs (bounded = 32.0 > 15.0, clamped to +-65504)
+    let mut tier2 = Vec::new();
+    tier2.push(vop1(0x06, 1, 0)); // v_cvt_f32_u32 v1, s0
+    tier2.push(vop1(0x06, 2, 1)); // v_cvt_f32_u32 v2, s1
+    tier2.push(vop2(0x2F, 3, 257, 2)); // v_cvt_pkrtz_f16_f32 v3, v1, v2
+    tier2.extend([0xD834_0000, 0x0000_0300, S_ENDPGM]);
+    assert_eq!(count_f16_to_f32(&tier2, 0), 2);
+    assert_eq!(
+        count_f16_to_f32(&tier2, Rewrite::F16Rtz as u32),
+        0,
+        "Tier 2 finite bounded > 15.0 elides both legacyF16ToF32 round trips"
+    );
+
+    // Tier 3: unbounded dynamic inputs (may be +-Inf or NaN) stay on exact round-trip
+    let mut tier3 = Vec::new();
+    tier3.push(vop1(0x01, 2, 1)); // v_mov_b32 v2, s1
+    tier3.push(vop2(0x2F, 3, 0, 2)); // v_cvt_pkrtz_f16_f32 v3, s0, v2
+    tier3.extend([0xD834_0000, 0x0000_0300, S_ENDPGM]);
+    assert_eq!(
+        count_f16_to_f32(&tier3, Rewrite::F16Rtz as u32),
+        2,
+        "Tier 3 unbounded dynamic inputs must keep exact legacyF16ToF32 fallback"
+    );
+}

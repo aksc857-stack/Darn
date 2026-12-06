@@ -4259,3 +4259,116 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn f16_rtz_pretruncate_and_fallback_match_rdna2_hardware() {
+    use super::cost::{self, Rewrite};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let vop2 = |op: u32, vdst: u32, s0: u32, vs1: u32| -> u32 {
+        (op << 25) | (vdst << 17) | (vs1 << 9) | s0
+    };
+
+    // Per lane input: [tier1_a, tier1_b, tier2_u32, tier3_f32] (4 dwords).
+    // Output per lane: [pkrtz(sat(a), sat(b)), pkrtz(u2f(u), u2f(u)), pkrtz(tier3, -tier3), 0] (4 dwords).
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+    body.extend(s_load_dwordx4_off(12, 4, 32));
+    body.push(0x3402_0084); // v_lshlrev_b32 v1, 4, v0
+    body.extend([0xE038_1000, 0x8002_0201]); // buffer_load_dwordx4 v[2:5], v1, s[8:11], 0 offen
+    // Tier 1: clamp v2, v3 to [0, 1] -> bounded <= 0.0
+    body.extend(vop3_mod(0x181, 6, 258, 0, 0, 0, 0, 0, true));
+    body.extend(vop3_mod(0x181, 7, 259, 0, 0, 0, 0, 0, true));
+    body.push(vop2(0x2F, 8, 262, 7)); // v_cvt_pkrtz_f16_f32 v8, v6, v7
+    // Tier 2: u32 -> f32 -> bounded = 32.0 > 15.0 (tests +-65504 clamp)
+    body.push(vop1(0x06, 12, 260)); // v_cvt_f32_u32 v12, v4
+    body.push(vop2(0x2F, 9, 268, 12)); // v_cvt_pkrtz_f16_f32 v9, v12, v12
+    // Tier 3: unbounded dynamic f32 v5 (and negated v5 via sign flip)
+    body.extend(vop3_mod(0x12F, 10, 261, 261, 0, 0, 0b10, 0, false)); // v_cvt_pkrtz_f16_f32 v10, v5, -v5
+    body.push(vop1(1, 11, 0x80)); // v_mov_b32 v11, 0
+    body.extend([0xE078_1000, 0x8003_0801]); // buffer_store_dwordx4 v[8:11], v1, s[12:15], 0 offen
+
+    let mut used = vec![
+        table_buffer(ResourceType::Srv, 0),
+        table_buffer(ResourceType::Uav, 1),
+    ];
+    used[0].stride = 0;
+    used[1].stride = 0;
+    let shader = cost::with(Rewrite::F16Rtz as u32, || {
+        build_table_typed_cs(&body, used).expect("lower")
+    });
+    if let Ok(mut v) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+
+    // 4 lanes covering RTZ tie/near-1.0, finite overflow, +-Inf, signed zero, and NaN.
+    let input: Vec<u32> = vec![
+        // lane 0: tier1 (0.99999994 -> 0x3BFF, 0x3F35_1000 (0.707275390625) -> 0x39A8), tier2 70000 -> 0x7BFF, tier3 65520.0 -> 0x7BFF / 0xFBFF
+        0.99999994f32.to_bits(),
+        0x3F35_1000,
+        70_000,
+        65_520.0f32.to_bits(),
+        // lane 1: tier1 (0.0 -> 0x0000, 1.0 -> 0x3C00), tier2 65504 -> 0x7BFF, tier3 +Inf -> 0x7C00 / 0xFC00
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        65_504,
+        f32::INFINITY.to_bits(),
+        // lane 2: tier1 (0.5 -> 0x3800, 0.25 -> 0x3400), tier2 1025 -> 0x6401, tier3 +0.0 -> 0x0000 / 0x8000
+        0.5f32.to_bits(),
+        0.25f32.to_bits(),
+        1025,
+        0.0f32.to_bits(),
+        // lane 3: tier1 (0.1 -> 0x2E66, 0.9 -> 0x3B33), tier2 0 -> 0x0000, tier3 qNaN -> NaN / NaN
+        0.1f32.to_bits(),
+        0.9f32.to_bits(),
+        0,
+        0x7FC0_1234,
+    ];
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::View { srv: true, data: vec![0, 0] }),
+                    ],
+                    views: &[
+                        View::Buffer {
+                            data: &input,
+                            stride: super::host::Stride::Raw,
+                        },
+                        View::RawUav(16),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+        let out = &words[0];
+        // Lane 0
+        assert_eq!(out[0], 0x39A8_3BFF, "{label} lane0 tier1 RTZ");
+        assert_eq!(out[1], 0x7BFF_7BFF, "{label} lane0 tier2 clamp 70000");
+        assert_eq!(out[2], 0xFBFF_7BFF, "{label} lane0 tier3 65520/-65520");
+        // Lane 1
+        assert_eq!(out[4], 0x3C00_0000, "{label} lane1 tier1 0/1");
+        assert_eq!(out[5], 0x7BFF_7BFF, "{label} lane1 tier2 65504");
+        assert_eq!(out[6], 0xFC00_7C00, "{label} lane1 tier3 +Inf/-Inf");
+        // Lane 2
+        assert_eq!(out[8], 0x3400_3800, "{label} lane2 tier1 0.5/0.25");
+        assert_eq!(out[9], 0x6401_6401, "{label} lane2 tier2 1025");
+        assert_eq!(out[10], 0x8000_0000, "{label} lane2 tier3 +0.0/-0.0");
+        // Lane 3
+        assert_eq!(out[12], 0x3B33_2E66, "{label} lane3 tier1 0.1/0.9 RTZ");
+        assert_eq!(out[13], 0x0000_0000, "{label} lane3 tier2 0");
+        let lo_nan = out[14] & 0x7FFF;
+        let hi_nan = (out[14] >> 16) & 0x7FFF;
+        assert!(lo_nan > 0x7C00 && hi_nan > 0x7C00, "{label} lane3 tier3 NaN: {:#x}", out[14]);
+    }
+}

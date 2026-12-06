@@ -11,6 +11,7 @@
 //! | `DARNER_MED3_CLAMP` | the median of a value and two constants is a clamp |
 //! | `DARNER_LEGACY_MUL_FORMS` (off unless `1`) | a legacy product (`0 × anything = +0`) of a value with itself is a plain product; of a value and a finite constant of size over 1, a plain product plus +0 |
 //! | `DARNER_LEGACY_MIN` (off unless `1`) | only reached on AMD RDNA hosts (`host_rdna() & LEGACY`, or `DARNER_HOST_RDNA=1`): the legacy multiply tests `min(|a|, |b|) == 0` for every factor pair, the form Mesa folds into one `v_mul_dx9_zero_f32`, and the zero is +0. Off: the form of `trustno1/main`, where one factor known finite is tested alone, and the product of a zero and a finite value may be -0 |
+//! | `DARNER_F16_RTZ` (off unless `1`) | `f16_toward_zero` (`v_cvt_pkrtz_f16_f32` and explicit RTZ mode) pre-truncates the low 13 f32 mantissa bits (`& 0xFFFF_E000`) on statically bounded finite values (clamping to `[-65504, 65504]` when `bound > 15`) and emits a single `legacyF32ToF16`, skipping the `legacyF16ToF32` round trip; unbounded values keep the exact round-trip path. Exact for all normal half values (`[2^-14, 65504]`) and `±0.0`; opt-in because half subnormals (`0 < |f| < 2^-14`) on nearest-even hosts can differ by 1 ULP |
 //!
 //! Rewrites that would leave out denormal flushes of values that cannot be
 //! denormals are not here: the float lowering does not flush denormals
@@ -41,22 +42,30 @@ pub(crate) enum Rewrite {
     /// part of the fingerprint like every switch here. From lobomfz/VIctory-xmem PR #257
     /// (Jojonobody2).
     LegacyMin = 8,
+    /// Bounded pre-truncation (`& 0xFFFF_E000` -> `legacyF32ToF16`) for
+    /// `f16_toward_zero` (`DARNER_F16_RTZ=1`), eliminating the `legacyF16ToF32`
+    /// round-trip stall on proven-finite inputs while preserving exact RTZ on
+    /// all normal half values (`[2^-14, 65504]`) and `±0.0`. Unbounded inputs
+    /// and `f16_nearest` always stay on `f16_toward_zero_exact`.
+    F16Rtz = 16,
 }
 
 /// Every rewrite.
 #[cfg(test)]
-pub(crate) const ALL: u32 = 15;
+pub(crate) const ALL: u32 = 31;
 
 /// The switches, by rewrite.
-const SWITCHES: [(Rewrite, &str); 4] = [
+const SWITCHES: [(Rewrite, &str); 5] = [
     (Rewrite::MinMaxNonzero, "DARNER_MINMAX_NONZERO"),
     (Rewrite::Med3Clamp, "DARNER_MED3_CLAMP"),
     (Rewrite::LegacyMulForms, "DARNER_LEGACY_MUL_FORMS"),
     (Rewrite::LegacyMin, "DARNER_LEGACY_MIN"),
+    (Rewrite::F16Rtz, "DARNER_F16_RTZ"),
 ];
 
 /// The rewrites off unless their switch is `1` (the others are on unless `0`).
-const OFF_BY_DEFAULT: u32 = Rewrite::LegacyMulForms as u32 | Rewrite::LegacyMin as u32;
+const OFF_BY_DEFAULT: u32 =
+    Rewrite::LegacyMulForms as u32 | Rewrite::LegacyMin as u32 | Rewrite::F16Rtz as u32;
 
 /// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
 fn from_environment() -> u32 {
@@ -170,11 +179,18 @@ mod tests {
         // (the tests run without the switches set)
         assert_eq!(from_environment(), ALL & !OFF_BY_DEFAULT);
         let one = |name: &str| {
-            (name == "DARNER_LEGACY_MUL_FORMS" || name == "DARNER_LEGACY_MIN").then(|| std::ffi::OsString::from("1"))
+            matches!(
+                name,
+                "DARNER_LEGACY_MUL_FORMS" | "DARNER_LEGACY_MIN" | "DARNER_F16_RTZ"
+            )
+            .then(|| std::ffi::OsString::from("1"))
         };
         assert_eq!(from_values(one), ALL);
         let min = |name: &str| (name == "DARNER_LEGACY_MIN").then(|| std::ffi::OsString::from("1"));
-        assert_eq!(from_values(min), ALL & !(Rewrite::LegacyMulForms as u32));
+        assert_eq!(
+            from_values(min),
+            ALL & !(Rewrite::LegacyMulForms as u32 | Rewrite::F16Rtz as u32)
+        );
         let zero = |name: &str| (name == "DARNER_LEGACY_MUL_FORMS").then(|| std::ffi::OsString::from("0"));
         assert_eq!(from_values(zero), ALL & !OFF_BY_DEFAULT);
         with(Rewrite::Med3Clamp as u32, || {

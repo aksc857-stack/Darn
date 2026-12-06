@@ -4592,10 +4592,11 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
+    /// Exact RTZ conversion (`f32 -> f16` low bits): the nearest-even
     /// conversion, one step back toward zero where it rounded away (which
-    /// also turns an overflow to infinity into the largest finite half).
-    fn f16_toward_zero(&mut self, f: V) -> V {
+    /// also turns a finite overflow to infinity into the largest finite half
+    /// while preserving `±Inf` and `NaN`).
+    fn f16_toward_zero_exact(&mut self, f: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let h = self
@@ -4618,6 +4619,42 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, away, stepped, h)
     }
 
+    /// `f` as an f16 in the low bits, rounded toward zero. Under opt-in
+    /// `DARNER_F16_RTZ=1` (`Rewrite::F16Rtz`), statically bounded finite inputs
+    /// pre-truncate their low 13 f32 mantissa bits (`& 0xFFFF_E000`) before
+    /// `legacyF32ToF16` (clamping to `[-65504, 65504]` when `bound > 15`),
+    /// eliminating the `legacyF16ToF32` round-trip while keeping true RTZ on
+    /// every normal half value (`[2^-14, 65504]`) and `±0.0`. Unbounded inputs
+    /// (which may be `±Inf` or `NaN`) fall back to [`Self::f16_toward_zero_exact`].
+    fn f16_toward_zero(&mut self, f: V) -> V {
+        if super::cost::on(super::cost::Rewrite::F16Rtz)
+            && let Some(bound) = self.s.m.bounded(f, 12)
+        {
+            let c = self.cur;
+            let src = if bound <= 15.0 {
+                f
+            } else {
+                let neg_max = self.s.m.f32((-65504.0f32).to_bits());
+                let pos_max = self.s.m.f32(65504.0f32.to_bits());
+                let lo = self.binary(35, f, neg_max);
+                self.binary(36, lo, pos_max)
+            };
+            let rtz_mask = self.s.m.i32(0xFFFF_E000);
+            let bits = self.as_int(src);
+            let trunc_bits = self.s.m.bin(c, Bin::And, bits, rtz_mask);
+            let trunc = self.as_float(trunc_bits);
+            return self.s.op(
+                c,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[trunc],
+            );
+        }
+        self.f16_toward_zero_exact(f)
+    }
+
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
@@ -4629,7 +4666,7 @@ impl<'a> Lower<'a> {
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
-        let lo = self.f16_toward_zero(f);
+        let lo = self.f16_toward_zero_exact(f);
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let hi = self.s.m.bin(c, Bin::Add, lo, one);
         let size = |l: &mut Self, h: V| {
