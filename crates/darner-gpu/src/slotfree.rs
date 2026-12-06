@@ -87,7 +87,8 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
+/// texture's; the title's null views are not counted, [`nulled`]), of
+/// buffer views (the draws' pass over the buffer views picked
 /// by index, `crate::draw`, looks at a freed one again and makes it null).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
@@ -208,15 +209,25 @@ pub(crate) fn send() {
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
-/// `buffer`: it held a buffer view. Counted if the slot waits here; of
+/// `buffer`: it held a buffer view; `nothing`: it held a view of no
+/// resource, one of the title's null views
+/// (`crate::descriptor::stage::of_nothing`), which shows no texture a list
+/// could lose: not counted. Counted if the slot waits here; of
 /// texture and other views, counted by `what` it showed (the texture's
 /// description) for the periodic line, and the first [`SAID`] since the
 /// start or the title's last frame reset ([`frame_reset`]) said with `how`
 /// (who made it null). What it showed, if it was so counted.
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
+pub(crate) fn nulled(
+    handle: u64,
+    buffer: bool,
+    nothing: bool,
+    what: impl FnOnce() -> String,
+    how: impl FnOnce() -> String,
+) -> Option<String> {
     #[cfg(feature = "diagnostics")]
     if PUSH.load(Relaxed) != 0
+        && !nothing
         && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
     {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
@@ -298,4 +309,36 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::*;
+
+    /// Stands in for the title's push: the test gives no slot back.
+    extern "system" fn push(_slot: u64) -> u64 {
+        0
+    }
+
+    /// A slot held back whose host slot is made null: counted when it
+    /// showed a view of a texture, not when it showed one of the title's
+    /// null views.
+    #[test]
+    fn null_views_made_null_are_not_counted() {
+        placed(push as *const () as usize);
+        // A record's address, only a key here.
+        let slot = 0x5107_f8ee_0000_0010;
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+        let counted = || FRAME[NULLED_WAITING].load(Relaxed);
+        let before = counted();
+        let null = || "a view of no resource (a null view of the title's)".to_string();
+        assert_eq!(nulled(slot, false, true, null, String::new), None);
+        assert_eq!(counted(), before);
+        let texture = || "a view of an object".to_string();
+        assert_eq!(nulled(slot, false, false, texture, String::new).as_deref(), Some("a view of an object"));
+        assert_eq!(counted(), before + 1);
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            w.remove(&slot);
+        }
+    }
 }

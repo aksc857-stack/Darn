@@ -1613,7 +1613,10 @@ impl HostHeap {
                         Some(_) => "a view of another kind".to_string(),
                         None => "a view that has ended".to_string(),
                     };
-                    let showed = crate::slotfree::nulled(handle, buffer, what, || {
+                    // One of the title's null views: no texture shown.
+                    let nothing = was != REMADE_AWAY
+                        && view_at(was as u32, (was >> 32) as u32).as_ref().is_some_and(super::stage::of_nothing);
+                    let showed = crate::slotfree::nulled(handle, buffer, nothing, what, || {
                         let kept =
                             self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
                         let from = match view_at(was as u32, (was >> 32) as u32) {

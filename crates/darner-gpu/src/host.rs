@@ -6278,6 +6278,7 @@ impl Host {
                 crate::slotfree::nulled(
                     handle,
                     false,
+                    false,
                     || "a released texture of the registry".to_string(),
                     || "by the end of a linger".to_string(),
                 );
