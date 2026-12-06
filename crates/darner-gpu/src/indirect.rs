@@ -440,6 +440,7 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // CS_TrailMapBlitBlurCombineFade_indirect: 65,536 at 1440p, by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
@@ -447,6 +448,7 @@ const OVER: &[&str] = &[
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "c214b314ab910fcc", // CS_TrailMapDepthBlurMasked_Indirect: 65,536 at 1440p, by content
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
@@ -718,5 +720,50 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_and_bounded_are_sorted_hashes_and_disjoint() {
+        // [`bounded`] finds them by binary search: in order, each once.
+        assert!(
+            OVER.windows(2).all(|w| w[0] < w[1]),
+            "OVER is out of order or holds a hash twice"
+        );
+        assert!(
+            BOUNDED.windows(2).all(|w| w[0].0 < w[1].0),
+            "BOUNDED is out of order or holds a hash twice"
+        );
+        // As the pipeline logs them: 16 lowercase hex digits.
+        for hash in OVER.iter().chain(BOUNDED.iter().map(|(h, _)| h)) {
+            assert!(
+                hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{hash}: not 16 lowercase hex digits"
+            );
+        }
+        for hash in OVER {
+            assert!(
+                BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(),
+                "{hash} is in both OVER and BOUNDED"
+            );
+        }
+    }
+
+    #[test]
+    fn listed_programs_are_found() {
+        for hash in OVER {
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+        for &(hash, bound) in BOUNDED {
+            assert_eq!(bounded(hash), Some(bound), "{hash}");
+        }
+        // Issue #666: 65,536 groups in x at 1440p, executed in parts.
+        assert_eq!(bounded("0f303afc7d91c03a"), None);
+        assert_eq!(bounded("c214b314ab910fcc"), None);
+        assert_eq!(bounded("0000000000000000"), Some(Bound::Unread));
     }
 }
