@@ -10,6 +10,12 @@
 
 `get-dlss` installs the Ray Reconstruction plugin and model with the other Streamline DLLs. Run the same command to add them to an existing installation. For a custom `DARNER_STREAMLINE_DIR`, put `sl.dlss_d.dll` and `nvngx_dlssd.dll` from the same SDK release beside the interposer.
 
+## Check house-v19 reflections and probe lighting
+
+Capture and compare the window reflection, shaded wall and pavement at matching camera poses. [House-v19 captures](house-v19-captures.md)
+
+## Streamline settings
+
 Streamline switches are off by default with `darner run`.
 
 - `DARNER_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
@@ -95,8 +101,8 @@ the logs and what to include.
 | `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
 | `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
 | `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
-| `DARNER_RR_HIT` | `1` | off | the reflections' hit distance given to Ray Reconstruction |
-| `DARNER_RR_CAMERA` | `0` | on | `0`: DLSS's identity camera in place of the title's |
+| `DARNER_RR_HIT` | `0` | on | Opaque ray distance from reflection tiles with matching depth and jitter |
+| `DARNER_RR_CAMERA` | `0` | on | Use `0` to inspect RR with the default camera and the hit-distance guide disabled. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `DARNER_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -157,11 +163,10 @@ the upscaling's number.
 Constants from the dispatch: jitter, motion-vector scale (FidelityFX's scale
 over the render size), near, far, vertical field of view, reset; from the
 context's flags: HDR, inverted depth, auto exposure (no exposure texture),
-display-resolution motion vectors, jittered motion vectors. The title passes
-no camera matrices: the projection is made of the field of view, the render
-aspect and the depth range; camera motion is in the motion vectors, so the
-clip-to-previous-clip matrices are the identity and the camera stands at the
-origin. DLSS Super Resolution reads none of the matrices; frame generation may.
+display-resolution motion vectors, jittered motion vectors. RR matches the velocity-pass
+camera to the render size and signed jitter. If that draw is missing, RR uses the
+reflection tile camera with matching depth and jitter. Consecutive RR frames
+supply the current and previous clip transforms. The projection excludes jitter.
 
 **Frame generation.** Streamline is used with manual hooking: nothing of D3D12
 or DXGI is hooked globally. The host device is handed over (`slSetD3DDevice`);
@@ -404,7 +409,7 @@ focus.
   seen running in the title. Interface drawn into the frame by another
   pipeline is not told apart. The interface's own colour and alpha are not
   tagged there.
-- Camera matrices are made, not the title's (see above).
+- Frame generation builds its projection from the dispatch camera planes and field of view. RR uses the velocity-pass projection when the render size and jitter match.
 - "presentCommon() was not observed" (Streamline, once a run, with DLSS and no
   frame generation): our swap chain is not Streamline's then, so its common
   plugin sees no present; it frees nothing it retired (what DLSS let go of when

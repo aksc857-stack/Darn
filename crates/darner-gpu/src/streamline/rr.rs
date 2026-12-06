@@ -1,60 +1,17 @@
-//! DLSS Ray Reconstruction (Streamline's `sl.dlss_d`, NGX's `nvngx_dlssd.dll`) in place of DLSS
-//! Super Resolution: `DARNER_RR=1` with DLSS on (F1 > RAY RECONSTRUCTION). Off by default.
-//!
-//! Why it is not simply "on": Ray Reconstruction is DLSS with a denoiser trained on the scene's
-//! materials, and it reads more than the title hands its FidelityFX upscaler. The title's
-//! `ffxDispatch` gives colour, depth, motion vectors, exposure and a reactive mask (what DLSS SR
-//! is fed, [`super::evaluate`]); NVIDIA's guide for 2.14.16 (`ProgrammingGuideDLSS_RR.md`, 4.1)
-//! also wants, at the render size:
-//!
-//! - diffuse albedo (`kBufferTypeAlbedo`), linear, not sRGB;
-//! - specular albedo (`kBufferTypeSpecularAlbedo`), linear, not sRGB;
-//! - shading normals (`kBufferTypeNormals`, RGB16F or RGB32F), with linear roughness either in a
-//!   texture of its own (`kBufferTypeRoughness`, its red channel) or in the normals' alpha
-//!   (`kBufferTypeNormalRoughness`, `DLSSDNormalRoughnessMode::ePacked`);
-//! - specular motion vectors, or a specular hit distance with two matrices (optional per the
-//!   guide's wording, used for reflections in motion; only the vectors can be given here).
-//!
-//! The title's deferred renderer writes such targets in its G-buffer pass, but which target of
-//! that pass holds what is not known from the layer: nothing names them (the SR tags come from
-//! the FidelityFX call). The map ([`Map`]) names the pass by its render targets' formats in slot
-//! order, then the slot and encoding of each guide: `DARNER_RR_GBUFFER`, else [`BUILT_IN`], GTA
-//! VI's, read from the title's own G-buffer and lighting shaders. [`gbuffer`] watches the title's
-//! `OMSetRenderTargets` for that pass at the render size, and `DARNER_RR_PROBE=<n>` (also
-//! [`gbuffer`]) writes out every pass of `n` frames to find it.
-//!
-//! A G-buffer that keeps a guide otherwise than NVIDIA takes it (GTA VI's: albedo through an sRGB
-//! view, 24-bit octahedral normals, gloss, an encoded F0 and no specular albedo) gets its guides
-//! made by a pass of ours just before the upscaling ([`convert`]); one that keeps them as NVIDIA
-//! takes them is tagged as it is.
-//!
-//! Ray Reconstruction runs only when every guide it needs is there, of a format NVIDIA's guide
-//! allows, at least as large as the render, in a state a shader reads, and the colour is HDR
-//! (the guide: "must be HDR pipeline"). Otherwise the frame is upscaled by DLSS SR as before,
-//! and the log says once per change which input is missing and why ([`fallback`]): the switch
-//! never looks on while SR does the work. NVIDIA's note "when DLSS-RR is switched on, it
-//! completely overrides DLSS (Super Resolution)" is why the two are never evaluated together:
-//! a frame is one or the other ([`super::record_guided`]).
-//!
-//! With it on, `darner run` also leaves out the title's own spatial filters for its reflections
-//! and shadows (`darner_game::KnownBuild::denoiser_filters`): they blur what RR should see raw.
-//! Their history stays: without it the GI's screen probes and the reflections change every
-//! frame in patches, which RR keeps, and the picture boils in motion (played on 4 Dec).
-//!
-//! Not checked: that the G-buffer still holds the frame's values when the upscaling runs. With
-//! render targets sharing memory as on the console (F1 > ALIAS TARGETS) a later pass may have
-//! written over it; the end-of-frame pictures of 2026-11-29 showed it intact.
-//! Not measured in the game that Ray Reconstruction takes the frames: the starts in which this
-//! was written did not run the title (2026-11-29).
+//! DLSS Ray Reconstruction runs at the title's FidelityFX dispatch.
+//! The guide pass reads the G-buffer associated with the dispatch depth.
+//! The velocity pass supplies the camera. The opaque reflection tiles supply hit distance.
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
 use windows::core::Interface;
 
 use super::{Sl, abi, plan};
@@ -336,9 +293,9 @@ pub(crate) fn map() -> Option<&'static Result<Map, String>> {
     .as_ref()
 }
 
-/// Whether the map is the built-in one (for the log).
 fn built_in() -> bool {
-    std::env::var("DARNER_RR_GBUFFER").map_or(true, |v| v.trim().is_empty())
+    static BUILT_IN_MAP: OnceLock<bool> = OnceLock::new();
+    *BUILT_IN_MAP.get_or_init(|| std::env::var("DARNER_RR_GBUFFER").map_or(true, |v| v.trim().is_empty()))
 }
 
 /// What a guide's texture format must be (`ProgrammingGuideDLSS_RR.md`, 4.1).
@@ -352,8 +309,6 @@ enum Check {
     NormalRoughness,
     /// RG16F or RG32F, as the motion vectors.
     Motion,
-    /// R16F or R32F: a distance.
-    Scalar,
     /// Anything a shader reads (not typeless).
     Any,
 }
@@ -381,9 +336,16 @@ fn refuse(check: Check, format: u32) -> Option<String> {
             "it is format {format}, not RGBA16F or RGBA32F with roughness in alpha; a conversion pass is not built"
         )),
         Check::Motion if !matches!(format, 16 | 34) => Some(format!("it is format {format}, not RG16F or RG32F")),
-        Check::Scalar if !matches!(format, 41 | 54) => Some(format!("it is format {format}, not R16F or R32F")),
         _ => None,
     }
+}
+
+fn primary_motion_error(camera: &plan::Camera, motion: &D3D12_RESOURCE_DESC) -> Option<String> {
+    let [width, height] = camera.render;
+    if camera.motion_size() != camera.render || motion.Width < u64::from(width) || motion.Height < height {
+        return Some(format!("primary motion vectors need a {width}x{height} input region"));
+    }
+    refuse(Check::Motion, motion.Format.0 as u32).map(|why| format!("primary motion vectors: {why}"))
 }
 
 fn buffer_name(kind: u32) -> &'static str {
@@ -457,22 +419,25 @@ pub(super) fn took(by_rr: bool) {
     }
 }
 
-/// The frame's camera, from the title's per-view constants (480 bytes; the reflections' temporal
-/// resolve reads them at s1+152). Row vectors as in D3D: the view rotation (world to view, no
-/// translation: the title renders camera-relative, the view looks down -z), its inverse at word
-/// 32, the camera's world position at word 48. Ray Reconstruction reads the G-buffer's
-/// world-space normals through it (`worldToCameraView`), and DLSS's constants take its axes.
+/// The title's camera-relative view and right-handed projection from the fullscreen velocity pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct View {
     pub world_to_view: [[f32; 4]; 4],
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
-    /// The projection's x and y scales (words 16 and 21: one over the tangents of half the
-    /// field of view), 0 when they are not positive.
     pub scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub projection: abi::Float4x4,
+    pub inverse_projection: abi::Float4x4,
 }
 
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+struct VelocityView {
+    frame: u64,
+    viewport: [f32; 2],
+    view: View,
+}
+
+static VIEWS: Mutex<std::collections::VecDeque<VelocityView>> = Mutex::new(std::collections::VecDeque::new());
 
 impl View {
     /// The view in the title's per-view constants, if their first block is a rotation (rows of
@@ -488,41 +453,58 @@ impl View {
         });
         let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
         let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
-        let scale = [word(16), word(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
-        (rotation_rows && no_translation && transposed)
-            .then(|| View { world_to_view: rotation, view_to_world: inverse, position: [word(48), word(49), word(50)], scale })
+        let position = [word(48), word(49), word(50)];
+        let mut projection = block(16);
+        let scale = [word(16), word(21)];
+        if !(rotation_rows && no_translation && transposed && position.iter().all(|v| v.is_finite())
+            && projection.iter().flatten().all(|v| v.is_finite()) && scale.iter().all(|&v| v > 0.0)
+            && projection[2][3] == -1.0 && projection[3][3] == 0.0)
+        {
+            return None;
+        }
+        let jitter = [projection[2][0], projection[2][1]];
+        projection[2][0] = 0.0;
+        projection[2][1] = 0.0;
+        let inverse_projection = plan::invert(&projection)?;
+        Some(View { world_to_view: rotation, view_to_world: inverse, position, scale, jitter, projection, inverse_projection })
+    }
+
+    pub(super) fn clip_to_previous(&self, previous: &View) -> abi::Float4x4 {
+        let multiply = |left: &abi::Float4x4, right: &abi::Float4x4| {
+            std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| left[r][k] * right[k][c]).sum()))
+        };
+        let mut relative = multiply(&self.view_to_world, &previous.world_to_view);
+        for (axis, out) in relative[3][..3].iter_mut().enumerate() {
+            *out = (0..3).map(|i| (self.position[i] - previous.position[i]) * previous.world_to_view[i][axis]).sum();
+        }
+        multiply(&multiply(&self.inverse_projection, &relative), &previous.projection)
     }
 }
 
-/// Notes the frame's camera from the title's per-view constants; a block that is no rotation
-/// keeps the last camera.
-pub(crate) fn note_view(bytes: &[u8; 480]) {
+pub(crate) fn note_view(bytes: &[u8; 480], viewport: [f32; 2]) {
     if let Some(view) = View::of_constants(bytes) {
-        once!(info, forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: the title's camera, from the reflections' per-view constants");
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
-    } else {
-        once!(warn, "Ray Reconstruction: the reflections' per-view constants hold no rotation; DLSS keeps its own camera");
+        let frame = crate::queue::presented() + 1;
+        #[cfg(feature = "diagnostics")]
+        super::replay_pose::record(frame, viewport, &view);
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        if views.len() == 16 {
+            views.pop_front();
+        }
+        views.push_back(VelocityView { frame, viewport, view });
     }
 }
 
-/// The reflections' hit distance of a frame: the texture and the frame ([`note_hit_distance`]).
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-
-/// Notes the texture the reflections' spatial filter (`sr_denoising:CS_SpatialFilter_Std`) reads
-/// at s1+56: the R32F world-space distance of each reflection ray's hit that the reflection
-/// pre-pass writes (0 to 1507, mean 2.9, 15% zero in the police cutscene's target dump of 4 Dec,
-/// frame 1051), at half the render size unless the reflections are traced at its full size.
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
-}
-
-/// The last camera noted ([`note_view`]); none with `DARNER_RR_CAMERA=0` (DLSS's identity
-/// camera, as before the title's was read).
-pub(super) fn view() -> Option<View> {
-    if std::env::var_os("DARNER_RR_CAMERA").is_some_and(|v| v == "0") {
-        return None;
-    }
-    *VIEW.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) fn velocity_view(camera: &plan::Camera, frame: u64) -> Option<View> {
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.retain(|v| v.frame >= frame.saturating_sub(FRESH_FRAMES));
+    let index = views.iter().rposition(|sample| {
+        sample.frame <= frame && (0..2).all(|i| {
+            let extent = camera.render[i] as f32;
+            let jitter = sample.view.jitter[i] * extent * [-0.5, 0.5][i];
+            (sample.viewport[i] - extent).abs() < 0.5 && (jitter - camera.jitter[i]).abs() < 0.015
+        })
+    })?;
+    views.remove(index).map(|sample| sample.view)
 }
 
 /// Whether the feature is loaded (`load_and_init`): asked, with DLSS, and its files in `dir`.
@@ -611,7 +593,8 @@ pub(super) fn ready() -> bool {
 
 /// The guides of one upscaling, as host textures in the states Streamline is told.
 pub(super) struct Guides {
-    textures: Vec<(ID3D12Resource, u32, u32)>,
+    pub(super) view: Option<View>,
+    pub(super) textures: Vec<(ID3D12Resource, u32, u32)>,
     packed: bool,
     /// [`convert`]'s pass was recorded into the list: the title's state is set again after
     /// the upscaling even when nothing else is recorded ([`Guides::recorded_work`]).
@@ -641,10 +624,16 @@ fn prepared(
     held: &mut Vec<crate::resource::Held>,
     render: [u32; 2],
 ) -> Result<(ID3D12Resource, u32), String> {
-    let Some(&resource) = bound.slots.get(slot) else {
+    let Some(source) = bound.slots.get(slot) else {
         return Err(format!("{name}: slot {slot} is not in the bound pass"));
     };
-    prepared_texture(host, resource, &format!("{name} (slot {slot})"), held, render)
+    let prepared = prepared_texture(host, source.resource, &format!("{name} (slot {slot})"), held, render)?;
+    if crate::resource::made_copy(source.resource as crate::object::This)
+        .is_none_or(|texture| texture.serial != source.serial)
+    {
+        return Err(format!("{name} (slot {slot}): its G-buffer texture changed"));
+    }
+    Ok(prepared)
 }
 
 /// A title texture pinned and prepared as a shader's input in `host`, at least `least` in size:
@@ -686,7 +675,13 @@ fn prepared_texture(
 /// The guides for an upscaling recorded into `host`, prepared as inputs; `None` (said by
 /// [`fallback`]) when one is missing, so the upscaling goes to SR. `None` unsaid when Ray
 /// Reconstruction is not ready.
-pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Option<Guides> {
+pub(super) fn gather(
+    host: &crate::host::HostList,
+    camera: &plan::Camera,
+    depth: usize,
+    primary_depth: Option<&(ID3D12Resource, u32)>,
+    motion: Option<&ID3D12Resource>,
+) -> Option<Guides> {
     if !ready() {
         return None;
     }
@@ -698,17 +693,24 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
     if camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE == 0 {
         return fallback("the title's colour is not HDR, and Ray Reconstruction takes HDR colour only");
     }
+    let Some(motion) = motion else {
+        return fallback("Ray Reconstruction needs primary motion vectors");
+    };
+    // SAFETY: the upscale holds the motion texture.
+    let motion = unsafe { motion.GetDesc() };
+    if let Some(why) = primary_motion_error(camera, &motion) {
+        return fallback(&why);
+    }
     let now = crate::queue::presented() + 1;
-    let Some(bound) = gbuffer::latest() else {
+    let Some(bound) = gbuffer::latest(depth) else {
         return fallback(&format!(
-            "the G-buffer pass {} was not seen at the render size with its depth in this run",
+            "the G-buffer pass {} needs the upscale's depth texture",
             gbuffer::pass_key(&map.pass)
         ));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
-        // (Without the count of frames: it grows with every frame, and each would be said.)
+    if !(now.saturating_sub(FRESH_FRAMES)..=now).contains(&bound.frame) {
         return fallback(&format!(
-            "the G-buffer pass {} was not bound in the last {FRESH_FRAMES} frames",
+            "the G-buffer pass {} needs a binding within {FRESH_FRAMES} frames of the upscale",
             gbuffer::pass_key(&map.pass)
         ));
     }
@@ -718,36 +720,66 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
             bound.size[0], bound.size[1], camera.render[0], camera.render[1]
         ));
     }
+    let reflection = if hit::requested() && map.converts() && map.specular_motion.is_none() {
+        hit::take(host, now, depth, camera.jitter, camera.render)
+    } else {
+        None
+    };
+    let camera_requested = crate::toggled!("DARNER_RR_CAMERA");
+    let view = velocity_view(camera, now)
+        .or_else(|| reflection.as_ref().and_then(|hit| hit.view))
+        .filter(|_| camera_requested);
+    if built_in() && camera_requested && view.is_none() {
+        return fallback("the title camera does not match the upscale jitter and viewport");
+    }
     let mut held = Vec::new();
-    // `DARNER_RR_HIT=1`: the reflections' hit distance ([`note_hit_distance`]), for reflections in
-    // motion: brought to the render size by [`convert`]'s pass, or tagged as the title has it when
-    // nothing is converted and it is at the render size. Left out, the reason said once, otherwise.
     let mut hit_distance = None;
-    if crate::asked_for!("DARNER_RR_HIT") {
+    if hit::requested() && map.converts() && map.specular_motion.is_none() {
         let name = buffer_name(abi::BUFFER_SPECULAR_HIT_DISTANCE);
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        let found = match noted {
-            Some((resource, frame)) if now.saturating_sub(frame) <= FRESH_FRAMES => {
-                prepared_texture(host, resource, name, &mut held, [1, 1]).and_then(|(texture, legal)| {
+        let found = match reflection {
+            Some(hit::Matched { resources: [distance, owners], stamp, .. }) if view.is_some() => (|| {
+                let half = camera.render.map(|pixels| pixels.div_ceil(2));
+                let validate = |texture: &ID3D12Resource, format, size: [u32; 2]| {
                     // SAFETY: a live texture.
-                    let format = unsafe { texture.GetDesc() }.Format.0 as u32;
-                    refuse(Check::Scalar, format).map_or(Ok((texture, legal)), |why| Err(format!("{name}: {why}")))
+                    let desc = unsafe { texture.GetDesc() };
+                    if desc.Format != format || desc.Width != u64::from(size[0]) || desc.Height != size[1]
+                        || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1
+                        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    {
+                        return Err(format!("{name}: unexpected tile input {}x{} format {}", desc.Width, desc.Height, desc.Format.0));
+                    }
+                    Ok(())
+                };
+                let Some((depth, state)) = primary_depth else { return Err(format!("{name}: primary depth is missing")); };
+                if state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 == 0 {
+                    return Err(format!("{name}: primary depth does not permit compute reads"));
+                }
+                validate(depth, DXGI_FORMAT_R32G8X24_TYPELESS, camera.render)?;
+                let mut prepare = |resource, format| -> Result<ID3D12Resource, String> {
+                    let (texture, _) = prepared_texture(host, resource, name, &mut held, half)?;
+                    validate(&texture, format, half)?;
+                    Ok(texture)
+                };
+                Ok(convert::HitInputs {
+                    textures: [
+                        prepare(distance.get() as usize, DXGI_FORMAT_R16G16_FLOAT)?,
+                        prepare(owners.get() as usize, DXGI_FORMAT_R32_UINT)?,
+                        depth.clone(),
+                    ],
+                    stamp,
                 })
-            }
-            _ => Err(format!("{name}: the reflections' spatial filter did not run in the last {FRESH_FRAMES} frames")),
+            })(),
+            Some(_) => Err(format!("{name}: camera matrices are missing")),
+            None => Err(format!("{name}: no reflection tile binding matches the upscale depth and size")),
         };
-        static LAST: Mutex<String> = Mutex::new(String::new());
-        let why = found.as_ref().err().cloned().unwrap_or_default();
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != why {
-            if why.is_empty() {
-                tracing::info!("Ray Reconstruction: the reflections' hit distance is tagged");
-            } else {
-                tracing::warn!("Ray Reconstruction: {why}; the hit distance is left out");
+        match found {
+            Ok(textures) => {
+                once!(info, "Ray Reconstruction: bound reflection tile hit distance");
+                hit_distance = Some(textures);
             }
-            *last = why;
+            Err(why) if built_in() && camera_requested => return fallback(&why),
+            Err(why) => once!(warn, "Ray Reconstruction: {why}"),
         }
-        hit_distance = found.ok().map(|(texture, legal)| (texture, legal, abi::BUFFER_SPECULAR_HIT_DISTANCE));
     }
     if map.converts() {
         // Each slot prepared once (GTA VI's normals and roughness share one).
@@ -794,8 +826,7 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
             }
             specular_motion = Some((texture, legal, abi::BUFFER_SPECULAR_MOTION_VECTORS));
         }
-        let hit = hit_distance.as_ref().map(|(texture, _, _)| texture);
-        let made = match convert::record(host, camera.render, convert::Kinds::of(map), &inputs, hit, view()) {
+        let made = match convert::record(host, camera.render, camera.jitter, convert::Kinds::of(map), &inputs, hit_distance.as_ref(), view) {
             Ok(made) => made,
             Err(why) => return fallback(&format!("the conversion pass: {why}")),
         };
@@ -803,7 +834,7 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         let tagged = if hit_distance.is_some() { 4 } else { 3 };
         let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
         textures.extend(specular_motion);
-        return Some(Guides { textures, packed: true, converted: true, _held: held });
+        return Some(Guides { textures, view, packed: true, converted: true, _held: held });
     }
     let mut textures = Vec::new();
     for (slot, kind, check) in map.guides() {
@@ -819,13 +850,7 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         }
         textures.push((texture, legal, kind));
     }
-    // Without the conversion pass the hit distance is tagged as it is: at the render size only.
-    textures.extend(hit_distance.filter(|(texture, _, _)| {
-        // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
-        desc.Width >= u64::from(camera.render[0]) && desc.Height >= camera.render[1]
-    }));
-    Some(Guides { textures, packed: map.roughness == Roughness::Packed, converted: false, _held: held })
+    Some(Guides { textures, view, packed: map.roughness == Roughness::Packed, converted: false, _held: held })
 }
 
 /// Says (once per change of reason) why this upscaling goes to SR; always `None`.
@@ -907,9 +932,13 @@ pub(super) fn prepare(
         if guides.packed { abi::DLSSD_NORMAL_ROUGHNESS_PACKED } else { abi::DLSSD_NORMAL_ROUGHNESS_UNPACKED };
     let mut options = abi::DlssdOptions::new(mode, camera.output, normal_roughness);
     options.pre_exposure = pre_exposure;
-    if let Some(v) = view() {
+    if let Some(v) = guides.view {
         options.world_to_camera_view = v.world_to_view;
         options.camera_view_to_world = v.view_to_world;
+        options.camera_view_to_world[3][..3].copy_from_slice(&v.position);
+        for (axis, offset) in options.world_to_camera_view[3][..3].iter_mut().enumerate() {
+            *offset = -(0..3).map(|i| v.position[i] * v.world_to_view[i][axis]).sum::<f32>();
+        }
     }
     let range = {
         let mut optimal = OPTIMAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1134,6 +1163,34 @@ mod tests {
         assert_eq!(refuse(Check::Any, 61), None);
     }
 
+    #[test]
+    fn primary_motion_uses_a_render_sized_float_region() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+        };
+        let render = [1920, 1080];
+        let mut camera = plan::Camera {
+            jitter: [0.0; 2], motion_scale: [1.0; 2], render, output: [3840, 2160],
+            near: 0.1, far: 1000.0, fov_y: 1.0, reset: false, flags: 0,
+        };
+        let mut motion = D3D12_RESOURCE_DESC {
+            Width: 1920, Height: 1080, Format: DXGI_FORMAT_R16G16_FLOAT, ..Default::default()
+        };
+        assert!(primary_motion_error(&camera, &motion).is_none());
+        camera.flags = plan::FFX_DISPLAY_RESOLUTION_MOTION_VECTORS;
+        motion.Width = 3840;
+        motion.Height = 2160;
+        assert!(primary_motion_error(&camera, &motion).is_some());
+        camera.output = render;
+        motion.Format = DXGI_FORMAT_R32G32_FLOAT;
+        assert!(primary_motion_error(&camera, &motion).is_none());
+        motion.Width = 1919;
+        assert!(primary_motion_error(&camera, &motion).is_some());
+        motion.Width = 1920;
+        motion.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(primary_motion_error(&camera, &motion).is_some());
+    }
+
     /// sl.common names the plugin an evaluation ran for (`[%s] NGX evaluate feature failed 0x%x`):
     /// Ray Reconstruction's refusals are told from DLSS SR's, which give up DLSS for the run.
     #[test]
@@ -1150,8 +1207,35 @@ mod tests {
         assert_eq!(buffer_name(abi::BUFFER_NORMAL_ROUGHNESS), "normals with roughness");
     }
 
-    /// The per-view constants of the house view (run tr4, 2026-12-03): a rotation, its transpose
-    /// at word 32, the position at 48. The camera looks along -z of the view: level, to -x +y.
+    #[test]
+    fn reprojects_a_world_point_across_a_camera_turn_and_translation() {
+        let projection = [[2.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.5, 0.0]];
+        let current = View {
+            world_to_view: plan::IDENTITY,
+            view_to_world: plan::IDENTITY,
+            position: [10.0, 0.0, 0.0],
+            scale: [2.0, 3.0],
+            jitter: [0.0; 2],
+            projection,
+            inverse_projection: plan::invert(&projection).unwrap(),
+        };
+        let rotation = [[0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let previous = View {
+            world_to_view: rotation,
+            view_to_world: plan::invert(&rotation).unwrap(),
+            position: [12.0, 0.0, 0.0],
+            ..current
+        };
+        let transform = |p: [f32; 4], matrix: abi::Float4x4| -> [f32; 4] {
+            std::array::from_fn(|i| (0..4).map(|k| p[k] * matrix[k][i]).sum())
+        };
+        // Clip coordinates of the world point (13, 1, -4) in each view.
+        let a = [6.0, 3.0, 0.5, 4.0];
+        let b = [-8.0, 3.0, 0.5, 1.0];
+        assert_eq!(transform(a, current.clip_to_previous(&previous)), b);
+        assert_eq!(transform(b, previous.clip_to_previous(&current)), a);
+    }
+
     #[test]
     fn the_camera_of_the_per_view_constants() {
         let mut words = [0f32; 120];
@@ -1171,6 +1255,8 @@ mod tests {
         let view = View::of_constants(&bytes).expect("a rotation");
         assert_eq!(view.position, [2557.3, 5933.757, -3.45329]);
         assert_eq!(view.scale, [1.357656, 2.4136107]);
+        assert_eq!(view.jitter, [-0.000235, 0.000279]);
+        assert_eq!(view.projection[2], [0.0, 0.0, 0.0, -1.0]);
         let forward = view.view_to_world[2].map(|x| -x);
         assert!(forward[0] < -0.7 && forward[1] > 0.6 && forward[2].abs() < 0.05, "{forward:?}");
         // A block that is no rotation (the reflections' other constants) is none.

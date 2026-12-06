@@ -5768,6 +5768,8 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    #[cfg(feature = "diagnostics")]
+    rr_inputs: Vec<crate::capture::RrInputCapture>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5864,6 +5866,8 @@ impl Deferred {
         self.backs.trim();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        #[cfg(feature = "diagnostics")]
+        self.rr_inputs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
@@ -9148,6 +9152,13 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let rr_inputs = std::mem::take(&mut list.deferred().rr_inputs);
+        for input in rr_inputs {
+            input.save();
+        }
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -15512,6 +15523,11 @@ impl HostList {
         self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_rr_input(&self, input: crate::capture::RrInputCapture) {
+        self.deferred().rr_inputs.push(input);
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
@@ -20520,6 +20536,7 @@ impl Host {
                 composed && overlay.is_some(),
                 video,
             );
+            crate::streamline::rr::hit::present(copy, frame);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -22158,6 +22175,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         let off = std::env::var_os("DARNER_WINDOW_OFFSCREEN").is_some_and(|v| v == "1");
         let (ex, at) = if off {
             (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000)
+        } else if std::env::var_os("DARNER_WINDOW_NOACTIVATE").is_some_and(|v| v == "1") {
+            (WS_EX_NOACTIVATE | WS_EX_APPWINDOW, CW_USEDEFAULT)
         } else {
             (WINDOW_EX_STYLE(0), CW_USEDEFAULT)
         };

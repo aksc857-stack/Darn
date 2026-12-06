@@ -160,7 +160,7 @@ of the title leaves them out, but each has a path that does
 | `denoiser_histories` | Reflections, history | the two history lengths in the constants (8 frames, 32 in the title's capture mode) are 1; the frame setup takes its camera-cut path every frame | `0x358e470`, `0x358e486`, `0x22af09` |
 | `denoiser_histories` | GI, history | the frame setup takes its camera-cut path every frame: the probe resolve binds a default texture for its history and the history lengths (16) are 1 | `0x22a3e9` |
 
-`darner run` removes the spatial filters when Streamline reports Ray Reconstruction support and the G-buffer map is valid. Darner keeps the histories and GI probe filters. Set `DARNER_TITLE_DENOISERS=0` to remove both patch groups for a diagnostic run, or `DARNER_TITLE_DENOISERS=1` to keep both.
+`darner run` removes the spatial filters when Streamline reports Ray Reconstruction support and the G-buffer map is valid. The title resolves opaque reflection color and GI probe history. Set `DARNER_TITLE_DENOISERS=0` to apply the history patches, or `DARNER_TITLE_DENOISERS=1` to use the title denoisers.
 
 Measured with DLSS SR on an RTX 5070 Ti (4K output, DLSS Performance), both
 groups out against none:

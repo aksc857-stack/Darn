@@ -6377,38 +6377,56 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The float value of a register value.
-    /// The value an image store at `inst` writes to all four channels from
-    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
-    /// (through plain `v_mov_b32` copies): see the store's notes.
-    fn packed_word(&self, inst: &Inst, reg: u16) -> Option<Value> {
+    /// A packed texel and the predicate that selects its UAV at a format join.
+    fn packed_word(&mut self, inst: &Inst, reg: u16, view: &Source) -> Option<(Value, Option<V>)> {
+        let p = self.x.p;
         let writer = |v: Value| {
-            self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))
+            p.blocks[*self.def_block.get(&v)?].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))
         };
-        // Through copies to the value first computed.
         let source = |mut v: Value| {
             for _ in 0..8 {
                 let Some(w) = writer(v) else { return v };
                 let Fields::Valu(f) = &w.fields else { return v };
-                match (w.name(), f.src.first()) {
-                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
-                        Some(from) => v = from,
-                        None => return v,
-                    },
+                let from = match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => Reg::V(reg),
+                    ("v_mov_b32", Some(&Operand::Scalar { code, .. })) => Reg::S(code),
                     _ => return v,
-                }
+                };
+                let Some(next) = w.read(from) else { return v };
+                v = next;
             }
             v
         };
-        let first = source(inst.read(Reg::V(reg))?);
-        for k in 1..4u16 {
-            if source(inst.read(Reg::V(reg + k))?) != first {
-                return None;
+        let channels = [0, 1, 2, 3].map(|k| inst.read(Reg::V(reg + k)).map(source));
+        let [Some(a), Some(b), Some(c), Some(d)] = channels else { return None };
+        let packed = |[a, b, c, d]: [Value; 4]| {
+            a == b && a == c && a == d && writer(a).is_some_and(|w| matches!(w.name(),
+                "v_or_b32" | "v_or3_b32" | "v_lshl_or_b32" | "v_and_or_b32" |
+                "v_bfi_b32" | "v_perm_b32" | "v_alignbit_b32" | "s_or_b32"))
+        };
+        if packed([a, b, c, d]) {
+            return Some((inst.read(Reg::V(reg))?, None));
+        }
+        let Source::Phi { block, .. } = view else { return None };
+        let channel_phi = |v: Value| {
+            let &(owner, index) = self.phi_at.get(&v)?;
+            (owner == *block).then(|| &p.blocks[owner].phis[index])
+        };
+        let phis = [channel_phi(a)?, channel_phi(b)?, channel_phi(c)?, channel_phi(d)?];
+        let mut incoming = Vec::new();
+        for (index, &pred) in p.blocks[*block].preds.iter().enumerate() {
+            if self.block[pred].is_some() {
+                let edge = self.edges.get(&(pred, *block)).copied().or(self.tail[pred])?;
+                incoming.push((packed(phis.map(|phi| source(phi.args[index]))), edge));
             }
         }
-        const ASSEMBLY: [&str; 7] =
-            ["v_or_b32", "v_or3_b32", "v_lshl_or_b32", "v_and_or_b32", "v_bfi_b32", "v_perm_b32", "v_alignbit_b32"];
-        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+        if !incoming.iter().any(|&(is_packed, _)| is_packed) {
+            return None;
+        }
+        let tag = self.s.m.phi(self.block[*block]?, self.s.t.i1);
+        let incoming = incoming.into_iter().map(|(v, edge)| (self.s.m.bool(v), edge)).collect();
+        self.s.m.set_phi(tag, incoming);
+        Some((inst.read(Reg::V(reg))?, Some(tag)))
     }
 
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
@@ -13165,18 +13183,27 @@ impl<'a> Lower<'a> {
             // Through the float store, words whose bits read as a NaN came out
             // 0 on NVIDIA (black splotches on a hoodie in the opening, and the
             // depth of field spread them, 2026-11-30).
-            if !*d16 && let Some(word) = self.packed_word(inst, reg) {
+            let mut float_guard = guard;
+            if !*d16 && let Some((word, tag)) = self.packed_word(inst, reg, src) {
                 let x = self.i32_of(word)?;
                 let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
-                let at = self.begin_guarded(guard);
+                let integer_guard = tag.map(|tag| {
+                    let yes = self.s.m.bool(true);
+                    let float = self.s.m.bin(self.cur, Bin::Xor, tag, yes);
+                    float_guard = Some(guard.map_or(float, |g| self.s.m.bin(self.cur, Bin::And, g, float)));
+                    guard.map_or(tag, |g| self.s.m.bin(self.cur, Bin::And, g, tag))
+                }).or(guard);
+                let at = self.begin_guarded(integer_guard);
                 let mut args = vec![h];
-                args.extend(cs);
+                args.extend_from_slice(&cs);
                 args.extend([x; 4]);
                 args.push(self.s.m.i8(0xF));
                 let void = self.s.t.void;
                 self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
                 self.end_guarded(at, &[]);
-                return Ok(());
+                if tag.is_none() {
+                    return Ok(());
+                }
             }
             let mut vals = Vec::new();
             for k in 0..4u8 {
@@ -13201,7 +13228,7 @@ impl<'a> Lower<'a> {
                 *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(float_guard);
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);

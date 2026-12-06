@@ -1,50 +1,7 @@
-//! The guides Ray Reconstruction reads, made from a G-buffer that keeps them otherwise: a
-//! compute pass of ours, recorded into the title's list just before the upscaling, reads the
-//! G-buffer's targets and writes four textures of ours at the render size, which are tagged in
-//! their place (`super::gather`):
-//!
-//! - diffuse albedo, RGBA16F: the albedo slot read through the view the title rendered it with.
-//!   GTA VI writes it through an sRGB view of a typeless texture; Streamline makes its views in a
-//!   resource's own format and NVIDIA takes linear albedo only, so the texture cannot be tagged
-//!   as it is. Read through the sRGB view, the hardware makes it linear.
-//! - normals with linear roughness in alpha, RGBA16F (`DLSSDNormalRoughnessMode::ePacked`): the
-//!   normal decoded as the map says (`oct24`: two 12-bit octahedral components in green, blue and
-//!   alpha, as the title's own lighting reads them), normalized; roughness from its channel, one
-//!   minus it for gloss. NVIDIA takes world or view space (guide 4.1.3); the space is kept.
-//! - specular albedo, RGBA16F: NVIDIA's `EnvBRDFApprox2` (guide 4.2.1) of F0 (`f0sq`: decoded
-//!   `x²(2 - x²)` first), `alpha = roughness²` and `N·V`, or the slot as it is when it holds
-//!   specular albedo already.
-//! - the reflections' hit distance, R16F (`DARNER_RR_HIT=1`, `super::note_hit_distance`): the
-//!   title traces it at half the render size at DLSS Performance; each texel takes the one that
-//!   covers it. Zero, and not tagged, without it.
-//!
-//! A texel no G-buffer shader wrote keeps the zero its targets were cleared to: the sky. In the
-//! target pictures of 2026-11-29 (frame 9446, every other texel of 1706x960) that was 78% of the
-//! frame, zero in the albedo, the normal and the F0 slot alike, and no texel was zero in the
-//! normal slot without being zero in the other two. Decoded like the rest it is black albedo and
-//! roughness one (gloss zero) with whatever normal zero decodes to; NVIDIA asks for other values
-//! there (the Ray Reconstruction integration guide, 3.4.1 to 3.4.4: albedo 0.5, since "a common
-//! integration error is to leave sky pixels un-cleared", specular albedo 0, normal 0, roughness
-//! 0). The pass writes those ([`UNWRITTEN`]) where the colours of all three slots are zero.
-//!
-//! `N·V` comes from each pixel's view ray: the title's camera (`super::View`, from the per-view
-//! constants of its reflections) gives its axes in world space, where the title's normals are,
-//! and its projection's scales; a pixel's ray needs no depth. Until the camera is known it is
-//! [`NOV`], the cosine of 60 degrees, where the split-sum terms of a dielectric are near their
-//! average (at grazing angles the specular albedo then comes out too small, which Ray
-//! Reconstruction's demodulation sees as brighter reflections there).
-//!
-//! The textures are ours for the run (made again when the render size changes) and rest in
-//! shader-resource state ([`STATE`], the state Streamline is told); the pass moves them to
-//! unordered access and back. Each list that records the pass keeps them, and the descriptor
-//! heap made for it, until it is reset (`HostList::keep`): a size change while an older list is
-//! in flight frees nothing it uses. The pass sets its own root signature, pipeline and
-//! descriptor heap; the caller has the title's state set again after the upscaling
-//! (`Guides::recorded_work`).
-//!
-//! shortcut: lists that record upscalings on two threads write the same three textures; they
-//! run in submission order on the one queue, so each pass and its upscaling finish before the
-//! next pass starts, as long as upscalings are never submitted to two queues.
+//! GTA VI material and reflection guides for Streamline.
+//! The conversion reads diffuse albedo through the G-buffer sRGB view, decodes world-space
+//! octahedral normals and gloss, and evaluates specular albedo from F0 and the view ray.
+//! Each evaluation reads the trace distance for the matching primary surface and camera.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -56,7 +13,7 @@ use super::{Map, Normals, Roughness, Specular};
 /// The state the textures rest in and Streamline is told: shader resource for every stage.
 pub(super) const STATE: u32 = 0xc0;
 
-/// What `N·V` is taken as ([shortcut](self)).
+/// Diagnostic fallback for a capture with the title camera disabled.
 pub(super) const NOV: f32 = 0.5;
 
 /// The diffuse albedo a texel no G-buffer shader wrote gets (the sky), as NVIDIA's guide asks
@@ -67,8 +24,7 @@ pub(super) const UNWRITTEN: f32 = 0.5;
 /// The format of the three textures.
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-/// The format of the hit distance: metres, at most 1507 in the title's target dump of 4 Dec.
-const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 
 /// Threads a group takes on each side.
 const GROUP: u32 = 8;
@@ -118,7 +74,7 @@ impl Kinds {
 /// (`crate::hlsl`: where `DARNER_DXC` says, or beside the Windows SDK's `dxil.dll`), so not on
 /// a PC without that SDK: Ray Reconstruction then never had its guides.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=9), UAV(u0, numDescriptors=4))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -130,12 +86,19 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     uint hit;
+    float depth_scale;
+    float depth_bias;
+    float2 jitter;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float2> hit_in : register(t4);
+Texture2D<uint> owner_in : register(t5);
+Texture2D<float> depth_in : register(t6);
+Buffer<uint> tile_stamp : register(t7);
+Buffer<uint> present_stamp : register(t8);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -182,14 +145,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    // The reflections' hit distance, traced at a smaller size: the texel that covers this one.
-    float hit_distance = 0.0;
-    if (hit != 0) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
-    }
-    hit_out[id.xy] = hit_distance;
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
@@ -199,6 +154,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        hit_out[id.xy] = 65504.0;
         return;
     }
 #if OCT24
@@ -208,6 +164,51 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    float hit_distance = 0.0;
+    if (hit != 0 && length_squared > 1e-12 && tile_stamp[1] == 1 && tile_stamp[0] == present_stamp[0]
+            && all(abs(float2(asfloat(tile_stamp[2]), asfloat(tile_stamp[3])) - jitter) < 0.015)) {
+        const int2 offsets[9] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+                                 int2(-1, -1), int2(-1, 1), int2(1, -1), int2(1, 1)};
+        int2 half_size = (int2(width, height) + 1) / 2;
+        float z = depth_scale / (depth_in[id.xy] + depth_bias);
+        float best = 32.0;
+        [loop]
+        for (uint i = 0; i < 9 && isfinite(z) && z > 0.0; ++i) {
+            int2 sample_pos = int2(id.xy / 2) + offsets[i];
+            if (any(sample_pos < 0) || any(sample_pos >= half_size)) {
+                continue;
+            }
+            float distance = hit_in[sample_pos].x;
+            uint packed_owner = owner_in[sample_pos];
+            uint2 owner = uint2(sample_pos * 2) + ((packed_owner >> uint2(24, 25)) & 1);
+            if ((packed_owner & 0x20000000) != 0 || any(owner >= uint2(width, height))
+                    || !isfinite(distance) || distance <= 0.0 || distance >= 65504.0) {
+                continue;
+            }
+            float2 delta = float2(owner) - float2(id.xy);
+            float separation = dot(delta, delta);
+            float owner_z = depth_scale / (depth_in[owner] + depth_bias);
+            if (separation >= best || !isfinite(owner_z) || owner_z <= 0.0
+                    || abs(z - owner_z) > 0.01 * min(z, owner_z)) {
+                continue;
+            }
+            float4 owner_texel = normals_in[owner];
+#if OCT24
+            float3 owner_n = oct24(owner_texel.gba);
+#else
+            float3 owner_n = owner_texel.rgb;
+#endif
+            float owner_length = dot(owner_n, owner_n);
+            if (any(owner_texel.rgb) && owner_length > 1e-12 && dot(n, owner_n) > 0.95 * sqrt(owner_length)) {
+                hit_distance = distance;
+                best = separation;
+                if (i == 0) {
+                    break;
+                }
+            }
+        }
+    }
+    hit_out[id.xy] = hit_distance;
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
 #if GLOSS
     roughness = 1.0 - roughness;
@@ -351,17 +352,21 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4],
         ])
     })()
         .map_err(|e| format!("its {}x{} textures were not made: {e}", size[0], size[1]))?;
-    tracing::info!(?size, "Ray Reconstruction: textures for its guides made (3 x RGBA16F, R16F)");
+    tracing::info!(?size, "Ray Reconstruction: textures for its guides made (3 x RGBA16F, R32F)");
     *targets = Some(Targets { size, textures: made.clone() });
     Ok(made)
 }
 
-/// A shader-visible heap with the four inputs' views (t0..t3), the hit distance's (t4, a null
-/// view without it) and the four outputs' (u0..u3).
+/// A shader-visible heap with the material inputs, tile inputs and guide outputs.
+pub(super) struct HitInputs {
+    pub textures: [ID3D12Resource; 3],
+    pub stamp: [ID3D12Resource; 2],
+}
+
 fn views(
     device: &ID3D12Device,
     inputs: &[Input; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<&HitInputs>,
     outputs: &[ID3D12Resource; 4],
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -375,7 +380,7 @@ fn views(
     unsafe {
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 9,
+            NumDescriptors: 13,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         })?;
@@ -385,15 +390,29 @@ fn views(
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(&input.texture, Some(&srv(view_format(input))), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
-        device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+        let depth_format = hit.map_or(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, |h| match h.textures[2].GetDesc().Format {
+            DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            format => format,
+        });
+        for (i, format) in [DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT, depth_format].into_iter().enumerate() {
+            device.CreateShaderResourceView(hit.map(|h| &h.textures[i]), Some(&srv(format)), at(4 + i));
+        }
+        for i in 0..2 {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 4, ..Default::default() } },
+            };
+            device.CreateShaderResourceView(hit.map(|h| &h.stamp[i]), Some(&desc), at(7 + i));
+        }
         for (i, output) in outputs.iter().enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: if i == 3 { HIT_FORMAT } else { FORMAT },
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(5 + i));
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(9 + i));
         }
         Ok(heap)
     }
@@ -403,14 +422,18 @@ fn views(
 /// camera is known, the camera's right, up and back axes in world space (the rows of
 /// `view_to_world`), the first two each followed by one of the projection's two scales, and
 /// whether the reflections' hit distance is read.
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 20] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::from(hit)];
+    let mut words = [0; 20];
+    words[..4].copy_from_slice(&[render[0], render[1], NOV.to_bits(), u32::from(camera.is_some())]);
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
         }
         (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
+        words[15] = u32::from(hit);
+        words[16] = v.projection[3][2].to_bits();
+        words[17] = v.projection[2][2].to_bits();
     }
     words
 }
@@ -421,31 +444,39 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16
 /// # Safety
 /// `list` is open; `heap` holds the views of [`views`] for `outputs`, all alive until the list
 /// has run; the inputs are in a state a compute shader reads.
-unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, heap: &ID3D12DescriptorHeap, outputs: &[ID3D12Resource; 4], constants: &[u32; 16]) {
+unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, heap: &ID3D12DescriptorHeap, outputs: &[ID3D12Resource; 4], constants: &[u32; 20], hit: Option<&HitInputs>) {
     let rest = D3D12_RESOURCE_STATES(STATE as i32);
     let to = |from, to| outputs.iter().map(|t| crate::host::transition(t, from, to)).collect::<Vec<_>>();
     // SAFETY: as the caller promises.
     unsafe {
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if let Some(hit) = hit {
+            crate::barstat::rb(list, &hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, common, read)));
+        }
         crate::barstat::rb(list, &to(rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.SetComputeRootSignature(&made.root);
         list.SetPipelineState(&made.pso);
-        list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         list.Dispatch(constants[0].div_ceil(GROUP), constants[1].div_ceil(GROUP), 1);
         crate::barstat::rb(list, &to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest));
+        if let Some(hit) = hit {
+            crate::barstat::rb(list, &hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, read, common)));
+        }
     }
 }
 
 /// The pass recorded into `host` for a `render`-sized upscaling: albedo, specular albedo,
-/// normals with roughness and the reflections' hit distance (`hit`, of any size, R32F; zero
-/// without it), in [`STATE`]. `Err`: why not (nothing recorded).
+/// normals with roughness and the reflections' hit distance in [`STATE`].
 pub(super) fn record(
     host: &crate::host::HostList,
     render: [u32; 2],
+    jitter: [f32; 2],
     kinds: Kinds,
     inputs: &[Input; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<&HitInputs>,
     view: Option<super::View>,
 ) -> Result<[ID3D12Resource; 4], String> {
     let device = &crate::host::host().ok_or("no host device")?.device;
@@ -455,7 +486,14 @@ pub(super) fn record(
     let heap = views(device, inputs, hit, &outputs).map_err(|e| format!("its views were not made: {e}"))?;
     // SAFETY: the list is open (the upscaling records into it); the heap and textures are kept
     // with it below; `super::gather` moved the inputs to shader-resource state in this list.
-    unsafe { encode(&host.list, made, &heap, &outputs, &constants(render, view, hit.is_some())) };
+    let mut constants = constants(render, view, hit.is_some());
+    constants[18..].copy_from_slice(&jitter.map(f32::to_bits));
+    unsafe { encode(&host.list, made, &heap, &outputs, &constants, hit) };
+    if let Some(hit) = hit {
+        for buffer in &hit.stamp {
+            host.keep(buffer);
+        }
+    }
     host.keep(&heap);
     for texture in &outputs {
         host.keep(texture);
@@ -551,7 +589,10 @@ mod tests {
     #[test]
     fn the_camera_goes_to_the_shaders_constants() {
         let axes = [[0.6479, 0.7617, 0.0, 0.0], [0.0192, -0.0164, 0.9997, 0.0], [0.7615, -0.6477, -0.0252, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let view = super::super::View { world_to_view: axes, view_to_world: axes, position: [0.0; 3], scale: [1.357656, 2.4136107] };
+        let view = super::super::View {
+            world_to_view: axes, view_to_world: axes, position: [0.0; 3], scale: [1.357656, 2.4136107],
+            jitter: [0.0; 2], projection: super::super::plan::IDENTITY, inverse_projection: super::super::plan::IDENTITY,
+        };
         let words = constants([1920, 1080], Some(view), true).map(f32::from_bits);
         assert_eq!(constants([1920, 1080], Some(view), true)[..4], [1920, 1080, NOV.to_bits(), 1]);
         assert_eq!(constants([1920, 1080], Some(view), true)[15], 1);
@@ -560,7 +601,8 @@ mod tests {
         assert_eq!(words[12..15], [0.7615, -0.6477, -0.0252]);
         let flat = super::super::View { scale: [0.0, 2.4], ..view };
         assert_eq!(constants([1920, 1080], Some(flat), false)[3], 0);
-        assert_eq!(constants([1920, 1080], None, false), [1920, 1080, NOV.to_bits(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(constants([1920, 1080], None, false)[..3], [1920, 1080, NOV.to_bits()]);
+        assert_eq!(constants([1920, 1080], None, false)[3..], [0; 17]);
     }
 
     fn normalized(n: [f32; 3]) -> [f32; 3] {
@@ -664,32 +706,27 @@ mod tests {
         assert!(!unwritten([0; 4], [7, 0, 0, 0], [0; 4]), "gloss alone");
     }
 
-    /// The pass on the software adapter: GTA VI-encoded texels in, the guides out as the CPU
-    /// reads them ([`reference`]), and NVIDIA's values for a texel nothing wrote. Returns early
-    /// without a WARP adapter.
     #[test]
     fn the_pass_makes_the_guides_on_warp() {
         use crate::indirect::tests::WarpHarness;
+        use windows::core::Interface;
         let Some(mut gpu) = WarpHarness::new() else { return };
-        let made = match Made::new(&gpu.device, GTA) {
-            Ok(made) => made,
-            Err(e) => {
-                eprintln!("the pass did not compile here ({e}); nothing checked");
-                return;
-            }
-        };
-        const W: u32 = 5;
-        let normals = [normalized([0.2, 0.5, 0.8]), normalized([-0.6, 0.1, -0.7]), normalized([0.0, -0.9, 0.1]), normalized([0.7, -0.7, -0.2])];
-        // Four texels of geometry (the third black, without F0), then one nothing wrote.
-        let mut gbuffer: Vec<[u8; 4]> = normals.iter().zip([10u8, 128, 200, 255]).map(|(&n, g)| encode_like_the_title(n, g)).collect();
-        gbuffer.push([0; 4]);
-        let albedo = [[255u8, 128, 0, 255], [10, 20, 30, 255], [0, 0, 0, 255], [255, 255, 255, 255], [0; 4]];
-        let specular = [[36u8, 36, 36, 0], [250, 200, 150, 0], [0, 0, 0, 0], [128, 128, 128, 0], [0; 4]];
-        let (readback, mapped, _) = gpu.shared_buffer(3 * 256);
+        let made = Made::new(&gpu.device, GTA).expect("compile RR guides on WARP");
+        const W: u32 = 10;
+        const H: u32 = 2;
+        let front = normalized([0.2, 0.5, 0.8]);
+        let side = normalized([-0.6, 0.1, -0.7]);
+        let normals = [front, front, side, normalized([0.7, -0.7, -0.2]), front, front, front, side, front, front];
+        let mut gbuffer = std::array::from_fn::<_, { W as usize }, _>(|x| encode_like_the_title(normals[x], 10 + x as u8 * 25));
+        gbuffer[4] = [0; 4];
+        let albedo = [[255u8, 128, 0, 255], [10, 20, 30, 255], [0, 0, 0, 255], [255; 4], [0; 4], [255; 4], [255; 4], [255; 4], [255; 4], [255; 4]];
+        let specular = [[36u8, 36, 36, 0], [250, 200, 150, 0], [0; 4], [128, 128, 128, 0], [0; 4], [128; 4], [128; 4], [128; 4], [128; 4], [128; 4]];
+        const STRIDE: usize = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize;
+        let (readback, mapped, _) = gpu.shared_buffer((6 * STRIDE) as u64);
         // SAFETY: every resource and descriptor stays alive until the harness has waited for
         // the list; the transitions and view formats agree with the resources.
         unsafe {
-            let rt = |format: DXGI_FORMAT| {
+            let rt = |format: DXGI_FORMAT, width: u32, height: u32| {
                 let mut texture: Option<ID3D12Resource> = None;
                 gpu.device
                     .CreateCommittedResource(
@@ -697,8 +734,8 @@ mod tests {
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: u64::from(W),
-                            Height: 1,
+                            Width: u64::from(width),
+                            Height: height,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
                             Format: format,
@@ -714,12 +751,15 @@ mod tests {
                 texture.unwrap()
             };
             // The albedo as the title has it: a typeless texture rendered through an sRGB view.
-            let albedo_rt = rt(DXGI_FORMAT_R8G8B8A8_TYPELESS);
-            let normal_rt = rt(DXGI_FORMAT_R8G8B8A8_UNORM);
-            let specular_rt = rt(DXGI_FORMAT_R8G8B8A8_UNORM);
+            let albedo_rt = rt(DXGI_FORMAT_R8G8B8A8_TYPELESS, W, H);
+            let normal_rt = rt(DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
+            let specular_rt = rt(DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
+            let hit_rt = rt(DXGI_FORMAT_R16G16_FLOAT, W / 2, H / 2);
+            let owner_rt = rt(DXGI_FORMAT_R32_UINT, W / 2, H / 2);
+            let depth_rt = rt(DXGI_FORMAT_R32_FLOAT, W, H);
             let rtvs: ID3D12DescriptorHeap = gpu
                 .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 3, ..Default::default() })
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 6, ..Default::default() })
                 .unwrap();
             let rtv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let rtv = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + i * rtv_step };
@@ -734,38 +774,60 @@ mod tests {
                 gpu.device.CreateRenderTargetView(*t, Some(&unorm), rtv(i));
             }
             let l = gpu.list.clone();
+            gpu.device.CreateRenderTargetView(&hit_rt, None, rtv(3));
+            gpu.device.CreateRenderTargetView(&owner_rt, None, rtv(4));
+            gpu.device.CreateRenderTargetView(&depth_rt, None, rtv(5));
+            for (x, (distance, owner)) in [(17.5, 3), (-1.0, 2), (4.5, 3), (2.75, 2), (5.0, 32)].into_iter().enumerate() {
+                let rect = windows::Win32::Foundation::RECT { left: x as i32, right: x as i32 + 1, top: 0, bottom: 1 };
+                l.ClearRenderTargetView(rtv(3), &[distance, 123.0 + x as f32, 0.0, 0.0], Some(&[rect]));
+                l.ClearRenderTargetView(rtv(4), &[(owner << 24) as f32; 4], Some(&[rect]));
+            }
+            l.ClearRenderTargetView(rtv(5), &[0.25; 4], None);
+            let foreground = windows::Win32::Foundation::RECT { left: 0, right: 1, top: 0, bottom: 1 };
+            l.ClearRenderTargetView(rtv(5), &[0.5; 4], Some(&[foreground]));
+            let masked_foreground = windows::Win32::Foundation::RECT { left: 8, right: 10, top: 0, bottom: 1 };
+            l.ClearRenderTargetView(rtv(5), &[0.5; 4], Some(&[masked_foreground]));
             for (i, texels) in [&albedo[..], &gbuffer[..], &specular[..]].iter().enumerate() {
                 for (x, texel) in texels.iter().enumerate() {
                     let colour = texel.map(|b| f32::from(b) / 255.0);
                     l.ClearRenderTargetView(
                         rtv(i),
                         &colour,
-                        Some(&[windows::Win32::Foundation::RECT { left: x as i32, right: x as i32 + 1, top: 0, bottom: 1 }]),
+                        Some(&[windows::Win32::Foundation::RECT { left: x as i32, right: x as i32 + 1, top: 0, bottom: H as i32 }]),
                     );
                 }
             }
             let to_read = |t: &ID3D12Resource| {
                 crate::host::transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES(0xc0))
             };
-            crate::barstat::rb(&l, &[to_read(&albedo_rt), to_read(&normal_rt), to_read(&specular_rt)]);
-            let outputs = [FORMAT, FORMAT, FORMAT, HIT_FORMAT].map(|format| texture(&gpu.device, [W, 1], format).unwrap());
+            crate::barstat::rb(&l, &[to_read(&albedo_rt), to_read(&normal_rt), to_read(&specular_rt), to_read(&hit_rt), to_read(&owner_rt), to_read(&depth_rt)]);
+            let outputs = [FORMAT, FORMAT, FORMAT, HIT_FORMAT].map(|format| texture(&gpu.device, [W, H], format).unwrap());
             let inputs = [
                 Input { texture: albedo_rt.clone(), view_format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.0 as u32 },
                 Input { texture: normal_rt.clone(), view_format: 28 },
                 Input { texture: normal_rt.clone(), view_format: 28 },
                 Input { texture: specular_rt.clone(), view_format: 28 },
             ];
-            let heap = views(&gpu.device, &inputs, None, &outputs).unwrap();
-            encode(&l, &made, &heap, &outputs, &constants([W, 1], None, false));
-            for (i, output) in outputs.iter().take(3).enumerate() {
+            let hit = HitInputs {
+                textures: [hit_rt, owner_rt, depth_rt],
+                stamp: [0; 2].map(|_| super::super::hit::buffer(&gpu.device).unwrap()),
+            };
+            let [stamp, clock] = &hit.stamp;
+            let heap = views(&gpu.device, &inputs, Some(&hit), &outputs).unwrap();
+            let mut words = constants([W, H], None, false);
+            words[15] = 1;
+            words[16] = 1.0f32.to_bits();
+            words[18] = 0.25f32.to_bits();
+            encode(&l, &made, &heap, &outputs, &words, Some(&hit));
+            let copy = |i, output: &ID3D12Resource| {
                 crate::barstat::rb(&l, &[crate::host::transition(output, D3D12_RESOURCE_STATES(STATE as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let destination = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&readback),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: i as u64 * 256,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: FORMAT, Width: W, Height: 1, Depth: 1, RowPitch: 256 },
+                            Offset: (i * STRIDE) as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: output.GetDesc().Format, Width: W, Height: H, Depth: 1, RowPitch: 256 },
                         },
                     },
                 };
@@ -775,25 +837,59 @@ mod tests {
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                crate::barstat::rb(&l, &[crate::host::transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES(STATE as i32))]);
+            };
+            for (i, output) in outputs.iter().enumerate() {
+                copy(i, output);
             }
-            gpu.submit_and_wait();
-            let bytes = std::slice::from_raw_parts(mapped, 3 * 256);
+            let clock_at = |list: &ID3D12GraphicsCommandList, epoch| {
+                let common = D3D12_RESOURCE_STATE_COMMON;
+                let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+                crate::barstat::rb(list, &[crate::host::transition(clock, common, dest)]);
+                super::super::hit::write(&list.cast().unwrap(), clock, 0, &[epoch]);
+                crate::barstat::rb(list, &[crate::host::transition(clock, dest, common)]);
+            };
+            clock_at(&l, 2);
+            encode(&l, &made, &heap, &outputs, &words, Some(&hit));
+            copy(4, &outputs[3]);
+            assert!(super::super::hit::mark(&l, stamp, clock, [0.0, 0.0]));
+            encode(&l, &made, &heap, &outputs, &words, Some(&hit));
+            copy(5, &outputs[3]);
+            let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let tile: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            clock_at(&tile, 1);
+            assert!(super::super::hit::mark(&tile, stamp, clock, [0.25, 0.0]));
+            gpu.submit_with_prefix_and_wait(Some(&tile));
+            let bytes = std::slice::from_raw_parts(mapped, 6 * STRIDE);
             let half_at = |at: usize| {
                 let h = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
                 let (sign, exp, man) = (h >> 15, i32::from((h >> 10) & 0x1f), f32::from(h & 0x3ff));
                 let v = if exp == 0 { man * 2f32.powi(-24) } else { (1.0 + man / 1024.0) * 2f32.powi(exp - 15) };
                 if sign == 1 { -v } else { v }
             };
-            let texel = |image: usize, x: usize| [0, 1, 2, 3].map(|c| half_at(image * 256 + x * 8 + c * 2));
+            let texel = |image: usize, x: usize| [0, 1, 2, 3].map(|c| half_at(image * STRIDE + x * 8 + c * 2));
             let srgb_to_linear = |b: u8| {
                 let c = f32::from(b) / 255.0;
                 if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
             };
             assert_eq!(
                 (0..W as usize).map(|x| unwritten(albedo[x], gbuffer[x], specular[x])).collect::<Vec<_>>(),
-                [false, false, false, false, true]
+                [false, false, false, false, true, false, false, false, false, false]
             );
             for x in 0..W as usize {
+                for y in 0..H as usize {
+                    let distance = |i| {
+                        let offset = i * STRIDE + y * 256 + x * 4;
+                        f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+                    };
+                    let foreground = if y == 0 { 0.0 } else { 17.5 };
+                    let neighbor = if y == 0 { 0.0 } else { 2.75 };
+                    let expected = [foreground, 17.5, 0.0, 0.0, 65504.0, 4.5, 2.75, 0.0, neighbor, neighbor];
+                    assert_eq!(distance(3), expected[x], "hit distance {x},{y}");
+                    let rejected = if x == 4 { 65504.0 } else { 0.0 };
+                    assert_eq!(distance(4), rejected, "previous present at {x},{y}");
+                    assert_eq!(distance(5), rejected, "different jitter at {x},{y}");
+                }
                 let sky = unwritten(albedo[x], gbuffer[x], specular[x]);
                 let (n, roughness, spec) =
                     if sky { ([0.0; 3], 0.0, [0.0; 3]) } else { reference(GTA, gbuffer[x], gbuffer[x], specular[x]) };

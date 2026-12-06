@@ -5572,6 +5572,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if ![x, y, z].contains(&0) {
+            self.capture_alpha_reflections(list, p);
+        }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         #[cfg(windows)]
         if crate::hwrt::requested()
@@ -5596,6 +5600,65 @@ impl State {
             self.host_roots[1] = 0;
         }
         self.finish_depth_writes(list);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn capture_alpha_reflections(&self, list: &HostList, p: &HostPipeline) {
+        let Some(shader) = p.stages.first().map(|stage| stage.shader.hash.as_str()) else { return };
+        let (view_slot, flag_slot) = match shader {
+            "b7953a05b189dfc1" => (80, None),
+            "34992f2b65a789a5" => (160, Some(48)),
+            "1069ceb574bc92ca" => (96, Some(40)),
+            _ => return,
+        };
+        let roots = self.roots_ref(true).as_slice();
+        let [Root::Table(scene), Root::Table(layer), ..] = roots else { return };
+        let Some(View::Shader(owner, _)) = crate::descriptor::view(scene + 936 * 4) else { return };
+        let Some(owner) = crate::resource::made_copy(owner as This) else { return };
+        // SAFETY: the title's bound texture has a live host copy.
+        let owner_desc = unsafe { owner.texture.GetDesc() };
+        let base = [owner_desc.Width as u32, owner_desc.Height];
+        let frame = crate::queue::presented() + 1;
+        let Some(capture) = crate::capture::RrSequence::alpha(frame, base) else { return };
+        let (ray, flags) = if let Some(flag_slot) = flag_slot {
+            let Some(View::Shader(ray, _)) = crate::descriptor::view(layer + 16 * 4) else { return };
+            let flags = match crate::descriptor::view(layer + flag_slot * 4) {
+                Some(View::Shader(resource, _)) => crate::resource::made_copy(resource as This),
+                _ => None,
+            };
+            (ray, flags)
+        } else {
+            let Some(View::Unordered(ray, _, _)) = crate::descriptor::view(layer + 56 * 4) else { return };
+            (ray, None)
+        };
+        let Some(ray) = crate::resource::made_copy(ray as This) else { return };
+        let Some(View::Constant(address, 480)) = crate::descriptor::view(layer + view_slot * 4) else { return };
+        let mut bytes = [0; 480];
+        if !crate::host::read_into(address as *const u8, &mut bytes) {
+            return;
+        }
+        let Some(view) = crate::streamline::rr::View::of_constants(&bytes) else { return };
+        // SAFETY: the title's bound texture has a live host copy.
+        let ray_desc = unsafe { ray.texture.GetDesc() };
+        let half = base.map(|extent| extent / 2);
+        if owner_desc.Format.0 != 17 || ray_desc.Format.0 != 34 || ray_desc.Width != u64::from(half[0]) || ray_desc.Height != half[1] {
+            return;
+        }
+        let jitter = [0, 1].map(|i| view.jitter[i] * base[i] as f32 * [-0.5, 0.5][i]);
+        let forward = [0, 1, 2].map(|i| -view.view_to_world[2][i]);
+        let before = flag_slot.is_none();
+        tracing::info!(frame, list = list as *const HostList as usize, shader, ?base, roi = ?capture.roi, ?jitter, ?forward, position = ?view.position,
+            owner_serial = owner.serial, distance_serial = ray.serial, before, "RR alpha reflection capture");
+        capture.save(list, &owner.texture, 0xc0, if before { "alpha-owner-before-fallback" } else { "alpha-owner-temporal" }, base);
+        capture.save(list, &ray.texture, if before { 0x8 } else { 0xc0 },
+            if before { "alpha-hit-before-fallback" } else { "alpha-hit-temporal-input" }, half);
+        if let Some(flags) = flags {
+            // SAFETY: the title's bound texture has a live host copy.
+            let desc = unsafe { flags.texture.GetDesc() };
+            if desc.Format.0 == 42 && desc.Width == u64::from(half[0]) && desc.Height == half[1] {
+                capture.save(list, &flags.texture, 0xc0, "alpha-ray-owners", half);
+            }
+        }
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
@@ -7139,8 +7202,12 @@ impl State {
         out
     }
 
-    fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::streamline::fsr::ml_active() {
+    fn record_velocity_camera(&self, list: &HostList) {
+        let fsr = crate::streamline::fsr::ml_active();
+        let rr = crate::streamline::rr::asked();
+        #[cfg(feature = "diagnostics")]
+        let rr = rr || crate::capture::RrSequence::enabled() || crate::streamline::replay_pose::requested();
+        if !fsr && !rr {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
@@ -7154,7 +7221,16 @@ impl State {
         let Some(handle) = table.checked_add(8 * 4) else { return };
         let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
         let Some(viewport) = self.viewports.first() else { return };
-        crate::streamline::fsr::camera::record(list, address, size, [viewport.Width, viewport.Height]);
+        let viewport = [viewport.Width, viewport.Height];
+        if fsr {
+            crate::streamline::fsr::camera::record(list, address, size, viewport);
+        }
+        if rr && size == 480 {
+            let mut bytes = [0; 480];
+            if crate::host::read_into(address as *const u8, &mut bytes) {
+                crate::streamline::rr::note_view(&bytes, viewport);
+            }
+        }
     }
 
     pub(crate) fn draw(
@@ -7205,7 +7281,24 @@ impl State {
                 viewports(list, &self.viewports);
             }
             if count == 3 && instances == 1 {
-                self.record_framegen_camera(list);
+                self.record_velocity_camera(list);
+                if crate::streamline::rr::hit::requested()
+                    && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                    && p.stages.iter().any(|s| s.shader.hash == "66d484832187660b")
+                    && p.stages.iter().any(|s| matches!(s.shader.hash.as_str(), "b0b1393933688a5a" | "791a92afb55bdaf6"))
+                    && let Some(Root::Table(inputs)) = self.roots_ref(false).first()
+                    && let Some(View::Shader(depth, _)) = crate::descriptor::view(inputs + 752 * 4)
+                    && let Some(Root::Table(table)) = self.roots_ref(false).get(1)
+                    && let Some(View::Shader(hit, _)) = crate::descriptor::view(table + 8 * 4)
+                    && let Some(View::Shader(owners, _)) = crate::descriptor::view(table + 32 * 4)
+                    && let Some(View::Constant(address, 480)) = crate::descriptor::view(table + 96 * 4)
+                    && let Some(viewport) = self.viewports.first()
+                {
+                    let mut bytes = [0; 480];
+                    if crate::host::read_into(address as *const u8, &mut bytes) {
+                        crate::streamline::rr::hit::note(list, hit, owners, depth, [viewport.Width, viewport.Height], &bytes);
+                    }
+                }
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
@@ -7677,29 +7770,6 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        // Ray Reconstruction's camera: the title's per-view constants, which the reflections'
-        // temporal resolve (`sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics`) reads at s1+152.
-        if kind == DISPATCH
-            && crate::streamline::rr::asked()
-            && p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a")
-            && let Some(Root::Table(table)) = self.roots_ref(true).get(1)
-            && let Some(View::Constant(address, 480)) = crate::descriptor::view(table + 152 * 4)
-        {
-            let mut bytes = [0u8; 480];
-            if crate::host::read_into(address as *const u8, &mut bytes) {
-                crate::streamline::rr::note_view(&bytes);
-            }
-        }
-        // Its reflections' hit distance, which their spatial filter
-        // (`sr_denoising:CS_SpatialFilter_Std`) reads at s1+56.
-        if kind == DISPATCH
-            && crate::streamline::rr::asked()
-            && p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some(Root::Table(table)) = self.roots_ref(true).get(1)
-            && let Some(View::Shader(resource, _)) = crate::descriptor::view(table + 56 * 4)
-        {
-            crate::streamline::rr::note_hit_distance(resource);
-        }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
             self.clear_miss_image(list, p);
@@ -7940,6 +8010,10 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("ei.prepare_bind", &mut mark);
+            #[cfg(feature = "diagnostics")]
+            if kind == DISPATCH && max != 0 {
+                self.capture_alpha_reflections(list, p);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -8827,7 +8901,8 @@ fn describe(view: Option<&View>) -> String {
         crate::resource::host_made(r).map(|t| {
             // SAFETY: a live resource.
             let d = unsafe { t.GetDesc() };
-            format!("{}x{} f{} flags {:#x} of {r:?}", d.Width, d.Height, d.Format.0, d.Flags.0)
+            let address = crate::resource::copy_state(r).map_or(0, |(_, _, address)| address);
+            format!("{}x{} f{} flags {:#x} of {r:?} at {address:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)
         })
     };
     match view {

@@ -273,6 +273,8 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+#[cfg(feature = "diagnostics")]
+pub mod replay_pose;
 pub(crate) mod rr;
 pub use rr::FILES as RR_FILES;
 
@@ -386,6 +388,7 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    rr_camera: Option<(u64, rr::View)>,
     /// Frame generation: on, and the frames shown for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
@@ -396,6 +399,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    rr_camera: None,
     framegen_on: false,
     framegen_times: 0,
     reflex_mode: abi::REFLEX_OFF,
@@ -2570,7 +2574,34 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     // (`DARNER_CARD_TIMES=1`: the evaluation's own time on the card.)
     let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
     // Ray Reconstruction's G-buffer guides, prepared on the same list; none: SR, said why ([`rr`]).
-    let guides = rr::gather(host, &camera);
+    let guides = rr::gather(
+        host, &camera, up.resources[DEPTH].0 as usize, textures[DEPTH].as_ref(), textures[MOTION].as_ref().map(|(motion, _)| motion),
+    );
+    #[cfg(feature = "diagnostics")]
+    let sequence = crate::capture::RrSequence::next(id, camera.render);
+    #[cfg(feature = "diagnostics")]
+    if let Some(sequence) = sequence {
+        for (slot, name, size) in [(COLOUR, "input", camera.render), (OUTPUT, "before", camera.output), (MOTION, "scene-motion", camera.motion_size())] {
+            if let Some((texture, state)) = &textures[slot] {
+                sequence.save(host, texture, *state, name, size);
+            }
+        }
+        if let Some(guides) = &guides {
+            for (texture, state, kind) in &guides.textures {
+                let name = match *kind {
+                    abi::BUFFER_ALBEDO => "albedo",
+                    abi::BUFFER_SPECULAR_ALBEDO => "specular-albedo",
+                    abi::BUFFER_NORMAL_ROUGHNESS => "normal-roughness",
+                    abi::BUFFER_NORMALS => "normals",
+                    abi::BUFFER_ROUGHNESS => "roughness",
+                    abi::BUFFER_SPECULAR_HIT_DISTANCE => "hit-distance",
+                    abi::BUFFER_SPECULAR_MOTION_VECTORS => "specular-motion",
+                    _ => continue,
+                };
+                sequence.save(host, texture, *state, name, camera.render);
+            }
+        }
+    }
     let recorded = record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_ref());
     crate::cardmeter::end(&host.list, timed);
     let recorded = match recorded {
@@ -2582,6 +2613,19 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             return fail(&why) || pass_recorded;
         }
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some(sequence) = sequence {
+        if let Some((texture, state)) = &textures[OUTPUT] {
+            sequence.save(host, texture, *state, "output", camera.output);
+        }
+        let view = match &guides {
+            Some(guides) => guides.view,
+            None => rr::velocity_view(&camera, crate::queue::presented() + 1),
+        };
+        tracing::info!(id, rr = recorded.rr, reset = recorded.reset, jitter = ?recorded.jitter,
+            pre_exposure = up.pre_exposure, position = ?view.map(|v| v.position),
+            forward = ?view.map(|v| [0, 1, 2].map(|i| -v.view_to_world[2][i])), "Ray Reconstruction sequence frame");
+    }
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
     if let Some((output, state)) = textures[OUTPUT].as_ref() {
@@ -2642,6 +2686,10 @@ fn formats(textures: &Textures) -> Vec<i32> {
 
 /// What [`record`] recorded.
 struct Recorded {
+    #[cfg(feature = "diagnostics")]
+    rr: bool,
+    #[cfg(feature = "diagnostics")]
+    reset: bool,
     mode: u32,
     optimal: Option<[u32; 2]>,
     /// Another mode or size than the last time.
@@ -2854,7 +2902,7 @@ fn record_guided(
     // against it (a smear, worst where depth tells most apart). Off: the
     // planes as named, as upscaling was recorded before.
     let in_order = dlss_planes_order_on();
-    let mut constants = camera.for_upscaling(in_order).constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.for_upscaling(in_order || guides.is_some()).constants(plan.asked.jitter, plan.asked.mvec);
     // Ray Reconstruction and SR keep histories of their own: the one that takes over from the
     // other starts from what it last saw, frames or minutes ago, unless told to start anew.
     let by_rr_planned = guides.is_some();
@@ -2862,12 +2910,28 @@ fn record_guided(
         constants.reset = abi::TRUE;
     }
     // Ray Reconstruction reads its world-space guides and reflections by the title's camera.
-    if by_rr_planned && let Some(v) = rr::view() {
+    let previous = calls.rr_camera.take();
+    let rr_view = guides.and_then(|guides| guides.view);
+    if let Some(v) = rr_view {
         let axis = |row: usize, sign: f32| std::array::from_fn(|i| sign * v.view_to_world[row][i]);
         constants.camera_pos = v.position;
         constants.camera_right = axis(0, 1.0);
         constants.camera_up = axis(1, 1.0);
         constants.camera_fwd = axis(2, -1.0);
+        constants.camera_view_to_clip = v.projection;
+        constants.clip_to_camera_view = v.inverse_projection;
+        constants.camera_fov = 2.0 * v.scale[1].recip().atan();
+        constants.camera_aspect_ratio = v.scale[1] / v.scale[0];
+        if !changed && constants.reset == abi::FALSE
+            && let Some((index, previous)) = previous
+            && index.checked_add(1) == Some(id)
+        {
+            constants.clip_to_prev_clip = v.clip_to_previous(&previous);
+            constants.prev_clip_to_clip = previous.clip_to_previous(&v);
+            once!(info, "Ray Reconstruction: consecutive velocity-pass cameras supply the clip transforms");
+        } else {
+            constants.reset = abi::TRUE;
+        }
     }
     if in_order {
         // The jitter sequence and the rest of what upscaling is told, now and then: a smear
@@ -2922,6 +2986,7 @@ fn record_guided(
     });
     let over_budget = match by_rr {
         Some(over_budget) => {
+            calls.rr_camera = rr_view.map(|view| (id, view));
             rr::took(true);
             over_budget
         }
@@ -2958,6 +3023,10 @@ fn record_guided(
         spent(T_UPSCALE, began);
     }
     Ok(Recorded {
+        #[cfg(feature = "diagnostics")]
+        rr: by_rr.is_some(),
+        #[cfg(feature = "diagnostics")]
+        reset: constants.reset == abi::TRUE,
         mode,
         optimal: optimal_of_mode(mode),
         changed,
