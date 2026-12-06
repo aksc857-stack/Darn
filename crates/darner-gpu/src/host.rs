@@ -12581,6 +12581,7 @@ impl Host {
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             crate::fullscreen::picture(width, height);
+            crate::fullscreen::ask_ensure(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13238,6 +13239,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
+    // Full screen asked for at the start, once the picture's size is known
+    // (`crate::fullscreen::ask_ensure`).
+    if message >= 0xC000 && message == crate::fullscreen::ensure_message() {
+        if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+            ensure_borderless(HWND(hwnd));
+        }
+        return true;
+    }
     if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
         return false;
     }
@@ -13245,6 +13254,40 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         switch_borderless(HWND(hwnd));
     }
     true
+}
+
+/// Makes `hwnd` a borderless window over its monitor if it is not one, and
+/// if it is, places it again by the picture's size as it is known now. On
+/// the window's thread.
+fn ensure_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let is = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd.0 as usize);
+    if !is {
+        tracing::info!("full screen: the window was not full screen when its swap chain was made; made so now");
+        switch_borderless(hwnd);
+        return;
+    }
+    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    unsafe {
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return;
+        }
+        let (m, bars) = crate::fullscreen::area(hwnd, monitor.rcMonitor);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+        match bars {
+            Some(screen) => crate::fullscreen::backdrop(hwnd, screen),
+            None => crate::fullscreen::remove_backdrop(hwnd),
+        }
+    }
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

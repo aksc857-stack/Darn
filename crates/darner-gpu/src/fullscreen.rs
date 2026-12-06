@@ -85,18 +85,15 @@ fn fit_box(screen_w: i32, screen_h: i32, content_w: i32, content_h: i32, stretch
 /// Where a full-screen `hwnd` goes on `monitor` (its whole rectangle):
 /// the window's rectangle, and the rectangle a black backdrop covers
 /// behind it, if bars show.
-pub(crate) fn area(hwnd: HWND, monitor: RECT) -> (RECT, Option<RECT>) {
+pub(crate) fn area(_hwnd: HWND, monitor: RECT) -> (RECT, Option<RECT>) {
     let (sw, sh) = asked_area().unwrap_or((monitor.right - monitor.left, monitor.bottom - monitor.top));
     let screen = RECT { left: monitor.left, top: monitor.top, right: monitor.left + sw, bottom: monitor.top + sh };
     let (cw, ch) = match PICTURE.load(Ordering::Relaxed) {
-        0 => {
-            let mut client = RECT::default();
-            // SAFETY: a plain query of a window of this process.
-            match unsafe { GetClientRect(hwnd, &mut client) } {
-                Ok(()) => (client.right - client.left, client.bottom - client.top),
-                Err(_) => (0, 0),
-            }
-        }
+        // Not known before the swap chain is made. The window's client area
+        // is not the picture's shape then (it still has its frame, and the
+        // system may have cut it to the screen): the whole screen is taken,
+        // and [`ask_ensure`] places the window again once the size is known.
+        0 => (0, 0),
         size => ((size >> 32) as i32, (size & 0xFFFF_FFFF) as i32),
     };
     let (x, y, w, h) = fit_box(sw, sh, cw, ch, fill() == Fill::Stretch);
@@ -212,6 +209,29 @@ pub fn at_start(hwnd: *mut std::ffi::c_void) {
         return;
     }
     crate::host::switch_borderless(HWND(hwnd));
+}
+
+/// The message that has the picture's window, on its own thread, made full
+/// screen as `DARNER_FULLSCREEN` asks (`crate::host::alt_enter` takes it).
+pub(crate) fn ensure_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: a plain registration of a name.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("darner-fullscreen-ensure")) })
+}
+
+/// The swap chain is made in `hwnd` and the picture's size is known: with
+/// `DARNER_FULLSCREEN`, the window is asked to cover its screen now if
+/// [`at_start`] did not make it do so, and to take its place again by the
+/// picture's real shape if it did. Posted: the window is another thread's.
+pub(crate) fn ask_ensure(hwnd: HWND) {
+    if asked().is_none() || hwnd.0.is_null() {
+        return;
+    }
+    let message = ensure_message();
+    // SAFETY: a plain post to a window of this process.
+    if message == 0 || unsafe { PostMessageW(Some(hwnd), message, Default::default(), Default::default()) }.is_err() {
+        tracing::warn!("full screen: the window could not be asked to take its place again");
+    }
 }
 
 #[cfg(test)]
