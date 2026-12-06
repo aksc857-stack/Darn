@@ -6,6 +6,7 @@ python3 scripts/linux_cgroup_sample.py /sys/fs/cgroup/.../trial.service --second
 import argparse
 import csv
 import datetime as dt
+import errno
 import os
 from pathlib import Path
 import sys
@@ -24,6 +25,16 @@ CGROUP_FILES = {
 FIELDS = ("utc", "monotonic_ns", "phase", "host_available_bytes", "host_psi", *CGROUP_FILES, "errors")
 
 
+def cgroup_removed(group_fd):
+    # cgroupfs can keep st_nlink nonzero on an open directory after removal.
+    # cgroup.procs exists on all live v2 groups, regardless of controller setup.
+    try:
+        os.stat("cgroup.procs", dir_fd=group_fd)
+    except OSError as exc:
+        return exc.errno == errno.ENOENT
+    return False
+
+
 class HostRecorder:
     def __init__(self, stream):
         self.stream = stream
@@ -32,7 +43,7 @@ class HostRecorder:
         stream.flush()
 
     def record(self, group_fd, phase="sample"):
-        """group_fd pins one cgroup instance, even if systemd reuses its name."""
+        """Write a row and return False when the pinned cgroup has disappeared."""
         row = {"utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                "monotonic_ns": time.monotonic_ns(), "phase": phase}
         errors = []
@@ -46,9 +57,10 @@ class HostRecorder:
             row["host_psi"] = "|".join(Path("/proc/pressure/memory").read_text().splitlines())
         except OSError as exc:
             errors.append(f"host PSI: {exc.strerror}")
+        removed = group_fd is not None and cgroup_removed(group_fd)
         if group_fd is None:
             errors.append("awaiting cgroup")
-        elif os.fstat(group_fd).st_nlink == 0:
+        elif removed:
             errors.append("cgroup removed")
         else:
             for key, name in CGROUP_FILES.items():
@@ -60,6 +72,7 @@ class HostRecorder:
         row["errors"] = "|".join(errors)
         self.writer.writerow(row)
         self.stream.flush()
+        return not removed
 
 
 def main():
@@ -74,8 +87,7 @@ def main():
         recorder = HostRecorder(sys.stdout)
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
-            recorder.record(fd)
-            if os.fstat(fd).st_nlink == 0:
+            if not recorder.record(fd):
                 break
             time.sleep(min(1, max(0, deadline - time.monotonic())))
         recorder.record(fd, "final")

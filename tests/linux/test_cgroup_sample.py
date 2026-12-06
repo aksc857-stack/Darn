@@ -14,13 +14,14 @@ class HostRecorderTests(unittest.TestCase):
     def test_partial_controller_read_does_not_drop_host_row(self):
         with tempfile.TemporaryDirectory() as tmp:
             group = Path(tmp)
+            (group / "cgroup.procs").touch()
             (group / "memory.events").write_text("high 42\noom 0\n")
             fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 stream = io.StringIO()
                 recorder = HostRecorder(stream)
                 recorder.record(None)
-                recorder.record(fd)
+                self.assertTrue(recorder.record(fd))
                 rows = list(csv.DictReader(io.StringIO(stream.getvalue())))
             finally:
                 os.close(fd)
@@ -34,6 +35,7 @@ class HostRecorderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = Path(tmp) / "unit"
             group.mkdir()
+            (group / "cgroup.procs").touch()
             fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 stream = io.StringIO()
@@ -56,6 +58,27 @@ class HostRecorderTests(unittest.TestCase):
         self.assertEqual(after["service_bytes"], "")
         self.assertEqual(after["errors"], "cgroup removed")
         self.assertGreater(int(after["monotonic_ns"]), int(before["monotonic_ns"]))
+
+    def test_removed_cgroup_can_keep_a_nonzero_link_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            (group / "cgroup.procs").touch()
+            (group / "memory.current").write_text("42\n")
+            fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                stream = io.StringIO()
+                recorder = HostRecorder(stream)
+                self.assertTrue(recorder.record(fd))
+                (group / "cgroup.procs").unlink()
+                (group / "memory.current").unlink()
+                self.assertGreater(os.fstat(fd).st_nlink, 0)
+                self.assertFalse(recorder.record(fd))
+                active, removed = csv.DictReader(io.StringIO(stream.getvalue()))
+            finally:
+                os.close(fd)
+        self.assertEqual(active["service_bytes"], "42")
+        self.assertEqual(removed["service_bytes"], "")
+        self.assertEqual(removed["errors"], "cgroup removed")
 
 
 if __name__ == "__main__":
