@@ -268,6 +268,11 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            // Diagnostics (`crate::shows`): the slot shows nothing from here
+            // on. Told before it is given back (a thread may take it at once
+            // and write it, and this would then forget that write), and
+            // before its resource is let go (whose end would find the slot).
+            crate::shows::wrote(cpu(heap, self.slot), None, "given back");
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -454,6 +459,8 @@ impl Drop for Ended {
         {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+                // As a kept view's slot ([`Staged`]).
+                crate::shows::wrote(cpu(heap, slot), None, "given back");
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -2538,4 +2545,106 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+    /// A device of WARP, Windows' adapter without a card; none where it
+    /// cannot be made.
+    fn warp() -> Option<ID3D12Device> {
+        // SAFETY: plain creations.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            device
+        }
+    }
+
+    /// A buffer of 64 KiB, held by nothing but what this returns.
+    fn buffer(device: &ID3D12Device) -> ID3D12Resource {
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 64 << 10,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+        .expect("a buffer");
+        buffer.expect("a buffer")
+    }
+
+    /// A staged slot given back (a kept view's, a set's) shows nothing from
+    /// then on: the host's destruction of the object it showed, which its
+    /// view let go after it, finds no descriptor of it (`crate::shows`).
+    #[test]
+    fn slots_given_back_show_nothing() {
+        let Some(device) = warp() else {
+            eprintln!("no WARP device here: not run");
+            return;
+        };
+        // SAFETY: a plain creation and plain queries.
+        let (views, start, step) = unsafe {
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("a view heap");
+            let start = views.GetCPUDescriptorHandleForHeapStart().ptr;
+            (views, start, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+        };
+        use_region(&views, start, step, 0, 4, None);
+        let heap = heap().expect("the staged region");
+        let stale = crate::shows::stale_any;
+
+        // The record sees a destroyed object behind a slot not told of it
+        // (the host destroys an object at its last release, here).
+        let object = buffer(&device);
+        crate::shows::wrote(cpu(heap, 3), Some(&object), "as a buffer view");
+        drop(object);
+        assert!(stale(), "the record did not see the buffer destroyed behind slot 3");
+        crate::shows::wrote(cpu(heap, 3), None, "null");
+        assert!(!stale());
+
+        // A kept view's slot.
+        let object = buffer(&device);
+        crate::shows::wrote(cpu(heap, 0), Some(&object), "as a buffer view");
+        drop(Staged { slot: 0, index: 0, resource: Some(object), why: 0 });
+        assert!(!stale(), "a kept view's slot given back shows the buffer its view let go");
+
+        // A set's slots, two of one buffer.
+        let object = buffer(&device);
+        for slot in [1, 2] {
+            crate::shows::wrote(cpu(heap, slot), Some(&object), "as a buffer view");
+        }
+        drop(Ended::Set(SetInner { slots: vec![1, 2], resources: vec![object], framed: Vec::new() }));
+        assert!(!stale(), "a set's slots given back show the buffer the set let go");
+
+        let mut free = heap.free.lock().unwrap().clone();
+        free.sort_unstable();
+        assert_eq!(free, [0, 1, 2]);
+    }
 }
