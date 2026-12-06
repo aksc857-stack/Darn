@@ -70,6 +70,11 @@ describes to it, and the traversal loops live in 64 of the title's own
 programs. This fork runs the title's builder and traversal as translated
 shaders and emulates the one instruction.
 
+That is the path without `DARNER_HW_RT`. With `DARNER_HW_RT=1` (the section
+above) both obstacles are met another way: the builder's calls become host
+DXR structures, and the traversal loops are lifted to `RayQuery` where the
+translator can account for them.
+
 ## What this fork adds
 
 1. **The builder programs translate** (all 52, with host pipelines on the RX
@@ -132,7 +137,6 @@ after it was given them as an unordered access view.
 | `DARNER_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `DARNER_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `DARNER_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics); every 600 frames a line "bvh trace summary" counts, for the whole run, the copies made while the size's place held another value and the copies that land on another |
-| `DARNER_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `DARNER_BVH_SIZE_ANSWER=0` | leaves compacted-size slots to the builder's own late store (on by default) |
 | `DARNER_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `DARNER_RT_FAULT_MB` | the budget for pages taken by faults (1024 MiB) |
@@ -167,18 +171,11 @@ dispatches, faults and what came.
   2026-11-28, RTX 5080, the summary line of `DARNER_BVH_TRACE`: hundreds of
   copies landing on others right after loading and at cutscene changes, next
   to none in a steady scene).
-- Dynamic structures could overlap each other (8 of 65 good in run light-10,
-  48 of 275 in light-15): the title asks for a new structure's compacted
-  size, reads it one or two frames later without looking whether it is there,
-  takes memory of that size and has the structure copied into it. Our
-  submissions land late, so it could read another structure's size. With
-  `DARNER_BVH_SIZE_ANSWER` (on unless `0`), the builder's prebuild and
-  batched-build methods are watched and its own maximum size for those inputs
-  is in the slot when the title reads it. A slot that holds such an answer
-  keeps it against the builder's late store until the title asks for another
-  kind of information there. Waiting for a submission that asks
-  (`DARNER_BVH_SIZES_WAIT=1`) did not mend it and cost some 20 ms a frame
-  (light-15).
+- For that overlap, with `DARNER_BVH_SIZE_ANSWER` (on unless `0`), the
+  builder's prebuild and batched-build methods are watched and its own
+  maximum size for those inputs is in the slot when the title reads it. A
+  slot that holds such an answer keeps it against the builder's late store
+  until the title asks for another kind of information there.
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`DARNER_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame
