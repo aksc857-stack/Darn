@@ -6,15 +6,17 @@
 //! of our own; [`Text::any_at`] hashes every window of that length in one
 //! pass (a rolling hash). It matches where the text itself would, short of a
 //! 64-bit collision: over a whole cache of the title's shaders (its
-//! `known-shaders.bin`), every label here matched the same programs as its
-//! text did (the `local_cache` tests of `make.rs` and `ambient.rs`). What
-//! each program does is said where its label is defined.
+//! `known-shaders.bin`), every label matched the same programs as its text
+//! did (the `local_cache` tests here, of `darner-gpu`'s `make.rs` and of its
+//! `ambient.rs`). What each program does is said where its label is defined.
+//! Texts given in switches (`DARNER_WAVE_FOLDED_SKIP=` and the like) are
+//! taken the same way ([`Text::of`]).
 
 /// The multiplier of [`hash`]: odd, so every byte counts at every place.
 const BASE: u64 = 0x0000_0100_0000_01B3;
 
 /// `b[0]*BASE^(n-1) + b[1]*BASE^(n-2) + ... + b[n-1]`, wrapping at 2^64.
-pub(crate) const fn hash(bytes: &[u8]) -> u64 {
+pub const fn hash(bytes: &[u8]) -> u64 {
     let mut h = 0u64;
     let mut i = 0;
     while i < bytes.len() {
@@ -26,34 +28,38 @@ pub(crate) const fn hash(bytes: &[u8]) -> u64 {
 
 /// A text a program's container holds, as its length and [`hash`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Text {
+pub struct Text {
     len: usize,
     hash: u64,
 }
 
 impl Text {
-    pub(crate) const fn new(len: usize, hash: u64) -> Self {
+    pub const fn new(len: usize, hash: u64) -> Self {
         Self { len, hash }
     }
 
-    /// The text of `bytes` (tests, with texts of their own).
-    #[cfg(test)]
-    pub(crate) const fn of(bytes: &[u8]) -> Self {
+    /// The text of `bytes` (a switch's text, or a test's own).
+    pub const fn of(bytes: &[u8]) -> Self {
         Self { len: bytes.len(), hash: hash(bytes) }
     }
 
-    pub(crate) const fn len(self) -> usize {
+    pub const fn len(self) -> usize {
         self.len
     }
 
+    /// Whether the text is empty (it is then found nowhere).
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
     /// Whether `bytes` hold the text.
-    pub(crate) fn is_in(self, bytes: &[u8]) -> bool {
+    pub fn is_in(self, bytes: &[u8]) -> bool {
         self.any_at(bytes, |_| true)
     }
 
     /// Whether `bytes` hold the text at a place where `at` (given where the
     /// text starts) says yes; every place is offered, first to last.
-    pub(crate) fn any_at(self, bytes: &[u8], mut at: impl FnMut(usize) -> bool) -> bool {
+    pub fn any_at(self, bytes: &[u8], mut at: impl FnMut(usize) -> bool) -> bool {
         let n = self.len;
         if n == 0 || bytes.len() < n {
             return false;
@@ -79,9 +85,10 @@ impl Text {
 
 /// Each shader of a local `known-shaders.bin` (stage, hash, length,
 /// container; never in the repository), named by `DARNER_KNOWN_SHADERS`:
-/// `f(first 16 hex digits of its hash, container)`. False when unset.
-#[cfg(test)]
-pub(crate) fn each_known(mut f: impl FnMut(&str, &[u8])) -> bool {
+/// `f(first 16 hex digits of its hash, container)`. False when unset. For tests
+/// (this crate's and `darner-gpu`'s).
+#[doc(hidden)]
+pub fn each_known(mut f: impl FnMut(&str, &[u8])) -> bool {
     let Some(path) = std::env::var_os("DARNER_KNOWN_SHADERS") else {
         eprintln!("DARNER_KNOWN_SHADERS not set: skipped");
         return false;

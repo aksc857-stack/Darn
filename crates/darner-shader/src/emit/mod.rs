@@ -140,6 +140,7 @@ mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
+use crate::program_text::Text;
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
@@ -1652,18 +1653,28 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// cost less unfolded on a 32-lane host: the
 /// tiled shadow programs -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
 /// boat scene, picture unchanged (2026-12-02).
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
+const UNFOLDED_BY_DEFAULT: &[Text] = &[LIGHT_ATLAS, TILED_SHADOWS, HAIR_SHADOW_MASKS];
+
+// The texts of the programs named in these lists ([`crate::program_text`]).
+/// The particle light atlas programs.
+const LIGHT_ATLAS: Text = Text::new(10, 0x331F_D1E8_A9F0_8A8D);
+/// The tiled shadow programs.
+const TILED_SHADOWS: Text = Text::new(20, 0x2AE9_8094_A28F_18B9);
+/// The hair shadow masks.
+const HAIR_SHADOW_MASKS: Text = Text::new(31, 0x6DBC_F352_3356_EA62);
+/// The water's tiled light, each of its passes.
+const WATER_TILED_LIGHT: Text = Text::new(23, 0x563C_8DD4_15E9_DDA1);
 
 /// The water's tiled light (the tiled pass, its local-light pass
 /// and the submerged ones, the title, 1.0.2.1). The local-light pass holds 156 console VGPRs, past
 /// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
 /// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
 /// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
-const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
+const FOLDED_FIRST_BY_DEFAULT: &[Text] = &[WATER_TILED_LIGHT];
 
 /// The tiled shadow programs (the cascades, the cascades with alpha and
 /// the others, groups of 256): folded by default, at twice the work per host lane.
-const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
+const PAIR_FIRST_BY_DEFAULT: &[Text] = &[TILED_SHADOWS];
 
 /// Programs given the pair form (wave-wide branches, each console wave's two host waves
 /// meeting on their own, [`lower::pair`]) before folding: `DARNER_PAIR_FIRST=1` names
@@ -1674,7 +1685,7 @@ fn pair_first(c: &Container) -> bool {
     if let Some(on) = TEST_PAIR_FIRST.get() {
         return on && container_holds(c, &pair_first_texts(Some(vec!["1".into()])));
     }
-    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static FIRST: std::sync::OnceLock<Vec<Text>> = std::sync::OnceLock::new();
     let first = FIRST.get_or_init(|| pair_first_texts(env_texts("DARNER_PAIR_FIRST")));
     container_holds(c, first)
 }
@@ -1685,11 +1696,11 @@ thread_local! {
     pub(crate) static TEST_PAIR_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-fn pair_first_texts(set: Option<Vec<String>>) -> Vec<String> {
+fn pair_first_texts(set: Option<Vec<String>>) -> Vec<Text> {
     match set {
-        Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
+        Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.to_vec(),
         Some(t) if t == ["0"] => Vec::new(),
-        Some(t) => t,
+        Some(t) => texts(&t),
         None => Vec::new(),
     }
 }
@@ -1701,21 +1712,23 @@ fn env_texts(name: &str) -> Option<Vec<String>> {
         .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
 }
 
+/// The texts of a switch, as [`Text`]s ([`Text::of`]).
+fn texts(given: &[String]) -> Vec<Text> {
+    given.iter().map(|t| Text::of(t.as_bytes())).collect()
+}
+
 /// Whether a part of `c` holds one of `texts` (a part of a program name...).
-fn container_holds(c: &Container, texts: &[String]) -> bool {
-    texts.iter().any(|t| {
-        let t = t.as_bytes();
-        c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
-    })
+fn container_holds(c: &Container, texts: &[Text]) -> bool {
+    texts.iter().any(|t| c.parts.iter().any(|p| t.is_in(p.data)))
 }
 
 fn fold_named(c: &Container) -> bool {
-    type Texts = std::sync::OnceLock<Option<Vec<String>>>;
+    type Texts = std::sync::OnceLock<Option<Vec<Text>>>;
     static ONLY: Texts = std::sync::OnceLock::new();
     static SKIP: Texts = std::sync::OnceLock::new();
-    let only = ONLY.get_or_init(|| env_texts("DARNER_WAVE_FOLDED_ONLY"));
+    let only = ONLY.get_or_init(|| env_texts("DARNER_WAVE_FOLDED_ONLY").map(|t| texts(&t)));
     let skip = SKIP.get_or_init(|| {
-        env_texts("DARNER_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
+        env_texts("DARNER_WAVE_FOLDED_SKIP").map(|t| texts(&t)).or_else(|| Some(UNFOLDED_BY_DEFAULT.to_vec()))
     });
     only.as_ref().is_none_or(|l| container_holds(c, l)) && !skip.as_ref().is_some_and(|l| container_holds(c, l))
 }
@@ -1723,15 +1736,14 @@ fn fold_named(c: &Container) -> bool {
 /// Programs folded before the wave-wide branches even past [`crate::fold::fits_host_regs`]:
 /// `DARNER_WAVE_FOLDED_FIRST=<text>,...`; unset, [`FOLDED_FIRST_BY_DEFAULT`]; set empty, none.
 fn fold_first(c: &Container) -> bool {
-    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static FIRST: std::sync::OnceLock<Vec<Text>> = std::sync::OnceLock::new();
     let first = FIRST.get_or_init(|| {
-        env_texts("DARNER_WAVE_FOLDED_FIRST")
-            .unwrap_or_else(|| FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect())
+        env_texts("DARNER_WAVE_FOLDED_FIRST").map(|t| texts(&t)).unwrap_or_else(|| FOLDED_FIRST_BY_DEFAULT.to_vec())
     });
     fold_first_in(c, first)
 }
 
-fn fold_first_in(c: &Container, first: &[String]) -> bool {
+fn fold_first_in(c: &Container, first: &[Text]) -> bool {
     container_holds(c, first)
 }
 
@@ -2405,18 +2417,44 @@ mod tests {
         }
     }
 
+    /// A program holding one of the texts is folded first; with none given, none is. Texts of
+    /// the test's own stand for [`super::FOLDED_FIRST_BY_DEFAULT`]'s.
     #[test]
     fn the_waters_tiled_light_is_folded_first() {
         use crate::dxbc::{Container, FourCC, Part};
-        let first: Vec<String> = super::FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect();
+        use crate::program_text::Text;
+        let first = [Text::of(b"ExWaterLight")];
         let holding = |data: &'static [u8]| Container {
             digest: [0; 16],
             version: (0, 0),
             parts: vec![Part { fourcc: FourCC(*b"STAT"), offset: 0, data }],
         };
-        assert!(super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights"), &first));
-        assert!(!super::fold_first_in(&holding(b"ptfx_CS_lightAtlas_Sprite"), &first));
-        assert!(!super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled"), &[]));
+        assert!(super::fold_first_in(&holding(b"ex_water:ExWaterLight_Tiled_LocalLights"), &first));
+        assert!(!super::fold_first_in(&holding(b"ex_fx:ExLightAtlas_Sprite"), &first));
+        assert!(!super::fold_first_in(&holding(b"ex_water:ExWaterLight_Tiled"), &[]));
+        assert_eq!(super::FOLDED_FIRST_BY_DEFAULT, [super::WATER_TILED_LIGHT]);
+        assert_eq!(super::texts(&["ExWaterLight".into()]), first);
+    }
+
+    /// What each label of this crate finds in every shader of a local `known-shaders.bin`
+    /// (`DARNER_KNOWN_SHADERS`), one line a shader, to compare with what the texts found
+    /// before the labels (C12): the shadow programs, the light atlas, the tiled shadows, the
+    /// hair shadow masks and the water's tiled light.
+    #[test]
+    #[ignore]
+    fn the_local_cache_by_label_in_emit() {
+        use crate::program_text::Text;
+        let labels = [
+            super::lower::intersect::SHADOWS,
+            super::LIGHT_ATLAS,
+            super::TILED_SHADOWS,
+            super::HAIR_SHADOW_MASKS,
+            super::WATER_TILED_LIGHT,
+        ];
+        crate::program_text::each_known(|hash, c| {
+            let found: Vec<bool> = labels.iter().map(|t: &Text| t.is_in(c)).collect();
+            println!("emit {hash} {found:?}");
+        });
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc

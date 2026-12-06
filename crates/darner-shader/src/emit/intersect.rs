@@ -28,6 +28,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
+use crate::program_text::Text;
 use crate::resource::BvhNodes;
 
 #[cfg(test)]
@@ -72,8 +73,15 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
 /// the shade (run v10v, a balcony at dusk). `DARNER_SHADOW_RAYS_LIT=1`: as
 /// before, its rays miss too.
 pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_RaytraceShadows";
-    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
+    !shadow_rays_lit() && occlusion_in(container, SHADOWS)
+}
+
+/// The shadow programs' text ([`crate::program_text`]).
+pub(in crate::emit) const SHADOWS: Text = Text::new(18, 0x2B51_0AD3_9F32_78D9);
+
+/// Whether `container` is a shadow program, `shadows` its text (tests give their own).
+pub(in crate::emit) fn occlusion_in(container: &[u8], shadows: Text) -> bool {
+    shadows.is_in(container)
 }
 
 /// `DARNER_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
