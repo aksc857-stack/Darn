@@ -78,6 +78,7 @@ the logs and what to include.
 |---|---|---|---|
 | `DARNER_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
 | `DARNER_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `DARNER_THIN=1` or `DARNER_ASYNC_SUBMIT=1` (the line of submissions) |
+| `DARNER_FRAMEGEN_X` | `0`, `2`..`6` | `2` (with `DARNER_FRAMEGEN=1`) | frames shown for each one rendered, no more than the card and driver generate; `0`: ready but off until the F1 menu asks. `darner play` sets it from the F1 FRAME GENERATION row |
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
@@ -396,8 +397,12 @@ focus.
   `DARNER_STREAMLINE_PRESENT=1` gives it the presents.
 - HDR output (a 16-bit float swap chain) is not supported by frame generation
   (status 4).
-- Video memory: the title's FidelityFX context stays allocated beside DLSS's;
-  frame generation needs about 0.5 GB more at 1440p.
+- Video memory: the title's FidelityFX context stays allocated beside DLSS's.
+  Frame generation takes more on top: the README's `DARNER_FRAMEGEN` row
+  allows 1.5 to 2 GB for it, and with it on from the start `darner play`
+  stops placing textures 2.3 GB under the card's line
+  (`DARNER_TEX_PARK_LESS_MB`), for it and for what else comes onto the card
+  after the world loads.
 - Latency: frame generation holds a frame back; it is meant for a base frame
   rate of 60 and up.
 - `slShutdown` is not called in the title; the process ends with the title.
