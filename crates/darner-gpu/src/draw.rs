@@ -3391,14 +3391,15 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The sweep is once per list, but every bound table must live until
+        // execution, including a second heap bound after the first sweep.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -4660,6 +4661,15 @@ impl State {
         if self.masked_out() {
             return;
         }
+        // More than 65,535 groups in a dimension is undefined on the host
+        // (D3D12's limit); cut to that, said once.
+        let x = if x > 65_535 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
+            65_535
+        } else {
+            x
+        };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)

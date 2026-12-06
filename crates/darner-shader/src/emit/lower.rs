@@ -1973,6 +1973,139 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
+/// enabling AMD-only workarounds without affecting NVIDIA GPUs.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
+/// whose driver reports no byte offset views (`D3D12_OPTIONS22`).
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
+/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs, off by default
+/// on NVIDIA, and overrideable via `DARNER_BVH_FENCES=0|1`.
+pub fn bvh_fences_enabled() -> bool {
+    match std::env::var("DARNER_BVH_FENCES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Whether a pixel shader heap index that is not marked non-uniform is read as one value for
+/// the wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on AMD hosts, else off; `DARNER_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver (`amdxc64`) can generate a wrong descriptor address from
+/// `createHandleFromHeap` with a per-lane index inside pixel shader divergent code, causing a
+/// page fault / device removed (`DXGI_ERROR_DEVICE_HUNG`). Restricted to pixel programs so
+/// compute threads with per-lane indices are unaffected.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("DARNER_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
+/// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by.
+///
+/// Why: in compute `3e28ebd6128bd351` (first-cutscene and damage-effect crash), lowering gives
+/// lanes of one wave different heap indices behind a per-lane branch without the non-uniform
+/// mark, causing AMD GPUs to sample a mismatched descriptor slot and fault.
+/// `DARNER_HEAP_NONUNIFORM`: unset/empty/`default` uses the host default; `on`/`1` enables the
+/// default list on any host; `off`/`0`/`none` disables it; or comma-separated 16-hex-digit hashes.
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    const AMD_DEFAULT: &[u64] = &[0x3e28_ebd6_128b_d351];
+    let host = || {
+        if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) {
+            AMD_DEFAULT.to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let value = std::env::var("DARNER_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&value, host(), AMD_DEFAULT)
+}
+
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16
+                    && let Ok(h) = u64::from_str_radix(digits, 16)
+                {
+                    programs.push(h);
+                    understood = true;
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_and_off() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse(" Default ", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert!(parse(off, vec![A], &[A]).is_empty(), "{off}");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(on, vec![], &[A]), vec![A], "{on}");
+        }
+    }
+
+    #[test]
+    fn lists_and_junk() {
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
+        assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("all", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
+/// where a wave operation in a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -2165,7 +2298,29 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -6963,6 +7118,14 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if let Some(live) = live {
+            // AMD BVH structure builder atomic ordering: ensures leaf/node writes before an
+            // atomic are visible across threadgroups on AMD GPUs. Off by default on NVIDIA.
+            if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+                && crate::spill::is_spilled(self.x.native)
+                && bvh_fences_enabled()
+            {
+                self.memory_fence();
+            }
             let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
@@ -6984,6 +7147,14 @@ impl<'a> Lower<'a> {
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD BVH structure builder atomic ordering: ensures leaf/node writes before an
+        // atomic are visible across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -7123,6 +7294,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }

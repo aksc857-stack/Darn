@@ -72,8 +72,16 @@ fn build() -> &'static [u8; 32] {
         hash.update(&darner_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&darner_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(darner_shader::emit::host_uses_wave32())]);
+        // for them then) and AMD workarounds: known once the host is made, as
+        // it is now.
+        hash.update(&[
+            u8::from(darner_shader::emit::host_uses_wave32()),
+            u8::from(darner_shader::emit::bvh_fences_enabled()),
+            u8::from(darner_shader::emit::heap_first_lane()),
+        ]);
+        for program in darner_shader::emit::heap_nonuniform_programs() {
+            hash.update(&program.to_le_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

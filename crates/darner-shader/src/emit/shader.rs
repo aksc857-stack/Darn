@@ -650,6 +650,27 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Programs named in `heap_nonuniform_programs` (compute shaders whose lanes hold
+        // different indices behind a per-lane branch without the mark) have every non-constant
+        // index marked non-uniform.
+        let nonuniform = nonuniform
+            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
+        // On AMD under Windows (`super::lower::heap_first_lane`): in a pixel program, an index
+        // without the non-uniform mark is read as one value for the wave first, ahead of the
+        // clamps below, so the driver makes the handle from a scalar. Other stages are left as
+        // they are because a compute thread's index is often per-lane.
+        let index = if super::lower::heap_first_lane()
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
