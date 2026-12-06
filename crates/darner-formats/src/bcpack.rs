@@ -240,9 +240,27 @@ fn alloc_boxed_array<T: Default, const N: usize>() -> Box<[T; N]> {
     }
 }
 
+/// 16-byte aligned threshold block for SIMD `bucket_of` (`start[m][1..9] - 1`
+/// biased by `^ 0x8000` into signed `i16` order). Total table size is only
+/// 2 KiB (`128 * 16` bytes), staying permanently hot in L1 data cache.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct SimdThresholds([i16; 8]);
+
 /// The format's constant tables.
 pub struct Tables {
     models: Box<[ModelTable; MODELS]>,
+    /// Flat SoA `(eff_freq << 16) | eff_start` table (`MODELS * BUCKETS = 1152` u32s,
+    /// 4.5 KiB) for 8-wide AVX2 `vpgatherdd` in `lanes_strip_fast_avx2`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    sf_flat: Box<[u32; MODELS * BUCKETS]>,
+    /// Flat SoA 32-bit reciprocal table (`MODELS * BUCKETS = 1152` u32s, 4.5 KiB):
+    /// `0` for `b < 2`, `u32::MAX` sentinel for `b >= 2 && freq == 1`, else `ceil(2^32 / freq)`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    recip32_flat: Box<[u32; MODELS * BUCKETS]>,
+    /// Compact 2 KiB SIMD threshold table (`(start[m][b] - 1) ^ 0x8000` for `b = 1..9`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    thresh_i16: [SimdThresholds; MODELS],
     /// Pre-positioned 2x2 quad masks (`bits 0..4` and `bits 8..12`) for BC1/BC3c.
     rank1_quad: [u16; 256],
     /// Pre-packed 2x3-bit pair masks (`bits 0..6`) for BC3a/BC4/BC5.
@@ -395,6 +413,9 @@ impl Tables {
         }
         let mut r = Reader(bytes);
         let mut models = alloc_boxed_array::<ModelTable, MODELS>();
+        let mut sf_flat = alloc_boxed_array::<u32, { MODELS * BUCKETS }>();
+        let mut recip32_flat = alloc_boxed_array::<u32, { MODELS * BUCKETS }>();
+        let mut thresh_i16 = [SimdThresholds::default(); MODELS];
 
         for m in 0..MODELS {
             let mut f = [0u32; BUCKETS];
@@ -429,6 +450,8 @@ impl Tables {
                 base_sym: 0,
                 _pad: 0,
             };
+            sf_flat[m * BUCKETS] = (u32::from(mt.buckets[0].eff_freq) << 16) | 1;
+            recip32_flat[m * BUCKETS] = 0;
             for b in 1..used {
                 mt.buckets[b] = BucketEntry {
                     recip: rec[b],
@@ -438,6 +461,19 @@ impl Tables {
                     base_sym: (1u32 << (b - 1)) as u8,
                     _pad: 0,
                 };
+                let flat_idx = m * BUCKETS + b;
+                sf_flat[flat_idx] = (f[b] << 16) | (st[b] & 0xffff);
+                recip32_flat[flat_idx] = if b == 1 {
+                    0
+                } else if f[b] == 1 {
+                    u32::MAX
+                } else {
+                    rec[b] as u32
+                };
+            }
+            for b in 1..BUCKETS {
+                let s_m1 = (st[b] - 1) as u16;
+                thresh_i16[m].0[b - 1] = (s_m1 ^ 0x8000) as i16;
             }
             for b in used..16 {
                 mt.buckets[b].last_slot = u16::MAX;
@@ -554,6 +590,9 @@ impl Tables {
 
         Ok(Tables {
             models,
+            sf_flat,
+            recip32_flat,
+            thresh_i16,
             rank1_quad,
             rank3a_pair,
             rank3c_quad,
@@ -784,6 +823,678 @@ impl Lane {
     }
 }
 
+/// 16-byte aligned lookup entry for loop-free 8-bit bitmask scatter/blend:
+/// - low 8 bytes (`shuf`): `vpshufb` indices placing consecutive input bytes
+///   `0, 1, ...` at each set bit position (`0x80` at clear positions).
+/// - high 8 bytes (`mask`): `0xff` at each set bit position, `0x00` elsewhere.
+///
+/// Total size: `256 * 16 = 4 KiB`, L1-resident.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ExpandEntry {
+    shuf: [u8; 8],
+    mask: [u8; 8],
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn make_expand_table() -> [ExpandEntry; 256] {
+    let mut out = [ExpandEntry {
+        shuf: [0x80; 8],
+        mask: [0; 8],
+    }; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut shuf = [0x80u8; 8];
+        let mut mask = [0u8; 8];
+        let mut idx = 0u8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if (m >> bit) & 1 != 0 {
+                shuf[bit] = idx;
+                mask[bit] = 0xff;
+                idx += 1;
+            }
+            bit += 1;
+        }
+        out[m] = ExpandEntry { shuf, mask };
+        m += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+static EXPAND_TABLE: [ExpandEntry; 256] = make_expand_table();
+
+/// Transposed per-group thresholds (`[group 0..2][bucket_thresh 0..8][lane 0..8]`),
+/// 16-byte aligned so `_mm_load_si128` loads all 8 lanes' k-th threshold in 1 op.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct GroupThresholds([[[i16; 8]; 8]; 2]);
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static FORCE_SCALAR_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_bmi2() -> bool {
+    #[cfg(test)]
+    if FORCE_SCALAR_LANES.get() {
+        return false;
+    }
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("popcnt")
+    })
+}
+
+/// Register-resident, loop-free 8-wide (+ 4-wide tail for `LANES == 12`)
+/// AVX2 + BMI1 + BMI2 + POPCNT fast payload burst for [`lanes_strip`].
+///
+/// Preserves the exact round schedule, `unused rANS slot` validation,
+/// `remaining` budgets, and `idle > 64` error check of the scalar fast loop.
+/// Returns `Ok(true)` if the non-final strip completed all `records.len() * PER`
+/// rows and the caller should return immediately; `Ok(false)` to resume the
+/// slow/drain loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn lanes_strip_fast_avx2<const LANES: usize, const PER: usize, const STRIDE: usize>(
+    t: &Tables,
+    lanes: &mut [Lane; LANES],
+    src: &[u8],
+    src_pos: &mut usize,
+    records: &mut [[u8; STRIDE]],
+    pos_sym: &mut usize,
+    slots: &mut u32,
+    idle: &mut u32,
+    final_strip: bool,
+    mut rounds: usize,
+) -> Result<bool, Error> {
+    use std::arch::x86_64::*;
+
+    /// 8-wide AVX2 lane step (`lanes 0..8`, and `lanes 8..16` for `LANES == 15 | 16`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step_group8_avx2(
+        vx: __m256i,
+        vleft: __m256i,
+        vrem: __m256i,
+        vlatch_lo8: __m128i,
+        active8: u8,
+        latch8: u8,
+        thresh_ptr: *const __m128i,
+        vmodel_x9: __m256i,
+        sf_ptr: *const i32,
+        recip_ptr: *const i32,
+    ) -> (__m256i, __m256i, __m256i, __m128i, u8, u8, bool) {
+        unsafe {
+            let vzero = _mm256_setzero_si256();
+            let vneg1 = _mm256_set1_epi32(-1);
+            let vffff = _mm256_set1_epi32(0xffff);
+            let vsign = _mm256_set1_epi32(i32::MIN);
+            let vlow_biased = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
+            let v8000_16 = _mm_set1_epi16(i16::MIN);
+            let vmask_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            let v_sym_base = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                0, 1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0,
+            ));
+            let vpack_dw = _mm_setr_epi8(
+                0, 4, 8, 12, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+                -128,
+            );
+
+            // 1. Consume latched byte where `active && latch && x < LOW`.
+            let vact_latch = _mm256_cmpeq_epi32(
+                _mm256_and_si256(_mm256_set1_epi32(i32::from(active8 & latch8)), vmask_bits),
+                vmask_bits,
+            );
+            let vlt_low = _mm256_cmpeq_epi32(_mm256_srli_epi32(vx, 24), vzero);
+            let vconsume = _mm256_and_si256(vact_latch, vlt_low);
+            let consume_bits = _mm256_movemask_ps(_mm256_castsi256_ps(vconsume)) as u8;
+            let vleft_next = _mm256_add_epi32(vleft, vconsume);
+            let vlatch32 = _mm256_cvtepu8_epi32(vlatch_lo8);
+            let vx_shifted = _mm256_or_si256(_mm256_slli_epi32(vx, 8), vlatch32);
+            let vx_after = _mm256_blendv_epi8(vx, vx_shifted, vconsume);
+
+            // 2. Decode symbol where `active && x > LOW`, checking for unused slot 0.
+            let vactive = _mm256_cmpeq_epi32(
+                _mm256_and_si256(_mm256_set1_epi32(i32::from(active8)), vmask_bits),
+                vmask_bits,
+            );
+            let vgt_low = _mm256_cmpgt_epi32(_mm256_xor_si256(vx_after, vsign), vlow_biased);
+            let vdecode = _mm256_and_si256(vactive, vgt_low);
+            let decode_bits = _mm256_movemask_ps(_mm256_castsi256_ps(vdecode)) as u8;
+            let vslot32 = _mm256_and_si256(vx_after, vffff);
+            let vbad_slot = _mm256_and_si256(vdecode, _mm256_cmpeq_epi32(vslot32, vzero));
+            let bad_slot = _mm256_testz_si256(vbad_slot, vbad_slot) == 0;
+            let vrem_next = _mm256_add_epi32(vrem, vdecode);
+
+            // 3. 8-wide branchless bucket lookup via 3-deep reduction tree.
+            let vslot16 = _mm_packus_epi32(
+                _mm256_castsi256_si128(vslot32),
+                _mm256_extracti128_si256(vslot32, 1),
+            );
+            let vslot16_s = _mm_xor_si128(vslot16, v8000_16);
+            let c0 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr));
+            let c1 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(1)));
+            let c2 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(2)));
+            let c3 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(3)));
+            let c4 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(4)));
+            let c5 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(5)));
+            let c6 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(6)));
+            let c7 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(7)));
+            let s01 = _mm_add_epi16(c0, c1);
+            let s23 = _mm_add_epi16(c2, c3);
+            let s45 = _mm_add_epi16(c4, c5);
+            let s67 = _mm_add_epi16(c6, c7);
+            let s03 = _mm_add_epi16(s01, s23);
+            let s47 = _mm_add_epi16(s45, s67);
+            let vb16 = _mm_sub_epi16(_mm_setzero_si128(), _mm_add_epi16(s03, s47));
+            let vb32 = _mm256_cvtepu16_epi32(vb16);
+
+            // 4. Gather packed `(eff_freq << 16) | eff_start` and `recip32`.
+            let vidx = _mm256_add_epi32(vmodel_x9, vb32);
+            let vsf = _mm256_i32gather_epi32::<4>(sf_ptr, vidx);
+            let vrecip = _mm256_i32gather_epi32::<4>(recip_ptr, vidx);
+            let vstart = _mm256_and_si256(vsf, vffff);
+            let vfreq = _mm256_srli_epi32(vsf, 16);
+
+            // 5. Branchless quotient, symbol, and next rANS state.
+            let voffset = _mm256_sub_epi32(vslot32, vstart);
+            let q_even = _mm256_srli_epi64(_mm256_mul_epu32(voffset, vrecip), 32);
+            let prod_odd = _mm256_mul_epu32(
+                _mm256_srli_epi64(voffset, 32),
+                _mm256_srli_epi64(vrecip, 32),
+            );
+            let vq_mul = _mm256_blend_epi32::<0b1010_1010>(q_even, prod_odd);
+            let vfreq1 = _mm256_cmpeq_epi32(vrecip, vneg1);
+            let vq = _mm256_blendv_epi8(vq_mul, voffset, vfreq1);
+
+            let vbase = _mm256_shuffle_epi8(v_sym_base, vb32);
+            let vsym32 = _mm256_add_epi32(vbase, vq);
+            let s_lo = _mm_shuffle_epi8(_mm256_castsi256_si128(vsym32), vpack_dw);
+            let s_hi = _mm_shuffle_epi8(_mm256_extracti128_si256(vsym32, 1), vpack_dw);
+            let sym8 = _mm_unpacklo_epi32(s_lo, s_hi);
+
+            let vrem_slot = _mm256_sub_epi32(voffset, _mm256_mullo_epi16(vq, vfreq));
+            let vx_hi = _mm256_srli_epi32(vx_after, 16);
+            let vx_decoded = _mm256_add_epi32(_mm256_mullo_epi32(vx_hi, vfreq), vrem_slot);
+            let vx_final = _mm256_blendv_epi8(vx_after, vx_decoded, vdecode);
+
+            (vx_final, vleft_next, vrem_next, sym8, consume_bits, decode_bits, bad_slot)
+        }
+    }
+
+    /// 4-wide 128-bit AVX2 lane step for `lanes 8..12` when `LANES == 12`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step_group4_avx2(
+        vx: __m128i,
+        vleft: __m128i,
+        vrem: __m128i,
+        vlatch_lo4: __m128i,
+        active4: u8,
+        latch4: u8,
+        thresh_ptr: *const __m128i,
+        vmodel_x9: __m128i,
+        sf_ptr: *const i32,
+        recip_ptr: *const i32,
+    ) -> (__m128i, __m128i, __m128i, __m128i, u8, u8, bool) {
+        unsafe {
+            let vzero = _mm_setzero_si128();
+            let vneg1 = _mm_set1_epi32(-1);
+            let vffff = _mm_set1_epi32(0xffff);
+            let vsign = _mm_set1_epi32(i32::MIN);
+            let vlow_biased = _mm_set1_epi32((LOW ^ 0x8000_0000) as i32);
+            let v8000_16 = _mm_set1_epi16(i16::MIN);
+            let vmask_bits = _mm_setr_epi32(1, 2, 4, 8);
+            let v_sym_base = _mm_setr_epi8(0, 1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0);
+            let vpack_dw = _mm_setr_epi8(
+                0, 4, 8, 12, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+                -128,
+            );
+
+            // 1. Consume latched byte where `active && latch && x < LOW`.
+            let vact_latch = _mm_cmpeq_epi32(
+                _mm_and_si128(_mm_set1_epi32(i32::from(active4 & latch4)), vmask_bits),
+                vmask_bits,
+            );
+            let vlt_low = _mm_cmpeq_epi32(_mm_srli_epi32(vx, 24), vzero);
+            let vconsume = _mm_and_si128(vact_latch, vlt_low);
+            let consume_bits = _mm_movemask_ps(_mm_castsi128_ps(vconsume)) as u8;
+            let vleft_next = _mm_add_epi32(vleft, vconsume);
+            let vlatch32 = _mm_cvtepu8_epi32(vlatch_lo4);
+            let vx_shifted = _mm_or_si128(_mm_slli_epi32(vx, 8), vlatch32);
+            let vx_after = _mm_blendv_epi8(vx, vx_shifted, vconsume);
+
+            // 2. Decode symbol where `active && x > LOW`, checking for unused slot 0.
+            let vactive = _mm_cmpeq_epi32(
+                _mm_and_si128(_mm_set1_epi32(i32::from(active4)), vmask_bits),
+                vmask_bits,
+            );
+            let vgt_low = _mm_cmpgt_epi32(_mm_xor_si128(vx_after, vsign), vlow_biased);
+            let vdecode = _mm_and_si128(vactive, vgt_low);
+            let decode_bits = _mm_movemask_ps(_mm_castsi128_ps(vdecode)) as u8;
+            let vslot32 = _mm_and_si128(vx_after, vffff);
+            let vbad_slot = _mm_and_si128(vdecode, _mm_cmpeq_epi32(vslot32, vzero));
+            let bad_slot = _mm_testz_si128(vbad_slot, vbad_slot) == 0;
+            let vrem_next = _mm_add_epi32(vrem, vdecode);
+
+            // 3. 4-wide branchless bucket lookup via 3-deep reduction tree.
+            let vslot16 = _mm_packus_epi32(vslot32, vzero);
+            let vslot16_s = _mm_xor_si128(vslot16, v8000_16);
+            let c0 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr));
+            let c1 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(1)));
+            let c2 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(2)));
+            let c3 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(3)));
+            let c4 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(4)));
+            let c5 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(5)));
+            let c6 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(6)));
+            let c7 = _mm_cmpgt_epi16(vslot16_s, _mm_load_si128(thresh_ptr.add(7)));
+            let s01 = _mm_add_epi16(c0, c1);
+            let s23 = _mm_add_epi16(c2, c3);
+            let s45 = _mm_add_epi16(c4, c5);
+            let s67 = _mm_add_epi16(c6, c7);
+            let vb16 = _mm_sub_epi16(
+                vzero,
+                _mm_add_epi16(_mm_add_epi16(s01, s23), _mm_add_epi16(s45, s67)),
+            );
+            let vb32 = _mm_cvtepu16_epi32(vb16);
+
+            // 4. 4-lane gather packed `(eff_freq << 16) | eff_start` and `recip32`.
+            let vidx = _mm_add_epi32(vmodel_x9, vb32);
+            let vsf = _mm_i32gather_epi32::<4>(sf_ptr, vidx);
+            let vrecip = _mm_i32gather_epi32::<4>(recip_ptr, vidx);
+            let vstart = _mm_and_si128(vsf, vffff);
+            let vfreq = _mm_srli_epi32(vsf, 16);
+
+            // 5. Branchless quotient, symbol, and next rANS state.
+            let voffset = _mm_sub_epi32(vslot32, vstart);
+            let q_even = _mm_srli_epi64(_mm_mul_epu32(voffset, vrecip), 32);
+            let prod_odd = _mm_mul_epu32(
+                _mm_srli_epi64(voffset, 32),
+                _mm_srli_epi64(vrecip, 32),
+            );
+            let vq_mul = _mm_blend_epi32::<0b1010>(q_even, prod_odd);
+            let vfreq1 = _mm_cmpeq_epi32(vrecip, vneg1);
+            let vq = _mm_blendv_epi8(vq_mul, voffset, vfreq1);
+
+            let vbase = _mm_shuffle_epi8(v_sym_base, vb32);
+            let vsym32 = _mm_add_epi32(vbase, vq);
+            let sym4 = _mm_shuffle_epi8(vsym32, vpack_dw);
+
+            let vrem_slot = _mm_sub_epi32(voffset, _mm_mullo_epi16(vq, vfreq));
+            let vx_hi = _mm_srli_epi32(vx_after, 16);
+            let vx_decoded = _mm_add_epi32(_mm_mullo_epi32(vx_hi, vfreq), vrem_slot);
+            let vx_final = _mm_blendv_epi8(vx_after, vx_decoded, vdecode);
+
+            (vx_final, vleft_next, vrem_next, sym4, consume_bits, decode_bits, bad_slot)
+        }
+    }
+
+    let full: u16 = ((1u32 << LANES) - 1) as u16;
+    let symbols = records.len() * PER;
+    let src_len = src.len();
+    let src_base = src.as_ptr();
+    let rec_base = records.as_mut_ptr().cast::<u8>();
+    let sf_ptr: *const i32 = t.sf_flat.as_ptr().cast();
+    let recip_ptr: *const i32 = t.recip32_flat.as_ptr().cast();
+
+    // Pack AoS `lanes` into register-friendly SoA arrays and transposed thresholds.
+    let mut x_arr = [0u32; 16];
+    let mut left_arr = [u32::MAX; 16];
+    let mut rem_arr = [u32::MAX; 16];
+    let mut latch_arr = [0u8; 16];
+    let mut out_arr = [0u8; 16];
+    let mut model_x9 = [0i32; 16];
+    let mut thresh = GroupThresholds([[[0i16; 8]; 8]; 2]);
+    let mut latch_mask = 0u16;
+    let mut out_mask = 0u16;
+    for j in 0..LANES {
+        let lane = &lanes[j];
+        x_arr[j] = lane.x;
+        left_arr[j] = lane.left;
+        rem_arr[j] = lane.remaining as u32;
+        if lane.latch >= 0 {
+            latch_arr[j] = lane.latch as u8;
+            latch_mask |= 1u16 << j;
+        }
+        if lane.out >= 0 {
+            out_arr[j] = lane.out as u8;
+            out_mask |= 1u16 << j;
+        }
+        let m = usize::from(lane.model) & 127;
+        model_x9[j] = (m * BUCKETS) as i32;
+        let th = &t.thresh_i16[m].0;
+        let g = j >> 3;
+        let l = j & 7;
+        for k in 0..8 {
+            thresh.0[g][k][l] = th[k];
+        }
+    }
+
+    let mut vx0 = unsafe { _mm256_loadu_si256(x_arr.as_ptr().cast()) };
+    let mut vx1_8 = unsafe { _mm256_loadu_si256(x_arr.as_ptr().add(8).cast()) };
+    let mut vx1_4 = unsafe { _mm_loadu_si128(x_arr.as_ptr().add(8).cast()) };
+    let mut vleft0 = unsafe { _mm256_loadu_si256(left_arr.as_ptr().cast()) };
+    let mut vleft1_8 = unsafe { _mm256_loadu_si256(left_arr.as_ptr().add(8).cast()) };
+    let mut vleft1_4 = unsafe { _mm_loadu_si128(left_arr.as_ptr().add(8).cast()) };
+    let mut vrem0 = unsafe { _mm256_loadu_si256(rem_arr.as_ptr().cast()) };
+    let mut vrem1_8 = unsafe { _mm256_loadu_si256(rem_arr.as_ptr().add(8).cast()) };
+    let mut vrem1_4 = unsafe { _mm_loadu_si128(rem_arr.as_ptr().add(8).cast()) };
+    let mut vlatch = unsafe { _mm_loadu_si128(latch_arr.as_ptr().cast()) };
+    let mut vout = unsafe { _mm_loadu_si128(out_arr.as_ptr().cast()) };
+    let vmodel_x9_0 = unsafe { _mm256_loadu_si256(model_x9.as_ptr().cast()) };
+    let vmodel_x9_1_8 = unsafe { _mm256_loadu_si256(model_x9.as_ptr().add(8).cast()) };
+    let vmodel_x9_1_4 = unsafe { _mm_loadu_si128(model_x9.as_ptr().add(8).cast()) };
+    let thresh0: *const __m128i = thresh.0[0].as_ptr().cast();
+    let thresh1: *const __m128i = thresh.0[1].as_ptr().cast();
+
+    let mut s_pos = *src_pos;
+    let mut cur_pos = *pos_sym;
+    let mut slots_mask = *slots as u16;
+    let mut cur_idle = *idle;
+
+    // Seed `vrow_buf` with any lanes already emitted into the current row.
+    let mut vrow_buf = _mm_setzero_si128();
+    if slots_mask != 0 {
+        let mut tmp = [0u8; 16];
+        let row_base = (cur_pos / PER) * STRIDE + (cur_pos % PER);
+        let mut sm = slots_mask;
+        while sm != 0 {
+            let j = sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            unsafe {
+                *tmp.get_unchecked_mut(j) = *rec_base.add(row_base + j * PER);
+            }
+        }
+        vrow_buf = unsafe { _mm_loadu_si128(tmp.as_ptr().cast()) };
+    }
+    let mut vrow0 = _mm_setzero_si128();
+    let mut row0_pending = false;
+    let mut strip_done = false;
+    let mut err: Option<Error> = None;
+
+    while rounds > 0 && src_len - s_pos >= ROUND_BYTES {
+        // 1. Grant input & compute stalled mask (`out && slot_full` or `need && taken == 8`).
+        let blocked_out = out_mask & slots_mask;
+        let need = !latch_mask & full;
+        let want = need & !blocked_out;
+        let want_n = want.count_ones() as usize;
+        let (fed, stall_need, taken) = if want_n <= ROUND_BYTES {
+            (want, 0u16, want_n)
+        } else {
+            let f = _pdep_u32(0x00ff, u32::from(want)) as u16;
+            let after_8 = (!((1u32 << (16 - f.leading_zeros())) - 1)) as u16 & full;
+            (f, want & after_8, ROUND_BYTES)
+        };
+        if taken != 0 {
+            unsafe {
+                let vsrc = _mm_loadl_epi64(src_base.add(s_pos).cast());
+                let f_lo = usize::from(fed & 0xff);
+                let f_hi = usize::from(fed >> 8);
+                let c_lo = (f_lo as u32).count_ones() as i8;
+                let e_lo = _mm_load_si128(EXPAND_TABLE.as_ptr().add(f_lo).cast());
+                let e_hi = _mm_load_si128(EXPAND_TABLE.as_ptr().add(f_hi).cast());
+                let shuf_hi = _mm_add_epi8(e_hi, _mm_set1_epi8(c_lo));
+                let bytes_lo = _mm_shuffle_epi8(vsrc, e_lo);
+                let bytes_hi = _mm_shuffle_epi8(vsrc, shuf_hi);
+                let vnew_latch = _mm_unpacklo_epi64(bytes_lo, bytes_hi);
+                let vmask16 = _mm_unpackhi_epi64(e_lo, e_hi);
+                vlatch = _mm_blendv_epi8(vlatch, vnew_latch, vmask16);
+            }
+            s_pos += taken;
+            latch_mask |= fed;
+        }
+        let stalled = blocked_out | stall_need;
+
+        // 2. Publish pending symbols into `vrow_buf`.
+        let emit = out_mask & !stalled;
+        if emit != 0 {
+            let vemit_mask16 = unsafe {
+                let e0 = _mm_load_si128(EXPAND_TABLE.as_ptr().add(usize::from(emit & 0xff)).cast());
+                let e1 = _mm_load_si128(EXPAND_TABLE.as_ptr().add(usize::from(emit >> 8)).cast());
+                _mm_unpackhi_epi64(e0, e1)
+            };
+            vrow_buf = _mm_blendv_epi8(vrow_buf, vout, vemit_mask16);
+            out_mask &= !emit;
+            slots_mask |= emit;
+        }
+
+        // 3. Step all active lanes in 8-wide (+ 4-wide/8-wide) AVX2.
+        let active = !stalled & full;
+        let (nx0, nl0, nr0, sym0, c0, d0, bad0) = unsafe {
+            step_group8_avx2(
+                vx0,
+                vleft0,
+                vrem0,
+                vlatch,
+                (active & 0xff) as u8,
+                (latch_mask & 0xff) as u8,
+                thresh0,
+                vmodel_x9_0,
+                sf_ptr,
+                recip_ptr,
+            )
+        };
+        if bad0 {
+            err = Some(Error("unused rANS slot"));
+            break;
+        }
+        vx0 = nx0;
+        vleft0 = nl0;
+        vrem0 = nr0;
+
+        let (sym1, c1, d1, bad1) = if LANES == 12 {
+            let (nx1, nl1, nr1, s1, c1, d1, b1) = unsafe {
+                step_group4_avx2(
+                    vx1_4,
+                    vleft1_4,
+                    vrem1_4,
+                    _mm_srli_si128::<8>(vlatch),
+                    (active >> 8) as u8,
+                    (latch_mask >> 8) as u8,
+                    thresh1,
+                    vmodel_x9_1_4,
+                    sf_ptr,
+                    recip_ptr,
+                )
+            };
+            vx1_4 = nx1;
+            vleft1_4 = nl1;
+            vrem1_4 = nr1;
+            (s1, c1, d1, b1)
+        } else {
+            let (nx1, nl1, nr1, s1, c1, d1, b1) = unsafe {
+                step_group8_avx2(
+                    vx1_8,
+                    vleft1_8,
+                    vrem1_8,
+                    _mm_srli_si128::<8>(vlatch),
+                    (active >> 8) as u8,
+                    (latch_mask >> 8) as u8,
+                    thresh1,
+                    vmodel_x9_1_8,
+                    sf_ptr,
+                    recip_ptr,
+                )
+            };
+            vx1_8 = nx1;
+            vleft1_8 = nl1;
+            vrem1_8 = nr1;
+            (s1, c1, d1, b1)
+        };
+        if bad1 {
+            err = Some(Error("unused rANS slot"));
+            break;
+        }
+
+        let consumed = u16::from(c0) | (u16::from(c1) << 8);
+        let decoded = u16::from(d0) | (u16::from(d1) << 8);
+        latch_mask &= !consumed;
+        out_mask |= decoded;
+
+        let vsym16 = _mm_unpacklo_epi64(sym0, sym1);
+        let vdec_mask16 = unsafe {
+            let e0 = _mm_load_si128(EXPAND_TABLE.as_ptr().add(usize::from(d0)).cast());
+            let e1 = _mm_load_si128(EXPAND_TABLE.as_ptr().add(usize::from(d1)).cast());
+            _mm_unpackhi_epi64(e0, e1)
+        };
+        vout = _mm_blendv_epi8(vout, vsym16, vdec_mask16);
+
+        // 4. Flush completed row (pairing two rows into contiguous SIMD stores for `PER == 2`).
+        if slots_mask == full {
+            if PER == 1 {
+                unsafe {
+                    let dst = rec_base.add(cur_pos * STRIDE);
+                    _mm_storel_epi64(dst.cast(), vrow_buf);
+                    dst.add(8)
+                        .cast::<u32>()
+                        .write_unaligned(_mm_extract_epi32::<2>(vrow_buf) as u32);
+                }
+            } else if (cur_pos & 1) == 0 {
+                vrow0 = vrow_buf;
+                row0_pending = true;
+            } else if row0_pending {
+                unsafe {
+                    let dst = rec_base.add((cur_pos / 2) * STRIDE);
+                    let inter0 = _mm_unpacklo_epi8(vrow0, vrow_buf);
+                    let inter1 = _mm_unpackhi_epi8(vrow0, vrow_buf);
+                    _mm_storeu_si128(dst.cast(), inter0);
+                    if LANES == 16 {
+                        _mm_storeu_si128(dst.add(16).cast(), inter1);
+                    } else if LANES == 12 {
+                        _mm_storel_epi64(dst.add(16).cast(), inter1);
+                    } else {
+                        // `LANES == 15` (BC2, STRIDE == 30): 16 + 8 + 4 + 2 bytes.
+                        _mm_storel_epi64(dst.add(16).cast(), inter1);
+                        dst.add(24)
+                            .cast::<u32>()
+                            .write_unaligned(_mm_extract_epi32::<2>(inter1) as u32);
+                        dst.add(28)
+                            .cast::<u16>()
+                            .write_unaligned(_mm_extract_epi16::<6>(inter1) as u16);
+                    }
+                }
+                row0_pending = false;
+            } else {
+                let mut tmp = [0u8; 16];
+                unsafe {
+                    _mm_storeu_si128(tmp.as_mut_ptr().cast(), vrow_buf);
+                    let dst = rec_base.add((cur_pos / 2) * STRIDE + 1);
+                    for j in 0..LANES {
+                        *dst.add(j * 2) = *tmp.get_unchecked(j);
+                    }
+                }
+            }
+            slots_mask = 0;
+            cur_pos += 1;
+            if !final_strip && cur_pos == symbols {
+                strip_done = true;
+                break;
+            }
+        }
+
+        // 5. Idle check and in-register `rounds` refresh.
+        cur_idle = if taken != 0 || emit != 0 { 0 } else { cur_idle + 1 };
+        if cur_idle > 64 {
+            err = Some(Error("the stream ends early or is corrupt"));
+            break;
+        }
+        rounds -= 1;
+        if rounds == 0 && src_len - s_pos >= ROUND_BYTES {
+            let vmin0 = _mm256_min_epu32(vleft0, vrem0);
+            let m4 = if LANES == 12 {
+                let lo = _mm256_castsi256_si128(vmin0);
+                let hi = _mm256_extracti128_si256(vmin0, 1);
+                let vmin1 = _mm_min_epu32(vleft1_4, vrem1_4);
+                _mm_min_epu32(_mm_min_epu32(lo, hi), vmin1)
+            } else {
+                // Unused lane 15 (for `LANES == 15`) remains `u32::MAX` throughout.
+                let vmin1 = _mm256_min_epu32(vleft1_8, vrem1_8);
+                let vmin = _mm256_min_epu32(vmin0, vmin1);
+                _mm_min_epu32(
+                    _mm256_castsi256_si128(vmin),
+                    _mm256_extracti128_si256(vmin, 1),
+                )
+            };
+            let m2 = _mm_min_epu32(m4, _mm_srli_si128::<8>(m4));
+            let m1 = _mm_min_epu32(m2, _mm_srli_si128::<4>(m2));
+            rounds = (_mm_cvtsi128_si32(m1) as u32 as usize).saturating_sub(1);
+        }
+    }
+
+    if let Some(e) = err {
+        return Err(e);
+    }
+
+    // Spill any buffered even row or partial row back to `records`.
+    if PER == 2 && row0_pending {
+        let mut tmp0 = [0u8; 16];
+        unsafe {
+            _mm_storeu_si128(tmp0.as_mut_ptr().cast(), vrow0);
+            let dst = rec_base.add(((cur_pos - 1) / 2) * STRIDE);
+            for j in 0..LANES {
+                *dst.add(j * 2) = *tmp0.get_unchecked(j);
+            }
+        }
+    }
+    if slots_mask != 0 {
+        let mut tmp = [0u8; 16];
+        let row_base = (cur_pos / PER) * STRIDE + (cur_pos % PER);
+        unsafe {
+            _mm_storeu_si128(tmp.as_mut_ptr().cast(), vrow_buf);
+            let mut sm = slots_mask;
+            while sm != 0 {
+                let j = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                *rec_base.add(row_base + j * PER) = *tmp.get_unchecked(j);
+            }
+        }
+    }
+
+    // Spill register-resident lane state back to AoS `lanes`.
+    unsafe {
+        _mm256_storeu_si256(x_arr.as_mut_ptr().cast(), vx0);
+        _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), vleft0);
+        _mm256_storeu_si256(rem_arr.as_mut_ptr().cast(), vrem0);
+        if LANES == 12 {
+            _mm_storeu_si128(x_arr.as_mut_ptr().add(8).cast(), vx1_4);
+            _mm_storeu_si128(left_arr.as_mut_ptr().add(8).cast(), vleft1_4);
+            _mm_storeu_si128(rem_arr.as_mut_ptr().add(8).cast(), vrem1_4);
+        } else {
+            _mm256_storeu_si256(x_arr.as_mut_ptr().add(8).cast(), vx1_8);
+            _mm256_storeu_si256(left_arr.as_mut_ptr().add(8).cast(), vleft1_8);
+            _mm256_storeu_si256(rem_arr.as_mut_ptr().add(8).cast(), vrem1_8);
+        }
+        _mm_storeu_si128(latch_arr.as_mut_ptr().cast(), vlatch);
+        _mm_storeu_si128(out_arr.as_mut_ptr().cast(), vout);
+    }
+    for j in 0..LANES {
+        let bit = 1u16 << j;
+        let lane = &mut lanes[j];
+        lane.x = x_arr[j];
+        lane.left = left_arr[j];
+        lane.remaining = rem_arr[j] as usize;
+        lane.latch = if latch_mask & bit != 0 { i16::from(latch_arr[j]) } else { NONE };
+        lane.out = if out_mask & bit != 0 { i16::from(out_arr[j]) } else { NONE };
+    }
+    *src_pos = s_pos;
+    *pos_sym = cur_pos;
+    *slots = u32::from(slots_mask);
+    *idle = cur_idle;
+    Ok(strip_done)
+}
+
 /// Advances the eight-byte schedule in two phases: grant input and publish
 /// pending symbols, then step the lanes. A full output slot stalls that lane;
 /// a finished lane must stop taking bytes while its neighbours drain.
@@ -803,6 +1514,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     if records.is_empty() {
         return Ok(());
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_hw = has_avx2_bmi2();
     let symbols = records.len() * PER;
     let mut pos = 0;
     let final_strip = records.len() * PER
@@ -822,6 +1535,85 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             rounds = rounds.min(lane.left as usize).min(lane.remaining);
         }
         rounds = rounds.saturating_sub(1);
+        #[cfg(target_arch = "x86_64")]
+        if use_hw
+            && rounds > 0
+            && src.len() - *src_pos >= ROUND_BYTES
+            && lanes.iter().all(|l| l.remaining <= u32::MAX as usize)
+        {
+            // SAFETY: `has_avx2_bmi2()` verified AVX2 + BMI1 + BMI2 + POPCNT.
+            if unsafe {
+                lanes_strip_fast_avx2::<LANES, PER, STRIDE>(
+                    t,
+                    lanes,
+                    src,
+                    src_pos,
+                    records,
+                    &mut pos,
+                    &mut slots,
+                    &mut idle,
+                    final_strip,
+                    rounds,
+                )?
+            } {
+                return Ok(());
+            }
+            // Fall through to the general round when a fragment boundary or tail is reached.
+        } else {
+            while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
+                let mut taken = 0;
+                let mut progress = false;
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let bit = 1u32 << j;
+                    let need = lane.latch < 0;
+                    if lane.out >= 0 && slots & bit != 0 || need && taken == ROUND_BYTES {
+                        continue;
+                    }
+                    if need {
+                        lane.latch = i16::from(src[*src_pos + taken]);
+                        taken += 1;
+                        progress = true;
+                    }
+                    if lane.out >= 0 {
+                        records[pos / PER][j * PER + pos % PER] = lane.out as u8;
+                        lane.out = NONE;
+                        slots |= bit;
+                        progress = true;
+                    }
+                    let mut x = lane.x;
+                    if x < LOW && lane.latch >= 0 {
+                        x = (x << 8) | lane.latch as u32;
+                        lane.latch = NONE;
+                        lane.left -= 1;
+                    }
+                    if x > LOW {
+                        if x as u16 == 0 {
+                            return Err(Error("unused rANS slot"));
+                        }
+                        let (sym, next) = Lane::decode_symbol(&t.models[usize::from(lane.model)], x);
+                        lane.x = next;
+                        lane.out = i16::from(sym);
+                        lane.remaining -= 1;
+                    } else {
+                        lane.x = x;
+                    }
+                }
+                *src_pos += taken;
+                if slots == (1 << LANES) - 1 {
+                    slots = 0;
+                    pos += 1;
+                    if !final_strip && pos == symbols {
+                        return Ok(());
+                    }
+                }
+                idle = if progress { 0 } else { idle + 1 };
+                if idle > 64 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+                rounds -= 1;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
             let mut taken = 0;
             let mut progress = false;
@@ -3964,6 +4756,88 @@ mod tests {
                 assert_eq!(ix.ix[0][0], widths, "entry {k}");
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
+    }
+
+    /// The AVX2+BMI2+POPCNT lane decoder must agree bit-for-bit with the scalar
+    /// lane path across all 7 formats (including 15-lane BC2), multi-fragment
+    /// boundaries, strip boundaries, and corrupt/truncated error cases.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_lanes_matches_scalar_all_formats_and_errors() {
+        let t = Tables::builtin().unwrap();
+        let rt = ref_oracle::RefTables::builtin().unwrap();
+        struct ResetForce;
+        impl Drop for ResetForce {
+            fn drop(&mut self) {
+                FORCE_SCALAR_LANES.set(false);
+            }
+        }
+        let _guard = ResetForce;
+
+        // 1. All 6 builtin formats across strip/fragment boundaries.
+        for (bc, widths, per, block_bytes) in [
+            (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
+            (3, &BC3_WIDTHS[..], 2, 16),
+            (4, &BC4_WIDTHS[..], 1, 8),
+            (5, &BC5_WIDTHS[..], 2, 16),
+            (6, &BC6_WIDTHS[..], 2, 16),
+            (7, &BC7_WIDTHS[..], 2, 16),
+        ] {
+            for blocks in [1usize, 17, 255, 256, 257, 513] {
+                let recs = valid_records_for(bc, &t, blocks, 0x55aa_1234 ^ u64::from(bc) ^ (blocks as u64));
+                let src = stream_multi_fragment(&rt, widths, per, &recs, 113);
+                let mut hw = vec![0u8; blocks * block_bytes];
+                let mut sc = vec![0u8; blocks * block_bytes];
+                FORCE_SCALAR_LANES.set(false);
+                let r_hw = decode(bc, &src, &mut hw, &t);
+                FORCE_SCALAR_LANES.set(true);
+                let r_sc = decode(bc, &src, &mut sc, &t);
+                assert_eq!(r_hw, r_sc, "BC{bc} {blocks} blocks status");
+                assert_eq!(hw, sc, "BC{bc} {blocks} blocks bytes");
+            }
+        }
+
+        // 2. 15-lane BC2 across strip boundaries.
+        for blocks in [1usize, 63, 255, 256, 257, 513] {
+            let recs = random_records(&BC2_WIDTHS, 2, blocks, false);
+            let src = stream_multi_fragment(&rt, &BC2_WIDTHS, 2, &recs, 127);
+            let mut hw = vec![0u8; blocks * 16];
+            let mut sc = vec![0u8; blocks * 16];
+            FORCE_SCALAR_LANES.set(false);
+            let r_hw = decode(2, &src, &mut hw, &t);
+            FORCE_SCALAR_LANES.set(true);
+            let r_sc = decode(2, &src, &mut sc, &t);
+            assert_eq!(r_hw, r_sc, "BC2 {blocks} blocks status");
+            assert_eq!(hw, sc, "BC2 {blocks} blocks bytes");
+        }
+
+        // 3. Random noise parity (error codes must match exactly).
+        let mut seed = 0x91e1_0da5_c79e_7b1du64;
+        for round in 0..80 {
+            let len = (round * 19) % 700;
+            let src: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in 1u8..=7 {
+                let block_bytes = if matches!(bc, 1 | 4) { 8 } else { 16 };
+                let blocks = 1 + (round % 32);
+                let mut hw = vec![0u8; blocks * block_bytes];
+                let mut sc = vec![0u8; blocks * block_bytes];
+                FORCE_SCALAR_LANES.set(false);
+                let r_hw = decode(bc, &src, &mut hw, &t);
+                FORCE_SCALAR_LANES.set(true);
+                let r_sc = decode(bc, &src, &mut sc, &t);
+                assert_eq!(r_hw, r_sc, "noise round {round} BC{bc}");
+                if r_hw.is_ok() {
+                    assert_eq!(hw, sc, "noise ok round {round} BC{bc}");
+                }
+            }
         }
     }
 }
