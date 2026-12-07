@@ -56,7 +56,7 @@ Runs start only after the gates or tests have finished (no cargo job during a ga
      counted runs and report.
    - Someone else's PR that adds no log line or counter (S1): prove the build ran instead. Each log names the right exe
      and cache folder, and the build's own cache fills. The report states as a gap that no log shows the changed path.
-8. Ray tracing {{RT}} (on, as AGENTS.md "Benchmarks" says, unless Part 2's exception applies; the report says which).
+8. Ray tracing on (AGENTS.md "Benchmarks"; if the PC can't, see Part 2).
    Other F1 settings unchanged and the same for every run. Check each run's log for the arm's switches, exe and cache
    folder.
 9. Before each run: no cargo, rustc, clippy-driver or other darner running.
@@ -97,9 +97,8 @@ Runs start only after the gates or tests have finished (no cargo job during a ga
 - `check_draft.py` looks for user-folder paths and the PC's name in a draft before it is posted.
 
 **Ray tracing**
-- On, as AGENTS.md "Benchmarks" says. Running with it off is an option only where staff agreed to it for that kind of
-  change; then both sides use the same settings and every result says "ray tracing off" and why.
-- A row that touches ray tracing (acceleration structures, ray queries, RT memory) always runs with it on.
+- On, as AGENTS.md "Benchmarks" says.
+- If the PC can't run a series with it on, ask staff on #693 before the series, and say so in the results.
 
 **The changed code must be shown to run**
 - The warm-up of the "on" arm (or its first run) needs a log line or counter from the changed code; if there is none,

@@ -74,7 +74,7 @@ On `upstream/main`:
 - A read-only `Explore` agent can do the larp-against-Darner comparison; its file:line claims go into the plan as "verify". (Not from a session the clean-room guard is on for, if larp is on that room's list.)
 - Where the row is unclear, draft questions for staff on #693.
 - **Check the default path.** Read `apps/darner/src/play.rs` `SETTINGS` (what `darner play` turns on) and find out whether the row's code runs with those defaults. Some switches send the work elsewhere: `DARNER_THIN=1` records lists through `list/thin.rs`'s own table, and `queue/behind.rs`'s thread runs the queues, so code in `list.rs` and the queue's older path can be bypassed entirely. The plan states it in one line with `file:line`; if the code is bypassed, say so before the plan is approved, and draft a question for staff.
-- **Ray tracing.** Note whether the row touches it (acceleration structures, ray queries, RT memory): its runs then need ray tracing on (`ab-series-template.md`, Part 2).
+- **Ray tracing.** Bench runs have it on (AGENTS.md "Benchmarks"). If the PC can't run the row's series with it on, ask staff on #693 before planning the runs (`ab-series-template.md`, Part 2).
 - **Measuring.** Note now whether ROADMAP "Measuring" asks bench-kit runs (step 9) for the row's track, and plan them in from the start.
 
 ### 4. Plan
