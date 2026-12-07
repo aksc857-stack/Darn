@@ -3,13 +3,13 @@
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static INSPECT_FINISHED: std::cell::Cell<Option<fn(&Module)>> =
         const { std::cell::Cell::new(None) };
 }
-use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;

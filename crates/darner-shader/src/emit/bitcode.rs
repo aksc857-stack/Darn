@@ -384,77 +384,96 @@ impl Module {
     pub(crate) fn has_negated_addend(&self, v: V) -> bool {
         let mut seen = std::collections::HashSet::new();
         let mut seen_not = std::collections::HashSet::new();
-        self.negated_inner(v, &mut seen, &mut seen_not)
+        let mut stack = vec![v];
+        while let Some(cur) = stack.pop() {
+            let V::Inst(id) = cur else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(inst) = self.insts.get(id as usize) else {
+                continue;
+            };
+            match &inst.op {
+                Op::Select(_, t, f) => {
+                    stack.push(*t);
+                    stack.push(*f);
+                }
+                Op::Phi(arms) => {
+                    for &(arm, _) in arms {
+                        stack.push(arm);
+                    }
+                }
+                Op::Bin(Bin::Sub, a, b) => {
+                    if (self.is_i32_const(*a, 0) && !matches!(b, V::Const(_)))
+                        || (self.is_i32_const(*b, u32::MAX) && self.is_bitwise_not(*a, &mut seen_not))
+                    {
+                        return true;
+                    }
+                }
+                Op::Bin(Bin::Mul, a, b) => {
+                    if (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
+                        || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
+                    {
+                        return true;
+                    }
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    if (self.is_i32_const(*a, 1) && self.is_bitwise_not(*b, &mut seen_not))
+                        || (self.is_i32_const(*b, 1) && self.is_bitwise_not(*a, &mut seen_not))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
-    fn negated_inner(
+    fn is_bitwise_not(
         &self,
         v: V,
         seen: &mut std::collections::HashSet<u32>,
-        seen_not: &mut std::collections::HashSet<u32>,
     ) -> bool {
-        let V::Inst(id) = v else {
-            return false;
-        };
-        if !seen.insert(id) {
-            return false;
+        let mut stack = vec![v];
+        while let Some(cur) = stack.pop() {
+            let V::Inst(id) = cur else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(inst) = self.insts.get(id as usize) else {
+                continue;
+            };
+            match &inst.op {
+                Op::Select(_, t, f) => {
+                    stack.push(*t);
+                    stack.push(*f);
+                }
+                Op::Phi(arms) => {
+                    for &(arm, _) in arms {
+                        stack.push(arm);
+                    }
+                }
+                Op::Bin(Bin::Xor, a, b) => {
+                    if (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
+                        || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
+                    {
+                        return true;
+                    }
+                }
+                Op::Bin(Bin::Sub, a, b) => {
+                    if self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
         }
-        let Some(inst) = self.insts.get(id as usize) else {
-            return false;
-        };
-        match &inst.op {
-            Op::Select(_, t, f) => {
-                self.negated_inner(*t, seen, seen_not) || self.negated_inner(*f, seen, seen_not)
-            }
-            Op::Phi(arms) => arms
-                .iter()
-                .any(|&(arm, _)| self.negated_inner(arm, seen, seen_not)),
-            Op::Bin(Bin::Sub, a, b) => {
-                (self.is_i32_const(*a, 0) && !matches!(b, V::Const(_)))
-                    || (self.is_i32_const(*b, u32::MAX) && self.bitwise_not_inner(*a, seen_not))
-            }
-            Op::Bin(Bin::Mul, a, b) => {
-                (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
-                    || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
-            }
-            Op::Bin(Bin::Add, a, b) => {
-                (self.is_i32_const(*a, 1) && self.bitwise_not_inner(*b, seen_not))
-                    || (self.is_i32_const(*b, 1) && self.bitwise_not_inner(*a, seen_not))
-            }
-            _ => false,
-        }
-    }
-
-    fn bitwise_not_inner(
-        &self,
-        v: V,
-        seen: &mut std::collections::HashSet<u32>,
-    ) -> bool {
-        let V::Inst(id) = v else {
-            return false;
-        };
-        if !seen.insert(id) {
-            return false;
-        }
-        let Some(inst) = self.insts.get(id as usize) else {
-            return false;
-        };
-        match &inst.op {
-            Op::Select(_, t, f) => {
-                self.bitwise_not_inner(*t, seen) || self.bitwise_not_inner(*f, seen)
-            }
-            Op::Phi(arms) => arms
-                .iter()
-                .any(|&(arm, _)| self.bitwise_not_inner(arm, seen)),
-            Op::Bin(Bin::Xor, a, b) => {
-                (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
-                    || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
-            }
-            Op::Bin(Bin::Sub, a, b) => {
-                self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_))
-            }
-            _ => false,
-        }
+        false
     }
 
     /// Rewrites any LDS (`addrspace(3)`) `atomicrmw add` whose addend (or any
@@ -465,6 +484,9 @@ impl Module {
     /// Runs after `fill_phis` and `optimise` so cross-block `Op::Phi` arms are
     /// populated and dead guard-select arms have already been simplified away.
     pub(crate) fn lower_negated_lds_adds(&mut self) {
+        // Lowering is finished; clear block-continuation redirects so `load`
+        // appends directly to `b` even if `b` was split by a meet earlier.
+        self.redirect.clear();
         let mut b = 0;
         while b < self.blocks.len() {
             let found = self.blocks[b].body.iter().enumerate().find_map(|(pos, &id)| {
@@ -480,10 +502,6 @@ impl Module {
                 continue;
             };
 
-            let val_ty = self.insts[rmw_id as usize].ty;
-            let i1_ty = self.int(1);
-            let pair_ty = self.ty(TypeDef::Struct(None, vec![val_ty, i1_ty]));
-
             let after: Vec<u32> = self.blocks[b].body.drain(pos + 1..).collect();
             let popped = self.blocks[b].body.pop();
             debug_assert_eq!(popped, Some(rmw_id));
@@ -493,24 +511,17 @@ impl Module {
             let lp = self.new_block();
             let exit = self.new_block();
 
-            let push_raw = |m: &mut Self, blk: usize, ty: Ty, op: Op| -> V {
-                let id = m.insts.len() as u32;
-                m.insts.push(Inst { ty, op });
-                m.blocks[blk].body.push(id);
-                V::Inst(id)
-            };
+            let init = self.load(b, ptr);
+            self.terminate(b, Term::Br(lp));
 
-            let init = push_raw(self, b, val_ty, Op::Load(ptr));
-            self.blocks[b].term = Some(Term::Br(lp));
-
+            // Reuse `rmw_id` as the loop phi so all existing uses stay intact.
             let old = V::Inst(rmw_id);
             self.blocks[lp].phis.push(rmw_id);
-            let new_val = push_raw(self, lp, val_ty, Op::Bin(Bin::Add, old, data));
-            let pair = push_raw(self, lp, pair_ty, Op::CmpXchg(ptr, old, new_val));
-            let prev = push_raw(self, lp, val_ty, Op::Extract(pair, 0));
-            let done = push_raw(self, lp, i1_ty, Op::Cmp(pred::EQ, prev, old));
-            self.insts[rmw_id as usize].op = Op::Phi(vec![(init, b), (prev, lp)]);
-            self.blocks[lp].term = Some(Term::CondBr(done, exit, lp));
+            let new_val = self.bin(lp, Bin::Add, old, data);
+            let prev = self.cmpxchg(lp, ptr, old, new_val);
+            let done = self.cmp(lp, pred::EQ, prev, old);
+            self.set_phi(old, vec![(init, b), (prev, lp)]);
+            self.terminate(lp, Term::CondBr(done, exit, lp));
 
             self.blocks[exit].body = after;
             self.blocks[exit].term = old_term;
