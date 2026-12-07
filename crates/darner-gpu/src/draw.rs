@@ -5643,7 +5643,7 @@ impl State {
             })
     }
 
-    /// `DARNER_RAYMISS_CLEAR=1` (off by default): in place of a left-out dispatch of the
+    /// `DARNER_RAYMISS_CLEAR` (on by default; `0` disables): in place of a left-out dispatch of the
     /// reflections' miss program ([`Self::sky_miss_left_out`]), its image (`crate::ambient::MISS_LIGHT`,
     /// else the first 2D R11G11B10 image among its tables' views) is cleared to zero.
     ///
@@ -5657,7 +5657,7 @@ impl State {
     /// Port of a fork commit by Leonard Wernke (accfd9fe0); diego's fork commit ab37f19a7 is the
     /// same fix with a pass of its own, on by default there.
     fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
-        if !crate::asked_for!("DARNER_RAYMISS_CLEAR") {
+        if !crate::toggled!("DARNER_RAYMISS_CLEAR") {
             return;
         }
         let (slot, offset) = crate::ambient::MISS_LIGHT;
@@ -5702,7 +5702,7 @@ impl State {
             return;
         };
         if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
-            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR=1)");
+            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR=0 disables)");
         } else {
             once!("reflections' miss program left out: its image could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
         }
