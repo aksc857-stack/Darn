@@ -168,6 +168,15 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of user data at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
