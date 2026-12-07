@@ -55,7 +55,7 @@ if ((!dry)); then
     [[ -d $proton ]] || die "no Proton at $proton: give it with --proton or PROTONPATH"
 fi
 
-# Switches: NAME=VALUE arguments first, then DARNER_* of the environment not named there.
+# Keep explicit play arguments in caller order. Import only environment switches not named there.
 sets=()
 rest=()
 named=" "
@@ -67,7 +67,7 @@ for arg in "$@"; do
         after_set=0
         [[ $arg =~ ^(DARNER_[A-Z0-9_]+)= ]] && named+="${BASH_REMATCH[1]} "
     elif [[ $arg =~ ^(DARNER_[A-Z0-9_]+)=(.*)$ ]]; then
-        sets+=(--set "$arg")
+        rest+=(--set "$arg")
         named+="${BASH_REMATCH[1]} "
     else
         rest+=("$arg")
