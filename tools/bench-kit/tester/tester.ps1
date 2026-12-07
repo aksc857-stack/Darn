@@ -368,7 +368,12 @@ function Invoke-Bench([string]$kit, [string]$side) {
         & $script:py @sa *> $null
         if (Test-Path -LiteralPath $rj) {
             $j = Get-Content -Raw -LiteralPath $rj | ConvertFrom-Json
-            $g = if ($j.tagged) { $j.tagged } else { $j.whole }
+            # bench-report emits the combined tagged group only for two or more segments.
+            $g = $j.tagged
+            if (-not $g) {
+                $segments = @($j.segments.PSObject.Properties | Where-Object { $_.Name -match '^[0-9]+$' })
+                $g = if ($segments.Count -eq 1) { $segments[0].Value } else { $j.whole }
+            }
             $f = $g.frame
             if ($f -and $f.frames) {
                 $report = [ordered]@{
@@ -377,6 +382,7 @@ function Invoke-Bench([string]$kit, [string]$side) {
                     fps_low_10pct = [Math]::Round($f.fps_slowest_tenth, 1); fps_low_1pct = $(if ($f.ft_p99) { [Math]::Round(1000 / $f.ft_p99, 1) } else { $null })
                     ft_median_ms = [Math]::Round($f.ft_median, 1); ft_p99_ms = [Math]::Round($f.ft_p99, 1); ft_worst_ms = [Math]::Round($f.ft_worst, 1)
                     over_50ms_pct = [Math]::Round(100 * $f.share_over_50ms, 2); memory = $g.memory
+                    pipelines = $g.pipelines; time = $g.time
                 }
             }
         }
