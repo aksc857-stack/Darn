@@ -13,7 +13,9 @@
 //!   No worker owns a slot: whichever asks while a permit is free takes it, so a worker
 //!   that has to wait never holds back work the others can do, and every step still ends
 //!   (the library's fixed slices all get done, only slower);
-//! - a pause hands out no new permit;
+//! - a pause hands out no new permit: the limit, the pause and the permits out are one state
+//!   behind one lock, and a grant and a control line each take it, so a grant is either before
+//!   the line (and counts as work begun) or after it (and sees it); none falls in between;
 //! - a limit lowered or a pause applies to the next permit asked for, and work that has
 //!   begun always finishes. A step 2 child process (40 pipelines) runs on
 //!   until it is done, and no child is started while waiting, so nothing is waiting for a
@@ -26,8 +28,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::io::BufRead;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// How long a parked thread sleeps between looks at the state.
@@ -85,13 +86,19 @@ pub(crate) fn slots(percent: usize, threads: usize) -> usize {
     (percent.clamp(1, 100) * threads).div_ceil(100).max(1)
 }
 
-/// The state the controls change.
-pub(crate) struct Gate {
-    percent: AtomicUsize,
-    paused: AtomicBool,
+/// What the controls change, all under one lock (see the module doc).
+struct State {
+    percent: usize,
+    paused: bool,
     /// Permits out now.
-    running: AtomicUsize,
+    running: usize,
+    /// Permits granted so far (tests only: counted under the lock, so it can be compared with a Pause).
+    #[cfg(test)]
+    granted: usize,
 }
+
+/// The state the controls change.
+pub(crate) struct Gate(Mutex<State>);
 
 /// One operation's permit: held while it runs, given back on drop.
 #[must_use = "the permit is held until it is dropped"]
@@ -100,40 +107,48 @@ pub(crate) struct Turn<'a>(Option<&'a Gate>);
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Some(gate) = self.0 {
-            gate.running.fetch_sub(1, Ordering::AcqRel);
+            gate.state().running -= 1;
         }
     }
 }
 
 impl Gate {
     pub(crate) const fn new() -> Self {
-        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false), running: AtomicUsize::new(0) }
+        Gate(Mutex::new(State {
+            percent: 100,
+            paused: false,
+            running: 0,
+            #[cfg(test)]
+            granted: 0,
+        }))
+    }
+
+    /// The state, locked. The few lines under it cannot panic, but a poisoned lock is used anyway.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn apply(&self, control: Control) {
+        let mut state = self.state();
         match control {
-            Control::Limit(p) => self.percent.store(p.clamp(1, 100), Ordering::Relaxed),
-            Control::Pause => self.paused.store(true, Ordering::Relaxed),
-            Control::Go => self.paused.store(false, Ordering::Relaxed),
+            Control::Limit(p) => state.percent = p.clamp(1, 100),
+            Control::Pause => state.paused = true,
+            Control::Go => state.paused = false,
         }
     }
 
     /// Takes a permit if one is free now (not paused, fewer than the limit of `threads` out).
     fn try_enter(&self, threads: usize) -> Option<Turn<'_>> {
-        if self.paused.load(Ordering::Relaxed) {
+        let mut state = self.state();
+        if state.paused || state.running >= slots(state.percent, threads) {
             return None;
         }
-        let limit = slots(self.percent.load(Ordering::Relaxed), threads);
-        let mut out = self.running.load(Ordering::Acquire);
-        loop {
-            if out >= limit {
-                return None;
-            }
-            match self.running.compare_exchange_weak(out, out + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Turn(Some(self))),
-                Err(now) => out = now,
-            }
+        state.running += 1;
+        #[cfg(test)]
+        {
+            state.granted += 1;
         }
+        Some(Turn(Some(self)))
     }
 
     /// Returns with a permit once one is free: for one operation of a step of `threads` workers.
@@ -190,6 +205,7 @@ pub(crate) fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn lines_are_read_and_written_back() {
@@ -251,7 +267,7 @@ mod tests {
         gate.apply(Control::Pause);
         assert!(gate.try_enter(4).is_none());
         drop(one);
-        assert_eq!(gate.running.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.state().running, 0);
     }
 
     #[test]
@@ -304,12 +320,67 @@ mod tests {
         assert!(most.load(Ordering::SeqCst) <= 2, "{} at once", most.load(Ordering::SeqCst));
     }
 
+    /// A grant is made under the same lock as `apply`: once Pause has returned, none follows.
+    #[test]
+    fn pause_refuses_every_grant_after_it_returns() {
+        let gate = Gate::new();
+        gate.apply(Control::Limit(50));
+        gate.apply(Control::Pause);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some(turn) = gate.try_enter(4) {
+                            drop(turn);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            for round in 0..500 {
+                gate.apply(Control::Go);
+                // Let the workers take some permits, then pause.
+                let before = gate.state().granted;
+                let start = std::time::Instant::now();
+                while gate.state().granted == before && start.elapsed() < Duration::from_millis(50) {
+                    std::hint::spin_loop();
+                }
+                gate.apply(Control::Pause);
+                let at_pause = gate.state().granted;
+                std::thread::sleep(Duration::from_millis(1));
+                assert_eq!(gate.state().granted, at_pause, "a permit was granted after Pause returned (round {round})");
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(gate.state().running, 0);
+    }
+
+    #[test]
+    fn a_lowered_limit_holds_once_work_in_flight_is_dropped() {
+        let gate = Gate::new();
+        let mut held: Vec<_> = (0..8).map(|_| gate.try_enter(8).expect("100 %")).collect();
+        gate.apply(Control::Limit(25));
+        // 8 are out, 2 are allowed: nothing new until enough are given back.
+        assert!(gate.try_enter(8).is_none());
+        while held.len() > 2 {
+            held.pop();
+            assert!(gate.try_enter(8).is_none(), "{} out, limit 2", held.len());
+        }
+        // One more given back: 1 out, so exactly one new permit fits under the limit of 2.
+        held.pop();
+        let again: Vec<_> = (0..8).filter_map(|_| gate.try_enter(8)).collect();
+        assert_eq!(again.len(), 1);
+        assert_eq!(gate.state().running, 2);
+    }
+
     #[test]
     fn the_listener_applies_what_it_understands_and_ignores_the_rest() {
         let gate = Gate::new();
         listen_to(&gate, &b"limit 10\nnonsense\npause\n\nlimit 80\ngo\n"[..]);
-        assert!(!gate.paused.load(Ordering::Relaxed));
-        assert_eq!(gate.percent.load(Ordering::Relaxed), 80);
+        assert!(!gate.state().paused);
+        assert_eq!(gate.state().percent, 80);
         // Ending in a pause stays paused: the end of the input changes nothing.
         listen_to(&gate, &b"pause\n"[..]);
         assert!(gate.try_enter(4).is_none());
