@@ -6766,7 +6766,7 @@ impl HostHeap {
         crate::copystat::copied(1, || unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) });
     }
 
-    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // Lists already sent read the slot as it is: new memory a view
         // could show is waited for first (`DARNER_RESIDENT_LATER`).
         crate::host::settle();
@@ -7483,7 +7483,7 @@ fn tlas_view_va(view: &View) -> Option<u64> {
 }
 
 /// A view of the host structure at `host_va`.
-fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_UNKNOWN,
         ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,

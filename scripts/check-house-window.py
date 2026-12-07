@@ -3,6 +3,7 @@ import csv
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 from house_window import WINDOW, WINDOW_YAW, Y_BAND, features, load_run, pixels, pose_delta, window_feature_centers
@@ -47,6 +48,9 @@ FLICKER_REGIONS = {
 }
 FLICKER_LIMIT_STOPS = 0.30
 MIN_SETTLED_PAIRS = 8
+OPAQUE_TLAS_SLOTS = (230, 231, 232)
+MIN_TLAS_PRESENTS = 8
+TLAS_REPORTS_PER_PRESENT = 12
 
 
 def guides(run, frames):
@@ -181,6 +185,93 @@ def settled_region(run, frames, region, stage):
             "median_linear_luma": float(np.median(brightness)) if brightness else None,
             "median_p90_local_luma_change_stops": float(np.median(changes)) if len(changes) >= MIN_SETTLED_PAIRS else None,
             "p90_p90_local_luma_change_stops": float(np.percentile(changes, 90)) if len(changes) >= MIN_SETTLED_PAIRS else None}
+
+
+def opaque_tlas_order(run):
+    path, _, _, cameras = run
+    manifest = path / "run.json"
+    if not manifest.is_file():
+        return {"result": "not_requested"}
+    settings = json.loads(manifest.read_text(encoding="utf-8-sig"))["settings"]
+    if str(settings.get("DARNER_DIAG_HW_RT_ORDER")) != "1":
+        return {"result": "not_requested"}
+
+    eval_present = re.compile(r"Ray Reconstruction sequence frame id=(\d+) .*?\bpresent=(\d+)\b")
+    binding = re.compile(
+        r"hardware RT opaque TLAS order present=(\d+) recorded_present=(\d+) list=(0x[\da-fA-F]+) slot=(\d+)"
+        r" .*?\b(bound_gpu|recorded_gpu)=(0x[\da-fA-F]+) expected_gpu=(0x[\da-fA-F]+)\b"
+    )
+    presents, events = {}, []
+    with (path / "stderr.txt").open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if "Ray Reconstruction sequence frame id=" in line:
+                match = eval_present.search(line)
+                if match is not None and int(match[1]) in cameras:
+                    presents.setdefault(int(match[1]), set()).add(int(match[2]))
+            elif "hardware RT opaque TLAS order" in line:
+                events.append(line)
+    if len(presents) != len(cameras) or any(len(values) != 1 for values in presents.values()):
+        return {"result": "inconclusive", "reason": "The sequence lacks an unambiguous present for each evaluation."}
+    captured = set().union(*presents.values())
+    first, last = min(captured), max(captured)
+
+    samples = Counter()
+    address_fields = Counter()
+    by_slot = {slot: {"matched": 0, "mismatched": 0, "unknown": 0} for slot in OPAQUE_TLAS_SLOTS}
+    groups, last_group = {}, {}
+    malformed = 0
+    for line in events:
+        match = binding.search(line)
+        if match is None:
+            present = re.search(r"hardware RT opaque TLAS order present=(\d+)\b", line)
+            malformed += int(present is None or first <= int(present[1]) <= last)
+            continue
+        present, recorded, cmdlist, slot, kind, bound, expected = match.groups()
+        present, slot = int(present), int(slot)
+        if not first <= present <= last or slot not in by_slot:
+            continue
+        key = present, cmdlist
+        groups.setdefault(key, set()).add(slot)
+        last_group[present] = key
+        samples[present] += 1
+        address_fields[kind] += 1
+        status = "unknown"
+        if int(expected, 16):
+            status = "matched" if int(bound, 16) == int(expected, 16) else "mismatched"
+        counts = by_slot[slot]
+        counts[status] += 1
+        if status != "matched":
+            counts.setdefault(f"first_{status}", {"present": present, "recorded_present": int(recorded), "command_list": cmdlist,
+                                                   kind: bound, "expected_gpu": expected})
+
+    complete_presents = set()
+    incomplete_groups, capped_groups = [], []
+    for key, slots in groups.items():
+        present, cmdlist = key
+        missing = sorted(set(OPAQUE_TLAS_SLOTS) - slots)
+        if not missing:
+            complete_presents.add(present)
+            continue
+        entry = {"present": present, "command_list": cmdlist, "missing_slots": missing}
+        if key == last_group[present] and samples[present] == TLAS_REPORTS_PER_PRESENT:
+            capped_groups.append(entry)
+        else:
+            incomplete_groups.append(entry)
+
+    full_coverage = len(complete_presents & captured)
+    mismatched = sum(counts["mismatched"] for counts in by_slot.values())
+    unknown = sum(counts["unknown"] for counts in by_slot.values())
+    result = "pass"
+    if mismatched:
+        result = "regression"
+    elif unknown or malformed or incomplete_groups or full_coverage < MIN_TLAS_PRESENTS:
+        result = "inconclusive"
+    return {"result": result, "present_range": [first, last], "captured_presents": len(captured),
+            "minimum_captured_presents": MIN_TLAS_PRESENTS, "captured_presents_with_all_slots": full_coverage,
+            "observed_presents": len(samples), "unobserved_presents": last - first + 1 - len(samples),
+            "captured_presents_without_all_slots": sorted(captured - complete_presents),
+            "samples": sum(samples.values()), "mismatched": mismatched, "unknown": unknown, "malformed": malformed,
+            "incomplete_groups": incomplete_groups, "capped_groups": capped_groups, "address_fields": address_fields, "slots": by_slot}
 
 
 def finish(report, path):
@@ -523,6 +614,7 @@ if args.stationary_flicker:
         row = runs[side] = {"result": "inconclusive"}
         try:
             run = load_run(getattr(args, side))
+            row["opaque_tlas_order"] = opaque_tlas_order(run)
             cameras = run[3]
             end_motion = max((frame for frame, camera in cameras.items() if camera[4] >= 0.02), default=max(cameras))
             anchor = cameras[max(cameras)]
@@ -541,9 +633,11 @@ if args.stationary_flicker:
                         if metrics[name][stage]["median_p90_local_luma_change_stops"] > FLICKER_LIMIT_STOPS]
                 for stage in ("input", "output")
             }
-            row["result"] = "regression" if any(failures.values()) else "pass"
+            row["flicker_result"] = "regression" if any(failures.values()) else "pass"
         except (KeyError, OSError, ValueError) as error:
             row["reason"] = str(error)
+        results = {row.get("flicker_result", "inconclusive"), row.get("opaque_tlas_order", {}).get("result")}
+        row["result"] = next((verdict for verdict in ("regression", "inconclusive") if verdict in results), "pass")
     results = {row["result"] for row in runs.values()}
     report["result"] = next((verdict for verdict in ("regression", "inconclusive") if verdict in results), "pass")
     if len(anchors) == 2:

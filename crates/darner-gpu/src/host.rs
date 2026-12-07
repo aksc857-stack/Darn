@@ -2965,6 +2965,7 @@ pub(crate) struct HostList {
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
+    ordered_tlas: std::sync::atomic::AtomicBool,
     /// Set once `twins` is non-empty so `twins_written` skips locking on
     /// lists with no depth twins.
     has_twins: std::sync::atomic::AtomicBool,
@@ -7895,6 +7896,29 @@ fn snap_beside() -> bool {
 /// Lists and the order they run in.
 type Run<T> = (Vec<T>, Vec<usize>);
 
+fn tlas_replay_cuts<T: Eq + std::hash::Hash + Copy>(runs: impl Iterator<Item = Option<T>>) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut cuts = Vec::new();
+    for (i, key) in runs.enumerate() {
+        if let Some(key) = key
+            && !seen.insert(key)
+        {
+            cuts.push(i);
+            seen.clear();
+            seen.insert(key);
+        }
+    }
+    cuts
+}
+
+#[cfg(test)]
+#[test]
+fn tlas_replays_wait_for_the_prior_use_of_their_slots() {
+    let runs = [None, Some(1), Some(2), Some(1), None, Some(2), Some(2)];
+    assert_eq!(tlas_replay_cuts(runs.into_iter()), [3, 6]);
+    assert!(tlas_replay_cuts([None::<u8>, None].into_iter()).is_empty());
+}
+
 /// `order`'s first `cut` places and the rest, each with the lists they name;
 /// as it was if a list is named on both sides.
 fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2], Run<T>> {
@@ -9572,6 +9596,7 @@ impl Host {
                 ),
                 activations: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
+                ordered_tlas: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -11479,7 +11504,12 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let cuts = tlas_replay_cuts(runs.iter().map(|list| list.tlas_replay_key()));
+        if cuts.is_empty() {
+            let _ = self.submit(runs, &[], false, false);
+        } else {
+            self.execute_repeated_tlas_lists(runs, cuts, &[]);
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -11552,6 +11582,13 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let cuts = tlas_replay_cuts(order.iter().map(|&i| lists[i].host().tlas_replay_key()));
+        if !cuts.is_empty() {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            self.execute_repeated_tlas_lists(&runs, cuts, parts);
+            crate::list::recycle(lists, &order);
+            return;
+        }
         // (Behind a published present, or whatever was published behind
         // it and is not sent yet: published too, [`present_sent`].)
         let behind_present = !split_send() && present_sent() && sends_pending();
@@ -11622,6 +11659,18 @@ impl Host {
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if apart || split2::check() || split2::lane_pairs() {
             split2::maybe_line();
+        }
+    }
+
+    fn execute_repeated_tlas_lists(&self, runs: &[&HostList], mut cuts: Vec<usize>, parts: &[usize]) {
+        cuts.extend(parts.iter().copied().filter(|&i| i > 0 && i < runs.len()));
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut start = 0;
+        // A replay can bind a different TLAS. Finish the first list before its slots change.
+        for end in cuts.into_iter().chain([runs.len()]) {
+            let _ = self.submit(&runs[start..end], &[], false, false);
+            start = end;
         }
     }
 
@@ -13855,6 +13904,7 @@ impl HostList {
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.activations.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        self.ordered_tlas.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -15873,6 +15923,14 @@ impl HostList {
     /// the order of the lists, on the submitting thread).
     pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
+    }
+
+    pub(crate) fn note_ordered_tlas(&self) {
+        self.ordered_tlas.store(true, Ordering::Relaxed);
+    }
+
+    fn tlas_replay_key(&self) -> Option<*const Self> {
+        self.ordered_tlas.load(Ordering::Relaxed).then(|| std::ptr::from_ref(self))
     }
 
     #[cfg(feature = "diagnostics")]

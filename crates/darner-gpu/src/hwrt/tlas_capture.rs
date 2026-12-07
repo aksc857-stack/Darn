@@ -108,7 +108,8 @@ pub(super) fn record(list: &HostList, tlas: &Arc<HostAs>, source: u64, instances
     });
 }
 
-pub(crate) fn capture_tlas_binding(list: &HostList, present: u64, dispatch: usize, bindings: [(u16, u64, usize); 2]) {
+pub(crate) fn capture_tlas_binding(list: &HostList, present: u64, dispatch: usize, bindings: [(u16, &TlasBinding); 2]) {
+    let bindings = bindings.map(|(slot, binding)| (slot, binding.selection.clone()));
     list.at_submit(move || {
         {
             let mut history = MUTATIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -129,15 +130,19 @@ pub(crate) fn capture_tlas_binding(list: &HostList, present: u64, dispatch: usiz
             history.previous_trace = Some((present, dispatch));
         }
         let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
-        for (slot, gpu_va, identity) in bindings {
+        for (slot, selection) in &bindings {
+            let (gpu_va, identity) = match selection {
+                Some(selection) => selection.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default(),
+                None => (0, 0),
+            };
             let build = builds.as_ref().and_then(|builds| builds.get(&identity))
                 .filter(|build| build.saved && build.present.abs_diff(present) <= 2);
             if let Some(build) = build {
-                tracing::info!(present, dispatch, slot, gpu_va = format_args!("{gpu_va:#x}"),
+                tracing::info!(present, dispatch, slot = *slot, gpu_va = format_args!("{gpu_va:#x}"), submitted = selection.is_some(),
                     tlas_generation = build.generation, build_present = build.present, instances = build.instances,
                     "Reflection TLAS binding");
             } else {
-                tracing::info!(present, dispatch, slot, gpu_va = format_args!("{gpu_va:#x}"),
+                tracing::info!(present, dispatch, slot = *slot, gpu_va = format_args!("{gpu_va:#x}"), submitted = selection.is_some(),
                     "Reflection TLAS binding has no saved build");
             }
         }

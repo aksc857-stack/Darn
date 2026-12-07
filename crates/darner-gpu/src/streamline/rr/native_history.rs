@@ -11,7 +11,8 @@ use crate::resource;
 const SIZE: [u32; 2] = [1920, 1080];
 const TEXELS: u64 = SIZE[0] as u64 * SIZE[1] as u64;
 const OWNER_PITCH: u32 = SIZE[0] * 4;
-const TLAS_BYTES: u64 = 16 + 32768 * 64;
+const MAX_INSTANCES: u32 = 32768;
+const TLAS_BYTES: u64 = 16 + MAX_INSTANCES as u64 * 64;
 const BLAS_BYTES: u64 = 16 + 32768 * 16;
 const GROUP_BYTES: u64 = 4 * 72_000;
 const PIXEL_BYTES: u64 = 4 * 2_300_000;
@@ -28,6 +29,7 @@ const TLAS1: u64 = TLAS0 + TLAS_BYTES;
 const BLAS: u64 = TLAS1 + TLAS_BYTES;
 const TOTAL_BYTES: u64 = BLAS + BLAS_BYTES;
 const MAGIC: u32 = 0x5252_4854;
+const SUBMITTED_TLAS: u32 = 2;
 const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 const COPY_SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
 const COPY_DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -42,7 +44,34 @@ struct Pool {
     history: [ID3D12Resource; 2],
 }
 
+struct SidecarCopy {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+// SAFETY: the root signature and pipeline are immutable, free-threaded D3D12 objects.
+unsafe impl Send for SidecarCopy {}
+// SAFETY: callers record commands on their own lists.
+unsafe impl Sync for SidecarCopy {}
+
+impl SidecarCopy {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let code = crate::hlsl::compile_compute("Submitted reflection TLAS sidecars", include_str!("native_sidecars.hlsl"))?;
+        // SAFETY: the shader bytecode contains the root signature and stays live for both calls.
+        unsafe {
+            let root = device.CreateRootSignature::<ID3D12RootSignature>(0, &code)?;
+            let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?;
+            Ok(Self { root, pipeline })
+        }
+    }
+}
+
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+static SIDECAR_COPY: OnceLock<Option<SidecarCopy>> = OnceLock::new();
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -76,7 +105,8 @@ fn write(list: &ID3D12GraphicsCommandList2, buffer: &ID3D12Resource, offset: u64
 }
 
 pub(crate) fn record(
-    list: &HostList, scene: u64, reflections: u64, arguments: &ID3D12Resource, at: u64, tlas: [Option<&ID3D12Resource>; 2],
+    list: &HostList, scene: u64, reflections: u64, arguments: &ID3D12Resource, at: u64,
+    sidecars: Option<[D3D12_GPU_DESCRIPTOR_HANDLE; 2]>,
 ) -> Option<()> {
     let Descriptor::Shader(depth, _) = descriptor::view(scene + 752 * 4)? else { return None };
     let depth = resource::made_copy(depth as crate::object::This)?;
@@ -96,6 +126,7 @@ pub(crate) fn record(
     let mailbox = &pool.mailbox;
     let cmd = &list.list;
     let list2 = cmd.cast::<ID3D12GraphicsCommandList2>().ok()?;
+    list.note_rr_native_history();
     // SAFETY: the marker lies inside the mailbox, which rests in COMMON.
     unsafe {
         crate::barstat::rb(cmd, &[transition(mailbox, COMMON, COPY_DEST)]);
@@ -103,7 +134,12 @@ pub(crate) fn record(
         crate::barstat::rb(cmd, &[transition(mailbox, COPY_DEST, COMMON)]);
     }
     list.keep(mailbox);
-    let [Some(first), Some(second)] = tlas else { return None };
+    let handles = sidecars.filter(|handles| handles.iter().all(|handle| handle.ptr != 0))?;
+    let copy_pass = SIDECAR_COPY.get_or_init(|| {
+        SidecarCopy::new(&crate::host::host()?.device)
+            .inspect_err(|error| tracing::warn!(%error, "RR native TLAS sidecar copy failed"))
+            .ok()
+    }).as_ref()?;
     let Descriptor::Constant(view, 480) = descriptor::view(reflections + 168 * 4)? else { return None };
     let mut constants = [0; 480];
     if !crate::host::read_into(view as *const u8, &mut constants) {
@@ -139,7 +175,6 @@ pub(crate) fn record(
     let [jx, jy] = [0, 1].map(|axis| (view.jitter[axis] * SIZE[axis] as f32 * [-0.5, 0.5][axis]).to_bits());
     let [px, py, pz] = view.position.map(f32::to_bits);
     let [fx, fy, fz] = [0, 1, 2].map(|axis| (-view.view_to_world[2][axis]).to_bits());
-    list.note_rr_native_history();
     // SAFETY: the signed view metadata and each source range match the fixed snapshot layout.
     unsafe {
         crate::barstat::rb(cmd, &[
@@ -171,23 +206,27 @@ pub(crate) fn record(
             crate::barstat::rb(cmd, &[transition(&copy.buffer, COPY_SOURCE, COMMON)]);
             list.keep(&copy.buffer);
         }
-        for (src, offset) in [first, second].into_iter().zip([TLAS0, TLAS1]) {
-            let state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            crate::barstat::rb(cmd, &[transition(src, state, COPY_SOURCE)]);
-            cmd.CopyBufferRegion(mailbox, offset, src, 0, TLAS_BYTES);
-            crate::barstat::rb(cmd, &[transition(src, COPY_SOURCE, state)]);
-            list.keep(src);
-        }
         cmd.CopyBufferRegion(mailbox, BLAS, &upload.0, 0, BLAS_BYTES);
         write(&list2, mailbox, PRODUCER + 8, &[depth.serial as u32, (depth.serial >> 32) as u32, jx, jy,
-            SIZE[0], SIZE[1], groups.3, pixels.3, px, py, pz, fx, fy, fz, 0, 0]);
-        super::hit::write(&list2, mailbox, PRODUCER, &[MAGIC]);
+            SIZE[0], SIZE[1], groups.3, pixels.3, px, py, pz, fx, fy, fz, SUBMITTED_TLAS, 0]);
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::barstat::rb(cmd, &[
-            transition(mailbox, COPY_DEST, COMMON),
+            transition(mailbox, COPY_DEST, unordered),
             transition(clock, COPY_SOURCE, COMMON),
             transition(&owner, COPY_SOURCE, owner_state),
             transition(arguments, COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
         ]);
+        let layout = [TLAS0 as u32, TLAS1 as u32, MAX_INSTANCES, TLAS_BYTES as u32];
+        cmd.SetPipelineState(&copy_pass.pipeline);
+        cmd.SetComputeRootSignature(&copy_pass.root);
+        cmd.SetComputeRoot32BitConstants(0, layout.len() as u32, layout.as_ptr().cast(), 0);
+        cmd.SetComputeRootDescriptorTable(1, handles[0]);
+        cmd.SetComputeRootDescriptorTable(2, handles[1]);
+        cmd.SetComputeRootUnorderedAccessView(3, mailbox.GetGPUVirtualAddress());
+        cmd.Dispatch((MAX_INSTANCES + 1).div_ceil(128), 2, 1);
+        crate::barstat::rb(cmd, &[transition(mailbox, unordered, COPY_DEST)]);
+        super::hit::write(&list2, mailbox, PRODUCER, &[MAGIC]);
+        crate::barstat::rb(cmd, &[transition(mailbox, COPY_DEST, COMMON)]);
     }
     list.keep(clock);
     list.keep(&owner);
@@ -258,5 +297,80 @@ pub(in crate::streamline) fn capture(list: &HostList, id: u64, buffers: &[ID3D12
         }
         list.keep(buffer);
         list.note_rr_input(crate::capture::RrInputCapture::dwords(format!("native-motion-{id:08}-{name}"), readback, words));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indirect::tests::WarpHarness;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+    #[test]
+    fn copies_submitted_sidecars_and_clears_invalid_headers_on_warp() {
+        let Some(mut gpu) = WarpHarness::new() else { return };
+        let pass = SidecarCopy::new(&gpu.device).unwrap();
+        let bytes = 16 + 64;
+        let (first, first_data, _) = gpu.upload_buffer(bytes);
+        let (second, second_data, _) = gpu.upload_buffer(bytes);
+        let (mailbox, result, address) = gpu.shared_buffer(2 * bytes);
+        let first_header = [1u32, 29, 0, 1];
+        let second_header = [1u32, 47, 0, 1];
+        // SAFETY: mapped buffers and descriptors cover both records. The test waits before changing them.
+        unsafe {
+            for (data, header, fill) in [(first_data, first_header, 120), (second_data, second_header, 197)] {
+                data.cast::<[u32; 4]>().write(header);
+                data.add(16).cast::<[u32; 16]>().write([fill; 16]);
+            }
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            }).unwrap();
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                    NumElements: (bytes / 4) as u32, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default()
+                } },
+            };
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let cpu = |i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + (i * step) as usize };
+            let handle = |i| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(i * step) };
+            let layout = [0u32, bytes as u32, 1, bytes as u32];
+            let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            for invalid in [false, true] {
+                gpu.device.CreateShaderResourceView(&first, Some(&desc), cpu(0));
+                gpu.device.CreateShaderResourceView(&second, Some(&desc), cpu(1));
+                gpu.list.ResourceBarrier(&[transition(&mailbox, COMMON, unordered)]);
+                gpu.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                gpu.list.SetPipelineState(&pass.pipeline);
+                gpu.list.SetComputeRootSignature(&pass.root);
+                gpu.list.SetComputeRoot32BitConstants(0, 4, layout.as_ptr().cast(), 0);
+                gpu.list.SetComputeRootDescriptorTable(1, handle(0));
+                gpu.list.SetComputeRootDescriptorTable(2, handle(1));
+                gpu.list.SetComputeRootUnorderedAccessView(3, address);
+                gpu.list.Dispatch(1, 2, 1);
+                gpu.list.ResourceBarrier(&[transition(&mailbox, unordered, COMMON)]);
+                if invalid {
+                    first_data.cast::<u32>().write(2);
+                    gpu.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), cpu(0));
+                } else {
+                    gpu.device.CreateShaderResourceView(&second, Some(&desc), cpu(0));
+                }
+                gpu.device.CreateShaderResourceView(&first, Some(&desc), cpu(1));
+                gpu.submit_and_wait();
+                let result = result.cast::<u32>();
+                let second_slot = result.add((bytes / 4) as usize);
+                assert_eq!(result.cast::<[u32; 4]>().read(), if invalid { [0; 4] } else { second_header });
+                assert_eq!(second_slot.cast::<[u32; 4]>().read(), if invalid { [0; 4] } else { first_header });
+                if !invalid {
+                    assert_eq!(result.add(4).cast::<[u32; 16]>().read(), [197; 16]);
+                    assert_eq!(second_slot.add(4).cast::<[u32; 16]>().read(), [120; 16]);
+                }
+            }
+        }
     }
 }

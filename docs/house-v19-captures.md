@@ -134,6 +134,14 @@
    if ($LASTEXITCODE -ne 0) { throw 'The stationary flicker check failed.' }
    ```
 
+   Capture the submitted TLAS addresses for opaque reflection slots t230–t232. The checker compares the bound and expected addresses and requires eight captured presents with all three slots.
+
+   ```powershell
+   & .\scripts\capture-house-v19.ps1 @common -Label house-rr-order -Setting 'DARNER_DIAG_HW_RT_ORDER=1'
+   $order = (Get-ChildItem $out -Directory -Filter 'house-rr-order-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-house-window.py --baseline $sr --candidate $order --stationary-flicker --output "$out\tlas-order"
+   ```
+
    Export one run as an output loop, an input and output loop, and PNG stills. Both loops play the capture at 25 frames per second.
 
    ```powershell
@@ -186,7 +194,7 @@
    ```powershell
    & .\scripts\capture-house-v19.ps1 @native -Label native-stamps -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0','DARNER_DIAG_RR_RIGID_STATIC=1'
    $stamps = (Get-ChildItem $out -Directory -Filter 'native-stamps-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
-   python .\scripts\check-reflected-hits.py $stamps --gpu-stamps --output "$out\native-stamps"
+   python .\scripts\check-reflected-hits.py $stamps --gpu-stamps --require-submitted-tlas --output "$out\native-stamps"
    ```
 
    `gpu-stamps.json` reports which current and previous snapshots match the GPU present, depth, camera, and evaluation. It also checks the dispatch and table sizes and reports RR history resets.

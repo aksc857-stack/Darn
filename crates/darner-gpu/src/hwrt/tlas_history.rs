@@ -6,6 +6,7 @@ use super::*;
 const HEADER_BYTES: u64 = 16;
 const INSTANCE_BYTES: u64 = 64;
 const MAX_INSTANCES: u32 = 32768;
+pub(super) const BYTES: u64 = HEADER_BYTES + MAX_INSTANCES as u64 * INSTANCE_BYTES;
 const MAX_VERSIONS: usize = 32768;
 const VERSION_BYTES: u64 = 16;
 
@@ -24,7 +25,7 @@ pub(super) fn allocate(device: &ID3D12Device) -> Option<ID3D12Resource> {
     if !crate::streamline::rr::native_history::enabled() {
         return None;
     }
-    create_default_buffer(device, HEADER_BYTES + u64::from(MAX_INSTANCES) * INSTANCE_BYTES,
+    create_default_buffer(device, BYTES,
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).ok()
 }
 

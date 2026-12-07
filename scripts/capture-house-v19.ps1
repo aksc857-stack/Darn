@@ -181,6 +181,10 @@ public static class DarnerCaptureKeys {
     if ($settings.DARNER_CAPTURE_RR_TLAS -eq '1') {
         $settings.DARNER_LOG += ',darner_gpu::hwrt::tlas_capture=info'
     }
+    if ($settings.DARNER_DIAG_HW_RT_ORDER -eq '1' -and
+        $settings.DARNER_LOG -notmatch '(^|,)darner_gpu::hwrt::tlas_order=(trace|debug|info)(,|$)') {
+        $settings.DARNER_LOG += ',darner_gpu::hwrt::tlas_order=info'
+    }
     if ($DisableScreenSpaceReflections) {
         if ($settings.DARNER_RR -ne '1') { throw '-DisableScreenSpaceReflections requires Ray Reconstruction.' }
         $settings.DARNER_RR_OPAQUE_SSR = '0'

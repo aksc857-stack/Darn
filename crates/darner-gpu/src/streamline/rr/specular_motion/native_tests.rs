@@ -28,7 +28,7 @@ fn snapshot(gpu: &WarpHarness, previous: bool) -> (ID3D12Resource, *mut u32) {
     let [width, height] = SIZE;
     let forward = 1.0f32.to_bits();
     let clock = if previous { 10 } else { 11 };
-    write(0, &[MAGIC, clock, 7, 0, jx, jy, width, height, 1, 25, position.to_bits(), 0, 0, 0, 0, forward]);
+    write(0, &[MAGIC, clock, 7, 0, jx, jy, width, height, 1, 25, position.to_bits(), 0, 0, 0, 0, forward, 2]);
     write(EVALUATION, &[MAGIC, clock, clock, 0, 7, 0, jx, jy, width, height, position.to_bits(), 0, 0, 0, 0, forward, 0]);
 
     let instance = u32::from(previous);
@@ -144,13 +144,15 @@ fn raw_native_motion_checks_reflected_displacement_and_blas_history_on_warp() {
             gpu.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, None, cpu(12 + i as u32));
         }
 
-        for (generation, reset, expected_source, expected_motion) in [
-            (99, 0, 14, [1.75, 0.375]),
-            (100, 0, 9, BASE),
-            (99, 1, 9, BASE),
+        for (generation, reset, binding, expected_source, expected_motion) in [
+            (99, 0, 2, 14, [1.75, 0.375]),
+            (100, 0, 2, 9, BASE),
+            (99, 1, 2, 9, BASE),
+            (99, 0, 0, 9, BASE),
         ] {
             previous_data.add(VERSIONS + 6).write(generation);
             previous_data.add(EVALUATION + 16).write(reset);
+            previous_data.add(16).write(binding);
             let common = D3D12_RESOURCE_STATE_COMMON;
             let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
             for buffer in &scratch {
@@ -191,7 +193,7 @@ fn raw_native_motion_checks_reflected_displacement_and_blas_history_on_warp() {
             gpu.submit_and_wait();
             let actual_source = mapped.add(stride as usize).cast::<u32>().read();
             let actual_motion = mapped.cast::<[f32; 2]>().read();
-            assert_eq!(actual_source, expected_source, "BLAS generation {generation}, reset {reset}");
+            assert_eq!(actual_source, expected_source, "BLAS generation {generation}, reset {reset}, TLAS binding {binding}");
             for (actual, expected) in actual_motion.into_iter().zip(expected_motion) {
                 assert!((actual - expected).abs() < 1e-5, "{actual_motion:?}");
             }

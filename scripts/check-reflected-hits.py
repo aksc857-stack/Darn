@@ -10,7 +10,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("run", type=Path)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--gpu-stamps", action="store_true", help="Check the GPU producer and evaluation stamps")
+parser.add_argument("--require-submitted-tlas", action="store_true", help="Require native motion from submitted TLAS sidecars")
 args = parser.parse_args()
+if args.require_submitted_tlas and not args.gpu_stamps:
+    parser.error("--require-submitted-tlas requires --gpu-stamps")
 args.output.mkdir(parents=True, exist_ok=True)
 folder = args.run / "frames"
 
@@ -30,6 +33,16 @@ if args.gpu_stamps:
     magic = 0x52524854
     audits = []
     snapshots = {}
+    sources = {}
+    for path in folder.glob("sequence-*-specular-motion-source-*.r32u"):
+        match = re.fullmatch(r"sequence-(\d+)-specular-motion-source-(\d+)x(\d+)", path.stem)
+        if match is None or int(match[1]) in sources:
+            raise ValueError(f"Invalid or duplicate motion source map {path.name}")
+        evaluation, width, height = (int(value) for value in match.groups())
+        if not (0 < width <= 1920 and 0 < height <= 1080):
+            raise ValueError(f"Invalid motion source map dimensions in {path.name}")
+        source = read_array(path, "<u4", (height, width))
+        sources[evaluation] = (int(np.count_nonzero(source == 14)), source.size)
     for path in folder.glob("native-motion-*.r32u"):
         match = re.fullmatch(r"native-motion-(\d+)-(current|previous)-51x1", path.stem)
         if match is None:
@@ -48,6 +61,9 @@ if args.gpu_stamps:
             words = read_array(file, "<u4", (51,))
             producer, rr, dispatch, tlas0, tlas1, blas = np.split(words, [18, 36, 39, 43, 47])
             errors = []
+            submitted_tlas = producer[16] == 2
+            if args.require_submitted_tlas and not submitted_tlas:
+                errors.append("missing submitted TLAS sidecar")
             if producer[0] != magic or rr[0] != magic:
                 errors.append("missing marker")
             if producer[1] != rr[1]:
@@ -69,13 +85,16 @@ if args.gpu_stamps:
                 errors.append("camera mismatch")
             if not (0 < dispatch[0] <= producer[8] <= 72000 and dispatch[1] == dispatch[2] == 1 and 0 < producer[9] <= 2300000):
                 errors.append("invalid ray queue")
-            if not all(0 < tlas[0] <= 32768 and tlas[3] == 1 and (tlas[1] or tlas[2]) for tlas in (tlas0, tlas1)):
+            used_tlas = (tlas1,) if submitted_tlas else (tlas0, tlas1)
+            if tlas1[0] > 8192 or not all(0 < tlas[0] <= 32768 and tlas[3] == 1 and (tlas[1] or tlas[2]) for tlas in used_tlas):
                 errors.append("invalid TLAS")
             if not (blas[0] == 1 and 0 < blas[1] <= 32768):
                 errors.append("invalid BLAS table")
             audit[name] = dict(evaluation=int(rr[2]) | int(rr[3]) << 32, gpu_present=int(rr[1]), producer_present=int(producer[1]),
                                depth_serial=int(rr[4]) | int(rr[5]) << 32, dispatch=dispatch.tolist(),
-                               tlas_counts=[int(tlas0[0]), int(tlas1[0])], blas_count=int(blas[1]), reset=bool(rr[16]), errors=errors)
+                               submitted_tlas=bool(submitted_tlas), tlas_counts=[int(tlas0[0]), int(tlas1[0])],
+                               tlas_generations=[int(tlas[1]) | int(tlas[2]) << 32 for tlas in (tlas0, tlas1)],
+                               blas_count=int(blas[1]), reset=bool(rr[16]), errors=errors)
         current, prior = audit["current"], audit["previous"]
         if current["evaluation"] != evaluation or prior["evaluation"] != evaluation - 1:
             audit["pair_errors"].append("nonconsecutive evaluations")
@@ -93,8 +112,15 @@ if args.gpu_stamps:
     if log_path.is_file():
         log = log_path.read_text(encoding="utf-8-sig", errors="replace")
         expected = {int(value) for value in re.findall(r"Ray Reconstruction sequence frame id=(\d+) rr=true", log)}
-    summary = dict(pairs=len(audits), usable_pairs=sum(
-        not entry["pair_errors"] and not entry["current"]["errors"] and not entry["previous"]["errors"] for entry in audits),
+    usable = {entry["evaluation"] for entry in audits
+              if not entry["pair_errors"] and not entry["current"]["errors"] and not entry["previous"]["errors"]}
+    summary = dict(pairs=len(audits), usable_pairs=len(usable),
+        submitted_usable_pairs=sum(entry["evaluation"] in usable and entry["current"]["submitted_tlas"]
+                                   and entry["previous"]["submitted_tlas"] for entry in audits),
+        usable_pairs_with_native_motion=sum(frame in usable and count > 0 for frame, (count, _) in sources.items()),
+        native_pixels=sum(count for frame, (count, _) in sources.items() if frame in usable),
+        measured_pixels=sum(pixels for frame, (_, pixels) in sources.items() if frame in usable),
+        native_motion_without_usable_pair=sorted(frame for frame, (count, _) in sources.items() if count and frame not in usable),
         missing_evaluations=sorted(expected - snapshots.keys()),
         pair_errors=dict(Counter(error for entry in audits for error in entry["pair_errors"])),
         current_errors=dict(Counter(error for entry in audits for error in entry.get("current", {}).get("errors", []))),
@@ -103,6 +129,8 @@ if args.gpu_stamps:
     print(json.dumps(summary, indent=2))
     if not summary["usable_pairs"]:
         raise SystemExit("No usable GPU history pairs")
+    if args.require_submitted_tlas and (not summary["native_pixels"] or summary["native_motion_without_usable_pair"]):
+        raise SystemExit("Native motion requires usable submitted history pairs")
     raise SystemExit(0)
 
 log = (args.run / "stderr.txt").read_text(encoding="utf-8-sig", errors="replace")

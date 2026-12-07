@@ -3355,17 +3355,49 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
-                        let binding = crate::hwrt::tlas_gpu_va(list, console_va);
-                        let gpu = binding.gpu_va;
-                        if gpu == 0 {
+                        let heap = self.heaps[0];
+                        let Some(host_heap) = (heap != 0).then(|| crate::descriptor::heap(heap as This).host()).flatten() else {
+                            return false;
+                        };
+                        let Some(index) = host_heap.dynamic(1).or_else(|| unparked_room(heap, host_heap, 1)).or_else(|| {
+                            crate::host::settle_for_fence();
+                            host_heap.dynamic(1)
+                        }) else {
+                            return false;
+                        };
+                        self.dynamic.push((heap, host_heap.id(), index, 1));
+                        #[cfg(feature = "diagnostics")]
+                        let sidecar = if capture_opaque_tlas
+                            && slot < darner_shader::emit::SLOT_TLAS_BASE + 2
+                            && crate::streamline::rr::native_history::enabled()
+                        {
+                            host_heap.dynamic(1).map(|sidecar| {
+                                self.dynamic.push((heap, host_heap.id(), sidecar, 1));
+                                (host_heap.cpu(sidecar), host_heap.gpu_handle(sidecar))
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "diagnostics")]
+                        let audit_tlas = compute && stage.shader.hash == "6d7fe7745ab9c6d8" && crate::asked_for!("DARNER_DIAG_HW_RT_ORDER");
+                        #[cfg(feature = "diagnostics")]
+                        let binding = crate::hwrt::bind_tlas(
+                            list, console_va, host_heap.cpu(index), sidecar, capture_opaque_tlas || audit_tlas,
+                        );
+                        #[cfg(not(feature = "diagnostics"))]
+                        let binding = crate::hwrt::bind_tlas(list, console_va, host_heap.cpu(index));
+                        let Some(_binding) = binding else {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
+                        };
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Table, host_heap.gpu_handle(index).ptr);
+                        #[cfg(feature = "diagnostics")]
+                        if audit_tlas && let Some(selection) = _binding.selection.clone() {
+                            crate::hwrt::tlas_order::binding(list, slot, console_va, selection);
                         }
-                        // (`tlas_gpu_va` keeps the host structure on the list.)
-                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
                         #[cfg(feature = "diagnostics")]
                         if capture_opaque_tlas && let Some(bound) = self.opaque_trace_tlas.get_mut(usize::from(slot - darner_shader::emit::SLOT_TLAS_BASE)) {
-                            *bound = binding;
+                            *bound = _binding;
                         }
                         continue;
                     }
@@ -8294,14 +8326,18 @@ impl State {
                 {
                     let [first, second] = &self.opaque_trace_tlas;
                     crate::hwrt::capture_tlas_binding(list, present, list as *const _ as usize,
-                        [(230, first.gpu_va, first.identity), (231, second.gpu_va, second.identity)]);
+                        [(230, first), (231, second)]);
                 }
                 #[cfg(feature = "diagnostics")]
                 if native_history
                     && let [Root::Table(scene), Root::Table(reflections), ..] = self.roots_ref(true).as_slice()
                 {
-                    let tlas = self.opaque_trace_tlas.each_ref().map(|slot| slot.descriptors.as_ref());
-                    let _ = crate::streamline::rr::native_history::record(list, *scene, *reflections, &bounded, at, tlas);
+                    let [first, second] = self.opaque_trace_tlas.each_ref().map(|slot| slot.sidecar);
+                    let tlas = first.zip(second).map(|(first, second)| [first, second]);
+                    if crate::streamline::rr::native_history::record(list, *scene, *reflections, &bounded, at, tlas).is_some() {
+                        self.host_pipeline = 0;
+                        self.host_roots[1] = 0;
+                    }
                 }
                 if kind == MESH {
                     self.mesh_scissor(list, false);

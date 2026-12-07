@@ -199,6 +199,7 @@ static const uint PIXELS = 33466128;
 static const uint TLAS231 = 44763296;
 static const uint VERSIONS = 46860464;
 static const uint MAGIC = 0x52524854;
+static const uint SUBMITTED_TLAS = 2;
 static const uint TEXELS = 1920 * 1080;
 static const uint SAME_FRAME_LIMIT = 8192;
 
@@ -210,7 +211,7 @@ bool valid_snapshot(ByteAddressBuffer history, float2 expected_jitter) {
     }
     uint4 producer = history.Load4(0);
     uint4 evaluation = history.Load4(EVALUATION);
-    if (producer.x != MAGIC || evaluation.x != MAGIC || producer.y != evaluation.y
+    if (producer.x != MAGIC || evaluation.x != MAGIC || producer.y != evaluation.y || history.Load(64) != SUBMITTED_TLAS
             || any(producer.zw != history.Load2(EVALUATION + 16)) || history.Load(EVALUATION + 64) != 0
             || any(history.Load2(24) != uint2(1920, 1080)) || any(history.Load2(EVALUATION + 32) != uint2(1920, 1080))) {
         return false;
