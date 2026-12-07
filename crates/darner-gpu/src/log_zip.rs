@@ -7,8 +7,8 @@
 //! `<home>\reports\darner-logs-<date>-<time>.zip` with whatever of these exists:
 //!
 //! - the play log: the one this run writes (`DARNER_LOG_FILE`), else the newest
-//!   `darner-*.log` in `<home>\logs` (`darner-play-...` from darner.exe,
-//!   `darner-nvidia-...` from the script launcher);
+//!   `darner-play-*.log` or `darner-nvidia-*.log` in `<home>\logs`
+//!   (from darner.exe or the script launcher, respectively);
 //! - per title folder `<data>\<title id>`: `crashes.log`, and the newest
 //!   `*.crash.log` in its `temp`.
 //!
@@ -77,7 +77,11 @@ pub fn pick(home: &Path, titles: &[PathBuf], current: Option<&Path>) -> Vec<(Str
     let play = current
         .filter(|p| p.is_file() && name_of(p).ends_with(".log"))
         .map(Path::to_path_buf)
-        .or_else(|| newest(&home.join("logs"), |n| n.starts_with("darner-") && n.ends_with(".log")));
+        .or_else(|| {
+            newest(&home.join("logs"), |n| {
+                (n.starts_with("darner-play-") || n.starts_with("darner-nvidia-")) && n.ends_with(".log")
+            })
+        });
     if let Some(play) = play {
         out.push((name_of(&play), play));
     }
@@ -262,6 +266,7 @@ mod tests {
         put(&dir.join("logs/darner-nvidia-old.log"), b"old", 100);
         put(&dir.join("logs/darner-play-new.log"), b"new", 10);
         put(&dir.join("logs/other-newest.log"), b"not a play log", 0);
+        put(&dir.join("logs/darner-preload-newest.log"), b"preload, not play", 0);
         put(&title.join("crashes.log"), b"crashes", 50);
         put(&title.join("temp/darner-a.crash.log"), b"older crash", 60);
         put(&title.join("temp/darner-b.crash.log"), b"newer crash", 20);
@@ -282,12 +287,16 @@ mod tests {
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
         assert_eq!(back.len(), 3);
         assert!(back.iter().all(|(n, _)| n.ends_with(".log") || n == "README.txt"), "{back:?}");
+        // The script launcher still participates in the fallback when it is newer.
+        put(&dir.join("logs/darner-nvidia-newest.log"), b"newest play log", 0);
+        assert_eq!(pick(&dir, &titles, None)[0].0, "darner-nvidia-newest.log");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_log_over_the_cap_comes_as_its_tail_and_no_logs_is_an_error() {
         let dir = folder("cap");
+        put(&dir.join("logs/darner-preload-only.log"), b"preload only", 0);
         assert_eq!(make(&dir, &[], None).unwrap_err().kind(), io::ErrorKind::NotFound);
         let log: Vec<u8> = (0..400).flat_map(|i| format!("line {i:04}\n").into_bytes()).collect();
         let big = dir.join("logs/darner-play-big.log");
