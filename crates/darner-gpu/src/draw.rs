@@ -7227,7 +7227,9 @@ impl State {
     }
 
     fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::streamline::fsr::ml_active() {
+        // FSR 4 reads the pose directly; frame generation's constants take
+        // the camera matrices from it too (ROADMAP E2b), so both ask for it.
+        if !(crate::streamline::fsr::ml_active() || crate::streamline::camera_inputs_wanted()) {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };

@@ -57,7 +57,7 @@ pub use plan::Mode;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2515,6 +2515,52 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
     }
 }
 
+/// Whether the title's velocity-pass camera sample is to be recorded and
+/// carried to the present: frame generation runs now, whose constants take
+/// the camera matrices (ROADMAP E2b: `camera::record` and `framegen_camera`
+/// run for DLSS frame generation, not FSR 4 only).
+pub(crate) fn camera_inputs_wanted() -> bool {
+    fg_will_be_on()
+}
+
+/// Which camera the last frame's constants carried: `-1` no frame yet, `0`
+/// the camera at the origin, `1` the title's own. A switch between them
+/// restarts generation, whose history was made with the other (larp
+/// restarts its context on the switch, `dlssfg.rs:2010-2013`).
+static CAMERA_SOURCE: AtomicI8 = AtomicI8::new(-1);
+/// The last frame's view-and-projection, to make this frame's
+/// clip-to-previous-clip (larp keeps the earlier view for the same,
+/// `dlssfg.rs:1752-1757`).
+static CAMERA_VIEW_TO_CLIP: Mutex<Option<abi::Float4x4>> = Mutex::new(None);
+
+/// Composes in Streamline's layout (row vectors, rows as stored): `a` then
+/// `b`, so `(p · a) · b == p · mul(a, b)`.
+fn mul(a: &abi::Float4x4, b: &abi::Float4x4) -> abi::Float4x4 {
+    let mut out = [[0f32; 4]; 4];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    out
+}
+
+/// The world→view matrix of the title's camera `pose`, in Streamline's
+/// layout (row vectors, rows as stored): a point goes to its coordinates
+/// along the camera's own axes, `out[axis] = (p - position) · axis`.
+/// `fsr::camera::Pose` is only made from an orthonormal frame, so this is
+/// a rigid motion and `plan::invert` will always undo it.
+fn view_matrix(pose: fsr::camera::Pose) -> abi::Float4x4 {
+    let fsr::camera::Pose { position, right, up, forward } = pose;
+    let dot = |axis: &[f32; 3]| axis.iter().zip(position).map(|(a, p)| a * p).sum::<f32>();
+    [
+        [right[0], up[0], forward[0], 0.0],
+        [right[1], up[1], forward[1], 0.0],
+        [right[2], up[2], forward[2], 0.0],
+        [-dot(&right), -dot(&up), -dot(&forward), 1.0],
+    ]
+}
+
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
@@ -3228,16 +3274,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     // (`hudless.rs:280-318`): a present never leaves a copy for a later
     // frame's present to take, and with generation off the copy and its
     // ring texture are freed here.
-    let hudless = if fg_active && !planes.has_overlay { hudless_for(planes.base.0) } else { None };
+    let hudless = if !planes.has_overlay { hudless_for(planes.base.0) } else { None };
     let on = if fg_active {
         let fresh = {
             let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
             latest
                 .as_ref()
                 .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-                .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+                .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera, n.pose))
         };
-        if let Some((id, depth, motion, camera)) = fresh {
+        if let Some((id, depth, motion, camera, pose)) = fresh {
             PRESENTED_ID.store(id, Relaxed);
             if let Source::Snapshot(copy, _) = &depth {
                 snapshot = Some(copy.clone());
@@ -3246,7 +3292,44 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // (Frame generation reads the camera's planes and matrices: the
             // nearer plane is the near one, whichever way the title names them.)
             let camera = camera.planes_in_order();
-            let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+            let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+            // The title's own camera, where its velocity pass gave a pose
+            // that matched this dispatch at submission (`submitted`), so
+            // generation can tell camera motion from object motion
+            // (ROADMAP E2b; larp passes the recorded camera's matrices the
+            // same way, `dlssfg.rs:706-792, 2039-2072`). The motion vectors
+            // stay the title's and still carry the camera in them: larp's
+            // constants keep `camera_motion_included` true alongside real
+            // matrices, and so do these.
+            let real = pose.is_some();
+            let last = CAMERA_SOURCE.swap(real as i8, Relaxed);
+            if last >= 0 && last != real as i8 {
+                // The history generation has was built under cannot be
+                // mixed with the other source's (larp restarts its context
+                // on this switch, `dlssfg.rs:2010-2013`).
+                constants.reset = abi::TRUE;
+                tracing::info!(real, "DLSS Frame Generation: the camera inputs changed source, so generation restarts");
+            }
+            match pose {
+                Some(pose) => {
+                    let view_to_clip = mul(&view_matrix(pose), &constants.camera_view_to_clip);
+                    let earlier = (last == 1).then(|| *lock(&CAMERA_VIEW_TO_CLIP)).flatten();
+                    *lock(&CAMERA_VIEW_TO_CLIP) = Some(view_to_clip);
+                    constants.camera_view_to_clip = view_to_clip;
+                    constants.clip_to_camera_view = plan::invert(&view_to_clip).unwrap_or(plan::IDENTITY);
+                    constants.clip_to_prev_clip = earlier
+                        .map(|e| mul(&view_to_clip, &plan::invert(&e).unwrap_or(plan::IDENTITY)))
+                        .unwrap_or(plan::IDENTITY);
+                    constants.prev_clip_to_clip =
+                        plan::invert(&constants.clip_to_prev_clip).unwrap_or(plan::IDENTITY);
+                    constants.camera_pos = pose.position;
+                    constants.camera_up = pose.up;
+                    constants.camera_right = pose.right;
+                    constants.camera_fwd = pose.forward;
+                }
+                None if last == 1 => *lock(&CAMERA_VIEW_TO_CLIP) = None,
+                None => {}
+            }
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != 0 {
@@ -4243,6 +4326,63 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_standing_camera_gives_the_identity_view() {
+        // The layout of `view_matrix` is right only if the pose that means
+        // "the camera at the origin looking down +z" (what the constants
+        // said before any real pose) gives the identity.
+        assert_eq!(view_matrix(fsr::camera::Pose::LEGACY), plan::IDENTITY);
+    }
+
+    #[test]
+    fn the_view_matrix_puts_the_camera_at_the_origin() {
+        // A yaw of a quarter turn about +y (left-handed): looking down +x.
+        let yawed = fsr::camera::Pose {
+            position: [1.0, 2.0, 3.0],
+            right: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+        };
+        let m = view_matrix(yawed);
+        // The camera's own position, as a row vector, maps to the origin.
+        let p = [1.0f32, 2.0, 3.0, 1.0];
+        let out: [f32; 4] = std::array::from_fn(|j| (0..4).map(|k| p[k] * m[k][j]).sum());
+        assert_eq!(out, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_still_title_camera_needs_no_clip_to_previous_clip() {
+        // What the present builds for one frame: the title's projection
+        // composed under the view, and this frame's clip-to-previous-clip
+        // against the same pose from the frame before. A still camera's
+        // must be the identity, and the composition must invert exactly
+        // enough for `plan::invert` to undo it.
+        let pose = fsr::camera::Pose {
+            position: [4.0, -2.0, 10.0],
+            right: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+        };
+        let projection = plan::projection(0.1, 1000.0, 1.2, 1.7, false);
+        let view_to_clip = mul(&view_matrix(pose), &projection);
+        let to_prev = mul(&view_to_clip, &plan::invert(&view_to_clip).unwrap());
+        for (i, row) in to_prev.iter().enumerate() {
+            for (j, &cell) in row.iter().enumerate() {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((cell - want).abs() < 1e-4, "{to_prev:?}");
+            }
+        }
+        // And a camera moved along its own forward direction pushes clip
+        // depth, so the delta is no identity.
+        let closer = fsr::camera::Pose { position: [6.0, -2.0, 10.0], ..pose };
+        let closer_to_clip = mul(&view_matrix(closer), &projection);
+        let delta = mul(&view_to_clip, &plan::invert(&closer_to_clip).unwrap());
+        let moved = delta.iter().enumerate().any(|(i, row)| {
+            row.iter().enumerate().any(|(j, &cell)| (cell - if i == j { 1.0 } else { 0.0 }).abs() > 1e-4)
+        });
+        assert!(moved, "{delta:?}");
+    }
 
     #[test]
     fn a_repeated_streamline_message_is_logged_first_then_every_thousandth() {

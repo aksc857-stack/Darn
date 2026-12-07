@@ -12083,7 +12083,7 @@ impl Host {
         // present tags the latest (frame generation).
         for run in runs {
             let id = run.take_upscale();
-            if crate::streamline::fsr::ml_active() {
+            if crate::streamline::fsr::ml_active() || crate::streamline::camera_inputs_wanted() {
                 let camera = std::mem::take(&mut run.deferred().framegen_camera);
                 crate::streamline::submitted(id, Some(camera));
             } else if id != 0 {
@@ -15702,7 +15702,10 @@ impl HostList {
 
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
-        if crate::streamline::fsr::ml_active() {
+        // The before-and-after ordering is what makes the pose for this
+        // submission matchable at all: frame generation's camera wants it
+        // too (ROADMAP E2b), not just FSR 4.
+        if crate::streamline::fsr::ml_active() || crate::streamline::camera_inputs_wanted() {
             self.record_framegen_camera(|camera| camera.mark_upscale());
         }
         crate::streamline::discard_pending(self.upscale.swap(id, Ordering::Relaxed));
