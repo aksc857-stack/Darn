@@ -2515,12 +2515,24 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
     }
 }
 
+/// `DARNER_FG_CAMERA=1` (read once; off by default): while frame
+/// generation runs, the title's velocity-pass camera is recorded and its
+/// matrices go into the generation's constants, so generation can tell
+/// camera motion from object motion (ROADMAP E2b, the camera half).
+/// Unset or any other value: generation keeps the camera at the origin
+/// and the title's motion vectors carry its motion, exactly as before the
+/// camera half. Off by default until a measurement covers a second card
+/// (#844 review); the interface-free half is not gated by it.
+fn fg_camera_on() -> bool {
+    crate::asked_for!("DARNER_FG_CAMERA")
+}
+
 /// Whether the title's velocity-pass camera sample is to be recorded and
-/// carried to the present: frame generation runs now, whose constants take
-/// the camera matrices (ROADMAP E2b: `camera::record` and `framegen_camera`
-/// run for DLSS frame generation, not FSR 4 only).
+/// carried to the present: the camera half is switched on (`fg_camera_on`)
+/// and frame generation runs now (ROADMAP E2b: `camera::record` and
+/// `framegen_camera` run for DLSS frame generation, not FSR 4 only).
 pub(crate) fn camera_inputs_wanted() -> bool {
-    fg_will_be_on()
+    fg_camera_on() && fg_will_be_on()
 }
 
 /// Which camera the last frame's constants carried: `-1` no frame yet, `0`
@@ -2530,7 +2542,7 @@ pub(crate) fn camera_inputs_wanted() -> bool {
 static CAMERA_SOURCE: AtomicI8 = AtomicI8::new(-1);
 /// The last frame's view-and-projection, to make this frame's
 /// clip-to-previous-clip (larp keeps the earlier view for the same,
-/// `dlssfg.rs:1752-1757`).
+/// `for_streamline`, `dlssfg.rs:2010-2014`).
 static CAMERA_VIEW_TO_CLIP: Mutex<Option<abi::Float4x4>> = Mutex::new(None);
 
 /// Composes in Streamline's layout (row vectors, rows as stored): `a` then
@@ -2548,8 +2560,10 @@ fn mul(a: &abi::Float4x4, b: &abi::Float4x4) -> abi::Float4x4 {
 /// The world→view matrix of the title's camera `pose`, in Streamline's
 /// layout (row vectors, rows as stored): a point goes to its coordinates
 /// along the camera's own axes, `out[axis] = (p - position) · axis`.
-/// `fsr::camera::Pose` is only made from an orthonormal frame, so this is
-/// a rigid motion and `plan::invert` will always undo it.
+/// `fsr::camera::Pose` is only made from an orthonormal frame, but the
+/// game's axes are right-handed and `forward` is the negated backward
+/// axis (`fsr/camera.rs:101`), so the matrix is a mirror (determinant
+/// −1), not a rigid motion — `plan::invert` undoes it all the same.
 fn view_matrix(pose: fsr::camera::Pose) -> abi::Float4x4 {
     let fsr::camera::Pose { position, right, up, forward } = pose;
     let dot = |axis: &[f32; 3]| axis.iter().zip(position).map(|(a, p)| a * p).sum::<f32>();
@@ -2559,6 +2573,14 @@ fn view_matrix(pose: fsr::camera::Pose) -> abi::Float4x4 {
         [right[2], up[2], forward[2], 0.0],
         [-dot(&right), -dot(&up), -dot(&forward), 1.0],
     ]
+}
+
+/// This frame's clip space to the previous frame's: a clip point of this
+/// frame goes back through this frame's inverse view-and-projection, then
+/// forward through the earlier frame's (larp's `clip_to_clip_of`,
+/// `dlssfg.rs:781-784`, in the row-vector form of `mul`).
+fn clip_to_previous(view_to_clip: &abi::Float4x4, earlier: &abi::Float4x4) -> abi::Float4x4 {
+    mul(&plan::invert(view_to_clip).unwrap_or(plan::IDENTITY), earlier)
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
@@ -3312,13 +3334,18 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             }
             match pose {
                 Some(pose) => {
+                    // The constants keep the plain projection in
+                    // `camera_view_to_clip` / `clip_to_camera_view`, as
+                    // Streamline's constants mean — larp passes
+                    // `view.to_clip` / `view.from_clip` (`dlssfg.rs:2046-2047`),
+                    // with the camera's place through `camera_pos` and the
+                    // axes only. The composed view-and-projection exists
+                    // to build the clip-to-previous-clip pair.
                     let view_to_clip = mul(&view_matrix(pose), &constants.camera_view_to_clip);
                     let earlier = (last == 1).then(|| *lock(&CAMERA_VIEW_TO_CLIP)).flatten();
                     *lock(&CAMERA_VIEW_TO_CLIP) = Some(view_to_clip);
-                    constants.camera_view_to_clip = view_to_clip;
-                    constants.clip_to_camera_view = plan::invert(&view_to_clip).unwrap_or(plan::IDENTITY);
                     constants.clip_to_prev_clip = earlier
-                        .map(|e| mul(&view_to_clip, &plan::invert(&e).unwrap_or(plan::IDENTITY)))
+                        .map(|e| clip_to_previous(&view_to_clip, &e))
                         .unwrap_or(plan::IDENTITY);
                     constants.prev_clip_to_clip =
                         plan::invert(&constants.clip_to_prev_clip).unwrap_or(plan::IDENTITY);
@@ -4351,6 +4378,24 @@ mod tests {
         assert_eq!(out, [0.0, 0.0, 0.0, 1.0]);
     }
 
+    /// `p · m` in Streamline's layout (row vectors).
+    fn apply(p: [f32; 4], m: &abi::Float4x4) -> [f32; 4] {
+        std::array::from_fn(|j| (0..4).map(|k| p[k] * m[k][j]).sum())
+    }
+
+    /// Two homogeneous points agree, cell by cell, within a tolerance
+    /// that scales with the larger magnitude (clip coordinates before the
+    /// divide differ by the camera's depth warp by design).
+    fn near(p: &[f32; 4], q: &[f32; 4]) -> bool {
+        (0..4).all(|j| (p[j] - q[j]).abs() <= 1e-3f32.max(p[j].abs().max(q[j].abs())) * 1e-3)
+    }
+
+    fn looks_like_identity(m: &abi::Float4x4) -> bool {
+        m.iter().enumerate().all(|(i, row)| {
+            row.iter().enumerate().all(|(j, &c)| (c - if i == j { 1.0 } else { 0.0 }).abs() < 1e-4)
+        })
+    }
+
     #[test]
     fn a_still_title_camera_needs_no_clip_to_previous_clip() {
         // What the present builds for one frame: the title's projection
@@ -4366,22 +4411,43 @@ mod tests {
         };
         let projection = plan::projection(0.1, 1000.0, 1.2, 1.7, false);
         let view_to_clip = mul(&view_matrix(pose), &projection);
-        let to_prev = mul(&view_to_clip, &plan::invert(&view_to_clip).unwrap());
-        for (i, row) in to_prev.iter().enumerate() {
-            for (j, &cell) in row.iter().enumerate() {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!((cell - want).abs() < 1e-4, "{to_prev:?}");
-            }
-        }
+        assert!(looks_like_identity(&clip_to_previous(&view_to_clip, &view_to_clip)));
         // And a camera moved along its own forward direction pushes clip
         // depth, so the delta is no identity.
         let closer = fsr::camera::Pose { position: [6.0, -2.0, 10.0], ..pose };
         let closer_to_clip = mul(&view_matrix(closer), &projection);
-        let delta = mul(&view_to_clip, &plan::invert(&closer_to_clip).unwrap());
-        let moved = delta.iter().enumerate().any(|(i, row)| {
-            row.iter().enumerate().any(|(j, &cell)| (cell - if i == j { 1.0 } else { 0.0 }).abs() > 1e-4)
-        });
-        assert!(moved, "{delta:?}");
+        assert!(!looks_like_identity(&clip_to_previous(&closer_to_clip, &view_to_clip)));
+    }
+
+    #[test]
+    fn a_still_world_point_lands_where_the_earlier_frame_saw_it() {
+        // The composition order, pinned by a round trip (the review's
+        // check): a world point that does not move goes through both
+        // frames' view-and-projection, and `clip_to_previous` must carry
+        // its clip position of this frame to the one the earlier frame
+        // computed. A still camera makes every order the identity, and a
+        // moved one makes every order "something", so only this round
+        // trip catches the order (review item 1).
+        let earlier_pose = fsr::camera::Pose {
+            position: [4.0, -2.0, 10.0],
+            right: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+        };
+        // The camera moved by (2, 0, 0.5) between the frames.
+        let now_pose = fsr::camera::Pose { position: [6.0, -2.0, 10.5], ..earlier_pose };
+        let projection = plan::projection(0.1, 1000.0, 1.2, 1.7, false);
+        let earlier_to_clip = mul(&view_matrix(earlier_pose), &projection);
+        let now_to_clip = mul(&view_matrix(now_pose), &projection);
+        let point = [9.0, -2.2, 10.3, 1.0]; // still, ahead of both cameras
+        let here = apply(point, &now_to_clip);
+        let there = apply(point, &earlier_to_clip);
+        let carried = apply(here, &clip_to_previous(&now_to_clip, &earlier_to_clip));
+        assert!(near(&carried, &there), "{carried:?} vs {there:?}");
+        // The order this PR first shipped, `mul(now, invert(earlier))`,
+        // fails the very same round trip.
+        let wrong = mul(&now_to_clip, &plan::invert(&earlier_to_clip).unwrap());
+        assert!(!near(&apply(here, &wrong), &there));
     }
 
     #[test]
