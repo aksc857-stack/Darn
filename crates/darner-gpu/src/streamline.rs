@@ -2891,10 +2891,14 @@ pub fn upscaler_destroyed(context: usize) {
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame
-/// generation runs on our swap chain and `DARNER_FRAMEGEN_HUDLESS` is not 0.
+/// generation runs now ([`fg_will_be_on`], like larp gating on its generator
+/// actually generating, `reference/larp/crates/larp-gpu/src/hudless.rs:46-59`)
+/// and `DARNER_FRAMEGEN_HUDLESS` is not 0. With frame generation off nothing
+/// reads a copy, and one full-resolution copy every frame is a cost without
+/// a benefit (ROADMAP E2b; larp v1.1.0 gates on `generated_each() != 0`).
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && fg_will_be_on()
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -2921,12 +2925,15 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// The four textures the copies go to in turn (a present reads one while
+/// later frames' lists may already be recorded), with their size and format.
+/// Four, and none of them written over while a copy still to be presented
+/// names it (larp's ring, `reference/larp/crates/larp-gpu/src/hudless.rs:202-258`;
+/// the two of `id % 2` could be overwritten while its copy was in flight).
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    textures: [ID3D12Resource; 4],
 }
 
 // SAFETY: as above.
@@ -2937,14 +2944,15 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 // Since the last line about it (every ten seconds): copies recorded, presents
 // tagged with one, presents with frame generation on that had none, composite
 // draws, those after a copy in their list, draws of other pipelines into a
-// presented texture.
-static HUD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+// presented texture, copies with no free texture.
+static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
 const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
+const HUD_BUSY: usize = 6;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -2978,10 +2986,15 @@ pub(crate) fn before_target_draw(
         let mut seen = lock(&SEEN);
         if !seen.contains(&key) && seen.len() < 24 {
             seen.push(key);
+            // The hashes say whether the composite's shaders are the two of
+            // INTERFACE_COMPOSITE or this pipeline draws it first (larp
+            // names them too, `hudless.rs:113-145`).
+            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
             tracing::info!(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
                 triangle,
+                hashes = ?hashes,
                 after_the_copy_in_its_list = list.hudless() != 0,
                 "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
             );
@@ -3033,9 +3046,11 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the two textures the colour without the interface is copied to
-/// (copy `id`'s), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown.
+/// One of the four textures the colour without the interface is copied to
+/// (the first of them, from `id` on, that no pending or submitted copy
+/// still names), made like `target` in the swap chain's format; `None` if
+/// `target` is no plain 2D texture of a format that is shown, or all four
+/// are in use (counted; larp's rule, `hudless.rs:235-252`).
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
@@ -3055,19 +3070,41 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut textures = lock(&HUD_TEXTURES);
-    if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    let mut pool = lock(&HUD_TEXTURES);
+    if pool.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let device = &crate::host::host()?.device;
         let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
+        match (0..4).map(|_| make()).collect::<Result<Vec<_>, _>>() {
+            Ok(made) => {
+                let Ok(textures) = <[ID3D12Resource; 4]>::try_from(made) else { return None };
+                *pool = Some(HudlessTextures { size, format: format.0, textures });
+            }
+            Err(e) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
             }
         }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    let textures = &pool.as_ref()?.textures;
+    // A texture a copy still to be presented names is not written over
+    // (larp's busy check, `hudless.rs:235-252`; the pair of `id % 2` had
+    // room for one copy in flight and nothing said when even that one was
+    // still being read).
+    let pending = lock(&HUD_PENDING);
+    let submitted = lock(&HUD_SUBMITTED);
+    let busy = |t: &ID3D12Resource| {
+        let at = t.as_raw() as usize;
+        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    };
+    for i in 0..4 {
+        let pick = (id as usize + i) % 4;
+        if !busy(&textures[pick]) {
+            return Some(textures[pick].clone());
+        }
+    }
+    drop((pending, submitted));
+    HUD_COUNTS[HUD_BUSY].fetch_add(1, Relaxed);
+    None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -3089,7 +3126,10 @@ pub(crate) fn hudless_submitted(id: u64) {
 
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface.
+/// if any, is the frame's colour without the interface; copies of it for
+/// later frames are dropped. Called for every present, frame generation or
+/// not (larp's `presented`, `hudless.rs:280-318`): a copy is never left
+/// for a later frame's present to take.
 fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
@@ -3181,10 +3221,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
     let mut submitted_tag_code = None;
+    // Where the interface is no plane of its own (Series X): the copy of
+    // this texture taken in front of the title's interface composite, if
+    // one was submitted for it. Taken whether or not frame generation runs
+    // this frame, as larp calls its `presented` for every present
+    // (`hudless.rs:280-318`): a present never leaves a copy for a later
+    // frame's present to take, and with generation off the copy and its
+    // ring texture are freed here.
+    let hudless = if fg_active && !planes.has_overlay { hudless_for(planes.base.0) } else { None };
     let on = if fg_active {
-        // Where the interface is no plane of its own (Series X): the copy of
-        // this texture taken in front of the title's interface composite.
-        let hudless = if !planes.has_overlay && hudless_wanted() { hudless_for(planes.base.0) } else { None };
         let fresh = {
             let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
             latest
@@ -4187,9 +4232,9 @@ pub(crate) fn line(frames: f64) {
         // interface, where the title draws the interface into the frame.
         static LINES: AtomicU32 = AtomicU32::new(0);
         if hudless_wanted() && LINES.fetch_add(1, Relaxed) % 10 == 9 {
-            let [copies, tagged, missing, composites, again, others] = [0, 1, 2, 3, 4, 5].map(|i| HUD_COUNTS[i].swap(0, Relaxed));
+            let [copies, tagged, missing, composites, again, others, busy] = [0, 1, 2, 3, 4, 5, 6].map(|i| HUD_COUNTS[i].swap(0, Relaxed));
             tracing::info!(
-                "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
+                "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one, {busy} copies with all four textures still in use"
             );
         }
     }
