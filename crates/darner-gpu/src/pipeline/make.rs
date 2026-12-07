@@ -118,8 +118,8 @@ fn long_compute(shaders: &[Arc<Shader>]) -> bool {
     named(shaders, b"CS_RaytracingResolve") || named(shaders, b"CS_GatherRaymarchedLocalLights")
 }
 
-/// Compute shader classes that only feed or walk ray-tracing structures and
-/// produce unused work when the structure builder is off and every ray misses.
+/// Compute shader classes eligible for the opt-in skips with the structure builder off.
+/// Probe and reflection traces still contribute lighting when rays miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRtKind {
     /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
@@ -128,12 +128,6 @@ enum DeadRtKind {
     Skin,
     /// `CSGenerateHairVB`: generates hair geometry for BVH input.
     Hair,
-    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
-    /// (voxel and fallback forms do not walk BVH and must keep running).
-    ProbeTraceBvh,
-    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
-    /// against BVH.
-    RaytraceVBuffer,
     /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
     /// `DARNER_RT_SKIP_GATHER_COPY=1`).
     PrimaryGatherCopy,
@@ -145,14 +139,6 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         Some(DeadRtKind::Skin)
     } else if has(b"CSGenerateHairVB") {
         Some(DeadRtKind::Hair)
-    } else if has(b"CS_ScreenProbes_TraceRays")
-        && has(b"_BVH")
-        && !has(b"Voxels")
-        && !has(b"Fallback")
-    {
-        Some(DeadRtKind::ProbeTraceBvh)
-    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
-        Some(DeadRtKind::RaytraceVBuffer)
     } else if has(b"CS_Primary_GatherCopy") {
         Some(DeadRtKind::PrimaryGatherCopy)
     } else {
@@ -221,12 +207,6 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             }
             Some(DeadRtKind::Hair) if policy.skip_dead => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
-            }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
-                return Some("screen-probe BVH trace pass without BVH, left out");
-            }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
-                return Some("ray-tracing vbuffer pass without BVH, left out");
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
                 return Some("primary probe gather-copy pass without BVH, left out");
@@ -3145,7 +3125,7 @@ mod tests {
     }
 
     #[test]
-    fn dead_rt_container_matcher_skips_only_rt_passes_and_never_non_rt_skinning() {
+    fn dead_rt_container_matcher_keeps_trace_outputs_and_raster_skinning() {
         assert_eq!(
             dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
             Some(DeadRtKind::Skin)
@@ -3175,10 +3155,10 @@ mod tests {
         assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
         assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
 
-        // BVH trace passes match, while Voxels / Fallback / TemporalResolve NEVER match.
+        // Keep the trace passes: a miss can still contribute to probes or reflections.
         assert_eq!(
             dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
-            Some(DeadRtKind::ProbeTraceBvh)
+            None
         );
         assert_eq!(
             dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
@@ -3194,7 +3174,7 @@ mod tests {
         );
         assert_eq!(
             dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
-            Some(DeadRtKind::RaytraceVBuffer)
+            None
         );
         assert_eq!(
             dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
