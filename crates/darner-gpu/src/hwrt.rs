@@ -5907,7 +5907,13 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> TlasBinding 
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
     list.keep(&mgr.empty_tlas.buffer);
-    TlasBinding { gpu_va: mgr.empty_tlas.gpu_va, ..Default::default() }
+    TlasBinding {
+        gpu_va: mgr.empty_tlas.gpu_va,
+        #[cfg(feature = "diagnostics")]
+        identity: 0,
+        #[cfg(feature = "diagnostics")]
+        descriptors: None,
+    }
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.

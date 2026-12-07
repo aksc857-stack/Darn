@@ -139,6 +139,7 @@ pub(crate) fn record(
     let [jx, jy] = [0, 1].map(|axis| (view.jitter[axis] * SIZE[axis] as f32 * [-0.5, 0.5][axis]).to_bits());
     let [px, py, pz] = view.position.map(f32::to_bits);
     let [fx, fy, fz] = [0, 1, 2].map(|axis| (-view.view_to_world[2][axis]).to_bits());
+    list.note_rr_native_history();
     // SAFETY: the signed view metadata and each source range match the fixed snapshot layout.
     unsafe {
         crate::barstat::rb(cmd, &[
@@ -210,6 +211,7 @@ pub(in crate::streamline) fn take(
     let [px, py, pz] = view.position.map(f32::to_bits);
     let [fx, fy, fz] = [0, 1, 2].map(|axis| (-view.view_to_world[2][axis]).to_bits());
     let cmd = &list.list;
+    list.note_rr_native_history();
     // SAFETY: all copies cover the fixed snapshot layout. The direct queue orders its producers and evaluations.
     unsafe {
         crate::barstat::rb(cmd, &[

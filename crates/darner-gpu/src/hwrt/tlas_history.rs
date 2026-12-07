@@ -46,6 +46,7 @@ pub(super) fn record(
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let dest = D3D12_RESOURCE_STATE_COPY_DEST;
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list.note_rr_native_history();
     list.keep(sidecar);
     // SAFETY: the open list writes the sidecar before the TLAS build and restores both buffer states.
     unsafe {
@@ -68,6 +69,7 @@ pub(super) fn record_blas_wave(list: &HostList, wave: &[ReadyBlas<'_>]) {
     if !crate::streamline::rr::native_history::enabled() {
         return;
     }
+    list.note_rr_native_history();
     let writes: Vec<_> = wave.iter().map(|entry| (entry.dest_as.gpu_va, Arc::downgrade(&entry.dest_as))).collect();
     list.at_submit(move || {
         let mut versions = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());

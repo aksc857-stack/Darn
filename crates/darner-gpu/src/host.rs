@@ -5787,6 +5787,8 @@ struct Deferred {
     texture_backs: Vec<crate::texback::Back>,
     #[cfg(feature = "diagnostics")]
     rr_inputs: Vec<crate::capture::RrInputCapture>,
+    #[cfg(feature = "diagnostics")]
+    rr_native_history: bool,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5884,7 +5886,10 @@ impl Deferred {
         self.back_wanted.clear();
         self.texture_backs.clear();
         #[cfg(feature = "diagnostics")]
-        self.rr_inputs.clear();
+        {
+            self.rr_inputs.clear();
+            self.rr_native_history = false;
+        }
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
@@ -15873,6 +15878,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn note_rr_input(&self, input: crate::capture::RrInputCapture) {
         self.deferred().rr_inputs.push(input);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_rr_native_history(&self) {
+        self.deferred().rr_native_history = true;
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
