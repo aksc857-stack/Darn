@@ -1,11 +1,28 @@
-# DLSS, DLSS Frame Generation, and NVIDIA Reflex (NVIDIA Streamline)
+# DLSS, Ray Reconstruction, Frame Generation, and NVIDIA Reflex
 
-Three switches, all off by default:
+1. Install the Streamline SDK for `darner play`.
+
+   ```powershell
+   .\darner.exe get-dlss
+   ```
+
+2. Enable DLSS and ray tracing. Select **F1 → Picture → Ray Reconstruction** and restart.
+
+`get-dlss` installs the Ray Reconstruction plugin and model with the other Streamline DLLs. Run the same command to add them to an existing installation. For a custom `DARNER_STREAMLINE_DIR`, put `sl.dlss_d.dll` and `nvngx_dlssd.dll` from the same SDK release beside the interposer.
+
+## Check house-v19 reflections and probe lighting
+
+Capture and compare the window reflection, shaded wall and pavement at matching camera poses. [House-v19 captures](house-v19-captures.md)
+
+## Streamline settings
+
+Streamline switches are off by default with `darner run`.
 
 - `DARNER_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
+- `DARNER_RR=1`: Ray Reconstruction denoises ray-traced reflections and shadows during DLSS upscaling.
 - `DARNER_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
 - `DARNER_REFLEX=off|on|boost`: NVIDIA Reflex low latency (`slReflexSleep`,
@@ -81,6 +98,15 @@ the logs and what to include.
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
+| `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
+| `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
+| `DARNER_RR_HIT` | `0` | on | Opaque ray distance from reflection tiles with matching depth and jitter |
+| `DARNER_RR_FULL_GRID` | `1` | off | Trace reflections at DLSS input resolution on the supported Xbox build with RR enabled. |
+| `DARNER_RR_OPAQUE_SSR` | `0` | on | Use the opaque reflection prepass with screen-space tracing disabled. Requires RR on the supported Xbox build. |
+| `DARNER_RR_HW_SAMPLE_RATE` | `half`, `quarter`, `adaptive` | full | Sample a rotating subset of eligible opaque hardware rays. `adaptive` uses quarter rate while the camera holds still. The [House-19 replay](house-v19-captures.md) measures ray counts and reflection detail during a turn. |
+| `DARNER_RR_FILLED_HIT` | `0`, `1` | on with full-grid sparse sampling | Accept a title-filled distance on the full grid when a single nearby ray matches its color, distance and primary surface. Use `1` to test full-rate tracing with filled hits. |
+| `DARNER_RR_CAMERA` | `0` | on | Use `0` to inspect RR with the default camera and the hit-distance guide disabled. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `DARNER_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -141,11 +167,10 @@ the upscaling's number.
 Constants from the dispatch: jitter, motion-vector scale (FidelityFX's scale
 over the render size), near, far, vertical field of view, reset; from the
 context's flags: HDR, inverted depth, auto exposure (no exposure texture),
-display-resolution motion vectors, jittered motion vectors. The title passes
-no camera matrices: the projection is made of the field of view, the render
-aspect and the depth range; camera motion is in the motion vectors, so the
-clip-to-previous-clip matrices are the identity and the camera stands at the
-origin. DLSS Super Resolution reads none of the matrices; frame generation may.
+display-resolution motion vectors, jittered motion vectors. RR matches the velocity-pass
+camera to the render size and signed jitter. If that draw is missing, RR uses the
+reflection tile camera with matching depth and jitter. Consecutive RR frames
+supply the current and previous clip transforms. The projection excludes jitter.
 
 **Frame generation.** Streamline is used with manual hooking: nothing of D3D12
 or DXGI is hooked globally. The host device is handed over (`slSetD3DDevice`);
@@ -388,7 +413,7 @@ focus.
   seen running in the title. Interface drawn into the frame by another
   pipeline is not told apart. The interface's own colour and alpha are not
   tagged there.
-- Camera matrices are made, not the title's (see above).
+- Frame generation builds its projection from the dispatch camera planes and field of view. RR uses the velocity-pass projection when the render size and jitter match.
 - "presentCommon() was not observed" (Streamline, once a run, with DLSS and no
   frame generation): our swap chain is not Streamline's then, so its common
   plugin sees no present; it frees nothing it retired (what DLSS let go of when

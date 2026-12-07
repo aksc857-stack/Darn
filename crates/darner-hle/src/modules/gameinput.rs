@@ -248,6 +248,9 @@ mod start_press {
 /// `ms slot buttons lt rt lx ly rx ry`, all in hex (the floats' bits). In a
 /// replayed file a line `wait` holds the readings until the file
 /// `<file>.go` exists; the times after it count from that moment.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod pad_camera;
+
 mod padtape {
     use super::{PADS, PadState};
     use std::io::Write;
@@ -270,6 +273,8 @@ mod padtape {
         from: u64,
         go: std::path::PathBuf,
         asked: u64,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        camera: Option<super::pad_camera::Feedback>,
     }
 
     fn start() -> Instant {
@@ -294,7 +299,7 @@ mod padtape {
         Some((ms, slot, pad))
     }
 
-    pub(super) fn apply(pads: &mut Pads) {
+    pub(super) fn apply(pads: &mut Pads) -> bool {
         static REPLAY: OnceLock<Option<Mutex<Replay>>> = OnceLock::new();
         static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
         let ms = start().elapsed().as_millis() as u64;
@@ -308,7 +313,13 @@ mod padtape {
             println!("input          replayed from a file: {} steps", steps.len());
             let mut go = path.clone();
             go.push(".go");
-            Some(Mutex::new(Replay { steps, at: 0, now: [None; PADS], from: 0, go: go.into(), asked: 0 }))
+            #[cfg(all(windows, feature = "diagnostics"))]
+            let camera = super::pad_camera::Feedback::from_tape(&text, &path);
+            Some(Mutex::new(Replay {
+                steps, at: 0, now: [None; PADS], from: 0, go: go.into(), asked: 0,
+                #[cfg(all(windows, feature = "diagnostics"))]
+                camera,
+            }))
         });
         if let Some(replay) = replay {
             let mut r = replay.lock().unwrap_or_else(|e| e.into_inner());
@@ -335,7 +346,12 @@ mod padtape {
                 r.at += 1;
             }
             *pads = r.now;
-            return;
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if r.at == r.steps.len() && let Some(camera) = &mut r.camera {
+                pads[0] = Some(PadState { right_x: camera.poll(ms), ..PadState::default() });
+                return true;
+            }
+            return false;
         }
         let record = RECORD.get_or_init(|| {
             let path = std::env::var_os("DARNER_INPUT_RECORD").filter(|v| !v.is_empty())?;
@@ -366,6 +382,7 @@ mod padtape {
             }
             r.last = Some(*pads);
         }
+        false
     }
 }
 
@@ -561,7 +578,7 @@ fn bound_only_pad(keys: &[KeyState], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], 
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
+    if host_mouse_allowed() && !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return scale_key_sticks_live(state, false);
     }
     #[cfg(windows)]
@@ -1079,12 +1096,12 @@ impl Hub {
         let (pads, keys, mouse, overlay, scripted) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            padtape::apply(&mut pads);
+            let tape_camera = padtape::apply(&mut pads);
             // An outside tool's pads (`DARNER_REMOTE`), on this poll thread.
             #[cfg(windows)]
-            let scripted = remote_pads(&mut pads);
+            let scripted = remote_pads(&mut pads) || tape_camera;
             #[cfg(not(windows))]
-            let scripted = false;
+            let scripted = tape_camera;
             // `DARNER_TRAINER=1`: the pads' buttons are published to a menu inside the title,
             // and the ones driving it are held back while it is open ([`menu_share`]).
             let held = menu_share::exchange(pads.iter().flatten().fold(0, |all, p| all | p.buttons));
@@ -2821,7 +2838,16 @@ fn wheel_hold_step(latch: &mut bool, rmb: bool, wheel_active: bool) -> bool {
 }
 
 pub fn native_mouse_enabled() -> bool {
+    #[cfg(windows)]
+    if !host_mouse_allowed() {
+        return false;
+    }
     *NATIVE_MOUSE_ON
+}
+
+#[cfg(windows)]
+fn host_mouse_allowed() -> bool {
+    matches!(controls(), Controls::Auto | Controls::Keyboard) && !super::lifecycle::offscreen()
 }
 
 pub fn menu_mouse_enabled() -> bool {

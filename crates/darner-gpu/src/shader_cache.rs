@@ -467,6 +467,21 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn hw_sample_key(key: [u8; 32], samples: Option<darner_shader::emit::HwSamples>) -> [u8; 32] {
+    let Some(samples) = samples else { return key };
+    let mut sample = blake3::Hasher::new();
+    sample.update(&key);
+    sample.update(b"DARNER_RR_HW_SAMPLE_RATE");
+    sample.update(&samples.quarters.to_le_bytes());
+    if samples.tile {
+        sample.update(b"tile");
+    }
+    if samples.adaptive {
+        sample.update(b"adaptive");
+    }
+    *sample.finalize().as_bytes()
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
@@ -501,6 +516,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         .map_err(|e| e.to_string())
     };
     let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
+    let key = hw_sample_key(key, emit::hw_samples_for(container));
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -834,6 +850,20 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_hardware_sampling_variants_have_distinct_cache_keys() {
+        use darner_shader::emit::{HwSamples, hw_samples_for};
+
+        let base = [47; 32];
+        assert_eq!(hw_sample_key(base, hw_samples_for(b"DXBC unrelated shader")), base);
+        let mut keys = std::collections::HashSet::from([base]);
+        for tile in [false, true] {
+            for (quarters, adaptive) in [(1, false), (2, false), (1, true)] {
+                assert!(keys.insert(hw_sample_key(base, Some(HwSamples { quarters, tile, adaptive }))));
+            }
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {
@@ -1213,6 +1243,9 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Only the opaque cull uses these keys.
+            "DARNER_RR_HW_SAMPLE_RATE",
+            "DARNER_DIAG_HW_SAMPLE_PATTERN",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

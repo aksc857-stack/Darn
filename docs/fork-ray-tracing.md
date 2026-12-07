@@ -145,6 +145,41 @@ after it was given them as an unordered access view.
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
 
+## The title's denoisers and Ray Reconstruction (F1: PICTURE > RAY RECONSTRUCTION)
+
+The title filters its ray-traced reflections (`sr_denoising`), sun and lamp
+shadows (`shadowmask`) and GI (`indirect_diffuse_lighting`) itself. No setting
+of the title leaves them out, but each has a path that does
+(`darner_game::KnownBuild`):
+
+| Group | Effect | Path | Code |
+| --- | --- | --- | --- |
+| `denoiser_filters` | Reflections, spatial filter | the settings loader writes 0 to the spatial-filter bool: `TemporalResolveOpaque` in place of `SpatialFilter_Std`, `SpatialFilter` and `TemporalResolve2` | `0x15eb674` |
+| `denoiser_filters` | Reflections, blur | the profile's blur count is 0: no `BilateralBlur`, no `UpdateHistory` | `0x1eed726` |
+| `denoiser_filters` | Shadows | the mask's denoise stage (passes 12 to 21, in place) is not called; the lighting reads the traced checkerboard mask | `0x1428187`, `0x14281d4` |
+| `denoiser_histories` | Reflections, history | the two history lengths in the constants (8 frames, 32 in the title's capture mode) are 1; the frame setup takes its camera-cut path every frame | `0x358e470`, `0x358e486`, `0x22af09` |
+| `denoiser_histories` | GI, history | the frame setup takes its camera-cut path every frame: the probe resolve binds a default texture for its history and the history lengths (16) are 1 | `0x22a3e9` |
+
+`darner run` removes the spatial filters when Streamline reports Ray Reconstruction support and the G-buffer map is valid. The title resolves opaque reflection color and GI probe history. Set `DARNER_TITLE_DENOISERS=0` to apply the history patches, or `DARNER_TITLE_DENOISERS=1` to use the title denoisers.
+
+Measured with DLSS SR on an RTX 5070 Ti (4K output, DLSS Performance), both
+groups out against none:
+
+- Night parking lot, static view: the change between captures 500 ms apart
+  in the bush shadow on a pillar goes from 1.81 to 4.01 (0 to 255); the
+  shadow is sharp and grainy where it was a soft blur. With RR the same
+  shadow goes from 1.61 to 2.29 and keeps more of the leaf shapes than the
+  title's denoise gives.
+- House window by day: the reflection loses the blocks of the spatial filter.
+- Police cutscene, cafe: the window and the notice board behind glass are
+  dark panels with the denoisers and show what is behind them without
+  (`TemporalResolve1_Alpha` does not translate and its draws are dropped;
+  `TemporalResolveAlpha` takes its place).
+- No pass left out is among the 60 most costly pipelines
+  (`DARNER_CARD_METER_PIPELINES=1`, 0.06 ms a frame each at most); the card's
+  time a frame (24.5 to 29.2 ms) and the frame rate do not change beyond
+  run-to-run spread.
+
 ## Known gaps
 
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of

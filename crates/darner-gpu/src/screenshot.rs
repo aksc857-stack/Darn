@@ -39,11 +39,30 @@ pub(crate) fn read_back(
     texture: &ID3D12Resource,
     sub: u32,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_region(device, list, texture, sub, None)
+}
+
+pub(crate) fn read_back_region(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+    area: Option<D3D12_BOX>,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
     unsafe {
-        let desc = texture.GetDesc();
+        let mut desc = texture.GetDesc();
+        if let Some(area) = &area {
+            if sub != 0 || u64::from(area.right) > desc.Width || area.bottom > desc.Height
+                || area.right <= area.left || area.bottom <= area.top
+            {
+                return None;
+            }
+            desc.Width = u64::from(area.right - area.left);
+            desc.Height = area.bottom - area.top;
+        }
         device.GetCopyableFootprints(
             &desc,
             sub,
@@ -100,7 +119,7 @@ pub(crate) fn read_back(
                 SubresourceIndex: sub,
             },
         };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, area.as_ref().map(std::ptr::from_ref));
         Some((buffer, footprint))
     }
 }

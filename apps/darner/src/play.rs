@@ -1042,7 +1042,7 @@ fn has_streamline(dir: &Path) -> bool {
     dir.join("sl.interposer.dll").is_file()
 }
 
-/// What `scripts\get-nvidia-sdks.ps1` fetches (its `$dlls`).
+/// Streamline files for DLSS Super Resolution, Frame Generation and Reflex.
 const STREAMLINE_FILES: [&str; 8] = [
     "sl.interposer.dll",
     "sl.common.dll",
@@ -1054,9 +1054,7 @@ const STREAMLINE_FILES: [&str; 8] = [
     "nvngx_dlssg.dll",
 ];
 
-/// Whether a fetch into `dir` finished: every file of it is there. The interposer alone is
-/// left by one that stopped part way (the connection lost, or a file that failed its signature
-/// check and was removed), and counted as done, it was never offered or fetched again.
+/// Whether the managed folder can supply DLSS Super Resolution, Frame Generation and Reflex.
 fn fetched_streamline(dir: &Path) -> bool {
     STREAMLINE_FILES.iter().all(|f| dir.join(f).is_file())
 }
@@ -1212,6 +1210,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_AMBIENT_SPECULAR",
         "DARNER_AMBIENT_AIR",
         "DARNER_WATER_LIGHT",
+        "DARNER_RR",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
@@ -1715,9 +1714,11 @@ fn fetch(to: &Path) -> Result<()> {
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
     let status = run_fetcher(&script, to).context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
+    let bin = to.join("Streamline").join("bin").join("x64");
     anyhow::ensure!(
-        status.success() && fetched_streamline(&to.join("Streamline").join("bin").join("x64")),
-        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
+        status.success() && fetched_streamline(&bin)
+            && darner_hle::streamline::RR_FILES.iter().all(|file| bin.join(file).is_file()),
+        "NVIDIA's Streamline download did not complete"
     );
     Ok(())
 }

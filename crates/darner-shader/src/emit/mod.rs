@@ -149,7 +149,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_REFLECTION_FRAME,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -182,6 +182,39 @@ pub fn particle_knee() -> Option<f32> {
     *KNEE.get_or_init(|| {
         std::env::var("DARNER_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
             .filter(|value| (0.0001..=1.0).contains(value))
+    })
+}
+
+const OPAQUE_HW_CULL: [u8; 16] = [
+    0x46, 0x5a, 0x92, 0x75, 0xaf, 0x3b, 0xb2, 0xb2, 0xd1, 0x75, 0x0b, 0xf4, 0x5f, 0x96, 0x21, 0xa6,
+];
+
+#[derive(Clone, Copy)]
+pub struct HwSamples {
+    pub quarters: u32,
+    pub tile: bool,
+    pub adaptive: bool,
+}
+
+pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
+    if container.starts_with(b"DXBC") && container.get(4..20) == Some(&OPAQUE_HW_CULL) {
+        hw_sample_setting()
+    } else {
+        None
+    }
+}
+
+pub fn hw_sample_setting() -> Option<HwSamples> {
+    static SAMPLES: std::sync::OnceLock<Option<HwSamples>> = std::sync::OnceLock::new();
+    *SAMPLES.get_or_init(|| {
+        let (quarters, adaptive) = match std::env::var("DARNER_RR_HW_SAMPLE_RATE").as_deref() {
+            Ok("quarter") => (1, false),
+            Ok("half") => (2, false),
+            Ok("adaptive") => (1, true),
+            _ => return None,
+        };
+        let tile = std::env::var_os("DARNER_DIAG_HW_SAMPLE_PATTERN").is_some_and(|v| v == "tile");
+        Some(HwSamples { quarters, tile, adaptive })
     })
 }
 

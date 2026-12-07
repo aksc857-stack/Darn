@@ -964,14 +964,22 @@ void main() {
         }
 
         pub(crate) fn submit_and_wait(&mut self) {
+            self.submit_with_prefix_and_wait(None);
+        }
+
+        pub(crate) fn submit_with_prefix_and_wait(&mut self, prefix: Option<&ID3D12GraphicsCommandList>) {
             self.submitted += 1;
             // SAFETY: closing, executing, waiting on fence, and resetting our list.
             unsafe {
                 self.list.Close().unwrap();
                 let cmd: ID3D12CommandList = self.list.cast().unwrap();
-                let _cq = crate::host::compute_queue::to_queue(&self.queue);
+                let queue_guard = crate::host::compute_queue::to_queue(&self.queue);
+                if let Some(prefix) = prefix {
+                    prefix.Close().unwrap();
+                    self.queue.ExecuteCommandLists(&[Some(prefix.cast().unwrap())]);
+                }
                 self.queue.ExecuteCommandLists(&[Some(cmd)]);
-                drop(_cq);
+                drop(queue_guard);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
                 self.fence
                     .SetEventOnCompletion(self.submitted, self.event)

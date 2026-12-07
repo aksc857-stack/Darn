@@ -10,6 +10,10 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+#[path = "reflection_quality.rs"]
+mod reflection_quality;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -528,7 +532,7 @@ pub fn run(
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `DARNER_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
-    apply_title_patches(&mut prepared, build, upscaler.is_none())?;
+    apply_title_patches(&mut prepared, build, upscaler.is_none(), available.ray_reconstruction)?;
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
@@ -1105,7 +1109,10 @@ pub fn run(
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
-    diagnostics(&image, &cfg);
+    {
+        reflection_quality::install(&image, hash.as_str())?;
+        diagnostics(&image, &cfg);
+    }
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build
@@ -2491,7 +2498,7 @@ fn hex_str(bytes: &[u8]) -> String {
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), then
+/// choice left alone), its `denoiser_filters` (and `denoiser_histories`), then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
@@ -2501,6 +2508,7 @@ fn apply_title_patches(
     prepared: &mut darner_loader::PreparedImage,
     build: Option<&darner_game::KnownBuild>,
     own_upscaler: bool,
+    ray_reconstruction: bool,
 ) -> Result<()> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
@@ -2510,6 +2518,33 @@ fn apply_title_patches(
         for p in build.map_or(&[][..], |b| b.patches) {
             patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
             names.push(p.name.to_owned());
+        }
+    }
+    let denoisers = std::env::var("DARNER_TITLE_DENOISERS").unwrap_or_default();
+    let (why, lists) = denoiser_lists(build, &denoisers, ray_reconstruction);
+    if !why.is_empty() && lists.is_none_or(|l| l.iter().all(|l| l.is_empty())) {
+        println!("title patch    {why}: the denoisers are not known for this build, they stay");
+    }
+    for p in lists.into_iter().flatten().flatten() {
+        patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+        names.push(format!("{why}, {}", p.name));
+    }
+    for (name, value, sites) in [
+        ("DARNER_RR_FULL_GRID", "1", build.map(|build| build.rr_full_grid)),
+        ("DARNER_RR_OPAQUE_SSR", "0", build.map(|build| build.rr_opaque_no_ssr)),
+    ] {
+        if !std::env::var_os(name).is_some_and(|setting| setting == value) {
+            continue;
+        }
+        if !ray_reconstruction {
+            println!("title patch    {name}={value} requires Ray Reconstruction");
+        } else if let Some(sites) = sites.filter(|sites| !sites.is_empty()) {
+            for p in sites {
+                patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+                names.push(format!("{name}={value}, {}", p.name));
+            }
+        } else {
+            println!("title patch    {name}={value} requires a supported title build");
         }
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
@@ -2541,6 +2576,37 @@ fn apply_title_patches(
         );
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn denoiser_lists(
+    build: Option<&darner_game::KnownBuild>,
+    setting: &str,
+    ray_reconstruction: bool,
+) -> (&'static str, Option<[&'static [darner_game::CodePatch]; 2]>) {
+    match setting.trim() {
+        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.denoiser_histories])),
+        "" if ray_reconstruction => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, &[][..]])),
+        _ => ("", None),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn keeps_title_filters_when_ray_reconstruction_is_unavailable() {
+    let build = &darner_game::KNOWN_BUILDS[0];
+    assert!(denoiser_lists(Some(build), "", false).1.is_none());
+
+    let (_, lists) = denoiser_lists(Some(build), "", true);
+    let [filters, histories] = lists.unwrap();
+    assert_eq!(filters.len(), build.denoiser_filters.len());
+    assert!(histories.is_empty());
+
+    assert!(denoiser_lists(Some(build), "1", true).1.is_none());
+    let (_, lists) = denoiser_lists(Some(build), "0", false);
+    let [filters, histories] = lists.unwrap();
+    assert_eq!(filters.len(), build.denoiser_filters.len());
+    assert_eq!(histories.len(), build.denoiser_histories.len());
 }
 
 /// Bytes from hex digits.
