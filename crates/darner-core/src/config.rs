@@ -278,7 +278,9 @@ fn default_dir(
 /// The default of `DARNER_FILE_BACKED_PAGES` under Wine (Proton included): the
 /// game's physical pool in sparse files in the cache folder, not in the page
 /// file, when that folder is on a disk of this PC. On tmpfs the files would sit
-/// in RAM all the same, and on a network share every page would cross the network.
+/// in RAM all the same, on a network share every page would cross the network,
+/// and on a FUSE mount (ntfs-3g on a dual-boot NTFS partition, sshfs) every
+/// write-back goes through a process in user space: seconds-long stalls (#806).
 mod wine {
     // Only Windows builds (which run under Wine) and the tests read the mount table.
     #![cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -289,14 +291,20 @@ mod wine {
     /// What the default came to and why, for the run's log (set once, under Wine only).
     pub(super) static CHOICE: OnceLock<String> = OnceLock::new();
 
-    /// File systems whose files are not on a disk of this PC.
+    /// File systems whose files are not on a disk of this PC, or not one the
+    /// kernel writes itself.
     const NOT_A_DISK: &[&str] = &[
         "tmpfs", "ramfs", "devtmpfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "virtiofs",
-        "ceph", "glusterfs", "afs", "fuse.sshfs", "fuse.rclone",
+        "ceph", "glusterfs", "afs",
     ];
 
+    /// FUSE in any form: `fuse`, `fuseblk` (ntfs-3g, exfat-fuse) and `fuse.<name>`.
+    fn is_fuse(fs: &str) -> bool {
+        fs == "fuse" || fs == "fuseblk" || fs.starts_with("fuse.")
+    }
+
     pub(super) fn is_a_disk(fs: &str) -> bool {
-        !NOT_A_DISK.contains(&fs)
+        !NOT_A_DISK.contains(&fs) && !is_fuse(fs)
     }
 
     /// The file system type of the mount that holds `unix` (an absolute Linux
@@ -611,6 +619,9 @@ mod tests {
         assert_eq!(wine::fs_type_of("", "/x"), None);
         assert!(wine::is_a_disk("ext4") && wine::is_a_disk("btrfs") && wine::is_a_disk("xfs"));
         assert!(!wine::is_a_disk("tmpfs") && !wine::is_a_disk("cifs") && !wine::is_a_disk("nfs4"));
+        // FUSE writes back through a process in user space (ntfs-3g on a dual-boot partition).
+        assert!(!wine::is_a_disk("fuseblk") && !wine::is_a_disk("fuse") && !wine::is_a_disk("fuse.sshfs"));
+        assert!(wine::is_a_disk("ntfs3"));
     }
 
     #[test]
