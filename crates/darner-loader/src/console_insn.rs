@@ -143,7 +143,7 @@ const CODE: usize = 12;
 /// `at`'s page is readable.
 unsafe fn code_at(at: usize, out: &mut [u8; CODE]) -> usize {
     let room = 0x1000 - (at & 0xfff);
-    let n = if room >= CODE || committed(at + room) { CODE } else { room };
+    let n = if room >= CODE || committed(at + room).is_some() { CODE } else { room };
     for (i, b) in out[..n].iter_mut().enumerate() {
         // SAFETY: inside the readable range above. Volatile: another thread may be rewriting it.
         *b = unsafe { ((at + i) as *const u8).read_volatile() };
@@ -197,16 +197,22 @@ unsafe fn run(ctx: &mut CONTEXT, what: ConsoleOnly, len: usize) -> bool {
 /// it is below `end_reg` (APM vol. 3, CLZERO, p. 156: the line that holds
 /// the address, whatever its low bits; 64 bytes on Zen 2). False if a line is not committed
 /// memory, with the loop stopped before it: the crash reporter then runs
-/// into the fault the console would have.
+/// into the fault the console would have. Windows is asked once a region.
 ///
 /// # Safety
 /// As [`run`].
 unsafe fn clzero_loop(ctx: &mut CONTEXT, end_reg: u8) -> bool {
     let end = *gpr(ctx, end_reg);
+    // The end of the committed region the last line was in: a region is page-aligned, so a line
+    // below it lies wholly inside.
+    let mut region_end = 0;
     loop {
         let line = ctx.Rax & !63;
-        if !committed(line as usize) {
-            return false;
+        if line >= region_end {
+            let Some(e) = committed(line as usize) else {
+                return false;
+            };
+            region_end = e as u64;
         }
         // SAFETY: a committed line the title asked to zero. A watched page faults into its own handler.
         unsafe { (line as *mut u8).write_bytes(0, 64) };
@@ -303,34 +309,40 @@ fn count(at: usize, what: ConsoleOnly) {
     }
 }
 
-/// Whether `at` lies in committed memory that is not `PAGE_NOACCESS`.
+/// Where the region of committed memory that is not `PAGE_NOACCESS` around
+/// `at` ends, or `None` if `at` is not in one.
 /// Windows' answers are remembered (a region a hit) unless
 /// `DARNER_CLZERO_ASK=1`. shortcut: a region freed after it was remembered
 /// still counts, and a write there faults inside the handler, as the
 /// title's would have outside it; ask every time if that is ever seen.
-fn committed(at: usize) -> bool {
+fn committed(at: usize) -> Option<usize> {
     static KNOWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     let remember = !switches().ask;
-    if remember && KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end)| (start..end).contains(&at)) {
-        return true;
+    if remember {
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, end)) = known.iter().find(|&&(start, end)| (start..end).contains(&at)) {
+            return Some(end);
+        }
     }
     ASKED.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a plain-data struct, all zeroes valid.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: only fills `info`.
     if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-        return false;
+        return None;
     }
-    let yes = info.State == MEM_COMMIT && info.Protect & PAGE_NOACCESS == 0;
-    if yes && remember {
+    if info.State != MEM_COMMIT || info.Protect & PAGE_NOACCESS != 0 {
+        return None;
+    }
+    let (start, end) = (info.BaseAddress as usize, info.BaseAddress as usize + info.RegionSize);
+    if remember {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         if known.len() == 64 {
             known.remove(0);
         }
-        let start = info.BaseAddress as usize;
-        known.push((start, start + info.RegionSize));
+        known.push((start, end));
     }
-    yes
+    Some(end)
 }
 
 /// The switches, read once.
@@ -367,10 +379,11 @@ fn rewrites(what: ConsoleOnly) -> bool {
     }
 }
 
-/// The places rewritten (with the bytes written there), and the block their
-/// code goes in.
+/// The places rewritten (with the bytes written there), the places a rewrite
+/// failed at (emulated from then on), and the block their code goes in.
 struct Patches {
     sites: Vec<(usize, Vec<u8>)>,
+    left: Vec<usize>,
     block: usize,
     used: usize,
 }
@@ -393,7 +406,7 @@ thread_local! {
 
 /// [`Patches`], locked. Title threads take it from the exception path.
 fn patched() -> MutexGuard<'static, Patches> {
-    static PATCHES: Mutex<Patches> = Mutex::new(Patches { sites: Vec::new(), block: 0, used: 0 });
+    static PATCHES: Mutex<Patches> = Mutex::new(Patches { sites: Vec::new(), left: Vec::new(), block: 0, used: 0 });
     PATCHES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -402,11 +415,16 @@ const MAX_STUB: usize = 128;
 
 /// Rewrites `what`, `len` bytes at `at`, to plain code: in place (the
 /// waits, to `pause; nop`) or as a jump to code of ours. True once the
-/// place runs the new code (or another thread rewrote it first).
+/// place runs the new code (or another thread rewrote it first). False, at
+/// once, for a place [`put`] cannot change or a rewrite failed at before:
+/// otherwise every fault there would make another stub.
 fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     // A loop's `clzero; add rax, 0x40` only (7 bytes): its `cmp` and `jb` stay where they are,
     // so code that enters the loop at its condition still finds them.
     let len = if matches!(what, ConsoleOnly::ClzeroLoop { .. }) { 7 } else { len };
+    if !can_put(at, len) || patched().left.contains(&at) {
+        return false;
+    }
     struct Rewriting;
     impl Drop for Rewriting {
         fn drop(&mut self) {
@@ -425,33 +443,53 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     if p.has(at) {
         return true;
     }
-    let new = match what {
-        // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
-        ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => vec![0xf3, 0x90, 0x90],
-        _ => {
-            if p.full_for(at) {
-                let Some(block) = fresh else {
-                    return false;
+    let done = 'done: {
+        let (new, stub_len) = match what {
+            // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
+            ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => (vec![0xf3, 0x90, 0x90], 0),
+            _ => {
+                if p.full_for(at) {
+                    let Some(block) = fresh else {
+                        // Not looked for (the block filled up since the check): the next fault looks.
+                        if !needs_block {
+                            return false;
+                        }
+                        break 'done false;
+                    };
+                    (p.block, p.used) = (block, 0);
+                }
+                let to = p.block + p.used;
+                let (Some(body), Some(entry)) = (stub(what, to, at + len), jump(at, to)) else {
+                    break 'done false;
                 };
-                (p.block, p.used) = (block, 0);
+                // SAFETY: our own block, unused from `to` on: nothing runs it yet.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+                    FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len());
+                }
+                let mut new = entry.to_vec();
+                new.resize(len, 0x90);
+                (new, body.len().next_multiple_of(16))
             }
-            let to = p.block + p.used;
-            let (Some(body), Some(entry)) = (stub(what, to, at + len), jump(at, to)) else {
-                return false;
-            };
-            // SAFETY: our own block, unused from `to` on: nothing runs it yet.
-            unsafe {
-                std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
-                FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len());
-            }
-            p.used += body.len().next_multiple_of(16);
-            let mut new = entry.to_vec();
-            new.resize(len, 0x90);
-            new
+        };
+        // SAFETY: `at` holds the `len` bytes of `what`, which were just decoded there.
+        let done = unsafe { put(&mut p.sites, at, &new) };
+        // The stub's room is taken only once the place jumps to it; if not, the next stub reuses it.
+        if done {
+            p.used += stub_len;
         }
+        done
     };
-    // SAFETY: `at` holds the `len` bytes of `what`, which were just decoded there.
-    unsafe { put(&mut p.sites, at, &new) }
+    if !done {
+        p.left.push(at);
+    }
+    done
+}
+
+/// Whether [`put`] can change `n` bytes at `at`: two at least, and the first
+/// two in one cache line, so that their store never splits.
+fn can_put(at: usize, n: usize) -> bool {
+    n >= 2 && at % 64 != 63
 }
 
 /// Writes `new` over the instruction of the same length at `at`, which other
@@ -468,7 +506,7 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
 /// `at` is code of `new.len()` bytes, one instruction or a run of them
 /// nothing else jumps into.
 unsafe fn put(sites: &mut Vec<(usize, Vec<u8>)>, at: usize, new: &[u8]) -> bool {
-    if new.len() < 2 || at % 64 == 63 {
+    if !can_put(at, new.len()) {
         return false;
     }
     let mut old = 0;
@@ -770,8 +808,22 @@ mod tests {
         at
     }
 
-    /// Rewrites the instruction at `at` as on its first run.
+    /// Taken by the tests that make stubs: they share the one [`Patches`], and a test that checks
+    /// its room must not see another's stubs.
+    fn making_stubs() -> MutexGuard<'static, ()> {
+        static STUBS: Mutex<()> = Mutex::new(());
+        STUBS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The stub block and how much of it is used.
+    fn room() -> (usize, usize) {
+        let p = patched();
+        (p.block, p.used)
+    }
+
+    /// Rewrites the instruction at `at` as on its first run (whatever the switches say).
     fn rewritten(at: usize) -> ConsoleOnly {
+        let _stubs = making_stubs();
         // SAFETY: our block, with room past the code.
         let (what, len) = decode(unsafe { std::slice::from_raw_parts(at as *const u8, CODE) }).unwrap();
         assert!(rewrite(at, what, len));
@@ -867,16 +919,16 @@ mod tests {
     #[test]
     fn waits_become_pause_and_a_thread_at_a_rewritten_place_goes_back() {
         let at = place(&[0x0f, 0x01, 0xfb]);
-        let mut ctx = context();
-        ctx.Rip = at as u64;
-        // SAFETY: our code memory; the instruction is rewritten in place, as the default asks.
-        assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
+        // Rewritten directly, not through `emulate`, so DARNER_PATCH_WAITS in the environment doesn't matter.
+        rewritten(at);
         // SAFETY: our block.
         assert_eq!(unsafe { *(at as *const [u8; 3]) }, [0xf3, 0x90, 0x90]);
-        assert_eq!(ctx.Rip, at as u64);
         // A thread that faulted on the old bytes runs the new ones.
-        // SAFETY: as above.
+        let mut ctx = context();
+        ctx.Rip = at as u64;
+        // SAFETY: our code memory.
         assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
+        assert_eq!(ctx.Rip, at as u64);
         // SAFETY: `pause; nop; ret`.
         unsafe { std::mem::transmute::<usize, extern "C" fn()>(at)() };
     }
@@ -901,14 +953,14 @@ mod tests {
     #[test]
     fn a_rewritten_place_that_changed_is_read_afresh() {
         let at = place(&[0x0f, 0x01, 0xfa]);
-        let mut ctx = context();
-        ctx.Rip = at as u64;
-        // SAFETY: our code memory, rewritten in place by default.
-        assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
+        // Directly, whatever DARNER_PATCH_WAITS says.
+        rewritten(at);
         // The title's code changes: a `ud2` of its own where the `pause` was.
         // SAFETY: our block.
         unsafe { *(at as *mut [u8; 3]) = [0x0f, 0x0b, 0x90] };
-        // SAFETY: as above.
+        let mut ctx = context();
+        ctx.Rip = at as u64;
+        // SAFETY: our code memory.
         assert_eq!(unsafe { emulate(&mut ctx) }, NOT_OURS);
         assert!(!patched().has(at));
     }
@@ -943,5 +995,67 @@ mod tests {
         // SAFETY: our block.
         assert!(!unsafe { put(&mut sites, at, &[0xf3, 0x90, 0x90]) });
         assert!(sites.is_empty());
+    }
+
+    /// A `clzero` loop starting at a line's last byte can't be rewritten: each fault there is
+    /// emulated, and none takes room for a stub.
+    #[test]
+    fn a_clzero_loop_at_a_lines_last_byte_takes_no_stub_room() {
+        let _stubs = making_stubs();
+        let at = block() + 63;
+        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        // SAFETY: our fresh block.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        let (what, len) = decode(&code).unwrap();
+        assert!(takes_no_room(|| {
+            assert!(!rewrite(at, what, len));
+            assert!(!rewrite(at, what, len));
+        }));
+        assert!(!patched().has(at));
+        // SAFETY: our block.
+        assert_eq!(unsafe { *(at as *const [u8; 3]) }, [0x0f, 0x01, 0xfc]);
+    }
+
+    /// A place a rewrite failed at (here: no stub for a field past bit 63) is remembered, and the
+    /// next fault there goes straight to the emulation.
+    #[test]
+    fn a_place_a_rewrite_failed_at_is_not_tried_again() {
+        let _stubs = making_stubs();
+        let at = place(&[0xf2, 0x0f, 0x78, 0xc1, 16, 56]);
+        let what = ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 16, idx: 56 };
+        assert!(!rewrite(at, what, 6));
+        assert!(patched().left.contains(&at));
+        assert!(takes_no_room(|| assert!(!rewrite(at, what, 6))));
+        assert!(!patched().has(at));
+    }
+
+    /// Whether `f` leaves the stub block as it was, in one of three tries: `crash.rs`'s tests run
+    /// real `clzero` loops through the handler, and the rewrite that makes (once a place) is not
+    /// under [`making_stubs`]. Before the fix every try took room.
+    fn takes_no_room(f: impl Fn()) -> bool {
+        (0..3).any(|_| {
+            let before = room();
+            f();
+            room() == before
+        })
+    }
+
+    /// A wait at a line's last byte is done on the registers at every fault, whatever
+    /// DARNER_PATCH_WAITS says, and its bytes stay.
+    #[test]
+    fn a_wait_that_cannot_be_rewritten_is_emulated() {
+        let at = block() + 63;
+        // SAFETY: our fresh block: mwaitx, ret.
+        unsafe { *(at as *mut [u8; 4]) = [0x0f, 0x01, 0xfb, 0xc3] };
+        for _ in 0..2 {
+            let mut ctx = context();
+            ctx.Rip = at as u64;
+            // SAFETY: our code memory; registers only.
+            assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
+            assert_eq!(ctx.Rip, at as u64 + 3);
+        }
+        // SAFETY: our block.
+        assert_eq!(unsafe { *(at as *const [u8; 3]) }, [0x0f, 0x01, 0xfb]);
+        assert!(!patched().has(at));
     }
 }
