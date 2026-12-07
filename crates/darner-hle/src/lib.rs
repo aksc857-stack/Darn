@@ -44,8 +44,14 @@ pub mod awake;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
+pub mod pager;
 mod registry;
+#[cfg(windows)]
+pub mod tablefill;
 pub mod runtime;
+/// The title's write-combined heap committed as it is used (`DARNER_WC_ON_DEMAND=1`).
+#[cfg(windows)]
+pub mod wcdemand;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -66,6 +72,8 @@ pub use darner_gpu::rig;
 #[cfg(windows)]
 pub use darner_gpu::settings;
 pub use darner_gpu::save_share;
+/// The logs for a report in one zip (`darner zip-logs`).
+pub use darner_gpu::log_zip;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use darner_gpu::start_notice;
