@@ -485,6 +485,8 @@ fn watch_values() {
         let met = {
             // Under the word, so a look that says a queue stands comes
             // after this one's word, not before.
+            // Lock order: RELEASING -> STANDS_AT_VALUE (a look says its word); here
+            // WAITING and the lines are only tried, and release_held runs with none held.
             let mut stands = lock(&STANDS_AT_VALUE.0);
             let waiting = try_lock(&WAITING);
             match watch_round(waiting.as_deref().map(Vec::as_slice), crate::asked_for!("DARNER_VALUE_WATCH")) {
