@@ -376,13 +376,18 @@ function Invoke-Bench([string]$kit, [string]$side) {
             }
             $f = $g.frame
             if ($f -and $f.frames) {
+                $made = $g.pipelines.pipe_made.total
+                $wait = $g.pipelines.pipe_wait_ms.total
+                # Missing counters in older captures do not establish a clean flight.
+                $pipelineActivity = if ($made -gt 0 -or $wait -gt 0) { $true }
+                    elseif ($null -ne $made -and $null -ne $wait) { $false } else { $null }
                 $report = [ordered]@{
                     frames = $f.frames; seconds = [Math]::Round($f.duration_s, 1)
                     fps_avg = [Math]::Round($f.fps_overall, 1); fps_median = [Math]::Round($f.fps_median, 1)
                     fps_low_10pct = [Math]::Round($f.fps_slowest_tenth, 1); fps_low_1pct = $(if ($f.ft_p99) { [Math]::Round(1000 / $f.ft_p99, 1) } else { $null })
                     ft_median_ms = [Math]::Round($f.ft_median, 1); ft_p99_ms = [Math]::Round($f.ft_p99, 1); ft_worst_ms = [Math]::Round($f.ft_worst, 1)
                     over_50ms_pct = [Math]::Round(100 * $f.share_over_50ms, 2); memory = $g.memory
-                    pipelines = $g.pipelines; time = $g.time
+                    pipeline_activity = $pipelineActivity; pipelines = $g.pipelines; time = $g.time
                 }
             }
         }
@@ -571,12 +576,27 @@ function Show-Result($files) {
         $fps = if ($sc) { "fps median $($sc.fps_median), 1% low $($sc.fps_low_1pct), p99 $($sc.ft_p99_ms) ms" } else { 'no numbers (run failed)' }
         $bgt = if ($run.background) { "  other programs: CPU $($run.background.other_cpu_pct.avg)%, GPU $($run.background.other_gpu_pct.avg)%" + $(if ($run.background.disturbed) { '  DISTURBED' } else { '' }) } else { '' }
         Say ("run {0} {1} {2} {3}{4}" -f $run.n, $(if ($run.side -eq 'pr') { 'PR  ' } else { 'main' }), $(if ($run.compared) { '(counted)' } else { '(warm-up, shaders)' }), $fps, $bgt)
+        if ($sc -and $run.compared) {
+            $made = $sc.pipelines.pipe_made.total
+            $wait = $sc.pipelines.pipe_wait_ms.total
+            $details = @(
+                if ($null -ne $made) { "pipelines made: $made" }
+                if ($null -ne $wait) { "pipeline wait: $wait ms total" }
+                foreach ($key in 'card_lists_ms','prep_ms','waited_card_ms','card_idle_ms','worked_ms') {
+                    $median = $sc.time.$key.median_ms
+                    if ($null -ne $median) { "{0}: {1:0.###} ms median" -f $key,$median }
+                }
+            )
+            if ($details.Count) { Say ("  " + ($details -join ', ')) }
+        }
     }
     if ($r.pr) {
         $m = @($r.runs | Where-Object { $_.compared -and $_.side -eq 'main' })[0].score; $p = @($r.runs | Where-Object { $_.compared -and $_.side -eq 'pr' })[0].score
         if ($m -and $p -and $m.fps_median) {
             $d = 100 * ($p.fps_median - $m.fps_median) / $m.fps_median
             $v = if ($d -ge 2) { 'FASTER' } elseif ($d -le -2) { 'SLOWER' } else { 'NO CHANGE' }
+            if ($m.pipeline_activity -or $p.pipeline_activity) { $v = 'PIPELINE ACTIVITY DURING SCORED FLIGHT' }
+            elseif ($null -eq $m.pipeline_activity -or $null -eq $p.pipeline_activity) { $v = 'PIPELINE COUNTERS INCOMPLETE' }
             Say ("Pull request vs main: {0} ({1:+0.0;-0.0} %, fps {2} -> {3})" -f $v, $d, $m.fps_median, $p.fps_median) Green
         }
     }
