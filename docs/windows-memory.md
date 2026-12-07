@@ -27,12 +27,13 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
-## Optional file-backed CPU mirrors
+## File-backed CPU mirrors
 
 On Windows, `DARNER_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU
 buffers with temporary files under the configured cache's `cpu-mirrors`
-directory. The default `darner play` profile enables it. Outside that profile,
-it is off unless explicitly enabled. The files are unmapped and deleted when
+directory. Both `darner play` and the PowerShell play launcher enable it by
+default. A direct `darner run` enables it only when the switch is set to
+`1`. The files are unmapped and deleted when
 their owning mirrors go away, including when the process exits. A run that
 ends with the PC (a reset, a power cut) leaves its files; the next start
 removes them.
