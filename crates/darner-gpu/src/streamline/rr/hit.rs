@@ -28,6 +28,11 @@ pub(super) struct Matched {
 static ROUTES: Mutex<VecDeque<Route>> = Mutex::new(VecDeque::new());
 static CLOCK: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
 
+#[cfg(feature = "diagnostics")]
+pub(super) fn clock() -> Option<&'static ID3D12Resource> {
+    CLOCK.get_or_init(|| buffer(&crate::host::host()?.device, false)).as_ref()
+}
+
 pub(crate) fn requested() -> bool {
     super::asked() && crate::toggled!("DARNER_RR_HIT")
 }

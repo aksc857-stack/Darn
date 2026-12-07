@@ -44,6 +44,15 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+#[cfg(feature = "diagnostics")]
+mod tlas_capture;
+#[cfg(feature = "diagnostics")]
+mod tlas_history;
+#[cfg(feature = "diagnostics")]
+pub(crate) use tlas_capture::capture_tlas_binding;
+#[cfg(feature = "diagnostics")]
+pub(crate) use tlas_history::capture_blas_versions;
+
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
@@ -1995,6 +2004,8 @@ struct HostAs {
     kind: AsKind,
     buffer: ID3D12Resource,
     gpu_va: u64,
+    #[cfg(feature = "diagnostics")]
+    history: Option<ID3D12Resource>,
     size: u64,
     allow_update: bool,
     base_flags: i32,
@@ -3443,6 +3454,8 @@ impl HwRtManager {
             kind: AsKind::Tlas,
             buffer,
             gpu_va,
+            #[cfg(feature = "diagnostics")]
+            history: None,
             size,
             allow_update: false,
             base_flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
@@ -3749,6 +3762,8 @@ impl HwRtManager {
             kind,
             buffer,
             gpu_va,
+            #[cfg(feature = "diagnostics")]
+            history: (kind == AsKind::Tlas).then(|| tlas_history::allocate(&self.device)).flatten(),
             size: alloc_size,
             allow_update,
             base_flags,
@@ -4058,6 +4073,12 @@ impl HwRtManager {
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(feature = "diagnostics")]
+        {
+            tlas_capture::blas_wave(list, wave);
+            tlas_history::record_blas_wave(list, wave);
+        }
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
         let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
@@ -5212,6 +5233,14 @@ impl HwRtManager {
             };
             list.keep(&dest_as.buffer);
 
+            #[cfg(feature = "diagnostics")]
+            {
+                tlas_capture::record(list, &dest_as, b.instance_descs_va, inputs.NumDescs, dst_inst_used.as_ref());
+                if let Some(history) = &dest_as.history {
+                    tlas_history::record(list, &list4, history, inputs.NumDescs, dst_inst_used.as_ref());
+                }
+            }
+
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -5840,10 +5869,18 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     bound
 }
 
-/// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
-/// alive on `list`), or the valid empty dummy TLAS if not built yet.
-pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
-    let Some(mgr) = manager() else { return 0 };
+#[derive(Default)]
+pub(crate) struct TlasBinding {
+    pub(crate) gpu_va: u64,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) identity: usize,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) descriptors: Option<ID3D12Resource>,
+}
+
+/// Returns the bound DXR TLAS and keeps its resources alive on `list`.
+pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> TlasBinding {
+    let Some(mgr) = manager() else { return TlasBinding::default() };
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -5851,12 +5888,22 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             list.keep(&entry.buffer);
-            return entry.gpu_va;
+            #[cfg(feature = "diagnostics")]
+            if let Some(history) = &entry.history {
+                list.keep(history);
+            }
+            return TlasBinding {
+                gpu_va: entry.gpu_va,
+                #[cfg(feature = "diagnostics")]
+                identity: Arc::as_ptr(entry) as usize,
+                #[cfg(feature = "diagnostics")]
+                descriptors: entry.history.clone(),
+            };
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
     list.keep(&mgr.empty_tlas.buffer);
-    mgr.empty_tlas.gpu_va
+    TlasBinding { gpu_va: mgr.empty_tlas.gpu_va, ..Default::default() }
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.

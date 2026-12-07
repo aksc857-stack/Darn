@@ -27,7 +27,7 @@ public static class DarnerSequenceCheck {
     static readonly Regex Start = new Regex(@"sequence capture started frame=(\d+) count=(\d+) base=\[(\d+), (\d+)\] roi=\[(\d+), (\d+), (\d+), (\d+)\]");
     static readonly Regex Frame = new Regex(@"sequence frame id=(\d+) rr=(true|false) reset=(true|false).* pre_exposure=([^ ]+)");
     static readonly Regex Pose = new Regex(@"position=Some\(\[([^\]]+)\]\) forward=Some\(\[([^\]]+)\]\)");
-    static readonly Regex Capture = new Regex(@"^sequence-(\d+)-([a-z-]+)-(\d+)x(\d+)\.(rgba16f|r11g11b10f|rg16f|r16f|r32f)$");
+    static readonly Regex Capture = new Regex(@"^sequence-(\d+)-([a-z-]+)-(\d+)x(\d+)\.(rgba16f|r11g11b10f|rg16f|rg32f|r16f|r32f|r32u)$");
     static readonly Regex AlphaCapture = new Regex(@"^sequence-\d+-alpha-(?:owner(?:-before-fallback|-temporal)?|ray-owners|hit-(?:before-fallback|after-fallback|temporal-input))-(\d+)x(\d+)\.(rg32bits|r32u|rg16f)$");
     static readonly HashSet<string> Colors = new HashSet<string> { "input", "before", "output", "albedo", "specular-albedo", "normals", "normal-roughness" };
 
@@ -47,9 +47,10 @@ public static class DarnerSequenceCheck {
         bool color = Colors.Contains(kind), vector = kind == "scene-motion" || kind == "specular-motion";
         bool scalar = kind == "hit-distance" || kind == "roughness";
         int pixels = checked(int.Parse(match.Groups[3].Value) * int.Parse(match.Groups[4].Value));
-        int stride = format == "rgba16f" ? 8 : format == "r16f" ? 2 : 4;
+        int stride = (format == "rgba16f" || format == "rg32f") ? 8 : format == "r16f" ? 2 : 4;
         if (!(color && (format == "rgba16f" || format == "r11g11b10f")
-            || vector && format == "rg16f" || scalar && (format == "r16f" || format == "r32f")))
+            || vector && (format == "rg16f" || format == "rg32f") || scalar && (format == "r16f" || format == "r32f")
+            || kind == "specular-motion-source" && format == "r32u"))
             throw new InvalidDataException($"Unsupported capture format for {kind}: {format}");
         byte[] raw = File.ReadAllBytes(path);
         if (raw.Length != checked(pixels * stride)) throw new InvalidDataException($"Invalid capture length: {path}");
@@ -60,6 +61,16 @@ public static class DarnerSequenceCheck {
                 data[i] = (0.2126f * PackedFloat(word, 6) + 0.7152f * PackedFloat(word >> 11, 6)
                     + 0.0722f * PackedFloat(word >> 22, 5)) / exposure;
                 if (!float.IsFinite(data[i])) throw new InvalidDataException($"Nonfinite value: {path}");
+            } else if (format == "r32u") {
+                uint value = BitConverter.ToUInt32(raw, offset);
+                if (value > 14) throw new InvalidDataException($"Invalid specular motion source: {path}");
+                data[i] = value;
+            } else if (format == "rg32f") {
+                for (int c = 0; c < 2; c++) {
+                    float value = BitConverter.ToSingle(raw, offset + 4 * c);
+                    if (!float.IsFinite(value)) throw new InvalidDataException($"Nonfinite value: {path}");
+                    data[2 * i + c] = value;
+                }
             } else if (format == "r32f") {
                 data[i] = BitConverter.ToSingle(raw, offset);
                 if (!float.IsFinite(data[i])) throw new InvalidDataException($"Nonfinite value: {path}");
@@ -246,7 +257,7 @@ public static class DarnerSequenceCheck {
                 var data = new Dictionary<string, float[]>();
                 byte[] inputRaw = null, beforeRaw = null, outputRaw = null;
                 foreach (string kind in new[] { "input", "before", "output", "scene-motion", "albedo", "specular-albedo",
-                    "normal-roughness", "normals", "roughness", "specular-motion", "hit-distance" }) {
+                    "normal-roughness", "normals", "roughness", "specular-motion", "specular-motion-source", "hit-distance" }) {
                     if (!files.TryGetValue((id, kind), out var file)) continue;
                     int w = int.Parse(file.Match.Groups[3].Value), h = int.Parse(file.Match.Groups[4].Value);
                     bool output = kind == "before" || kind == "output";
@@ -291,6 +302,8 @@ public static class DarnerSequenceCheck {
                     && !inputRaw.AsSpan().SequenceEqual(previousInputRaw))
                     throw new InvalidDataException($"{run}, frame {id}: RR output repeats with a changed input.");
                 bool hasMotion = data.TryGetValue("specular-motion", out var reflection);
+                if (data.ContainsKey("specular-motion-source") && !hasMotion)
+                    throw new InvalidDataException($"{run}, frame {id}: specular motion source has no bound vector.");
                 bool hasHit = false;
                 if (!expectReflectionGuides && (hasMotion || data.ContainsKey("hit-distance")))
                     throw new InvalidDataException($"{run}, frame {id}: unexpected reflection guide in control.");

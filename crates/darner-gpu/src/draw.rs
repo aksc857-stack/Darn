@@ -767,6 +767,8 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    #[cfg(feature = "diagnostics")]
+    opaque_trace_tlas: [crate::hwrt::TlasBinding; 2],
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -3061,6 +3063,13 @@ impl State {
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
+        #[cfg(feature = "diagnostics")]
+        let capture_opaque_tlas = {
+            self.opaque_trace_tlas = Default::default();
+            compute && p.stages.first().is_some_and(|stage| stage.shader.hash == "6d7fe7745ab9c6d8")
+                && (crate::streamline::rr::native_history::enabled()
+                    || crate::capture::RrSequence::reflected_hit_present().is_some_and(crate::capture::RrSequence::tlas_capture_window))
+        };
         let l = &list.list;
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`). Set before `early_textures` so an
@@ -3339,13 +3348,18 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        let binding = crate::hwrt::tlas_gpu_va(list, console_va);
+                        let gpu = binding.gpu_va;
                         if gpu == 0 {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
                         }
                         // (`tlas_gpu_va` keeps the host structure on the list.)
                         self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        #[cfg(feature = "diagnostics")]
+                        if capture_opaque_tlas && let Some(bound) = self.opaque_trace_tlas.get_mut(usize::from(slot - darner_shader::emit::SLOT_TLAS_BASE)) {
+                            *bound = binding;
+                        }
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
@@ -8009,7 +8023,18 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let reflection = (kind == DISPATCH && max != 0).then(|| self.reflection_compute(p)).flatten();
         #[cfg(feature = "diagnostics")]
-        let reflection_sample = reflection.is_some();
+        let reflection_trace = kind == DISPATCH && max == 1 && count.is_none()
+            && p.stages.first().is_some_and(|stage| stage.shader.hash == "6d7fe7745ab9c6d8");
+        #[cfg(feature = "diagnostics")]
+        let native_history = reflection_trace && crate::streamline::rr::native_history::enabled();
+        #[cfg(feature = "diagnostics")]
+        let reflected_hits = reflection_trace.then(|| {
+                let present = crate::capture::RrSequence::reflected_hit_present()?;
+                let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+                Some((*table, present))
+            }).flatten();
+        #[cfg(feature = "diagnostics")]
+        let reflection_sample = reflection.is_some() || reflected_hits.is_some() || native_history;
         #[cfg(not(feature = "diagnostics"))]
         let reflection_sample = false;
         let call = merge::Call {
@@ -8143,6 +8168,22 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 if let Some((hash, table, present)) = reflection {
                     crate::capture::RrSequence::reflection_stages(list, hash, table, false, present);
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some((table, present)) = reflected_hits
+                    && crate::capture::RrSequence::opaque_hit_records(list, table, &bounded, at, present).is_some()
+                    && crate::capture::RrSequence::tlas_capture_window(present)
+                {
+                    let [first, second] = &self.opaque_trace_tlas;
+                    crate::hwrt::capture_tlas_binding(list, present, list as *const _ as usize,
+                        [(230, first.gpu_va, first.identity), (231, second.gpu_va, second.identity)]);
+                }
+                #[cfg(feature = "diagnostics")]
+                if native_history
+                    && let [Root::Table(scene), Root::Table(reflections), ..] = self.roots_ref(true).as_slice()
+                {
+                    let tlas = self.opaque_trace_tlas.each_ref().map(|slot| slot.descriptors.as_ref());
+                    let _ = crate::streamline::rr::native_history::record(list, *scene, *reflections, &bounded, at, tlas);
                 }
                 if kind == MESH {
                     self.mesh_scissor(list, false);

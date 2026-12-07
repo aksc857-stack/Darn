@@ -178,6 +178,9 @@ public static class DarnerCaptureKeys {
         if ($settings.DARNER_RR -ne '1') { throw '-FullReflectionGrid requires Ray Reconstruction.' }
         $settings.DARNER_RR_FULL_GRID = '1'
     }
+    if ($settings.DARNER_CAPTURE_RR_TLAS -eq '1') {
+        $settings.DARNER_LOG += ',darner_gpu::hwrt::tlas_capture=info'
+    }
     if ($DisableScreenSpaceReflections) {
         if ($settings.DARNER_RR -ne '1') { throw '-DisableScreenSpaceReflections requires Ray Reconstruction.' }
         $settings.DARNER_RR_OPAQUE_SSR = '0'

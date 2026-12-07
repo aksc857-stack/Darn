@@ -23,6 +23,9 @@ struct ReflectionSample {
 }
 
 static REFLECTIONS: Mutex<Vec<ReflectionSample>> = Mutex::new(Vec::new());
+static REFLECTED_HIT_REQUEST: OnceLock<Option<[u32; 2]>> = OnceLock::new();
+static REFLECTED_HITS: Mutex<Vec<RrSequence>> = Mutex::new(Vec::new());
+static TLAS_WINDOW: Mutex<Option<[u64; 2]>> = Mutex::new(None);
 
 fn reflection_sample(samples: &[ReflectionSample], present: u64, allow_fallback: bool) -> Option<usize> {
     samples.iter().position(|sample| sample.present == Some(present))
@@ -69,6 +72,32 @@ impl RrSequence {
                 let roi = [*x, *y, *width, *height];
                 *sequence = Some((frame, frame + u64::from(*count), base, roi));
                 tracing::info!(frame, count, ?base, ?roi, "Ray Reconstruction sequence capture started");
+                if let Some([offset, length]) = *REFLECTED_HIT_REQUEST.get_or_init(|| {
+                    let request = std::env::var("DARNER_CAPTURE_RR_REFLECTED_HITS").ok()?;
+                    let parsed = request.split_whitespace().map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()
+                        .and_then(|values| <[u32; 2]>::try_from(values).ok())
+                        .filter(|[offset, length]| *offset != 0 && (1..=16).contains(length));
+                    if parsed.is_none() {
+                        tracing::warn!("Reflected hit capture needs a present offset and a count from 1 to 16");
+                    }
+                    parsed
+                }) {
+                    let mut hits = REFLECTED_HITS.lock().unwrap_or_else(|e| e.into_inner());
+                    hits.clear();
+                    let mut tlas = TLAS_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                    *tlas = None;
+                    if offset.checked_add(length).is_some_and(|end| end <= *count) {
+                        let first = present + u64::from(offset);
+                        let end = first + u64::from(length);
+                        hits.extend((first..end).map(|frame| Self { frame, base, roi }));
+                        if crate::asked_for!("DARNER_CAPTURE_RR_TLAS") {
+                            *tlas = Some([first.saturating_sub(2), end]);
+                        }
+                        tracing::info!(first, length, ?base, ?roi, "Opaque reflected hit capture armed");
+                    } else {
+                        tracing::warn!("Reflected hit capture must fit in the requested RR sequence");
+                    }
+                }
                 if crate::asked_for!("DARNER_CAPTURE_REFLECTION_STAGES") {
                     let mut samples = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner());
                     samples.clear();
@@ -105,6 +134,134 @@ impl RrSequence {
         let present = crate::queue::presented() + 1;
         let samples = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner());
         reflection_sample(&samples, present, true).map(|_| present)
+    }
+
+    pub(crate) fn reflected_hit_present() -> Option<u64> {
+        REFLECTED_HIT_REQUEST.get()?.as_ref()?;
+        let frame = crate::queue::presented() + 1;
+        REFLECTED_HITS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|sample| sample.frame == frame).then_some(frame)
+    }
+
+    pub(crate) fn tlas_capture_window(present: u64) -> bool {
+        crate::asked_for!("DARNER_CAPTURE_RR_TLAS")
+            && TLAS_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|[first, end]| (first..end).contains(&present))
+    }
+
+    pub(crate) fn opaque_hit_records(
+        list: &crate::host::HostList, table: u64, arguments: &ID3D12Resource, at: u64, frame: u64,
+    ) -> Option<()> {
+        use crate::descriptor::{self, View};
+        use crate::host::{transition, uav_barrier};
+
+        let mut samples = REFLECTED_HITS.lock().unwrap_or_else(|e| e.into_inner());
+        let index = samples.iter().position(|sample| sample.frame == frame)?;
+        let sample = samples[index];
+        let View::Unordered(owner, _, _) = descriptor::view(table + 160 * 4)? else { return None };
+        let View::Unordered(radiance, _, _) = descriptor::view(table + 136 * 4)? else { return None };
+        let owner_copy = crate::resource::made_copy(owner as crate::object::This)?;
+        let radiance_copy = crate::resource::made_copy(radiance as crate::object::This)?;
+        // SAFETY: both textures have live host copies.
+        let (desc, radiance_desc) = unsafe { (owner_copy.texture.GetDesc(), radiance_copy.texture.GetDesc()) };
+        let grid = [u32::try_from(desc.Width).ok()?, desc.Height];
+        if desc.Format != DXGI_FORMAT_R32_UINT || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+            || radiance_desc.Width != desc.Width || radiance_desc.Height != desc.Height
+            || (grid != sample.base && grid != sample.base.map(|pixels| pixels.div_ceil(2)))
+        {
+            return None;
+        }
+        let View::Constant(view, 480) = descriptor::view(table + 168 * 4)? else { return None };
+        let mut camera = [0; 480];
+        if !crate::host::read_into(view as *const u8, &mut camera) {
+            return None;
+        }
+        let camera = crate::streamline::rr::View::of_constants(&camera)?;
+        let [x, y, w, h] = sample.roi;
+        let scale = |pixel, axis: usize| (u64::from(pixel) * u64::from(grid[axis]) / u64::from(sample.base[axis])) as u32;
+        let [left, top] = [scale(x, 0), scale(y, 1)];
+        let [width, height] = [scale(x + w, 0) - left, scale(y + h, 1) - top];
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let inputs = [(128, 3, "opaque-hit-words"), (112, 1, "opaque-hit-companion")];
+        let [Some(words), Some(companion)] = inputs.map(|(slot, count, tag)| {
+            let view = descriptor::view(table + slot * 4)?;
+            let View::Unordered(_, _, Some(words)) = &view else { return None };
+            let desc = descriptor::host::uav_desc(words);
+            let cells = u64::from(grid[0]) * u64::from(grid[1]);
+            if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+                return None;
+            }
+            // SAFETY: the view describes a buffer.
+            if u64::from(unsafe { desc.Anonymous.Buffer.NumElements }) != cells * u64::from(count) {
+                return None;
+            }
+            let (source, address, bytes) = descriptor::host::buffer_copy(&view)?;
+            if bytes != cells * u64::from(count) * 4 {
+                return None;
+            }
+            let row = grid[0] * count * 4;
+            let skip = u64::from(top) * u64::from(row) + u64::from(left * count * 4);
+            let length = u64::from(height - 1) * u64::from(row) + u64::from(width * count * 4);
+            let output = host.read_back_buffer(length)?;
+            let capture = RrInputCapture {
+                name: format!("reflection-{frame:08}-{tag}"),
+                buffer: output,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_UINT, Width: width * count, Height: height, Depth: 1, RowPitch: row,
+                    },
+                },
+                ray_stride: None,
+            };
+            Some((source, address + skip, length, capture))
+        }) else { return None };
+        let queue = [(16, "opaque-hit-groups"), (24, "opaque-hit-pixels")];
+        let [Some(groups), Some(pixels)] = queue.map(|(slot, tag)| {
+            let view = descriptor::view(table + slot * 4)?;
+            let View::Shader(_, Some(words)) = &view else { return None };
+            if words[1] != D3D12_SRV_DIMENSION_BUFFER.0 as u32 || words[6] == 0 {
+                return None;
+            }
+            let (source, address, bytes) = descriptor::host::buffer_copy(&view)?;
+            if bytes != u64::from(words[6]) * 4 || bytes > 16 << 20 {
+                return None;
+            }
+            let capture = RrInputCapture::dwords(format!("reflection-{frame:08}-{tag}"), host.read_back_buffer(bytes)?, words[6]);
+            Some((source, address, bytes, capture))
+        }) else { return None };
+        let args_capture = RrInputCapture::dwords(format!("reflection-{frame:08}-opaque-hit-args"), host.read_back_buffer(12)?, 3);
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let arg_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let (owner_texture, owner_state) =
+            crate::external::host_texture(list, owner as crate::object::This, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32)?;
+        sample.save_named(list, &owner_texture, owner_state, format!("reflection-{frame:08}-opaque-hit-owners"), grid)?;
+        for (source, address, length, capture) in [words, companion, groups, pixels] {
+            // SAFETY: both buffers cover the copied range and the list is open.
+            unsafe {
+                crate::barstat::rb(&list.list, &[uav_barrier(&source.buffer), transition(&source.buffer, common, copy)]);
+                list.list.CopyBufferRegion(&capture.buffer, 0, &source.buffer, source.offset(address), length);
+                crate::barstat::rb(&list.list, &[transition(&source.buffer, copy, common)]);
+            }
+            list.keep(&source.buffer);
+            list.note_rr_input(capture);
+        }
+        // SAFETY: the single dispatch argument and readback contain three words each.
+        unsafe {
+            crate::barstat::rb(&list.list, &[transition(arguments, arg_state, copy)]);
+            list.list.CopyBufferRegion(&args_capture.buffer, 0, arguments, at, 12);
+            crate::barstat::rb(&list.list, &[transition(arguments, copy, arg_state)]);
+        }
+        list.note_rr_input(args_capture);
+        let jitter = [0, 1].map(|axis| camera.jitter[axis] * sample.base[axis] as f32 * [-0.5, 0.5][axis]);
+        let forward = [0, 1, 2].map(|axis| -camera.view_to_world[2][axis]);
+        tracing::info!(present = frame, ?grid, roi = ?[left, top, width, height], ?jitter, ?forward,
+            position = ?camera.position, list = list as *const _ as usize, "Opaque reflected hits captured");
+        samples.remove(index);
+        Some(())
     }
 
     pub(crate) fn opaque_ray_queue(list: &crate::host::HostList, table: u64, arguments: &ID3D12Resource, at: u64, frame: u64) -> Option<()> {
@@ -281,11 +438,26 @@ impl RrSequence {
 }
 
 impl RrInputCapture {
+    pub(crate) fn dwords(name: String, buffer: ID3D12Resource, count: u32) -> Self {
+        Self {
+            name,
+            buffer,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R32_UINT, Width: count, Height: 1, Depth: 1, RowPitch: count * 4,
+                },
+            },
+            ray_stride: None,
+        }
+    }
+
     pub(crate) fn save(self) {
         let Some(folder) = folder() else { return };
         let f = self.footprint.Footprint;
         let (pixel_bytes, format) = match f.Format.0 {
             10 => (8, "rgba16f"),
+            16 => (8, "rg32f"),
             17..=18 => (8, "rg32bits"),
             26 => (4, "r11g11b10f"),
             34 => (4, "rg16f"),

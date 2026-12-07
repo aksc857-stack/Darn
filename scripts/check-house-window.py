@@ -12,6 +12,25 @@ from PIL import Image, ImageDraw
 
 POSE_TOLERANCE = (0.10, 0.03)
 ANGULAR_STEP_TOLERANCE = 0.08
+MOTION_DIFFERENCE_PX = 0.125
+SPECULAR_MOTION_SOURCES = (
+    "No usable history or primary motion",
+    "Verified visible secondary",
+    "No finite surface hit",
+    "Rough or invalid reflector normal",
+    "Invalid primary depth",
+    "Back-facing or grazing reflector",
+    "Secondary outside the current view",
+    "Secondary overlaps the primary texel",
+    "Current visible depth mismatch",
+    "Current target normal or motion invalid, or target faces away",
+    "Previous raster unavailable or overlaps the primary texel",
+    "Previous depth mismatch",
+    "Previous normal mismatch",
+    "Invalid previous virtual projection",
+    "Verified static reflected triangle",
+)
+MOTION_GROUPS = ("fallback", "visible_secondary", "static_triangle")
 GLASS_NORMAL = np.array([-0.990, 0.140, 0.007], dtype=np.float32)
 LIGHTING = {
     "Lit foliage": (65, 0, 53, 55),
@@ -128,6 +147,52 @@ def finish(report, path):
     sys.exit({"pass": 0, "regression": 1, "inconclusive": 2}[report["result"]])
 
 
+def motion_residual(observed, predicted):
+    error = observed - predicted
+    motion_power = predicted @ predicted
+    return {"observed_median_dx": float(np.median(observed)), "predicted_median_dx": float(np.median(predicted)),
+            "median_signed_residual": float(np.median(error)), "median_absolute_residual": float(np.median(np.abs(error))),
+            "p90_absolute_residual": float(np.percentile(np.abs(error), 90)),
+            "median_absolute_residual_reverse_sign": float(np.median(np.abs(observed + predicted))),
+            "median_absolute_residual_half_scale": float(np.median(np.abs(observed - predicted / 2))),
+            "median_absolute_residual_double_scale": float(np.median(np.abs(observed - predicted * 2))),
+            "observed_over_predicted_fit": float((predicted @ observed) / motion_power)
+            if motion_power > len(predicted) * MOTION_DIFFERENCE_PX**2 else None}
+
+
+def split_specular_motion(source, scene, specular, scale):
+    result = {}
+    counts = np.bincount(source.ravel(), minlength=len(SPECULAR_MOTION_SOURCES))
+    classes = np.zeros(len(SPECULAR_MOTION_SOURCES), dtype=np.uint8)
+    classes[1], classes[14] = 1, 2
+    for index, kind in enumerate(MOTION_GROUPS):
+        mask = classes[source] == index
+        group = result[kind] = {"pixels": int(mask.sum()), "source_counts": {
+            str(value): int(count) for value, count in enumerate(counts) if count and classes[value] == index}}
+        if not group["pixels"]:
+            continue
+        primary, guide = -scene[mask] * scale, -specular[mask] * scale
+        difference = np.linalg.norm(guide - primary, axis=1)
+        group.update(scene_median_dxdy=np.median(primary, axis=0).tolist(),
+                     specular_median_dxdy=np.median(guide, axis=0).tolist(),
+                     median_difference_px=float(np.median(difference)), p90_difference_px=float(np.percentile(difference, 90)),
+                     pixels_different_from_scene=int((difference > MOTION_DIFFERENCE_PX).sum()))
+    return result
+
+
+def summarize_source_motion(groups):
+    result = {"frames": len(groups), "pixels": sum(group["pixels"] for group in groups),
+              "pixels_different_from_scene": sum(group["pixels_different_from_scene"] for group in groups),
+              "source_counts": {}}
+    if groups:
+        for group in groups:
+            for value, count in group["source_counts"].items():
+                result["source_counts"][value] = result["source_counts"].get(value, 0) + count
+        for field in ("scene_median_dxdy", "specular_median_dxdy", "median_difference_px", "p90_difference_px"):
+            result[f"median_frame_{field}"] = np.median([group[field] for group in groups], axis=0).tolist()
+    return result
+
+
 parser = argparse.ArgumentParser(description="Compare or export native house-v19 window captures.")
 parser.add_argument("--baseline", type=Path)
 parser.add_argument("--candidate", type=Path)
@@ -167,47 +232,131 @@ if args.scene_motion:
                       vector_direction="current-to-previous", motion_rows_at_render_size=Y_BAND)
         present_at = {int(frame): int(present) for frame, present in re.findall(
             r"sequence frame id=(\d+) rr=\w+ reset=false present=(\d+)\b", log)}
+        jitter_at = {int(frame): np.array([float(x), float(y)]) for frame, x, y in re.findall(
+            r"sequence frame id=(\d+) rr=\w+ reset=false(?: present=\d+)? jitter=\[([^,]+), ([^\]]+)\]", log)}
         ox, oy, width, height = run[2]
+        poses = run[3]
+        last_motion = max((frame for frame, pose in poses.items() if pose[4] >= 0.04), default=max(poses))
         tracked = {frame: features(run, frame, *window_feature_centers(pose[3]))
-                   for frame, pose in run[3].items() if WINDOW_YAW[0] <= pose[3] <= WINDOW_YAW[1]}
-        for frame, current in tracked.items():
-            previous = tracked.get(frame - 1)
-            if not current or not previous or run[3][frame][4] < 0.04:
-                continue
+                   for frame, pose in poses.items() if WINDOW_YAW[0] <= pose[3] <= WINDOW_YAW[1]}
+        source_frames = {}
+        for frame, pose in poses.items():
+            current, previous = tracked.get(frame), tracked.get(frame - 1)
+            yaw, step = pose[3:]
+            tracked_pair = current and previous and (step >= 0.04 or frame > last_motion and step <= 0.01)
             filename = args.scene_motion / "frames" / f"sequence-{frame:08}-scene-motion-{width}x{height}.rg16f"
+            source_file = filename.with_name(f"sequence-{frame:08}-specular-motion-source-{width}x{height}.r32u")
+            has_source = source_file.is_file()
+            if not tracked_pair and not has_source:
+                continue
             if filename.stat().st_size != width * height * 4:
                 raise ValueError(f"Frame {frame} has an invalid scene motion capture size.")
             motion = np.memmap(filename, dtype="<f2", mode="r", shape=(height, width, 2))
-            pair = {"previous_evaluation": frame - 1, "evaluation": frame, "yaw": run[3][frame][3], "yaw_step": run[3][frame][4],
+            reflected_file = filename.with_name(f"sequence-{frame:08}-specular-motion-{width}x{height}.rg32f")
+            reflected = None
+            if reflected_file.is_file():
+                if reflected_file.stat().st_size != width * height * 8:
+                    raise ValueError(f"Frame {frame} has an invalid specular motion capture size.")
+                reflected = np.memmap(reflected_file, dtype="<f4", mode="r", shape=(height, width, 2))
+            source = None
+            if has_source:
+                if reflected is None or source_file.stat().st_size != width * height * 4:
+                    raise ValueError(f"Frame {frame} has a specular motion source without matching motion and dimensions.")
+                source = np.memmap(source_file, dtype="<u4", mode="r", shape=(height, width))
+                if (source >= len(SPECULAR_MOTION_SOURCES)).any() or not (np.isfinite(motion).all() and np.isfinite(reflected).all()):
+                    raise ValueError(f"Frame {frame} has invalid specular motion source or vectors.")
+                source_frames[frame] = split_specular_motion(source, motion, reflected, scale)
+            if not tracked_pair:
+                continue
+            pair = {"previous_evaluation": frame - 1, "evaluation": frame, "yaw": yaw, "yaw_step": step,
+                    "phase": "turn" if step >= 0.04 else "rest",
                     "present_gap": present_at[frame] - present_at[frame - 1] if frame in present_at and frame - 1 in present_at else None}
+            if frame in jitter_at and frame - 1 in jitter_at:
+                jitter_delta = (jitter_at[frame] - jitter_at[frame - 1]) * np.array([int(ow) / int(rw), int(oh) / int(rh)])
+                if not np.isfinite(jitter_delta).all():
+                    raise ValueError(f"Frame {frame} has invalid jitter.")
+                pair["jitter_delta_output_px"] = jitter_delta.tolist()
+            if source is not None:
+                pair["source_motion"] = {"crop": source_frames[frame]}
             for label in ("mullion", "pole"):
                 center = current[f"{label}_center"]
                 x = round(center / 2) - ox
-                sample = motion[Y_BAND[0] - oy:Y_BAND[1] - oy, x - 2:x + 3].astype(np.float32)
+                strip = np.s_[Y_BAND[0] - oy:Y_BAND[1] - oy, x - 2:x + 3]
+                sample = motion[strip].astype(np.float32)
                 if sample.shape != (Y_BAND[1] - Y_BAND[0], 5, 2) or not np.isfinite(sample).all():
                     raise ValueError(f"Frame {frame} has invalid scene motion below the {label}.")
-                vector = np.median(sample, axis=(0, 1))
-                pair[label] = {"observed_dx": center - previous[f"{label}_center"],
-                               "scene_predicted_dx": float(-vector[0] * scale[0])}
+                dx, dy = -np.median(sample, axis=(0, 1)) * scale
+                feature = pair[label] = {"observed_dx": center - previous[f"{label}_center"],
+                                         "scene_predicted_dx": float(dx), "scene_predicted_dy": float(dy)}
+                if reflected is not None:
+                    guide = reflected[strip]
+                    if not np.isfinite(guide).all():
+                        raise ValueError(f"Frame {frame} has invalid specular motion below the {label}.")
+                    dx, dy = -np.median(guide, axis=(0, 1)) * scale
+                    different = np.linalg.norm((guide - sample) * scale, axis=2) > MOTION_DIFFERENCE_PX
+                    feature.update(specular_predicted_dx=float(dx), specular_predicted_dy=float(dy),
+                                   specular_strip_pixels=different.size, specular_pixels_different_from_scene=int(different.sum()))
+                    if source is not None:
+                        pair["source_motion"][label] = split_specular_motion(source[strip], sample, guide, scale)
             report["pairs"].append(pair)
-        if len(report["pairs"]) < 5:
+        turn = [pair for pair in report["pairs"] if pair["phase"] == "turn"]
+        rest = [pair for pair in report["pairs"] if pair["phase"] == "rest"]
+        if len(turn) < 5:
             raise ValueError("At least five consecutive moving evaluations must show both features.")
         report["summary"] = {}
-        one_present = [pair for pair in report["pairs"] if pair["present_gap"] == 1]
-        for group, pairs in (("all", report["pairs"]), ("one_present", one_present)):
+        one_present = [pair for pair in turn if pair["present_gap"] == 1]
+        for group, pairs in (("all", turn), ("one_present", one_present), ("rest", rest)):
             summary = report["summary"][group] = {"pairs": len(pairs)}
             if not pairs:
                 continue
             for label in ("mullion", "pole"):
                 observed, predicted = (np.array([pair[label][field] for pair in pairs]) for field in ("observed_dx", "scene_predicted_dx"))
-                error = observed - predicted
-                summary[label] = {"observed_median_dx": float(np.median(observed)), "scene_predicted_median_dx": float(np.median(predicted)),
-                                  "median_signed_residual": float(np.median(error)), "median_absolute_residual": float(np.median(np.abs(error))),
-                                  "p90_absolute_residual": float(np.percentile(np.abs(error), 90)),
-                                  "median_absolute_residual_reverse_sign": float(np.median(np.abs(observed + predicted))),
-                                  "median_absolute_residual_half_scale": float(np.median(np.abs(observed - predicted / 2))),
-                                  "median_absolute_residual_double_scale": float(np.median(np.abs(observed - predicted * 2))),
-                                  "observed_over_predicted_fit": float((predicted @ observed) / (predicted @ predicted)) if predicted.any() else None}
+                feature = summary[label] = motion_residual(observed, predicted)
+                feature["scene_predicted_median_dx"] = feature.pop("predicted_median_dx")
+        report["bound_specular_motion"] = {"difference_threshold_output_px": MOTION_DIFFERENCE_PX,
+            "capture_source": {"masked_frames": len(source_frames), "eligible_frames": len(poses)}}
+        if source_frames:
+            report["bound_specular_motion"]["source_codes"] = dict(enumerate(SPECULAR_MOTION_SOURCES))
+            report["bound_specular_motion"]["capture_source"]["crop"] = {
+                kind: summarize_source_motion([split[kind] for split in source_frames.values() if split[kind]["pixels"]])
+                for kind in MOTION_GROUPS}
+        for phase, pairs in (("turn", turn), ("rest", rest)):
+            available = [pair for pair in pairs if "specular_predicted_dx" in pair["pole"]]
+            phase_report = report["bound_specular_motion"][phase] = {"guide_pairs": len(available), "eligible_pairs": len(pairs)}
+            if not available:
+                continue
+            masked = [pair for pair in available if "source_motion" in pair]
+            phase_report["source_mask_pairs"] = len(masked)
+            if masked:
+                phase_report["source_motion"] = {}
+                for region in ("crop", "mullion", "pole"):
+                    region_report = phase_report["source_motion"][region] = {}
+                    for kind in MOTION_GROUPS:
+                        used = [pair for pair in masked if pair["source_motion"][region][kind]["pixels"]]
+                        groups = [pair["source_motion"][region][kind] for pair in used]
+                        entry = region_report[kind] = summarize_source_motion(groups)
+                        if groups and region != "crop":
+                            observed = np.array([pair[region]["observed_dx"] for pair in used])
+                            for tag in ("scene", "specular"):
+                                dx = np.array([group[f"{tag}_median_dxdy"][0] for group in groups])
+                                entry[f"{tag}_median_absolute_residual"] = float(np.median(np.abs(observed - dx)))
+            for label in ("mullion", "pole"):
+                observed, scene, specular = (np.array([pair[label][field] for pair in available]) for field in
+                                             ("observed_dx", "scene_predicted_dx", "specular_predicted_dx"))
+                feature = phase_report[label] = {"scene": motion_residual(observed, scene), "specular": motion_residual(observed, specular),
+                    "strip_pixels": sum(pair[label]["specular_strip_pixels"] for pair in available),
+                    "pixels_different_from_scene": sum(pair[label]["specular_pixels_different_from_scene"] for pair in available)}
+                if phase == "rest":
+                    flow = np.array([[pair[label]["specular_predicted_dx"], pair[label]["specular_predicted_dy"]] for pair in available])
+                    feature["p90_specular_speed_output_px"] = float(np.percentile(np.linalg.norm(flow, axis=1), 90))
+                    jitter_pairs = [pair for pair in available if "jitter_delta_output_px" in pair]
+                    if len(jitter_pairs) >= 5:
+                        jitter = np.array([pair["jitter_delta_output_px"] for pair in jitter_pairs])
+                        residual = np.array([[pair[label][f"specular_predicted_d{axis}"] - pair[label][f"scene_predicted_d{axis}"]
+                                              for axis in ("x", "y")] for pair in jitter_pairs])
+                        centered = jitter - jitter.mean(axis=0)
+                        feature["specular_minus_scene_jitter_fit"] = {"pairs": len(jitter_pairs),
+                            "same_axis_slopes": [(float((x @ y) / (x @ x)) if x.any() else None) for x, y in zip(centered.T, residual.T)]}
         control = report["summary"]["all"]["mullion"]
         error = control["median_absolute_residual"]
         if error > 0.5 or control["p90_absolute_residual"] > 1.5 or error >= min(

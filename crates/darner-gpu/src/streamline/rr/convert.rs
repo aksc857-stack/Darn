@@ -364,7 +364,7 @@ unsafe impl Send for Targets {}
 
 static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
 
-fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture of ours.
     unsafe {

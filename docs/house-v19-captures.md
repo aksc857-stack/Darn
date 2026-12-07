@@ -86,7 +86,46 @@
    python .\scripts\check-house-window.py --scene-motion $rr --output "$out\scene-motion"
    ```
 
-   The checker uses the logged Streamline scale and reports signed displacement in output pixels per evaluation. It requires five consecutive moving pairs and checks the vector sign and scale against the mullion. The pole residual measures the tracked image feature against scene motion.
+   [`check-rr-camera.py`](../scripts/check-rr-camera.py) compares primary glass motion with both translation signs. Use runs with the opaque tile depth capture and matching scene motion. The pose log records the title origin offset. The SDK uses the negative of that offset as the camera position.
+
+   ```powershell
+   $fullGrid = (Get-ChildItem $out -Directory -Filter 'full-grid-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-rr-camera.py $fullGrid
+   ```
+
+   Compare the hit-distance guide with direct specular motion at the same input size. The visible-hit diagnostic uses scene motion at a reflected hit when its projected depth and normals match both frames. Other pixels use camera reprojection or primary motion.
+
+   ```powershell
+   $common.SequenceCrop = 1568,212,288,364
+   & .\scripts\capture-house-v19.ps1 @common -Label distance -Watch -FullReflectionGrid -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low'
+   & .\scripts\capture-house-v19.ps1 @common -Label visible-motion -Watch -FullReflectionGrid -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low','DARNER_DIAG_RR_VISIBLE_MOTION=1'
+   $distance = (Get-ChildItem $out -Directory -Filter 'distance-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   $visible = (Get-ChildItem $out -Directory -Filter 'visible-motion-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-house-window.py --scene-motion $visible --output "$out\visible-motion"
+   python .\scripts\check-house-window.py --baseline $distance --candidate $visible --output "$out\visible-detail"
+   ```
+
+   The checker uses the logged Streamline scale and reports signed displacement in output pixels per evaluation. It requires five consecutive moving pairs and checks the vector sign and scale against the mullion. For a captured `specular-motion.rg32f` guide, it compares both vectors on the same evaluations and reports settled motion and its relation to jitter.
+
+   The `specular-motion-source.r32u` capture identifies the guide used at each pixel. The checker reports counts and motion across the crop and in the pole and mullion strips.
+
+   | Code | Source |
+   | --- | --- |
+   | 0 | No usable history or primary motion |
+   | 1 | Verified visible secondary |
+   | 2 | No finite surface hit |
+   | 3 | Rough or invalid reflector normal |
+   | 4 | Invalid primary depth |
+   | 5 | Back-facing or grazing reflector |
+   | 6 | Secondary outside the current view |
+   | 7 | Secondary overlaps the primary texel |
+   | 8 | Current visible depth mismatch |
+   | 9 | Current target normal or motion invalid, or target faces away |
+   | 10 | Previous raster unavailable or overlaps the primary texel |
+   | 11 | Previous depth mismatch |
+   | 12 | Previous normal mismatch |
+   | 13 | Invalid previous virtual projection |
+   | 14 | Native triangle with a verified static transform and a previous pixel match |
 
    Export one run as an output loop, an input and output loop, and PNG stills. Both loops play the capture at 25 frames per second.
 
@@ -122,6 +161,37 @@
    ```
 
    [The benchmark checker](../scripts/check-house-benchmark.py) reports host present p50 and p95, Darner CPU seconds, and GPU list time. The sweep includes final camera settling. GPU list times can overlap across queues.
+
+6. Capture hardware reflection hits during the sweep. Use opaque hardware tracing and the full input grid to compare the packed ray distance with the Ray Reconstruction guide.
+
+   ```powershell
+   $native = $common.Clone()
+   $native.SequenceCrop = 1568,212,288,364
+   & .\scripts\capture-house-v19.ps1 @native -Label native-reflection -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0','DARNER_CAPTURE_RR_REFLECTED_HITS=38 16','DARNER_CAPTURE_RR_TLAS=1'
+   $hits = (Get-ChildItem $out -Directory -Filter 'native-reflection-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-reflected-hits.py $hits --output "$out\native-hits"
+   ```
+
+   [The reflected hit checker](../scripts/check-reflected-hits.py) validates active GPU queue coordinates and joins each crop to one RR evaluation by jitter and camera pose within one present. `records.json` reports current triangle hits and ray-distance agreement. `tlas-pairs.json` reports unique instance descriptor matches and rigid candidates with a complete BLAS mutation record.
+
+7. Check the GPU snapshot before measuring native reflection motion. The capture uses the 1920 × 1080 full reflection grid.
+
+   ```powershell
+   & .\scripts\capture-house-v19.ps1 @native -Label native-stamps -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0','DARNER_DIAG_RR_RIGID_STATIC=1'
+   $stamps = (Get-ChildItem $out -Directory -Filter 'native-stamps-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-reflected-hits.py $stamps --gpu-stamps --output "$out\native-stamps"
+   ```
+
+   `gpu-stamps.json` reports which current and previous snapshots match the GPU present, depth, camera, and evaluation. It also checks the dispatch and table sizes and reports RR history resets.
+
+   Measure the native guide against the same camera sweep with hit distance. Both runs use opaque hardware reflections. The native guide requires a diagnostics build.
+
+   ```powershell
+   & .\scripts\capture-house-v19.ps1 @native -Label distance-control -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0'
+   $control = (Get-ChildItem $out -Directory -Filter 'distance-control-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-house-window.py --scene-motion $stamps --output "$out\native-vectors"
+   python .\scripts\check-house-window.py --baseline $control --candidate $stamps --baseline-label 'Hit distance' --candidate-label 'Reflected motion' --output "$out\native-window"
+   ```
 
 `-DebugViews` selects the Streamline development DLLs. With the Darner window selected, the harness sends Ctrl+Alt+F11 once for fullscreen, then Ctrl+Alt+F12 for each guide. Add `-DebugFocus` to request focus. If Windows keeps another window selected, click the Darner title bar within 180 seconds. Use `DARNER_RR_HIT=0` with `-MaterialGuidesOnly` for a control with the hit guide disabled.
 
