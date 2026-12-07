@@ -252,7 +252,7 @@ def pipe_block(rows, have):
         if c in have:
             v = vals(rows, c)
             if v:
-                out[c] = {"total": sum(v), "per_frame": sum(v) / n, "max_in_frame": max(v)}
+                out[c] = {"total": sum(v), "per_frame": sum(v) / n, "max_in_frame": max(v), "n": len(v)}
     return out
 
 

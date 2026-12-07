@@ -380,7 +380,8 @@ function Invoke-Bench([string]$kit, [string]$side) {
                 $wait = $g.pipelines.pipe_wait_ms.total
                 # Missing counters in older captures do not establish a clean flight.
                 $pipelineActivity = if ($made -gt 0 -or $wait -gt 0) { $true }
-                    elseif ($null -ne $made -and $null -ne $wait) { $false } else { $null }
+                    elseif ($g.pipelines.pipe_made.n -eq $f.frames -and $g.pipelines.pipe_wait_ms.n -eq $f.frames) { $false }
+                    else { $null }
                 $report = [ordered]@{
                     frames = $f.frames; seconds = [Math]::Round($f.duration_s, 1)
                     fps_avg = [Math]::Round($f.fps_overall, 1); fps_median = [Math]::Round($f.fps_median, 1)
