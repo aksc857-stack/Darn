@@ -241,9 +241,10 @@ if ($Soak -and -not $From -and -not $Compare) {
     if ($Seconds -ne 7200) { Write-Warning "-Soak with -Seconds ${Seconds}: $Seconds s measured, not the two-hour soak" }
 }
 # -Goal: the roadmap's settings, or no run. The switches below decide the profile, the resolution, DLSS or
-# ray tracing in `play` (settings() in play.rs), and a --set of one would win over the preset.
-$goalSwitches = 'DARNER_BVH_BUILDER', 'DARNER_HW_RT', 'DARNER_RENDER_1080P', 'DARNER_MENU_CONSOLE', 'DARNER_MENU_RES',
-    'DARNER_MENU_DLSS', 'DARNER_MENU_RT', 'DARNER_MENU_PRESET', 'DARNER_MENU_ULTRA'
+# ray tracing in `play` (settings() in play.rs), and a --set of one would win over the preset. `--res 1440`
+# becomes DARNER_NATIVE_1440P=1, and native_1440p.rs and run.rs read it and DARNER_NATIVE_SIZE directly.
+$goalSwitches = 'DARNER_BVH_BUILDER', 'DARNER_HW_RT', 'DARNER_RENDER_1080P', 'DARNER_NATIVE_1440P', 'DARNER_NATIVE_SIZE',
+    'DARNER_MENU_CONSOLE', 'DARNER_MENU_RES', 'DARNER_MENU_DLSS', 'DARNER_MENU_RT', 'DARNER_MENU_PRESET', 'DARNER_MENU_ULTRA'
 if ($Goal -and -not $From -and -not $Compare) {
     $against = New-Object System.Collections.Generic.List[string]
     if ($PSBoundParameters.ContainsKey('Dlss') -and $Dlss -ne 'off') { $against.Add("-Dlss $Dlss (the goal is off)") }
@@ -1406,13 +1407,16 @@ if (Test-Path -LiteralPath $menuFile) {
         # DARNER_MENU_ULTRA=1: Series S and no ray tracing) and the card's ray tracing (DARNER_HW_RT).
         $goalClash = New-Object System.Collections.Generic.List[string]
         foreach ($c in $clash | Where-Object { $_ -match '^DARNER_MENU_(CONSOLE|RES|DLSS)=' }) { $goalClash.Add($c) }
-        $preset = $saved['DARNER_MENU_PRESET']
-        $ultra = if (@('custom', 'ultra', 'low', 'medium', 'high', 'veryhigh', 'max') -contains $preset) { $preset -eq 'ultra' } else { $saved['DARNER_MENU_ULTRA'] -eq '1' }
+        $savedPreset = $saved['DARNER_MENU_PRESET']
+        $ultra = if (@('custom', 'ultra', 'low', 'medium', 'high', 'veryhigh', 'max') -contains $savedPreset) { $savedPreset -eq 'ultra' } else { $saved['DARNER_MENU_ULTRA'] -eq '1' }
         if ($ultra) { $goalClash.Add('ULTRA PERFORMANCE (Series S, ray tracing off)') }
         if ($saved['DARNER_MENU_RT'] -eq 'hardware') { $goalClash.Add("DARNER_MENU_RT=hardware (the card's ray tracing; the goal's is the title's own)") }
+        # The file's other lines go to `play` as they are (play.rs applies them after the menu's choices).
+        foreach ($k in 'DARNER_HW_RT', 'DARNER_RENDER_1080P', 'DARNER_NATIVE_SIZE' | Where-Object { $saved.ContainsKey($_) }) { $goalClash.Add("$k=$($saved[$k])") }
+        if ($saved.ContainsKey('DARNER_NATIVE_1440P') -and $saved['DARNER_NATIVE_1440P'] -ne '1') { $goalClash.Add("DARNER_NATIVE_1440P=$($saved['DARNER_NATIVE_1440P'])") }
         if ($goalClash.Count) {
-            throw ("-Goal: the F1 menu's saved choices in $menuFile would change the goal's settings: " + ($goalClash -join '; ') +
-                '. Put them back in the menu (-AllowMenuFile does not run them with -Goal).')
+            throw ("-Goal: the F1 menu's file $menuFile would change the goal's settings: " + ($goalClash -join '; ') +
+                '. Put them back in the menu, or take the line out of the file (-AllowMenuFile does not run them with -Goal).')
         }
     }
     if ($clash.Count -and -not $AllowMenuFile) {
@@ -1697,6 +1701,11 @@ function Complete-Run {
                 if ($effective[$k] -ne $goalWant[$k]) { $menuNotes.Add("preset goal: play's $k is '$($effective[$k])', not $($goalWant[$k])") }
             }
             if ($effective['DARNER_HW_RT'] -eq '1') { $menuNotes.Add("preset goal: play's DARNER_HW_RT is 1 (the card's ray tracing, not the title's own)") }
+            # DARNER_MENU_RES is what `play` chose; these are the output it set up (native_1440p.rs, run.rs).
+            if ($effective['DARNER_NATIVE_1440P'] -ne '1') { $menuNotes.Add("preset goal: play's DARNER_NATIVE_1440P is '$($effective['DARNER_NATIVE_1440P'])', not 1") }
+            foreach ($k in 'DARNER_NATIVE_SIZE', 'DARNER_RENDER_1080P' | Where-Object { $effective.Contains($_) }) {
+                $menuNotes.Add("preset goal: play's $k is '$($effective[$k])' (the goal has none)")
+            }
         }
     }
     $cards = @(Get-CimInstance Win32_VideoController)
