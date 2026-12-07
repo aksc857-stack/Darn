@@ -48,7 +48,8 @@ The private-memory fallback can raise system commit. A page file on the same
 nearly full drive may also have little space to grow.
 
 File-backed mirrors can reduce private commit without changing the system
-page-file settings. Cached file pages still use RAM and can incur disk I/O.
+page-file settings. They do not reduce all of the layer's memory usage, and
+cached file pages still use RAM and can incur disk I/O.
 Compare system commit and frame times on the same workload before keeping it on.
 
 ## A starting profile for 8 GB GPUs
