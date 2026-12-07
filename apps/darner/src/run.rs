@@ -173,6 +173,34 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// Asks Direct3D 12 for GPU upload heaps where Windows does not offer them (before 11 24H2,
+/// darner-gpu's `SHARE_FROM_BUILD`). Agility SDK 1.615 and later offer them there only after the
+/// experimental feature `D3D12GPUUploadHeapsOnUnsupportedOS`, enabled before the first device;
+/// 1.614 did whenever developer mode was on. Without developer mode the request is refused
+/// (`E_NOINTERFACE`), and Resizable BAR is still needed. Windows 10 22H2, RTX 5080, 2026-12-07
+/// (#148): `GPUUploadHeapSupported` 0 without it and 1 with it on 1.615.1, 1.620.2 and 1.621.0.
+#[cfg(windows)]
+pub(crate) fn ask_for_upload_heaps() {
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const ON_UNSUPPORTED_OS: Guid = Guid(0x45dc_51f3, 0x767f, 0x4588, [0xb2, 0x06, 0x0b, 0xaa, 0x2b, 0x16, 0xfb, 0xae]);
+    #[link(name = "d3d12")]
+    unsafe extern "system" {
+        fn D3D12EnableExperimentalFeatures(count: u32, ids: *const Guid, configs: *const std::ffi::c_void, sizes: *const u32) -> i32;
+    }
+    if crate::on_wine() || !crate::windows_build().is_some_and(|build| build < 26100) {
+        return;
+    }
+    // SAFETY: one feature id, and no configuration structs: this feature takes none.
+    let hr = unsafe { D3D12EnableExperimentalFeatures(1, &ON_UNSUPPORTED_OS, std::ptr::null(), std::ptr::null()) };
+    if hr < 0 {
+        tracing::info!(
+            hr = format_args!("{hr:#010x}"),
+            "GPU upload heaps not asked for: Windows developer mode is off, or the D3D12 runtime is older than 1.615"
+        );
+    }
+}
+
 #[cfg(any(windows, test))]
 const SKIP_FILE_CHECK_ENV: &str = "DARNER_SKIP_FILE_CHECK";
 
@@ -349,6 +377,8 @@ pub fn run(
         check_cpu_features()?;
         // RAY TRACING on the card's cores where it has them, for both launchers.
         crate::play::prefer_hardware_rt_env();
+        // Before Streamline and the host make their first device.
+        ask_for_upload_heaps();
     }
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();

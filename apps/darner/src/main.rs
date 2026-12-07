@@ -899,6 +899,8 @@ fn main() -> Result<()> {
         Command::Rig { home, write, apply } => rig::run(home, write, apply),
         #[cfg(windows)]
         Command::HardwareRt => {
+            // Before this process's devices, as `run` does: `play` acts on the answer below.
+            run::ask_for_upload_heaps();
             match darner_hle::streamline::card_hardware_rt() {
                 Some(true) => println!("dxr 1.1"),
                 Some(false) => println!("no dxr 1.1"),

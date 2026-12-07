@@ -19,6 +19,7 @@ anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
+tracing.workspace = true
 walkdir.workspace = true
 # The settings file written beside itself, then put in its place (`play::write_whole`).
 tempfile.workspace = true
