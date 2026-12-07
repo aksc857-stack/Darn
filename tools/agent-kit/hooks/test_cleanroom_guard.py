@@ -204,6 +204,7 @@ def priming(d):
 def main():
     t = tempfile.mkdtemp(prefix='darner-cleanroom-test-')
     used = ['sticky-session', 'fresh-session', 'primed', 'spaced']
+    all_cases, fails = [], 0
     try:
         d = build(t)
         n = [0]

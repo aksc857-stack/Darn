@@ -63,7 +63,7 @@ git -C <worktree> diff --stat upstream/main...<sha>                         # th
 `<worktree>` is written literally (never a variable, never a `cd`).
 
 **The AGENTS.md way (the default):** push `<sha>` to a branch of your user's fork, then open the PR with the token:
-`Post-Darner 'pulls' @{ base = 'main'; head = '<login>:<branch>'; title = (Get-Content -Raw <notes>\pr-title.txt).Trim(); body = [IO.File]::ReadAllText('<notes>\pr-body-final.md', [Text.Encoding]::UTF8) }`.
+`Post-Darner 'pulls' @{ base = 'main'; head = '<login>:<branch>'; title = [IO.File]::ReadAllText('<notes>\pr-title.txt', [Text.Encoding]::UTF8).Trim(); body = [IO.File]::ReadAllText('<notes>\pr-body-final.md', [Text.Encoding]::UTF8) }`.
 Without a token, give your user the compare link and the two files (AGENTS.md "Opening the pull request").
 
 **Option: an AGit push** (no fork and no token; only if your user prefers it). From Git Bash:
