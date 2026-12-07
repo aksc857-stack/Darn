@@ -16,6 +16,7 @@ darner-formats.workspace = true
 darner-simd.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+blake3.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -55,10 +56,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 # `#[implement]` names it.
 windows-core = { workspace = true }

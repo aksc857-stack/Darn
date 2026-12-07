@@ -371,6 +371,15 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = darner_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // `DARNER_ASPECT` is a Series X choice (F1 hides it on Series S): a value
+    // left from Series X would size the Series S UI targets for another
+    // width than its UI pool (`ui_pool_s_bytes`) and stop the title at start.
+    if asked.series_s && std::env::var_os("DARNER_ASPECT").is_some_and(|v| !v.is_empty()) {
+        println!("display        DARNER_ASPECT is left out on Series S (it is a Series X choice)");
+        // SAFETY: nothing else reads the environment yet; the output size is
+        // first asked for below.
+        unsafe { std::env::remove_var("DARNER_ASPECT") };
+    }
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
     if asked.fit_console() {
@@ -458,13 +467,13 @@ pub fn run(
     for (i, line) in darner_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    // Without a playback device the title freezes at the story's loading screen (issue #305).
-    if darner_hle::modules::audio::output::has_playback_device() == Some(false) {
-        use darner_hle::modules::audio::output::NO_OUTPUT_NOTICE;
-        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+    let audio = darner_hle::modules::audio::output::startup_notice();
+    if !audio.is_empty() {
+        let lines: Vec<_> = audio.iter().map(String::as_str).collect();
+        for (i, line) in lines.iter().enumerate() {
             println!("{}{line}", if i == 0 { "audio          " } else { "               " });
         }
-        darner_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+        darner_hle::start_notice::add(&lines);
     }
     if let Some(mode) = upscaler.filter(|_| fsr_path && !(asked.dlss || asked.framegen)) {
         println!("upscaling      the title's own FidelityFX at the {} scale (DARNER_FSR_PATH=1)", mode.name());
@@ -525,6 +534,9 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
+    // The scene's size when the title draws it at the output's (no upscaler),
+    // for the budgets a wider one needs (`heap_budget::wide_scene`).
+    let mut full_scene = None;
     let images = if native_1440p {
         // Series S: its UI pool grown as well (`native_1440p::prepare`).
         let series_s = matches!(console, Console::SeriesS);
@@ -533,12 +545,30 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // DLSS off, or at DLAA: the scene is the title's own, at `w`x`h`.
+        let dlaa = std::env::var("DARNER_DLSS_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("dlaa"));
+        if !series_s && upscaler.is_none() && (!available.dlss || dlaa) {
+            full_scene = Some((w, h));
+        }
+        // The output is the title's own settings' (`native_1440p::prepare`).
+        // The host draws the frontend's legacy-canvas triangle by its size
+        // (`DARNER_NATIVE_OUTPUT`, `draw.rs`).
+        let output = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("DARNER_NATIVE_1440P", "1");
+            std::env::set_var("DARNER_NATIVE_OUTPUT", format!("{}x{}", output.0, output.1));
+        }
+        // The display mode reported to the title (`dxgi::display_size`)
+        // stays the 3840x2160 default, as on Series S, while the image lists
+        // it; an output of another shape is listed in its place in the image
+        // (`native_1440p::display_mode`), and reported the same.
+        if let Some((mode_w, mode_h)) = native_1440p::display_mode(output) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe {
+                std::env::set_var("DARNER_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
+            }
+            println!("display        mode {mode_w}x{mode_h} listed for the title in place of 3840x2160 (window, UI targets and upscaler at the output's size)");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
@@ -609,7 +639,16 @@ pub fn run(
     if s_4k {
         println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
     }
-    let images = match heap_budget::rt_heap_asked(rt_heap).or(s_4k.then_some(heap_budget::S_4K_RT_HEAP)) {
+    // A scene wider than the console's 2560x1440 (21:9 or 32:9 with DLSS off
+    // or at DLAA): both budgets as big as such a scene was seen to need.
+    let wide = full_scene.and_then(heap_budget::wide_scene).filter(|_| series_x);
+    if let Some((heap, pool)) = wide {
+        println!("memory         a scene wider than 2560x1440: render-target heap {heap} MB, scene pool {pool} MB (unless DARNER_RT_HEAP_MB or DARNER_SCENE_POOL_MB says otherwise)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap)
+        .or(s_4k.then_some(heap_budget::S_4K_RT_HEAP))
+        .or(wide.map(|(heap, _)| u64::from(heap) << 20))
+    {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
                 println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
@@ -635,7 +674,7 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
@@ -663,6 +702,13 @@ pub fn run(
         None => images,
     };
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // DARNER_DSTORAGE_CACHE=1: decoded BCPack results kept in cache\dstorage.
+    if darner_hle::modules::dstorage::cache_on() {
+        match cfg.cache_subdir("dstorage") {
+            Ok(dir) => darner_hle::modules::dstorage::use_cache(std::path::absolute(&dir).unwrap_or(dir)),
+            Err(error) => println!("dstorage cache  off: no folder for it: {error:#}"),
+        }
+    }
     let image = darner_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -780,6 +826,14 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    // `DARNER_RECORD_THREADS=6..8` (off by default): more render recording
+    // threads than the title's five (`subrender`, ported from CNF). First of
+    // every code change: it moves tables and re-aims the instructions that
+    // address them, which a hook placed earlier would have displaced.
+    #[cfg(windows)]
+    if execute {
+        crate::subrender::recording_threads(&hash, image.base());
+    }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
     // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
@@ -837,6 +891,120 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
+    // `DARNER_STREAM_ARENA=1` (experimental, off by default): the known
+    // build's streaming pager replaced by an arena committed as it is
+    // handed out (`darner_hle::pager`), in place of the title's physical pool.
+    // `DARNER_STREAM_BUDGET_MB=n` (off by default): the title's stream pool
+    // and its category budgets lowered to n MB at the pager's init.
+    #[cfg(windows)]
+    if execute && !darner_hle::pager::wanted() && darner_hle::pager::budget_wanted() > 0 {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream budget  not for this build (DARNER_STREAM_BUDGET_MB)"),
+            Some(p) => {
+                let base = image.base();
+                let asked = darner_hle::pager::budget_wanted();
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe {
+                    darner_hle::pager::lower_budget(base + p.init.rva as usize, p.init.entry, base + p.budget as usize, base + p.categories as usize, asked)
+                } {
+                    Ok(()) => println!("stream budget  the title's stream pool at most {} MB (DARNER_STREAM_BUDGET_MB)", asked >> 20),
+                    Err(e) => println!("stream budget  not placed: {e}"),
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if execute && darner_hle::pager::wanted() {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=1)"),
+            Some(p) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                let a = |rva: u32| base + rva as usize;
+                let c = p.readback_calls;
+                let hooks = darner_hle::pager::Hooks {
+                    title: darner_hle::pager::Title {
+                        lock: a(p.lock),
+                        lock_fn: a(p.lock_fn),
+                        unlock_fn: a(p.unlock_fn),
+                        used: a(p.used),
+                        budget: a(p.budget),
+                        starved: a(p.starved),
+                        peak: a(p.peak),
+                    },
+                    init: f(p.init),
+                    alloc_map: f(p.alloc_map),
+                    free_map: f(p.free_map),
+                    span_encode: f(p.span_encode),
+                    readback_dest: f(p.readback_dest),
+                    readback_calls: [
+                        a(c.substitute),
+                        a(c.blocks),
+                        a(c.bits),
+                        a(c.getter),
+                        a(c.set_getter),
+                        a(c.copy_wanted),
+                        a(c.new16),
+                        a(c.plain_size),
+                    ],
+                    prereserved: a(p.prereserved),
+                    prereserved_size: a(p.prereserved_size),
+                    window_a: a(p.window_a),
+                    window_size: a(p.window_size),
+                    window_b: a(p.window_b),
+                };
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::pager::replace(hooks) } {
+                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=1)"),
+                    Err(e) => println!("stream arena   not placed: {e}"),
+                }
+            }
+        }
+    }
+    // `DARNER_WC_ON_DEMAND=1` (off by default): the title's write-combined
+    // heap only reserved, its pages committed as its allocator hands them
+    // out and given back as it frees them (`darner_hle::wcdemand`).
+    #[cfg(windows)]
+    if execute && darner_hle::wcdemand::wanted() {
+        match build.and_then(|b| b.wc_heap) {
+            None => println!("wc heap        not for this build: committed whole (DARNER_WC_ON_DEMAND=1)"),
+            Some(h) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::wcdemand::install(base + h.allocator as usize, f(h.alloc), f(h.free)) } {
+                    Ok(()) => println!("wc heap        committed as the title allocates from it (DARNER_WC_ON_DEMAND=1)"),
+                    Err(e) => println!("wc heap        not hooked, committed whole: {e}"),
+                }
+            }
+        }
+    }
+    // No vignette when aiming or moving fast (DARNER_NO_AIM_VIGNETTE=1), no
+    // lens flare (DARNER_NO_LENS_FLARE=1).
+    #[cfg(windows)]
+    if execute {
+        use darner_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+        let size = image.info().size_of_image as usize;
+        type Apply = unsafe fn(usize, usize) -> Patched;
+        let asked: [(&str, &str, Apply); 2] = [
+            ("DARNER_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+            ("DARNER_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+        ];
+        for (name, what, apply) in asked {
+            if std::env::var(name).as_deref() != Ok("1") {
+                continue;
+            }
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            match unsafe { apply(image.base(), size) } {
+                Patched::Done => println!("title patch    {what} ({name}=1)"),
+                Patched::Differs => println!("title patch    {name} left out: the title's bytes are not the ones expected (another build?)"),
+                Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+            }
+        }
+    }
     // Descriptor heap hooks (DARNER_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
     // slots, so a round of the heaps' records reads those slots and no others
@@ -859,6 +1027,27 @@ pub fn run(
             Err(why) => {
                 println!("heap hooks: off for this executable: {why}");
                 darner_hle::heap_hooks::refused(&why);
+            }
+        }
+    }
+    // DARNER_TABLEFILL=1 (experimental, off by default): the title's two
+    // descriptor table fills tell which tables a bind has just filled, so a
+    // draw's table entries known up to date are skipped as a group
+    // (`darner-gpu`'s `tablefill`). Another build, or a fill whose bytes
+    // differ: nothing changes.
+    #[cfg(windows)]
+    if execute && darner_hle::tablefill::wanted() {
+        match build.and_then(|b| b.table_fills) {
+            None => println!("table fills    not for this build (DARNER_TABLEFILL)"),
+            Some(fills) => {
+                let base = image.base();
+                let at = |f: darner_game::TitleFn| (base + f.rva as usize, f.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::tablefill::install([at(fills[0]), at(fills[1])]) } {
+                    Ok(()) => println!("table fills    hooked: draws skip table entries known up to date (DARNER_TABLEFILL=1)"),
+                    Err(e) => println!("table fills    not placed: {e}"),
+                }
             }
         }
     }
@@ -959,6 +1148,9 @@ pub fn run(
     };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // `DARNER_CORES=fast`: the title's main thread beside its others.
+    #[cfg(windows)]
+    darner_hle::modules::placement::bind_main(&main);
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -1629,6 +1821,14 @@ mod tests {
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"),
         )
         .unwrap();
+        // Wine's version.dll carries its builtin mark after the DOS header,
+        // and Wine's loader answers a file with that mark with the builtin it
+        // already has loaded. Without the mark the copy loads as a DLL of its
+        // own, as it does on Windows, which has no such mark.
+        const WINE_BUILTIN: &[u8] = b"Wine builtin DLL";
+        if bytes.get(0x40..0x40 + WINE_BUILTIN.len()) == Some(WINE_BUILTIN) {
+            bytes[0x40..0x40 + WINE_BUILTIN.len()].fill(0);
+        }
         bytes.extend_from_slice(tag);
         std::fs::write(dir.join(name), bytes).unwrap();
     }

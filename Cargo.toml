@@ -37,6 +37,8 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+# x86-64 decoding for moving the title's per-thread tables (`darner-loader` `subthreads`).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
@@ -88,10 +90,10 @@ inherits = "release"
 codegen-units = 16
 
 # The quick build (`cargo build --locked --profile fast -p darner`, and what
-# `scripts\play-nvidia.ps1` makes unless given `-Build release`): release code
+# `scripts\build-darner.ps1` makes unless given `-Build release`): release code
 # generation without the one-unit optimisation, for testing and development.
-# On a 48-thread PC (2026-12-03) a full build took less than 3 mins, vs more
-# than 10 mins for a release build.
+# On a 48-thread PC (2026-12-03) a full build took less than 3 mins; a release
+# build takes 10-15 minutes.
 # The rust developers are adamant that this is slower, but I didn't notice any
 # significant FPS drop
 [profile.fast]

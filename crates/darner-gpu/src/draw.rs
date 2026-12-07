@@ -166,6 +166,20 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+/// The native output's size from `DARNER_NATIVE_OUTPUT` (`<width>x<height>`,
+/// set by the runner with `DARNER_NATIVE_1440P`), 2560x1440 when it is not
+/// set or not a size.
+#[cfg(any(windows, test))]
+fn native_output_size(value: Option<&str>) -> (f32, f32) {
+    value
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (w > 0 && h > 0).then_some((w as f32, h as f32))
+        })
+        .unwrap_or((2560.0, 1440.0))
+}
+
 #[cfg(any(windows, test))]
 fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
     let stride = u64::from(v.stride);
@@ -258,6 +272,45 @@ impl SameEntryCache {
         }
         let idx = Self::slot_index(&key);
         self.slots[idx] = (epoch, key, depth);
+    }
+}
+
+/// Whether the reflections' miss program for opaque surfaces is left out, `keep` being what
+/// `DARNER_RAYMISS_KEEP` asked (`None`: unset) and `estimated` whether the reflection stand-in
+/// follows the program with `DARNER_RAYMISS_ESTIMATED=1` (`DARNER_AMBIENT_SPECULAR` set,
+/// `crate::ambient::specular_on`, and `crate::ambient::on(Role::Miss)`; asked only when `keep` is
+/// unset and the title's rays find nothing).
+///
+/// Left out with ray tracing off, what its rays did not resolve holds earlier frames' bytes, and
+/// the reflections feed them back frame after frame (the half-size reflection image is resolved
+/// from the frame before): colour noise over a convex mirror and glowing blue patches on a cell
+/// floor (a fork's frame capture, 2026-11-29, RTX 4070 Ti SUPER, Series S). It is left out for the
+/// sky's light it gives each ray, a white grain on floors at a grazing angle (2026-11-27, the
+/// house's parquet); with the stand-in that light is replaced by the estimate along the reflected
+/// direction, and the fork's run with it kept had clean floors, mirror and glass. Port of
+/// BaRian29's fork commit 5c212d21b (fork PR #3580), where it was on whenever the stand-in was.
+fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => !crate::pipeline::rays_found() && !estimated(),
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::miss_left_out;
+
+    #[test]
+    fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {
+        assert!(!miss_left_out(Some(true), || panic!("not asked")));
+        assert!(miss_left_out(Some(false), || panic!("not asked")));
+    }
+
+    #[test]
+    fn unset_the_estimate_runs_the_program_with_ray_tracing_off() {
+        // The tests run with no ray tracing: the title's rays find nothing.
+        assert!(miss_left_out(None, || false));
+        assert!(!miss_left_out(None, || true));
     }
 }
 
@@ -777,6 +830,8 @@ pub(crate) struct State {
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
     root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    /// The versions of the tables the title filled (`DARNER_TABLEFILL`).
+    tablefill: crate::tablefill::ListTables,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -953,12 +1008,6 @@ pub(crate) fn dropped_all() -> u64 {
 /// reads as shaders that cannot be converted yet (CodeFloe #250: 3,124 shown with RT off and no
 /// shader failing).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
-
-/// See [`SKIPPED`].
-#[allow(dead_code)]
-pub(crate) fn skipped_all() -> u64 {
-    SKIPPED.load(Ordering::Relaxed)
-}
 
 /// Counts a draw or dispatch of `pipeline` that did not run: [`SKIPPED`] when that was on
 /// purpose, else [`DROPPED`].
@@ -2216,6 +2265,9 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        if crate::tablefill::active() {
+            self.tablefill.reset();
+        }
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2350,6 +2402,14 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // (`DARNER_TABLEFILL`: the slot may carry the tag of a fill.)
+        let slot = if crate::tablefill::active() {
+            let (slot, filled) = crate::tablefill::untag(slot, handle);
+            self.tablefill.bound(compute, slot, handle, filled);
+            slot
+        } else {
+            slot
+        };
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);
     }
@@ -3485,6 +3545,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
                 let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -3555,6 +3617,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
@@ -4413,6 +4477,7 @@ impl State {
             crate::pool::park_card_room(room, memory);
             crate::pool::park_report(frame, memory);
         }
+        crate::resource::quality::set_room(room);
         crate::resource::quality::report(frame);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
@@ -5473,6 +5538,7 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            self.clear_miss_image(list, p);
             return;
         }
         if !self.bind(list, p, true) {
@@ -5561,13 +5627,87 @@ impl State {
     /// With ray tracing on (software or hardware), a ray that reaches it missed for real: it
     /// runs, so windows and glass that face the sky show the sky, not black (RTX 2080 Ti,
     /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
+    ///
+    /// `DARNER_RAYMISS_ESTIMATED=1` (off by default) runs it with ray tracing off too, while the
+    /// reflection stand-in follows it ([`miss_left_out`]). So does `DARNER_AMBIENT_SPECULAR_FILL=1`
+    /// (off by default): the tiles it alone writes are then written in every frame
+    /// (`crate::ambient::fill_asked`).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
-            && !ASKED
-                .get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0"))
-                .unwrap_or_else(crate::pipeline::rays_found)
+            && miss_left_out(*ASKED.get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0")), || {
+                (crate::asked_for!("DARNER_RAYMISS_ESTIMATED") && crate::ambient::specular_on()
+                    || crate::ambient::fill_asked())
+                    && crate::ambient::on(crate::ambient::Role::Miss)
+            })
+    }
+
+    /// `DARNER_RAYMISS_CLEAR=1` (off by default): in place of a left-out dispatch of the
+    /// reflections' miss program ([`Self::sky_miss_left_out`]), its image (`crate::ambient::MISS_LIGHT`,
+    /// else the first 2D R11G11B10 image among its tables' views) is cleared to zero.
+    ///
+    /// Why: without the ray-tracing structures the miss program is what writes the texels of the
+    /// rays the screen-space passes resolve nothing for (the resolve after it writes only where it
+    /// finds something). Left out, those texels keep what the memory held: earlier frames' bytes,
+    /// or another target's where render targets share memory (`DARNER_ALIAS_TARGETS`), and the
+    /// half-size image is resolved from the frame before, so they are fed back frame after frame.
+    /// Seen as coloured blocks, glitter and white frost on glass while that layer's program was
+    /// left out too (fork reports, 2026-11-29). Cleared, they hold no reflected light instead.
+    /// Port of a fork commit by Leonard Wernke (accfd9fe0); diego's fork commit ab37f19a7 is the
+    /// same fix with a pass of its own, on by default there.
+    fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::asked_for!("DARNER_RAYMISS_CLEAR") {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
+        };
+        let usual = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared (DARNER_RAYMISS_CLEAR)");
+            return;
+        };
+        if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR=1)");
+        } else {
+            once!("reflections' miss program left out: its image could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+        }
+        // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5832,6 +5972,15 @@ impl State {
                     depth_size: [of.Width as u32, of.Height],
                 })
         };
+        // The light around in every texel of the rays' image, whatever depth the tables hold
+        // (`DARNER_AMBIENT_SPECULAR_FILL=1`, `crate::ambient::fill_asked`).
+        if role == Role::Miss
+            && crate::ambient::fill_asked()
+            && image.as_ref().is_some_and(|(of, image)| without_depth(of, *image))
+        {
+            crate::ambient::note_miss(MissNote::Bound);
+            return true;
+        }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             // With the image and no depth: the light around, without a
@@ -6421,6 +6570,89 @@ impl State {
         }
     }
 
+    /// The direct table entries of `plan` ([`Self::tables`]), with
+    /// `DARNER_TABLEFILL` and `DARNER_TABLE_SAME` on: a group whose table the
+    /// title filled, at the same version, for the same plan, brought up to
+    /// date with nothing recorded in the host list since, is skipped whole.
+    /// It is skipped exactly when every one of its entries would find itself
+    /// in `SAME_ENTRIES` (its record is the same, as nothing writes a filled
+    /// table; the epoch is the one each entry left), so a group with an
+    /// unordered access view, which that cache never holds, is never skipped.
+    /// Entries are walked in the plan's order as before, the epoch read at
+    /// each.
+    fn direct_described(&mut self, list: &HostList, plan: &TablePlan, compute: bool, fresh: &[u64; 4]) {
+        use crate::tablefill::GroupKey;
+        const MOST: usize = 16;
+        let selected_slot = |slot: u8| fresh[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // Per group: its key (version 0: not described), the epoch each of
+        // its entries left (None: not one yet; u64::MAX: not all the same),
+        // and whether one read the tested depth target.
+        let mut groups = [(GroupKey::default(), None::<u64>, false); MOST];
+        let depth0 = TESTED_DEPTH.get().0;
+        for (g, group) in plan.groups.iter().enumerate().take(MOST) {
+            if !group.has_uav
+                && !group.entries.is_empty()
+                && !selected_slot(group.slot)
+                && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
+                && let Some(heap) = self.heap_of(table)
+            {
+                groups[g].0 = GroupKey {
+                    plan: std::ptr::from_ref(plan) as usize,
+                    group: g,
+                    compute,
+                    version: self.tablefill.version(compute, group.slot),
+                    heap: std::ptr::from_ref(heap) as usize,
+                    depth: depth0,
+                };
+            }
+        }
+        let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+        for &(g, e) in &plan.direct {
+            let group = &plan.groups[g];
+            if selected_slot(group.slot) {
+                continue;
+            }
+            let Some(slot) = groups.get_mut(g).filter(|x| x.0.version != 0) else {
+                self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                continue;
+            };
+            if let Some(depth) = self.tablefill.done(&slot.0, list.epoch()) {
+                // (Not noted again: an entry of it skipped here is good for
+                // this epoch, not for one a later entry may leave.)
+                slot.1 = Some(u64::MAX);
+                if depth {
+                    TESTED_DEPTH.set((depth0, true));
+                }
+                if e + 1 == group.entries.len() {
+                    self.tablefill.skipped(group.entries.len() as u64);
+                }
+                continue;
+            }
+            let before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((before.0, false));
+            self.table_entry(list, &group.entries[e], compute, &mut flusher);
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((before.0, before.1 || depth));
+            let after = list.epoch();
+            let slot = &mut groups[g];
+            slot.2 |= depth;
+            slot.1 = match slot.1 {
+                None => Some(after),
+                Some(was) if was == after => Some(after),
+                _ => Some(u64::MAX),
+            };
+        }
+        drop(flusher);
+        for &(key, epoch, depth) in &groups {
+            if key.version != 0
+                && let Some(epoch) = epoch
+                && epoch != u64::MAX
+            {
+                self.tablefill.note_done(key, epoch, depth);
+            }
+        }
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -6433,6 +6665,24 @@ impl State {
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
     pub(crate) fn tables(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
+        {
+            let started = std::time::Instant::now();
+            let made = self.tables_inner(list, plan, compute);
+            crate::copystat::add(crate::copystat::C::TablesCalls, 1);
+            crate::copystat::add(crate::copystat::C::TablesNs, started.elapsed().as_nanos() as u64);
+            made
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self.tables_inner(list, plan, compute)
+    }
+
+    fn tables_inner(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
@@ -6463,7 +6713,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
-        {
+        if crate::tablefill::active() && table_same() {
+            self.direct_described(list, plan, compute, &fresh);
+        } else {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
@@ -6517,6 +6769,8 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            #[cfg(feature = "diagnostics")]
+            let hash_started = std::time::Instant::now();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -6526,6 +6780,11 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
+                crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
                 plan: std::ptr::from_ref(plan) as usize,
@@ -6548,6 +6807,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TableHits, 1);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -6592,6 +6853,8 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TableMisses, 1);
             let fast_lv = crate::descriptor::host::fast_list_views();
             let use_slab = fast_lv && !shared_tables();
             let mut from_slab = false;
@@ -6713,6 +6976,11 @@ impl State {
                 crate::host::settle();
             }
             let list_epoch = list.epoch();
+            #[cfg(feature = "diagnostics")]
+            let fill_started = {
+                crate::copystat::fill_begin();
+                std::time::Instant::now()
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6735,15 +7003,19 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, buf_copy)) = host.make_listed_batched(
-                        recording,
-                        list_epoch,
-                        TESTED_DEPTH.get().0,
-                        words,
-                        index,
-                        &mut copy_batch,
-                    )
+                    && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
+                        host.make_listed_batched(
+                            recording,
+                            list_epoch,
+                            TESTED_DEPTH.get().0,
+                            words,
+                            index,
+                            &mut copy_batch,
+                        )
+                    })
                 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::ListedHits, 1);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -6816,6 +7088,8 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -6828,6 +7102,8 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         let made = host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -6864,6 +7140,13 @@ impl State {
                 }
             }
             copy_batch.flush();
+            #[cfg(feature = "diagnostics")]
+            {
+                let fill_ns = fill_started.elapsed().as_nanos() as u64;
+                crate::copystat::add(crate::copystat::C::FillNs, fill_ns);
+                crate::copystat::fill_end(fill_ns);
+                crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
+            }
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
@@ -7056,9 +7339,10 @@ impl State {
     /// it patches the image for it): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output-sized target (2560x1440, or the
+    /// output the runner names in `DARNER_NATIVE_OUTPUT`, 3440x1440 on a
+    /// 21:9 monitor). The scissor and target stay the output's. From
+    /// DexNom's fork (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1"))
@@ -7069,7 +7353,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        static OUTPUT: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+        let &(width, height) =
+            OUTPUT.get_or_init(|| native_output_size(std::env::var("DARNER_NATIVE_OUTPUT").ok().as_deref()));
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -7475,6 +7762,7 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
+            self.clear_miss_image(list, p);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7539,8 +7827,18 @@ impl State {
             why("mesh draws are switched off (DARNER_MESH_TEST=skip)");
             return false;
         }
+        // `DARNER_INDIRECT_DIRECT` (`crate::indirect::direct`): the record
+        // is executed where it is, in its host copy, with no clamp pass.
+        let direct_mode = crate::indirect::direct::mode();
+        let direct = crate::indirect::direct::runs_direct(
+            direct_mode,
+            kind,
+            p.stages.first().map(|stage| stage.shader.hash.as_str()),
+            args.offset(arguments),
+            counter.as_ref().map(|(s, at)| s.offset(*at)),
+        );
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !direct && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -7556,6 +7854,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !direct
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -7574,7 +7873,21 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let direct_record = direct.then(|| {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            // Mode 2: the clamp's wait, without the clamp. What is held
+            // back runs before it, and it ends the run.
+            let waited = crate::indirect::direct::waits(direct_mode) && self.wait_needed(list);
+            if waited {
+                unsettle_indirect(list);
+                crate::indirect::direct::wait(list, &args.buffer, counter.as_ref().map(|(s, _)| &s.buffer));
+            }
+            (args.buffer.clone(), offset, stride, waited)
+        });
+        let (bounded, at, step, clamped) = match direct_record.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -9083,6 +9396,7 @@ mod tests {
         use windows::core::Interface;
 
         type Release = extern "system" fn(This) -> u32;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9243,6 +9557,19 @@ mod tests {
         assert_eq!(rectangle_vertex_bounds(wide, 3, 0), None);
     }
 
+    /// The frontend's legacy-canvas viewport is looked for at the native
+    /// output's size: 2560x1440 unless the runner names another.
+    #[test]
+    fn the_frontend_viewport_follows_the_native_output() {
+        use super::native_output_size;
+        assert_eq!(native_output_size(None), (2560.0, 1440.0));
+        assert_eq!(native_output_size(Some("3440x1440")), (3440.0, 1440.0));
+        assert_eq!(native_output_size(Some(" 5120X1440 ")), (5120.0, 1440.0));
+        for bad in ["", "3440", "x1440", "0x1440", "3440x-1", "wide"] {
+            assert_eq!(native_output_size(Some(bad)), (2560.0, 1440.0), "{bad:?}");
+        }
+    }
+
     #[cfg(windows)]
     fn test_title_list(kind: u32, pipeline: crate::object::This) -> (crate::object::This, crate::object::This) {
         use crate::object::{IUNKNOWN, S_OK};
@@ -9342,6 +9669,7 @@ mod tests {
     #[test]
     fn clear_state_switches_compute_pipeline_without_losing_recorded_work() {
         use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9864,7 +10192,9 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
             list.Close().unwrap();
 
             let cmd: ID3D12CommandList = list.cast().unwrap();
+            let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(cmd)]);
+            drop(_cq);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let event = CreateEventW(None, false, false, None).unwrap();
             queue.Signal(&fence, 1).unwrap();
@@ -10262,6 +10592,7 @@ mod root_cbv_tests {
     ///   the shared `shadow::find(_, 0)` loose window with exact bytes.
     #[test]
     fn root_cbv_scratch_small_registered_and_aligned_loose_read_exact_bytes() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
