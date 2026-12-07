@@ -134,6 +134,9 @@ pub(super) fn left_to_make(all: &[usize], keys: &[String], stored: &HashSet<&str
 /// as before. On: the pipelines `finished` holds (made and stored before this call) are taken,
 /// `keep_stamped` saves, and when it says which file now holds them the record in `dir` is
 /// written with them added; when it cannot say, they are put back for the next save.
+/// Returns whether the save happened: `false` only when `keep_stamped` could not say (the
+/// writer refused, e.g. it could not take its lock), so nothing new reached the disk. The
+/// plain `keep` has no result to report and counts as saved.
 pub(super) fn save_round(
     dir: &Path,
     keys: &[String],
@@ -141,23 +144,24 @@ pub(super) fn save_round(
     record: Option<&mut Record>,
     keep: impl FnOnce(),
     keep_stamped: impl FnOnce() -> Option<String>,
-) {
+) -> bool {
     let Some(record) = record else {
         keep();
-        return;
+        return true;
     };
     let lock = || finished.lock().unwrap_or_else(|e| e.into_inner());
     // Taken before the save: each was stored before it was put there.
     let taken = std::mem::take(&mut *lock());
     let Some(stamp) = keep_stamped() else {
         lock().extend(taken);
-        return;
+        return false;
     };
     record.keys.extend(taken.iter().filter_map(|&n| keys.get(n)).cloned());
     record.library = stamp;
     if let Err(e) = write(dir, record) {
         println!("DARNER_PRELOAD_SAVE_PARTIAL: could not write {}: {e}", path(dir).display());
     }
+    true
 }
 
 #[cfg(test)]
@@ -186,11 +190,11 @@ mod tests {
         let finished = std::sync::Mutex::new(vec![1]);
         // A record kept from an earlier preload: its keys stay in the new one.
         let mut r = Record { keys: vec![A.to_owned()], ..record(&[]) };
-        save_round(dir.path(), &keys, &finished, Some(&mut r), || panic!("not the plain save"), || None);
+        assert!(!save_round(dir.path(), &keys, &finished, Some(&mut r), || panic!("not the plain save"), || None));
         assert!(!path(dir.path()).exists(), "nothing written: no record");
         assert_eq!(*finished.lock().unwrap(), vec![1], "put back for the next save");
 
-        save_round(dir.path(), &keys, &finished, Some(&mut r), || panic!("not the plain save"), || Some("9-abc".into()));
+        assert!(save_round(dir.path(), &keys, &finished, Some(&mut r), || panic!("not the plain save"), || Some("9-abc".into())));
         assert!(finished.lock().unwrap().is_empty());
         let read = read(dir.path()).unwrap();
         assert_eq!(read.keys, vec![A.to_owned(), B.to_owned()]);

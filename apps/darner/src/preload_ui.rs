@@ -953,12 +953,13 @@ mod tests {
 
     #[test]
     fn a_stopped_pass_is_not_read_as_a_finished_one() {
-        let line = crate::warm::final_line(true, 120, 5595, 40.0);
+        let line = crate::warm::final_line(true, true, 120, 5595, 40.0);
         assert!(!saved_line(&line));
         let p = after(&["into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads", "100 of 5595 in the library, 30 s", &line]);
         assert_eq!((p.step, p.done, p.total), (3, 100, 5595), "the stop line moves nothing");
         // the finished pass's line is read as before
-        assert!(saved_line(&crate::warm::final_line(false, 5595, 5595, 212.0)));
+        assert!(saved_line(&crate::warm::final_line(false, true, 5595, 5595, 212.0)));
+        assert!(!saved_line(&crate::warm::final_line(true, false, 120, 5595, 40.0)));
     }
 
     #[test]

@@ -715,7 +715,8 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                 .name("darner-pipelines-save".into())
                 .spawn_scoped(s, move || {
                     save_in_chunks(alive, every, || {
-                        progress::save_round(dir, keys, finished, record.as_mut(), known::keep_library, known::keep_library_stamped)
+                        // A refused chunk is put back and tried again at the next one.
+                        let _ = progress::save_round(dir, keys, finished, record.as_mut(), known::keep_library, known::keep_library_stamped);
                     })
                 })
                 .context("spawning the library saver")?;
@@ -727,7 +728,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         println!("stopped by the window: the pipelines in hand are made");
     }
     println!("saving the pipeline library");
-    final_save(
+    let saved = final_save(
         stopped,
         &dir,
         &keys,
@@ -737,15 +738,21 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         known::keep_library_stamped,
         || known::keep_preloaded_library().context("saving the preloaded host pipeline library"),
     )?;
-    println!("{}", final_line(stopped, made.load(Ordering::Relaxed), all.len(), began.elapsed().as_secs_f64()));
+    println!("{}", final_line(stopped, saved, made.load(Ordering::Relaxed), all.len(), began.elapsed().as_secs_f64()));
     Ok(())
 }
 
 /// The last line of step 3. A pass that ran to its end says "N of M in the pipeline library in S s",
 /// which the window reads as the library saved and finished (`preload_ui::saved_line`, and so
 /// `DARNER_PRELOAD_RESUME`'s record). A stopped one says something else, so nothing reads it as finished.
-pub(crate) fn final_line(stopped: bool, made: usize, all: usize, secs: f64) -> String {
-    if stopped {
+///
+/// `saved` is whether the last save reached the disk (`final_save`); a stopped pass whose save
+/// was refused says so instead of "library saved", because what it made since the last
+/// save is then not on disk.
+pub(crate) fn final_line(stopped: bool, saved: bool, made: usize, all: usize, secs: f64) -> String {
+    if stopped && !saved {
+        format!("stopped early: {made} pipelines made, the rest ({all} to make in all) left for the next preload; library NOT saved (the writer refused), what was made since the last save is not on disk, after {secs:.0} s")
+    } else if stopped {
         format!("stopped early: {made} pipelines made, the rest ({all} to make in all) left for the next preload; library saved after {secs:.0} s")
     } else {
         format!("{made} of {all} in the pipeline library in {secs:.0} s")
@@ -757,7 +764,8 @@ pub(crate) fn final_line(stopped: bool, made: usize, all: usize, secs: f64) -> S
 /// A stopped pass (`stopped`) saves what was made with the same save as the chunked ones
 /// (`keep`, or `keep_stamped` with a record, which writes the record for what that save
 /// holds) and leaves the record, so the next pass goes on from it; it is not an error that
-/// pipelines are left.
+/// pipelines are left. Returns whether the library was saved: a stopped pass whose save the
+/// writer refused returns `Ok(false)` (the caller says so and still lets the window go on).
 #[allow(clippy::too_many_arguments)]
 fn final_save(
     stopped: bool,
@@ -768,10 +776,9 @@ fn final_save(
     keep: impl FnOnce(),
     keep_stamped: impl FnOnce() -> Option<String>,
     preload: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     if stopped {
-        progress::save_round(dir, keys, finished, record, keep, keep_stamped);
-        return Ok(());
+        return Ok(progress::save_round(dir, keys, finished, record, keep, keep_stamped));
     }
     let recording = record.is_some();
     preload()?;
@@ -779,7 +786,7 @@ fn final_save(
         // Everything is in the library now: no record is left to skip by.
         progress::clear(dir);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Wait until the output reader finishes or the worker goes silent.
@@ -931,9 +938,10 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     #[test]
     fn a_stopped_pass_does_not_print_the_line_that_says_finished() {
-        let done = super::final_line(false, 5595, 5595, 212.0);
+        let done = super::final_line(false, true, 5595, 5595, 212.0);
         assert_eq!(done, "5595 of 5595 in the pipeline library in 212 s");
-        let stopped = super::final_line(true, 120, 5595, 40.0);
+        let stopped = super::final_line(true, true, 120, 5595, 40.0);
+        assert!(stopped.contains("library saved"));
         assert!(!stopped.contains(" in the pipeline library in "));
         assert!(!stopped.contains(" in the library"));
         assert!(!stopped.contains(" of "));
@@ -981,6 +989,27 @@ mod tests {
         super::final_save(true, other.path(), &keys, &finished, None, || saved += 1, || panic!("no record"), || panic!("no publish")).unwrap();
         assert_eq!(saved, 1);
         assert!(!super::progress::path(other.path()).exists());
+    }
+
+    #[test]
+    fn a_stopped_step_whose_save_was_refused_does_not_say_the_library_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vec![KEY_A.to_owned(), KEY_B.to_owned()];
+        let finished = std::sync::Mutex::new(vec![1]);
+        let mut record = a_record(&[KEY_A]);
+        // The writer returns no stamp (it could not take its lock): Play now / Quit still go on (Ok).
+        let saved = super::final_save(true, dir.path(), &keys, &finished, Some(&mut record), || panic!(), || None, || panic!()).unwrap();
+        assert!(!saved);
+        assert!(!super::progress::path(dir.path()).exists(), "nothing written");
+        assert_eq!(*finished.lock().unwrap(), vec![1], "kept for a later save");
+        let line = super::final_line(true, saved, 1, 2, 40.0);
+        assert!(!line.contains("library saved"), "{line}");
+        assert!(line.contains("NOT saved"), "{line}");
+        // still not the line the window reads as a finished pass
+        assert!(!line.contains(" in the pipeline library in "));
+        // and a save that worked reports it
+        let saved = super::final_save(true, dir.path(), &keys, &finished, Some(&mut record), || panic!(), || Some("9-cc".into()), || panic!()).unwrap();
+        assert!(saved);
     }
 
     #[test]
