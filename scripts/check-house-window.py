@@ -39,6 +39,14 @@ LIGHTING = {
     "Shaded pavement": (60, 950, 245, 80),
 }
 FACADE_CONTEXT = (775, 304, 104, 197)
+FLOWER_ROI = (3282, 940, 80, 170)
+FLICKER_REGIONS = {
+    "pole_glass": (3260, 516, 70, 194),
+    "flowers": FLOWER_ROI,
+    "mullion": (3482, 516, 16, 194),
+}
+FLICKER_LIMIT_STOPS = 0.30
+MIN_SETTLED_PAIRS = 8
 
 
 def guides(run, frames):
@@ -141,6 +149,40 @@ def lighting_photo(path):
     return image, int(shot["frame"]), replay, light, {name: values / light for name, values in samples.items()}
 
 
+def settled_frames(run, end_motion):
+    cameras = run[3]
+    anchor = cameras[max(cameras)]
+    if not 93.35 <= anchor[3] <= 93.55:
+        return []
+    frames = []
+    for frame, camera in cameras.items():
+        angle, distance = pose_delta(camera, anchor)
+        if frame > end_motion and angle <= 0.01 and distance <= 0.002:
+            frames.append(frame)
+    return frames
+
+
+def settled_region(run, frames, region, stage):
+    previous = None
+    changes, red_fraction, brightness = [], [], []
+    for frame in frames:
+        rgb = pixels(run, frame, region, stage)
+        r, g, b = rgb.transpose(2, 0, 1)
+        red_fraction.append(float(np.mean((r > 1.3*g) & (r > 1.2*b) & (r-np.maximum(g, b) > 0.012))))
+        linear = rgb @ [0.2126, 0.7152, 0.0722]
+        brightness.append(float(np.median(linear)))
+        luma = np.log2(np.maximum(linear, 0.001))
+        if previous is not None and frame == previous[0] + 1:
+            delta = luma - previous[1]
+            changes.append(float(np.percentile(np.abs(delta - np.median(delta)), 90)))
+        previous = frame, luma
+    return {"frames": frames, "consecutive_pairs": len(changes),
+            "median_red_fraction": float(np.median(red_fraction)) if red_fraction else None,
+            "median_linear_luma": float(np.median(brightness)) if brightness else None,
+            "median_p90_local_luma_change_stops": float(np.median(changes)) if len(changes) >= MIN_SETTLED_PAIRS else None,
+            "p90_p90_local_luma_change_stops": float(np.percentile(changes, 90)) if len(changes) >= MIN_SETTLED_PAIRS else None}
+
+
 def finish(report, path):
     path = path.with_suffix(".json")
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -207,9 +249,11 @@ parser.add_argument("--candidate-label", default="Candidate")
 parser.add_argument("--output", type=Path, required=True, help="Path prefix for the JSON report and native images")
 parser.add_argument("--report-only", action="store_true", help="Write the JSON report only")
 parser.add_argument("--probe-gi", action="store_true", help="Compare settled shaded regions and a lit reference")
+parser.add_argument("--stationary-flicker", action="store_true", help="Check flicker in settled render inputs and outputs")
 args = parser.parse_args()
 if args.scene_motion:
-    if args.baseline or args.candidate or args.single_run or args.still_frames or args.probe_gi or args.independent_replay:
+    if (args.baseline or args.candidate or args.single_run or args.still_frames or args.probe_gi
+            or args.independent_replay or args.stationary_flicker):
         parser.error("Use --scene-motion with one run and an output path.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {"run": str(args.scene_motion), "units": "signed output pixels per DLSS evaluation", "pairs": []}
@@ -371,7 +415,8 @@ if args.scene_motion:
     finish(report, args.output)
 
 if args.single_run:
-    if args.baseline or args.candidate or args.report_only or args.probe_gi or args.independent_replay:
+    if (args.baseline or args.candidate or args.report_only or args.probe_gi
+            or args.independent_replay or args.stationary_flicker):
         parser.error("Use --single-run without comparison options.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {"run": str(args.single_run), "native_window_roi": [2 * value for value in WINDOW]}
@@ -427,7 +472,7 @@ if not args.baseline or not args.candidate or args.still_frames:
 report = {"candidate": str(args.candidate), "baseline": str(args.baseline), "native_window_roi": [2 * v for v in WINDOW]}
 
 if args.independent_replay:
-    if args.probe_gi or args.report_only:
+    if args.probe_gi or args.report_only or args.stationary_flicker:
         parser.error("Use --independent-replay without analysis options.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -465,6 +510,47 @@ if args.independent_replay:
                       baseline_frames=list(runs[0][3]), candidate_frames=list(runs[1][3]))
     except (KeyError, OSError, ValueError) as error:
         report.update(result="inconclusive", reason=str(error))
+    finish(report, args.output)
+
+if args.stationary_flicker:
+    if args.probe_gi:
+        parser.error("Use --stationary-flicker without --probe-gi.")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    report.update(output_regions=FLICKER_REGIONS, limit_stops=FLICKER_LIMIT_STOPS, minimum_pairs=MIN_SETTLED_PAIRS)
+    runs = report["runs"] = {}
+    anchors = {}
+    for side in ("baseline", "candidate"):
+        row = runs[side] = {"result": "inconclusive"}
+        try:
+            run = load_run(getattr(args, side))
+            cameras = run[3]
+            end_motion = max((frame for frame, camera in cameras.items() if camera[4] >= 0.02), default=max(cameras))
+            anchor = cameras[max(cameras)]
+            anchors[side] = anchor
+            frames = settled_frames(run, end_motion)
+            pairs = sum(b == a + 1 for a, b in zip(frames, frames[1:]))
+            row.update(mode=run[1], yaw=anchor[3], valid_pose_count=len(frames), consecutive_pairs=pairs)
+            if pairs < MIN_SETTLED_PAIRS:
+                raise ValueError(f"Only {pairs} consecutive settled pairs locate the fixture.")
+            metrics = row["regions"] = {
+                name: {stage: settled_region(run, frames, region, stage) for stage in ("input", "output")}
+                for name, region in FLICKER_REGIONS.items()
+            }
+            failures = row["regions_above_limit"] = {
+                stage: [name for name in ("pole_glass", "flowers")
+                        if metrics[name][stage]["median_p90_local_luma_change_stops"] > FLICKER_LIMIT_STOPS]
+                for stage in ("input", "output")
+            }
+            row["result"] = "regression" if any(failures.values()) else "pass"
+        except (KeyError, OSError, ValueError) as error:
+            row["reason"] = str(error)
+    results = {row["result"] for row in runs.values()}
+    report["result"] = next((verdict for verdict in ("regression", "inconclusive") if verdict in results), "pass")
+    if len(anchors) == 2:
+        angle, distance = pose_delta(anchors["baseline"], anchors["candidate"])
+        report["settled_pose"] = {"degrees": angle, "position_difference": distance}
+        if angle > POSE_TOLERANCE[0] or distance > POSE_TOLERANCE[1]:
+            report.update(result="inconclusive", reason="The runs differ in settled camera pose.")
     finish(report, args.output)
 
 if args.probe_gi:
@@ -543,35 +629,17 @@ try:
             report["initial_medians"] = preroll
     last_candidate_motion = max((frame for frame, camera in candidate[3].items() if camera[4] >= 0.02), default=start_a)
     last_baseline_motion = max((frame for frame, camera in baseline[3].items() if camera[4] >= 0.02), default=start_b)
-    flower_roi = (3282, 940, 80, 170)
-    report["settled_flowers"] = {"output_roi": flower_roi}
+    report["settled_flowers"] = {"output_roi": FLOWER_ROI}
     for side, run, end_motion in (("candidate", candidate, last_candidate_motion),
                                   ("baseline", baseline, last_baseline_motion)):
-        anchor = run[3][max(run[3])]
-        if not 93.35 <= anchor[3] <= 93.55:
+        if not 93.35 <= run[3][max(run[3])][3] <= 93.55:
             continue
+        frames = settled_frames(run, end_motion)
         for stage in ("input", "output"):
-            previous = None
-            changes, red_fraction, frames = [], [], []
-            for index, camera in run[3].items():
-                angle, distance = pose_delta(camera, anchor)
-                if index <= end_motion or angle > 0.01 or distance > 0.002:
-                    previous = None
-                    continue
-                rgb = pixels(run, index, flower_roi, stage)
-                r, g, b = rgb.transpose(2, 0, 1)
-                red_fraction.append(float(np.mean((r > 1.3*g) & (r > 1.2*b) & (r-np.maximum(g, b) > 0.012))))
-                luma = np.log2(np.maximum(rgb @ [0.2126, 0.7152, 0.0722], 0.001))
-                if previous is not None and frames[-1] == index - 1:
-                    delta = luma - previous
-                    changes.append(float(np.percentile(np.abs(delta - np.median(delta)), 90)))
-                previous = luma
-                frames.append(index)
-            report["settled_flowers"].setdefault(side, {})[stage] = {
-                "frames": frames, "consecutive_pairs": len(changes),
-                "median_red_fraction": float(np.median(red_fraction)) if red_fraction else None,
-                "median_p90_local_luma_change_stops": float(np.median(changes)) if len(changes) >= 8 else None,
-            }
+            sample = settled_region(run, frames, FLOWER_ROI, stage)
+            report["settled_flowers"].setdefault(side, {})[stage] = {field: sample[field] for field in (
+                "frames", "consecutive_pairs", "median_red_fraction", "median_p90_local_luma_change_stops"
+            )}
     eligible = {}
     reference_features = {}
     for index, camera in candidate[3].items():

@@ -127,6 +127,13 @@
    | 13 | Invalid previous virtual projection |
    | 14 | Native triangle with a verified static transform and a previous pixel match |
 
+   Check stationary flicker before you publish either replay. The checker measures render input and output on the reflected pole and flowers. It requires eight adjacent settled pairs in each run and checks each run against the same 0.30-stop limit.
+
+   ```powershell
+   python .\scripts\check-house-window.py --baseline $sr --candidate $rr --stationary-flicker --output "$out\stationary-flicker"
+   if ($LASTEXITCODE -ne 0) { throw 'The stationary flicker check failed.' }
+   ```
+
    Export one run as an output loop, an input and output loop, and PNG stills. Both loops play the capture at 25 frames per second.
 
    ```powershell
