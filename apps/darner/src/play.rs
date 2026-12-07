@@ -2395,6 +2395,9 @@ fn preload_needed_in(ready: &Ready, pipelines: Option<PathBuf>) -> Option<PathBu
 /// `adapters`, and in the folder itself (older builds). Nothing else below a folder the
 /// player named (`DARNER_LIBRARY_DIR`) is read.
 fn needs_pipelines(pipelines: &Path, library: &Path, ours: Option<&str>) -> bool {
+    if !pipelines.join("known-pipelines.bin").metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return false;
+    }
     fn made_in(dir: &Path, ours: Option<&str>) -> bool {
         let loaded = ours.is_none_or(|ours| {
             std::fs::read_to_string(dir.join("host-pipelines.translator")).is_ok_and(|theirs| theirs.trim() == ours.trim())
@@ -2404,8 +2407,7 @@ fn needs_pipelines(pipelines: &Path, library: &Path, ours: Option<&str>) -> bool
         })
     }
     let mut cards = std::fs::read_dir(library.join("adapters")).into_iter().flatten().flatten();
-    let made = made_in(library, ours) || cards.any(|card| made_in(&card.path(), ours));
-    pipelines.join("known-pipelines.bin").is_file() && !made
+    !made_in(library, ours) && !cards.any(|card| made_in(&card.path(), ours))
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -3267,6 +3269,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
         // No book: nothing to make.
+        assert!(!needs_pipelines(&dir, &dir, None));
+        std::fs::write(dir.join("known-pipelines.bin"), []).unwrap();
         assert!(!needs_pipelines(&dir, &dir, None));
         std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
         assert!(needs_pipelines(&dir, &dir, None));
