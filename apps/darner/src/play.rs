@@ -2387,7 +2387,8 @@ fn preload_needed_in(ready: &Ready, pipelines: Option<PathBuf>) -> Option<PathBu
 
 /// The title's pipeline book is there (what a preload makes from) but no host
 /// pipelines were made from it. Without a book a preload has nothing to make,
-/// and the game records one as it plays. With `ours` (this build's translator id), host
+/// and the game records one as it plays. An empty book counts as none: a first append
+/// that was rolled back, or a start that trimmed a torn first record, leaves zero bytes. With `ours` (this build's translator id), host
 /// pipelines count only beside a `host-pipelines.translator` that names it: the game starts
 /// an empty library in place of another build's (#192), which `clear_stale_shaders` leaves in
 /// a cache folder the caller named. Only the library follows the shared-library override.
