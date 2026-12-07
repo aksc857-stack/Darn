@@ -541,10 +541,6 @@ try:
                 }}
         if len(preroll) == 2:
             report["initial_medians"] = preroll
-    matches = []
-    settled = []
-    accepted_baseline = set()
-    settled_baseline = set()
     last_candidate_motion = max((frame for frame, camera in candidate[3].items() if camera[4] >= 0.02), default=start_a)
     last_baseline_motion = max((frame for frame, camera in baseline[3].items() if camera[4] >= 0.02), default=start_b)
     flower_roi = (3282, 940, 80, 170)
@@ -576,43 +572,63 @@ try:
                 "median_red_fraction": float(np.median(red_fraction)) if red_fraction else None,
                 "median_p90_local_luma_change_stops": float(np.median(changes)) if len(changes) >= 8 else None,
             }
+    eligible = {}
+    reference_features = {}
     for index, camera in candidate[3].items():
         yaw, step = camera[3:]
         if not WINDOW_YAW[0] <= yaw <= WINDOW_YAW[1]:
             continue
-        ranked = []
+        pose_pairs = []
         for ref, reference in baseline[3].items():
             their_step = reference[4]
             angle, distance = pose_delta(camera, reference)
             moving = step >= 0.04 and their_step >= 0.04
-            quiet = index > last_candidate_motion and ref > last_baseline_motion and ref not in settled_baseline
+            quiet = index > last_candidate_motion and ref > last_baseline_motion
             if (angle <= POSE_TOLERANCE[0] and distance <= POSE_TOLERANCE[1]
                     and abs(step - their_step) <= ANGULAR_STEP_TOLERANCE and (moving or quiet)):
-                ranked.append((angle + 3 * distance + 0.2 * abs(step - their_step), ref, angle, distance, moving))
-        if not ranked:
-            continue
-        _, ref, angle, distance, moving = min(ranked)
-        if moving and ref in accepted_baseline:
+                pose_pairs.append((angle + 3 * distance + 0.2 * abs(step - their_step), ref, angle, distance, moving))
+        if not pose_pairs:
             continue
         pole, mullion = window_feature_centers(yaw)
         observed = features(candidate, index, pole, mullion)
-        reference = features(baseline, ref, pole, mullion)
-        if observed is None or reference is None or abs(observed["mullion_center"] - reference["mullion_center"]) > 3:
+        if observed is None:
             continue
-        row = {"candidate_frame": index, "baseline_frame": ref, "yaw": yaw, "pose_degrees": angle,
-               "position_difference": distance, "candidate_step_degrees": step,
-               "baseline_step_degrees": baseline[3][ref][4], "candidate": observed, "baseline": reference}
-        row["baseline_deltas"] = {
-            field: observed[field] - reference[field] for field in (
-                "pole_input_width", "pole_width", "pole_broadening", "pole_input_center", "pole_center", "pole_center_shift"
-            )
-        }
-        if moving:
-            matches.append(row)
-            accepted_baseline.add(ref)
-        else:
-            settled.append(row)
-            settled_baseline.add(ref)
+        for error, ref, angle, distance, moving in pose_pairs:
+            key = (ref, pole, mullion)
+            if key not in reference_features:
+                reference_features[key] = features(baseline, ref, pole, mullion)
+            reference = reference_features[key]
+            if reference is None or abs(observed["mullion_center"] - reference["mullion_center"]) > 3:
+                continue
+            row = {"candidate_frame": index, "baseline_frame": ref, "yaw": yaw, "pose_degrees": angle,
+                   "position_difference": distance, "candidate_step_degrees": step,
+                   "baseline_step_degrees": baseline[3][ref][4], "candidate": observed, "baseline": reference}
+            row["baseline_deltas"] = {
+                field: observed[field] - reference[field] for field in (
+                    "pole_input_width", "pole_width", "pole_broadening", "pole_input_center", "pole_center", "pole_center_shift"
+                )
+            }
+            eligible[index, ref] = (error, moving, row)
+
+    # Each prefix keeps the most pairs, then the least total pose error.
+    empty = (0, 0.0, ())
+    previous = [empty] * (len(baseline[3]) + 1)
+    for index in candidate[3]:
+        current = [empty]
+        for j, ref in enumerate(baseline[3]):
+            best = max(current[-1], previous[j + 1], key=lambda choice: choice[:2])
+            pair = eligible.get((index, ref))
+            if pair is not None:
+                error, moving, row = pair
+                count, negative_error, pairs = previous[j]
+                matched = (count + 1, negative_error - error, (*pairs, (moving, row)))
+                if matched[:2] > best[:2]:
+                    best = matched
+            current.append(best)
+        previous = current
+    _, _, pairs = previous[-1]
+    matches = [row for moving, row in pairs if moving]
+    settled = [row for moving, row in pairs if not moving]
     report["turn_pairs"] = matches
     report["settled_pairs"] = settled
     if len(matches) < 6 or not settled:
