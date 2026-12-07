@@ -279,7 +279,12 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
         for (first, n) in runs(bits) {
             let (off, bytes) = (first * SUB, n * SUB);
             // Every view, or the page stays in memory through the others.
-            let all = title.iter().copied().chain(window).all(|v| reset(v + off, bytes));
+            // A failed reset must not stop the later views from being reset,
+            // so accumulate with `&=` instead of short-circuiting with `.all()`.
+            let mut all = true;
+            for v in title.iter().copied().chain(window) {
+                all &= reset(v + off, bytes);
+            }
             if all {
                 done |= (((1u32 << n) - 1) << first) as u16;
                 views.extend(title.iter().map(|&v| (v + off, bytes)));
