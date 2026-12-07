@@ -34,10 +34,11 @@ MOTION_GROUPS = ("fallback", "visible_secondary", "static_triangle")
 GLASS_NORMAL = np.array([-0.990, 0.140, 0.007], dtype=np.float32)
 LIGHTING = {
     "Lit foliage": (65, 0, 53, 55),
-    "Shaded facade": (775, 304, 104, 197),
+    "Shaded facade": (775, 304, 58, 84),
     "Shaded trim": (613, 303, 47, 105),
     "Shaded pavement": (60, 950, 245, 80),
 }
+FACADE_CONTEXT = (775, 304, 104, 197)
 
 
 def guides(run, frames):
@@ -476,7 +477,7 @@ if args.probe_gi:
         if angle > POSE_TOLERANCE[0] or distance > POSE_TOLERANCE[1] or not 0.60 <= candidate_light / baseline_light <= 1.67:
             raise ValueError("The settled photographs differ in pose or lit-reference exposure")
         report.update(baseline_frame=baseline_frame, candidate_frame=candidate_frame,
-                      pose_degrees=angle, position_difference=distance, roi=LIGHTING,
+                      pose_degrees=angle, position_difference=distance, roi=LIGHTING, facade_context_roi=FACADE_CONTEXT,
                       baseline_lit_p90=baseline_light, candidate_lit_p90=candidate_light)
         shade = {}
         for name, values in baseline_shade.items():
@@ -499,9 +500,13 @@ if args.probe_gi:
             draw = ImageDraw.Draw(image)
             for row, (source, label) in enumerate(((candidate_image, args.candidate_label),
                                                    (baseline_image, args.baseline_label))):
-                for col, (name, (x, y, w, h)) in enumerate(LIGHTING.items()):
+                for col, (name, (x, y, w, h)) in enumerate((LIGHTING | {"Shaded facade": FACADE_CONTEXT}).items()):
                     draw.text((col * column + 5, row * height + 4), f"{label} | {name}", fill="white")
                     image.paste(source.crop((x, y, x + w, y + h)), (col * column, row * height + 25))
+                    if name == "Shaded facade":
+                        sx, sy, sw, sh = LIGHTING[name]
+                        left, top = col * column + sx - x, row * height + 25 + sy - y
+                        draw.rectangle((left, top, left + sw - 1, top + sh - 1), outline="#ffc81e")
             image.save(args.output.with_suffix(".png"))
     except (KeyError, OSError, ValueError) as error:
         report.update(result="inconclusive", reason=str(error))

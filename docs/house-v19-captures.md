@@ -140,7 +140,7 @@
    python .\scripts\check-house-window.py --baseline $sr --candidate $rr --baseline-label 'Stock SR' --candidate-label 'Full-grid RR' --independent-replay --output "$out\sr-rr-replay"
    ```
 
-4. Compare the shaded facade, trim and pavement in the settled photographs. The checker divides their linear luminance by the lit foliage reference for each run.
+4. Compare the shaded facade, trim and pavement in the settled photographs. The checker divides their linear luminance by the lit foliage reference for each run. The outline marks the wall patch above the character's arm.
 
    ```powershell
    python .\scripts\check-house-window.py --baseline $sr --candidate $rr --probe-gi --output "$out\probe-lighting"
