@@ -148,9 +148,9 @@ try {
         It 'gives a verdict with three long runs a side, and ignores untagged and short runs' {
             New-Runs @((Row 'cores=layer' 30), (Row 'cores=layer' 29.8), (Row 'cores=layer' 30.2), (Row 'cores=pcores' 33), (Row 'cores=pcores' 32.8), (Row 'cores=pcores' 33.1), (Row 'cores=pcores' 5 20), (Row '' 10))
             $out = Invoke-Launcher @('-Compare')
-            $out | Should Match 'cores=pcores vs cores=layer: \+10\.0 % median fps'
+            $out | Should Match 'cores=pcores vs cores=layer: \+10[.,]0 % median fps'
             $out | Should Not Match 'not enough runs'
-            $out | Should Match 'took up to 21\.0 GB of commit'
+            $out | Should Match 'took up to 21[.,]0 GB of commit'
         }
         It 'calls a difference under 3 % noise' {
             New-Runs @((Row 'room=80' 30), (Row 'room=80' 30), (Row 'room=80' 30), (Row 'room=84' 30.5), (Row 'room=84' 30.5), (Row 'room=84' 30.5))
@@ -164,6 +164,18 @@ try {
             $out = Invoke-Launcher @('-Compare')
             $out | Should Match 'cores=pcores vs cores=layer: \+10[.,]0 % median fps'
             $out | Should Match 'took up to 21[.,]0 GB of commit'
+        }
+        It 'uses the unrounded group median for the noise threshold' {
+            New-Runs @((Row 'cores=layer' 10), (Row 'cores=layer' 10), (Row 'cores=layer' 10.1), (Row 'cores=layer' 10.1),
+                       (Row 'cores=pcores' 10.4), (Row 'cores=pcores' 10.4), (Row 'cores=pcores' 10.4), (Row 'cores=pcores' 10.4))
+            $out = Invoke-Launcher @('-Compare')
+            $out | Should Match '\+3[.,]5 % median fps'
+            $out | Should Not Match 'no clear winner'
+        }
+        It 'does not report a relative gain against a zero median' {
+            New-Runs @((Row 'cores=layer' 0), (Row 'cores=layer' 0), (Row 'cores=layer' 0),
+                       (Row 'cores=pcores' 12), (Row 'cores=pcores' 12), (Row 'cores=pcores' 12))
+            (Invoke-Launcher @('-Compare')) | Should Match 'baseline is 0 fps; percentage unavailable'
         }
         It 'asks for more runs below three a side' {
             New-Runs @((Row 'cores=layer' 30), (Row 'cores=pcores' 33))
