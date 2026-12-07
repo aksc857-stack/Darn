@@ -196,6 +196,40 @@ mod tests {
     }
 
     #[test]
+    fn extra_f1_rows_persist_choices_and_restore_startup_defaults() {
+        let extra = [
+            ("DARNER_PROMPTS", "controls", &["auto", "xbox", "playstation"][..]),
+            ("DARNER_DS_TRIGGERS", "controls", &["", "1", "0"]),
+            ("DARNER_MOUSE_INVERT_Y", "controls", &["0", "1"]),
+            ("DARNER_WHEEL_SCROLL_INVERT", "controls", &["0", "1"]),
+            ("DARNER_STREAM_BUDGET_MB", "memory", &["", "2000", "3000", "4000", "5000", "6000"]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_in(dir.path());
+        std::fs::write(&file, "DARNER_STREAM_BUDGET_MB=3584\nDARNER_DS_TRIGGERS=2\n").unwrap();
+        let all = rows();
+        let changes = extra.map(|(key, _, values)| (key, values[values.len() - 1]));
+        write(&file, &[("DARNER_MOUSE_INVERT_Y", "1")]).unwrap();
+        let custom = read(&file).unwrap();
+        assert_eq!(saved(&custom, "DARNER_STREAM_BUDGET_MB"), Some("3584"));
+        assert_eq!(saved(&custom, "DARNER_DS_TRIGGERS"), Some("2"));
+
+        write(&file, &changes).unwrap();
+        let explicit = read(&file).unwrap();
+        write(&file, &extra.map(|(key, _, values)| (key, values[0]))).unwrap();
+        let reset = read(&file).unwrap();
+        for (key, page, values) in extra {
+            let row = all.iter().find(|r| r.key == key).unwrap();
+            assert_eq!(row.page, page, "{key}");
+            assert!(row.saved && !row.live && !row.in_presets, "{key}");
+            assert!(row.values.iter().map(|(value, _)| *value).eq(values.iter().copied()), "{key}");
+            assert_eq!(row.current(&[]), values[0], "{key}");
+            assert_eq!(row.current(&explicit), values[values.len() - 1], "{key}");
+            assert_eq!(saved(&reset, key), Some(values[0]), "{key}");
+        }
+    }
+
+    #[test]
     fn current_value_is_the_last_saved_else_the_first_listed() {
         let all = rows();
         let fps = all.iter().find(|r| r.key == "DARNER_MENU_FPS").unwrap();

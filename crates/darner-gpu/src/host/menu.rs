@@ -281,6 +281,13 @@ const RT: &str = "DARNER_MENU_RT";
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
+/// A restart inherits these variables. Reset saves their first choice over the inherited value.
+const RESTART_DEFAULT_ROWS: &[&str] = &[
+    PRELOAD_JOBS,
+    "DARNER_PROMPTS",
+    "DARNER_MOUSE_INVERT_Y",
+    "DARNER_WHEEL_SCROLL_INVERT",
+];
 
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
@@ -290,12 +297,13 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
-        | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
+        | "DARNER_STREAM_BUDGET_MB" | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
-        | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
+        | "DARNER_MOUSE_INVERT_Y" | "DARNER_WHEEL_SCROLL_INVERT" | "DARNER_PROMPTS"
+        | "DARNER_DS_TRIGGERS" | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
         HOME_ROW | CACHE_ROW | PRELOAD_JOBS => "tools",
         _ => "advanced",
     }
@@ -639,10 +647,14 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: false },
     Item { var: "DARNER_HDR", label: "menu.setting.hdr", values: UNSET_ON, live: false },
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
+    Item { var: "DARNER_PROMPTS", label: "menu.setting.prompts", values: &[("auto", "menu.value.auto"), ("xbox", "menu.option.prompts.xbox"), ("playstation", "menu.option.prompts.playstation")], live: false },
+    Item { var: "DARNER_DS_TRIGGERS", label: "menu.setting.dualsense_effects", values: &[("", "menu.value.auto"), ("1", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
     Item { var: "DARNER_MNK", label: "menu.setting.mouse_keyboard", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "menu.setting.key_bindings", values: &[("", "menu.option.key_bindings.default")], live: false },
+    Item { var: "DARNER_MOUSE_INVERT_Y", label: "menu.setting.mouse_invert_y", values: &[("0", "menu.value.off"), ("1", "menu.value.on")], live: false },
+    Item { var: "DARNER_WHEEL_SCROLL_INVERT", label: "menu.setting.wheel_scroll_invert", values: &[("0", "menu.value.off"), ("1", "menu.value.on")], live: false },
     Item { var: "DARNER_VEHICLE_AUTO_CENTER", label: "menu.setting.vehicle_auto_center", values: UNSET_ON, live: true },
     Item { var: "DARNER_KEY_STICK_MENU", label: "menu.setting.map_key_speed", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "menu.option.map_key_speed.default"), ("0.75", "0.75"), ("1", "menu.option.map_key_speed.1")], live: true },
     Item { var: "DARNER_IME_ENGLISH", label: "menu.setting.english_keyboard", values: UNSET_ON, live: false },
@@ -676,6 +688,10 @@ const ITEMS: &[Item] = &[
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
     Item { var: "DARNER_INPLACE_VIEW", label: "menu.setting.card_reads_game_memory", values: &[("", "menu.option.card_reads_game_memory.default"), ("1", "menu.option.card_reads_game_memory.1"), ("2", "menu.option.card_reads_game_memory.2")], live: false },
     Item { var: "DARNER_VRAM_BUDGET_MB", label: "menu.setting.vram_limit", values: &[("", "menu.value.auto"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
+    Item { var: "DARNER_STREAM_BUDGET_MB", label: "menu.setting.stream_budget", values: &[
+        ("", "menu.option.stream_budget.default"), ("2000", "2000 MB"), ("3000", "3000 MB"),
+        ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB"),
+    ], live: false },
     Item { var: "DARNER_SOFT_VIEWS", label: "menu.setting.soft_views", values: &[("copies", "menu.value.on"), ("", "menu.value.off")], live: false },
     Item { var: "DARNER_TEXTURE_NO_WAIT", label: "menu.setting.texture_no_wait", values: ON_UNSET, live: false },
     // Large textures without their top level(s) on the card (crate::resource::quality).
@@ -817,6 +833,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.vram_limit.help.2",
             "menu.setting.vram_limit.help.3",
         ],
+        "DARNER_STREAM_BUDGET_MB" => [
+            "menu.setting.stream_budget.help.1",
+            "menu.setting.stream_budget.help.2",
+            "menu.setting.stream_budget.help.3",
+        ],
         PRESET => [
             "menu.setting.presets.help.1",
             "menu.setting.presets.help.2",
@@ -897,6 +918,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.controls.help.2",
             "menu.setting.controls.help.3",
         ],
+        "DARNER_PROMPTS" => [
+            "menu.setting.prompts.help.1",
+            "menu.setting.prompts.help.2",
+            "menu.setting.prompts.help.3",
+        ],
+        "DARNER_DS_TRIGGERS" => [
+            "menu.setting.dualsense_effects.help.1",
+            "menu.setting.dualsense_effects.help.2",
+            "menu.setting.dualsense_effects.help.3",
+        ],
         "DARNER_MOUSE_CAPTURE" => [
             "menu.setting.mouse_capture.help.1",
             "menu.setting.mouse_capture.help.2",
@@ -911,6 +942,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.key_bindings.help.1",
             "menu.setting.key_bindings.help.2",
             "menu.setting.key_bindings.help.3",
+        ],
+        "DARNER_MOUSE_INVERT_Y" => [
+            "menu.setting.mouse_invert_y.help.1",
+            "",
+            "",
+        ],
+        "DARNER_WHEEL_SCROLL_INVERT" => [
+            "menu.setting.wheel_scroll_invert.help.1",
+            "",
+            "",
         ],
         "DARNER_VEHICLE_AUTO_CENTER" => [
             "menu.setting.vehicle_auto_center.help.1",
@@ -1598,7 +1639,9 @@ fn format_fps_line(tenths: u32, per: u32) -> String {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if matches!(item.var, "DARNER_SHADOW_LIFT" | SHARPEN | PRELOAD_JOBS) && value.is_empty() {
+    if value.is_empty()
+        && (matches!(item.var, "DARNER_SHADOW_LIFT" | SHARPEN) || RESTART_DEFAULT_ROWS.contains(&item.var))
+    {
         return Some(0);
     }
     // Unset is OFF, the middle step.
@@ -3711,9 +3754,8 @@ impl Menu {
             self.note = "menu.notice.reset_failed".to_owned();
             return;
         }
-        // A restart inherits this run's worker count, so reset must save Auto over it.
-        if let Some(i) = ITEMS.iter().position(|item| item.var == PRELOAD_JOBS) {
-            self.values[i] = "0".to_owned();
+        for (i, item) in ITEMS.iter().enumerate().filter(|(_, item)| RESTART_DEFAULT_ROWS.contains(&item.var)) {
+            self.values[i] = item.values()[0].0.to_owned();
             self.started[i].clear();
         }
         self.note = "menu.notice.reset".to_owned();
@@ -4962,6 +5004,22 @@ mod tests {
         assert_eq!(setting_value(item, "1").0, "menu.value.on");
     }
 
+    #[test]
+    fn unset_input_rows_show_and_select_the_explicit_default() {
+        let mut menu = settings_test_menu();
+        for (var, value, label) in [
+            ("DARNER_PROMPTS", "auto", "menu.value.auto"),
+            ("DARNER_MOUSE_INVERT_Y", "0", "menu.value.off"),
+            ("DARNER_WHEEL_SCROLL_INVERT", "0", "menu.value.off"),
+        ] {
+            let i = ITEMS.iter().position(|item| item.var == var).unwrap();
+            assert_eq!(setting_value(&ITEMS[i], "").0, label, "{var}");
+            menu.change(i, 1);
+            menu.change(i, -1);
+            assert_eq!(menu.value(var), value, "{var}");
+        }
+    }
+
     /// The read-only line: never run, all still auto, or how many the player changed.
     #[test]
     fn auto_status_says_whose_the_settings_are() {
@@ -5095,14 +5153,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("darner-settings.txt");
         let mut menu = settings_test_menu();
-        let workers = ITEMS.iter().position(|item| item.var == PRELOAD_JOBS).unwrap();
-        menu.values[workers] = "6".to_owned();
-        menu.started[workers] = "6".to_owned();
+        let inherited = [
+            (PRELOAD_JOBS, "6", "0"),
+            ("DARNER_PROMPTS", "xbox", "auto"),
+            ("DARNER_MOUSE_INVERT_Y", "1", "0"),
+            ("DARNER_WHEEL_SCROLL_INVERT", "1", "0"),
+        ];
+        for (var, value, _) in inherited {
+            let i = ITEMS.iter().position(|item| item.var == var).unwrap();
+            menu.values[i] = value.to_owned();
+            menu.started[i] = value.to_owned();
+        }
 
         menu.reset_at(&file);
         assert_eq!(menu_text(&menu.note), "RESET. PLAY DEFAULTS AT THE NEXT START");
         assert!(menu.save_to(&file));
-        assert!(std::fs::read_to_string(&file).unwrap().lines().any(|line| line == "DARNER_PRELOAD_JOBS=0"));
+        let saved = crate::settings::read(&file).unwrap();
+        for (var, _, value) in inherited {
+            assert_eq!(crate::settings::saved(&saved, var), Some(value), "{var}");
+        }
 
         std::fs::write(&file, b"DARNER_TEST=1\r\n").unwrap();
         menu.reset_at(&file);

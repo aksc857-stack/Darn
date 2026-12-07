@@ -1200,6 +1200,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_PROMPTS",
         "DARNER_GENERIC_PADS",
         "DARNER_DUALSENSE",
+        "DARNER_DS_TRIGGERS",
         "DARNER_DLSS_PRESET",
         "DARNER_MOVIE_GATE",
         "DARNER_SKIP_BINK",
@@ -1208,6 +1209,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_FORCE_MFG_RTX40",
         "DARNER_TEXTURE_QUALITY",
         "DARNER_VRAM_BUDGET_MB",
+        "DARNER_STREAM_BUDGET_MB",
         "DARNER_AMBIENT",
         "DARNER_AMBIENT_SPECULAR",
         "DARNER_AMBIENT_AIR",
@@ -3180,11 +3182,13 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n";
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n\
+                   DARNER_DS_TRIGGERS=0\r\nDARNER_STREAM_BUDGET_MB=3584\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n\
+             DARNER_DS_TRIGGERS=0\r\nDARNER_STREAM_BUDGET_MB=3584\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
         assert!(migrated(&new).is_none());
