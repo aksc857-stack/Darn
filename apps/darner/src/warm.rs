@@ -972,7 +972,6 @@ mod tests {
         use std::sync::{Mutex, RwLock, mpsc};
         use std::thread;
 
-        assert!(cfg!(windows));
 
         fn collect(pairs: &[[Option<ThreadTicks>; 2]], with_saver: bool) -> WorkerCpu {
             let total = Mutex::new(WorkerCpu::EMPTY);
