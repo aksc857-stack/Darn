@@ -827,14 +827,28 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     postfx::apply(&mut native);
-    let p = pixel_form(crate::spill::build(&native)?, native.stage);
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let built = crate::spill::build(&native)?;
+    let translate_built = |p: &ir::Program| -> Result<HostShader, ShaderError> {
+        // Structurisation first: tracing per-lane descriptors needs it (its
+        // failure is reported after the earlier stages').
+        let st = structure::structure(p);
+        let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = io::raise(p, &native)?;
+        let st = st?;
+        emit(&c, &native, p, &st, &io, &res)
+    };
+    if kill_quads()
+        && native.stage == HwStage::Ps
+        && let Some(rewritten) = ir::without_kill_outs(&built)
+    {
+        match translate_built(&rewritten) {
+            Ok(shader) => Ok(shader),
+            Err(e @ ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => Err(e),
+            Err(_) => translate_built(&built),
+        }
+    } else {
+        translate_built(&built)
+    }
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.

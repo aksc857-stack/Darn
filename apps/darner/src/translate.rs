@@ -851,8 +851,14 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
-        match darner_shader::spill::build(&p).map(|q| darner_shader::emit::pixel_form(q, p.stage)) {
-            Ok(program) => {
+        match darner_shader::spill::build(&p) {
+            Ok(built) => {
+                let try_kill_quads = p.stage == HwStage::Ps && emit::kill_quads();
+                let program = if try_kill_quads {
+                    emit::pixel_form(built.clone(), p.stage)
+                } else {
+                    built.clone()
+                };
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its
@@ -912,8 +918,23 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
-                        Ok(shader) => {
+                    let emitted = match emit::emit(container, &p, &program, &s, &i, &r) {
+                        Ok(shader) => Ok((program, shader)),
+                        Err(_) if try_kill_quads => {
+                            let st = structure::structure(&built);
+                            let r2 = resource::track(&built, &p.layout, p.stage, st.as_ref().ok());
+                            let i2 = io::raise(&built, &p);
+                            match (r2, i2, st) {
+                                (Ok(r2), Ok(i2), Ok(s2)) => {
+                                    emit::emit(container, &p, &built, &s2, &i2, &r2).map(|sh| (built, sh))
+                                }
+                                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match emitted {
+                        Ok((program, shader)) => {
                             census_line(&label(), &p, &program, &shader);
                             // `DARNER_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
                             if let Some(dir) = std::env::var_os("DARNER_EMIT_OUT") {
