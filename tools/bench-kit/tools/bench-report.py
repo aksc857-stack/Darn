@@ -154,18 +154,26 @@ def read_csv(path, notes):
             wanted[h] = idx[h]
         rows = []
         bad = 0
+        incomplete = 0
         for cells in rd:
             if not cells or all(not c.strip() for c in cells):
                 continue
+            # A write can stop after frame_ms (or inside its digits).
+            # Empty optional fields still have a cell in a complete row.
+            if len(cells) < len(header):
+                incomplete += 1
+                continue
             r = {}
             for h, i in wanted.items():
-                r[h] = num(cells[i]) if i < len(cells) else None
+                r[h] = num(cells[i])
             if r.get("frame_ms") is None:
                 bad += 1
                 continue
             rows.append(r)
+    if incomplete:
+        notes.append(f"{incomplete} incomplete CSV rows were dropped (fewer cells than the header)")
     if bad:
-        notes.append(f"{bad} rows without a frame_ms were dropped (partial last line?)")
+        notes.append(f"{bad} rows without a usable frame_ms were dropped")
     return header, rows
 
 
@@ -662,6 +670,22 @@ def selftest():
     assert 0 < res2["rows"] < 205
     # a file lacking a measure: drop tex_due and check the note
     assert os.path.exists(js) and json.load(open(js))["rows"] == 205
+    # Interrupted writes can stop after a parseable prefix of frame_ms.
+    partial = os.path.join(tmp, "partial.csv")
+    fixture = "present,elapsed_ms,frame_ms,prep_ms\n1,20,20,\n"
+    with open(partial, "w", encoding="utf-8", newline="") as fh:
+        fh.write(fixture + "2,120,1")
+    partial_res = run([partial], out=lambda s="": None)
+    assert partial_res["rows"] == 1, partial_res["rows"]
+    close(partial_res["whole"]["frame"]["fps_median"], 50.0)
+    close(partial_res["whole"]["frame"]["ft_p99"], 20.0)
+    assert any("incomplete CSV" in note for note in partial_res["notes"])
+    # A full row is valid even when the file has no final newline.
+    with open(partial, "w", encoding="utf-8", newline="") as fh:
+        fh.write(fixture + "2,40,20,2")
+    complete_res = run([partial], out=lambda s="": None)
+    assert complete_res["rows"] == 2, complete_res["rows"]
+    assert not any("incomplete CSV" in note for note in complete_res["notes"])
     print("selftest OK")
 
 
