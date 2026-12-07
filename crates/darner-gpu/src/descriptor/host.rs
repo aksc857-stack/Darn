@@ -3707,7 +3707,11 @@ impl HostHeap {
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-            nulls: if sampler || extra == 0 { None } else { make_null_clear_heap(host, step) },
+            nulls: if sampler || extra == 0 || !clear_freed_dynamic() {
+                None
+            } else {
+                make_null_clear_heap(host, step)
+            },
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -5987,6 +5991,8 @@ impl HostHeap {
         }
         let mut retired = Vec::new();
         if kept_apart() {
+            // Mirrors `push_taken_runs`, keeping the common single-run release
+            // off the heap without a `Vec` allocation.
             let mut first_run: Option<(u32, u32)> = None;
             let mut more_runs: Vec<(u32, u32)> = Vec::new();
             {
@@ -6019,6 +6025,8 @@ impl HostHeap {
             slots.release_batch(std::iter::once(run).chain(more_runs));
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         } else {
+            // With `DARNER_KEPT_APART=0`, retirement (and optional nulling)
+            // runs while `self.next` is held, matching its existing behaviour.
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let mut taken = Vec::new();
             self.push_taken_runs(&slots, at, n, &mut taken);
@@ -6166,6 +6174,8 @@ impl HostHeap {
             slots.release_batch(taken);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         } else {
+            // With `DARNER_KEPT_APART=0`, retirement (and optional nulling)
+            // runs while `self.next` is held, matching its existing behaviour.
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
                 let ranges: Vec<(u32, u32)> = ranges.collect();
@@ -7868,12 +7878,34 @@ fn kept_apart() -> bool {
     crate::toggled!("DARNER_KEPT_APART")
 }
 
+#[cfg(test)]
+thread_local! {
+    static CLEAR_FREED_DYNAMIC_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_clear_freed_dynamic<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLEAR_FREED_DYNAMIC_TEST.set(self.0);
+        }
+    }
+    let _restore = Restore(CLEAR_FREED_DYNAMIC_TEST.replace(Some(on)));
+    f()
+}
+
 /// Whether dynamic view-heap slots whose kept resources are retired also have
 /// their shader-visible descriptors, raw twins and `SLOT_STRIDES` entries
-/// reset to null (`DARNER_CLEAR_FREED_DYNAMIC=0`: leave stale descriptors in
-/// place until the slot is overwritten, as before).
+/// reset to null (`DARNER_CLEAR_FREED_DYNAMIC=1`: opt-in; off by default so
+/// `relay_land` does no extra descriptor copies until measured across cards).
 fn clear_freed_dynamic() -> bool {
-    crate::toggled!("DARNER_CLEAR_FREED_DYNAMIC")
+    #[cfg(test)]
+    if let Some(on) = CLEAR_FREED_DYNAMIC_TEST.get() {
+        return on;
+    }
+    crate::asked_for!("DARNER_CLEAR_FREED_DYNAMIC")
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -12895,6 +12927,14 @@ void main() {
     #[test]
     fn releasing_dynamic_slots_with_retirement_nulls_descriptors_twins_and_strides() {
         use std::sync::atomic::Ordering::Relaxed;
+        // Default off (`DARNER_CLEAR_FREED_DYNAMIC` unset) skips allocating the
+        // clear heap so `relay_land` pays no extra copies unless opted in.
+        with_clear_freed_dynamic(false, || {
+            if let Some(default_heap) = HostHeap::new(false, 4) {
+                assert!(default_heap.nulls.is_none());
+            }
+        });
+        with_clear_freed_dynamic(true, || {
         let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
             eprintln!("no host descriptor heap; skipped");
             return;
@@ -12931,6 +12971,7 @@ void main() {
         assert_eq!(stride_at(s_stay), 1);
         let live_raw_bytes = read_desc(s_raw);
         let live_cbv_bytes = read_desc(s_cbv);
+        let live_keep_bytes = read_desc(s_keep);
         if let (Some(null_b), Some(raw_b), Some(cbv_b)) =
             (&null_view_bytes, &live_raw_bytes, &live_cbv_bytes)
         {
@@ -12948,8 +12989,8 @@ void main() {
         heap.release(heap.id(), s_keep, 1, false);
         assert!(heap.kept_in(s_keep).is_some());
         assert_eq!(stride_at(s_keep), 1);
-        if let Some(raw_b) = &live_raw_bytes {
-            assert_eq!(read_desc(s_keep).as_ref(), Some(raw_b));
+        if let Some(keep_b) = &live_keep_bytes {
+            assert_eq!(read_desc(s_keep).as_ref(), Some(keep_b));
         }
 
         // Batch retirement clears taken slots (`s_raw`), leaves already-free slots (`s_keep`)
@@ -12977,11 +13018,13 @@ void main() {
                 assert_eq!(read_desc(heap.raw + s_cbv).as_ref(), Some(null_t));
             }
         }
+        });
     }
 
     #[test]
     fn releasing_a_dynamic_run_past_the_null_clear_block_clears_every_chunk() {
         use std::sync::atomic::Ordering::Relaxed;
+        with_clear_freed_dynamic(true, || {
         let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
             eprintln!("no host descriptor heap; skipped");
             return;
@@ -13027,6 +13070,7 @@ void main() {
                 }
             }
         }
+        });
     }
 
     #[test]
