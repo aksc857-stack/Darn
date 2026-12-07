@@ -249,7 +249,11 @@ if ($Goal -and -not $From -and -not $Compare) {
     $against = New-Object System.Collections.Generic.List[string]
     if ($PSBoundParameters.ContainsKey('Dlss') -and $Dlss -ne 'off') { $against.Add("-Dlss $Dlss (the goal is off)") }
     if ($PSBoundParameters.ContainsKey('RayTracing') -and $RayTracing -ne 'on') { $against.Add("-RayTracing $RayTracing (the goal is on)") }
-    foreach ($k in $Switches.Keys | Where-Object { $goalSwitches -contains $_ }) { $against.Add("-Switches $k=$($Switches[$k])") }
+    foreach ($k in $Switches.Keys) {
+        # play also accepts the pre-rename spelling in --set.
+        $setting = $k.Trim() -creplace '^VICTORY_', 'DARNER_'
+        if ($goalSwitches -contains $setting) { $against.Add("-Switches $k=$($Switches[$k])") }
+    }
     if ($against.Count) { throw ('-Goal sets the Series X profile, native 1440p, DLSS off and ray tracing on; these would change it: ' + ($against -join '; ')) }
     $Dlss = 'off'
     $RayTracing = 'on'
