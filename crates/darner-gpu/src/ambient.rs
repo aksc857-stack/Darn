@@ -321,11 +321,18 @@ fn specular() -> Option<Specular> {
 ///   directly lit walls and lamps, so their direct bounce is dropped too.
 /// - `subtract` (default reflectance `0.65`) or `subtract:<0..1>`: the raise
 ///   notes the indirect light it actually added (`max(now - was, 0)`), and the
-///   keep subtracts `reflectance * added` from the raw radiance sample before
-///   the bright-sample clamp. Direct lamp/sun bounce and emissives stay intact
-///   indoors while pale-wall self-feedback is damped; outdoors where the title's
-///   sky light already meets or exceeds the estimate (`added == 0`), nothing is
-///   subtracted.
+///   keep subtracts `reflectance * added` from the raw radiance sample (clamped
+///   at `0`) before the bright-sample clamp. Because the shader subtracts a
+///   fixed `reflectance` regardless of surface albedo, cancellation is exact at
+///   `a == reflectance` (`0.65`): darker surfaces (`a < reflectance`) also lose
+///   `(reflectance - a) * added` of their own direct light and emission and
+///   settle under one bounce (for a directly lit surface,
+///   `level * a * d / (1 + level * (reflectance - a))`: about 0.78x at `a = 0.3`
+///   and 0.69x at `a = 0.1` for `level = 0.8`), while paler surfaces
+///   (`a > reflectance`) keep partial feedback above one bounce. Unlike `1`,
+///   directly lit interiors still contribute bounce when `was == 0`; outdoors
+///   where the title's sky light already meets or exceeds the estimate
+///   (`added == 0`), nothing is subtracted.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum OnceMode {
     Off,
@@ -362,6 +369,7 @@ fn once_word(mode: OnceMode) -> f32 {
     }
 }
 
+/// Active `DARNER_AMBIENT_ONCE` feedback-removal mode (see [`OnceMode`]).
 fn once() -> OnceMode {
     static MODE: OnceLock<OnceMode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -487,8 +495,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         // Subtractive feedback removal (`DARNER_AMBIENT_ONCE=subtract`): take
-        // off the stand-in's own added indirect light reflected at `-once`
-        // before clamping bright samples, keeping direct lamp and sun bounce.
+        // off the stand-in's own added indirect light scaled by fixed `-once`
+        // before clamping bright samples (exact at albedo == -once; darker
+        // surfaces lose some direct light/emission, paler ones keep partial
+        // feedback).
         if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.0);
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
@@ -1749,8 +1759,10 @@ mod tests {
     /// Indoors with rays off (`was = [0, 0]`) and one directly lit wall
     /// (`direct = [1, 0]`): `OnceMode::Ratio` (`=1`) zeroes out the direct
     /// bounce (`was / now == 0`), `OnceMode::Off` amplifies pale walls
-    /// (`a = 0.8`) to 2.78x one bounce, and `OnceMode::Subtract(0.65)` keeps
-    /// the direct bounce while damping pale-wall feedback near one bounce.
+    /// (`a = 0.8`) to 2.78x one bounce, and `OnceMode::Subtract(0.65)` is exact
+    /// at `a = 0.65`, stays slightly over one bounce on pale walls (`a = 0.8`),
+    /// and settles measurably under one bounce on dark walls (`a = 0.2`) where
+    /// subtracting `0.65 * added` eats into the surface's own direct bounce.
     #[test]
     fn subtractive_once_keeps_direct_indoor_bounce_and_damps_pale_walls() {
         let one_bounce_pale = 0.8 * 0.8 * 0.5; // 0.32
@@ -1760,16 +1772,38 @@ mod tests {
         assert!(ratio < 1e-4, "multiplicative once collapses lit interiors: {ratio}");
         assert!(off > 2.5 * one_bounce_pale, "without feedback removal pale walls blow out: {off}");
         assert!(
-            (sub - one_bounce_pale).abs() < 0.06,
-            "subtractive once should stay near one bounce ({one_bounce_pale}), got {sub}"
+            sub > one_bounce_pale && (sub - one_bounce_pale).abs() < 0.06,
+            "pale walls (a > 0.65) should sit slightly above one bounce ({one_bounce_pale}), got {sub}"
         );
 
-        // Medium walls (a = 0.5): keeps nearly the full single-bounce level.
+        // Exact reflectance match (a = 0.65): cancels self-feedback to exact one bounce.
+        let one_bounce_exact = 0.8 * 0.65 * 0.5; // 0.26
+        let sub_exact = settle_split(0.8, 0.65, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        assert!(
+            (sub_exact - one_bounce_exact).abs() < 1e-4,
+            "a = 0.65 should match one bounce ({one_bounce_exact}), got {sub_exact}"
+        );
+
+        // Medium walls (a = 0.5): slightly under one bounce.
         let one_bounce_mid = 0.8 * 0.5 * 0.5; // 0.20
         let sub_mid = settle_split(0.8, 0.5, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
         assert!(
-            (sub_mid - one_bounce_mid).abs() < 0.02,
+            sub_mid < one_bounce_mid && (sub_mid - one_bounce_mid).abs() < 0.02,
             "medium walls should stay near one bounce ({one_bounce_mid}), got {sub_mid}"
+        );
+
+        // Dark walls (a = 0.2 < 0.65): over-subtraction removes (0.65 - 0.2) * added
+        // from the lit wall's radiance (and clamps the unlit wall to 0), settling at
+        // one_bounce / (1 + 0.5 * level * (0.65 - a)) = 0.08 / 1.18 ~= 0.0678 (< one bounce,
+        // but well above OnceMode::Ratio's zero collapse).
+        let one_bounce_dark = 0.8 * 0.2 * 0.5; // 0.08
+        let expected_dark = one_bounce_dark / (1.0 + 0.5 * 0.8 * (0.65 - 0.2));
+        let sub_dark = settle_split(0.8, 0.2, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        let ratio_dark = settle_split(0.8, 0.2, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Ratio)[1];
+        assert!(ratio_dark < 1e-4, "multiplicative once collapses dark interiors: {ratio_dark}");
+        assert!(
+            sub_dark < one_bounce_dark && (sub_dark - expected_dark).abs() < 1e-4,
+            "dark walls (a = 0.2) should settle at {expected_dark:.4} (under one bounce {one_bounce_dark}), got {sub_dark}"
         );
 
         // Outdoors where sky probes already exceed the estimate (`added == 0`): untouched.
