@@ -1040,17 +1040,6 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
 /// fits no hole then is parked. The parked pools' blocks are the PC's memory
 /// ([`parked_heap`]): `D3D12_HEAP_TYPE_CUSTOM`, `MEMORY_POOL_L0`, no CPU
 /// access, which a discrete card's shaders sample from like its own.
-/// Whether texture parking should run given the user's `DARNER_TEX_PARK`
-/// switch and whether the process is running under Wine/Proton.
-///
-/// Under Wine/Proton (`vkd3d-proton`), [`parked_properties`] (`CUSTOM` +
-/// `MEMORY_POOL_L0` + `CPU_PAGE_PROPERTY_NOT_AVAILABLE`) lands in device-local
-/// card VRAM rather than host RAM, so parking adds card memory pressure instead
-/// of relieving it.
-pub(crate) fn park_enabled_for(asked: bool, on_wine: bool) -> bool {
-    asked && !on_wine
-}
-
 pub(crate) fn park_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1070,6 +1059,17 @@ pub(crate) fn park_on() -> bool {
         }
         on
     })
+}
+
+/// Whether texture parking should run given the user's `DARNER_TEX_PARK`
+/// switch and whether the process is running under Wine/Proton.
+///
+/// Under Wine/Proton (`vkd3d-proton`), [`parked_properties`] (`CUSTOM` +
+/// `MEMORY_POOL_L0` + `CPU_PAGE_PROPERTY_NOT_AVAILABLE`) lands in device-local
+/// card VRAM rather than host RAM, so parking adds card memory pressure instead
+/// of relieving it.
+pub(crate) fn park_enabled_for(asked: bool, on_wine: bool) -> bool {
+    asked && !on_wine
 }
 
 // The card guard (`DARNER_CARD_GUARD`).

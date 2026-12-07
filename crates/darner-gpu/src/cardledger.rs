@@ -984,8 +984,11 @@ mod object {
         }
     }
 
+    /// Like [`kind_in_for`], using the cached Wine/Proton host check.
     pub(super) fn kind_in(heap: &D3D12_HEAP_PROPERTIES, kind: Kind) -> Kind {
-        kind_in_for(heap, kind, crate::resource::on_wine())
+        static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on_wine = *WINE.get_or_init(crate::resource::on_wine);
+        kind_in_for(heap, kind, on_wine)
     }
 
     /// Where memory of heap properties `heap` that is [`Kind::Shared`] was
