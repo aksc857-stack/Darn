@@ -710,7 +710,8 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
         27 | 29 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
         90 | 91 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
-        92 | 93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        92 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
         10 | 11 | 13 | 24 | 26 | 28 | 31 | 67 | 87 | 88 => Some(d.Format),
         _ => None,
     }
