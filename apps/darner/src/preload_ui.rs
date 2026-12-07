@@ -517,6 +517,7 @@ mod window {
     const DT_SINGLELINE: u32 = 0x20;
     const DT_NOPREFIX: u32 = 0x800;
     const DT_PATH_ELLIPSIS: u32 = 0x4000;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
     const VK_RETURN: usize = 0x0D;
 
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -652,7 +653,7 @@ mod window {
                 let width = i64::from(bar.right - bar.left) * p.done.min(p.total) as i64 / p.total as i64;
                 fill(dc, &RECT { right: bar.left + width as i32, ..bar }, GREEN);
             }
-            text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT);
+            text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT | DT_END_ELLIPSIS);
             text(dc, &activity, [MARGIN, 138, right, 158], 13, 400, SOFT, DT_LEFT);
             text(dc, super::tr("preload.description"), [MARGIN, 172, right, 192], 13, 400, DIM, DT_LEFT);
             text(dc, super::tr(hint), [MARGIN, 192, right, 212], 13, 400, DIM, DT_LEFT);
@@ -900,13 +901,13 @@ mod tests {
         let p = after(&[known, "10 of 73558, 5 s"]);
         assert_eq!(p.before, 6469);
         let (_, count, _) = lines(&p, Instant::now());
-        assert_eq!(count, "10 of 73,558 pipelines  (0 %)  continued: 6,469 made before");
+        assert_eq!(count, "10 of 73,558 pipelines  (0 %)  (6,469 prior)");
         // a fresh start, and another step, say nothing
         let fresh = "5 pipelines known, 5 to warm, named in 1.0 s (0 have no host pipeline here); 0 made before by what is in them (marks), 0 the same as another, 0 bad; 5 to make, 10 processes";
         let (_, count, _) = lines(&after(&[fresh, "1 of 5, 1 s"]), Instant::now());
         assert_eq!(count, "1 of 5 pipelines  (20 %)");
         let (_, count, _) = lines(&Progress { before: 9, ..after(&[known, "10 of 73558, 5 s", "into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads", "1 of 5595 in the library, 1 s"]) }, Instant::now());
-        assert!(!count.contains("made before"));
+        assert!(!count.contains("prior"));
     }
 
     #[test]
