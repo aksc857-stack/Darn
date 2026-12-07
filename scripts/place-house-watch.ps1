@@ -58,11 +58,8 @@ public static class WatchWindowPlacement {
 }
 $game = Get-Process -Id $GamePid
 if ($game.Name -ne 'darner') { throw 'The target PID does not belong to Darner.' }
-$before = [WatchWindowPlacement]::GetForegroundWindow()
-$foregroundPid = 0u
-[void][WatchWindowPlacement]::GetWindowThreadProcessId($before,[ref]$foregroundPid)
-$session = if ($foregroundPid) { (Get-Process -Id $foregroundPid).SessionId }
-if (!$before -or $session -ne $game.SessionId) { throw 'The Darner window and foreground window have different Windows sessions.' }
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+if ($session -ne $game.SessionId) { throw 'Darner and the capture harness must use the same Windows session.' }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 do {
     if ($game.WaitForExit(100)) { throw 'Darner exited before its watch window opened.' }
@@ -75,6 +72,7 @@ do {
 if (!$title) { throw 'Darner has no visible title window on the current Windows desktop.' }
 $work = [WatchWindowPlacement+MonitorInfo]::new()
 $work.Size = [Runtime.InteropServices.Marshal]::SizeOf([type][WatchWindowPlacement+MonitorInfo])
+$before = [WatchWindowPlacement]::GetForegroundWindow()
 $monitor = [WatchWindowPlacement]::MonitorFromWindow($before,2)
 if (![WatchWindowPlacement]::GetMonitorInfo($monitor,[ref]$work)) { throw 'Windows did not report the active display work area.' }
 $width = [Math]::Min(960,$work.Work.Right-$work.Work.Left-56)

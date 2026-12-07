@@ -20,9 +20,14 @@ param(
     [long]$CpuMask = 0xFFFFF,
     [ValidateRange(1,64)][int]$WarmJobs = 8,
     [ValidateRange(60,1800)][int]$GameplayTimeoutSeconds = 600,
+    [ValidateRange(12,300)][int]$BenchmarkSeconds,
+    [ValidateRange(0,120)][int]$BenchmarkSettleSeconds = 5,
     [switch]$Warm,
     [switch]$Sequence,
     [ValidateCount(4,4)][int[]]$SequenceCrop = @(1440,180,480,410),
+    [ValidateRange(1,89)][int[]]$ReflectionStageOffsets = @(),
+    [switch]$FullReflectionGrid,
+    [switch]$DisableScreenSpaceReflections,
     [switch]$Watch,
     [switch]$DebugViews,
     [switch]$DebugFocus,
@@ -32,6 +37,13 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Watch -and $DebugViews) { throw 'Watch mode uses scripted gamepad input only.' }
 if ($DebugFocus -and !$DebugViews) { throw 'Temporary focus requires the NVIDIA debug views.' }
+if ($BenchmarkSeconds -and ($Sequence -or $DebugViews -or $LegacyTape)) {
+    throw 'The benchmark uses camera feedback and a settled view without capture requests.'
+}
+if ($ReflectionStageOffsets.Count -and !$Sequence) { throw 'Reflection stage capture requires -Sequence.' }
+if ($ReflectionStageOffsets.Count -gt 3 -or @($ReflectionStageOffsets | Sort-Object -Unique).Count -ne $ReflectionStageOffsets.Count) {
+    throw 'Select up to three distinct reflection stage frames.'
+}
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 $workspacePath = (Resolve-Path -LiteralPath $Workspace).Path
 $game = Join-Path $workspacePath 'Game'
@@ -152,6 +164,7 @@ public static class DarnerCaptureKeys {
     }
     if ($Watch -or $DebugFocus) { $settings.DARNER_WINDOW_MAX = '1280x720' }
     if ($Sequence) { $settings.DARNER_CAPTURE_RR_SEQUENCE = '1' }
+    if ($ReflectionStageOffsets.Count) { $settings.DARNER_CAPTURE_REFLECTION_STAGES = '1' }
     foreach ($item in $Setting) {
         if ($item -notmatch '^(DARNER_[A-Z0-9_]+)=(.*)$') { throw "Invalid setting $item" }
         if ($Matches[1] -in 'DARNER_HOME','DARNER_DATA_DIR','DARNER_CACHE_DIR','DARNER_STREAMLINE_DIR','DARNER_CAPTURE','DARNER_INPUT_REPLAY',
@@ -160,6 +173,23 @@ public static class DarnerCaptureKeys {
             throw "Use the capture parameters for $($Matches[1])."
         }
         $settings[$Matches[1]] = $Matches[2]
+    }
+    if ($FullReflectionGrid) {
+        if ($settings.DARNER_RR -ne '1') { throw '-FullReflectionGrid requires Ray Reconstruction.' }
+        $settings.DARNER_RR_FULL_GRID = '1'
+    }
+    if ($DisableScreenSpaceReflections) {
+        if ($settings.DARNER_RR -ne '1') { throw '-DisableScreenSpaceReflections requires Ray Reconstruction.' }
+        $settings.DARNER_RR_OPAQUE_SSR = '0'
+    }
+    if ($settings.DARNER_RR_OPAQUE_SSR -eq '0' -and $settings.DARNER_TITLE_PATCH -match '(?i)(^|,)\s*(0x)?0*359288f\s*:') {
+        throw 'Remove the shared screen-space reflection patch before selecting the opaque option.'
+    }
+    if ($BenchmarkSeconds) {
+        foreach ($name in @($settings.Keys -like 'DARNER_CAPTURE*')) { $settings.Remove($name) }
+        $settings.DARNER_BENCH_CSV = Join-Path $run 'bench.csv'
+        $settings.DARNER_GPU_TIMING = '0'
+        $settings.DARNER_LOG += ',darner_gpu::cardmeter=info,darner_gpu::frame_times=info,darner_gpu::framelog=info'
     }
     $upscale = if ($settings.DARNER_RR -eq '1') { 'Ray Reconstruction: first upscaling recorded' } else { 'DLSS: upscaling recorded' }
     if ($DebugViews -and $settings.DARNER_RR -ne '1') { throw 'The NVIDIA Ray Reconstruction debug views require DARNER_RR=1.' }
@@ -219,7 +249,10 @@ public static class DarnerCaptureKeys {
         watch = $Watch.IsPresent
         debugFocus = $DebugFocus.IsPresent
         gameplayTimeoutSeconds = $GameplayTimeoutSeconds
+        benchmarkSeconds = if ($BenchmarkSeconds) { $BenchmarkSeconds }
+        benchmarkSettleSeconds = if ($BenchmarkSeconds) { $BenchmarkSettleSeconds }
         sequenceCrop = if ($Sequence) { $SequenceCrop }
+        reflectionStageOffsets = $ReflectionStageOffsets
         workingDirectory = $workingPath
         arguments = $arguments
         settings = $settings
@@ -322,12 +355,68 @@ public static class DarnerCaptureKeys {
         if (!(Select-String -LiteralPath $stdout -SimpleMatch 'replayed from a file:' -Quiet)) {
             throw 'Darner did not load the camera replay tape.'
         }
+        if ($FullReflectionGrid) {
+            foreach ($rva in '6b4d780','6b4d880','6b4d980') {
+                if (!(Select-String -LiteralPath $stdout -SimpleMatch "title patch    +0x$rva " -Quiet)) {
+                    throw "The title did not apply the full reflection grid at +0x$rva."
+                }
+            }
+        }
+        if ($settings.DARNER_RR_OPAQUE_SSR -eq '0' -and !(Select-String -LiteralPath $stdout -Pattern 'title patch\s+\+0x[0-9a-f]+ DARNER_RR_OPAQUE_SSR=0,' -Quiet)) {
+            throw 'The title did not apply the opaque screen-space reflection option.'
+        }
+        if ($settings.DARNER_DIAG_REFLECTION_QUALITY -in 'low','ultra') {
+            $level = if ($settings.DARNER_DIAG_REFLECTION_QUALITY -eq 'low') { 0 } else { 3 }
+            $active = Select-String -LiteralPath $stderr -Pattern 'Reflection quality in active title settings' | Select-Object -Last 1
+            if (!$active -or !$active.Line.Contains("current=$level asked=$level confirmed=true")) {
+                throw "The active title settings did not confirm reflection quality $level."
+            }
+        }
+
+        if ($BenchmarkSeconds) {
+            [IO.File]::WriteAllText("$tape.go", '')
+            $aligned = Wait-CameraMarker 'aligned'
+            $panStarted = [DateTimeOffset]::UtcNow
+            $panCpuStarted = $process.TotalProcessorTime
+            [IO.File]::WriteAllText("$tape.pan", '')
+            $settled = Wait-CameraMarker 'done'
+            $panEnded = [DateTimeOffset]::UtcNow
+            $panCpuElapsed = $process.TotalProcessorTime - $panCpuStarted
+            if (!$aligned.forward -or !$settled.forward -or !$settled.position) { throw 'The benchmark requires the replay camera poses.' }
+            if ($BenchmarkSettleSeconds -and $process.WaitForExit($BenchmarkSettleSeconds * 1000)) { throw 'Darner exited before the benchmark.' }
+            $started = [DateTimeOffset]::UtcNow
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $cpuStarted = $process.TotalProcessorTime
+            'Benchmark holds yaw {0:F3}° for {1} seconds. Capture folder {2}' -f $settled.yaw,$BenchmarkSeconds,$run
+            while (($remaining = [int]($BenchmarkSeconds * 1000 - $timer.Elapsed.TotalMilliseconds)) -gt 0) {
+                if ($process.WaitForExit([Math]::Min($remaining, 1000))) { throw 'Darner exited during the benchmark.' }
+            }
+            $cpuElapsed = $process.TotalProcessorTime - $cpuStarted
+            [ordered]@{
+                startUtc = $started.ToString('o')
+                endUtc = [DateTimeOffset]::UtcNow.ToString('o')
+                wallSeconds = $timer.Elapsed.TotalSeconds
+                cpuSeconds = $cpuElapsed.TotalSeconds
+                settleSeconds = $BenchmarkSettleSeconds
+                sweepStartUtc = $panStarted.ToString('o')
+                sweepEndUtc = $panEnded.ToString('o')
+                sweepCpuSeconds = $panCpuElapsed.TotalSeconds
+                aligned = $aligned
+                settled = $settled
+            } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $run 'benchmark.json')
+            [void]$process.WaitForExit(3000)
+            if (!(Test-Path -LiteralPath (Join-Path $run 'bench.csv'))) { throw 'Darner did not publish the benchmark CSV.' }
+            return
+        }
 
         $replay = [Diagnostics.Stopwatch]::StartNew()
         Save-Shot '00-before-turn'
         [IO.File]::WriteAllText("$tape.go", '')
         $replay.Restart()
         $sequenceMarker = Join-Path $frames 'rr-sequence.request'
+        if ($ReflectionStageOffsets.Count) {
+            [IO.File]::WriteAllText((Join-Path $frames 'reflection-stages.request'), ($ReflectionStageOffsets -join ' '))
+        }
         $samples = '01-static','02-pan-start','03-pan-mid','04-pan-end','05-static-after-pan'
         if ($cameraFeedback) {
             $aligned = Wait-CameraMarker 'aligned'
@@ -376,6 +465,51 @@ public static class DarnerCaptureKeys {
                 if ($sequenceFrames.Count -ge 90) { break }
             } while (!$process.WaitForExit(250) -and $wait.Elapsed.TotalSeconds -lt 38)
             if ($sequenceFrames.Count -ne 90) { throw "Expected 90 DLSS sequence frames. Captured $($sequenceFrames.Count)." }
+            if ($ReflectionStageOffsets.Count) {
+                $armed = @(Select-String -LiteralPath $stderr -Pattern 'Reflection stage capture armed (?<window>requested_)?present=(?<id>\d+) offset=(?<offset>\d+)')
+                $offsets = @($armed | ForEach-Object { [int]$_.Matches[0].Groups['offset'].Value })
+                if ($offsets.Count -ne $ReflectionStageOffsets.Count -or (Compare-Object $offsets $ReflectionStageOffsets)) {
+                    throw 'The renderer did not arm every requested reflection sample.'
+                }
+                $requestedPresents = @($armed | Where-Object { $_.Matches[0].Groups['window'].Success } |
+                    ForEach-Object { [long]$_.Matches[0].Groups['id'].Value })
+                $stageWait = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $claims = @{}
+                    $used = @{}
+                    foreach ($claim in (Select-String -LiteralPath $stderr -Pattern 'Reflection stage capture claimed requested_present=(\d+) present=(\d+)')) {
+                        $requested = [long]$claim.Matches[0].Groups[1].Value
+                        $present = [long]$claim.Matches[0].Groups[2].Value
+                        if ($requested -notin $requestedPresents -or $claims.ContainsKey($requested) -or $used.ContainsKey($present) -or $present -lt $requested -or $present -gt $requested + 2) {
+                            throw 'The renderer reported conflicting reflection stage presents.'
+                        }
+                        $claims[$requested] = $present
+                        $used[$present] = $true
+                    }
+                    $stageResults = foreach ($sample in $armed) {
+                        $groups = $sample.Matches[0].Groups
+                        $requested = [long]$groups['id'].Value
+                        $present = if ($groups['window'].Success) { $claims[$requested] } else { $requested }
+                        if ($null -eq $present) {
+                            [pscustomobject]@{ Requested = $requested; Present = $null; Missing = @() }
+                            continue
+                        }
+                        $files = @(Get-ChildItem -LiteralPath $frames -File -Filter ('reflection-{0:D8}-*' -f $present))
+                        $missing = @('trace','upsample','resolve-input','resolve-output' | Where-Object { !($files.Name -like "*-$_-*") })
+                        [pscustomobject]@{ Requested = $requested; Present = $present; Missing = $missing }
+                    }
+                    $incomplete = @($stageResults | Where-Object { $null -eq $_.Present -or $_.Missing.Count })
+                    if (!$incomplete.Count) { break }
+                } while (!$process.WaitForExit(125) -and $stageWait.Elapsed.TotalSeconds -lt 2)
+                foreach ($sample in $incomplete) {
+                    if ($null -eq $sample.Present) {
+                        Write-Warning "Request $($sample.Requested) has no reflection stage capture."
+                    } else {
+                        Write-Warning "Request $($sample.Requested) at present $($sample.Present) lacks reflection stages: $($sample.Missing -join ', ')."
+                    }
+                }
+                if ($incomplete.Count -eq $armed.Count) { throw 'No requested present has a complete reflection capture.' }
+            }
             if ($cameraFeedback) {
                 $poses = @(Select-String -LiteralPath $stderr -Pattern 'Ray Reconstruction sequence frame id=(\d+).*position=Some\(\[.*\]\) forward=Some\(\[' |
                     ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
@@ -463,7 +597,6 @@ public static class DarnerCaptureKeys {
                 }
             }
         }
-        if ($Watch) { [void]$process.WaitForExit(60000) }
 
     } finally {
         try {

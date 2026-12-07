@@ -2578,7 +2578,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         host, &camera, up.resources[DEPTH].0 as usize, textures[DEPTH].as_ref(), textures[MOTION].as_ref().map(|(motion, _)| motion),
     );
     #[cfg(feature = "diagnostics")]
-    let sequence = crate::capture::RrSequence::next(id, camera.render);
+    let present = crate::queue::presented() + 1;
+    #[cfg(feature = "diagnostics")]
+    let sequence = crate::capture::RrSequence::next(id, present, camera.render);
     #[cfg(feature = "diagnostics")]
     if let Some(sequence) = sequence {
         for (slot, name, size) in [(COLOUR, "input", camera.render), (OUTPUT, "before", camera.output), (MOTION, "scene-motion", camera.motion_size())] {
@@ -2620,9 +2622,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         let view = match &guides {
             Some(guides) => guides.view,
-            None => rr::velocity_view(&camera, crate::queue::presented() + 1),
+            None => crate::resource::made_copy(up.resources[DEPTH].0)
+                .and_then(|depth| rr::velocity_view(&camera, present, depth.serial, false)),
         };
-        tracing::info!(id, rr = recorded.rr, reset = recorded.reset, jitter = ?recorded.jitter,
+        tracing::info!(id, rr = recorded.rr, reset = recorded.reset, present, jitter = ?recorded.jitter,
             pre_exposure = up.pre_exposure, position = ?view.map(|v| v.position),
             forward = ?view.map(|v| [0, 1, 2].map(|i| -v.view_to_world[2][i])), "Ray Reconstruction sequence frame");
     }

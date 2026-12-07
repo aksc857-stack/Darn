@@ -74,7 +74,11 @@ impl Kinds {
 /// (`crate::hlsl`: where `DARNER_DXC` says, or beside the Windows SDK's `dxil.dll`), so not on
 /// a PC without that SDK: Ray Reconstruction then never had its guides.
 const SOURCE: &str = r#"
+#if FILLED_HIT
+#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, numDescriptors=10), UAV(u0, numDescriptors=4))"
+#else
 #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=9), UAV(u0, numDescriptors=4))"
+#endif
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -89,6 +93,9 @@ cbuffer Constants : register(b0) {
     float depth_scale;
     float depth_bias;
     float2 jitter;
+#if FILLED_HIT
+    uint2 trace_serial;
+#endif
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -99,6 +106,9 @@ Texture2D<uint> owner_in : register(t5);
 Texture2D<float> depth_in : register(t6);
 Buffer<uint> tile_stamp : register(t7);
 Buffer<uint> present_stamp : register(t8);
+#if FILLED_HIT
+Texture2D<float3> trace_in : register(t9);
+#endif
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -169,18 +179,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             && all(abs(float2(asfloat(tile_stamp[2]), asfloat(tile_stamp[3])) - jitter) < 0.015)) {
         const int2 offsets[9] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
                                  int2(-1, -1), int2(-1, 1), int2(1, -1), int2(1, 1)};
-        int2 half_size = (int2(width, height) + 1) / 2;
+        uint2 grid;
+        hit_in.GetDimensions(grid.x, grid.y);
+        bool full = all(grid == uint2(width, height));
         float z = depth_scale / (depth_in[id.xy] + depth_bias);
         float best = 32.0;
         [loop]
-        for (uint i = 0; i < 9 && isfinite(z) && z > 0.0; ++i) {
-            int2 sample_pos = int2(id.xy / 2) + offsets[i];
-            if (any(sample_pos < 0) || any(sample_pos >= half_size)) {
+        for (uint i = 0; i < (full ? 1u : 9u) && isfinite(z) && z > 0.0; ++i) {
+            int2 sample_pos = full ? int2(id.xy) : int2(id.xy / 2) + offsets[i];
+            if (any(sample_pos < 0) || any(sample_pos >= int2(grid))) {
                 continue;
             }
             float distance = hit_in[sample_pos].x;
             uint packed_owner = owner_in[sample_pos];
-            uint2 owner = uint2(sample_pos * 2) + ((packed_owner >> uint2(24, 25)) & 1);
+            uint2 owner = full ? id.xy : uint2(sample_pos * 2) + ((packed_owner >> uint2(24, 25)) & 1);
             if ((packed_owner & 0x20000000) != 0 || any(owner >= uint2(width, height))
                     || !isfinite(distance) || distance <= 0.0 || distance >= 65504.0) {
                 continue;
@@ -207,6 +219,46 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }
             }
         }
+#if FILLED_HIT
+        if (hit_distance == 0.0 && full && isfinite(z) && z > 0.0 && any(trace_serial)
+                && all(trace_serial == uint2(tile_stamp[4], tile_stamp[5]))) {
+            uint owner = owner_in[id.xy];
+            float distance = hit_in[id.xy].x;
+            float3 color = trace_in[id.xy];
+            if ((owner & 0xa0000000) == 0xa0000000 && owner != 0xffffffff && isfinite(distance)
+                    && distance > 0.0 && distance < 65504.0 && all(isfinite(color)) && any(color > 0.0)) {
+                uint donors = 0;
+                float rough = rough_in[id.xy][ROUGH_CHANNEL];
+                [loop]
+                for (uint i = 1; i < 9; ++i) {
+                    int2 donor = int2(id.xy) + offsets[i];
+                    if (any(donor < 0) || any(donor >= int2(grid)) || (owner_in[donor] & 0xa0000000) != 0x80000000
+                            || hit_in[donor].x != distance || any(trace_in[donor] != color)) {
+                        continue;
+                    }
+                    float donor_z = depth_scale / (depth_in[donor] + depth_bias);
+                    if (!isfinite(donor_z) || donor_z <= 0.0 || abs(z - donor_z) > 0.01 * min(z, donor_z)
+                            || abs(rough_in[donor][ROUGH_CHANNEL] - rough) > 0.02
+                            || any(abs(specular_in[donor].rgb - specular) > 0.03)) {
+                        continue;
+                    }
+                    float4 donor_texel = normals_in[donor];
+#if OCT24
+                    float3 donor_n = oct24(donor_texel.gba);
+#else
+                    float3 donor_n = donor_texel.rgb;
+#endif
+                    float donor_length = dot(donor_n, donor_n);
+                    if (any(donor_texel.rgb) && donor_length > 1e-12 && dot(n, donor_n) > 0.99 * sqrt(donor_length)) {
+                        ++donors;
+                    }
+                }
+                if (donors == 1) {
+                    hit_distance = distance;
+                }
+            }
+        }
+#endif
     }
     hit_out[id.xy] = hit_distance;
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
@@ -238,6 +290,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    filled: bool,
 }
 
 // SAFETY: made once, then only handed by reference to `SetComputeRootSignature` and
@@ -247,8 +300,8 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 impl Made {
-    fn new(device: &ID3D12Device, kinds: Kinds) -> windows::core::Result<Made> {
-        let source = format!("{}{SOURCE}", kinds.defines());
+    fn new(device: &ID3D12Device, kinds: Kinds, filled: bool) -> windows::core::Result<Made> {
+        let source = format!("#define FILLED_HIT {}\n{}{SOURCE}", u32::from(filled), kinds.defines());
         let code = crate::hlsl::compile_for("Ray Reconstruction guides", &source, "main", "cs_5_1")?;
         let bytes = code.as_slice();
         // SAFETY: the blob's own bytes; its root signature is inside it.
@@ -259,18 +312,20 @@ impl Made {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
                 ..Default::default()
             })?;
-            Ok(Made { root, pso })
+            Ok(Made { root, pso, filled })
         }
     }
 }
 
 /// The pass for the run's map (one map a run: `super::map` is read once).
-fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
+fn made(device: &ID3D12Device, kinds: Kinds, filled: bool) -> Result<&'static Made, String> {
     static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let made = MADE.get_or_init(|| {
-        let made = Made::new(device, kinds).map(|m| (kinds, m)).map_err(|e| format!("not compiled or not made: {e}"));
+    static FILLED: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
+    let made = if filled { &FILLED } else { &MADE };
+    let made = made.get_or_init(|| {
+        let made = Made::new(device, kinds, filled).map(|m| (kinds, m)).map_err(|e| format!("not compiled or not made: {e}"));
         match &made {
-            Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: the pass that makes its guides of the G-buffer is ready"),
+            Ok(_) => tracing::info!(?kinds, filled, "Ray Reconstruction: the pass that makes its guides of the G-buffer is ready"),
             Err(why) => tracing::warn!("Ray Reconstruction: the pass that makes its guides: {why}"),
         }
         made
@@ -361,6 +416,7 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4],
 pub(super) struct HitInputs {
     pub textures: [ID3D12Resource; 3],
     pub stamp: [ID3D12Resource; 2],
+    pub trace: Option<(ID3D12Resource, u64)>,
 }
 
 fn views(
@@ -378,9 +434,11 @@ fn views(
     // SAFETY: a heap of ours, written before it is used; live textures; formats a view of
     // them may take (a typeless texture's own family, as the title rendered it).
     unsafe {
+        let trace = hit.and_then(|h| h.trace.as_ref().map(|(texture, _)| texture));
+        let srv_count = 9 + usize::from(trace.is_some());
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 13,
+            NumDescriptors: (srv_count + outputs.len()) as u32,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         })?;
@@ -402,9 +460,14 @@ fn views(
                 Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 4, ..Default::default() } },
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                    NumElements: if i == 0 && trace.is_some() { 6 } else { 4 }, ..Default::default()
+                } },
             };
             device.CreateShaderResourceView(hit.map(|h| &h.stamp[i]), Some(&desc), at(7 + i));
+        }
+        if let Some(texture) = trace {
+            device.CreateShaderResourceView(texture, Some(&srv(DXGI_FORMAT_R11G11B10_FLOAT)), at(9));
         }
         for (i, output) in outputs.iter().enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -412,7 +475,7 @@ fn views(
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(9 + i));
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(srv_count + i));
         }
         Ok(heap)
     }
@@ -422,9 +485,9 @@ fn views(
 /// camera is known, the camera's right, up and back axes in world space (the rows of
 /// `view_to_world`), the first two each followed by one of the projection's two scales, and
 /// whether the reflections' hit distance is read.
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 20] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 24] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [0; 20];
+    let mut words = [0; 24];
     words[..4].copy_from_slice(&[render[0], render[1], NOV.to_bits(), u32::from(camera.is_some())]);
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -444,7 +507,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 20
 /// # Safety
 /// `list` is open; `heap` holds the views of [`views`] for `outputs`, all alive until the list
 /// has run; the inputs are in a state a compute shader reads.
-unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, heap: &ID3D12DescriptorHeap, outputs: &[ID3D12Resource; 4], constants: &[u32; 20], hit: Option<&HitInputs>) {
+unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, heap: &ID3D12DescriptorHeap, outputs: &[ID3D12Resource; 4], constants: &[u32; 24], hit: Option<&HitInputs>) {
     let rest = D3D12_RESOURCE_STATES(STATE as i32);
     let to = |from, to| outputs.iter().map(|t| crate::host::transition(t, from, to)).collect::<Vec<_>>();
     // SAFETY: as the caller promises.
@@ -458,7 +521,8 @@ unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, heap: &ID3D12Des
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.SetComputeRootSignature(&made.root);
         list.SetPipelineState(&made.pso);
-        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        let words = if made.filled { constants.len() as u32 } else { 20 };
+        list.SetComputeRoot32BitConstants(0, words, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         list.Dispatch(constants[0].div_ceil(GROUP), constants[1].div_ceil(GROUP), 1);
         crate::barstat::rb(list, &to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest));
@@ -480,14 +544,17 @@ pub(super) fn record(
     view: Option<super::View>,
 ) -> Result<[ID3D12Resource; 4], String> {
     let device = &crate::host::host().ok_or("no host device")?.device;
-    let made = made(device, kinds)?;
+    let made = made(device, kinds, hit.is_some_and(|hit| hit.trace.is_some()))?;
     let outputs = targets(device, render)?;
     crate::host::settle();
     let heap = views(device, inputs, hit, &outputs).map_err(|e| format!("its views were not made: {e}"))?;
     // SAFETY: the list is open (the upscaling records into it); the heap and textures are kept
     // with it below; `super::gather` moved the inputs to shader-resource state in this list.
     let mut constants = constants(render, view, hit.is_some());
-    constants[18..].copy_from_slice(&jitter.map(f32::to_bits));
+    constants[18..20].copy_from_slice(&jitter.map(f32::to_bits));
+    if let Some((_, serial)) = hit.and_then(|hit| hit.trace.as_ref()) {
+        constants[20..22].copy_from_slice(&[*serial as u32, (*serial >> 32) as u32]);
+    }
     unsafe { encode(&host.list, made, &heap, &outputs, &constants, hit) };
     if let Some(hit) = hit {
         for buffer in &hit.stamp {
@@ -602,7 +669,7 @@ mod tests {
         let flat = super::super::View { scale: [0.0, 2.4], ..view };
         assert_eq!(constants([1920, 1080], Some(flat), false)[3], 0);
         assert_eq!(constants([1920, 1080], None, false)[..3], [1920, 1080, NOV.to_bits()]);
-        assert_eq!(constants([1920, 1080], None, false)[3..], [0; 17]);
+        assert!(constants([1920, 1080], None, false)[3..].iter().all(|&word| word == 0));
     }
 
     fn normalized(n: [f32; 3]) -> [f32; 3] {
@@ -679,7 +746,7 @@ mod tests {
             for (rough_channel, gloss) in [(0, false), (0, true), (3, false)] {
                 for specular in 0..3 {
                     let kinds = Kinds { oct24, rough_channel, gloss, specular };
-                    let source = format!("{}{SOURCE}", kinds.defines());
+                    let source = format!("#define FILLED_HIT 0\n{}{SOURCE}", kinds.defines());
                     // (Wine's builtin compiler leaves the root signature out, which `hlsl`
                     // refuses in its own words; an "error X" is the system's compiler's.)
                     if let Err((e, messages)) = crate::hlsl::system_compile("Ray Reconstruction guides", &source) {
@@ -711,7 +778,8 @@ mod tests {
         use crate::indirect::tests::WarpHarness;
         use windows::core::Interface;
         let Some(mut gpu) = WarpHarness::new() else { return };
-        let made = Made::new(&gpu.device, GTA).expect("compile RR guides on WARP");
+        let made = Made::new(&gpu.device, GTA, false).expect("compile RR guides on WARP");
+        let filled_made = Made::new(&gpu.device, GTA, true).expect("compile RR guides with filled hits on WARP");
         const W: u32 = 10;
         const H: u32 = 2;
         let front = normalized([0.2, 0.5, 0.8]);
@@ -719,10 +787,12 @@ mod tests {
         let normals = [front, front, side, normalized([0.7, -0.7, -0.2]), front, front, front, side, front, front];
         let mut gbuffer = std::array::from_fn::<_, { W as usize }, _>(|x| encode_like_the_title(normals[x], 10 + x as u8 * 25));
         gbuffer[4] = [0; 4];
+        gbuffer[6] = gbuffer[5];
+        gbuffer[9] = gbuffer[8];
         let albedo = [[255u8, 128, 0, 255], [10, 20, 30, 255], [0, 0, 0, 255], [255; 4], [0; 4], [255; 4], [255; 4], [255; 4], [255; 4], [255; 4]];
         let specular = [[36u8, 36, 36, 0], [250, 200, 150, 0], [0; 4], [128, 128, 128, 0], [0; 4], [128; 4], [128; 4], [128; 4], [128; 4], [128; 4]];
         const STRIDE: usize = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize;
-        let (readback, mapped, _) = gpu.shared_buffer((6 * STRIDE) as u64);
+        let (readback, mapped, _) = gpu.shared_buffer((9 * STRIDE) as u64);
         // SAFETY: every resource and descriptor stays alive until the harness has waited for
         // the list; the transitions and view formats agree with the resources.
         unsafe {
@@ -757,9 +827,12 @@ mod tests {
             let hit_rt = rt(DXGI_FORMAT_R16G16_FLOAT, W / 2, H / 2);
             let owner_rt = rt(DXGI_FORMAT_R32_UINT, W / 2, H / 2);
             let depth_rt = rt(DXGI_FORMAT_R32_FLOAT, W, H);
+            let filled_hit_rt = rt(DXGI_FORMAT_R16G16_FLOAT, W, H);
+            let filled_owner_rt = rt(DXGI_FORMAT_R32_UINT, W, H);
+            let trace_rt = rt(DXGI_FORMAT_R11G11B10_FLOAT, W, H);
             let rtvs: ID3D12DescriptorHeap = gpu
                 .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 6, ..Default::default() })
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 9, ..Default::default() })
                 .unwrap();
             let rtv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let rtv = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + i * rtv_step };
@@ -777,6 +850,20 @@ mod tests {
             gpu.device.CreateRenderTargetView(&hit_rt, None, rtv(3));
             gpu.device.CreateRenderTargetView(&owner_rt, None, rtv(4));
             gpu.device.CreateRenderTargetView(&depth_rt, None, rtv(5));
+            for (i, texture) in [&filled_hit_rt, &filled_owner_rt, &trace_rt].into_iter().enumerate() {
+                gpu.device.CreateRenderTargetView(texture, None, rtv(6 + i));
+                l.ClearRenderTargetView(rtv(6 + i), &[0.0; 4], None);
+            }
+            for (x, owner, distance, color) in [
+                (2, 0x80000000u32, 9.0, 0.5), (3, 0xa0000000, 9.0, 0.5),
+                (5, 0x80000000, 7.0, 0.5), (6, 0xa0000000, 7.0, 0.5),
+                (8, 0x80000000, 8.0, 0.25), (9, 0xa0000000, 8.0, 0.75),
+            ] {
+                let rect = windows::Win32::Foundation::RECT { left: x, right: x + 1, top: 0, bottom: 1 };
+                l.ClearRenderTargetView(rtv(6), &[distance, 65.0 + x as f32, 0.0, 0.0], Some(&[rect]));
+                l.ClearRenderTargetView(rtv(7), &[owner as f32; 4], Some(&[rect]));
+                l.ClearRenderTargetView(rtv(8), &[color; 4], Some(&[rect]));
+            }
             for (x, (distance, owner)) in [(17.5, 3), (-1.0, 2), (4.5, 3), (2.75, 2), (5.0, 32)].into_iter().enumerate() {
                 let rect = windows::Win32::Foundation::RECT { left: x as i32, right: x as i32 + 1, top: 0, bottom: 1 };
                 l.ClearRenderTargetView(rtv(3), &[distance, 123.0 + x as f32, 0.0, 0.0], Some(&[rect]));
@@ -800,7 +887,10 @@ mod tests {
             let to_read = |t: &ID3D12Resource| {
                 crate::host::transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES(0xc0))
             };
-            crate::barstat::rb(&l, &[to_read(&albedo_rt), to_read(&normal_rt), to_read(&specular_rt), to_read(&hit_rt), to_read(&owner_rt), to_read(&depth_rt)]);
+            crate::barstat::rb(&l, &[
+                to_read(&albedo_rt), to_read(&normal_rt), to_read(&specular_rt), to_read(&hit_rt),
+                to_read(&owner_rt), to_read(&depth_rt), to_read(&filled_hit_rt), to_read(&filled_owner_rt), to_read(&trace_rt),
+            ]);
             let outputs = [FORMAT, FORMAT, FORMAT, HIT_FORMAT].map(|format| texture(&gpu.device, [W, H], format).unwrap());
             let inputs = [
                 Input { texture: albedo_rt.clone(), view_format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.0 as u32 },
@@ -810,7 +900,8 @@ mod tests {
             ];
             let hit = HitInputs {
                 textures: [hit_rt, owner_rt, depth_rt],
-                stamp: [0; 2].map(|_| super::super::hit::buffer(&gpu.device).unwrap()),
+                stamp: [0; 2].map(|_| super::super::hit::buffer(&gpu.device, false).unwrap()),
+                trace: None,
             };
             let [stamp, clock] = &hit.stamp;
             let heap = views(&gpu.device, &inputs, Some(&hit), &outputs).unwrap();
@@ -842,6 +933,10 @@ mod tests {
             for (i, output) in outputs.iter().enumerate() {
                 copy(i, output);
             }
+            let mut full_grid = words;
+            full_grid[..2].copy_from_slice(&[W / 2, H / 2]);
+            encode(&l, &made, &heap, &outputs, &full_grid, Some(&hit));
+            copy(6, &outputs[3]);
             let clock_at = |list: &ID3D12GraphicsCommandList, epoch| {
                 let common = D3D12_RESOURCE_STATE_COMMON;
                 let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -852,15 +947,30 @@ mod tests {
             clock_at(&l, 2);
             encode(&l, &made, &heap, &outputs, &words, Some(&hit));
             copy(4, &outputs[3]);
-            assert!(super::super::hit::mark(&l, stamp, clock, [0.0, 0.0]));
+            assert!(super::super::hit::mark(&l, stamp, clock, [0.0, 0.0], None));
             encode(&l, &made, &heap, &outputs, &words, Some(&hit));
             copy(5, &outputs[3]);
+            let serial = 0x0000_0002_0000_0001;
+            let filled = HitInputs {
+                textures: [filled_hit_rt, filled_owner_rt, hit.textures[2].clone()],
+                stamp: [super::super::hit::buffer(&gpu.device, true).unwrap(), clock.clone()],
+                trace: Some((trace_rt, serial)),
+            };
+            let filled_heap = views(&gpu.device, &inputs, Some(&filled), &outputs).unwrap();
+            let mut filled_words = words;
+            filled_words[20..22].copy_from_slice(&[1, 2]);
+            assert!(super::super::hit::mark(&l, &filled.stamp[0], clock, [0.25, 0.0], Some(serial)));
+            encode(&l, &filled_made, &filled_heap, &outputs, &filled_words, Some(&filled));
+            copy(7, &outputs[3]);
+            filled_words[21] = 3;
+            encode(&l, &filled_made, &filled_heap, &outputs, &filled_words, Some(&filled));
+            copy(8, &outputs[3]);
             let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let tile: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             clock_at(&tile, 1);
-            assert!(super::super::hit::mark(&tile, stamp, clock, [0.25, 0.0]));
+            assert!(super::super::hit::mark(&tile, stamp, clock, [0.25, 0.0], None));
             gpu.submit_with_prefix_and_wait(Some(&tile));
-            let bytes = std::slice::from_raw_parts(mapped, 6 * STRIDE);
+            let bytes = std::slice::from_raw_parts(mapped, 9 * STRIDE);
             let half_at = |at: usize| {
                 let h = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
                 let (sign, exp, man) = (h >> 15, i32::from((h >> 10) & 0x1f), f32::from(h & 0x3ff));
@@ -886,9 +996,21 @@ mod tests {
                     let neighbor = if y == 0 { 0.0 } else { 2.75 };
                     let expected = [foreground, 17.5, 0.0, 0.0, 65504.0, 4.5, 2.75, 0.0, neighbor, neighbor];
                     assert_eq!(distance(3), expected[x], "hit distance {x},{y}");
+                    if y == 0 && x < (W / 2) as usize {
+                        assert_eq!(distance(6), [17.5, 0.0, 4.5, 2.75, 65504.0][x], "full-grid hit distance {x}");
+                    }
                     let rejected = if x == 4 { 65504.0 } else { 0.0 };
                     assert_eq!(distance(4), rejected, "previous present at {x},{y}");
                     assert_eq!(distance(5), rejected, "different jitter at {x},{y}");
+                    let direct = match (x, y) {
+                        (2, 0) => 9.0,
+                        (5, 0) => 7.0,
+                        (8, 0) => 8.0,
+                        _ => rejected,
+                    };
+                    let copied = if y == 0 && x == 6 { 7.0 } else { direct };
+                    assert_eq!(distance(7), copied, "matching trace at {x},{y}");
+                    assert_eq!(distance(8), direct, "different trace serial at {x},{y}");
                 }
                 let sky = unwritten(albedo[x], gbuffer[x], specular[x]);
                 let (n, roughness, spec) =

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
 use windows::core::Interface;
 
 use super::{Sl, abi, plan};
@@ -431,13 +431,68 @@ pub(crate) struct View {
     pub inverse_projection: abi::Float4x4,
 }
 
-struct VelocityView {
+struct RecordedView {
     frame: u64,
     viewport: [f32; 2],
+    depth: u64,
     view: View,
+    prepass: bool,
 }
 
-static VIEWS: Mutex<std::collections::VecDeque<VelocityView>> = Mutex::new(std::collections::VecDeque::new());
+static VIEWS: Mutex<std::collections::VecDeque<RecordedView>> = Mutex::new(std::collections::VecDeque::new());
+
+struct ReflectionHold {
+    view: View,
+    viewport: [f32; 2],
+    present: u64,
+    jitter: [f32; 2],
+    observations: u8,
+}
+
+impl ReflectionHold {
+    fn permits_sparse_at(&self, frame: u64) -> bool {
+        self.present <= frame && frame - self.present <= 2 && self.observations >= 5
+    }
+
+    fn observe(state: &mut Option<Self>, frame: u64, viewport: [f32; 2], view: View) {
+        let stable = state.as_ref().is_some_and(|hold| {
+            hold.present <= frame && frame - hold.present <= 2 && hold.viewport == viewport
+                && hold.view.scale.iter().zip(view.scale).all(|(a, b)| (a - b).abs() < 0.00001)
+                && hold.view.position.iter().zip(view.position).all(|(a, b)| (a - b).abs() < 0.001)
+                && hold.view.view_to_world[..3].iter().flatten().zip(view.view_to_world[..3].iter().flatten())
+                    .all(|(a, b)| (a - b).abs() < 0.0001)
+        });
+        match state.as_mut() {
+            Some(hold) if stable => {
+                if hold.present != frame || hold.jitter != view.jitter {
+                    hold.observations = hold.observations.saturating_add(1);
+                }
+                hold.present = frame;
+                hold.jitter = view.jitter;
+            }
+            _ => *state = Some(Self { view, viewport, present: frame, jitter: view.jitter, observations: 1 }),
+        }
+    }
+}
+
+static REFLECTION_HOLD: Mutex<Option<ReflectionHold>> = Mutex::new(None);
+
+fn adaptive_sampling() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DARNER_RR_HW_SAMPLE_RATE").is_some_and(|v| v == "adaptive"))
+}
+
+pub(crate) fn reflection_sample_frame() -> u32 {
+    let frame = crate::queue::presented() + 1;
+    let phase = frame as u32 & 0x7fff_ffff;
+    if adaptive_sampling() {
+        let state = REFLECTION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.as_ref().is_some_and(|hold| hold.permits_sparse_at(frame)) {
+            return phase | 0x8000_0000;
+        }
+    }
+    phase
+}
 
 impl View {
     /// The view in the title's per-view constants, if their first block is a rotation (rows of
@@ -481,30 +536,54 @@ impl View {
     }
 }
 
-pub(crate) fn note_view(bytes: &[u8; 480], viewport: [f32; 2]) {
+pub(crate) fn note_view(bytes: &[u8; 480], viewport: Option<[f32; 2]>, depth: usize) {
     if let Some(view) = View::of_constants(bytes) {
         let frame = crate::queue::presented() + 1;
         #[cfg(feature = "diagnostics")]
-        super::replay_pose::record(frame, viewport, &view);
+        if let Some(viewport) = viewport {
+            super::replay_pose::record(frame, viewport, &view);
+        }
+        let Some(depth) = crate::resource::made_copy(depth as crate::object::This) else { return };
+        let prepass = viewport.is_none();
+        let viewport = if let Some(viewport) = viewport {
+            viewport
+        } else {
+            // SAFETY: the title's bound depth texture has a live host copy.
+            let desc = unsafe { depth.texture.GetDesc() };
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS
+                || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1
+            {
+                return;
+            }
+            [desc.Width as f32, desc.Height as f32]
+        };
+        if prepass && adaptive_sampling() {
+            let mut state = REFLECTION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+            ReflectionHold::observe(&mut state, frame, viewport, view);
+        }
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         if views.len() == 16 {
             views.pop_front();
         }
-        views.push_back(VelocityView { frame, viewport, view });
+        views.push_back(RecordedView { frame, viewport, depth: depth.serial, view, prepass });
     }
 }
 
-pub(super) fn velocity_view(camera: &plan::Camera, frame: u64) -> Option<View> {
+pub(super) fn velocity_view(camera: &plan::Camera, frame: u64, depth: u64, consume: bool) -> Option<View> {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     views.retain(|v| v.frame >= frame.saturating_sub(FRESH_FRAMES));
-    let index = views.iter().rposition(|sample| {
-        sample.frame <= frame && (0..2).all(|i| {
+    let matches = |sample: &RecordedView| {
+        (frame.saturating_sub(1)..=frame).contains(&sample.frame) && sample.depth == depth && (0..2).all(|i| {
             let extent = camera.render[i] as f32;
             let jitter = sample.view.jitter[i] * extent * [-0.5, 0.5][i];
             (sample.viewport[i] - extent).abs() < 0.5 && (jitter - camera.jitter[i]).abs() < 0.015
         })
-    })?;
-    views.remove(index).map(|sample| sample.view)
+    };
+    let index = views.iter().rposition(|sample| !sample.prepass && matches(sample)).or_else(|| views.iter().rposition(matches))?;
+    if views[index].prepass {
+        tracing::trace!(frame, depth, "Ray Reconstruction: camera from the opaque reflection prepass");
+    }
+    if consume { views.remove(index).map(|sample| sample.view) } else { views.get(index).map(|sample| sample.view) }
 }
 
 /// Whether the feature is loaded (`load_and_init`): asked, with DLSS, and its files in `dir`.
@@ -726,9 +805,11 @@ pub(super) fn gather(
         None
     };
     let camera_requested = crate::toggled!("DARNER_RR_CAMERA");
-    let view = velocity_view(camera, now)
-        .or_else(|| reflection.as_ref().and_then(|hit| hit.view))
-        .filter(|_| camera_requested);
+    let view = camera_requested.then(|| {
+        crate::resource::made_copy(depth as crate::object::This)
+            .and_then(|depth| velocity_view(camera, now, depth.serial, true))
+            .or_else(|| reflection.as_ref().and_then(|hit| hit.view))
+    }).flatten();
     if built_in() && camera_requested && view.is_none() {
         return fallback("the title camera does not match the upscale jitter and viewport");
     }
@@ -737,7 +818,7 @@ pub(super) fn gather(
     if hit::requested() && map.converts() && map.specular_motion.is_none() {
         let name = buffer_name(abi::BUFFER_SPECULAR_HIT_DISTANCE);
         let found = match reflection {
-            Some(hit::Matched { resources: [distance, owners], stamp, .. }) if view.is_some() => (|| {
+            Some(hit::Matched { resources: [distance, owners], stamp, trace, .. }) if view.is_some() => (|| {
                 let half = camera.render.map(|pixels| pixels.div_ceil(2));
                 let validate = |texture: &ID3D12Resource, format, size: [u32; 2]| {
                     // SAFETY: a live texture.
@@ -755,18 +836,22 @@ pub(super) fn gather(
                     return Err(format!("{name}: primary depth does not permit compute reads"));
                 }
                 validate(depth, DXGI_FORMAT_R32G8X24_TYPELESS, camera.render)?;
-                let mut prepare = |resource, format| -> Result<ID3D12Resource, String> {
-                    let (texture, _) = prepared_texture(host, resource, name, &mut held, half)?;
-                    validate(&texture, format, half)?;
-                    Ok(texture)
-                };
+                let (distance, _) = prepared_texture(host, distance.get() as usize, name, &mut held, half)?;
+                // SAFETY: the command list holds the distance texture.
+                let desc = unsafe { distance.GetDesc() };
+                let grid = if desc.Width == u64::from(camera.render[0]) && desc.Height == camera.render[1] { camera.render } else { half };
+                validate(&distance, DXGI_FORMAT_R16G16_FLOAT, grid)?;
+                let (owners, _) = prepared_texture(host, owners.get() as usize, name, &mut held, grid)?;
+                validate(&owners, DXGI_FORMAT_R32_UINT, grid)?;
+                let trace = trace.filter(|_| grid == camera.render).and_then(|(trace, serial)| {
+                    let (texture, _) = prepared_texture(host, trace.get() as usize, name, &mut held, grid).ok()?;
+                    validate(&texture, DXGI_FORMAT_R11G11B10_FLOAT, grid).ok()?;
+                    Some((texture, serial))
+                });
                 Ok(convert::HitInputs {
-                    textures: [
-                        prepare(distance.get() as usize, DXGI_FORMAT_R16G16_FLOAT)?,
-                        prepare(owners.get() as usize, DXGI_FORMAT_R32_UINT)?,
-                        depth.clone(),
-                    ],
+                    textures: [distance, owners, depth.clone()],
                     stamp,
+                    trace,
                 })
             })(),
             Some(_) => Err(format!("{name}: camera matrices are missing")),
@@ -1046,6 +1131,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adaptive_reflections_count_fresh_stable_observations() {
+        let mut view = View {
+            world_to_view: plan::IDENTITY,
+            view_to_world: plan::IDENTITY,
+            position: [1.0, 2.0, 3.0],
+            scale: [1.0; 2],
+            jitter: [0.0; 2],
+            projection: plan::IDENTITY,
+            inverse_projection: plan::IDENTITY,
+        };
+        let viewport = [1920.0, 1080.0];
+        let mut hold = None;
+        for frame in [40, 40, 41, 43, 44] {
+            ReflectionHold::observe(&mut hold, frame, viewport, view);
+            assert!(!hold.as_ref().unwrap().permits_sparse_at(frame));
+        }
+        view.jitter = [0.125, -0.25];
+        ReflectionHold::observe(&mut hold, 44, viewport, view);
+        assert!(hold.as_ref().unwrap().permits_sparse_at(44));
+        assert!(hold.as_ref().unwrap().permits_sparse_at(46));
+        assert!(!hold.as_ref().unwrap().permits_sparse_at(47));
+
+        view.position[0] += 0.01;
+        ReflectionHold::observe(&mut hold, 45, viewport, view);
+        assert!(!hold.as_ref().unwrap().permits_sparse_at(45));
+        for frame in 46..50 {
+            ReflectionHold::observe(&mut hold, frame, viewport, view);
+        }
+        assert!(hold.as_ref().unwrap().permits_sparse_at(49));
+        ReflectionHold::observe(&mut hold, 50, [1600.0, 900.0], view);
+        assert!(!hold.as_ref().unwrap().permits_sparse_at(50));
+    }
+
+    #[test]
     fn a_full_map_parses_with_packed_roughness() {
         let err = Map::parse("pass:28/24/10/_/87, albedo:0, specular:1").unwrap_err();
         assert!(err.contains("no normals"), "{err}");
@@ -1234,6 +1353,38 @@ mod tests {
         let b = [-8.0, 3.0, 0.5, 1.0];
         assert_eq!(transform(a, current.clip_to_previous(&previous)), b);
         assert_eq!(transform(b, previous.clip_to_previous(&current)), a);
+    }
+
+    #[test]
+    fn velocity_view_checks_depth_viewport_jitter_and_present() {
+        let camera = plan::Camera { jitter: [0.25, 0.125], motion_scale: [1.0; 2], render: [1920, 1080], output: [3840, 2160],
+            near: 0.15, far: 10000.0, fov_y: 1.0, reset: false, flags: 0 };
+        let matrix = std::array::from_fn(|r| std::array::from_fn(|c| if r == c { 1.0 } else { 0.0 }));
+        let view = View { world_to_view: matrix, view_to_world: matrix, position: [1.0, 2.0, 3.0], scale: [1.0; 2],
+            jitter: [-0.25 / 960.0, 0.125 / 540.0], projection: matrix, inverse_projection: matrix };
+        let frame = 9876;
+        let depth = 55;
+        {
+            let mut views = VIEWS.lock().unwrap();
+            views.extend([
+                RecordedView { frame, viewport: [1920.0, 1080.0], depth: 56, view, prepass: false },
+                RecordedView { frame, viewport: [1910.0, 1080.0], depth, view, prepass: true },
+                RecordedView { frame, viewport: [1920.0, 1080.0], depth, view: View { jitter: [0.0; 2], ..view }, prepass: false },
+                RecordedView { frame: frame - 2, viewport: [1920.0, 1080.0], depth, view, prepass: true },
+                RecordedView { frame: frame + 1, viewport: [1920.0, 1080.0], depth, view, prepass: false },
+            ]);
+        }
+        assert_eq!(velocity_view(&camera, frame, depth, true), None);
+        let earlier = View { position: [1.01, 2.0, 3.0], ..view };
+        VIEWS.lock().unwrap().extend([
+            RecordedView { frame, viewport: [1920.0, 1080.0], depth, view, prepass: false },
+            RecordedView { frame, viewport: [1920.0, 1080.0], depth, view: earlier, prepass: true },
+        ]);
+        assert_eq!(velocity_view(&camera, frame, depth, false), Some(view));
+        assert_eq!(velocity_view(&camera, frame, depth, true), Some(view));
+        assert_eq!(velocity_view(&camera, frame, depth, true), Some(earlier));
+        assert_eq!(velocity_view(&camera, frame, depth, true), None);
+        VIEWS.lock().unwrap().clear();
     }
 
     #[test]

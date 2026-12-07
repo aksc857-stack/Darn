@@ -10,6 +10,10 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+#[path = "reflection_quality.rs"]
+mod reflection_quality;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -978,7 +982,10 @@ pub fn run(
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
-    diagnostics(&image, &cfg);
+    {
+        reflection_quality::install(&image, hash.as_str())?;
+        diagnostics(&image, &cfg);
+    }
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build
@@ -2391,6 +2398,24 @@ fn apply_title_patches(
     for p in lists.into_iter().flatten().flatten() {
         patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
         names.push(format!("{why}, {}", p.name));
+    }
+    for (name, value, sites) in [
+        ("DARNER_RR_FULL_GRID", "1", build.map(|build| build.rr_full_grid)),
+        ("DARNER_RR_OPAQUE_SSR", "0", build.map(|build| build.rr_opaque_no_ssr)),
+    ] {
+        if !std::env::var_os(name).is_some_and(|setting| setting == value) {
+            continue;
+        }
+        if !ray_reconstruction {
+            println!("title patch    {name}={value} requires Ray Reconstruction");
+        } else if let Some(sites) = sites.filter(|sites| !sites.is_empty()) {
+            for p in sites {
+                patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+                names.push(format!("{name}={value}, {}", p.name));
+            }
+        } else {
+            println!("title patch    {name}={value} requires a supported title build");
+        }
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
     for one in spec.split(',').filter(|p| !p.trim().is_empty()) {

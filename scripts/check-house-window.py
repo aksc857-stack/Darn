@@ -1,39 +1,15 @@
 import argparse
 import csv
 import json
-import math
-import os
 import re
 import sys
 from pathlib import Path
 
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
-if os.name == "nt":
-    import ctypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = ctypes.c_void_p
-    process = ctypes.c_void_p(kernel.GetCurrentProcess())
-    current_mask = ctypes.c_size_t()
-    system_mask = ctypes.c_size_t()
-    if not kernel.GetProcessAffinityMask(process, ctypes.byref(current_mask), ctypes.byref(system_mask)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not kernel.SetProcessAffinityMask(process, ctypes.c_size_t(current_mask.value & 0xFFFFF)):
-        raise ctypes.WinError(ctypes.get_last_error())
-
+from house_window import WINDOW, WINDOW_YAW, Y_BAND, features, load_run, pixels, pose_delta, window_feature_centers
 import numpy as np
 from PIL import Image, ImageDraw
 
 
-START = re.compile(r"sequence capture started frame=(\d+) count=(\d+) base=\[1920, 1080\] roi=\[([\d, ]+)\]")
-FRAME = re.compile(
-    r"sequence frame id=(\d+) rr=(true|false) reset=(true|false).*pre_exposure=([^ ]+)"
-    r".* position=Some\(\[([^\]]+)\]\) forward=Some\(\[([^\]]+)\]\)"
-)
-WINDOW = (1608, 220, 204, 348)
-Y_BAND = (252, 367)
-WINDOW_YAW = (93.3, 95.35)
 POSE_TOLERANCE = (0.10, 0.03)
 ANGULAR_STEP_TOLERANCE = 0.08
 GLASS_NORMAL = np.array([-0.990, 0.140, 0.007], dtype=np.float32)
@@ -43,122 +19,6 @@ LIGHTING = {
     "Shaded trim": (613, 303, 47, 105),
     "Shaded pavement": (60, 950, 245, 80),
 }
-
-
-def load_run(path):
-    replay = json.loads((path / "camera.tape.done").read_text(encoding="utf-8-sig"))
-    if replay["samples"] < 5 or not 4 <= abs(replay["sweep"]) <= 8:
-        raise ValueError(f"{path.name}: the controlled sweep must cover four to eight degrees")
-    capture = None
-    poses = {}
-    with (path / "stderr.txt").open(encoding="utf-8", errors="replace") as log:
-        for line in log:
-            if "Ray Reconstruction sequence" in line:
-                start = START.search(line)
-                frame = FRAME.search(line)
-                if start:
-                    if capture is not None:
-                        raise ValueError(f"{path.name}: use one capture per run")
-                    capture = start
-                if frame:
-                    index, mode, reset, exposure, position, forward = frame.groups()
-                    poses[int(index)] = (mode, reset, float(exposure), [float(v) for v in position.split(",")],
-                                         [float(v) for v in forward.split(",")][:3])
-    if capture is None:
-        raise ValueError(f"{path.name}: missing 1920 by 1080 sequence")
-    first, count = (int(capture[i]) for i in (1, 2))
-    origin_x, origin_y, width, height = (int(v) for v in capture[3].split(","))
-    if not (origin_x <= WINDOW[0] and origin_y <= WINDOW[1]
-            and origin_x + width >= WINDOW[0] + WINDOW[2] and origin_y + height >= WINDOW[1] + WINDOW[3]):
-        raise ValueError(f"{path.name}: capture does not cover the house window crop")
-    cameras = {}
-    previous = None
-    for index in range(first, first + count):
-        state = poses.get(index)
-        if state is None or state[1] != "false" or not math.isfinite(state[2]) or state[2] <= 0:
-            raise ValueError(f"{path.name}: missing pose, reset or exposure error at frame {index}")
-        mode, _, exposure, position, forward = state
-        if not all(math.isfinite(v) for v in position + forward) or math.hypot(*forward) < 0.99:
-            raise ValueError(f"{path.name}: invalid camera pose at frame {index}")
-        yaw = math.degrees(math.atan2(forward[1], forward[0]))
-        cameras[index] = (exposure, position, forward, yaw, abs(yaw - previous) if previous is not None else 0)
-        previous = yaw
-    if len({poses[index][0] for index in cameras}) != 1:
-        raise ValueError(f"{path.name}: upscaler mode changes in the capture")
-    return path, ("RR" if poses[first][0] == "true" else "SR"), (origin_x, origin_y, width, height), cameras
-
-
-def pose_delta(a, b):
-    _, xyz_a, forward_a, _, _ = a
-    _, xyz_b, forward_b, _, _ = b
-    cosine = sum(x * y for x, y in zip(forward_a, forward_b)) / (math.hypot(*forward_a) * math.hypot(*forward_b))
-    return math.degrees(math.acos(max(-1, min(1, cosine)))), math.dist(xyz_a, xyz_b)
-
-
-def pixels(run, frame, rectangle, stage="output"):
-    path, _, (x0, y0, width, height), cameras = run
-    x, y, w, h = rectangle
-    if x < 2 * x0 or y < 2 * y0 or x + w > 2 * (x0 + width) or y + h > 2 * (y0 + height):
-        raise ValueError(f"{path.name}: native pixel crop leaves the sequence")
-    scale = 2 if stage == "output" else 1
-    width, height = width * scale, height * scale
-    raw = path / "frames" / f"sequence-{frame:08}-{stage}-{width}x{height}.rgba16f"
-    if raw.stat().st_size != width * height * 8:
-        raise ValueError(f"{path.name}: invalid {stage} size at frame {frame}")
-    view = np.memmap(raw, dtype="<f2", mode="r", shape=(height, width, 4))
-    divisor = 2 // scale
-    x, y, w, h = (x - 2 * x0) // divisor, (y - 2 * y0) // divisor, w // divisor, h // divisor
-    color = view[y:y + h, x:x + w, :3].astype(np.float32) / cameras[frame][0]
-    if not np.isfinite(color).all():
-        raise ValueError(f"{path.name}: nonfinite native output at frame {frame}")
-    return color
-
-
-def half_width(profile, origin):
-    index = int(profile.argmax())
-    values = profile - np.percentile(profile, 10)
-    if values[index] < 0.006:
-        return None
-    half = values[index] / 2
-    left = right = index
-    while left > 0 and values[left - 1] >= half:
-        left -= 1
-    while right + 1 < len(values) and values[right + 1] >= half:
-        right += 1
-    if left == 0 or right + 1 == len(values):
-        return None
-    a = left - 1 + (half - values[left - 1]) / (values[left] - values[left - 1])
-    b = right + (values[right] - half) / (values[right] - values[right + 1])
-    return float(b - a), float(origin + (a + b) / 2)
-
-
-def features(run, frame, pole, mullion):
-    x1, x2 = pole - 28, mullion - 9
-    y = 2 * Y_BAND[0]
-    h = 2 * (Y_BAND[1] - Y_BAND[0])
-    glass = pixels(run, frame, (x1, y, 56, h))
-    chroma = np.maximum(0, glass[..., 0] - glass[..., 1])
-    samples = [half_width(profile, x1) for profile in np.median(chroma.reshape(23, 10, -1), axis=1)]
-    samples = np.array([profile for profile in samples if profile is not None])
-    if len(samples) < 15 or np.percentile(samples[:, 1], 90) - np.percentile(samples[:, 1], 10) > 16:
-        return None
-    width, center = np.median(samples, axis=0)
-    wood = pixels(run, frame, (x2, y, 18, h)) @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
-    edge = half_width(np.abs(np.diff(np.median(wood, axis=0))), x2)
-    if edge is None or not 6 <= width <= 45 or not 0.5 <= edge[0] <= 3.5:
-        return None
-    input_pixels = pixels(run, frame, (x1, y, 56, h), "input")
-    input_chroma = np.maximum(0, input_pixels[..., 0] - input_pixels[..., 1])
-    input_samples = [half_width(profile, x1 // 2) for profile in np.median(input_chroma.reshape(23, 5, -1), axis=1)]
-    input_samples = [profile for profile in input_samples if profile is not None]
-    if len(input_samples) < 15:
-        return None
-    input_width, input_center = np.median(input_samples, axis=0) * 2
-    return {"pole_width": float(width), "pole_center": float(center), "pole_input_width": input_width,
-            "pole_input_center": float(input_center), "pole_broadening": float(width - input_width),
-            "pole_center_shift": float(center - input_center),
-            "mullion_width": edge[0],
-            "mullion_center": edge[1], "pole_roi": [x1, y, 56, h], "mullion_roi": [x2, y, 18, h]}
 
 
 def guides(run, frames):
@@ -272,6 +132,8 @@ parser = argparse.ArgumentParser(description="Compare or export native house-v19
 parser.add_argument("--baseline", type=Path)
 parser.add_argument("--candidate", type=Path)
 parser.add_argument("--single-run", type=Path, help="Export one RR or SR window sequence")
+parser.add_argument("--scene-motion", type=Path, metavar="RUN", help="Compare scene motion to pole and mullion motion")
+parser.add_argument("--independent-replay", action="store_true", help="Export both runs in their own 90-frame capture order")
 parser.add_argument("--still-frames", type=int, nargs=3, metavar=("BEFORE", "TURN", "SETTLED"),
                     help="Select three still frames for the single-run export")
 parser.add_argument("--baseline-label", default="Baseline")
@@ -280,8 +142,86 @@ parser.add_argument("--output", type=Path, required=True, help="Path prefix for 
 parser.add_argument("--report-only", action="store_true", help="Write the JSON report only")
 parser.add_argument("--probe-gi", action="store_true", help="Compare settled shaded regions and a lit reference")
 args = parser.parse_args()
+if args.scene_motion:
+    if args.baseline or args.candidate or args.single_run or args.still_frames or args.probe_gi or args.independent_replay:
+        parser.error("Use --scene-motion with one run and an output path.")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    report = {"run": str(args.scene_motion), "units": "signed output pixels per DLSS evaluation", "pairs": []}
+    try:
+        run = load_run(args.scene_motion)
+        log = (args.scene_motion / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+        camera_settings = set(re.findall(
+            r"DLSS: upscaling recorded .*?render=\[(\d+), (\d+)\] output=\[(\d+), (\d+)\]"
+            r".*?display_motion_vectors=(\w+).*?mvec_scale=\[([^,]+), ([^\]]+)\]", log,
+        ))
+        if len(camera_settings) != 1:
+            raise ValueError("The log must report one DLSS motion vector scale.")
+        rw, rh, ow, oh, display_motion, sx, sy = camera_settings.pop()
+        if (int(rw), int(rh), int(ow), int(oh), display_motion) != (1920, 1080, 3840, 2160, "false"):
+            raise ValueError("Use 1920×1080 scene motion vectors and 3840×2160 output.")
+        mvec_scale = np.array([float(sx), float(sy)])
+        if not np.isfinite(mvec_scale).all() or (mvec_scale == 0).any():
+            raise ValueError("The scene motion vector scale must be finite and nonzero.")
+        scale = np.array([int(ow), int(oh)]) * mvec_scale
+        report.update(mode=run[1], streamline_mvec_scale=mvec_scale.tolist(), output_pixels_per_vector_unit=scale.tolist(),
+                      vector_direction="current-to-previous", motion_rows_at_render_size=Y_BAND)
+        present_at = {int(frame): int(present) for frame, present in re.findall(
+            r"sequence frame id=(\d+) rr=\w+ reset=false present=(\d+)\b", log)}
+        ox, oy, width, height = run[2]
+        tracked = {frame: features(run, frame, *window_feature_centers(pose[3]))
+                   for frame, pose in run[3].items() if WINDOW_YAW[0] <= pose[3] <= WINDOW_YAW[1]}
+        for frame, current in tracked.items():
+            previous = tracked.get(frame - 1)
+            if not current or not previous or run[3][frame][4] < 0.04:
+                continue
+            filename = args.scene_motion / "frames" / f"sequence-{frame:08}-scene-motion-{width}x{height}.rg16f"
+            if filename.stat().st_size != width * height * 4:
+                raise ValueError(f"Frame {frame} has an invalid scene motion capture size.")
+            motion = np.memmap(filename, dtype="<f2", mode="r", shape=(height, width, 2))
+            pair = {"previous_evaluation": frame - 1, "evaluation": frame, "yaw": run[3][frame][3], "yaw_step": run[3][frame][4],
+                    "present_gap": present_at[frame] - present_at[frame - 1] if frame in present_at and frame - 1 in present_at else None}
+            for label in ("mullion", "pole"):
+                center = current[f"{label}_center"]
+                x = round(center / 2) - ox
+                sample = motion[Y_BAND[0] - oy:Y_BAND[1] - oy, x - 2:x + 3].astype(np.float32)
+                if sample.shape != (Y_BAND[1] - Y_BAND[0], 5, 2) or not np.isfinite(sample).all():
+                    raise ValueError(f"Frame {frame} has invalid scene motion below the {label}.")
+                vector = np.median(sample, axis=(0, 1))
+                pair[label] = {"observed_dx": center - previous[f"{label}_center"],
+                               "scene_predicted_dx": float(-vector[0] * scale[0])}
+            report["pairs"].append(pair)
+        if len(report["pairs"]) < 5:
+            raise ValueError("At least five consecutive moving evaluations must show both features.")
+        report["summary"] = {}
+        one_present = [pair for pair in report["pairs"] if pair["present_gap"] == 1]
+        for group, pairs in (("all", report["pairs"]), ("one_present", one_present)):
+            summary = report["summary"][group] = {"pairs": len(pairs)}
+            if not pairs:
+                continue
+            for label in ("mullion", "pole"):
+                observed, predicted = (np.array([pair[label][field] for pair in pairs]) for field in ("observed_dx", "scene_predicted_dx"))
+                error = observed - predicted
+                summary[label] = {"observed_median_dx": float(np.median(observed)), "scene_predicted_median_dx": float(np.median(predicted)),
+                                  "median_signed_residual": float(np.median(error)), "median_absolute_residual": float(np.median(np.abs(error))),
+                                  "p90_absolute_residual": float(np.percentile(np.abs(error), 90)),
+                                  "median_absolute_residual_reverse_sign": float(np.median(np.abs(observed + predicted))),
+                                  "median_absolute_residual_half_scale": float(np.median(np.abs(observed - predicted / 2))),
+                                  "median_absolute_residual_double_scale": float(np.median(np.abs(observed - predicted * 2))),
+                                  "observed_over_predicted_fit": float((predicted @ observed) / (predicted @ predicted)) if predicted.any() else None}
+        control = report["summary"]["all"]["mullion"]
+        error = control["median_absolute_residual"]
+        if error > 0.5 or control["p90_absolute_residual"] > 1.5 or error >= min(
+            control["median_absolute_residual_reverse_sign"], control["median_absolute_residual_half_scale"],
+            control["median_absolute_residual_double_scale"],
+        ):
+            raise ValueError("The mullion does not confirm the scene vector direction and scale.")
+        report["result"] = "pass"
+    except (KeyError, OSError, ValueError) as error:
+        report.update(result="inconclusive", reason=str(error))
+    finish(report, args.output)
+
 if args.single_run:
-    if args.baseline or args.candidate or args.report_only or args.probe_gi:
+    if args.baseline or args.candidate or args.report_only or args.probe_gi or args.independent_replay:
         parser.error("Use --single-run without comparison options.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {"run": str(args.single_run), "native_window_roi": [2 * value for value in WINDOW]}
@@ -333,8 +273,49 @@ if args.single_run:
     finish(report, args.output)
 
 if not args.baseline or not args.candidate or args.still_frames:
-    parser.error("Use --baseline and --candidate for comparison, or use --single-run for export.")
+    parser.error("Use --baseline and --candidate for comparison, --single-run for export, or --scene-motion for motion analysis.")
 report = {"candidate": str(args.candidate), "baseline": str(args.baseline), "native_window_roi": [2 * v for v in WINDOW]}
+
+if args.independent_replay:
+    if args.probe_gi or args.report_only:
+        parser.error("Use --independent-replay without analysis options.")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        runs = [load_run(args.baseline), load_run(args.candidate)]
+        if any(len(run[3]) != 90 for run in runs):
+            raise ValueError("Each run must have 90 consecutive evaluations and camera poses.")
+        labels = (args.baseline_label, args.candidate_label)
+        frame_times = []
+        for run in runs:
+            manifest = run[0] / "run.json"
+            if manifest.is_file():
+                settings = json.loads(manifest.read_text(encoding="utf-8-sig"))["settings"]
+                if settings.get("DARNER_RR") in ("0", "1") and (settings["DARNER_RR"] == "1") != (run[1] == "RR"):
+                    raise ValueError(f"{run[0].name} did not capture its requested DLSS mode.")
+        w, h = WINDOW[2] * 2, WINDOW[3] * 2 + 25
+        loop = []
+        for ids in zip(*(run[3] for run in runs)):
+            panel = Image.new("RGB", (w * 2, h + 23), (22, 22, 22))
+            ImageDraw.Draw(panel).text((7, 5), "Independent captures | Evaluation order", fill="white")
+            for col, (run, frame, label) in enumerate(zip(runs, ids, labels)):
+                yaw = run[3][frame][3]
+                panel.paste(picture(run, frame, f"{label} | Yaw {yaw:.2f}°"), (w * col, 23))
+            loop.append(panel)
+        movie = args.output.with_suffix(".webp")
+        loop[0].save(movie, save_all=True, append_images=loop[1:], duration=40, loop=0, quality=90, method=3)
+        with Image.open(movie) as check:
+            for frame in range(check.n_frames):
+                check.seek(frame)
+                check.load()
+                frame_times.append(check.info["duration"])
+        if frame_times != [40] * 90:
+            raise ValueError("The replay must contain 90 frames of 40 ms each.")
+        report.update(result="pass", playback_fps=25, frames=90, frame_duration_ms=40, frame_order="independent",
+                      webp_quality=90, modes={"baseline": runs[0][1], "candidate": runs[1][1]},
+                      baseline_frames=list(runs[0][3]), candidate_frames=list(runs[1][3]))
+    except (KeyError, OSError, ValueError) as error:
+        report.update(result="inconclusive", reason=str(error))
+    finish(report, args.output)
 
 if args.probe_gi:
     report.pop("native_window_roi")
@@ -412,6 +393,35 @@ try:
     settled_baseline = set()
     last_candidate_motion = max((frame for frame, camera in candidate[3].items() if camera[4] >= 0.02), default=start_a)
     last_baseline_motion = max((frame for frame, camera in baseline[3].items() if camera[4] >= 0.02), default=start_b)
+    flower_roi = (3282, 940, 80, 170)
+    report["settled_flowers"] = {"output_roi": flower_roi}
+    for side, run, end_motion in (("candidate", candidate, last_candidate_motion),
+                                  ("baseline", baseline, last_baseline_motion)):
+        anchor = run[3][max(run[3])]
+        if not 93.35 <= anchor[3] <= 93.55:
+            continue
+        for stage in ("input", "output"):
+            previous = None
+            changes, red_fraction, frames = [], [], []
+            for index, camera in run[3].items():
+                angle, distance = pose_delta(camera, anchor)
+                if index <= end_motion or angle > 0.01 or distance > 0.002:
+                    previous = None
+                    continue
+                rgb = pixels(run, index, flower_roi, stage)
+                r, g, b = rgb.transpose(2, 0, 1)
+                red_fraction.append(float(np.mean((r > 1.3*g) & (r > 1.2*b) & (r-np.maximum(g, b) > 0.012))))
+                luma = np.log2(np.maximum(rgb @ [0.2126, 0.7152, 0.0722], 0.001))
+                if previous is not None and frames[-1] == index - 1:
+                    delta = luma - previous
+                    changes.append(float(np.percentile(np.abs(delta - np.median(delta)), 90)))
+                previous = luma
+                frames.append(index)
+            report["settled_flowers"].setdefault(side, {})[stage] = {
+                "frames": frames, "consecutive_pairs": len(changes),
+                "median_red_fraction": float(np.median(red_fraction)) if red_fraction else None,
+                "median_p90_local_luma_change_stops": float(np.median(changes)) if len(changes) >= 8 else None,
+            }
     for index, camera in candidate[3].items():
         yaw, step = camera[3:]
         if not WINDOW_YAW[0] <= yaw <= WINDOW_YAW[1]:
@@ -430,8 +440,7 @@ try:
         _, ref, angle, distance, moving = min(ranked)
         if moving and ref in accepted_baseline:
             continue
-        pole = round(3284 + 55 * (yaw - 93.45))
-        mullion = round(3490 + 34 * (yaw - 93.45))
+        pole, mullion = window_feature_centers(yaw)
         observed = features(candidate, index, pole, mullion)
         reference = features(baseline, ref, pole, mullion)
         if observed is None or reference is None or abs(observed["mullion_center"] - reference["mullion_center"]) > 3:

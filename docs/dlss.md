@@ -102,6 +102,10 @@ the logs and what to include.
 | `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
 | `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
 | `DARNER_RR_HIT` | `0` | on | Opaque ray distance from reflection tiles with matching depth and jitter |
+| `DARNER_RR_FULL_GRID` | `1` | off | Trace reflections at DLSS input resolution on the supported Xbox build with RR enabled. |
+| `DARNER_RR_OPAQUE_SSR` | `0` | on | Use the opaque reflection prepass with screen-space tracing disabled. Requires RR on the supported Xbox build. |
+| `DARNER_RR_HW_SAMPLE_RATE` | `half`, `quarter`, `adaptive` | full | Sample a rotating subset of eligible opaque hardware rays. `adaptive` uses quarter rate while the camera holds still. The [House-19 replay](house-v19-captures.md) measures ray counts and reflection detail during a turn. |
+| `DARNER_RR_FILLED_HIT` | `0`, `1` | on with full-grid sparse sampling | Accept a title-filled distance on the full grid when a single nearby ray matches its color, distance and primary surface. Use `1` to test full-rate tracing with filled hits. |
 | `DARNER_RR_CAMERA` | `0` | on | Use `0` to inspect RR with the default camera and the hit-distance guide disabled. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |

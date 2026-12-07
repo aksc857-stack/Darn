@@ -180,35 +180,48 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_particles(parts, counted, None)
+    lower_with_settings(parts, counted, LowerSettings::default())
 }
 
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
-    if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
-        return lower_with_particles(parts, counted_in_threads(parts), Some(knee));
+    let mut settings = LowerSettings::default();
+    if digest == DUST && parts.native.stage == HwStage::Ps {
+        settings.particle_knee = super::particle_knee();
     }
-    lower(parts)
+    if digest == super::OPAQUE_HW_CULL && parts.native.stage == HwStage::Cs {
+        settings.hw_samples = super::hw_sample_setting();
+    }
+    if settings.particle_knee.is_none() && settings.hw_samples.is_none() {
+        return lower(parts);
+    }
+    lower_with_settings(parts, counted_in_threads(parts), settings)
 }
 
-fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
+#[derive(Clone, Copy, Default)]
+struct LowerSettings {
+    particle_knee: Option<f32>,
+    hw_samples: Option<super::HwSamples>,
+}
+
+fn lower_with_settings(parts: &Parts, counted: bool, settings: LowerSettings) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, counted, settings, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered as it was: the
     // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, knee, plan) {
+    match lower_with(parts, counted, settings, plan) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, counted, settings, rayquery::Plan::default())?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -219,14 +232,15 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
     }
 }
 
-fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, rq);
-        lower.particle_knee = knee;
+        lower.particle_knee = settings.particle_knee;
+        lower.hw_samples = settings.hw_samples;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -684,6 +698,7 @@ struct Lower<'a> {
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     particle_knee: Option<f32>,
+    hw_samples: Option<super::HwSamples>,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     particle_source_scale: Option<(usize, V)>,
@@ -2060,6 +2075,7 @@ impl<'a> Lower<'a> {
             mode16: round16::Mode::Default,
             code_table: None,
             particle_knee: None,
+            hw_samples: None,
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
@@ -12449,6 +12465,64 @@ impl<'a> Lower<'a> {
                 self.s.m.cmp(c, p, a, b)
             }
             _ => return Err(inst.name()),
+        };
+        let r = if let Some(samples) = self.hw_samples
+            && inst.machine.offset == 0x0a4c
+            && inst.name() == "v_cmpx_ne_u32"
+        {
+            let native = |offset| {
+                self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == offset)
+            };
+            let layer = native(0x0038).and_then(|i| i.read(Reg::S(6))).ok_or("reflection layer")?;
+            let x = native(0x0194).and_then(|i| i.write(Reg::V(2))).ok_or("reflection texel X")?;
+            let y = native(0x0198).and_then(|i| i.write(Reg::V(3))).ok_or("reflection texel Y")?;
+            let layer = self.i32_of(layer)?;
+            let x = self.i32_of(x)?;
+            let y = self.i32_of(y)?;
+            let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
+            let m = &mut self.s.m;
+            let (x, y, phase_frame) = if samples.tile {
+                let one = m.i32(1);
+                let parity = m.bin(c, Bin::Xor, x, y);
+                let diagonal = m.bin(c, Bin::And, parity, one);
+                let local_y = m.bin(c, Bin::And, y, one);
+                let row = m.bin(c, Bin::Shl, local_y, one);
+                let phase = m.bin(c, Bin::Or, row, diagonal);
+                let tile_x = m.bin(c, Bin::LShr, x, one);
+                let tile_y = m.bin(c, Bin::LShr, y, one);
+                (tile_x, tile_y, m.bin(c, Bin::Add, frame, phase))
+            } else {
+                (x, y, frame)
+            };
+            let salt_x = m.i32(0x9e3779b1);
+            let salt_y = m.i32(0x85ebca77);
+            let x = m.bin(c, Bin::Mul, x, salt_x);
+            let y = m.bin(c, Bin::Mul, y, salt_y);
+            let hash = m.bin(c, Bin::Xor, x, y);
+            let sixteen = m.i32(16);
+            let mixed = m.bin(c, Bin::LShr, hash, sixteen);
+            let hash = m.bin(c, Bin::Xor, hash, mixed);
+            let salt = m.i32(0x7feb352d);
+            let hash = m.bin(c, Bin::Mul, hash, salt);
+            let fifteen = m.i32(15);
+            let mixed = m.bin(c, Bin::LShr, hash, fifteen);
+            let hash = m.bin(c, Bin::Xor, hash, mixed);
+            let phase = m.bin(c, Bin::Add, hash, phase_frame);
+            let period_mask = m.i32(4 / samples.quarters - 1);
+            let phase = m.bin(c, Bin::And, phase, period_mask);
+            let zero = m.i32(0);
+            let keep = m.cmp(c, pred::EQ, phase, zero);
+            let other_layer = m.cmp(c, pred::NE, layer, zero);
+            let keep = m.bin(c, Bin::Or, keep, other_layer);
+            let keep = if samples.adaptive {
+                let full_rate = m.cmp(c, pred::SLT, frame, zero);
+                m.bin(c, Bin::Or, keep, full_rate)
+            } else {
+                keep
+            };
+            m.bin(c, Bin::And, r, keep)
+        } else {
+            r
         };
         self.lane_bits_for(inst, r);
         Ok(())
