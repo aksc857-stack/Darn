@@ -443,10 +443,18 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     if p.has(at) {
         return true;
     }
+    // Another thread's rewrite failed here meanwhile.
+    if p.left.contains(&at) {
+        return false;
+    }
     let done = 'done: {
         let (new, stub_len) = match what {
-            // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
-            ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => (vec![0xf3, 0x90, 0x90], 0),
+            // SDM vol. 2B, PAUSE: F3 90. The rest nops (90).
+            ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
+                let mut new = vec![0xf3, 0x90];
+                new.resize(len, 0x90);
+                (new, 0)
+            }
             _ => {
                 if p.full_for(at) {
                     let Some(block) = fresh else {
@@ -1027,6 +1035,24 @@ mod tests {
         assert!(patched().left.contains(&at));
         assert!(takes_no_room(|| assert!(!rewrite(at, what, 6))));
         assert!(!patched().has(at));
+        // Listed once: the later tries returned before getting that far.
+        assert_eq!(patched().left.iter().filter(|&&a| a == at).count(), 1);
+    }
+
+    /// A place whose stub is made but which `put` then refuses (`VirtualProtect` fails: its page
+    /// is not committed) takes no room, and is remembered.
+    #[test]
+    fn a_stub_whose_place_put_refuses_takes_no_room() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        let _stubs = making_stubs();
+        // A fresh place each try: `rewrite` never reads it, and `put` fails on it.
+        assert!(takes_no_room(|| {
+            let at = block() + 0x1000;
+            // SAFETY: a page of our own fresh block, nothing in it.
+            assert_ne!(unsafe { VirtualFree(at as *mut _, 0x1000, MEM_DECOMMIT) }, 0);
+            assert!(!rewrite(at, ConsoleOnly::ClzeroLoop { end_reg: 10 }, 12));
+            assert!(patched().left.contains(&at));
+        }));
     }
 
     /// Whether `f` leaves the stub block as it was, in one of three tries: `crash.rs`'s tests run
