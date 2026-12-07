@@ -372,7 +372,8 @@ fn log_line(file: &Mutex<std::fs::File>, line: &str) {
 
 /// The lines of `reader` up to its end, bad UTF-8 turned into U+FFFD instead of stopping at
 /// the first such line (`BufRead::lines` ends there, the rest of the child's output would be
-/// lost, and its pipe left to fill). `\n` and `\r\n` are taken off.
+/// lost, and its pipe left to fill). Only the terminator is taken off, `\n` or `\r\n`: a `\r` that
+/// is part of the text (`text\r\r\n`, or a last line ending in `\r` with no `\n`) stays.
 fn lossy_lines(reader: impl std::io::Read) -> impl Iterator<Item = String> {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
@@ -383,7 +384,8 @@ fn lossy_lines(reader: impl std::io::Read) -> impl Iterator<Item = String> {
             Ok(0) | Err(_) => None,
             Ok(_) => {
                 let line = String::from_utf8_lossy(&bytes);
-                Some(line.trim_end_matches(['\n', '\r']).to_owned())
+                let text = line.strip_suffix('\n').map_or(&*line, |rest| rest.strip_suffix('\r').unwrap_or(rest));
+                Some(text.to_owned())
             }
         }
     })
@@ -1015,6 +1017,15 @@ mod tests {
         assert_eq!(lines, ["first", "bad \u{fffd}\u{fffd} here", "last, no newline"]);
         assert_eq!(lossy_lines(&b""[..]).count(), 0);
         assert_eq!(lossy_lines(&b"\n\n"[..]).collect::<Vec<_>>(), ["", ""]);
+    }
+
+    #[test]
+    fn only_the_line_terminator_is_taken_off_not_a_carriage_return_in_the_text() {
+        let bytes: &[u8] = b"a\r\r\nb\r\nc\nd\r";
+        let lines: Vec<String> = lossy_lines(bytes).collect();
+        assert_eq!(lines, ["a\r", "b", "c", "d\r"]);
+        assert_eq!(lossy_lines(&b"\r\n"[..]).collect::<Vec<_>>(), [""]);
+        assert_eq!(lossy_lines(&b"\r"[..]).collect::<Vec<_>>(), ["\r"]);
     }
 
     #[test]
