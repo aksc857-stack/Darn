@@ -2247,6 +2247,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     {
         return;
     }
+    // The copy is about to be replaced: mark it lifted now so the state
+    // matches the GPU.
+    quality::mark_lifted(r);
     // One the host GPU wrote holds what title memory does not: made again
     // from title memory it lost it (a baked make-up copied into such a
     // view's resource went black when the face came closer; ScarlettPort,

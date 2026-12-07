@@ -269,13 +269,16 @@ static LIFTS: AtomicU64 = AtomicU64::new(0);
 /// more, stay cut; with the card at its line nothing is lifted. True if `r`
 /// is lifted now.
 pub(super) fn lift(r: &Resource, have: u32, asked: u32) -> bool {
-    if !lift_wanted(r.host.cut.load(Relaxed), have, asked, ROOM.load(Relaxed), grow_on()) {
-        return false;
-    }
+    lift_wanted(r.host.cut.load(Relaxed), have, asked, ROOM.load(Relaxed), grow_on())
+}
+
+/// Change a cut texture's state to lifted, once. Called only when the copy
+/// is actually being replaced, so the state never says "lifted" while the
+/// copy on the GPU is still cut.
+pub(super) fn mark_lifted(r: &Resource) {
     if r.host.cut.compare_exchange(CUT, LIFTED, Relaxed, Relaxed).is_ok() {
         LIFTS.fetch_add(1, Relaxed);
     }
-    true
 }
 
 /// [`lift`]'s rule, pure: a cut texture (`cut` is [`CUT`]) whose copy begins
@@ -342,7 +345,10 @@ pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<
         let decided = kind_why(r).and_then(|()| {
             if aliased || crate::texture::host_wrote(this as usize) { Err(Why::AliasOrWritten) } else { Ok(()) }
         });
-        r.host.cut.store(if decided.is_ok() { CUT } else { NOT_CUT }, Relaxed);
+        let new_state = if decided.is_ok() { CUT } else { NOT_CUT };
+        // Only store if still undecided (0), so a concurrent lift (which
+        // sets LIFTED) is not clobbered.
+        let _ = r.host.cut.compare_exchange(0, new_state, Relaxed, Relaxed);
         decided?;
     }
     why_not_desc(&r.desc, q, from)
