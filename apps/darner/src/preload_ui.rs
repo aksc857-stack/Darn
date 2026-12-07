@@ -318,18 +318,7 @@ fn log_path() -> Option<std::path::PathBuf> {
     const PREFIX: &str = "darner-preload-";
     let logs = crate::play::home().ok()?.join("logs");
     std::fs::create_dir_all(&logs).ok()?;
-    let mut old: Vec<_> = std::fs::read_dir(&logs)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
-        .map(|e| (e.file_name(), e.path()))
-        .collect();
-    // The stamp in the name sorts by time.
-    old.sort();
-    for (_, gone) in old.iter().rev().skip(4) {
-        let _ = std::fs::remove_file(gone);
-    }
+    crate::play::rotate_logs(&logs, &[PREFIX], 4);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     Some(logs.join(format!("{PREFIX}{}-{}.log", crate::play::stamp(now), std::process::id())))
 }

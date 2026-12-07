@@ -1650,18 +1650,7 @@ pub(crate) fn stamp(seconds: u64) -> String {
 /// left without a log.
 fn log_file(logs: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
-    // By their stamps, not their names: by name, "darner-play-" sorts
-    // before "play-", and the older logs were kept while ours went.
-    let mut old: Vec<(String, PathBuf)> = std::fs::read_dir(logs)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| Some((log_stamp(&e.file_name().to_string_lossy())?.to_owned(), e.path())))
-        .collect();
-    old.sort();
-    for (_, gone) in old.iter().rev().skip(9) {
-        let _ = std::fs::remove_file(gone);
-    }
+    rotate_logs(logs, &[LOG_PREFIX, "victory-nvidia-play-", "play-"], 9);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
@@ -1670,11 +1659,34 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 /// are `darner-nvidia-<date>-<time>-<pid>.log`, kept apart from these).
 const LOG_PREFIX: &str = "darner-play-";
 
-/// The stamp of a log name of ours, or of one from before: `play-` until
-/// 2026-11-27, then `victory-nvidia-play-` until the name was Darner (the
-/// folder carried over keeps them). `None` for other files.
-fn log_stamp(name: &str) -> Option<&str> {
-    [LOG_PREFIX, "victory-nvidia-play-", "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
+/// Keeps the newest generated logs across the given prefixes. Sorting by the stamp
+/// keeps the launcher's earlier log names in the same chronology.
+pub(crate) fn rotate_logs(logs: &Path, prefixes: &[&str], keep: usize) {
+    let mut old: Vec<_> = std::fs::read_dir(logs)
+        .into_iter().flatten().flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let stamp = log_stamp(name.to_str()?, prefixes)?;
+            entry.file_type().ok()?.is_file().then(|| (stamp.to_owned(), entry.path()))
+        })
+        .collect();
+    old.sort();
+    for (_, path) in old.iter().rev().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn log_stamp<'a>(name: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let stem = name.strip_suffix(".log")?;
+    let (prefix, stamp) = prefixes.iter().find_map(|&prefix| stem.strip_prefix(prefix).map(|stamp| (prefix, stamp)))?;
+    let (date, rest) = stamp.split_once('-')?;
+    let time = match rest.split_once('-') {
+        Some((time, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => time,
+        None if prefix == "play-" => rest, // Early play logs predate the PID suffix.
+        _ => return None,
+    };
+    (date.len() == 8 && time.len() == 6 && date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit()))
+        .then_some(stamp)
 }
 
 /// Preparation can fail before the tracing subscriber has a log file.
@@ -3112,7 +3124,10 @@ mod tests {
         for hour in 10..13 {
             names.push(format!("{LOG_PREFIX}20261202-{hour}0000-1.log"));
         }
-        names.push("notes.txt".into());
+        names.extend([
+            "notes.txt", "darner-play-20261001-120000-1.log.zip",
+            "play-20261001-120000-1-copy.log", "victory-nvidia-play-notes.log",
+        ].map(str::to_owned));
         for name in &names {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
@@ -3124,6 +3139,29 @@ mod tests {
         let mut kept: Vec<String> = names[7..].to_vec();
         kept.sort();
         assert_eq!(left, kept, "the nine newest and the other file; the new log makes ten");
+    }
+
+    #[test]
+    fn preload_rotation_preserves_report_copies_and_only_counts_generated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        for day in 1..=5 {
+            std::fs::write(folder.join(format!("darner-preload-202612{day:02}-120000-12.log")), "log").unwrap();
+        }
+        let archive = folder.join("darner-preload-20261101-120000-12.log.zip");
+        let note = folder.join("darner-preload-20261101-120000-notes.log");
+        let directory = folder.join("darner-preload-20261231-120000-7.log");
+        std::fs::write(&archive, "report").unwrap();
+        std::fs::write(&note, "note").unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        rotate_logs(folder, &["darner-preload-"], 4);
+        assert_eq!(std::fs::read(archive).unwrap(), b"report");
+        assert_eq!(std::fs::read(note).unwrap(), b"note");
+        assert!(directory.is_dir());
+        for day in 1..=5 {
+            assert_eq!(folder.join(format!("darner-preload-202612{day:02}-120000-12.log")).exists(), day > 1);
+        }
+        assert_eq!(log_stamp("play-20261125-120000.log", &["play-"]), Some("20261125-120000"));
     }
 
     /// A fetch that stopped after the interposer is not a finished one.
