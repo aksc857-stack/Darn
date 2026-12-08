@@ -4749,13 +4749,19 @@ mod binds {
     }
 
     /// The value of a `name = value` line (case aside), comments cut.
+    /// A leading UTF-8 BOM is stripped before the name is compared, and `;` starts an inline
+    /// comment the same way `mnk.rs` parses bindings.ini.
     fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-        let (k, v) = line.split('#').next()?.split_once('=')?;
+        let line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        let (k, v) = line.split(['#', ';']).next()?.split_once('=')?;
         k.trim().eq_ignore_ascii_case(name).then_some(v)
     }
 
+    /// `name` set to `value` (its first line replaced, others of it dropped), written.
+    /// A leading UTF-8 BOM, if any, is kept on write.
     fn with(text: &str, name: &str, value: &str) -> String {
         let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let bom = text.starts_with('\u{FEFF}');
         let mut out: Vec<String> = Vec::new();
         let mut done = false;
         for line in text.lines() {
@@ -4771,7 +4777,11 @@ mod binds {
         if !done {
             out.push(format!("{name} = {value}"));
         }
-        out.join(end) + end
+        let mut result = out.join(end) + end;
+        if bom {
+            result.insert(0, '\u{FEFF}');
+        }
+        result
     }
 
     /// A key as the bindings file names it (what the input module reads).
@@ -5653,6 +5663,34 @@ mod tests {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(drawable(line), "{line}");
         }
+    }
+
+    #[test]
+    fn binds_setting_strips_bom_and_semicolon_comment_issue_873() {
+        // A leading UTF-8 BOM is stripped before the name is compared: rebinding Y replaces
+        // the first row instead of appending a second one (issue #873).
+        let text = "\u{FEFF}Y = F\r\nRT = Mouse1\r\nY = G\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "\u{FEFF}Y = E\r\nRT = Mouse1\r\n");
+        let b = binds::Binds::of(&edited);
+        assert_eq!(b.value("Y"), "E");
+        assert_eq!(b.value("RT"), "MOUSE1");
+
+        // `;` starts an inline comment, same as mnk.rs parses bindings.ini.
+        let text = "Y = F ; car\r\nRT = Mouse1\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "Y = E\r\nRT = Mouse1\r\n");
+        let b = binds::Binds::of(&edited);
+        assert_eq!(b.value("Y"), "E");
+    }
+
+    #[test]
+    fn binds_without_bom_is_unchanged_issue_873() {
+        let text = "Y = F\r\nRT = Mouse1\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "Y = E\r\nRT = Mouse1\r\n");
+        // The BOM is not added when the file had none.
+        assert!(!edited.starts_with('\u{FEFF}'));
     }
 
     /// A wait for a key ends when another program comes in front, before any key is asked
