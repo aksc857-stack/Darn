@@ -3331,6 +3331,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 // on this switch, `dlssfg.rs:2010-2013`).
                 constants.reset = abi::TRUE;
                 tracing::info!(real, "DLSS Frame Generation: the camera inputs changed source, so generation restarts");
+            } else if last < 0 && real {
+                // The first present the title's camera reaches. Without it
+                // the run where poses arrive from the first frame and the
+                // run where none ever does log the same nothing, and a
+                // game test could not tell the two apart (the #844 A/B
+                // session on Windows, 2026-12-08: no line appeared, and
+                // nothing else said why).
+                tracing::info!("DLSS Frame Generation: generation receives the title's camera from this present");
             }
             match pose {
                 Some(pose) => {
