@@ -9,25 +9,37 @@ const WATER_RESOLVE: [u8; 16] = [
     0x5f, 0x1d, 0x2f, 0x31, 0x5d, 0x91, 0xa7, 0x86, 0x18, 0x33, 0x66, 0xa8, 0x09, 0x93, 0xc7, 0x85,
 ];
 
+/// `sr_denoising:CS_TemporalResolveAlpha` (1069ceb574bc92ca).
+const ALPHA_RESOLVE: [u8; 16] = [
+    0x69, 0xc8, 0xca, 0x4f, 0x25, 0x30, 0xb5, 0x64, 0x81, 0x86, 0x1f, 0x58, 0x57, 0x13, 0xbc, 0xe7,
+];
+
 /// A reflection resolve whose store takes the current sample: the table dwords of the current
 /// color and of the two outputs (one R32_UINT target), and the host word that gives the extent.
 #[derive(Clone, Copy)]
 pub(super) struct Resolve {
     input: u32,
     outputs: [u32; 2],
-    /// The ray word of each texel of the ray grid: -1 without a ray, bit 29 for a texel the
-    /// resolve fills from a neighbour (`CS_TemporalResolveWater` 0x02b8..0x02f4).
+    /// The ray word of each texel of the ray grid: -1 without a ray.
     owner: Option<u32>,
+    /// The ray word bits of a texel that keeps the resolve's own result.
+    filled: u32,
     extent: u32,
 }
 
-const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, extent: 0 };
+const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, extent: 0 };
 /// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
 /// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
 /// leaves 0 on the full grid, so three of four pixels take a random texel within 1.5 texels
 /// instead of their own. With [`crate::emit::own_rays`] each pixel with a ray stores that ray's
-/// sample.
-const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), extent: crate::emit::WATER_RESOLVE_EXTENT };
+/// sample. A texel with bit 29 keeps the resolve's fill (`CS_TemporalResolveWater` 0x02b8..0x02f4).
+const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, extent: crate::emit::WATER_RESOLVE_EXTENT };
+/// The alpha resolve (glass) has the water resolve's table layout. At the panes of the porch
+/// window (deck save) 0.24 of the ray words are plain and 0.72 have bit 29; both hold a sample
+/// of their own at dword 72. With the store at the plain words only, the reflected tree stays a
+/// mosaic (output error at rest 0.0041, p90 0.118, at the pane with the near leaves); at every
+/// texel with a ray it is 0.0017 (0.028), against 0.0090 (0.054) with stock SR.
+const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, extent: crate::emit::WATER_RESOLVE_EXTENT };
 
 pub const REFLECTION_STRIPE_BIT: u32 = 1 << 31;
 #[cfg(feature = "diagnostics")]
@@ -75,6 +87,7 @@ fn resolve(digest: [u8; 16]) -> Option<Resolve> {
     match digest {
         OPAQUE_RESOLVE if raw_reflection_enabled() => Some(OPAQUE),
         WATER_RESOLVE if crate::emit::own_rays() => Some(WATER),
+        ALPHA_RESOLVE if crate::emit::own_rays() => Some(ALPHA),
         _ => None,
     }
 }
@@ -211,7 +224,7 @@ impl Lower<'_> {
                 let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
                 let m = &mut self.s.m;
                 let word = m.extract(c, word, 0);
-                let (none, filled) = (m.i32(u32::MAX), m.i32(1 << 29));
+                let (none, filled) = (m.i32(u32::MAX), m.i32(resolve.filled));
                 let traced = m.cmp(c, pred::NE, word, none);
                 let flag = m.bin(c, Bin::And, word, filled);
                 let own = m.cmp(c, pred::EQ, flag, zero);

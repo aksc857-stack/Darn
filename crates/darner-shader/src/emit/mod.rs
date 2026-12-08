@@ -248,7 +248,7 @@ pub(crate) const RAY_NUMBERS_CVT: usize = 0x1ab8;
 pub(crate) const RAY_NUMBERS_PIXEL: usize = 0x0328;
 pub(crate) const RAY_NUMBERS_TRY: usize = 0x1a90;
 
-/// `USER_REFLECTION_RESOLVE` dword of the water resolve's extent (0: the opaque resolve's).
+/// `USER_REFLECTION_RESOLVE` dword of the extent of the water or alpha resolve (0: the opaque resolve's).
 pub const WATER_RESOLVE_EXTENT: u32 = 16;
 
 /// The prepass whose sample-table numbers [`RayNumbers`] replaces.

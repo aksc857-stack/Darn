@@ -2760,9 +2760,9 @@ impl State {
         (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32
     }
 
-    /// The extent of `CS_TemporalResolveWater`'s output when its ray grid (current color at table
-    /// dword 72, ray word at 40) is the output's size and both outputs (80, 88) are one R32_UINT
-    /// texture; else none, and the resolve stores its own result.
+    /// The extent of the output of `CS_TemporalResolveWater` or `CS_TemporalResolveAlpha` when its
+    /// ray grid (current color at table dword 72, ray word at 40) is the output's size and both
+    /// outputs (80, 88) are one R32_UINT texture; else none, and the resolve stores its own result.
     fn water_resolve_extent(&self) -> Option<u32> {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
         let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
@@ -2780,7 +2780,13 @@ impl State {
                     && shapes.iter().all(|s| s.is_some_and(|s| s.1 == shapes[2].map_or(0, |o| o.1) && s.2 == shapes[2].map_or(0, |o| o.2)))
                     && shapes[2].is_some_and(|s| s.0 == DXGI_FORMAT_R32_UINT.0 && s.1 <= u64::from(u16::MAX) && s.2 <= u32::from(u16::MAX));
                 static LOGGED: std::sync::Once = std::sync::Once::new();
-                LOGGED.call_once(|| tracing::warn!(fits, ?shapes, same = output == alias, "RR water resolve: ray grid (color, ray word) and output (format, width, height)"));
+                LOGGED.call_once(|| {
+                    if fits {
+                        tracing::info!(?shapes, "RR water or alpha resolve: the raw store is on (color, ray word, output: format, width, height)");
+                    } else {
+                        tracing::warn!(?shapes, same = output == alias, "RR water or alpha resolve: unexpected ray grid or output, the resolve keeps its own store");
+                    }
+                });
                 fits.then(|| shapes[2].map(|s| s.1 as u32 | s.2 << 16)).flatten()
             }
             _ => {
