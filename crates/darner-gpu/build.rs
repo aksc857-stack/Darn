@@ -4,9 +4,16 @@
 //! out, and of `Cargo.lock` only the packages the translator is built from:
 //! an edit that changes neither used to translate every shader again. The
 //! form entries are kept in has its own number, `shader_cache::FORMAT`.
+//!
+//! Also compiles the replacement shaders (`shaders/replace/`, its
+//! `README.md`) and builds them into the crate ([`replacements`]), so that
+//! `DARNER_SHADER_REPLACE=1` needs no folder beside the executable
+//! (`src/pipeline/replace.rs` unpacks them into the cache folder).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -245,6 +252,180 @@ fn locked(lock: &str, root: &str) -> String {
         .collect()
 }
 
+/// A replacement's stage names and dxc's target profiles (larp's
+/// `apps/larp/build.rs`, `STAGES`; the stages `src/pipeline/replace.rs` reads).
+const REPLACEMENT_STAGES: [(&str, &str); 4] =
+    [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+
+/// The target profile of a file named `<16 lower-case hex>.<stage>` (without
+/// its extension); `None` for any other name.
+fn replacement_profile(name: &str) -> Option<&'static str> {
+    let (hash, stage) = name.split_once('.')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    REPLACEMENT_STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The newest include (`*.hlsli`, `*.h`) under `dir`, by modification time.
+fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            newest_include(&path, newest);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            *newest = (*newest).max(modified(&path));
+        }
+    }
+}
+
+/// The compiler: the one `DXC` names, else on a Windows host the newest of
+/// the Windows Kits, else `dxc` on the path (as larp's build).
+fn dxc() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    if cfg!(windows) {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("dxc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    "dxc".into()
+}
+
+/// Why one file did not compile.
+enum Failed {
+    /// No compiler: the build goes on without built-in replacements.
+    NoCompiler(String),
+    /// The compiler refused the file: the build stops.
+    Source(String),
+}
+
+/// One file compiled with larp's flags. Written beside the output and
+/// renamed, so a reader never sees half a file, and on failure the old
+/// output stays. Validation stays on (dxc's default): it writes the
+/// container's hash, without which D3D12 refuses the shader outside
+/// developer mode.
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Failed> {
+    let part = to.with_extension("dxil.part");
+    let run = Command::new(dxc)
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
+        .arg(from)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| Failed::NoCompiler(format!("dxc ({}) did not start: {e}", dxc.display())))?;
+    if !run.status.success() {
+        return Err(Failed::Source(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr))));
+    }
+    std::fs::rename(&part, to).map_err(|e| Failed::Source(format!("{}: {e}", to.display())))
+}
+
+/// Compiles `<root>/shaders/replace/<16 hex>.<stage>.hlsl` into
+/// `OUT_DIR/shader-replace/<16 hex>.<stage>.dxil` when that is missing or
+/// older than its source or any include, copies a `.views` or `.interface`
+/// file beside it, and writes `OUT_DIR/replacements.rs`: the files, built in
+/// with `include_bytes!`, and a name for the set (`BUILT_IN_SET`, the first
+/// 16 hex digits of the BLAKE3 of every name and its bytes), which names the
+/// folder they are unpacked into. A misnamed file, or one dxc refuses, fails
+/// the build. With no compiler the build goes on with no built-in files and
+/// a warning. Includes (`*.hlsli`) and the `README.md` are not built in.
+fn replacements(root: &Path) {
+    let sources = root.join("shaders").join("replace");
+    println!("cargo:rerun-if-changed={}", sources.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let out = out_dir.join("shader-replace");
+    let mut paths: Vec<PathBuf> =
+        std::fs::read_dir(&sources).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut include = None;
+    newest_include(&sources, &mut include);
+    let mut compiler: Option<PathBuf> = None;
+    let mut no_compiler: Option<String> = None;
+    let mut failed: Vec<String> = Vec::new();
+    let mut built: Vec<(String, PathBuf)> = Vec::new();
+    for path in &paths {
+        let (Some(name), Some(kind)) =
+            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+        else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "views" | "interface") {
+            continue;
+        }
+        let Some(profile) = replacement_profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+            continue;
+        };
+        std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+        let from = modified(path);
+        if kind != "hlsl" {
+            let to = out.join(format!("{name}.{kind}"));
+            if std::fs::read(&to).ok() != std::fs::read(path).ok()
+                && let Err(e) = std::fs::copy(path, &to)
+            {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+            built.push((format!("{name}.{kind}"), to));
+            continue;
+        }
+        let to = out.join(format!("{name}.dxil"));
+        let current = modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !current && no_compiler.is_none() {
+            match compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+                Ok(()) => {}
+                Err(Failed::NoCompiler(why)) => no_compiler = Some(why),
+                Err(Failed::Source(why)) => failed.push(why),
+            }
+        }
+        built.push((format!("{name}.dxil"), to));
+    }
+    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if let Some(why) = &no_compiler {
+        println!(
+            "cargo:warning=replacement shaders not built in: {why}; name the compiler in DXC \
+             (DARNER_SHADER_REPLACE=1 then finds none)"
+        );
+        built.clear();
+    }
+    let mut set = blake3::Hasher::new();
+    let mut list = String::new();
+    for (name, path) in &built {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        set.update(name.as_bytes());
+        set.update(&(bytes.len() as u64).to_le_bytes());
+        set.update(&bytes);
+        list.push_str(&format!("    ({name:?}, include_bytes!({:?})),\n", path.display().to_string()));
+    }
+    let set = set.finalize().to_hex();
+    let text = format!(
+        "// Written by build.rs (`replacements`) from shaders/replace/.\n\
+         /// The built-in replacement files: name, bytes.\n\
+         pub(super) const BUILT_IN: &[(&str, &[u8])] = &[\n{list}];\n\
+         /// The set's name: the folder the files are unpacked into.\n\
+         pub(super) const BUILT_IN_SET: &str = {:?};\n",
+        &set.as_str()[..16]
+    );
+    let file = out_dir.join("replacements.rs");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&file, text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    }
+}
+
 fn main() {
     // `--cfg darner_pgo_gen`: passed by scripts\pgo.ps1 for the instrumented build only
     // (`exit_after_world` in src/host.rs says what it does).
@@ -286,6 +467,7 @@ fn main() {
         hash.update(bytes.as_bytes());
     }
     println!("cargo:rerun-if-changed=build.rs");
+    replacements(&root);
     // D3D12 Memory Allocator and Darner's C functions over it (`d3d12ma/`),
     // for `src/texheap.rs` (`DARNER_TEXHEAP`). Only a Windows target has D3D12.
     println!("cargo:rerun-if-changed=d3d12ma");
