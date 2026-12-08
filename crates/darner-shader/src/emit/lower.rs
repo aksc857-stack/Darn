@@ -191,7 +191,7 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
     if digest == DUST && parts.native.stage == HwStage::Ps {
         settings.particle_knee = super::particle_knee();
     }
-    if digest == super::OPAQUE_HW_CULL && parts.native.stage == HwStage::Cs {
+    if digest == super::RAY_BUDGET_CULL && parts.native.stage == HwStage::Cs {
         settings.hw_samples = super::hw_sample_setting();
     }
     settings.resolve_store = reflection_color::table(parts, digest);
@@ -12679,8 +12679,9 @@ impl<'a> Lower<'a> {
                 keep
             };
             if samples.quarters == 4 {
-                let opaque = m.cmp(c, pred::EQ, layer, zero);
-                m.bin(c, Bin::Or, r, opaque)
+                let two = m.i32(2);
+                let opaque_or_glass = m.cmp(c, pred::IULT, layer, two);
+                m.bin(c, Bin::Or, r, opaque_or_glass)
             } else {
                 m.bin(c, Bin::And, r, keep)
             }

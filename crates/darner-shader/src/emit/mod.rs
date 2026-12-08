@@ -188,7 +188,12 @@ pub fn particle_knee() -> Option<f32> {
     })
 }
 
-const OPAQUE_HW_CULL: [u8; 16] = [
+/// `sr_tracing:CS_RayBudgeting_Cull_RayBinning` (03e3e26783a5799b), dispatched once per layer
+/// with the layer in s6: 0 opaque, 1 glass, 2 water. A ray it culls gets bit 29 in its ray word
+/// (0x0b84). It keeps every ray, three, two or one of four by a rate that it computes from the
+/// budget in the frame constants (0x230 + 16 * layer) and the ray counts of the frame. On the
+/// full grid it culls 0.75 of the glass rays at the porch window panes (deck save).
+const RAY_BUDGET_CULL: [u8; 16] = [
     0x46, 0x5a, 0x92, 0x75, 0xaf, 0x3b, 0xb2, 0xb2, 0xd1, 0x75, 0x0b, 0xf4, 0x5f, 0x96, 0x21, 0xa6,
 ];
 
@@ -326,7 +331,7 @@ pub fn rr_opaque_without_ssr() -> bool {
     rr_route("DARNER_RR_OPAQUE_SSR", "1")
 }
 
-/// Every opaque reflective pixel traces its own ray in every frame (`DARNER_RR_OWN_RAYS=0`: the
+/// Every opaque and glass reflective pixel traces its own ray in every frame (`DARNER_RR_OWN_RAYS=0`: the
 /// title's ray budget and its reflection dither).
 pub fn own_rays() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -353,7 +358,7 @@ pub fn sample_cycle_for(container: &[u8]) -> bool {
 }
 
 pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
-    if container.starts_with(b"DXBC") && container.get(4..20) == Some(&OPAQUE_HW_CULL) {
+    if container.starts_with(b"DXBC") && container.get(4..20) == Some(&RAY_BUDGET_CULL) {
         hw_sample_setting()
     } else {
         None
@@ -363,7 +368,7 @@ pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
 pub fn hw_sample_setting() -> Option<HwSamples> {
     static SAMPLES: std::sync::OnceLock<Option<HwSamples>> = std::sync::OnceLock::new();
     *SAMPLES.get_or_init(|| {
-        // Four quarters: every opaque ray the prepass marks is traced, past the title's budget.
+        // Four quarters: every opaque and glass ray the prepass marks is traced, past the title's budget.
         if own_rays() {
             return Some(HwSamples { quarters: 4, tile: false, adaptive: false });
         }
