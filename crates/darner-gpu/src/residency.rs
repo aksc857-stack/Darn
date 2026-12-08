@@ -540,8 +540,22 @@ fn take_line(written: &AtomicU64, was: u64, now: u64, passed: bool) -> bool {
 static CARD_OVER: AtomicBool = AtomicBool::new(false);
 /// When the line was last written ([`crate::host::coarse_ms`]).
 static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
-/// The looks since the last line, and those over the target.
-static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The looks since the last line and those over the target, in one word ([`look_count`]), so that
+/// a line takes both from the same looks. (Counted in two adds and taken in two swaps, a look could
+/// fall half in one line and half in the next: its "over" in this line and itself in the next, or
+/// the other way round.)
+static CARD_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// What one look adds to [`CARD_LOOKS`]: one look in the low half, and one in the high half if it
+/// is over the target. (A half counts up to 2^32 - 1 looks; a line takes them every 30 s.)
+fn look_count(over: bool) -> u64 {
+    1 | (u64::from(over) << 32)
+}
+
+/// The looks, and those over the target, in a word of [`CARD_LOOKS`].
+fn looks_of(word: u64) -> [u64; 2] {
+    [word & u64::from(u32::MAX), word >> 32]
+}
 
 /// One look at the card's figures, and the line when it is due. [`refresh`] calls it on the
 /// submitting thread (and on the sweep's own, with `DARNER_SWEEP_OFF_THREAD=1`): the line's time
@@ -551,15 +565,13 @@ fn card_look() {
     let Some(host) = crate::host::host_made() else { return };
     let Some([budget, ..]) = host.video_memory() else { return };
     let Some([[system, used, ..], _]) = host.video_memory_groups() else { return };
-    CARD_LOOKS[0].fetch_add(1, Ordering::Relaxed);
-    if over_target(budget, used) {
-        CARD_LOOKS[1].fetch_add(1, Ordering::Relaxed);
-    }
+    let over = over_target(budget, used);
+    CARD_LOOKS.fetch_add(look_count(over), Ordering::Relaxed);
     let passed = note_over(&CARD_OVER, system != 0 && used > system);
     if !take_line(&CARD_WRITTEN, CARD_WRITTEN.load(Ordering::Relaxed), crate::host::coarse_ms(), passed) {
         return;
     }
-    let looks = CARD_LOOKS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let looks = looks_of(CARD_LOOKS.swap(0, Ordering::Relaxed));
     tracing::info!("{}", crate::cardledger::class_line([budget, system, used, card_target(budget)], looks, passed));
 }
 
@@ -1148,6 +1160,22 @@ mod tests {
         assert_eq!(written.load(Ordering::Relaxed), 30_001);
         assert!(take_line(&written, 30_001, 60_001, false));
         assert_eq!(written.load(Ordering::Relaxed), 60_001);
+    }
+
+    #[test]
+    fn a_line_takes_the_looks_and_those_over_the_target_together() {
+        // One look, not over: one look, zero over.
+        CARD_LOOKS.store(look_count(false), Ordering::Relaxed);
+        let looks = looks_of(CARD_LOOKS.swap(0, Ordering::Relaxed));
+        assert_eq!(looks, [1, 0]);
+        // One look, over: one look, one over.
+        CARD_LOOKS.store(look_count(true), Ordering::Relaxed);
+        let looks = looks_of(CARD_LOOKS.swap(0, Ordering::Relaxed));
+        assert_eq!(looks, [1, 1]);
+        // Several looks, some over.
+        CARD_LOOKS.store(look_count(false) + look_count(true) + look_count(true), Ordering::Relaxed);
+        let looks = looks_of(CARD_LOOKS.swap(0, Ordering::Relaxed));
+        assert_eq!(looks, [3, 2]);
     }
 
     #[test]
