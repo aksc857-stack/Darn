@@ -5734,6 +5734,11 @@ impl State {
         {
             self.record_reflection_camera();
         }
+        if ![x, y, z].contains(&0) && crate::streamline::rr::water::requested()
+            && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "11276d0c8bbe180a" | "049459e0c78e0d50"))
+        {
+            self.note_water();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((hash, table, present)) = reflection {
             crate::capture::RrSequence::reflection_stages(list, hash, table, false, present);
@@ -5755,6 +5760,22 @@ impl State {
         self.finish_depth_writes(list);
     }
 
+    /// At a water ray prepass: its water target (table dword 72), water depth (24), ray distance
+    /// (120) and the frame constant 0x264 (scene table dword 1032) for [`crate::streamline::rr::water`].
+    fn note_water(&self) {
+        if let [Root::Table(scene), Root::Table(water), ..] = self.roots_ref(true).as_slice()
+            && let Some(View::Shader(target, _)) = crate::descriptor::view(water + 72 * 4)
+            && let Some(View::Shader(depth, _)) = crate::descriptor::view(water + 24 * 4)
+            && let Some(View::Unordered(hit, _, _)) = crate::descriptor::view(water + 120 * 4)
+        {
+            let mut bias = [0; 4];
+            let read = matches!(crate::descriptor::view(scene + 1032 * 4), Some(View::Constant(address, size))
+                if size >= 0x268 && crate::host::read_into((address + 0x264) as *const u8, &mut bias));
+            let bias = if read { f32::from_le_bytes(bias) } else { 0.0 };
+            crate::streamline::rr::water::note(target as usize, depth as usize, hit as usize, bias);
+        }
+    }
+
     fn record_reflection_camera(&self) {
         if let [Root::Table(scene), Root::Table(reflections), ..] = self.roots_ref(true).as_slice()
             && let Some(View::Shader(depth, _)) = crate::descriptor::view(scene + 752 * 4)
@@ -5770,7 +5791,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn reflection_compute<'a>(&self, pipeline: &'a HostPipeline) -> Option<(&'a str, u64, u64)> {
         let hash = pipeline.stages.first()?.shader.hash.as_str();
-        if !matches!(hash, "4031c6c05fa7ec48" | "34fb51b8a0312e82" | "63381c3250b287fa" | "71883e40620a567a" | "6d7fe7745ab9c6d8" | "1069ceb574bc92ca" | "fd8393c7f4e0e3da")
+        if !matches!(hash, "4031c6c05fa7ec48" | "34fb51b8a0312e82" | "63381c3250b287fa" | "71883e40620a567a" | "6d7fe7745ab9c6d8" | "1069ceb574bc92ca" | "fd8393c7f4e0e3da" | "11276d0c8bbe180a" | "049459e0c78e0d50")
         {
             return None;
         }
@@ -8251,6 +8272,8 @@ impl State {
         let reflection_camera = kind == DISPATCH && max == 1 && count.is_none()
             && crate::streamline::rr::asked()
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "7168dd781ca7efb9" | "fd8393c7f4e0e3da"));
+        let water = kind == DISPATCH && max != 0 && crate::streamline::rr::water::requested()
+            && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "11276d0c8bbe180a" | "049459e0c78e0d50"));
         #[cfg(feature = "diagnostics")]
         let reflection = (kind == DISPATCH && max != 0).then(|| self.reflection_compute(p)).flatten();
         #[cfg(feature = "diagnostics")]
@@ -8383,6 +8406,9 @@ impl State {
                 };
                 if reflection_camera {
                     self.record_reflection_camera();
+                }
+                if water {
+                    self.note_water();
                 }
                 if reflection_hit
                     && let [Root::Table(scene), Root::Table(reflections), ..] = self.roots_ref(true).as_slice()

@@ -344,6 +344,8 @@ impl RrSequence {
             ("1069ceb574bc92ca", true) => (21, &[("alpha-resolve-current", 72, 26, false, true), ("alpha-resolve-prior", 56, 67, false, false)]),
             ("1069ceb574bc92ca", false) => (23, &[("alpha-resolve-output", 80, 42, true, false)]),
             ("fd8393c7f4e0e3da", false) => (24, &[("prepass-owners", 136, 42, true, true)]),
+            ("11276d0c8bbe180a" | "049459e0c78e0d50", true) => (25, &[("water-hit-prior", 120, 0, true, false)]),
+            ("11276d0c8bbe180a" | "049459e0c78e0d50", false) => (26, &[("water-target", 72, 0, false, false), ("water-depth", 24, 0, false, false), ("water-hit", 120, 0, true, false)]),
             _ => return,
         };
         let mut samples = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,7 +378,7 @@ impl RrSequence {
             let size = [width, desc.Height];
             let expected_size = size == capture.base || (may_be_half_size && size == capture.base.map(|n| n.div_ceil(2)));
             let packed_colour = format == 67 && desc.Format.0 == 42;
-            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (desc.Format.0 != format && !packed_colour)
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (format != 0 && desc.Format.0 != format && !packed_colour)
                 || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1
                 || !expected_size
             {
@@ -468,6 +470,9 @@ impl RrInputCapture {
             41 => (4, "r32f"),
             42 => (4, "r32u"),
             54 => (2, "r16f"),
+            28 => (4, "rgba8"),
+            39 | 40 => (4, "r32bits"),
+            19 | 20 => (8, "rg32bits"),
             67 => (4, "rgb9e5"),
             other => {
                 tracing::warn!(format = other, capture = %self.name, "reflection input capture format is unsupported");

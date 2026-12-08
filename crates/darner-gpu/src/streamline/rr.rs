@@ -8,6 +8,7 @@ pub(crate) mod native_history;
 pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod water;
 
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -1003,6 +1004,13 @@ pub(super) fn gather(
             Ok(made) => made,
             Err(why) => return fallback(&format!("the conversion pass: {why}")),
         };
+        if water::requested() && hit_distance.is_some() {
+            match water::apply(host, camera.render, &made, view, primary_depth, &mut held, FRESH_FRAMES) {
+                Ok(true) => once!(info, "Ray Reconstruction: guides of the water surface"),
+                Ok(false) => {}
+                Err(why) => once!(warn, "Ray Reconstruction: {why}"),
+            }
+        }
         let kinds = [abi::BUFFER_ALBEDO, abi::BUFFER_SPECULAR_ALBEDO, abi::BUFFER_NORMAL_ROUGHNESS, abi::BUFFER_SPECULAR_HIT_DISTANCE];
         let tagged = if hit_distance.is_some() { 4 } else { 3 };
         let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
