@@ -5864,7 +5864,7 @@ impl State {
             let read = matches!(crate::descriptor::view(scene + 1032 * 4), Some(View::Constant(address, size))
                 if size >= 0x268 && crate::host::read_into((address + 0x264) as *const u8, &mut bias));
             let bias = if read { f32::from_le_bytes(bias) } else { 0.0 };
-            crate::streamline::rr::water::note(target as usize, depth as usize, hit as usize, bias);
+            crate::streamline::rr::water::note(target, depth, hit, bias);
         }
     }
 
