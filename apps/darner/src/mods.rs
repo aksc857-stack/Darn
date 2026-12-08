@@ -147,6 +147,12 @@ fn off_notice(count: usize, dir: &Path) -> String {
     )
 }
 
+/// The in-game start notice lines for the same case: short, plain ASCII (the console line is
+/// minimised on the play path, so this is where the player sees it).
+fn off_lines() -> [&'static str; 3] {
+    ["The mods folder has files that were NOT loaded.", "To load them: DARNER_MODS=1 (darner play --set", "DARNER_MODS=1, or in darner-settings.txt)"]
+}
+
 /// The one entry: reads `DARNER_MODS` and `<home>\mods`. Called only when the title is about
 /// to be executed. Never fails the start.
 pub(crate) fn load() {
@@ -172,6 +178,7 @@ pub(crate) fn load() {
     if mode != Asked::On {
         if !files.is_empty() || !refused.is_empty() {
             println!("{}", off_notice(files.len() + refused.len(), &dir));
+            darner_hle::start_notice::add(&off_lines());
         }
         return;
     }
@@ -257,7 +264,7 @@ mod tests {
         let (ok, refused) = listed(&mods);
         assert!(ok.is_empty());
         assert_eq!(refused.len(), 1);
-        assert!(opened(&mods.join("link.dll")).is_err() || !refused.is_empty());
+        assert!(opened(&mods.join("link.dll")).is_err());
         // The mods folder itself as a link.
         let home = tmp.path().join("home");
         std::fs::create_dir(&home).unwrap();
@@ -317,6 +324,8 @@ mod tests {
     #[test]
     fn off_loads_nothing_and_says_how_to_turn_on() {
         // `load()` returns before `load_each` when off; the notice names the switch.
+        assert!(off_lines().iter().all(|l| l.is_ascii() && l.len() <= 50));
+        assert!(off_lines().join(" ").contains("DARNER_MODS=1"));
         assert!(off_notice(2, Path::new(r"C:\h\mods")).contains("DARNER_MODS=1"));
         assert_ne!(asked(Some(OsStr::new("0"))), Asked::On);
     }
