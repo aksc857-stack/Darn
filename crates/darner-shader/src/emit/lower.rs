@@ -1155,7 +1155,15 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
     }
-    user_zero_for(host_nvidia(), stage)
+    user_zero_for(host_nvidia() && user_zero_on(), stage)
+}
+
+/// `DARNER_USER_ZERO=0` turns the host's zero (`super::shader::USER_ZERO`) off: on by default
+/// (it does something on NVIDIA only). For comparing in one build, or once a driver fixes the
+/// bug. In the shader cache's key (`KEYED`).
+fn user_zero_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var_os("DARNER_USER_ZERO"), Some(v) if v == "0"))
 }
 
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.

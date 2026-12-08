@@ -175,7 +175,11 @@ pub const USER_PIXEL_MASK: u32 = 0x108;
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of user data at a row the code names, in pixel
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
-/// same rows read at an unknown row are always right.
+/// same rows read at an unknown row are always right. The stale words a value
+/// trace caught (larp, RTX 2080 Ti) were no draw's of the captured frames, so
+/// not another stage's words of the same draw, and stayed the same for the
+/// rest of the run. The zero's own read is at a named row too: a stale copy of
+/// it is still 0. `DARNER_USER_ZERO=0` turns it off.
 pub const USER_ZERO: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
