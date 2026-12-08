@@ -1292,10 +1292,10 @@ mod tests {
             "DARNER_DIAG_HW_SAMPLE_PATTERN",
             "DARNER_DIAG_RR_REFLECTION_STRIPES",
             "DARNER_DIAG_RR_RAW_REFLECTION",
-            // Only the opaque ray prepasses use it.
+            // Only the reflection ray prepasses use it.
             "DARNER_RR",
-            // The opaque prepass, cull, resolve and material masks; keyed through `ray_numbers_for`,
-            // `hw_samples_for`, `raw_reflection_for` and `reflection_dither_for`.
+            // The opaque and water prepasses, the cull, both resolves and the material masks; keyed
+            // through `ray_numbers_for`, `hw_samples_for`, `raw_reflection_for` and `reflection_dither_for`.
             "DARNER_RR_OWN_RAYS",
             "DARNER_DIAG_RR_MIRROR_RAYS",
             // The material masks, keyed through `reflection_dither_for`.

@@ -4,8 +4,30 @@ use crate::emit::USER_REFLECTION_RESOLVE;
 const OPAQUE_RESOLVE: [u8; 16] = [
     0xcd, 0x20, 0x65, 0xfd, 0xd2, 0x92, 0x7b, 0x7a, 0x24, 0x73, 0xaa, 0x25, 0xd6, 0x88, 0xcf, 0x14,
 ];
-const INPUT: u32 = 48;
-const OUTPUTS: [u32; 2] = [120, 136];
+/// `sr_denoising:CS_TemporalResolveWater` (441c0b3940ddfa2d).
+const WATER_RESOLVE: [u8; 16] = [
+    0x5f, 0x1d, 0x2f, 0x31, 0x5d, 0x91, 0xa7, 0x86, 0x18, 0x33, 0x66, 0xa8, 0x09, 0x93, 0xc7, 0x85,
+];
+
+/// A reflection resolve whose store takes the current sample: the table dwords of the current
+/// color and of the two outputs (one R32_UINT target), and the host word that gives the extent.
+#[derive(Clone, Copy)]
+pub(super) struct Resolve {
+    input: u32,
+    outputs: [u32; 2],
+    /// The ray word of each texel of the ray grid: -1 without a ray, bit 29 for a texel the
+    /// resolve fills from a neighbour (`CS_TemporalResolveWater` 0x02b8..0x02f4).
+    owner: Option<u32>,
+    extent: u32,
+}
+
+const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, extent: 0 };
+/// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
+/// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
+/// leaves 0 on the full grid, so three of four pixels take a random texel within 1.5 texels
+/// instead of their own. With [`crate::emit::own_rays`] each pixel with a ray stores that ray's
+/// sample.
+const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), extent: crate::emit::WATER_RESOLVE_EXTENT };
 
 pub const REFLECTION_STRIPE_BIT: u32 = 1 << 31;
 #[cfg(feature = "diagnostics")]
@@ -45,8 +67,16 @@ pub fn raw_reflection_enabled() -> bool {
 }
 
 pub fn raw_reflection_for(container: &[u8]) -> bool {
-    raw_reflection_enabled() && container.starts_with(b"DXBC")
-        && container.get(4..20) == Some(&OPAQUE_RESOLVE)
+    container.starts_with(b"DXBC")
+        && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(resolve).is_some()
+}
+
+fn resolve(digest: [u8; 16]) -> Option<Resolve> {
+    match digest {
+        OPAQUE_RESOLVE if raw_reflection_enabled() => Some(OPAQUE),
+        WATER_RESOLVE if crate::emit::own_rays() => Some(WATER),
+        _ => None,
+    }
 }
 
 fn descriptor(parts: &Parts, source: &Source) -> Option<(usize, u32)> {
@@ -57,8 +87,12 @@ fn descriptor(parts: &Parts, source: &Source) -> Option<(usize, u32)> {
         .then_some((address.param, address.offset / 4 + u32::from(*first)))
 }
 
-pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<usize> {
-    if parts.native.stage != HwStage::Cs || digest != OPAQUE_RESOLVE {
+pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<(usize, Resolve)> {
+    let resolve = match digest {
+        OPAQUE_RESOLVE => OPAQUE,
+        _ => self::resolve(digest)?,
+    };
+    if parts.native.stage != HwStage::Cs {
         return None;
     }
     let mut matched = [false; 2];
@@ -68,18 +102,19 @@ pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<usize> {
         if inst.name() == "image_store" {
             for leaf in desc.source.leaves() {
                 if let Some((_, dword)) = descriptor(parts, leaf)
-                    && let Some(slot) = OUTPUTS.iter().position(|&slot| slot == dword)
+                    && let Some(slot) = resolve.outputs.iter().position(|&slot| slot == dword)
                 {
                     matched[slot] = true;
                 }
             }
         } else if inst.name().starts_with("image_")
-            && let Some((param, INPUT)) = descriptor(parts, &desc.source)
+            && let Some((param, dword)) = descriptor(parts, &desc.source)
+            && dword == resolve.input
         {
             input = Some(param);
         }
     }
-    if matched.into_iter().all(|found| found) { input } else { None }
+    matched.into_iter().all(|found| found).then_some((input?, resolve))
 }
 
 #[cfg(test)]
@@ -96,16 +131,16 @@ impl Lower<'_> {
     pub(super) fn current_reflection_store(
         &mut self, site: Site, src: &Source, cs: &[V], guard: Option<V>, inst: &Inst, reg: u16,
     ) -> Result<Option<V>, Why> {
-        let Some(table) = self.opaque_color_table else { return Ok(guard) };
+        let Some((table, resolve)) = self.resolve_store else { return Ok(guard) };
         let leaves = src.leaves();
         let slots: Vec<u32> = leaves.iter().filter_map(|leaf| descriptor(self.x, leaf).map(|(_, slot)| slot)).collect();
-        if leaves.is_empty() || slots.len() != leaves.len() || slots.iter().any(|slot| !OUTPUTS.contains(slot)) {
+        if leaves.is_empty() || slots.len() != leaves.len() || slots.iter().any(|slot| !resolve.outputs.contains(slot)) {
             return Ok(guard);
         }
         // The resolve's own result `T`, its compression scale `s` (v55, made at 0x128) and its
         // output scale (s4, read at 0x1f38). One store serves both outputs: three floats and a
         // zero into slot 120, or one packed RGB9E5 word in all four registers into slot 136.
-        let resolved = if raw_reflection_enabled() {
+        let resolved = if raw_reflection_enabled() || resolve.owner.is_some() {
             None
         } else {
             let native = |offset: usize, r: Reg| {
@@ -146,7 +181,7 @@ impl Lower<'_> {
             Some((title, self.as_float(scale), self.as_float(output)))
         };
         let c = self.cur;
-        let extent = self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, 0);
+        let extent = self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, resolve.extent);
         let half = self.s.m.i32(16);
         let bits = self.s.m.i32(0xffff);
         let width = self.s.m.bin(c, Bin::And, extent, bits);
@@ -161,17 +196,37 @@ impl Lower<'_> {
         let within_x = self.s.m.cmp(c, pred::IULT, cs[0], width);
         let within_y = self.s.m.cmp(c, pred::IULT, cs[1], height);
         let replace = self.s.m.bin(c, Bin::And, within_x, within_y);
+        let Val::I32(base) = self.user(table, 0) else { return Err("the reflection color table") };
+        let shift = self.s.m.i32(5);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let zero = self.s.m.i32(0);
+        let replace = match resolve.owner {
+            Some(slot) => {
+                let i32t = self.s.t.i32;
+                let offset = self.s.m.i32(4 * slot);
+                let address = self.s.m.bin(c, Bin::Add, base, offset);
+                let index = self.s.m.bin(c, Bin::LShr, address, shift);
+                let source = self.s.heap_handle_at(c, index, false, false, (2, 0x405), false);
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
+                let m = &mut self.s.m;
+                let word = m.extract(c, word, 0);
+                let (none, filled) = (m.i32(u32::MAX), m.i32(1 << 29));
+                let traced = m.cmp(c, pred::NE, word, none);
+                let flag = m.bin(c, Bin::And, word, filled);
+                let own = m.cmp(c, pred::EQ, flag, zero);
+                let own = m.bin(c, Bin::And, traced, own);
+                m.bin(c, Bin::And, replace, own)
+            }
+            None => replace,
+        };
         let active = guard.map_or(replace, |guard| self.s.m.bin(c, Bin::And, guard, replace));
         let at = self.begin_guarded(Some(active));
         let c = self.cur;
-        let Val::I32(base) = self.user(table, 0) else { return Err("the reflection color table") };
-        let offset = self.s.m.i32(4 * INPUT);
-        let shift = self.s.m.i32(5);
+        let offset = self.s.m.i32(4 * resolve.input);
         let address = self.s.m.bin(c, Bin::Add, base, offset);
         let index = self.s.m.bin(c, Bin::LShr, address, shift);
         let source = self.s.heap_handle_at(c, index, false, false, (2, 0x409), false);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let zero = self.s.m.i32(0);
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
         let channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));

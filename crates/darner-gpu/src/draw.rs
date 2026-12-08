@@ -2723,6 +2723,9 @@ impl State {
             return crate::streamline::rr::reflection_sample_frame();
         }
         if kind == darner_shader::emit::USER_REFLECTION_RESOLVE {
+            if dword == darner_shader::emit::WATER_RESOLVE_EXTENT {
+                return self.water_resolve_extent().unwrap_or_default();
+            }
             return self.reflection_resolve_extent().unwrap_or_default();
         }
         // All of every group, unless the dispatch says otherwise.
@@ -2755,6 +2758,37 @@ impl State {
         }
         let address = self.view_address_for_shader(compute, slot, dword);
         (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32
+    }
+
+    /// The extent of `CS_TemporalResolveWater`'s output when its ray grid (current color at table
+    /// dword 72, ray word at 40) is the output's size and both outputs (80, 88) are one R32_UINT
+    /// texture; else none, and the resolve stores its own result.
+    fn water_resolve_extent(&self) -> Option<u32> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let views = [72, 40, 80, 88].map(|slot| crate::descriptor::view(table + slot * 4));
+        let described = |resource: usize| crate::resource::host_resource(resource as This)
+            // SAFETY: a live host copy.
+            .map(|r| unsafe { r.GetDesc() })
+            .map(|d| (d.Format.0, d.Width, d.Height));
+        match views {
+            [Some(View::Shader(input, _)), Some(View::Shader(owner, _)), Some(View::Unordered(output, _, uav)),
+             Some(View::Unordered(alias, _, alias_uav))] => {
+                let formats = [uav, alias_uav].map(|words| words.map(|w| crate::descriptor::host::uav_desc(&w).Format));
+                let shapes = [input, owner, output].map(described);
+                let fits = output == alias && formats.iter().all(|f| f.is_none_or(|f| f == DXGI_FORMAT_R32_UINT))
+                    && shapes.iter().all(|s| s.is_some_and(|s| s.1 == shapes[2].map_or(0, |o| o.1) && s.2 == shapes[2].map_or(0, |o| o.2)))
+                    && shapes[2].is_some_and(|s| s.0 == DXGI_FORMAT_R32_UINT.0 && s.1 <= u64::from(u16::MAX) && s.2 <= u32::from(u16::MAX));
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| tracing::warn!(fits, ?shapes, same = output == alias, "RR water resolve: ray grid (color, ray word) and output (format, width, height)"));
+                fits.then(|| shapes[2].map(|s| s.1 as u32 | s.2 << 16)).flatten()
+            }
+            _ => {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| tracing::warn!(views = ?views.map(|v| v.map(|v| std::mem::discriminant(&v))), "RR water resolve: unexpected views"));
+                None
+            }
+        }
     }
 
     fn reflection_resolve_extent(&self) -> Option<u32> {

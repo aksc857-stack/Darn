@@ -248,9 +248,33 @@ pub(crate) const RAY_NUMBERS_CVT: usize = 0x1ab8;
 pub(crate) const RAY_NUMBERS_PIXEL: usize = 0x0328;
 pub(crate) const RAY_NUMBERS_TRY: usize = 0x1a90;
 
-pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<RayNumbers> {
-    sample_cycle(digest).filter(|cycle| cycle.table == 0x1930)?;
-    ray_number_setting()
+/// `USER_REFLECTION_RESOLVE` dword of the water resolve's extent (0: the opaque resolve's).
+pub const WATER_RESOLVE_EXTENT: u32 = 16;
+
+/// The prepass whose sample-table numbers [`RayNumbers`] replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RayPass {
+    /// `CS_RayPrePass_Opaque`, at [`RAY_NUMBERS_CVT`].
+    Opaque,
+    /// `CS_RayPrePass_Water_SSR` (11276d0c8bbe180a) and `CS_RayPrePass_Water` (049459e0c78e0d50):
+    /// every `v_cvt_f32_ubyte0`/`ubyte1` of a `buffer_load_format_x` result, which only the GGX
+    /// loop's table read is. On a 32-lane host the water prepass is translated from the folded
+    /// program ([`crate::fold`]), whose offsets are not the console's, so the hash takes the
+    /// group, the host thread, the table word and its index in place of pixel and try.
+    Water,
+}
+
+pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<(RayNumbers, RayPass)> {
+    const WATER_SSR: [u8; 16] = [0x05, 0x88, 0xa5, 0x45, 0x32, 0x26, 0xb3, 0xbd, 0x8a, 0x99, 0xd2, 0x58, 0x65, 0x1f, 0xe7, 0x7f];
+    const WATER: [u8; 16] = [0x73, 0x68, 0x2c, 0x7e, 0x5b, 0xb2, 0x57, 0x4b, 0x4e, 0xf8, 0xf1, 0xa0, 0x91, 0xcc, 0x47, 0x32];
+    let pass = match digest {
+        WATER_SSR | WATER => RayPass::Water,
+        _ => {
+            sample_cycle(digest).filter(|cycle| cycle.table == 0x1930)?;
+            RayPass::Opaque
+        }
+    };
+    Some((ray_number_setting()?, pass))
 }
 
 pub fn ray_number_setting() -> Option<RayNumbers> {
@@ -320,7 +344,7 @@ pub fn ray_numbers_for(container: &[u8]) -> Option<RayNumbers> {
     if !container.starts_with(b"DXBC") {
         return None;
     }
-    container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers)
+    container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers).map(|(mode, _)| mode)
 }
 
 pub fn sample_cycle_for(container: &[u8]) -> bool {

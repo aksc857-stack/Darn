@@ -194,19 +194,19 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
     if digest == super::OPAQUE_HW_CULL && parts.native.stage == HwStage::Cs {
         settings.hw_samples = super::hw_sample_setting();
     }
-    settings.opaque_color_table = reflection_color::table(parts, digest);
+    settings.resolve_store = reflection_color::table(parts, digest);
     settings.sample_cycle = super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.ray_numbers = super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.reflection_dither = super::reflection_dither(digest) && parts.native.stage == HwStage::Cs;
-    if settings.particle_knee.is_none() && settings.hw_samples.is_none() && settings.opaque_color_table.is_none()
-        && settings.sample_cycle.is_none() && !settings.reflection_dither
+    if settings.particle_knee.is_none() && settings.hw_samples.is_none() && settings.resolve_store.is_none()
+        && settings.sample_cycle.is_none() && settings.ray_numbers.is_none() && !settings.reflection_dither
     {
         return lower(parts);
     }
     let counted = counted_in_threads(parts);
     match lower_with_settings(parts, counted, settings) {
-        Err(_) if settings.opaque_color_table.is_some() => {
-            settings.opaque_color_table = None;
+        Err(_) if settings.resolve_store.is_some() => {
+            settings.resolve_store = None;
             lower_with_settings(parts, counted, settings)
         }
         translated => translated,
@@ -217,9 +217,9 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
 struct LowerSettings {
     particle_knee: Option<f32>,
     hw_samples: Option<super::HwSamples>,
-    opaque_color_table: Option<usize>,
+    resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
-    ray_numbers: Option<super::RayNumbers>,
+    ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
     reflection_dither: bool,
 }
 
@@ -259,7 +259,7 @@ fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayqu
         let mut lower = Lower::new_with(parts, &bad, rq);
         lower.particle_knee = settings.particle_knee;
         lower.hw_samples = settings.hw_samples;
-        lower.opaque_color_table = settings.opaque_color_table;
+        lower.resolve_store = settings.resolve_store;
         lower.sample_cycle = settings.sample_cycle;
         lower.ray_numbers = settings.ray_numbers;
         lower.reflection_dither = settings.reflection_dither;
@@ -721,9 +721,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     particle_knee: Option<f32>,
     hw_samples: Option<super::HwSamples>,
-    opaque_color_table: Option<usize>,
+    resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
-    ray_numbers: Option<super::RayNumbers>,
+    ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
     reflection_dither: bool,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
@@ -2102,7 +2102,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             particle_knee: None,
             hw_samples: None,
-            opaque_color_table: None,
+            resolve_store: None,
             sample_cycle: None,
             ray_numbers: None,
             reflection_dither: false,
@@ -10589,20 +10589,51 @@ impl<'a> Lower<'a> {
                 // The prepass maps a byte b to (b + 0.5) / 256. Its two bytes are replaced by
                 // 256 u - 0.5, so that the title's mapping receives u in [0, 1) at full precision.
                 let offset = inst.machine.offset;
-                let r = match self.ray_numbers {
-                    Some(mode) if [super::RAY_NUMBERS_CVT, super::RAY_NUMBERS_CVT + 4].contains(&offset) => {
+                let table_read = |p: &crate::ir::Program| {
+                    let source = inst.reads.iter().find(|r| matches!(r.0, Reg::V(_)))?.1;
+                    let load = p.blocks.iter().flat_map(|b| &b.insts)
+                        .find(|i| i.name() == "buffer_load_format_x" && i.writes.iter().any(|w| w.1 == source))?;
+                    Some((source, load.reads.iter().find(|r| matches!(r.0, Reg::V(_)))?.1))
+                };
+                let site = match self.ray_numbers {
+                    Some((mode, super::RayPass::Opaque)) if [super::RAY_NUMBERS_CVT, super::RAY_NUMBERS_CVT + 4].contains(&offset) => {
                         let native = |at: usize| self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at);
                         let x = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(10))).ok_or("ray pixel X")?;
                         let y = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(11))).ok_or("ray pixel Y")?;
                         let attempt = native(super::RAY_NUMBERS_TRY).and_then(|i| i.read(Reg::S(15))).ok_or("ray try")?;
                         let (x, y, attempt) = (self.i32_of(x)?, self.i32_of(y)?, self.i32_of(attempt)?);
+                        let c = self.cur;
+                        let sixteen = self.s.m.i32(16);
+                        let attempt = self.s.m.bin(c, Bin::Shl, attempt, sixteen);
+                        let x = self.s.m.bin(c, Bin::Xor, x, attempt);
+                        Some((mode, x, y, offset == super::RAY_NUMBERS_CVT))
+                    }
+                    Some((mode, super::RayPass::Water)) if matches!(name, "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1") && let Some((word, index)) = table_read(self.x.p) => {
+                        // The table word and its index differ between the tries of a pixel and
+                        // between the two console lanes of one host lane; group and thread
+                        // differ between the host lanes of the dispatch.
+                        let (word, index) = (self.i32_of(word)?, self.i32_of(index)?);
+                        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { return Err("ray group") };
+                        let (e, i32t) = (self.s.entry, self.s.t.i32);
+                        let thread = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                        let c = self.cur;
+                        let m = &mut self.s.m;
+                        let (golden, eight) = (m.i32(0x9e37_79b9), m.i32(8));
+                        let x = m.bin(c, Bin::Mul, word, golden);
+                        let x = m.bin(c, Bin::Add, x, index);
+                        let y = m.bin(c, Bin::Shl, group, eight);
+                        let y = m.bin(c, Bin::Add, y, thread);
+                        Some((mode, x, y, name == "v_cvt_f32_ubyte1"))
+                    }
+                    _ => None,
+                };
+                let r = match site {
+                    Some((mode, x, y, second)) => {
                         let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
                         let c = self.cur;
                         let f32t = self.s.t.f32;
                         let m = &mut self.s.m;
                         let (sixteen, count) = (m.i32(16), m.i32(super::REFLECTION_FRAME_COUNT));
-                        let attempt = m.bin(c, Bin::Shl, attempt, sixteen);
-                        let x = m.bin(c, Bin::Xor, x, attempt);
                         let z = m.bin(c, Bin::And, frame, count);
                         // PCG3D (Jarzynski and Olano, "Hash Functions for GPU Rendering", 2020).
                         let (mul, add) = (m.i32(1_664_525), m.i32(1_013_904_223));
@@ -10623,7 +10654,7 @@ impl<'a> Lower<'a> {
                             }
                         }
                         let eight = m.i32(8);
-                        let bits = m.bin(c, Bin::LShr, v[usize::from(offset == super::RAY_NUMBERS_CVT)], eight);
+                        let bits = m.bin(c, Bin::LShr, v[usize::from(second)], eight);
                         let u = m.cast(c, Cast::UiToFp, bits, f32t);
                         let scale = m.f32((256.0f32 / 16_777_216.0).to_bits());
                         let half = m.f32((-0.5f32).to_bits());
