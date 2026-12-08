@@ -6,6 +6,8 @@ argument-hint: "[row id]"
 
 # Darner task-session brief
 
+darner-agent-kit 1.1.0 (if `claude plugin list` shows another version, this text is not the installed one).
+
 How to use it:
 1. Copy the brief below, fill every `{{...}}`, and apply the editing notes in the next list. Keep the blocks' wording otherwise. Rules stay in AGENTS.md; the brief points there.
 2. Save the result as `<notes folder>\<row>-brief.md` and run `python -I "${CLAUDE_PLUGIN_ROOT}/scripts/check_draft.py" <that file> --brief`. It must find no leftover `{{...}}`.
@@ -51,10 +53,12 @@ You are the task session for row {{ROW}}. The orchestrator is session `{{ORCHEST
 - PowerShell and shell pitfalls: the kit's `reference/pitfalls.md` (`${CLAUDE_PLUGIN_ROOT}/reference/`): read it before writing a script.
 - Every PR or issue you mention in messages and drafts is a markdown link to `https://git.gtahub.st/TrustNo1/Darner/pulls/<n>` or `/issues/<n>`.
 - Tests that set environment variables: no lock exists in the crates, so set them only around the calls, restore the caller's values, and say in a SAFETY note why no other test reads them.
-- Before you report done: review your own commits and fix what you find.
+- Before you report done, and again after every set of fix commits: review those commits and fix what you find. Say in the message how you reviewed them (a review skill or agent, with its verdict, or your own read).
 
 ## Messaging (required)
-Send a message to `{{ORCHESTRATOR_ID}}` at **every** milestone, not only in your turn-end note: started (with your plan in 3 lines), spec ready, a question, blocked, READY FOR REVIEW (with commit and your review's verdict), review fixes committed (commit), a background job finished (gates, build), the game series ready, results, PR draft ready. When a background job ends, carry on by yourself. If a message gets no reply by your next milestone, send it again. If the orchestrator says it is running a cargo job, wait for its "done" before your own.
+Send a message to `{{ORCHESTRATOR_ID}}` at **every** milestone, not only in your turn-end note: started (with your plan in 3 lines), spec ready, a question, blocked, READY FOR REVIEW (with commit and your review's verdict), review fixes committed (commit and your review's verdict), a background job finished (gates, build), the game series ready, results, PR draft ready. When a background job ends, carry on by yourself. If a message gets no reply by your next milestone, send it again. If the orchestrator says it is running a cargo job, wait for its "done" before your own.
+- The orchestrator's replies reach you only between your turns. When you need its answer before going on (a choice, an OK), send the question and end your turn; don't build on a guess.
+- Messages between sessions can arrive with `@` turned into the full-width `＠` (U+FF20). Never paste code or an e-mail address from a message as it is: retype the `@`, or copy from the kit's or the repo's files.
 
 The orchestrator's signals to you: `REVIEWS AGREE at <sha>: run the gates` (start the Gates block on that commit), and a message that names the agreed series sheet (start the Bench kit runs block).
 

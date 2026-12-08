@@ -11,13 +11,16 @@
 #                                          open PRs in the data folder's watch.txt (PRs the user tested) or -Watch
 #                                          (default: the last 24 h). Whatever the window: every review on the current
 #                                          head, human comment and "changes needed" note that is newer than the user's
-#                                          last comment there, with the 24-hour fix time for a change request
+#                                          last comment there, with the 24-hour fix time for a change request. PRs named
+#                                          on an open line of the data folder's cleanrooms.txt: who, what and when
+#                                          only, never their text (a review there can quote the old code)
 #   .\roadmap.ps1 -Tests [-AllRelevance]   open PRs labelled status/needs-test-report, relevance high or very-high
 #                                          (or all): staff's Test needed comment, who said "testing" and until when,
 #                                          later reports (one request per PR: a minute or two)
 #   .\roadmap.ps1 -Overlap a.rs,b.rs [-TaskPr C12]
 #                                          open PRs whose changed files include any of these repo paths
-#                                          (one request per open PR: several minutes; run it in the background)
+#                                          (two requests per open PR, a line every 50 PRs: a few minutes; run it in the
+#                                          background; over 10 minutes means something is wrong)
 #   .\roadmap.ps1 -TaskPr C12              open PRs whose body has the line "Task: C12" (a few requests)
 #   .\roadmap.ps1 -WaitFor <regex> [-Since <time>] [-Minutes 180]
 #                                          polls #693 every 60 s for a trustno1 comment matching the regex (case
@@ -45,6 +48,7 @@ param(
     [switch]$Tests,
     [switch]$AllRelevance,
     [string]$WatchFile = (Join-Path $HOME '.claude\darner-agent-kit-data\watch.txt'),
+    [string]$RoomsFile = (Join-Path $HOME '.claude\darner-agent-kit-data\cleanrooms.txt'),
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
@@ -147,11 +151,22 @@ function Test-Hold([string]$body) {
     return ($trimmed.Length -lt 80 -and $trimmed -match '^(?i)testing\b')
 }
 
+# cleanrooms.txt lines are "<worktree> | <the .cleanroom lines> | <PR> | open/closed": the PR numbers of the open ones.
+function Get-RoomPrs([string[]]$lines) {
+    foreach ($line in $lines) {
+        if ($line -match '^\s*#') { continue }
+        $cells = $line -split '\|'
+        if ($cells.Count -lt 4 -or $cells[3].Trim() -ne 'open') { continue }
+        foreach ($m in [regex]::Matches($cells[2], '#?(\d+)')) { [int]$m.Groups[1].Value }
+    }
+}
+
 # The lines -Feedback prints for one PR or issue. Inside the window: everything by others. Whatever the window: what is
 # newer than the user's last comment there and still needs an answer (a human's comment, a "changes needed" or "not
 # taken" note from trustno1, a review on the current head; a later push answers a review on an older head).
-function Get-FeedbackLines($notes, $reviews, [string]$login, [string]$headSha, [int]$number, [datetime]$fromUtc, [datetime]$nowUtc) {
+function Get-FeedbackLines($notes, $reviews, [string]$login, [string]$headSha, [int]$number, [datetime]$fromUtc, [datetime]$nowUtc, [bool]$hideText = $false) {
     $lines = New-Object System.Collections.Generic.List[string]
+    function Get-Text([string]$body, [int]$max) { if ($hideText) { '(text not shown: clean room)' } else { Get-Short $body $max } }
     $mineLast = [datetime]::MinValue
     foreach ($k in $notes) {
         if ($k.user.login -eq $login) { $at = ConvertTo-Utc $k.created_at; if ($at -gt $mineLast) { $mineLast = $at } }
@@ -168,12 +183,14 @@ function Get-FeedbackLines($notes, $reviews, [string]$login, [string]$headSha, [
         $tail = ''
         if ($verdict -and $open) { $due = $when.AddHours(24); $tail += " | fix due $(Get-Stamp $due) ($(Get-HoursLeftText $due $nowUtc))" }
         if ($when -lt $fromUtc) { $tail += ' | UNANSWERED, older than the window' }
-        $lines.Add("    $(Get-Stamp $when)  @$($k.user.login)$mark comment #$($k.id): $(Get-Short ([string]$k.body) 160)$tail")
+        $lines.Add("    $(Get-Stamp $when)  @$($k.user.login)$mark comment #$($k.id): $(Get-Text ([string]$k.body) 160)$tail")
     }
     foreach ($rev in $reviews) {
         if ($rev.user.login -eq $login -or -not $rev.submitted_at) { continue }
         $when = ConvertTo-Utc $rev.submitted_at
-        $onHead = [bool]($rev.commit_id -and $rev.commit_id -eq $headSha)
+        # A REQUEST_REVIEW entry is a pending review request, not a review: no commit, no text.
+        if ([string]$rev.state -eq 'REQUEST_REVIEW') { if ($when -ge $fromUtc) { $lines.Add("    $(Get-Stamp $when)  review requested from @$($rev.user.login)") }; continue }
+        $onHead =[bool]($rev.commit_id -and $rev.commit_id -eq $headSha)
         $open = $when -gt $mineLast -and $onHead -and [string]$rev.state -notmatch 'APPROVED'
         if ($when -lt $fromUtc -and -not $open) { continue }
         $at = if ($rev.commit_id) { ([string]$rev.commit_id).Substring(0, [Math]::Min(8, ([string]$rev.commit_id).Length)) } else { '?' }
@@ -182,7 +199,7 @@ function Get-FeedbackLines($notes, $reviews, [string]$login, [string]$headSha, [
         if ([int]$rev.comments_count -gt 0) { $tail += " | $($rev.comments_count) inline comment(s): pulls/$number/reviews/$($rev.id)/comments" }
         if ($open -and [string]$rev.state -match 'REQUEST_CHANGES') { $due = $when.AddHours(24); $tail += " | fix due $(Get-Stamp $due) ($(Get-HoursLeftText $due $nowUtc))" }
         if ($when -lt $fromUtc) { $tail += ' | UNANSWERED, older than the window' }
-        $lines.Add("    $(Get-Stamp $when)  @$($rev.user.login) review $($rev.state) on $at ($which): $(Get-Short ([string]$rev.body) 140)$tail")
+        $lines.Add("    $(Get-Stamp $when)  @$($rev.user.login) review $($rev.state) on $at ($which): $(Get-Text ([string]$rev.body) 140)$tail")
     }
     # A human's comment the user hasn't answered; trustno1's own notes (first passes, assignments) need no reply.
     $last = $notes | Select-Object -Last 1
@@ -260,6 +277,12 @@ if ($SelfTest) {
     Assert-That 'feedback: a human with the last word gets the last-word line' ($quiet.Count -eq 2 -and $quiet[1] -match 'last word: @reviewer')
     $old = @((Get-FeedbackLines @((New-Note 6 'someone' '2026-12-05T12:00:00Z' 'claim'), (New-Note 7 'trustno1' '2026-12-05T12:05:00Z' 'assigned to @someone')) @((New-Review 15 'reviewer' '2026-12-05T15:00:00Z' 'APPROVED' 'aaaaaaaa11111111' 0)) 'me' 'aaaaaaaa11111111' 5 $from $noon) | ForEach-Object { $_ })
     Assert-That 'feedback: an old "claim" comment and an old approval need no answer' ($old.Count -eq 0)
+    $hidden = (@((Get-FeedbackLines $notes $reviews 'me' 'aaaaaaaa11111111' 801 $from $noon $true) | ForEach-Object { $_ })) -join "`n"
+    Assert-That 'feedback: a clean-room PR shows who and when, never the text' ($hidden -match 'comment #3: \(text not shown: clean room\)' -and $hidden -match 'review REQUEST_CHANGES on aaaaaaaa.*\(text not shown' -and $hidden -notmatch 'a question after|Changes needed:|: text')
+    $asked = @((Get-FeedbackLines @() @((New-Review 16 'reviewer' '2026-12-07T03:00:00Z' 'REQUEST_REVIEW' '' 0)) 'me' 'aaaaaaaa11111111' 5 $from $noon) | ForEach-Object { $_ })
+    Assert-That 'feedback: a review request is shown as one, not as a review' ($asked.Count -eq 1 -and $asked[0] -match '03:00Z  review requested from @reviewer$')
+    $roomLines = @('# <worktree> | <the .cleanroom lines> | <PR> | open/closed', 'C:\wt\c11 | never a.rs; rewrite b.rs | #801 | open', 'C:\wt\c12 | never c.rs | 794 | open', 'C:\wt\old | never d.rs | #12 | closed', 'no cells here #7')
+    Assert-That 'clean rooms: PRs on open lines only' ((@(Get-RoomPrs $roomLines) -join ',') -eq '801,794')
 
     # Get-AllPages with a stand-in forge: page 1 has two files, page 2 is the forge's null as 5.1 gets it ("null" and a
     # newline) and as 7 gets it ($null).
@@ -338,12 +361,14 @@ if ($Feedback) {
         if ($p.state -ne 'open') { Write-Output "  #$n is $($p.state)$(if ($p.merged) { ' (merged)' }): take it off watch.txt"; continue }
         $items += [pscustomobject]@{ Kind = 'PR'; Number = $n; Title = "(watched) $($p.title)"; Head = $p.head.sha }
     }
+    $rooms = @(if (Test-Path -LiteralPath $RoomsFile) { Get-RoomPrs @(Get-Content -LiteralPath $RoomsFile) })
+    if ($rooms.Count) { Write-Output "  Clean-room PRs, text not shown: $(($rooms | ForEach-Object { "#$_" }) -join ', ') (from $RoomsFile)" }
     $quiet = 0
     foreach ($it in $items) {
         $notes = @(Get-Comments $it.Number)
         $reviews = @()
         if ($it.Kind -eq 'PR') { $reviews = @(Get-AllPages "pulls/$($it.Number)/reviews") }
-        $lines = @((Get-FeedbackLines $notes $reviews $User ([string]$it.Head) $it.Number $fromUtc $nowUtc) | ForEach-Object { $_ })
+        $lines = @((Get-FeedbackLines $notes $reviews $User ([string]$it.Head) $it.Number $fromUtc $nowUtc ($it.Kind -eq 'PR' -and $rooms -contains $it.Number)) | ForEach-Object { $_ })
         if ($lines.Count) {
             $kindPath = if ($it.Kind -eq 'PR') { 'pulls' } else { 'issues' }
             Write-Output ('  {0} #{1} https://git.gtahub.st/TrustNo1/Darner/{2}/{1}  {3}' -f $it.Kind, $it.Number, $kindPath, (Get-Short $it.Title 90))
@@ -393,9 +418,10 @@ if ($Overlap -or $TaskPr) {
     }
     if ($Overlap) {
         $want = @($Overlap | ForEach-Object { ($_ -replace '\\', '/').Trim() })
-        $hits = 0; $unread = @()
+        $hits = 0; $unread = @(); $done = 0
         Write-Output "Open PRs changing $($want -join ', '):"
         foreach ($p in $prs) {
+            if (++$done % 50 -eq 0) { Write-Host "  ($done of $($prs.Count) PRs read)" }   # progress on the host, not in the output
             $files = $null
             for ($try = 0; $try -lt 3 -and $null -eq $files; $try++) {
                 try { $files = @(Get-AllPages "pulls/$($p.number)/files" | ForEach-Object { $_.filename; $_.previous_filename }) } catch { Start-Sleep -Seconds 3 }

@@ -75,6 +75,7 @@ you first need it, from these templates:
   gate 3: <test binary>: <failing test> (<why, if known>)
   ```
 - `cleanrooms.txt`: one line per clean room: `<worktree> | <the .cleanroom lines, ;-separated> | <PR> | open/closed`.
+  `roadmap.ps1 -Feedback` shows only who, what and when on the PRs of the open ones, never their text.
 - `watch.txt`: other PRs `roadmap.ps1 -Feedback` should show replies on, one a line: `614  # S1 test, results comment <id>`.
 
 ## The clean-room guard
@@ -94,17 +95,25 @@ history (`git show`, `diff`, `log -p`, `blame`, `checkout`...) and in the forge'
 
 ## Self-tests
 
-Run all of them after any edit, from `tools\agent-kit`; each ends with "passed".
+Run all of them after any edit, from `tools\agent-kit`; each ends with "passed". The PowerShell ones run under both
+Windows PowerShell 5.1 (`powershell`, what most players have) and PowerShell 7 (`pwsh`), if you have it.
 
 ```powershell
 python -I hooks\test_cleanroom_guard.py                                # 106 checks
 python -I scripts\check_draft.py --self-test                           # 35
-powershell -NoProfile -File scripts\roadmap.ps1 -SelfTest              # parsing only: no forge
-powershell -NoProfile -File scripts\unattended-runs.ps1 -SelfTest      # the plan and the restore: no game
-powershell -NoProfile -File scripts\pr-bodies.ps1 -SelfTest
-powershell -NoProfile -File scripts\comment-body.ps1 -SelfTest
-powershell -NoProfile -File scripts\graph-check.ps1 -SelfTest
+foreach ($sh in 'powershell', 'pwsh') {
+    & $sh -NoProfile -File scripts\roadmap.ps1 -SelfTest              # parsing only: no forge
+    & $sh -NoProfile -File scripts\unattended-runs.ps1 -SelfTest      # the plan and the restore: no game
+    & $sh -NoProfile -File scripts\pr-bodies.ps1 -SelfTest
+    & $sh -NoProfile -File scripts\comment-body.ps1 -SelfTest
+    & $sh -NoProfile -File scripts\graph-check.ps1 -SelfTest
+}
 ```
+
+A stand-in forge in a self-test is only as good as the answer it copies: build it from an answer captured under both
+shells (5.1 gets the forge's `null` page as the string `"null"`, 7 as `$null`). A change to how a script reads the
+forge also gets one live, read-only run under both. After editing, bump the version in `.claude-plugin/plugin.json`,
+`.claude-plugin/marketplace.json` and the line under each skill's heading.
 
 ## An `unattended-runs.ps1` config
 

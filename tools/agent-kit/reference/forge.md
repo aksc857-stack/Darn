@@ -148,7 +148,8 @@ Task: <ID>
 ```
 
 - **First line:** AGENTS.md "Opening the pull request" (`Task: <ID>`, `Fixes #<n>`, or no line). A follow-up with no
-  issue of its own: the problem and its cause first, then `Refs #<n>` to what invited it.
+  issue of its own: the problem and its cause first, then `Refs #<n>` to what invited it. Invited off the forge (in
+  chat): no `Refs` line; say where in the text.
 - **Title:** AGENTS.md "Labels" (exactly one `pr-` tag, `MULDER`, every area that applies). There is no licence label:
   licence rewrites use `pr-refactor`. `AMD`/`INTEL`/`NVIDIA` are GPU-maker areas, not CPU ones. `pr-bodies.ps1` checks
   every tag against the forge's labels.

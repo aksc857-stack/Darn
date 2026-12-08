@@ -4,6 +4,9 @@ Read this before writing a script or a longer shell command for Darner work, and
 
 ## PowerShell
 
+- Windows PowerShell 5.1 (`powershell`) and PowerShell 7 (`pwsh`) differ (the `null` page below). Claude Code's
+  PowerShell tool runs 7 when it is installed, but most players have only 5.1. Run a script's self-test, and any check
+  of a script players use, with both `powershell -NoProfile -File` and `pwsh -NoProfile -File`.
 - Variables ignore case: `$r` overwrote `$R`. Never use names that differ only in case, including parameters (`-Id` and
   `$id` are one variable) and automatics (`$input`, `$args`, `$matches`, `$host`).
 - Functions get Verb-Noun names (`Get-RowKind`): `Cat` clashed with an alias.
@@ -39,6 +42,10 @@ Read this before writing a script or a longer shell command for Darner work, and
 ## Shells and Python
 
 - Git Bash heredocs can eat backslashes: write a script that holds Windows paths to a file and run the file.
+- `.ps1` and `.cmd` files are CRLF (`.gitattributes`). Edit them with the Edit tool, which keeps the line endings. A
+  Python one-off that matches several lines must match `\r\n`, use raw strings and write the bytes back unchanged; put
+  it in a file, not inline in a heredoc (`"\G" is an invalid escape sequence`). Git Bash's `sed -i` turns CRLF into LF,
+  and `grep -c $'\r'` miscounts: check endings with `git ls-files --eol` or by counting `b'\r\n'` in Python.
 - Put `MSYS2_ARG_CONV_EXCL='*'` before `git show <ref>:<path>` in Git Bash, or the `:` path is converted.
 - Python scripts run with `-I`, are guarded by `if __name__ == '__main__':`, and are never named after a stdlib module
   (a local `ast.py` broke an import).

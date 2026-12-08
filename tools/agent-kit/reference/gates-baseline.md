@@ -43,6 +43,7 @@ PR that it was rerun and why. It counts against the PR only if it still fails.
   `upstream/main` in another detached worktree. It is the PR's only if it fails on the merge and passes on `main`. Then
   update the data file from that run (commit, date, list, error lines).
 - **No Rust, Cargo or build files changed** (scripts, docs): `cargo xtask policy` only; the PR says why the gates didn't run.
+  Its failures are compared with the data file like the gates' (unchanged `main` may already fail on files listed there).
 
 ## How to report it in a PR
 
