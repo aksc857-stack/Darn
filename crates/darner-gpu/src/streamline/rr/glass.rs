@@ -190,9 +190,6 @@ pub(super) fn apply(
     let (DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R16G16_FLOAT) = (of_layer.Format, of_distance.Format) else {
         return Err(format!("{name}: unexpected formats {:?}", (of_layer.Format.0, of_distance.Format.0)));
     };
-    static SIZES: std::sync::Once = std::sync::Once::new();
-    SIZES.call_once(|| tracing::warn!(layer = ?[of_layer.Width, u64::from(of_layer.Height)], distance = ?[of_distance.Width, u64::from(of_distance.Height)], ?render,
-        "RR glass guides: the glass layer and the glass ray distance sizes"));
     let device = &crate::host::host().ok_or("no host device")?.device;
     let made = made(device)?;
     let reflector = {
