@@ -221,13 +221,25 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         std::fs::read_to_string(&bad_file).unwrap_or_default()
     };
     let bad = bad_keys(&listed_bad, &fingerprint);
+    let in_process = in_process_on();
+    let include_slow = std::env::var_os("DARNER_WARM_INCLUDE_SLOW").is_some_and(|v| v == "1");
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    let slow_list = if include_slow {
+        std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let slow_keys: HashSet<&str> = slow_list
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .filter(|k| !k.is_empty())
+        .collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (!used || early.contains(key))
+            !bad.contains(key) && (!used || early.contains(key) || slow_keys.contains(key))
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -252,12 +264,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         candidates.iter().copied().zip(names).filter_map(|(n, name)| Some((n, name?))).collect();
     println!(
         "{} pipelines known, {} to warm, named in {:.1} s ({unnamed} have no host pipeline here); \
-         {reused} made before by what is in them ({marks}, on {card}), {twins} the same as another, {} bad; {} to make, {jobs} processes",
+         {reused} made before by what is in them ({marks}, on {card}), {twins} the same as another, {} bad; {} to make, {jobs} {}",
         keys.len(),
         candidates.len(),
         naming.elapsed().as_secs_f64(),
         bad.len(),
-        all.len()
+        all.len(),
+        if in_process { "threads (in-process)" } else { "processes" }
     );
     let total = all.len();
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -272,6 +285,49 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // times"). Those go round again here, until every one is answered (made,
     // refused by the driver, or named in warm-bad.txt) or a round answers none.
     let mut todo = all;
+    if in_process {
+        // Single-process multi-threaded warm (`DARNER_WARM_IN_PROCESS=1`):
+        // On Linux/Proton + NVIDIA, the parent's `fingerprint()`/`made_for()` already opened the
+        // D3D12/Vulkan device and locked the primary `GLCache` and `vkd3d-proton` cache files, so
+        // child processes shard into secondary `.bin` files the single-process game never reads.
+        // Running `known::make` across worker threads inside this process populates the primary
+        // caches directly at full multi-core speed.
+        if !todo.is_empty() {
+            let threads = jobs.min(todo.len()).max(1);
+            std::thread::scope(|s| -> Result<()> {
+                for t in 0..threads {
+                    let these: Vec<usize> = todo.iter().copied().skip(t).step_by(threads).collect();
+                    let (dir, keys, names, state, made, slow_out, done_out, marks) =
+                        (&dir, &keys, &names, &state, &made, &slow_out, &done_out, marks.as_str());
+                    spawn_library_worker(s, t, move || {
+                        known::make(dir, &these, |n, came| {
+                            let Some((ms, there)) = came else {
+                                crate::preload_gate::wait_turn(t, threads);
+                                return;
+                            };
+                            if ms >= SLOW_MS {
+                                let _ = writeln!(lock(slow_out), "\n{} {ms:.0}", keys[n]);
+                            }
+                            let mut st = lock(state);
+                            st.0.push(ms);
+                            st.1 += usize::from(!there);
+                            let count = st.0.len();
+                            if count.is_multiple_of(200) {
+                                println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
+                            }
+                            drop(st);
+                            if there && shared {
+                                lock(made).push(n);
+                            } else if there && let Some(name) = names.get(&n) {
+                                let _ = writeln!(lock(done_out), "{marks} {name}");
+                            }
+                        });
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+    } else {
     for round in 1..=ROUNDS {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
         let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -367,6 +423,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
         println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
     }
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -408,6 +465,13 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
 /// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
 pub(crate) fn shared_on() -> bool {
     std::env::var_os("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
+}
+
+/// `DARNER_WARM_IN_PROCESS=1`: compile pipelines on worker threads inside this single process
+/// instead of spawning child `darner warm --these` processes (avoids NVIDIA Linux `GLCache`
+/// sharding and `vkd3d-proton` cache write-lock contention under Wine/Proton).
+fn in_process_on() -> bool {
+    std::env::var_os("DARNER_WARM_IN_PROCESS").is_some_and(|v| v == "1")
 }
 
 /// What a warm's done marks are made under. `shared`: the translator, driver and samplers
