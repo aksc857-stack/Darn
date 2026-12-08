@@ -89,6 +89,7 @@ $progress = Join-Path $root 'runs-progress.txt'
 $jsonBackup = Join-Path $root "rig-launcher.json.before-$seriesName"
 $csvBackup = Join-Path $root "rig-runs.csv.before-$seriesName"
 $csvAdded = Join-Path $root "rig-runs.added-$seriesName.csv"
+$homeBackup = Join-Path $root "darner-home.before-$seriesName"   # darner's folder the backups came from
 
 function Write-Say([string]$text) {
     $stamped = '{0:HH:mm:ss} {1}' -f (Get-Date), $text
@@ -169,16 +170,22 @@ if ($SelfTest) {
 if ($Restore) {
     # After a series that was killed (a tool's time limit, a closed session): its finally block never ran.
     if (-not (Test-Path -LiteralPath $jsonBackup)) { Write-Host "nothing to restore: no $jsonBackup (the last series put rig-launcher.json back itself)"; exit 0 }
+    if (Test-Path -LiteralPath $homeBackup) {   # the folder the series used, whatever DARNER_HOME is in this shell
+        $darnerHome = [IO.File]::ReadAllText($homeBackup).Trim()
+        $launcherJson = Join-Path $darnerHome 'rig-launcher.json'
+        $runsCsv = Join-Path $darnerHome 'rig-runs.csv'
+    }
     $busy = @(Get-Process darner -ErrorAction SilentlyContinue)
     if ($busy.Count) { Write-Host "STOP: darner is running (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')): close it first"; exit 1 }
     if (-not (Restore-FromBackup $jsonBackup $launcherJson)) { Write-Host "RESTORE FAILED: $launcherJson does not match $jsonBackup; the backup is left in place"; exit 1 }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     Rename-Item -LiteralPath $jsonBackup -NewName "rig-launcher.json.restored-$seriesName-$stamp"
+    if (Test-Path -LiteralPath $homeBackup) { Rename-Item -LiteralPath $homeBackup -NewName "darner-home.restored-$seriesName-$stamp" }
     if (Test-Path -LiteralPath $csvBackup) {
         if ($RestoreRunsCsv) { Copy-Item -LiteralPath $csvBackup -Destination $runsCsv -Force }
         Rename-Item -LiteralPath $csvBackup -NewName "rig-runs.csv.restored-$seriesName-$stamp"
     }
-    Write-Host "restored rig-launcher.json from its backup (hash checked); rig-runs.csv $(if ($RestoreRunsCsv) { 'restored too' } else { 'kept as it is' })"
+    Write-Host "restored $launcherJson from its backup (hash checked); rig-runs.csv $(if ($RestoreRunsCsv) { 'restored too' } else { 'kept as it is' })"
     exit 0
 }
 
@@ -229,6 +236,7 @@ if ($DryRun) {
 # Every switch that some run sets and others don't: a run whose header has another run's switch is the wrong run.
 $onlySome = @($perRun.Values | ForEach-Object { $_ } | Where-Object { $_ } | Select-Object -Unique)
 $runsBefore = if (Test-Path -LiteralPath $runsCsv) { @(Get-Content -LiteralPath $runsCsv).Count } else { 0 }
+[IO.File]::WriteAllText($homeBackup, $darnerHome)
 Copy-Item -LiteralPath $launcherJson -Destination $jsonBackup
 if (Test-Path -LiteralPath $runsCsv) { Copy-Item -LiteralPath $runsCsv -Destination $csvBackup }
 $jsonHash = (Get-FileHash -LiteralPath $jsonBackup -Algorithm SHA256).Hash
@@ -332,6 +340,7 @@ finally {
             # Kept, renamed, so the next series can make its own backup.
             Rename-Item -LiteralPath $jsonBackup -NewName "rig-launcher.json.restored-$seriesName-$stamp"
             if (Test-Path -LiteralPath $csvBackup) { Rename-Item -LiteralPath $csvBackup -NewName "rig-runs.csv.restored-$seriesName-$stamp" }
+            Rename-Item -LiteralPath $homeBackup -NewName "darner-home.restored-$seriesName-$stamp"
         }
     } catch { Write-Say "could not rename the backups: $($_.Exception.Message)" }
     Write-Say ("restored rig-launcher.json: $(if ($restoredOk) { 'ok' } else { 'HASH MISMATCH, backup left in place' }); " +
