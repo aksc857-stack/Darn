@@ -53,7 +53,7 @@
 
    A stage request can use an opaque stage at the next two physical presents if its requested present has no capture. The stage log records the requested and actual present. Match each `reflection-<present>-*` file to the actual `present` in the sequence frame log. Compare the shader hash, resource serial, texture size, and camera pose. Stage files contain the sequence crop at the physical resolution of each texture.
 
-   For normal play, use `--set DARNER_RR=1 --set DARNER_RR_FULL_GRID=1` to trace reflections at the DLSS input size. Add `--set DARNER_RR_OPAQUE_SSR=0` to disable opaque screen-space reflections. Check the replay operations for opaque prepass `fd8393c7f4e0e3da` and the stage log for a nonzero opaque ray queue.
+   For normal play, use `--set DARNER_RR=1`: it traces reflections at the DLSS input size, without opaque screen-space reflections, one ray per reflective pixel. `--set DARNER_RR_FULL_GRID=0`, `--set DARNER_RR_OPAQUE_SSR=1` and `--set DARNER_RR_OWN_RAYS=0` select the title's half grid, its screen-space tracing and its ray budget. Check the replay operations for opaque prepass `fd8393c7f4e0e3da` and the stage log for a nonzero opaque ray queue.
 
    For a sparse opaque hardware comparison, use the same camera pose and reflection settings.
 
@@ -71,6 +71,36 @@
    $low = (Get-ChildItem $out -Directory -Filter 'quality-low-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
    python .\scripts\check-reflection-stages.py --run $low --output "$out\quality-low-stages"
    ```
+
+   For the bench save, capture the reflected light on the polished floor. Keep the source save outside the capture directory.
+
+   ```powershell
+   $floor = 1032,732,544,220
+   $bench = $common.Clone()
+   $bench.SaveSeed = "$game\rr-fixtures\bench-seed"
+   $bench.SequenceCrop = $floor
+   & .\scripts\capture-house-v19.ps1 @bench -Label bench-floor -Watch -FullReflectionGrid -DisableScreenSpaceReflections -ReflectionStageOffsets 30,59,81 -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low'
+   $run = (Get-ChildItem $out -Directory -Filter 'bench-floor-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-reflection-stages.py --run $run --output "$out\floor-stages" --resolve-region @floor --normal-z .95 --expect-owner-copy
+   ```
+
+   The checker compares the current reflection and packed resolve output at the same present. It selects lit floor texels with a world normal Z component above 0.95. `--expect-owner-copy` checks directly traced texels. `--expect-current-copy` checks all selected texels. Exit code 1 identifies a difference above one RGB9E5 step. Exit code 2 identifies missing or incompatible capture data.
+
+   Capture with `-Setting 'DARNER_RR_HIT_DISTANCE=1'` so that RR receives the hit-distance guide in place of specular motion vectors, with the standard full-grid hardware trace and opaque SSR disabled. The [floor checker](../scripts/check-rr-floor-specks.py) compares ray owners with the actual Streamline hit-distance texture. `--expect-owned-distance` requires no distance at texels without an owner; texels with a borrowed sample carry the distance of that sample's ray. It also counts isolated bright samples in RR output during the turn and at rest.
+
+   ```powershell
+   python .\scripts\check-rr-floor-specks.py $run --expect-owned-distance --output "$out\floor-distance.json"
+   ```
+
+   To trace the opaque reflection into Streamline Color Input, capture the same crop with the [reflection color diagnostic](../scripts/check-rr-reflection-color.py).
+
+   ```powershell
+   & .\scripts\capture-house-v19.ps1 @bench -Label floor-red -Watch -FullReflectionGrid -DisableScreenSpaceReflections -ReflectionStageOffsets 30,59,81 -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low','DARNER_DIAG_RR_REFLECTION_STRIPES=1'
+   $probe = (Get-ChildItem $out -Directory -Filter 'floor-red-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+   python .\scripts\check-rr-reflection-color.py --reference $run --stripes $probe --output "$out\floor-red.json"
+   ```
+
+   The diagnostic clears the packed red component in columns 0 to 15 of each 32-pixel band on even presents. The checker measures the change in the tagged input at a stationary camera. The other columns, green and blue channels, and reference replay supply the controls.
 
    For a ray budget, pass `--budget-reference`, `--budget-presents REFERENCE CANDIDATE` with actual present IDs, and `--ray-ratio MIN MAX`. Use `--allow-rest-queue-join` if the queue present has multiple evaluations or has evaluations at both adjacent presents. The checker verifies the queue bytes and grid sizes at the actual present. It requires the eligible settled poses to agree within 0.005° and 0.001 world units. The report lists each pose used for the queue check.
 
@@ -97,7 +127,7 @@
 
    ```powershell
    $common.SequenceCrop = 1568,212,288,364
-   & .\scripts\capture-house-v19.ps1 @common -Label distance -Watch -FullReflectionGrid -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low'
+   & .\scripts\capture-house-v19.ps1 @common -Label distance -Watch -FullReflectionGrid -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low','DARNER_RR_HIT_DISTANCE=1'
    & .\scripts\capture-house-v19.ps1 @common -Label visible-motion -Watch -FullReflectionGrid -Setting 'DARNER_DIAG_REFLECTION_QUALITY=low','DARNER_DIAG_RR_VISIBLE_MOTION=1'
    $distance = (Get-ChildItem $out -Directory -Filter 'distance-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
    $visible = (Get-ChildItem $out -Directory -Filter 'visible-motion-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
@@ -202,7 +232,7 @@
    Measure the native guide against the same camera sweep with hit distance. Both runs use opaque hardware reflections. The native guide requires a diagnostics build.
 
    ```powershell
-   & .\scripts\capture-house-v19.ps1 @native -Label distance-control -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0'
+   & .\scripts\capture-house-v19.ps1 @native -Label distance-control -Watch -FullReflectionGrid -Setting 'DARNER_RR_OPAQUE_SSR=0','DARNER_RR_HIT_DISTANCE=1'
    $control = (Get-ChildItem $out -Directory -Filter 'distance-control-*' | Sort-Object Name -Descending | Select-Object -First 1).FullName
    python .\scripts\check-house-window.py --scene-motion $stamps --output "$out\native-vectors"
    python .\scripts\check-house-window.py --baseline $control --candidate $stamps --baseline-label 'Hit distance' --candidate-label 'Reflected motion' --output "$out\native-window"

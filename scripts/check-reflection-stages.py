@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from house_window import WINDOW_YAW, features, load_run, pixels, window_feature_centers
+from house_window import START, WINDOW_YAW, features, load_run, pixels, window_feature_centers
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -102,8 +102,16 @@ def budget_sample(report, present, allow_rest_queue_join):
 
 
 parser = argparse.ArgumentParser(description="Inspect reflection stage captures by physical present.")
-parser.add_argument("--run", required=True, type=Path)
+parser.add_argument("--run", type=Path)
 parser.add_argument("--output", required=True, type=Path, help="Path prefix for the JSON report and pole crops")
+parser.add_argument("--source-probe", type=Path, help="Check a same-dispatch reflection color probe")
+parser.add_argument("--expect-source", choices=("current-only", "history"), help="Require a reflection color source")
+parser.add_argument("--require-scaling-input", action="store_true", help="Require a causal result at the DLSS input")
+parser.add_argument("--resolve-region", nargs=4, type=int, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                    help="Compare same-present opaque resolve color in render pixels")
+parser.add_argument("--normal-z", type=float, help="Require world normal Z above this value and finite, lit trace color")
+parser.add_argument("--expect-current-copy", action="store_true", help="Fail if the resolve differs by more than one RGB9E5 step")
+parser.add_argument("--expect-owner-copy", action="store_true", help="Check the copy only on verified direct-owner pixels")
 parser.add_argument("--budget-reference", type=Path, help="Reference stage JSON from this checker")
 parser.add_argument("--budget-presents", nargs=2, type=int, metavar=("REFERENCE", "CANDIDATE"))
 parser.add_argument("--ray-ratio", nargs=2, type=float, metavar=("MIN", "MAX"), help="Allowed candidate-to-reference ratio")
@@ -111,13 +119,124 @@ parser.add_argument("--expect-owner-grid", nargs=2, type=int, metavar=("WIDTH", 
 parser.add_argument("--allow-rest-queue-join", action="store_true", help="Use settled poses to compare physical queues")
 args = parser.parse_args()
 budget_args = (args.budget_reference, args.budget_presents, args.ray_ratio)
+region_options = (args.resolve_region, args.normal_z is not None, args.expect_current_copy, args.expect_owner_copy)
+if args.source_probe:
+    if args.run or any(budget_args) or args.expect_owner_grid or args.allow_rest_queue_join or any(region_options):
+        parser.error("Use --source-probe without stage inspection options.")
+    report = {"probe": str(args.source_probe), "result": "inconclusive"}
+    try:
+        probe = json.loads(args.source_probe.read_text(encoding="utf-8-sig"))
+        invocation = probe["invocation"]
+        if (invocation["present"] < 1 or not re.fullmatch(r"[0-9a-f]{16}", invocation["shader"])
+                or len(invocation["dispatch"]) != 3 or min(invocation["dispatch"]) < 1):
+            raise ValueError("The capture lacks a physical present and a valid dispatch.")
+        cases = probe["cases"]
+        cases_order = ("baseline", "repeat", "prior", "current")
+        if set(cases) != set(cases_order):
+            raise ValueError("Capture the baseline, repeat, prior and current trials.")
+        for field in ("root_sha256", "fixed_inputs_sha256", "initial_writes_sha256"):
+            digest = cases["baseline"][field]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or any(row[field] != digest for row in cases.values()):
+                raise ValueError(f"The trials disagree on {field}.")
+        planes = {"prior", "current", "resolve"}
+        if "scaling_input" in cases["baseline"]["planes"]:
+            planes.add("scaling_input")
+        if args.require_scaling_input and "scaling_input" not in planes:
+            raise ValueError("Capture the DLSS input after each trial.")
+
+        data, signatures = {}, {}
+        root = args.source_probe.resolve().parent
+        for case in cases_order:
+            trial = cases[case]
+            if trial["invocation"] != invocation or set(trial["planes"]) != planes:
+                raise ValueError(f"{case}: capture the same dispatch and texture planes.")
+            for role, entry in trial["planes"].items():
+                signature = tuple(entry[field] for field in ("binding", "serial", "subresource", "format"))
+                roi = tuple(entry["roi"])
+                x, y, w, h = roi
+                if min(x, y, w - 1, h - 1, signature[2]) < 0 or signature[1] < 1:
+                    raise ValueError(f"{case}: invalid {role} resource or crop.")
+                if signatures.setdefault(role, (signature, roi)) != (signature, roi):
+                    raise ValueError(f"{case}: {role} binding or crop changed.")
+                path = (root / entry["file"]).resolve()
+                if not path.is_relative_to(root):
+                    raise ValueError(f"{case}: {role} capture file leaves the probe directory.")
+                format = signature[3]
+                if format in (26, 67):
+                    raw = np.fromfile(path, dtype="<u4").reshape(h, w)
+                    rgb = decode(raw, format)
+                elif format == 10:
+                    words = np.fromfile(path, dtype="<u2").reshape(h, w, 4)
+                    raw = words[..., :3]
+                    rgb = raw.view("<f2").astype(np.float32)
+                else:
+                    raise ValueError(f"{case}: unsupported {role} color format {format}.")
+                if not np.isfinite(rgb).all():
+                    raise ValueError(f"{case}: nonfinite {role} color.")
+                data[case, role] = raw, rgb
+        identities = [signature[:3] for signature, _ in signatures.values()]
+        if len(set(identities)) != len(identities):
+            raise ValueError("Each color role requires a distinct bound subresource.")
+
+        report["invocation"] = invocation
+        metrics = report["trials"] = {}
+        for case in cases_order[1:]:
+            changes = metrics[case] = {}
+            for role in sorted(planes):
+                before, base_rgb = data["baseline", role]
+                after, trial_rgb = data[case, role]
+                changed = np.any(base_rgb != trial_rgb, axis=-1)
+                error = np.max(np.abs(trial_rgb - base_rgb), axis=-1)
+                changes[role] = {"pixels": int(changed.size), "changed_rgb_pixels": int(changed.sum()),
+                                 "changed_color_words": int(np.count_nonzero(before != after)),
+                                 "p90_changed_max_rgb": float(np.percentile(error[changed], 90)) if changed.any() else 0.0}
+                if case == "repeat" and np.any(before != after):
+                    raise ValueError(f"The unmodified repeat changed {role}.")
+                if role in ("prior", "current") and case != "repeat":
+                    if case == role and not changed.any():
+                        raise ValueError(f"The {case} trial did not change RGB in the bound {role} texture.")
+                    if case != role and np.any(before != after):
+                        raise ValueError(f"The {case} trial also changed the bound {role} texture.")
+        report["stages"] = {}
+        for role in ("resolve", "scaling_input"):
+            if role not in planes:
+                continue
+            current = metrics["current"][role]["changed_rgb_pixels"]
+            history = metrics["prior"][role]["changed_rgb_pixels"]
+            if current == 0:
+                raise ValueError(f"The current-color control had no effect at {role}.")
+            report["stages"][role] = {"source": "current-and-history" if history else "current-only",
+                                      "prior_changed_rgb_pixels": history, "current_changed_rgb_pixels": current}
+        expected = {"current-only": "current-only", "history": "current-and-history"}.get(args.expect_source)
+        report["result"] = "regression" if expected and any(
+            stage["source"] != expected for stage in report["stages"].values()
+        ) else "pass"
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        report["reason"] = str(error)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Reflection source: {report['result']}")
+    raise SystemExit({"pass": 0, "regression": 1, "inconclusive": 2}[report["result"]])
+if not args.run or args.expect_source or args.require_scaling_input:
+    parser.error("Use --run for stage inspection or --source-probe for color validation.")
 if any(budget_args) and not all(budget_args) or args.expect_owner_grid and not all(budget_args):
     parser.error("The budget check needs --budget-reference, --budget-presents and --ray-ratio.")
 if args.ray_ratio and (not np.isfinite(args.ray_ratio).all() or not 0 <= args.ray_ratio[0] <= args.ray_ratio[1]):
     parser.error("The ray ratio bounds must be finite, ordered and nonnegative.")
 if args.expect_owner_grid and min(args.expect_owner_grid) <= 0:
     parser.error("The owner grid dimensions must be positive.")
-run = load_run(args.run, allow_gaps=True)
+if args.resolve_region:
+    x, y, w, h = args.resolve_region
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > 1920 or y + h > 1080:
+        parser.error("The resolve region must be inside the 1920 by 1080 render grid.")
+    if any(budget_args) or args.allow_rest_queue_join:
+        parser.error("Use --resolve-region without ray budget options.")
+elif any(region_options):
+    parser.error("Use the normal Z and copy checks with --resolve-region.")
+if args.expect_current_copy and args.expect_owner_copy:
+    parser.error("Select either the whole region or the direct-owner copy check.")
+if args.normal_z is not None and not -1 <= args.normal_z < 1:
+    parser.error("The normal Z threshold must be at least -1 and below 1.")
 log = (args.run / "stderr.txt").read_text(encoding="utf-8", errors="replace")
 armed = re.findall(r"Reflection stage capture armed (requested_)?present=(\d+) offset=(\d+) base=\[1920, 1080\] roi=\[([^]]+)\]", log)
 if not armed:
@@ -135,7 +254,7 @@ for requested, present in re.findall(r"Reflection stage capture claimed requeste
     used.add(present)
 recorded = re.findall(
     r'Reflection stage capture recorded present=(\d+) hash="?([0-9a-f]{16})"? stage="?([a-z-]+)"? serial=(\d+)'
-    r" size=\[(\d+), (\d+)\] format=(\d+)", log,
+    r" size=\[(\d+), (\d+)\] format=(\d+)(?: roi=\[([^]]+)\])?", log,
 )
 evaluations = re.findall(r"sequence frame id=(\d+) rr=(\w+) reset=(\w+) present=(\d+)\b", log)
 evaluations_at = {}
@@ -145,6 +264,150 @@ queues = re.findall(
     r"Opaque hardware reflection queue capture=reflection-(\d+)-opaque-ray-queue groups=(\d+) rays=(\d+) stride=(\d+)", log,
 )
 frames = args.run / "frames"
+if args.resolve_region:
+    report = {"run": str(args.run), "render_roi": args.resolve_region, "normal_z_above": args.normal_z,
+              "expect_current_copy": args.expect_current_copy, "expect_owner_copy": args.expect_owner_copy, "samples": []}
+    sequence = list(START.finditer(log))
+    for window, requested, offset, roi in armed:
+        requested = int(requested)
+        actual = claims.get(requested) if window else requested
+        sample = {"requested_present": requested, "present": actual, "offset": int(offset)}
+        report["samples"].append(sample)
+        try:
+            if actual is None:
+                raise ValueError("No stage capture claimed this request.")
+            cx, cy, cw, ch = map(int, roi.split(","))
+            u, v = x - cx, y - cy
+            if min(u, v) < 0 or u + w > cw or v + h > ch:
+                raise ValueError("The region leaves the stage capture.")
+            rows = [row for row in recorded if int(row[0]) == actual]
+            resolve = [row for row in rows if row[2] in ("resolve-input", "resolve-output")]
+            if (len(resolve) != 2 or len({row[1] for row in resolve}) != 1
+                    or {row[2] for row in resolve} != {"resolve-input", "resolve-output"}):
+                raise ValueError("The present must contain one opaque resolve input and output from the same shader.")
+            pair = {}
+            for row in rows:
+                _, shader, stage, serial, width, height, layout, recorded_roi = row
+                if row not in resolve and not (stage == "trace"
+                        or (shader, stage) in (("791a92afb55bdaf6", "owners"), ("34fb51b8a0312e82", "caustics-output"))):
+                    continue
+                if ((width, height) != ("1920", "1080") or not recorded_roi
+                        or tuple(map(int, recorded_roi.split(","))) != (cx, cy, cw, ch)):
+                    if row not in resolve:
+                        continue
+                    raise ValueError("The opaque resolve stages must share the captured render grid and crop.")
+                layout = int(layout)
+                path = frames / f"reflection-{actual:08}-{shader}-{stage}-{cw}x{ch}.{FORMATS[layout]}"
+                if not path.is_file() or path.stat().st_size != cw * ch * 4:
+                    if row not in resolve:
+                        continue
+                    raise ValueError(f"{path.name} is missing or has the wrong size.")
+                words = np.memmap(path, dtype="<u4", mode="r", shape=(ch, cw))[v:v+h, u:u+w]
+                pair.setdefault(stage, []).append((layout, words, int(serial), path.name))
+            input_format, input_words, input_serial, input_file = pair["resolve-input"][0]
+            output_format, output_words, output_serial, output_file = pair["resolve-output"][0]
+            if input_format != 26 or output_format not in (42, 67) or input_serial == output_serial:
+                raise ValueError("The resolve requires separate R11G11B10F and packed RGB9E5 resources.")
+            source, output = decode(input_words, input_format), decode(output_words, output_format)
+            valid = np.isfinite(source).all(axis=2) & np.isfinite(output).all(axis=2) & np.any(source > 0, axis=2)
+            sample.update(shader=resolve[0][1], current_file=input_file, resolve_file=output_file,
+                          current_format="R11G11B10_FLOAT", resolve_format="RGB9E5",
+                          resolve_storage=FORMATS[output_format], region_pixels=w*h,
+                          current_lit_finite_pixels=int(valid.sum()))
+            if args.normal_z is not None:
+                evals = evaluations_at.get(actual, [])
+                if len(evals) != 1 or evals[0][1:] != ("true", "false") or len(sequence) != 1:
+                    raise ValueError("The floor mask requires one reset-free RR evaluation at this present.")
+                frame = evals[0][0]
+                first, count = map(int, sequence[0].groups()[:2])
+                nx, ny, nw, nh = map(int, sequence[0][3].split(","))
+                a, b = x - nx, y - ny
+                if not first <= frame < first + count or min(a, b) < 0 or a + w > nw or b + h > nh:
+                    raise ValueError("The region or evaluation leaves the normal capture.")
+                path = frames / f"sequence-{frame:08}-normal-roughness-{nw}x{nh}.rgba16f"
+                if not path.is_file() or path.stat().st_size != nw * nh * 8:
+                    raise ValueError(f"{path.name} is missing or has the wrong size.")
+                normal = np.memmap(path, dtype="<f2", mode="r", shape=(nh, nw, 4))[b:b+h, a:a+w, :3]
+                floor = np.isfinite(normal).all(axis=2) & (normal[..., 2] > args.normal_z)
+                traces = [(words, filename) for layout, words, _, filename in pair.get("trace", []) if layout == 26]
+                if not traces or any(not np.array_equal(words, traces[0][0]) for words, _ in traces[1:]):
+                    raise ValueError("The floor mask requires one unambiguous full-grid R11G11B10F trace.")
+                trace = decode(traces[0][0], 26)
+                lit = np.isfinite(trace).all(axis=2) & np.any(trace > 0, axis=2)
+                sample.update(evaluation=frame, normal_pixels=int(floor.sum()), floor_lit_trace_pixels=int((floor & lit).sum()),
+                              trace_files=[filename for _, filename in traces])
+                valid &= floor & lit
+            if not valid.any():
+                raise ValueError("The region has no supported pixels.")
+            current, resolved = source[valid], output[valid]
+            steps = np.ldexp(1.0, (output_words[valid] >> 27).astype(np.int32) - 24)
+            input_exponents = (input_words[valid, None] >> [6, 17, 27]) & 31
+            input_steps = np.ldexp(1.0, np.maximum(input_exponents, 1) - [21, 21, 20])
+            delta_rgb = np.abs(current - resolved)
+            delta = delta_rgb.max(axis=1)
+            source_luma = current @ LUMA
+            resolved_luma = resolved @ LUMA
+            relative = (resolved_luma - source_luma) / np.maximum(source_luma, 0.001)
+            black = np.all(resolved == 0, axis=1)
+            full = delta > steps
+            sample.update(status="measured", supported_pixels=int(valid.sum()),
+                          black_resolve_pixels=int(black.sum()),
+                          black_resolve_pixels_beyond_one_packed_step=int((black & full).sum()),
+                          lit_resolve_pixels=int((~black).sum()),
+                          lit_resolve_pixels_beyond_one_packed_step=int((~black & full).sum()),
+                          pixels_beyond_half_packed_step=int((delta > steps / 2).sum()),
+                          pixels_beyond_one_packed_step=int(full.sum()),
+                          fraction_beyond_one_packed_step=float(full.mean()),
+                          pixels_beyond_one_packed_step_plus_half_input_step=int(
+                              np.any(delta_rgb > steps[:, None] + input_steps / 2, axis=1).sum()),
+                          median_r11g11b10_step_rgb=np.median(input_steps, axis=0).tolist(),
+                          median_rgb9e5_step=float(np.median(steps)),
+                          median_current_luma=float(np.median(source_luma)),
+                          median_resolve_luma=float(np.median(resolved_luma)),
+                          median_signed_relative_luma_change=float(np.median(relative)),
+                          median_absolute_relative_luma_change=float(np.median(np.abs(relative))),
+                          p90_absolute_relative_luma_change=float(np.percentile(np.abs(relative), 90)))
+            owner_rows = [row for row in rows if row[1:3] == ("791a92afb55bdaf6", "owners")]
+            owners = pair.get("owners", [])
+            owner_groups = {}
+            if len(owner_rows) == len(owners) == 1 and owners[0][0] == 42:
+                owner_words = owners[0][1][valid]
+                direct = (owner_words & 0xa0000000) == 0x80000000
+                owner_groups = {"direct": direct, "without_direct": ~direct, "zero_word": owner_words == 0}
+                sample["owners"] = {"status": "verified", "file": owners[0][3], "groups": {
+                    name: {"pixels": int(mask.sum()), "pixels_beyond_one_packed_step": int((mask & full).sum()),
+                           "black_resolve_pixels": int((mask & black).sum())}
+                    for name, mask in owner_groups.items()
+                }}
+            else:
+                sample["owners"] = {"status": "missing or ambiguous standard owner stage"}
+            seed_rows = [row for row in rows if row[1:3] == ("34fb51b8a0312e82", "caustics-output")]
+            seeds = pair.get("caustics-output", [])
+            sample["earlier_destination"] = {"status": "missing, ambiguous, later or different destination"}
+            if (len(seed_rows) == len(seeds) == 1 and seeds[0][0] in (42, 67) and seeds[0][2] == output_serial
+                    and rows.index(seed_rows[0]) < min(rows.index(row) for row in resolve)):
+                equal = seeds[0][1][valid] == output_words[valid]
+                sample["earlier_destination"] = {
+                    "status": "same serial recorded before resolve", "serial": output_serial, "file": seeds[0][3],
+                    "equal_packed_pixels": int(equal.sum()),
+                    "equal_packed_pixels_by_owner": {name: int((mask & equal).sum()) for name, mask in owner_groups.items()},
+                }
+        except (OSError, KeyError, ValueError) as error:
+            sample.update(status="inconclusive", reason=str(error))
+    direct_groups = [sample.get("owners", {}).get("groups", {}).get("direct", {}) for sample in report["samples"]]
+    if ((args.expect_current_copy and any(sample.get("pixels_beyond_one_packed_step", 0) for sample in report["samples"]))
+            or (args.expect_owner_copy and any(group.get("pixels_beyond_one_packed_step", 0) for group in direct_groups))):
+        report["result"] = "regression"
+    elif (any(sample["status"] != "measured" for sample in report["samples"])
+          or (args.expect_owner_copy and any(group.get("pixels", 0) == 0 for group in direct_groups))):
+        report["result"] = "inconclusive"
+    else:
+        report["result"] = "measured"
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Resolve region: {report['result']}")
+    raise SystemExit({"measured": 0, "regression": 1, "inconclusive": 2}[report["result"]])
+run = load_run(args.run, allow_gaps=True)
 report = {"run": str(args.run), "mode": run[1], "distance_units": "output pixels", "samples": [],
           "reset_evaluations": [int(frame) for frame, _, reset, _ in evaluations if reset == "true"],
           "ineligible_evaluations": [int(frame) for frame, _, _, _ in evaluations if int(frame) not in run[3]]}
@@ -216,7 +479,7 @@ for window, requested, offset, roi in armed:
                                              "physical_presents": pose_presents, "frame_candidates": pose_frames,
                                              "yaw": yaw, "position": xyz, "forward": forward, "hdr_grid": [1920, 1080],
                                              "pose_span_degrees": pose_degrees, "position_span": position_distance}
-    for physical, shader, stage, serial, w, h, layout in recorded:
+    for physical, shader, stage, serial, w, h, layout, _ in recorded:
         if physical != present:
             continue
         spacing = 3840 // int(w)

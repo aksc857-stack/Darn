@@ -34,6 +34,7 @@ pub(super) mod intersect;
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
 mod round16;
+pub(super) mod reflection_color;
 
 /// DexNom PR 62's size handle (AMD compiler crash on RDNA 4).
 #[path = "lower/amd.rs"]
@@ -193,16 +194,33 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
     if digest == super::OPAQUE_HW_CULL && parts.native.stage == HwStage::Cs {
         settings.hw_samples = super::hw_sample_setting();
     }
-    if settings.particle_knee.is_none() && settings.hw_samples.is_none() {
+    settings.opaque_color_table = reflection_color::table(parts, digest);
+    settings.sample_cycle = super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs);
+    settings.ray_numbers = super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs);
+    settings.reflection_dither = super::reflection_dither(digest) && parts.native.stage == HwStage::Cs;
+    if settings.particle_knee.is_none() && settings.hw_samples.is_none() && settings.opaque_color_table.is_none()
+        && settings.sample_cycle.is_none() && !settings.reflection_dither
+    {
         return lower(parts);
     }
-    lower_with_settings(parts, counted_in_threads(parts), settings)
+    let counted = counted_in_threads(parts);
+    match lower_with_settings(parts, counted, settings) {
+        Err(_) if settings.opaque_color_table.is_some() => {
+            settings.opaque_color_table = None;
+            lower_with_settings(parts, counted, settings)
+        }
+        translated => translated,
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct LowerSettings {
     particle_knee: Option<f32>,
     hw_samples: Option<super::HwSamples>,
+    opaque_color_table: Option<usize>,
+    sample_cycle: Option<super::SampleCycle>,
+    ray_numbers: Option<super::RayNumbers>,
+    reflection_dither: bool,
 }
 
 fn lower_with_settings(parts: &Parts, counted: bool, settings: LowerSettings) -> Result<Lowered, ShaderError> {
@@ -241,6 +259,10 @@ fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayqu
         let mut lower = Lower::new_with(parts, &bad, rq);
         lower.particle_knee = settings.particle_knee;
         lower.hw_samples = settings.hw_samples;
+        lower.opaque_color_table = settings.opaque_color_table;
+        lower.sample_cycle = settings.sample_cycle;
+        lower.ray_numbers = settings.ray_numbers;
+        lower.reflection_dither = settings.reflection_dither;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -699,6 +721,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     particle_knee: Option<f32>,
     hw_samples: Option<super::HwSamples>,
+    opaque_color_table: Option<usize>,
+    sample_cycle: Option<super::SampleCycle>,
+    ray_numbers: Option<super::RayNumbers>,
+    reflection_dither: bool,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     particle_source_scale: Option<(usize, V)>,
@@ -2076,6 +2102,10 @@ impl<'a> Lower<'a> {
             code_table: None,
             particle_knee: None,
             hw_samples: None,
+            opaque_color_table: None,
+            sample_cycle: None,
+            ray_numbers: None,
+            reflection_dither: false,
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
@@ -6415,6 +6445,21 @@ impl<'a> Lower<'a> {
         };
         let channels = [0, 1, 2, 3].map(|k| inst.read(Reg::V(reg + k)).map(source));
         let [Some(a), Some(b), Some(c), Some(d)] = channels else { return None };
+        // The word 0xffffffff in every channel: the reflection programs' "no ray" owner word
+        // (`CS_RayPrePass_Opaque` 0x2424, `CS_Tiling_Generate_Opaque` 0x08c8).
+        let all_ones = |v: Value| {
+            writer(v).is_some_and(|w| {
+                let src = match &w.fields {
+                    Fields::Valu(f) if w.name() == "v_mov_b32" => f.src.first(),
+                    Fields::Sop { src, .. } if w.name() == "s_mov_b32" => src.first(),
+                    _ => None,
+                };
+                matches!(src, Some(Operand::Const(193) | Operand::Literal(u32::MAX)))
+            })
+        };
+        if [a, b, c, d].into_iter().all(all_ones) {
+            return Some((inst.read(Reg::V(reg))?, None));
+        }
         let packed = |[a, b, c, d]: [Value; 4]| {
             a == b && a == c && a == d && writer(a).is_some_and(|w| matches!(w.name(),
                 "v_or_b32" | "v_or3_b32" | "v_lshl_or_b32" | "v_and_or_b32" |
@@ -10541,6 +10586,60 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // The prepass maps a byte b to (b + 0.5) / 256. Its two bytes are replaced by
+                // 256 u - 0.5, so that the title's mapping receives u in [0, 1) at full precision.
+                let offset = inst.machine.offset;
+                let r = match self.ray_numbers {
+                    Some(mode) if [super::RAY_NUMBERS_CVT, super::RAY_NUMBERS_CVT + 4].contains(&offset) => {
+                        let native = |at: usize| self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at);
+                        let x = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(10))).ok_or("ray pixel X")?;
+                        let y = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(11))).ok_or("ray pixel Y")?;
+                        let attempt = native(super::RAY_NUMBERS_TRY).and_then(|i| i.read(Reg::S(15))).ok_or("ray try")?;
+                        let (x, y, attempt) = (self.i32_of(x)?, self.i32_of(y)?, self.i32_of(attempt)?);
+                        let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
+                        let c = self.cur;
+                        let f32t = self.s.t.f32;
+                        let m = &mut self.s.m;
+                        let (sixteen, count) = (m.i32(16), m.i32(super::REFLECTION_FRAME_COUNT));
+                        let attempt = m.bin(c, Bin::Shl, attempt, sixteen);
+                        let x = m.bin(c, Bin::Xor, x, attempt);
+                        let z = m.bin(c, Bin::And, frame, count);
+                        // PCG3D (Jarzynski and Olano, "Hash Functions for GPU Rendering", 2020).
+                        let (mul, add) = (m.i32(1_664_525), m.i32(1_013_904_223));
+                        let mut v = [x, y, z].map(|a| {
+                            let a = m.bin(c, Bin::Mul, a, mul);
+                            m.bin(c, Bin::Add, a, add)
+                        });
+                        for round in 0..2 {
+                            for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+                                let p = m.bin(c, Bin::Mul, v[j], v[k]);
+                                v[i] = m.bin(c, Bin::Add, v[i], p);
+                            }
+                            if round == 0 {
+                                v = v.map(|a| {
+                                    let s = m.bin(c, Bin::LShr, a, sixteen);
+                                    m.bin(c, Bin::Xor, a, s)
+                                });
+                            }
+                        }
+                        let eight = m.i32(8);
+                        let bits = m.bin(c, Bin::LShr, v[usize::from(offset == super::RAY_NUMBERS_CVT)], eight);
+                        let u = m.cast(c, Cast::UiToFp, bits, f32t);
+                        let scale = m.f32((256.0f32 / 16_777_216.0).to_bits());
+                        let half = m.f32((-0.5f32).to_bits());
+                        let u = m.bin(c, Bin::Mul, u, scale);
+                        let u = m.bin(c, Bin::Add, u, half);
+                        if mode == super::RayNumbers::Mirror {
+                            let (bit, zero) = (m.i32(super::REFLECTION_FRAME_MIRROR), m.i32(0));
+                            let flag = m.bin(c, Bin::And, frame, bit);
+                            let mirror = m.cmp(c, pred::NE, flag, zero);
+                            m.select(c, mirror, half, u)
+                        } else {
+                            u
+                        }
+                    }
+                    _ => r,
+                };
                 float(self, r)
             }
             "v_ldexp_f32" => {
@@ -11030,6 +11129,34 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // The opaque ray prepass reads its sample table at `y << 7 | x` (128x128 texels,
+                // 8 layers chosen by `frame mod history length`). Each 8-frame cycle of the
+                // title's 64-frame counter shifts the texel by a fixed torus offset.
+                let r = match self.sample_cycle {
+                    Some(cycle) if inst.machine.offset == cycle.table && name == "v_and_or_b32" => {
+                        let frame = self.x.p.blocks.iter().flat_map(|b| &b.insts)
+                            .find(|i| i.machine.offset == cycle.frame_read)
+                            .and_then(|i| i.read(Reg::S(cycle.frame_sgpr)))
+                            .ok_or("ray prepass frame counter")?;
+                        let frame = self.i32_of(frame)?;
+                        let c = self.cur;
+                        let m = &mut self.s.m;
+                        let (three, seven, mask) = (m.i32(3), m.i32(7), m.i32(127));
+                        let phase = m.bin(c, Bin::LShr, frame, three);
+                        let phase = m.bin(c, Bin::And, phase, seven);
+                        let [sx, sy] = [37, 89].map(|step| m.i32(step));
+                        let ox = m.bin(c, Bin::Mul, phase, sx);
+                        let oy = m.bin(c, Bin::Mul, phase, sy);
+                        let x = m.bin(c, Bin::Add, r, ox);
+                        let x = m.bin(c, Bin::And, x, mask);
+                        let y = m.bin(c, Bin::LShr, r, seven);
+                        let y = m.bin(c, Bin::Add, y, oy);
+                        let y = m.bin(c, Bin::And, y, mask);
+                        let y = m.bin(c, Bin::Shl, y, seven);
+                        m.bin(c, Bin::Or, y, x)
+                    }
+                    _ => r,
+                };
                 int(self, r)
             }
         }
@@ -12520,7 +12647,32 @@ impl<'a> Lower<'a> {
             } else {
                 keep
             };
-            m.bin(c, Bin::And, r, keep)
+            if samples.quarters == 4 {
+                let opaque = m.cmp(c, pred::EQ, layer, zero);
+                m.bin(c, Bin::Or, r, opaque)
+            } else {
+                m.bin(c, Bin::And, r, keep)
+            }
+        } else {
+            r
+        };
+        // `CS_GenerateMaterialMasks` sets stencil bit 2 (no ray) where its roughness and view
+        // term is above an interleaved gradient noise of pixel and frame. Only a term of 1,
+        // where the title traces no pixel, keeps the bit, unless the host frame word asks
+        // for the title's dither.
+        let r = if self.reflection_dither && super::REFLECTION_DITHER_TESTS.contains(&inst.machine.offset)
+            && inst.name() == "v_cmp_gt_f32"
+        {
+            let term = self.fsrc(inst, 0)?;
+            let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
+            let c = self.cur;
+            let m = &mut self.s.m;
+            let one = m.f32(1.0f32.to_bits());
+            let opened = m.cmp(c, pred::OGE, term, one);
+            let (bit, zero) = (m.i32(super::REFLECTION_FRAME_DITHER), m.i32(0));
+            let flag = m.bin(c, Bin::And, frame, bit);
+            let title = m.cmp(c, pred::NE, flag, zero);
+            m.select(c, title, r, opened)
         } else {
             r
         };
@@ -13251,6 +13403,11 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            let guard = if kind == 2 && !ordered && !*d16 {
+                self.current_reflection_store(site, src, &cs, guard, inst, reg)?
+            } else {
+                guard
+            };
             // One word put together from bit fields and written to all four
             // channels is a packed texel for a 32-bit integer view (the TAA
             // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.

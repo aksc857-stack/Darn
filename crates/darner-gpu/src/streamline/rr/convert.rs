@@ -193,7 +193,16 @@ void main(uint3 id : SV_DispatchThreadID) {
             float distance = hit_in[sample_pos].x;
             uint packed_owner = owner_in[sample_pos];
             uint2 owner = full ? id.xy : uint2(sample_pos * 2) + ((packed_owner >> uint2(24, 25)) & 1);
-            if ((packed_owner & 0x20000000) != 0 || any(owner >= uint2(width, height))
+            // Full grid with the title's own owners: the pixel's colour is the sample of its own
+            // ray or of the ray it borrows, and the stored distance is that ray's.
+            bool traced = full && (hit & 2u) != 0
+                ? (packed_owner & 0x80000000) != 0 && packed_owner != 0xffffffff : (packed_owner & 0x20000000) == 0;
+            // The title stores -1 for a ray that left the scene: the reflection is of the far environment.
+            if (traced && full && (hit & 2u) != 0 && distance < 0.0) {
+                hit_distance = 65504.0;
+                break;
+            }
+            if (!traced || any(owner >= uint2(width, height))
                     || !isfinite(distance) || distance <= 0.0 || distance >= 65504.0) {
                 continue;
             }
@@ -551,6 +560,9 @@ pub(super) fn record(
     // SAFETY: the list is open (the upscaling records into it); the heap and textures are kept
     // with it below; `super::gather` moved the inputs to shader-resource state in this list.
     let mut constants = constants(render, view, hit.is_some());
+    if constants[15] != 0 && crate::draw::DIRECT_REFLECTION_OWNERS.load(std::sync::atomic::Ordering::Relaxed) {
+        constants[15] |= 2;
+    }
     constants[18..20].copy_from_slice(&jitter.map(f32::to_bits));
     if let Some((_, serial)) = hit.and_then(|hit| hit.trace.as_ref()) {
         constants[20..22].copy_from_slice(&[*serial as u32, (*serial >> 32) as u32]);
@@ -855,9 +867,10 @@ mod tests {
                 l.ClearRenderTargetView(rtv(6 + i), &[0.0; 4], None);
             }
             for (x, owner, distance, color) in [
+                (1, 0u32, 11.0, 0.5),
                 (2, 0x80000000u32, 9.0, 0.5), (3, 0xa0000000, 9.0, 0.5),
                 (5, 0x80000000, 7.0, 0.5), (6, 0xa0000000, 7.0, 0.5),
-                (8, 0x80000000, 8.0, 0.25), (9, 0xa0000000, 8.0, 0.75),
+                (7, 0x80000000, -1.0, 0.5), (8, 0x80000000, 8.0, 0.25), (9, 0xa0000000, 8.0, 0.75),
             ] {
                 let rect = windows::Win32::Foundation::RECT { left: x, right: x + 1, top: 0, bottom: 1 };
                 l.ClearRenderTargetView(rtv(6), &[distance, 65.0 + x as f32, 0.0, 0.0], Some(&[rect]));
@@ -959,6 +972,7 @@ mod tests {
             let filled_heap = views(&gpu.device, &inputs, Some(&filled), &outputs).unwrap();
             let mut filled_words = words;
             filled_words[20..22].copy_from_slice(&[1, 2]);
+            filled_words[15] |= 2;
             assert!(super::super::hit::mark(&l, &filled.stamp[0], clock, [0.25, 0.0], Some(serial)));
             encode(&l, &filled_made, &filled_heap, &outputs, &filled_words, Some(&filled));
             copy(7, &outputs[3]);
@@ -1002,15 +1016,15 @@ mod tests {
                     let rejected = if x == 4 { 65504.0 } else { 0.0 };
                     assert_eq!(distance(4), rejected, "previous present at {x},{y}");
                     assert_eq!(distance(5), rejected, "different jitter at {x},{y}");
-                    let direct = match (x, y) {
-                        (2, 0) => 9.0,
-                        (5, 0) => 7.0,
-                        (8, 0) => 8.0,
+                    let traced = match (x, y) {
+                        (2 | 3, 0) => 9.0,
+                        (5 | 6, 0) => 7.0,
+                        (8 | 9, 0) => 8.0,
+                        (7, 0) => 65504.0,
                         _ => rejected,
                     };
-                    let copied = if y == 0 && x == 6 { 7.0 } else { direct };
-                    assert_eq!(distance(7), copied, "matching trace at {x},{y}");
-                    assert_eq!(distance(8), direct, "different trace serial at {x},{y}");
+                    assert_eq!(distance(7), traced, "matching trace at {x},{y}");
+                    assert_eq!(distance(8), traced, "different trace serial at {x},{y}");
                 }
                 let sky = unwritten(albedo[x], gbuffer[x], specular[x]);
                 let (n, roughness, spec) =

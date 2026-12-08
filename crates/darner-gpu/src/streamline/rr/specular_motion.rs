@@ -1,6 +1,9 @@
-//! Diagnostic reprojection of virtual reflection points.
+//! Specular motion vectors for Ray Reconstruction: the reprojection of the virtual reflection
+//! point. The visible-secondary and native-history variants are diagnostics.
 
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -8,7 +11,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{View, convert};
 use crate::host::HostList;
 
+#[cfg(feature = "diagnostics")]
 mod native;
+#[cfg(feature = "diagnostics")]
 pub(in crate::streamline) use native::record_native;
 
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
@@ -18,7 +23,7 @@ const SOURCE: &str = r#"
 #ifdef DYNAMIC
 #define RS "RootConstants(num32BitConstants=60, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=4))"
 #else
-#define RS "RootConstants(num32BitConstants=28, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0))"
+#define RS "RootConstants(num32BitConstants=28, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0))"
 #endif
 cbuffer Constants : register(b0) {
     uint2 size;
@@ -27,6 +32,7 @@ cbuffer Constants : register(b0) {
     float depth_bias;
     float depth_scale;
     float2 projection_scale;
+    float2 rough_range;
     row_major float4x4 clip_to_previous;
 #ifdef DYNAMIC
     float2 previous_jitter;
@@ -42,6 +48,7 @@ cbuffer Constants : register(b0) {
 Texture2D<float> depth_in : register(t0);
 Texture2D<float2> motion_in : register(t1);
 Texture2D<float> hit_distance_in : register(t2);
+Texture2D<float4> normal_in : register(t3);
 RWTexture2D<float2> motion_out : register(u0);
 static const float2 ndc_to_uv = float2(0.5, -0.5);
 
@@ -77,7 +84,6 @@ float2 virtual_motion(uint2 texel, float hardware_depth, float distance, float2 
 }
 
 #ifdef DYNAMIC
-Texture2D<float4> normal_in : register(t3);
 Texture2D<float> previous_depth_in : register(t4);
 Texture2D<float4> previous_normal_in : register(t5);
 RWTexture2D<float> depth_history : register(u1);
@@ -205,6 +211,50 @@ uint visible_reflection(uint2 texel, float hardware_depth, float distance, float
 }
 #endif
 
+#ifndef DYNAMIC
+// The mean distance of the 5x5 neighbours on the same surface (depth within 2 %, normals within
+// 25 degrees), after RTXPT's DenoiseSpecHitT (Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:61-125):
+// one sampled ray per pixel gives each pixel its own distance, and the vectors made from them
+// differ from pixel to pixel. A pixel without a distance takes the neighbours' mean. The far value
+// wins where most neighbours have it.
+float neighbourhood_distance(int2 texel, float hardware_depth, float3 n, float distance) {
+    float z = depth_scale / (hardware_depth + depth_bias);
+    if (!isfinite(z) || z <= 0.0 || dot(n, n) < 0.5) {
+        return distance;
+    }
+    float sum = 0.0;
+    uint count = 0;
+    uint far = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int2 at = texel + int2(dx, dy);
+            if (any(at < 0) || any(at >= int2(size))) {
+                continue;
+            }
+            float d = hit_distance_in.Load(int3(at, 0));
+            if (!(d > 0.05)) {
+                continue;
+            }
+            float zq = depth_scale / (depth_in.Load(int3(at, 0)) + depth_bias);
+            float3 nq = normal_in.Load(int3(at, 0)).xyz;
+            if (!isfinite(zq) || abs(zq - z) > 0.02 * z || dot(n, nq) < 0.9 * sqrt(dot(n, n) * dot(nq, nq))) {
+                continue;
+            }
+            if (d >= 65504.0) {
+                ++far;
+            } else {
+                sum += d;
+                ++count;
+            }
+        }
+    }
+    if (far > count) {
+        return 65504.0;
+    }
+    return count > 0 ? sum / count : distance;
+}
+#endif
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -216,8 +266,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     primary = primary_valid ? primary : 0.0;
     float depth = depth_in.Load(int3(id.xy, 0));
     float distance = hit_distance_in.Load(int3(id.xy, 0));
-#ifdef DYNAMIC
     float4 normal = normal_in.Load(int3(id.xy, 0));
+#ifdef DYNAMIC
     depth_history[id.xy] = depth;
     normal_history[id.xy] = normal;
     float2 motion = 0;
@@ -232,6 +282,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         motion_out[id.xy] = primary;
         return;
     }
+#else
+    // Roughness from rough_range.x to rough_range.y moves from the virtual-point motion to the
+    // surface motion.
+    float surface = rough_range.y > rough_range.x
+        ? saturate((normal.w - rough_range.x) / (rough_range.y - rough_range.x)) : (normal.w >= rough_range.x ? 1.0 : 0.0);
+    if (!(surface < 1.0)) {
+        motion_out[id.xy] = primary;
+        return;
+    }
+    distance = neighbourhood_distance(int2(id.xy), depth, normal.xyz, distance);
+    motion_out[id.xy] = lerp(virtual_motion(id.xy, depth, distance, primary), primary, surface);
+    return;
 #endif
     motion_out[id.xy] = virtual_motion(id.xy, depth, distance, primary);
 }
@@ -248,6 +310,28 @@ unsafe impl Send for Pipeline {}
 unsafe impl Sync for Pipeline {}
 
 const WORDS: usize = 28;
+
+/// The roughness range over which the virtual-point motion gives way to the surface motion.
+/// RTXPT computes specular motion only below roughness 0.25 (`kSpecularRoughnessThreshold`,
+/// `Rtxpt/Shaders/PathTracer/PathTracer.hlsli:24`; `Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:517-553`).
+/// `DARNER_DIAG_RR_SPECULAR_ROUGHNESS=<from>[,<to>]` sets the range in a diagnostics build.
+fn rough_range() -> [f32; 2] {
+    #[cfg(feature = "diagnostics")]
+    {
+        static RANGE: OnceLock<[f32; 2]> = OnceLock::new();
+        *RANGE.get_or_init(|| {
+            let value = std::env::var("DARNER_DIAG_RR_SPECULAR_ROUGHNESS").unwrap_or_default();
+            let parsed: Vec<f32> = value.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            match parsed[..] {
+                [from] => [from, from],
+                [from, to] if to >= from => [from, to],
+                _ => [0.25, 0.25],
+            }
+        })
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    [0.25, 0.25]
+}
 const DYNAMIC_WORDS: usize = 60;
 
 fn constants(render: [u32; 2], current: &View, previous: &View, mvec_scale: [f32; 2]) -> Result<[u32; WORDS], String> {
@@ -268,14 +352,19 @@ fn constants(render: [u32; 2], current: &View, previous: &View, mvec_scale: [f32
     constants[6] = current.projection[2][2].to_bits();
     constants[7] = current.projection[3][2].to_bits();
     constants[8..10].copy_from_slice(&current.scale.map(f32::to_bits));
+    constants[10..12].copy_from_slice(&rough_range().map(f32::to_bits));
     for (out, value) in constants[12..].iter_mut().zip(matrix.into_iter().flatten()) {
         *out = value.to_bits();
     }
     Ok(constants)
 }
 
-/// Records a render-size motion texture from inputs already in shader-resource state.
-/// The returned texture is in [`convert::STATE`].
+/// The motion texture of [`record`], made again when the render size changes.
+static TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
+
+/// Records a render-size motion texture from inputs already in shader-resource state, with the
+/// converted normals and roughness (`normal_roughness`). The returned texture is in
+/// [`convert::STATE`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::streamline) fn record(
     host: &HostList,
@@ -283,18 +372,35 @@ pub(in crate::streamline) fn record(
     depth: &ID3D12Resource,
     motion: &ID3D12Resource,
     hit_distance: &ID3D12Resource,
+    normal_roughness: &ID3D12Resource,
     current: &View,
     previous: &View,
     mvec_scale: [f32; 2],
 ) -> Result<ID3D12Resource, String> {
     let words = constants(render, current, previous, mvec_scale)?;
     let device = &crate::host::host().ok_or("no host device")?.device;
-    let output = convert::texture(device, render, FORMAT).map_err(|e| format!("virtual reflection motion texture: {e}"))?;
     let inputs = input_formats(render, depth, motion, hit_distance)?;
-    record_pass(host, device, render, &inputs, &[&output], &words)?;
+    // SAFETY: the caller holds the converted normal texture.
+    let normal = unsafe { normal_roughness.GetDesc() };
+    if normal.Format != NORMAL_FORMAT || normal.Width != u64::from(render[0]) || normal.Height != render[1] {
+        return Err("reflection motion needs render-size converted normals with roughness".into());
+    }
+    let output = {
+        let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        match target.as_ref() {
+            Some((size, texture)) if *size == render => texture.clone(),
+            _ => {
+                let texture = convert::texture(device, render, FORMAT).map_err(|e| format!("virtual reflection motion texture: {e}"))?;
+                *target = Some((render, texture.clone()));
+                texture
+            }
+        }
+    };
+    record_pass(host, device, render, &[inputs[0], inputs[1], inputs[2], (normal_roughness, NORMAL_FORMAT)], &[&output], &words)?;
     Ok(output)
 }
 
+#[cfg(feature = "diagnostics")]
 pub(in crate::streamline) struct History {
     depth: ID3D12Resource,
     normal_roughness: ID3D12Resource,
@@ -305,11 +411,14 @@ pub(in crate::streamline) struct History {
 }
 
 // SAFETY: recorded lists retain the resources. CPU callers share immutable snapshots.
+#[cfg(feature = "diagnostics")]
 unsafe impl Send for History {}
 // SAFETY: lists pin each texture set until retirement. The pool lends only unreferenced sets.
+#[cfg(feature = "diagnostics")]
 unsafe impl Sync for History {}
 
 /// Records motion, the current G-buffer snapshot, and a visible-secondary match mask.
+#[cfg(feature = "diagnostics")]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::streamline) fn record_dynamic(
     host: &HostList,
@@ -372,6 +481,7 @@ pub(in crate::streamline) fn record_dynamic(
     Ok((history.motion.clone(), Arc::clone(&history), history.source.clone()))
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 fn dynamic_constants(
     render: [u32; 2], current: &View, previous: &View, scale: [f32; 2], history: bool, vectors_jittered: bool,
 ) -> Result<[u32; DYNAMIC_WORDS], String> {

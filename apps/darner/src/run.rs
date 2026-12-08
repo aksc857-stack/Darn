@@ -2498,7 +2498,7 @@ fn hex_str(bytes: &[u8]) -> String {
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), its `denoiser_filters` (and `denoiser_histories`), then
+/// choice left alone), its denoiser patches, then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
@@ -2529,11 +2529,11 @@ fn apply_title_patches(
         patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
         names.push(format!("{why}, {}", p.name));
     }
-    for (name, value, sites) in [
-        ("DARNER_RR_FULL_GRID", "1", build.map(|build| build.rr_full_grid)),
-        ("DARNER_RR_OPAQUE_SSR", "0", build.map(|build| build.rr_opaque_no_ssr)),
+    for (name, value, on, sites) in [
+        ("DARNER_RR_FULL_GRID", "1", darner_shader::emit::rr_full_grid(), build.map(|build| build.rr_full_grid)),
+        ("DARNER_RR_OPAQUE_SSR", "0", darner_shader::emit::rr_opaque_without_ssr(), build.map(|build| build.rr_opaque_no_ssr)),
     ] {
-        if !std::env::var_os(name).is_some_and(|setting| setting == value) {
+        if !on {
             continue;
         }
         if !ray_reconstruction {
@@ -2568,6 +2568,21 @@ fn apply_title_patches(
         return Ok(());
     }
     prepared.patch(&patches)?;
+    let full_grid = ray_reconstruction
+        && darner_shader::emit::rr_full_grid()
+        && build.is_some_and(|b| !b.rr_full_grid.is_empty());
+    let current_reflection_resolve = full_grid && denoisers.trim().is_empty()
+        && std::env::var_os("DARNER_DIAG_RR_TITLE_RESOLVE").is_none_or(|value| value != "1")
+        && build.is_some_and(|b| !b.reflection_history_bypass.is_empty());
+    let direct_owners = full_grid && std::env::var_os("DARNER_HW_RT").is_some_and(|value| value == "1")
+        && darner_shader::emit::rr_opaque_without_ssr()
+        && build.is_some_and(|b| !b.rr_opaque_no_ssr.is_empty());
+    darner_hle::streamline::set_reflection_routes(current_reflection_resolve, direct_owners);
+    #[cfg(feature = "diagnostics")]
+    if current_reflection_resolve && darner_shader::emit::reflection_stripes_enabled() {
+        use darner_shader::emit::{REFLECTION_STRIPE_PERIOD, REFLECTION_STRIPE_WIDTH};
+        println!("reflection    DARNER_DIAG_RR_REFLECTION_STRIPES=1, even recording presents clear packed red at render x modulo {REFLECTION_STRIPE_PERIOD} in [0,{REFLECTION_STRIPE_WIDTH})");
+    }
     for ((rva, old, new), name) in patches.iter().zip(names) {
         println!(
             "title patch    +{rva:#x} {name}: {} -> {}",
@@ -2583,30 +2598,47 @@ fn denoiser_lists(
     build: Option<&darner_game::KnownBuild>,
     setting: &str,
     ray_reconstruction: bool,
-) -> (&'static str, Option<[&'static [darner_game::CodePatch]; 2]>) {
+) -> (&'static str, Option<[&'static [darner_game::CodePatch]; 3]>) {
     match setting.trim() {
-        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.denoiser_histories])),
-        "" if ray_reconstruction => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, &[][..]])),
+        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.reflection_history_bypass, b.probe_history_bypass])),
+        "" if ray_reconstruction => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, b.reflection_history_bypass, &[][..]])),
         _ => ("", None),
     }
 }
 
 #[cfg(all(test, windows))]
 #[test]
-fn keeps_title_filters_when_ray_reconstruction_is_unavailable() {
+fn ray_reconstruction_bypasses_reflection_history_and_keeps_probe_history() {
+    let build = &darner_game::KNOWN_BUILDS[0];
+    let (why, lists) = denoiser_lists(Some(build), "", true);
+    let [filters, reflection, probe] = lists.unwrap();
+    assert_eq!(why, "DARNER_RR=1");
+    assert!(std::ptr::eq(filters, build.denoiser_filters));
+    assert_eq!(reflection.iter().map(|patch| patch.rva).collect::<Vec<_>>(), [0x22af09]);
+    assert!(probe.is_empty());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn title_denoiser_override_selects_the_same_routes_with_sr_and_rr() {
+    let build = &darner_game::KNOWN_BUILDS[0];
+    for rr in [false, true] {
+        assert!(denoiser_lists(Some(build), "1", rr).1.is_none());
+        let (_, lists) = denoiser_lists(Some(build), "0", rr);
+        let [filters, reflection, probe] = lists.unwrap();
+        assert!(std::ptr::eq(filters, build.denoiser_filters));
+        assert!(std::ptr::eq(reflection, build.reflection_history_bypass));
+        assert!(std::ptr::eq(probe, build.probe_history_bypass));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn stock_sr_and_an_unknown_build_keep_title_denoisers() {
     let build = &darner_game::KNOWN_BUILDS[0];
     assert!(denoiser_lists(Some(build), "", false).1.is_none());
-
-    let (_, lists) = denoiser_lists(Some(build), "", true);
-    let [filters, histories] = lists.unwrap();
-    assert_eq!(filters.len(), build.denoiser_filters.len());
-    assert!(histories.is_empty());
-
-    assert!(denoiser_lists(Some(build), "1", true).1.is_none());
-    let (_, lists) = denoiser_lists(Some(build), "0", false);
-    let [filters, histories] = lists.unwrap();
-    assert_eq!(filters.len(), build.denoiser_filters.len());
-    assert_eq!(histories.len(), build.denoiser_histories.len());
+    assert!(denoiser_lists(None, "", true).1.is_none());
+    assert!(denoiser_lists(None, "0", true).1.is_none());
 }
 
 /// Bytes from hex digits.

@@ -41,8 +41,8 @@ if ($BenchmarkSeconds -and ($Sequence -or $DebugViews -or $LegacyTape)) {
     throw 'The benchmark uses camera feedback and a settled view without capture requests.'
 }
 if ($ReflectionStageOffsets.Count -and !$Sequence) { throw 'Reflection stage capture requires -Sequence.' }
-if ($ReflectionStageOffsets.Count -gt 3 -or @($ReflectionStageOffsets | Sort-Object -Unique).Count -ne $ReflectionStageOffsets.Count) {
-    throw 'Select up to three distinct reflection stage frames.'
+if ($ReflectionStageOffsets.Count -gt 24 -or @($ReflectionStageOffsets | Sort-Object -Unique).Count -ne $ReflectionStageOffsets.Count) {
+    throw 'Select up to 24 distinct reflection stage frames.'
 }
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 $workspacePath = (Resolve-Path -LiteralPath $Workspace).Path
@@ -356,7 +356,7 @@ public static class DarnerCaptureKeys {
                         $lastRate = $boot.ElapsedMilliseconds
                     }
                 }
-            } until ($boot.Elapsed.TotalSeconds -ge 60 -and $steadyReports -ge 2 -and
+            } until ($boot.Elapsed.TotalSeconds -ge 58 -and $steadyReports -ge 2 -and
                 $boot.ElapsedMilliseconds - $lastRate -lt 12000 -and $upscaleSeen)
         } finally { $gameLog.Dispose() }
         if (!(Select-String -LiteralPath $stdout -SimpleMatch 'replayed from a file:' -Quiet)) {
@@ -417,7 +417,7 @@ public static class DarnerCaptureKeys {
         }
 
         $replay = [Diagnostics.Stopwatch]::StartNew()
-        Save-Shot '00-before-turn'
+        Save-Shot '00-before-turn' -Queue
         [IO.File]::WriteAllText("$tape.go", '')
         $replay.Restart()
         $sequenceMarker = Join-Path $frames 'rr-sequence.request'
@@ -463,6 +463,7 @@ public static class DarnerCaptureKeys {
                 Save-Shot $samples[$i + 1] -Queue
             }
         }
+        Save-Shot '00-before-turn'
         foreach ($sample in $samples) { Save-Shot $sample }
 
         if ($Sequence) {

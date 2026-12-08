@@ -517,6 +517,47 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     };
     let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
     let key = hw_sample_key(key, emit::hw_samples_for(container));
+    let key = if emit::sample_cycle_for(container) {
+        let mut variant = blake3::Hasher::new();
+        variant.update(&key);
+        variant.update(b"DARNER_RR sample cycle 64");
+        *variant.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = match emit::ray_numbers_for(container) {
+        Some(mode) => {
+            let mut variant = blake3::Hasher::new();
+            variant.update(&key);
+            variant.update(if mode == emit::RayNumbers::Hash { b"ray numbers: PCG3D".as_slice() } else { b"ray numbers: mirror" });
+            *variant.finalize().as_bytes()
+        }
+        None => key,
+    };
+    let key = if emit::reflection_dither_for(container) {
+        let mut variant = blake3::Hasher::new();
+        variant.update(&key);
+        variant.update(b"DARNER_RR_OWN_RAYS reflection dither, frame word");
+        *variant.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if emit::raw_reflection_for(container) {
+        let mut variant = blake3::Hasher::new();
+        variant.update(&key);
+        variant.update(b"DARNER_DIAG_RR_RAW_REFLECTION");
+        *variant.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if emit::reflection_stripes_for(container) {
+        let mut variant = blake3::Hasher::new();
+        variant.update(&key);
+        variant.update(b"DARNER_DIAG_RR_REFLECTION_STRIPES");
+        *variant.finalize().as_bytes()
+    } else {
+        key
+    };
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1246,6 +1287,14 @@ mod tests {
             // Only the opaque cull uses these keys.
             "DARNER_RR_HW_SAMPLE_RATE",
             "DARNER_DIAG_HW_SAMPLE_PATTERN",
+            "DARNER_DIAG_RR_REFLECTION_STRIPES",
+            "DARNER_DIAG_RR_RAW_REFLECTION",
+            // Only the opaque ray prepasses use it.
+            "DARNER_RR",
+            // The opaque prepass, cull, resolve and material masks; keyed through `ray_numbers_for`,
+            // `hw_samples_for`, `raw_reflection_for` and `reflection_dither_for`.
+            "DARNER_RR_OWN_RAYS",
+            "DARNER_DIAG_RR_MIRROR_RAYS",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1274,6 +1323,10 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
+            "DARNER_TEST_OPAQUE_REFLECTION_SHADER",
+            // (title patches the start applies: `rr_full_grid`, `rr_opaque_without_ssr`)
+            "DARNER_RR_FULL_GRID",
+            "DARNER_RR_OPAQUE_SSR",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

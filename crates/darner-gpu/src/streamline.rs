@@ -289,6 +289,7 @@ pub(crate) mod fsr;
 #[cfg(feature = "diagnostics")]
 pub mod replay_pose;
 pub(crate) mod rr;
+pub use crate::draw::set_reflection_routes;
 pub use rr::FILES as RR_FILES;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -2569,17 +2570,24 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
                 continue;
             }
             let (resource, state) = up.resources[i];
-            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-                return Err("an input could not be prepared");
+            let prepared = (|| {
+                if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                    return Err("an input could not be prepared");
+                }
+                let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+                let (texture, legal) = crate::external::host_texture(host, resource, wanted).ok_or("a texture has no host copy")?;
+                if legal != wanted {
+                    return Err("a texture cannot be in the state DLSS needs");
+                }
+                Ok((texture, legal))
+            })();
+            match prepared {
+                Ok(texture) => textures[i] = Some(texture),
+                Err(why) if i == EXPOSURE || i == REACTIVE => {
+                    once!(warn, i, "DLSS omitted optional input {i}: {why}");
+                }
+                Err(why) => return Err(why),
             }
-            let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-            let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-                return Err("a texture has no host copy");
-            };
-            if legal != wanted {
-                return Err("a texture cannot be in the state DLSS needs");
-            }
-            textures[i] = Some((texture, legal));
         }
         Ok(())
     });
@@ -2591,6 +2599,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     // Ray Reconstruction's G-buffer guides, prepared on the same list; none: SR, said why ([`rr`]).
     let mut guides = rr::gather(
         host, &camera, up.resources[DEPTH].0 as usize, textures[DEPTH].as_ref(), textures[MOTION].as_ref().map(|(motion, _)| motion),
+        plan.asked.mvec,
     );
     #[cfg(feature = "diagnostics")]
     let present = crate::queue::presented() + 1;
@@ -2623,6 +2632,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         if recorded.rr && let Some(guides) = &guides {
             if let Some(hits) = &guides.native_hits {
                 rr::native_history::capture(host, id, hits);
+            }
+            if let Some((distance, state)) = &guides.hit_distance {
+                sequence.save(host, distance, *state, "hit-distance", camera.render);
             }
             for (texture, state, kind) in &guides.textures {
                 if *kind == abi::BUFFER_SPECULAR_MOTION_VECTORS && let Some(mask) = &guides.motion_source {
@@ -2893,7 +2905,7 @@ fn record_guided(
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
     let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
-    options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    options.pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
@@ -2940,7 +2952,6 @@ fn record_guided(
     #[cfg(feature = "diagnostics")]
     let mut next_history = None;
     let rr_view = guides.as_ref().and_then(|(_, guides)| guides.view);
-    #[cfg(feature = "diagnostics")]
     let mut guides = guides;
     if let Some(v) = rr_view {
         let axis = |row: usize, sign: f32| std::array::from_fn(|i| sign * v.view_to_world[row][i]);
@@ -2974,12 +2985,12 @@ fn record_guided(
             && camera.motion_size() == camera.render
             && let Some((depth, _)) = &textures[DEPTH]
             && let Some((primary, _)) = &textures[MOTION]
-            && (rr::native_history::enabled() || crate::asked_for!("DARNER_DIAG_RR_VISIBLE_MOTION") || crate::asked_for!("DARNER_DIAG_RR_VIRTUAL_MOTION"))
+            && (rr::native_history::enabled() || crate::asked_for!("DARNER_DIAG_RR_VISIBLE_MOTION"))
             && let Some(index) = guides.textures.iter().position(|(_, _, k)| *k == abi::BUFFER_SPECULAR_HIT_DISTANCE)
         {
             let prior = previous.filter(|_| constants.reset == abi::FALSE).map(|(_, view)| view);
             let hit = &guides.textures[index].0;
-            let motion = if rr::native_history::enabled() || crate::asked_for!("DARNER_DIAG_RR_VISIBLE_MOTION") {
+            let motion = {
                 let normal = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS);
                 normal.map(|(normal, _, _)| {
                     let usable = prior.is_some() && old_history.is_some();
@@ -3000,8 +3011,6 @@ fn record_guided(
                             usable.then_some(motion)
                         })
                 })
-            } else {
-                prior.map(|p| rr::specular_motion::record(host, camera.render, depth, primary, hit, &v, &p, constants.mvec_scale).map(Some))
             };
             match motion {
                 Some(Ok(Some(motion))) => {
@@ -3011,6 +3020,30 @@ fn record_guided(
                 }
                 Some(Err(why)) => once!(warn, "Ray Reconstruction: specular motion unavailable: {why}"),
                 _ => {}
+            }
+        }
+        // RR takes specular motion vectors built from the hit distance in place of the distance
+        // itself (`DARNER_RR_HIT_DISTANCE=1` tags the distance), as NVIDIA's RTXPT sample does
+        // (Rtxpt/Sample.cpp:3740, Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:517-553).
+        if !rr::hit::distance_tagged() && let Some((host, guides)) = guides.as_mut()
+            && camera.motion_size() == camera.render
+            && let Some((depth, _)) = &textures[DEPTH]
+            && let Some((primary, _)) = &textures[MOTION]
+            && let Some(index) = guides.textures.iter().position(|(_, _, k)| *k == abi::BUFFER_SPECULAR_HIT_DISTANCE)
+            && let Some((normal, _, _)) = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS)
+        {
+            let prior = previous.filter(|_| constants.reset == abi::FALSE).map_or(v, |(_, view)| view);
+            match rr::specular_motion::record(host, camera.render, depth, primary, &guides.textures[index].0, normal,
+                &v, &prior, constants.mvec_scale)
+            {
+                Ok(motion) => {
+                    #[cfg(feature = "diagnostics")]
+                    { guides.hit_distance = Some((guides.textures[index].0.clone(), guides.textures[index].1)); }
+                    guides.textures[index].0 = motion;
+                    guides.textures[index].2 = abi::BUFFER_SPECULAR_MOTION_VECTORS;
+                    once!(info, "Ray Reconstruction: tagged specular motion vectors");
+                }
+                Err(why) => once!(warn, "Ray Reconstruction: specular motion unavailable, hit distance tagged: {why}"),
             }
         }
     }

@@ -78,8 +78,8 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         super::asked()
             && crate::asked_for!("DARNER_DIAG_RR_RIGID_STATIC")
-            && crate::asked_for!("DARNER_RR_FULL_GRID")
-            && std::env::var_os("DARNER_RR_OPAQUE_SSR").is_some_and(|value| value == "0")
+            && darner_shader::emit::rr_full_grid()
+            && darner_shader::emit::rr_opaque_without_ssr()
     })
 }
 

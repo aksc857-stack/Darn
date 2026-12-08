@@ -101,10 +101,12 @@ the logs and what to include.
 | `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
 | `DARNER_RR_GBUFFER` | a map, or `none` | the built-in map of the Xbox build | the G-buffer pass and the slot and encoding of each guide |
 | `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
-| `DARNER_RR_HIT` | `0` | on | Opaque ray distance from reflection tiles with matching depth and jitter |
-| `DARNER_RR_FULL_GRID` | `1` | off | Trace reflections at DLSS input resolution on the supported Xbox build with RR enabled. |
-| `DARNER_RR_OPAQUE_SSR` | `0` | on | Use the opaque reflection prepass with screen-space tracing disabled. Requires RR on the supported Xbox build. |
-| `DARNER_RR_HW_SAMPLE_RATE` | `half`, `quarter`, `adaptive` | full | Sample a rotating subset of eligible opaque hardware rays. `adaptive` uses quarter rate while the camera holds still. The [House-19 replay](house-v19-captures.md) measures ray counts and reflection detail during a turn. |
+| `DARNER_RR_HIT` | `0` | on | Reflection guide from the opaque reflection tiles with matching depth and jitter: Darner builds specular motion vectors from the title's ray distance. `0`: no reflection guide |
+| `DARNER_RR_HIT_DISTANCE` | `1` | off | Tag the title's ray distance as the specular hit distance in place of the specular motion vectors |
+| `DARNER_RR_FULL_GRID` | `0` | on with RR | `0`: the title's half grid. With RR on the supported Xbox build, opaque reflections are traced at the DLSS input size. |
+| `DARNER_RR_OPAQUE_SSR` | `1` | off with RR | `1`: the opaque reflection prepass keeps the title's screen-space tracing. With RR on the supported Xbox build, the prepass without it runs. |
+| `DARNER_RR_OWN_RAYS` | `0` | on with RR | `0`: the title's ray budget and reflection dither (see Opaque reflections for Ray Reconstruction). |
+| `DARNER_RR_HW_SAMPLE_RATE` | `half`, `quarter`, `adaptive` | full | With `DARNER_RR_OWN_RAYS=0`: sample a rotating subset of eligible opaque hardware rays. `adaptive` uses quarter rate while the camera holds still. The [House-19 replay](house-v19-captures.md) measures ray counts and reflection detail during a turn. |
 | `DARNER_RR_FILLED_HIT` | `0`, `1` | on with full-grid sparse sampling | Accept a title-filled distance on the full grid when a single nearby ray matches its color, distance and primary surface. Use `1` to test full-rate tracing with filled hits. |
 | `DARNER_RR_CAMERA` | `0` | on | Use `0` to inspect RR with the default camera and the hit-distance guide disabled. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
@@ -117,6 +119,23 @@ the logs and what to include.
 | `DARNER_SHARPEN` | `0`..`2` (above `1`: past each filter's own most) | `0` (off) | NIS NVSharpen on the scene plane at the present, after the title's tone mapping and before the interface, when the title presents two planes (Series S); else, or with `DARNER_SHARPEN_AT=dlss`, on the DLSS output before the tone mapping (`sharpen.rs`); live (F1 PICTURE page, SHARPEN AMOUNT in steps of 0.05 up to 1, then 0.1; saved at once); nothing without DLSS. The plane is 8-bit display colour (NIS's SDR mode); the DLSS output is linear HDR, so NIS's HDR linear mode is used on it (`DARNER_SHARPEN_HDR=0`: the SDR mode) |
 | `DARNER_SHARPENER` | `cas` | NIS | AMD CAS instead of NIS, at `DARNER_SHARPEN`'s amount (1 = AMD's most; above it the edge gain grows on, 8x at 2 against 4x at 1), only where the picture is 8-bit display colour, as the scene plane at the present is when the title presents two planes (else NIS); live (F1 PICTURE page, SHARPENER) |
 | `DARNER_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+
+**Opaque reflections for Ray Reconstruction.** With `DARNER_RR=1` on the supported Xbox build, RR receives one ray of its own per reflective pixel and frame: the raw radiance of that ray (random numbers hashed per pixel and frame), its hit distance and specular motion vectors made from it. The title's reflection dither in `CS_GenerateMaterialMasks` is kept only where the title traces no pixel (roughness 0.4 and up on the bench floor). The steps and the title code are in [ray tracing](fork-ray-tracing.md). Measured on an RTX 5070 Ti (4K output, DLSS Performance, the bench save):
+
+| | Route | Before (title budget, ratio store) |
+|---|---|---|
+| RR Color Input, neighbour correlation on the floor (1 to 4 px) | at most 0.033 | 0.55 |
+| TV screen output noise on the user's recorded walk | 0.0081 | 0.0168 |
+| Opaque rays per frame, bench floor view | 195,800 | 123,000 with the title's dither and no budget cull |
+
+The floor is 3.6 times brighter at rest than with stock SR and the title's denoisers. The route covers the opaque reflections only: water and glass take their own prepass and resolves. The specular motion vectors hold camera motion only, not the motion of the reflected object or of the reflector.
+
+**Reflection motion for Ray Reconstruction.** [Streamline](https://github.com/NVIDIA-RTX/Streamline) tag v2.14.16 (commit 625db07d) defines both reflection inputs. Specular motion vectors are a dense motion field of the virtually reflected geometry with camera and object motion (`docs/ProgrammingGuideDLSS_RR.md` 4.1.8, lines 200-208). The specular hit distance is needed only without them (4.1.9, lines 210-220). `source/plugins/sl.dlss_d/dlss_dEntry.cpp` gives the model one motion vector scale and one jitter offset for the primary and the specular vectors (lines 858-861) and tags the specular vectors as `NVSDK_NGX_Parameter_GBuffer_SpecularMvec` (lines 891, 940). For the hit distance it passes `worldToCameraView` and `cameraViewToClip` and no previous view (lines 1045-1046). Conventions: `include/sl_consts.h`, `include/sl_dlss_d.h`. Darner tags specular motion vectors ([`specular_motion.rs`](../crates/darner-gpu/src/streamline/rr/specular_motion.rs)), as NVIDIA's RTXPT sample does ([RTXPT](https://github.com/NVIDIA-RTX/RTXPT) tag v.1.9.0, commit 303b408ab81790a5051abd7573830b7a4112eb8e):
+
+- `Rtxpt/Sample.cpp:3740` disables the sample's hit-distance path with the code comment `static bool useSpecHitT = false; // it's buggy`. The comment does not say whether the sample's own distance or RR's use of it is at fault. With the flag off, `Sample.cpp:3755-3756` and `3768-3769` tag `RRSpecMotionVectors` and pass no `SpecularHitT`.
+- `Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:517-553` builds the vector from the hit distance only for `specHitT > 1e-3` and roughness below `kSpecularRoughnessThreshold` (0.25, `Rtxpt/Shaders/PathTracer/PathTracer.hlsli:24`). Other pixels get the surface motion vector. `DenoisingGuidesBaker.hlsl:61-125` fills missing distances from the neighbourhood.
+
+Darner places the virtual point on the camera ray at the primary distance plus the title's ray distance, reprojects it with the title's cameras, and uses the surface motion at roughness 0.25 and above and where no distance exists. The title's miss value -1 gives camera rotation only. On the house-v19 bench floor (strafe, walk, orbits and the turn), the output reflection follows the RR Color Input within 0.3 px with either guide; the measurement does not separate them.
 
 ## How it works
 

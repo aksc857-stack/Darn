@@ -107,7 +107,7 @@ impl RrSequence {
                     {
                         let offsets = text.split_whitespace().map(str::parse::<u32>).collect::<Result<BTreeSet<_>, _>>();
                         match offsets {
-                            Ok(offsets) if (1..=3).contains(&offsets.len())
+                            Ok(offsets) if (1..=48).contains(&offsets.len())
                                 && offsets.iter().all(|offset| (1..*count).contains(offset)) => {
                                 for offset in offsets {
                                     let target = present + u64::from(offset);
@@ -115,7 +115,7 @@ impl RrSequence {
                                     tracing::info!(requested_present = target, offset, ?base, ?roi, "Reflection stage capture armed");
                                 }
                             }
-                            _ => tracing::warn!("Reflection stage capture needs one to three nonzero sequence offsets"),
+                            _ => tracing::warn!("Reflection stage capture needs one to 48 nonzero sequence offsets"),
                         }
                     }
                 }
@@ -341,10 +341,14 @@ impl RrSequence {
             ("34fb51b8a0312e82", false) => (13, &[("caustics-output", 152, 67, true, false)]),
             ("63381c3250b287fa", false) => (14, &spatial),
             ("71883e40620a567a", false) => (19, &[("resolve-input", 104, 26, false, false), ("resolve-output", 144, 67, true, false)]),
+            ("1069ceb574bc92ca", true) => (21, &[("alpha-resolve-current", 72, 26, false, true), ("alpha-resolve-prior", 56, 67, false, false)]),
+            ("1069ceb574bc92ca", false) => (23, &[("alpha-resolve-output", 80, 42, true, false)]),
+            ("fd8393c7f4e0e3da", false) => (24, &[("prepass-owners", 136, 42, true, true)]),
             _ => return,
         };
         let mut samples = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(index) = reflection_sample(&samples, frame, hash != "34fb51b8a0312e82") else { return };
+        let allow_fallback = !matches!(hash, "34fb51b8a0312e82" | "1069ceb574bc92ca");
+        let Some(index) = reflection_sample(&samples, frame, allow_fallback) else { return };
         let sample = &mut samples[index];
         let capture = Self { frame, base: sample.base, roi: sample.roi };
         let read = if matches!(hash, "b0b1393933688a5a" | "791a92afb55bdaf6") {

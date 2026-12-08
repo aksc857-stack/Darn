@@ -169,6 +169,7 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
 pub const USER_REFLECTION_FRAME: u32 = 0x109;
+pub const USER_REFLECTION_RESOLVE: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

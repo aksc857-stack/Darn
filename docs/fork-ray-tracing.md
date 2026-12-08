@@ -157,13 +157,27 @@ of the title leaves them out, but each has a path that does
 | `denoiser_filters` | Reflections, spatial filter | the settings loader writes 0 to the spatial-filter bool: `TemporalResolveOpaque` in place of `SpatialFilter_Std`, `SpatialFilter` and `TemporalResolve2` | `0x15eb674` |
 | `denoiser_filters` | Reflections, blur | the profile's blur count is 0: no `BilateralBlur`, no `UpdateHistory` | `0x1eed726` |
 | `denoiser_filters` | Shadows | the mask's denoise stage (passes 12 to 21, in place) is not called; the lighting reads the traced checkerboard mask | `0x1428187`, `0x14281d4` |
-| `denoiser_histories` | Reflections, history | the two history lengths in the constants (8 frames, 32 in the title's capture mode) are 1; the frame setup takes its camera-cut path every frame | `0x358e470`, `0x358e486`, `0x22af09` |
-| `denoiser_histories` | GI, history | the frame setup takes its camera-cut path every frame: the probe resolve binds a default texture for its history and the history lengths (16) are 1 | `0x22a3e9` |
+| `reflection_history_bypass` | Reflections, history | The reflection resolve uses its camera-cut path. The history lengths stay at the title's values: they also set the period of the per-pixel ray sample sequence | `0x22af09` |
+| `probe_history_bypass` | GI, history | The probe resolve uses its camera-cut path and one-frame history | `0x22a3e9` |
 
-`darner run` removes the spatial filters when Streamline reports Ray Reconstruction support and the G-buffer map is valid. The title resolves opaque reflection color and GI probe history. Set `DARNER_TITLE_DENOISERS=0` to apply the history patches, or `DARNER_TITLE_DENOISERS=1` to use the title denoisers.
+On a supported title build, an RR launch selects the reflection camera-cut path and keeps probe GI history. The title skips the separate reflection filters and the shadow denoiser. These settings also apply during SR fallback. An SR launch keeps the title denoisers. Set `DARNER_TITLE_DENOISERS=1` to keep them with RR. Set `DARNER_TITLE_DENOISERS=0` to bypass all listed filters and histories for diagnostics.
 
-Measured with DLSS SR on an RTX 5070 Ti (4K output, DLSS Performance), both
-groups out against none:
+With RR on a supported title build, the opaque reflections take this route by default (`DARNER_RR_FULL_GRID`, `DARNER_RR_OPAQUE_SSR` and `DARNER_RR_OWN_RAYS` in [DLSS](dlss.md#switches)):
+
+1. The title traces at the DLSS input size, without opaque screen-space tracing (title patches `rr_full_grid`, `rr_opaque_no_ssr`).
+2. Every reflective pixel traces its own ray in every frame. `tiled_lighting:CS_GenerateMaterialMasks` (f0c91b4d2578f5bf) sets stencil bit 2 where `saturate(a·roughness + b)` (constants at bytes 0x100..0x10c of the frame constants), or a view term, is above an interleaved gradient noise of pixel and frame; `CS_RayPrePass_Opaque` gives such a pixel no ray, and `PS_TiledUpscale` fills it from traced neighbours. On the bench floor the title traces every pixel at roughness 0.2 and none at 0.4. The route keeps the bit only where the term is 1 ([`REFLECTION_DITHER_TESTS`](../crates/darner-shader/src/emit/mod.rs)), so the title's limit stays. It also keeps every ray of the title's budget cull (`CS_RayBudgeting_Cull_RayBinning` 0x0a4c).
+3. The two random numbers of each ray are a PCG3D hash of pixel, frame and try, in place of the title's 128x128x8 table (`CS_RayPrePass_Opaque` 0x1ab8).
+4. The opaque resolve stores the raw radiance of the pixel's own ray in RR Color Input ([`reflection_color.rs`](../crates/darner-shader/src/emit/lower/reflection_color.rs)).
+5. RR receives the hit distance of that ray and specular motion vectors made from it.
+
+On the bench floor, RR Color Input correlates with its neighbour at most 0.033 (1 to 4 px); with the ratio store below, 0.55. Measured at rest against the title's dither in the same run, the floor input is 1.10, 1.26 and 1.66 times brighter at roughness 0.25-0.30, 0.30-0.35 and 0.35-0.40: there the upscale's fill gives 0.76 to 0.54 of the own-ray mean. Against stock SR (title denoisers on), the floor is 3.6 times brighter at rest. The route covers the opaque reflections only: water and glass take their own prepass and resolves. The specular motion vectors hold camera motion only.
+
+With `DARNER_RR_OWN_RAYS=0`, the opaque resolve stores the current reflection sample of each pixel it writes, scaled by `(1 + s·Y(T)) / (1 + s·Y(x))`. `T` is the value the resolve computed for that pixel, `s` its own compression scale, `Y` its luma. The resolve averages `x / (1 + s·Y(x))` over its neighbourhood, so the scaled samples keep the resolve's expected energy and each pixel keeps its own sample. Pixels outside the resolve's tile and material coverage keep the probe caustics in the shared target. `DARNER_DIAG_RR_RAW_REFLECTION=1` stores the unscaled sample; `DARNER_DIAG_RR_TITLE_RESOLVE=1` keeps the resolve's own value.
+
+RR receives specular motion vectors for the opaque reflections ([`specular_motion.rs`](../crates/darner-gpu/src/streamline/rr/specular_motion.rs)). They come from the title's ray distance in the reflection tile (`x` of the R16G16F hit texture). On the full grid, each pixel takes the distance of the ray whose sample it shows: its own or the one it borrows. The title's `-1` (a ray that left the scene) becomes the far value 65504. NVIDIA's RTXPT sample tags specular motion vectors and disables its hit-distance path with the code comment `// it's buggy` (`Rtxpt/Sample.cpp:3740`, tag v.1.9.0, commit 303b408a); the reasons are in [DLSS](dlss.md#switches). `DARNER_RR_HIT_DISTANCE=1` tags the distance itself.
+
+Measured with DLSS SR on an RTX 5070 Ti (4K output, DLSS Performance), with
+`DARNER_TITLE_DENOISERS=0` and `DARNER_TITLE_DENOISERS=1`:
 
 - Night parking lot, static view: the change between captures 500 ms apart
   in the bush shadow on a pillar goes from 1.81 to 4.01 (0 to 255); the

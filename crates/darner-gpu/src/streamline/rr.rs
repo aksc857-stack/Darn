@@ -5,7 +5,6 @@
 mod convert;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod native_history;
-#[cfg(feature = "diagnostics")]
 pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
@@ -344,10 +343,20 @@ fn refuse(check: Check, format: u32) -> Option<String> {
     }
 }
 
-fn primary_motion_error(camera: &plan::Camera, motion: &D3D12_RESOURCE_DESC) -> Option<String> {
+fn input_region(texture: &D3D12_RESOURCE_DESC, [width, height]: [u32; 2]) -> bool {
+    width > 0 && height > 0
+        && texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && texture.DepthOrArraySize == 1 && texture.SampleDesc.Count == 1
+        && texture.Width >= u64::from(width) && texture.Height >= height
+}
+
+fn primary_motion_error(camera: &plan::Camera, motion: &D3D12_RESOURCE_DESC, multiplier: [f32; 2]) -> Option<String> {
     let [width, height] = camera.render;
-    if camera.motion_size() != camera.render || motion.Width < u64::from(width) || motion.Height < height {
-        return Some(format!("primary motion vectors need a {width}x{height} input region"));
+    if camera.motion_size() != camera.render || !input_region(motion, camera.render) {
+        return Some(format!("primary motion vectors need a single-sample 2D {width}x{height} input region"));
+    }
+    if camera.mvec_scale(multiplier).into_iter().any(|scale| !scale.is_finite() || scale == 0.0) {
+        return Some("primary motion vectors need finite, nonzero scale factors".into());
     }
     refuse(Check::Motion, motion.Format.0 as u32).map(|why| format!("primary motion vectors: {why}"))
 }
@@ -512,7 +521,15 @@ fn adaptive_sampling() -> bool {
 
 pub(crate) fn reflection_sample_frame() -> u32 {
     let frame = crate::queue::presented() + 1;
-    let phase = frame as u32 & 0x7fff_ffff;
+    let mut phase = frame as u32 & darner_shader::emit::REFLECTION_FRAME_COUNT;
+    // Mirror rays in alternate windows of 24 presents, for a same-run comparison with sampled rays.
+    if crate::asked_for!("DARNER_DIAG_RR_MIRROR_RAYS") && (frame / 24) % 2 == 1 {
+        phase |= darner_shader::emit::REFLECTION_FRAME_MIRROR;
+    }
+    // The title's reflection dither in alternate windows of 8 presents, for a same-run comparison.
+    if crate::asked_for!("DARNER_DIAG_RR_DITHER_TOGGLE") && (frame / 8) % 2 == 1 {
+        phase |= darner_shader::emit::REFLECTION_FRAME_DITHER;
+    }
     if adaptive_sampling() {
         let state = REFLECTION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
         if !state.as_ref().is_some_and(|hold| hold.permits_sparse_at(frame)) {
@@ -731,6 +748,9 @@ pub(super) struct Guides {
     pub(super) depth_serial: Option<u64>,
     #[cfg(feature = "diagnostics")]
     pub(super) native_hits: Option<[ID3D12Resource; 2]>,
+    /// The hit distance the specular motion vectors were made from, for the sequence capture.
+    #[cfg(feature = "diagnostics")]
+    pub(super) hit_distance: Option<(ID3D12Resource, u32)>,
     packed: bool,
     /// [`convert`]'s pass was recorded into the list: the title's state is set again after
     /// the upscaling even when nothing else is recorded ([`Guides::recorded_work`]).
@@ -802,8 +822,8 @@ fn prepared_texture(
     }
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
-    if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
-        return Err(format!("{name} is {}x{}, smaller than the {}x{} render", desc.Width, desc.Height, least[0], least[1]));
+    if !input_region(&desc, least) {
+        return Err(format!("{name} needs a single-sample 2D {}x{} input region", least[0], least[1]));
     }
     Ok((texture, legal))
 }
@@ -817,6 +837,7 @@ pub(super) fn gather(
     depth: usize,
     primary_depth: Option<&(ID3D12Resource, u32)>,
     motion: Option<&ID3D12Resource>,
+    mvec_multiplier: [f32; 2],
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -829,12 +850,19 @@ pub(super) fn gather(
     if camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE == 0 {
         return fallback("the title's colour is not HDR, and Ray Reconstruction takes HDR colour only");
     }
+    let Some((primary_depth, depth_state)) = primary_depth else {
+        return fallback("Ray Reconstruction needs primary depth");
+    };
+    // SAFETY: the upscale holds the depth texture.
+    if !input_region(&unsafe { primary_depth.GetDesc() }, camera.render) {
+        return fallback("primary depth needs a single-sample 2D region at render resolution");
+    }
     let Some(motion) = motion else {
         return fallback("Ray Reconstruction needs primary motion vectors");
     };
     // SAFETY: the upscale holds the motion texture.
     let motion = unsafe { motion.GetDesc() };
-    if let Some(why) = primary_motion_error(camera, &motion) {
+    if let Some(why) = primary_motion_error(camera, &motion, mvec_multiplier) {
         return fallback(&why);
     }
     let now = crate::queue::presented() + 1;
@@ -892,11 +920,10 @@ pub(super) fn gather(
                     }
                     Ok(())
                 };
-                let Some((depth, state)) = primary_depth else { return Err(format!("{name}: primary depth is missing")); };
-                if state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 == 0 {
+                if depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 == 0 {
                     return Err(format!("{name}: primary depth does not permit compute reads"));
                 }
-                validate(depth, DXGI_FORMAT_R32G8X24_TYPELESS, camera.render)?;
+                validate(primary_depth, DXGI_FORMAT_R32G8X24_TYPELESS, camera.render)?;
                 let (distance, _) = prepared_texture(host, distance.get() as usize, name, &mut held, half)?;
                 // SAFETY: the command list holds the distance texture.
                 let desc = unsafe { distance.GetDesc() };
@@ -910,7 +937,7 @@ pub(super) fn gather(
                     Some((texture, serial))
                 });
                 Ok(convert::HitInputs {
-                    textures: [distance, owners, depth.clone()],
+                    textures: [distance, owners, primary_depth.clone()],
                     stamp,
                     trace,
                 })
@@ -982,7 +1009,7 @@ pub(super) fn gather(
         textures.extend(specular_motion);
         return Some(Guides { textures, view, packed: true, converted: true, _held: held,
             #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
-            #[cfg(feature = "diagnostics")] native_hits: None });
+            #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None });
     }
     let mut textures = Vec::new();
     for (slot, kind, check) in map.guides() {
@@ -1000,7 +1027,7 @@ pub(super) fn gather(
     }
     Some(Guides { textures, view, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
         #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
-        #[cfg(feature = "diagnostics")] native_hits: None })
+        #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None })
 }
 
 /// Says (once per change of reason) why this upscaling goes to SR; always `None`.
@@ -1359,21 +1386,62 @@ mod tests {
             near: 0.1, far: 1000.0, fov_y: 1.0, reset: false, flags: 0,
         };
         let mut motion = D3D12_RESOURCE_DESC {
-            Width: 1920, Height: 1080, Format: DXGI_FORMAT_R16G16_FLOAT, ..Default::default()
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            Format: DXGI_FORMAT_R16G16_FLOAT,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
         };
-        assert!(primary_motion_error(&camera, &motion).is_none());
+        let multiplier = [1.0; 2];
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_none());
+        assert!(primary_motion_error(&camera, &motion, [-1.0, 1.0]).is_none());
+        for invalid in [0.0, f32::NAN, f32::INFINITY] {
+            assert!(primary_motion_error(&camera, &motion, [invalid, 1.0]).is_some());
+        }
+        camera.motion_scale[1] = f32::NEG_INFINITY;
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_some());
+        camera.motion_scale[1] = 1.0;
         camera.flags = plan::FFX_DISPLAY_RESOLUTION_MOTION_VECTORS;
         motion.Width = 3840;
         motion.Height = 2160;
-        assert!(primary_motion_error(&camera, &motion).is_some());
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_some());
         camera.output = render;
         motion.Format = DXGI_FORMAT_R32G32_FLOAT;
-        assert!(primary_motion_error(&camera, &motion).is_none());
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_none());
         motion.Width = 1919;
-        assert!(primary_motion_error(&camera, &motion).is_some());
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_some());
         motion.Width = 1920;
         motion.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        assert!(primary_motion_error(&camera, &motion).is_some());
+        assert!(primary_motion_error(&camera, &motion, multiplier).is_some());
+    }
+
+    #[test]
+    fn rr_inputs_need_a_single_sample_2d_region() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+
+        let mut texture = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2048,
+            Height: 1088,
+            DepthOrArraySize: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let render = [1920, 1080];
+        assert!(input_region(&texture, render));
+        texture.SampleDesc.Count = 4;
+        assert!(!input_region(&texture, render));
+        texture.SampleDesc.Count = 1;
+        texture.DepthOrArraySize = 2;
+        assert!(!input_region(&texture, render));
+        texture.DepthOrArraySize = 1;
+        texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!input_region(&texture, render));
+        texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        assert!(!input_region(&texture, [0, 1080]));
+        assert!(!input_region(&texture, [1920, 1089]));
     }
 
     /// sl.common names the plugin an evaluation ran for (`[%s] NGX evaluate feature failed 0x%x`):

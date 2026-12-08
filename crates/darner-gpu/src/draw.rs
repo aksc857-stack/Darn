@@ -18,6 +18,15 @@ static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static DEFRAG_GROUPS: AtomicU64 = AtomicU64::new(0);
 static DEFRAG_INDIRECT: AtomicU64 = AtomicU64::new(0);
 
+static CURRENT_REFLECTION_RESOLVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static DIRECT_REFLECTION_OWNERS: AtomicBool = AtomicBool::new(false);
+
+/// Selects the opaque color and hit-distance paths for the patched title.
+pub fn set_reflection_routes(current_color: bool, direct_owners: bool) {
+    CURRENT_REFLECTION_RESOLVE.store(current_color, Ordering::Relaxed);
+    DIRECT_REFLECTION_OWNERS.store(direct_owners, Ordering::Relaxed);
+}
+
 const DEFRAG_HASH: &str = "02384a60fda6f2d0";
 
 pub(crate) fn defrag_counts() -> (u64, u64, u64) {
@@ -2713,6 +2722,9 @@ impl State {
         if kind == darner_shader::emit::USER_REFLECTION_FRAME {
             return crate::streamline::rr::reflection_sample_frame();
         }
+        if kind == darner_shader::emit::USER_REFLECTION_RESOLVE {
+            return self.reflection_resolve_extent().unwrap_or_default();
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2743,6 +2755,75 @@ impl State {
         }
         let address = self.view_address_for_shader(compute, slot, dword);
         (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32
+    }
+
+    fn reflection_resolve_extent(&self) -> Option<u32> {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT};
+        if !CURRENT_REFLECTION_RESOLVE.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let [Some(View::Shader(input, srv)), Some(View::Unordered(output, 0, uav)),
+             Some(View::Unordered(alias, 0, alias_uav))] =
+            [48, 120, 136].map(|slot| crate::descriptor::view(table + slot * 4)) else { return None };
+        if input == output || output != alias {
+            return None;
+        }
+        if let Some(words) = &srv {
+            let desc = crate::descriptor::host::srv_desc(words);
+            if desc.Format != DXGI_FORMAT_R11G11B10_FLOAT || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+                return None;
+            }
+            // SAFETY: the dimension selects Texture2D.
+            if unsafe { desc.Anonymous.Texture2D.MostDetailedMip != 0 || desc.Anonymous.Texture2D.PlaneSlice != 0 } {
+                return None;
+            }
+        }
+        for words in [uav, alias_uav].iter().flatten() {
+            let desc = crate::descriptor::host::uav_desc(words);
+            if desc.Format != DXGI_FORMAT_R32_UINT || desc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D {
+                return None;
+            }
+            // SAFETY: the dimension selects Texture2D.
+            if unsafe { desc.Anonymous.Texture2D.MipSlice != 0 || desc.Anonymous.Texture2D.PlaneSlice != 0 } {
+                return None;
+            }
+        }
+        let input = crate::resource::host_resource(input as This)?;
+        let output = crate::resource::host_resource(output as This)?;
+        if input.as_raw() == output.as_raw() {
+            return None;
+        }
+        // SAFETY: both resources have live host copies.
+        let [src, dst] = [input, output].map(|resource| unsafe { resource.GetDesc() });
+        if src.Format != DXGI_FORMAT_R11G11B10_FLOAT || dst.Format != DXGI_FORMAT_R32_UINT
+            || [src, dst].iter().any(|desc| {
+                desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+                    || desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0
+                    || desc.Width > u64::from(u16::MAX) || desc.Height > u32::from(u16::MAX)
+            })
+            || (src.Width, src.Height) != (dst.Width, dst.Height)
+        {
+            return None;
+        }
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::info!(width = src.Width, height = src.Height, "RR uses current opaque reflection color"));
+        let extent = src.Width as u32 | src.Height << 16;
+        #[cfg(feature = "diagnostics")]
+        if darner_shader::emit::reflection_stripes_enabled() {
+            use darner_shader::emit::REFLECTION_STRIPE_BIT;
+            if extent & REFLECTION_STRIPE_BIT != 0 {
+                return None;
+            }
+            let recording_present = crate::queue::presented().wrapping_add(1);
+            let red_stripes = recording_present & 1 == 0;
+            static LOGGED_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+            if LOGGED_PRESENT.swap(recording_present, Ordering::Relaxed) != recording_present {
+                tracing::info!(target: "darner_gpu::capture::rr", recording_present, red_stripes, "RR reflection stripe phase");
+            }
+            return Some(extent | if red_stripes { REFLECTION_STRIPE_BIT } else { 0 });
+        }
+        Some(extent)
     }
 
     fn view_address_for_shader(&self, compute: bool, slot: u8, dword: u32) -> u64 {
@@ -5689,7 +5770,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn reflection_compute<'a>(&self, pipeline: &'a HostPipeline) -> Option<(&'a str, u64, u64)> {
         let hash = pipeline.stages.first()?.shader.hash.as_str();
-        if !matches!(hash, "4031c6c05fa7ec48" | "34fb51b8a0312e82" | "63381c3250b287fa" | "71883e40620a567a" | "6d7fe7745ab9c6d8")
+        if !matches!(hash, "4031c6c05fa7ec48" | "34fb51b8a0312e82" | "63381c3250b287fa" | "71883e40620a567a" | "6d7fe7745ab9c6d8" | "1069ceb574bc92ca" | "fd8393c7f4e0e3da")
         {
             return None;
         }

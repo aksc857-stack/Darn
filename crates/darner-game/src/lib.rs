@@ -20,9 +20,10 @@ pub struct KnownBuild {
     /// shadows left out, through its own paths: what DLSS Ray Reconstruction
     /// (`DARNER_RR=1`) denoises in their place. All or none.
     pub denoiser_filters: &'static [CodePatch],
-    /// The history of its reflections and GI left out as well
-    /// (`DARNER_TITLE_DENOISERS=0`, with `denoiser_filters`). All or none.
-    pub denoiser_histories: &'static [CodePatch],
+    /// Camera-cut reflection resolve with one-frame history.
+    pub reflection_history_bypass: &'static [CodePatch],
+    /// Probe GI history bypass for explicit title-denoiser diagnostics.
+    pub probe_history_bypass: &'static [CodePatch],
     /// Full-resolution reflection trace presets for Ray Reconstruction.
     pub rr_full_grid: &'static [CodePatch],
     /// Opaque reflection prepass without screen-space tracing.
@@ -277,20 +278,12 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
     ],
-    denoiser_histories: &[
-        // The two history lengths in the reflections' constants (8 frames) -> 1.
-        CodePatch {
-            name: "reflections: history length 1",
-            rva: 0x358_e470,
-            expect: &[0x8b, 0x0d, 0xd6, 0xfa, 0x5b, 0x03],
-            write: &[0xb9, 0x01, 0x00, 0x00, 0x00, 0x90],
-        },
-        CodePatch {
-            name: "reflections: history length 1 (second)",
-            rva: 0x358_e486,
-            expect: &[0x8b, 0x35, 0xc4, 0xfa, 0x5b, 0x03],
-            write: &[0xbe, 0x01, 0x00, 0x00, 0x00, 0x90],
-        },
+    // The two history lengths in the reflections' constants (bytes 0x80 and
+    // 0x84, stored at 0x358e470 and 0x358e486) stay as the title sets them:
+    // `CS_RayPrePass_Opaque` picks each pixel's ray sample from layer
+    // `frame mod length` of its 128x128x8 sample table. A length of 1 traces
+    // the same direction at a pixel in every frame.
+    reflection_history_bypass: &[
         // The `je` past the camera-cut branch of the reflections' frame setup:
         // their history is invalid every frame.
         CodePatch {
@@ -299,6 +292,8 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
+    ],
+    probe_history_bypass: &[
         // The `cmove` that sets the GI's history-valid flag: the camera-cut
         // path every frame (history lengths 16 -> 1, a default history texture).
         CodePatch {
@@ -495,7 +490,8 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches.iter().chain(build.denoiser_filters).chain(build.denoiser_histories)
+            for patch in build.patches.iter().chain(build.denoiser_filters)
+                .chain(build.reflection_history_bypass).chain(build.probe_history_bypass)
                 .chain(build.rr_full_grid).chain(build.rr_opaque_no_ssr)
             {
                 assert!(!patch.write.is_empty(), "{}", patch.name);

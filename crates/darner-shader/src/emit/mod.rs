@@ -145,11 +145,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::reflection_color::{REFLECTION_STRIPE_BIT, raw_reflection_for, reflection_stripes_enabled, reflection_stripes_for};
+#[cfg(feature = "diagnostics")]
+pub use lower::reflection_color::{REFLECTION_STRIPE_PERIOD, REFLECTION_STRIPE_WIDTH};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_REFLECTION_FRAME,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -196,6 +199,128 @@ pub struct HwSamples {
     pub adaptive: bool,
 }
 
+/// Where `CS_RayPrePass_Opaque` and its SSR variant form the sample-table texel and read the
+/// title's frame counter (constant byte 0x180).
+#[derive(Clone, Copy)]
+pub(crate) struct SampleCycle {
+    pub table: usize,
+    pub frame_read: usize,
+    pub frame_sgpr: u8,
+}
+
+/// Ray Reconstruction accumulates longer than the title's 8-frame reflection history, so with
+/// `DARNER_RR=1` each pixel's ray sample sequence has the 64-frame period of the frame counter.
+pub(crate) fn sample_cycle(digest: [u8; 16]) -> Option<SampleCycle> {
+    const OPAQUE: [u8; 16] = [0x33, 0xf4, 0xd8, 0x6f, 0x45, 0xf9, 0x18, 0x6a, 0xbc, 0x1f, 0xce, 0x2d, 0x84, 0x3c, 0x01, 0x8b];
+    const OPAQUE_SSR: [u8; 16] = [0xad, 0x9b, 0x96, 0x01, 0xbb, 0x2b, 0x2a, 0x5e, 0x7a, 0x77, 0xfb, 0xdc, 0x6a, 0x44, 0x12, 0x60];
+    static RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*RR.get_or_init(|| std::env::var_os("DARNER_RR").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    match digest {
+        OPAQUE => Some(SampleCycle { table: 0x1930, frame_read: 0x19dc, frame_sgpr: 56 }),
+        OPAQUE_SSR => Some(SampleCycle { table: 0x1980, frame_read: 0x1a3c, frame_sgpr: 64 }),
+        _ => None,
+    }
+}
+
+/// The two random numbers of `CS_RayPrePass_Opaque`'s GGX sample, in place of its 128x128 table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RayNumbers {
+    /// [`own_rays`]: a hash of pixel, Darner's frame count and the try.
+    Hash,
+    /// `DARNER_DIAG_RR_MIRROR_RAYS=1`: [`Self::Hash`], and in the frames the host marks with
+    /// [`REFLECTION_FRAME_MIRROR`] the first point of the sampled cap, the same ray in every such frame.
+    Mirror,
+}
+
+/// `USER_REFLECTION_FRAME`: Darner's frame count in these bits.
+pub const REFLECTION_FRAME_COUNT: u32 = 0x1fff_ffff;
+/// `USER_REFLECTION_FRAME`: the frame keeps the title's reflection dither of
+/// `CS_GenerateMaterialMasks` (`DARNER_DIAG_RR_DITHER_TOGGLE=1`).
+pub const REFLECTION_FRAME_DITHER: u32 = 0x2000_0000;
+/// `USER_REFLECTION_FRAME`: the frame traces the mirror ray (`DARNER_DIAG_RR_MIRROR_RAYS=1`).
+pub const REFLECTION_FRAME_MIRROR: u32 = 0x4000_0000;
+
+/// Offsets in `CS_RayPrePass_Opaque`: `v_cvt_f32_ubyte1` of the table read (phi; `ubyte0`, u1, follows
+/// at +4), the image load that reads the pixel in v[10:11], and the try counter s15 of the GGX loop.
+pub(crate) const RAY_NUMBERS_CVT: usize = 0x1ab8;
+pub(crate) const RAY_NUMBERS_PIXEL: usize = 0x0328;
+pub(crate) const RAY_NUMBERS_TRY: usize = 0x1a90;
+
+pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<RayNumbers> {
+    sample_cycle(digest).filter(|cycle| cycle.table == 0x1930)?;
+    ray_number_setting()
+}
+
+pub fn ray_number_setting() -> Option<RayNumbers> {
+    static MODE: std::sync::OnceLock<Option<RayNumbers>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var_os("DARNER_DIAG_RR_MIRROR_RAYS").is_some_and(|v| v == "1") {
+            Some(RayNumbers::Mirror)
+        } else if own_rays() {
+            Some(RayNumbers::Hash)
+        } else {
+            None
+        }
+    })
+}
+
+/// `tiled_lighting:CS_GenerateMaterialMasks` (f0c91b4d2578f5bf).
+const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed, 0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2];
+
+/// Offsets in `CS_GenerateMaterialMasks` of `v_cmp_gt_f32 vcc, term, noise`, one per material
+/// branch: a pixel whose term is above the interleaved gradient noise gets stencil bit 2, and
+/// `CS_RayPrePass_Opaque` gives it no ray (`PS_TiledUpscale` fills it from its neighbours). The
+/// term is `saturate(cb0[0x100] * roughness + cb0[0x104])` (or `0x108`/`0x10c`), or a view term
+/// if larger. On the bench floor the traced fraction is 1 at roughness 0.2 and 0 at 0.4.
+pub(crate) const REFLECTION_DITHER_TESTS: [usize; 8] = [0x334c, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4];
+
+pub(crate) fn reflection_dither(digest: [u8; 16]) -> bool {
+    digest == MATERIAL_MASKS && own_rays()
+}
+
+pub fn reflection_dither_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC") && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).is_some_and(reflection_dither)
+}
+
+/// A part of the Ray Reconstruction reflection route: on with `DARNER_RR=1` unless its switch
+/// `name` is `off`.
+fn rr_route(name: &str, off: &str) -> bool {
+    std::env::var_os("DARNER_RR").is_some_and(|v| v == "1") && std::env::var_os(name).is_none_or(|v| v != off)
+}
+
+/// The opaque reflections traced at the DLSS input size (`DARNER_RR_FULL_GRID=0`: the title's
+/// half grid). The title patch `rr_full_grid` of a supported build.
+pub fn rr_full_grid() -> bool {
+    rr_route("DARNER_RR_FULL_GRID", "0")
+}
+
+/// The opaque reflections without the title's screen-space tracing (`DARNER_RR_OPAQUE_SSR=1`
+/// keeps it). The title patch `rr_opaque_no_ssr` of a supported build.
+pub fn rr_opaque_without_ssr() -> bool {
+    rr_route("DARNER_RR_OPAQUE_SSR", "1")
+}
+
+/// Every opaque reflective pixel traces its own ray in every frame (`DARNER_RR_OWN_RAYS=0`: the
+/// title's ray budget and its reflection dither).
+pub fn own_rays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| rr_route("DARNER_RR_OWN_RAYS", "0"))
+}
+
+pub fn ray_numbers_for(container: &[u8]) -> Option<RayNumbers> {
+    if !container.starts_with(b"DXBC") {
+        return None;
+    }
+    container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers)
+}
+
+pub fn sample_cycle_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC")
+        && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(sample_cycle).is_some()
+}
+
 pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
     if container.starts_with(b"DXBC") && container.get(4..20) == Some(&OPAQUE_HW_CULL) {
         hw_sample_setting()
@@ -207,6 +332,10 @@ pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
 pub fn hw_sample_setting() -> Option<HwSamples> {
     static SAMPLES: std::sync::OnceLock<Option<HwSamples>> = std::sync::OnceLock::new();
     *SAMPLES.get_or_init(|| {
+        // Four quarters: every opaque ray the prepass marks is traced, past the title's budget.
+        if own_rays() {
+            return Some(HwSamples { quarters: 4, tile: false, adaptive: false });
+        }
         let (quarters, adaptive) = match std::env::var("DARNER_RR_HW_SAMPLE_RATE").as_deref() {
             Ok("quarter") => (1, false),
             Ok("half") => (2, false),

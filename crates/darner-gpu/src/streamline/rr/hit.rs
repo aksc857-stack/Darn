@@ -37,13 +37,19 @@ pub(crate) fn requested() -> bool {
     super::asked() && crate::toggled!("DARNER_RR_HIT")
 }
 
+/// `DARNER_RR_HIT_DISTANCE=1`: RR takes the hit distance itself in place of the specular
+/// motion vectors made from it.
+pub(crate) fn distance_tagged() -> bool {
+    crate::asked_for!("DARNER_RR_HIT_DISTANCE")
+}
+
 pub(crate) fn filled_requested() -> bool {
     static FILLED: OnceLock<bool> = OnceLock::new();
     *FILLED.get_or_init(|| {
         filled_enabled(
-            std::env::var_os("DARNER_RR_FULL_GRID").is_some_and(|value| value == "1"),
+            darner_shader::emit::rr_full_grid(),
             std::env::var("DARNER_RR_FILLED_HIT").as_deref().ok(),
-            darner_shader::emit::hw_sample_setting().is_some(),
+            darner_shader::emit::hw_sample_setting().is_some_and(|samples| samples.quarters < 4),
         )
     })
 }
