@@ -318,6 +318,46 @@ fn eligible(r: &Resource) -> bool {
     }
 }
 
+/// Locally observed startup-art atlas shapes, not a general UI detector.
+/// Leave full mip chains and formats used in normal world textures alone.
+fn startup_art_candidate(desc: &ResourceDesc, q: Quality, from: u32) -> bool {
+    q == Quality::Medium
+        && from == 0
+        && matches!(super::pc_format(desc.format), 98 | 99)
+        && matches!((desc.width, desc.height, desc.mip_levels),
+            (2048, 1024, 9) | (1024, 1024, 9) | (512, 1024, 8) | (2048, 512, 8))
+}
+
+fn keep_startup_art(desc: &ResourceDesc, q: Quality, from: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DARNER_LOADING_ART_BC7_BOOT").as_deref() == Ok("1"))
+        || crate::world_since().is_some()
+        || !startup_art_candidate(desc, q, from)
+    {
+        return false;
+    }
+    let Ok(lower) = why_not_desc(desc, q, from) else { return false };
+    let bytes = saved(desc, from, lower);
+    if bytes == 0 {
+        return false;
+    }
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    const BUDGET: u64 = 24 * 1024 * 1024;
+    if KEPT.fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|sum| *sum <= BUDGET)).is_err() {
+        return false;
+    }
+    tracing::info!(
+        frame = crate::frames_begun(),
+        width = desc.width,
+        height = desc.height,
+        format = super::pc_format(desc.format),
+        levels = desc.mip_levels,
+        bytes,
+        "kept boot art at its original texture quality"
+    );
+    true
+}
+
 /// The level texture `this`'s host copy begins at for the setting where it
 /// would begin at `from` without it, or why it stays at `from`. Called where
 /// a copy is made (`super::hosted_with`, under the copy's lock); `aliased`:
@@ -342,6 +382,10 @@ pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<
         let decided = kind_why(r).and_then(|()| {
             if aliased || crate::texture::host_wrote(this as usize) { Err(Why::AliasOrWritten) } else { Ok(()) }
         });
+        if decided.is_ok() && keep_startup_art(&r.desc, q, from) {
+            r.host.cut.store(NOT_CUT, Relaxed);
+            return Err(Why::Other);
+        }
         r.host.cut.store(if decided.is_ok() { CUT } else { NOT_CUT }, Relaxed);
         decided?;
     }
@@ -399,6 +443,26 @@ pub(super) fn saved(desc: &ResourceDesc, from: u32, cut: u32) -> u64 {
     }
     let size = |base: u32| footprint(&if base == 0 { *desc } else { desc.levels_from(base) }).map_or(0, |f| f.size);
     size(from).saturating_sub(size(cut))
+}
+
+/// Local #869 diagnostic: identify which texture shapes lose mips during loading.
+pub(super) fn note_loading_cut(desc: &ResourceDesc, from: u32, cut: u32, saved: u64) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var("DARNER_TRACE_LOADING_TEXTURES").as_deref() == Ok("1"))
+        && crate::world_since().is_none()
+    {
+        tracing::info!(
+            frame = crate::frames_begun(),
+            width = desc.width,
+            height = desc.height,
+            format = super::pc_format(desc.format),
+            levels = desc.mip_levels,
+            from,
+            cut,
+            saved,
+            "loading texture quality cut"
+        );
+    }
 }
 
 /// Host copies alive made without their top level(s), and the bytes they
@@ -597,6 +661,16 @@ mod tests {
         let xor = ResourceDesc { layout: 0x11b, ..texture(2048, 2048, RGBA8, 12) };
         assert_eq!(why_not_desc(&xor, Quality::Half, 0), Err(Why::Xor));
         assert_eq!(why_not_desc(&texture(2048, 2048, BC7, 12), Quality::Half, 0), Ok(1));
+    }
+
+    #[test]
+    fn boot_art_trial_limits_which_textures_can_stay_whole() {
+        assert!(startup_art_candidate(&texture(2048, 1024, BC7, 9), Quality::Medium, 0));
+        assert!(startup_art_candidate(&texture(512, 1024, BC7, 8), Quality::Medium, 0));
+        assert!(!startup_art_candidate(&texture(2048, 1024, BC7, 12), Quality::Medium, 0));
+        assert!(!startup_art_candidate(&texture(2048, 1024, BC1, 9), Quality::Medium, 0));
+        assert!(!startup_art_candidate(&texture(2048, 1024, BC7, 9), Quality::Medium, 1));
+        assert!(!startup_art_candidate(&texture(2048, 1024, BC7, 9), Quality::Half, 0));
     }
 
     #[test]

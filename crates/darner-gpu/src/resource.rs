@@ -3183,6 +3183,7 @@ fn hosted_with(
         if cut_saved > 0 {
             host.cut_saved = cut_saved;
             quality::made(cut_saved, held_base > 0);
+            quality::note_loading_cut(&r.desc, held_base, base, cut_saved);
         }
         if let Some(why) = why {
             quality::census(why, host.bytes);
