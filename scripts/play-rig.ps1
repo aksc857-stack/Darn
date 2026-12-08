@@ -668,10 +668,13 @@ function Show-Compare {
         $secs = 0; $stalls = 0
         foreach ($r in $long) { $secs += [int]$r.GameSeconds; $stalls += [int]("0$($r.Stalls)") }
         [pscustomobject]@{
+            $rawMedian = if ($long.Count) { Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsMedian }) } else { $null }
+            $rawLow = if ($long.Count) { Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsLow }) } else { $null }
             Settings = $g.Name
             Runs = $long.Count
-            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsMedian })) } else { '-' }
-            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsLow })) } else { '-' }
+            'Fps median' = if ($long.Count) { '{0:N1}' -f $rawMedian } else { '-' }
+            'RawFpsMedian' = $rawMedian
+            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f $rawLow } else { '-' }
             'Stalls/min' = if ($secs) { '{0:N2}' -f (60.0 * $stalls / $secs) } else { '-' }
             Crashes = @($g.Group | Where-Object { $_.Ended -eq 'crashed' }).Count
         }
@@ -685,7 +688,8 @@ function Show-Compare {
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
         if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
         $a = $pair[0]; $b = $pair[1]
-        $fa = ConvertTo-Number $a.'Fps median'; $fb = ConvertTo-Number $b.'Fps median'
+        $fa = $a.RawFpsMedian; $fb = $b.RawFpsMedian
+        if (-not $fa -or $fa -eq 0) { Write-Host ("  -Try {0}: {1} vs {2}: baseline is 0 fps, relative change undefined." -f $kind, $b.Settings, $a.Settings) ; continue }
         $diff = 100.0 * ($fb - $fa) / $fa
         if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
         else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }

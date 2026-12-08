@@ -322,7 +322,10 @@ fn log_path() -> Option<std::path::PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with(PREFIX) && !name.ends_with(".zip")
+        })
         .map(|e| (e.file_name(), e.path()))
         .collect();
     // The stamp in the name sorts by time.

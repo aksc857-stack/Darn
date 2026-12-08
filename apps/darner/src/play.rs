@@ -1656,7 +1656,13 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| Some((log_stamp(&e.file_name().to_string_lossy())?.to_owned(), e.path())))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            // Saved report zips (darner-play-*.log.zip) are player reports, not live logs:
+            // keep them and rotate only the .log files.
+            if name.ends_with(".zip") { return None; }
+            Some((log_stamp(&name)?.to_owned(), e.path()))
+        })
         .collect();
     old.sort();
     for (_, gone) in old.iter().rev().skip(9) {
