@@ -74,8 +74,9 @@ function Get-AllPages([string]$path) {
     # Until a page comes back empty: a forge with a smaller page size than 50 would otherwise cut the list short.
     $join = if ($path.Contains('?')) { '&' } else { '?' }
     for ($page = 1; $page -le 60; $page++) {
-        # Past a PR's last page of files the forge answers null, not []: @($null) has Count 1, so drop it.
-        $batch = @(Get-Api "$path${join}limit=50&page=$page" | Where-Object { $null -ne $_ })
+        # Past a PR's last page of files the forge answers null, not []. 5.1 hands it back as the string "null" (and a
+        # newline), 7 as $null; @() of either has Count 1, so drop both.
+        $batch = @(Get-Api "$path${join}limit=50&page=$page" | Where-Object { $null -ne $_ -and -not ($_ -is [string] -and $_.Trim() -ceq 'null') })
         if ($batch.Count -eq 0) { break }
         $batch
     }
@@ -260,11 +261,16 @@ if ($SelfTest) {
     $old = @((Get-FeedbackLines @((New-Note 6 'someone' '2026-12-05T12:00:00Z' 'claim'), (New-Note 7 'trustno1' '2026-12-05T12:05:00Z' 'assigned to @someone')) @((New-Review 15 'reviewer' '2026-12-05T15:00:00Z' 'APPROVED' 'aaaaaaaa11111111' 0)) 'me' 'aaaaaaaa11111111' 5 $from $noon) | ForEach-Object { $_ })
     Assert-That 'feedback: an old "claim" comment and an old approval need no answer' ($old.Count -eq 0)
 
-    # Get-AllPages with a stand-in forge: page 1 has two files, page 2 is the forge's null.
-    $script:apiCalls = 0
-    function Get-Api([string]$path) { $script:apiCalls++; if ($path -match 'page=1$') { 'a.rs'; 'b.rs' } else { $null } }
-    $paged = @(Get-AllPages 'pulls/1/files')
-    Assert-That 'paging: a null page ends the list after one more request' ($paged.Count -eq 2 -and $script:apiCalls -eq 2)
+    # Get-AllPages with a stand-in forge: page 1 has two files, page 2 is the forge's null as 5.1 gets it ("null" and a
+    # newline) and as 7 gets it ($null).
+    function Get-Api([string]$path) { $script:apiCalls++; if ($path -match 'page=1$') { 'a.rs'; 'b.rs' } else { $script:lastPage } }
+    foreach ($last in @("null`n", $null)) {
+        $script:apiCalls = 0
+        $script:lastPage = $last
+        $paged = @(Get-AllPages 'pulls/1/files')
+        $kind = if ($null -eq $last) { '$null' } else { 'the string "null"' }
+        Assert-That "paging: a null page ($kind) ends the list after one more request" ($paged.Count -eq 2 -and $script:apiCalls -eq 2)
+    }
 
     if ($script:fails) { "$($script:fails) failed"; exit 1 } else { 'all passed'; exit 0 }
 }

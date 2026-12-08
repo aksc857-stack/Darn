@@ -21,9 +21,9 @@ Read this before writing a script or a longer shell command for Darner work, and
 - `Set-Content -Encoding utf8` in 5.1 writes a BOM, which breaks a script reading line 1. Use `[IO.File]::WriteAllText`
   for data files.
 - Forge calls get `-TimeoutSec 40`: the forge has had 503s and requests that never return.
-- Past a PR's last page of files (`pulls/<n>/files`) the forge answers `null`, not `[]`, and `@($null)` has Count 1:
-  a loop that pages "until an empty page" never stops. Drop nulls (`Where-Object { $null -ne $_ }`), as
-  `roadmap.ps1`'s `Get-AllPages` does.
+- Past a PR's last page of files (`pulls/<n>/files`) the forge answers `null`, not `[]`. 5.1's `Invoke-RestMethod`
+  hands it back as the string `"null"` (with a newline), 7 as `$null`, and `@()` of either has Count 1: a loop that
+  pages "until an empty page" never stops. Drop both, as `roadmap.ps1`'s `Get-AllPages` does.
 - A `[string]` parameter turns `$null` into `''`, so `$null -eq $x` is never true inside the function. Leave such a
   parameter untyped.
 - **Reading UTF-8 text in 5.1.** `Get-Content` without `-Encoding utf8` reads a BOM-less UTF-8 file as ANSI, so every
