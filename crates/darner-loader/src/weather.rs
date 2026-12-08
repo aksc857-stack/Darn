@@ -40,6 +40,10 @@ impl Site {
     pub const fn len(&self) -> usize {
         self.old.len() / 2
     }
+    /// Whether there are no bytes to rewrite.
+    pub const fn is_empty(&self) -> bool {
+        self.old.is_empty()
+    }
 }
 
 pub const SITES: [Site; 6] = [

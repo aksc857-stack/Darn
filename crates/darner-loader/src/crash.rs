@@ -759,6 +759,8 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
     // type array at +12 (count, then type RVAs), each type's descriptor at
     // +4, whose decorated name starts at +16; the object is at `p[1]`.
     let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    // SAFETY: `types` points to a valid read of 4 bytes inside the image's
+    // exception-handling metadata (ThrowInfo array from `p[3] + 12`).
     let count = unsafe { (types as *const u32).read_unaligned() } as usize;
     if count == 0 || count > MAX_CATCHABLE_TYPES {
         return None;
