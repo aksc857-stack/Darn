@@ -156,7 +156,8 @@ function Get-RoomPrs([string[]]$lines) {
     foreach ($line in $lines) {
         if ($line -match '^\s*#') { continue }
         $cells = $line -split '\|'
-        if ($cells.Count -lt 4 -or $cells[3].Trim() -ne 'open') { continue }
+        if ($cells.Count -lt 4) { if ($line.Trim()) { Write-Warning "cleanrooms.txt: a line without 4 cells is not read, its PR's text is shown: $line" }; continue }
+        if ($cells[3].Trim() -ne 'open') { continue }
         foreach ($m in [regex]::Matches($cells[2], '#?(\d+)')) { [int]$m.Groups[1].Value }
     }
 }
@@ -190,13 +191,15 @@ function Get-FeedbackLines($notes, $reviews, [string]$login, [string]$headSha, [
         $when = ConvertTo-Utc $rev.submitted_at
         # A REQUEST_REVIEW entry is a pending review request, not a review: no commit, no text.
         if ([string]$rev.state -eq 'REQUEST_REVIEW') { if ($when -ge $fromUtc) { $lines.Add("    $(Get-Stamp $when)  review requested from @$($rev.user.login)") }; continue }
-        $onHead =[bool]($rev.commit_id -and $rev.commit_id -eq $headSha)
+        $onHead = [bool]($rev.commit_id -and $rev.commit_id -eq $headSha)
         $open = $when -gt $mineLast -and $onHead -and [string]$rev.state -notmatch 'APPROVED'
         if ($when -lt $fromUtc -and -not $open) { continue }
         $at = if ($rev.commit_id) { ([string]$rev.commit_id).Substring(0, [Math]::Min(8, ([string]$rev.commit_id).Length)) } else { '?' }
         $which = if ($onHead) { 'the current head' } else { 'an older head' }
         $tail = ''
-        if ([int]$rev.comments_count -gt 0) { $tail += " | $($rev.comments_count) inline comment(s): pulls/$number/reviews/$($rev.id)/comments" }
+        # The inline comments' API answer carries the diff lines they sit on: no path to it for a clean-room PR.
+        $where = if ($hideText) { '' } else { ": pulls/$number/reviews/$($rev.id)/comments" }
+        if ([int]$rev.comments_count -gt 0) { $tail += " | $($rev.comments_count) inline comment(s)$where" }
         if ($open -and [string]$rev.state -match 'REQUEST_CHANGES') { $due = $when.AddHours(24); $tail += " | fix due $(Get-Stamp $due) ($(Get-HoursLeftText $due $nowUtc))" }
         if ($when -lt $fromUtc) { $tail += ' | UNANSWERED, older than the window' }
         $lines.Add("    $(Get-Stamp $when)  @$($rev.user.login) review $($rev.state) on $at ($which): $(Get-Text ([string]$rev.body) 140)$tail")
@@ -278,11 +281,13 @@ if ($SelfTest) {
     $old = @((Get-FeedbackLines @((New-Note 6 'someone' '2026-12-05T12:00:00Z' 'claim'), (New-Note 7 'trustno1' '2026-12-05T12:05:00Z' 'assigned to @someone')) @((New-Review 15 'reviewer' '2026-12-05T15:00:00Z' 'APPROVED' 'aaaaaaaa11111111' 0)) 'me' 'aaaaaaaa11111111' 5 $from $noon) | ForEach-Object { $_ })
     Assert-That 'feedback: an old "claim" comment and an old approval need no answer' ($old.Count -eq 0)
     $hidden = (@((Get-FeedbackLines $notes $reviews 'me' 'aaaaaaaa11111111' 801 $from $noon $true) | ForEach-Object { $_ })) -join "`n"
-    Assert-That 'feedback: a clean-room PR shows who and when, never the text' ($hidden -match 'comment #3: \(text not shown: clean room\)' -and $hidden -match 'review REQUEST_CHANGES on aaaaaaaa.*\(text not shown' -and $hidden -notmatch 'a question after|Changes needed:|: text')
+    Assert-That 'feedback: a clean-room PR shows who and when, never the text' ($hidden -match 'comment #3: \(text not shown: clean room\)' -and $hidden -match 'review REQUEST_CHANGES on aaaaaaaa.*\(text not shown' -and $hidden -notmatch 'a question after|Changes needed:|: text|reviews/11/comments' -and $hidden -match '2 inline comment\(s\)')
     $asked = @((Get-FeedbackLines @() @((New-Review 16 'reviewer' '2026-12-07T03:00:00Z' 'REQUEST_REVIEW' '' 0)) 'me' 'aaaaaaaa11111111' 5 $from $noon) | ForEach-Object { $_ })
     Assert-That 'feedback: a review request is shown as one, not as a review' ($asked.Count -eq 1 -and $asked[0] -match '03:00Z  review requested from @reviewer$')
     $roomLines = @('# <worktree> | <the .cleanroom lines> | <PR> | open/closed', 'C:\wt\c11 | never a.rs; rewrite b.rs | #801 | open', 'C:\wt\c12 | never c.rs | 794 | open', 'C:\wt\old | never d.rs | #12 | closed', 'no cells here #7')
-    Assert-That 'clean rooms: PRs on open lines only' ((@(Get-RoomPrs $roomLines) -join ',') -eq '801,794')
+    $roomOut = @(Get-RoomPrs $roomLines 3>&1)
+    Assert-That 'clean rooms: PRs on open lines only' ((@($roomOut | Where-Object { $_ -is [int] }) -join ',') -eq '801,794')
+    Assert-That 'clean rooms: a line it cannot read is warned about' (@($roomOut | Where-Object { $_ -is [Management.Automation.WarningRecord] -and "$_" -match 'no cells here' }).Count -eq 1)
 
     # Get-AllPages with a stand-in forge: page 1 has two files, page 2 is the forge's null as 5.1 gets it ("null" and a
     # newline) and as 7 gets it ($null).

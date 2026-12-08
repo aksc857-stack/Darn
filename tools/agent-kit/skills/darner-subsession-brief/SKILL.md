@@ -189,7 +189,7 @@ Before starting the session, the orchestrator:
    ```
    - **`never`: as narrow as the task allows.** Name larp's counterparts of the files being rewritten, not all of `reference/larp/`: the guard stays on for every session that touches the room, the orchestrator included, and a broad line then blocks the larp reading that other rows' scope checks need. Use all of `reference/larp/` only when the user wants it, and then do other rows' scope checks from a session that never touches the room.
    - **`ref`: only for a commit or branch that exists just to hold old code.** Never `main`, `upstream/main` or `HEAD` (every `--stat` and gate command would be refused). Leave the line out if there is none: history is covered by the `rewrite` line.
-5. Adds the room to `~/.claude/darner-agent-kit-data/cleanrooms.txt` (paths, PR, state).
+5. Adds the room to `~/.claude/darner-agent-kit-data/cleanrooms.txt`, one line in the README's format: `<worktree> | <the .cleanroom lines, ;-separated> | <PR> | open`.
 6. Starts the session with `cwd` = the worktree. Once the file exists, the `cleanroom-guard` hook refuses reads, searches, git commands and forge diff pages that would open those paths in any other checkout or in history, for that session and any session that works in the worktree. It is heuristic for shell commands: the rules below still apply.
 
 Add to the brief, directly under its first block:

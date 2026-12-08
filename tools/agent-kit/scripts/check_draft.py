@@ -102,9 +102,11 @@ def pr_problems(body, title=None, labels=None):
     """A PR body's structure (the repo template's headings) and, with a title, its tags."""
     p, first = [], body.split('\n')[0]
     task = bool(re.match(r'Task: [A-Z]+\d+[a-z]?\Z', first))
-    # AGENTS.md: Task: <id> or Fixes #N first, or no such line when there is no issue; a malformed one is a mistake.
-    if not task and re.match(r'(Task|Fixes|Refs)\b', first) and not re.match(r'(Fixes|Refs) #\d+\Z', first):
-        p.append('line 1 starts like "Task: <ID>", "Fixes #N" or "Refs #N" but is not one')
+    # AGENTS.md: "Task: <id>" or "Fixes #N" as line 1, or no such line when there is no issue. One that is malformed or
+    # further down is a mistake.
+    if not task and not re.match(r'(Fixes|Refs) #\d+\Z', first) and (
+            re.match(r'(Task|Fixes|Refs)\b', first, re.I) or re.search(r'^(Task:|Fixes #)', body, re.M | re.I)):
+        p.append('a "Task:", "Fixes" or "Refs" line is malformed or not line 1 (AGENTS.md: "Task: <ID>" or "Fixes #N" first, or none)')
     if task and not re.search(r'^## Research$', body, re.M):
         p.append('a ROADMAP task needs a "## Research" section right under the Task line')
     for h in ('What it changes', 'How it was tested', 'Checklist', 'Checked for overlap'):
@@ -202,7 +204,9 @@ def self_test():
         ('PR body of a fix: Fixes #N, a Refs line, or no issue line', len(pr_problems(fix)) == 0
          and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', 'The kit wrote a comma.\n\nRefs #805'))) == 0
          and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', 'This adds a tool staff asked for.'))) == 0
-         and len(pr_problems(body.replace('Task: C12', 'Task: c12'))) == 1 and len(pr_problems(body.replace('Task: C12', 'Fixes 70'))) == 1),
+         and len(pr_problems(body.replace('Task: C12', 'Task: c12'))) == 1 and len(pr_problems(body.replace('Task: C12', 'Fixes 70'))) == 1
+         and len(pr_problems(body.replace('Task: C12', '\nTask: C12'))) == 1
+         and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', '## Research\n- x\n\nTask: C12'))) == 1),
         ('title: two type tags, no MULDER, an unknown tag', len(pr_problems(body, '[pr-fix][pr-tests][memory] x')) == 2
          and len(pr_problems(body, '[pr-fix][MULDER][licence] x', ['pr-fix', 'MULDER'])) == 1
          and len(pr_problems(body, '[pr-license][MULDER] x')) == 1),

@@ -102,6 +102,7 @@ Windows PowerShell 5.1 (`powershell`, what most players have) and PowerShell 7 (
 python -I hooks\test_cleanroom_guard.py                                # 106 checks
 python -I scripts\check_draft.py --self-test                           # 35
 foreach ($sh in 'powershell', 'pwsh') {
+    if (-not (Get-Command $sh -ErrorAction SilentlyContinue)) { "$sh is not installed: skipped"; continue }
     & $sh -NoProfile -File scripts\roadmap.ps1 -SelfTest              # parsing only: no forge
     & $sh -NoProfile -File scripts\unattended-runs.ps1 -SelfTest      # the plan and the restore: no game
     & $sh -NoProfile -File scripts\pr-bodies.ps1 -SelfTest
