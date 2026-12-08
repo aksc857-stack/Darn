@@ -82,6 +82,21 @@ const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
         "our own source, grown past the size limit (1,064,212 bytes on 2026-12-02): every commit that staged it was refused, contributors' too (codeberg #96, #12). Entered until the file is split; no title bytes",
     ),
     (
+        "crates/darner-gpu/d3d12ma/D3D12MemAlloc.cpp",
+        &[Rule::Type],
+        "AMD D3D12 Memory Allocator v3.3.0 source (MIT; see d3d12ma/LICENSE.txt and NOTICES.txt), added in ea947e13",
+    ),
+    (
+        "crates/darner-gpu/d3d12ma/D3D12MemAlloc.h",
+        &[Rule::Type],
+        "AMD D3D12 Memory Allocator v3.3.0 header (MIT; see d3d12ma/LICENSE.txt and NOTICES.txt), added in ea947e13",
+    ),
+    (
+        "crates/darner-gpu/d3d12ma/shim.cpp",
+        &[Rule::Type],
+        "Darner's C++ adapter for the D3D12 allocator, ported from CNF and added in ea947e13",
+    ),
+    (
         "tools/native-dstorage-bridge/bridge.cpp",
         &[Rule::Type],
         "C++ source of the opt-in DirectStorage bridge DLL from PR #2157 (nawnie), merged by the owner: our own code, no title bytes; only its .cpp type is off the allowlist",
@@ -413,6 +428,48 @@ mod tests {
         let refused = super::unwaived(users, blob.as_bytes());
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].contains("hex/base64 run"), "{refused:?}");
+    }
+
+    #[test]
+    fn d3d12ma_exceptions_are_exact_and_only_waive_type() {
+        let sources = [
+            "crates/darner-gpu/d3d12ma/D3D12MemAlloc.cpp",
+            "crates/darner-gpu/d3d12ma/D3D12MemAlloc.h",
+            "crates/darner-gpu/d3d12ma/shim.cpp",
+        ];
+        let large = b"a\n".repeat(super::MAX_FILE_SIZE / 2 + 1);
+        let encoded = "a".repeat(super::MAX_ENCODED_RUN + 1);
+        let literals = "0xab, ".repeat(super::MAX_ENCODED_RUN / 2 + 1);
+        for path in sources {
+            assert!(
+                super::unwaived(path, b"// C++ source\n").is_empty(),
+                "{path}"
+            );
+            let binary = super::unwaived(path, b"MZ\x90\0");
+            assert_eq!(binary.len(), 2, "{path}: {binary:?}");
+            assert!(binary[0].contains("PE executable") && binary[1].contains("NUL"));
+            for (content, expected) in [
+                (large.as_slice(), "byte limit"),
+                (encoded.as_bytes(), "hex/base64 run"),
+                (literals.as_bytes(), "hex digits"),
+            ] {
+                let refused = super::unwaived(path, content);
+                assert_eq!(refused.len(), 1, "{path}: {refused:?}");
+                assert!(refused[0].contains(expected), "{path}: {refused:?}");
+            }
+        }
+        for path in [
+            "crates/darner-gpu/d3d12ma/other.cpp",
+            "crates/darner-gpu/d3d12ma/other.h",
+            "crates/darner-gpu/other/D3D12MemAlloc.h",
+            "crates/darner-gpu/d3d12ma/shim.cpp.bak",
+        ] {
+            assert_eq!(
+                super::unwaived(path, b"// C++ source\n"),
+                ["file type not on the allowlist"],
+                "{path}"
+            );
+        }
     }
 
     #[test]
