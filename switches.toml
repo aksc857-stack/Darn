@@ -1,0 +1,6602 @@
+# switches.toml: every DARNER_* switch, declared once (issue #870).
+#
+# xtask/tests/switches.rs fails when the Rust code (crates/, apps/) contains a DARNER_ name that
+# has no row here, or when a row has no code and is not `retired`. Scripts, tools/ and notes are
+# not scanned. It does not matter how the code reads the name.
+#
+# One table per name:
+#
+#   [DARNER_EXAMPLE]
+#   type     = "bool"        # bool | int | string | enum
+#   default  = "off"         # what the code does when it is unset
+#   help     = "One line, plain words."
+#   category = "rollout"     # rollout | workaround | diagnostic | tuning | test
+#   owner    = "#123"        # the PR or issue that added it
+#   legacy   = true          # every name that existed when this file was seeded
+#   retired  = true          # keep the row although no code reads the name any more
+#   prefix   = true          # the key ends in `_`; every name starting with it is declared
+#
+# Rules:
+# - NEW ROWS GO AT THE END of the file, not in sorted order, so two PRs do not touch the same lines.
+# - A row without `legacy = true` needs type, default, help, category and owner, with values from
+#   the sets above. Legacy rows may leave help and category blank; `test` is filled in for names
+#   used only in test code.
+# - `retired = true` keeps a row whose code is gone (deleting a dead switch stays visible).
+# - Names built from a prefix (key ending in `_`) are prefix rows: `prefix = true`. A code name
+#   that starts with a prefix row is declared by it.
+
+[DARNER_A]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_AB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ACCEPTANCE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_ACTIVATE_RAYS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ADAPTER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ADVISOR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ADVISOR_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_ADMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_ADMIT_GAP_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_ADMIT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_ADMIT_WAIT_PCT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_CARD_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_CARD_PCT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_GAP_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AHEAD_NORMAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_DEPTH_TWINS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_DIRECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_ON_CARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_SHARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_SINGLE_VIEW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALIAS_TARGETS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALLOCATOR_TRIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALLOCATOR_TRIM_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ALLOW_MODDED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_AIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_AIR_ROOM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_ALPHA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_CHROMA_SCRUB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_HOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_RT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_SHADE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_SPECULAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_SPECULAR_ALPHA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_SPECULAR_BOUND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMBIENT_SPECULAR_FILL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMD_GLASS_PREPASS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AMD_LOSS_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ARCHIVE_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_BY_RES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_CPU]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_EARLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_FAST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_FAST_GAP_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_HOLD_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_JOIN_COST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_LINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASK_ONCE_GAP_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASPECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_LAND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_LOG_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_PRELUDES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_QUEUE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ASYNC_SUBMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AUDIO_CAPTURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AUDIO_CAPTURE_OF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AUDIO_TONE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_AUTO_SWITCHES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_B]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BACKING_STATS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BAKE_EXACT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BAKE_SETTLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BAKE_SOURCES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BAKE_TEXTURES_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BARRIER_STATS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BARRIER_TEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BARRIER_TEST_SECS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BCPACK_CASES]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BCPACK_TABLES]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_CAPTURE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_CHUNKS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_CS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_CSV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BENCH_FILE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_HOLES]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_LOAD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_N]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_S]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_THREADS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BENCH_WARP]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BINDINGS_ONLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BIND_CACHE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BLOCK_WAY]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_BOOK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUDGET_PACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUFFERS_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUFFERS_KEPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUFFER_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUILD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BUILD_NAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BURY_LAG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_BOUNDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_BUILDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_FENCES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_MISS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_NO_HIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_QUARANTINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_SIZES_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_SIZE_ANSWER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_SIZE_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_BVH_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_C]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_CACHE_BVH_NO_HIT_KEY_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_CACHE_CORES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CACHE_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CACHE_DIR_PICKED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CACHE_KEY_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_CALL_STATS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_ON_REQUEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_WORLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_WORLD_ALSO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAPTURE_WORLD_SECONDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_ACCOUNTING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_AWAKE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BREAKDOWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BUFFERS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BUFFERS_MIN_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_BUFFERS_MIN_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_CPU_FILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_CPU_HEAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_FORWARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_HASH_LEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_LEDGER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_METER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_METER_PIPELINES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_METER_PIXELS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_REHASH_RUNS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_ROOM_FOR_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_ROOM_FOR_TARGETS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_ROOM_FOR_TARGETS_SETTLE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_SPANS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_STEPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_STEPS_JOIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_STEPS_KEPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_STEPS_LEARN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_TIMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_WINDOWS_HOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_WINDOWS_IDLE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_WINDOWS_LATE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_WINDOWS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CARD_WINDOWS_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CAS_RS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CBV_ALIGN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CBV_ALIGN_HEAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CBV_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CENSUS_INLINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CENSUS_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHARACTER_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_DEGRADE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_FG_CAP_2]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_MOTION]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_SKIP_EVALUATE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_SPLIT_TOKEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_SR_ASYNC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_SR_INIT_FAIL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CHECK_TEARDOWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLAMP_EARLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLEAR_SHADERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLOBBER_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLOBBER_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLOSE_LEAN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLOSE_RECOVER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CLZERO_ASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CODE_TABLE_AFTER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMING_AT_SUBMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMMITTED_QUERY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMMIT_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMMIT_GROWTH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPACT_COMMIT_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPACT_SPARSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPILE_MEMORY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPOSER_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPOSE_NAN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPUTE_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPUTE_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPUTE_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COMPUTE_QUEUE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CONFIG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CONSOLE_DXC]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_CONTROLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPIES_IN_PLACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_ASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_BESIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_MARKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_MODE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_OPEN_UNLOCKED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_COPY_OVER_TITLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CORES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CPU_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CRASH_SAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CUT_WAITING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CUT_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_CUT_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_D3D12_BACKGROUND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_D3D12_DEBUG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_D3D12_DRED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_D3D12_GBV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_D3D12_WARP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DARK_TITLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DATA_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEAD_RT_FAST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DECLARE_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEFRAG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEMOTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEMOTE_HEADROOM_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEMOTE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DEPTH_TWINS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DESC_WHY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DESERIALIZE_COMPUTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DESERIALIZE_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DIAG_SUBMIT_DELAY_US]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DIFF_ONLY]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_DIRECT_DYNAMIC_CBV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DIRECT_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DISPLAY_MODE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DISPLAY_PROFILE_TEST_IMAGE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_DISPLAY_REFRESH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_JITTER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_MODE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_MV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_PLANES_ORDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_PRESET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_RANGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_REACTIVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DLSS_WINDOW_HOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DPI_AWARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DRIVER_CACHE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSP_CONVOLVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSP_GAIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_BUFFER_BUDGET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_CACHE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_CACHE_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_CACHE_GB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_HALF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_IO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_POLL_WAIT_US]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_RETRIES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_STAGING_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_STAGING_NEXT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_STUCK_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DSTORAGE_WORKERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DS_EXPECT_LIMITS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_DS_HAPTICS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DS_LIGHTBAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DS_TRIGGERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DS_TRIGGER_RUMBLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUALSENSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUE_INDEX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUMP_MATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUMP_PSO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUMP_RAW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUMP_READS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUMP_TARGETS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DUP_CENSUS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DXC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DXIL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_DYNAMIC_SLOTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EARLY_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EARLY_DEPTH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EARLY_TEXTURES_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EFFICIENCY_MODE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EMIT_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EMIT_OUT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ENHANCED_BARRIERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXACT64]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXACT64_ORDERED_LDS_DEVICE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_EXACT64_ORDERED_LDS_DISPATCH]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_EXACT64_ORDERED_LDS_PASS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_EXACT64_ORDERED_LDS_SELECTOR]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_EXACT64_SHADERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXACT_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXACT_NO_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXACT_POOL_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXIT_AFTER_WORLD_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXIT_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_EXPOSURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_EXTRA_SWITCH]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_F16_NEAREST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FACE_HEADROOM_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FACE_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAIL_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAST_CORES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAST_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAST_LIST_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAST_PUBLISH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAULT_ASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAULT_BOOK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAULT_BOOK_AT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FAULT_UNLOCKED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FENCE_WAIT_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FETCH_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FETCH_STEPDOWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FFX_DLL]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_FG_BARS_CLEAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FG_RECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FIDELITYFX_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILE_BACKED_PAGES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILE_BUFFERED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILL_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILL_TITLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILL_WAIT_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FILTER_3D]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FIND_INDEX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FIRSTLANE_OWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FIRST_HALF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FIRST_START_PRELOAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_BLACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_BLACK_TILES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_DELTA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_DETECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_REVERT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_STILL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLICKER_TILES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FLUSH_SIFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FOLD_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FOLD_FORCE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FORCE_MFG_RTX40]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FORWARD_PLACED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FPS_LINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_CYCLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_HUDLESS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_LIVE_ROOM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_REARM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_ROOM_RESERVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_SNAPSHOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAMEGEN_X]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAME_CHAIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAME_INTERVAL_DRAWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAME_INTERVAL_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAME_INTERVAL_US]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRAME_SAMPLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRESH_OPEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FRONT_SIFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FSR_FRAMEGEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FSR_FRAMEGEN_DEBUG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FSR_PATH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FSR_STREAMLINE_PRESENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FULLSCREEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FULLSCREEN_BARS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FULLSCREEN_RES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FULL_CARD_PASS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_FULL_FINGERPRINT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GAMEPAD_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GAMEPAD_SHIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GAME_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GENERIC_PADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GONE_NEUTRAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_DETILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_LOAD_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_OWNED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_RO_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_RO_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_TIMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GPU_TIMING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GROUP_SYNC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GROUP_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_ASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_HOLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_HOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_LIVENESS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_MERGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_REST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_STREAK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_STREAK_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_GUARD_WIDEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_H]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HAPTICS_GAIN_DB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HAPTICS_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HDR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HDR_CLAMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HDR_MAX_NITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HDR_PAPER_WHITE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_FEED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_HOOKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_HOOKS_STRICT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_LOOK_QUIET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_OPTIMIZE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_PASS_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_RECHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SPREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SYNC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SYNC_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SYNC_AT_SUBMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SYNC_EARLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_SYNC_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_TWIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HEAP_WINDOWS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HEAP_WINDOWS_USED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HELD_FRAME_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HELD_LEVELS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HELPERS_RAISED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HELPER_OWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HELPER_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HID_PADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOLD_DROPPED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOLD_DROPPED_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOME_PICKED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOST_LOCK_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HOST_MAX_WAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOST_RDNA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOST_TEXTURE_SWEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOST_WAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_AB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_HEADROOM_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_MIN_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_MOVES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_SHED_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_PAGES_WRITE_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HOT_TEST_NONE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HOT_TEST_X]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HOT_TEST_Y]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HUD_SIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HURRY_PASSES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HWRT_MIN_T]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HWRT_SHADER]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_HW_RT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_BLAS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_BLAS_BUDGET_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_BLAS_HEAPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_FREED_GATHERED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_LIFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_MESHLET_ARENA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_REFIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_REFIT_BUILT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_REFIT_COMMITTED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_REHYDRATE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_SOFT_READS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_TLAS_FRESH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_TLAS_INSTANCES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_TX_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_HW_RT_WHY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ICON]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_IDLE_RECLAIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_IMAGE_HOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_IMAGE_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_IME_ENGLISH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_BATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_CARD_BUDGET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_DIRECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_GIVE_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_MERGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_REST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_WIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INDIRECT_WINDOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPLACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPLACE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPLACE_PROBE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPLACE_PROBE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPLACE_VIEW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPUT_RECORD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_INPUT_REPLAY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_JOIN_COPIES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_JOIN_LISTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_JOIN_PARTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_AWAKE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_FREED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_OLD_SHADERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_RAM_GB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_SHOWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_SNAPSHOTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_SNAPSHOTS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEEP_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEPT_APART]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEYBOARD_DRIVING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEYS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEYS_FILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEYS_FROM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEYS_UNTIL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KEY_STICK_MENU]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KNOWN_HOLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_KNOWN_SHADERS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_LAND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_ANYTIME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_BEFORE_REMAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_BESIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_CAPTURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_CAPTURE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_ECHO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_LEAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_READS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_TAKEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAND_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LANE_PAIRS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LARGE_TEXTURE_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LATE_FILLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LATE_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LATE_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LATE_WAIT_LISTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LATE_WAIT_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_BACK_EAGER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_BACK_EAGER_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_COMPARE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_HOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_NARROW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_PRELUDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_SWEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_TWINS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LAZY_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_BATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_BOUNDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_BOUNDS_EXEMPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_FIRST_INIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_INIT_HOIST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_ISOLATED_ADD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_LAST_RESORT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_LOOP_ATOMICS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_MESH_FREE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LDS_WRITE_ONLY_OK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEARN_FORGET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEAVE_OUT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEGACY_FINITE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEGACY_MIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEGACY_MUL_FORMS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LENT_HEAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEVELS_MIN_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LEVELS_ON_DEMAND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_HANDLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_KEEP_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_KEEP_MIN_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_KEEP_OLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_LOADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_LOAD_HOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_LOCK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_MAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_AFTER_LOADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_BUSY_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_FOLLOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_MADE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_QUIET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SAVE_TIMER_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_SHARDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_STATIC_SAMPLERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_STORE_LATER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIBRARY_TRIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LICM_CBUF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIGHT_REFRESH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LINE_FORCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_LAZY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_POOL_IDLE_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_PUT_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_REUSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_SLOTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LIST_VIEWS_FRAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOG_FILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOG_SYNC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LONG_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOOPS_WAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOOSE_PIPELINES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOOSE_PSO_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOOSE_PSO_TRACE_LIMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOWSPEC_ADAPTIVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOWSPEC_SNAPSHOT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOW_COMMIT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOW_EARLY_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_LOW_SPARE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MADE_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAPPED_BY_PAGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAPPED_BY_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_DRAG_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_MAP_DRAG_INVERT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_DRAG_SENS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_LEAN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_RUNS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MAP_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MASKED_EARLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MED3_CLAMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMBENCH_STRICT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_CARD_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_MAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_NEAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_NO_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_OWNED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_REPORT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEMORY_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEM_CALLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEM_OWNERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MEM_PROBE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_MENU_ARGS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_AUTO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_AUTO_OFFERED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_CACHE_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_CONSOLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_CWD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_DLSS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_EXE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_FG_TYPE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_FILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_FPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_FRAMEGEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_HOME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_KEY_BINDINGS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_LANGUAGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_MOUSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_NO_DLSS_NOTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_OPEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_PAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_PAGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_PLAY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_PRESET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_RES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_RT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_SETTINGS_VERSION]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_SHOT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_MENU_SHOT_HEIGHT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_MENU_SIDES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_S_OUT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_S_RES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MENU_TEXTURE_QUALITY]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_MENU_ULTRA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MESH_COUNTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MESH_LINK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MESH_OUTPUT_STRICT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MESH_REST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MESH_TEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MFG_UNLOCKER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MFG_UNLOCKER_DLL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MINMAX_NONZERO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MIP_BIAS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MIRRORS_TMPFS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MIRROR_AMBIENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MNK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MNK_BINDINGS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_MOUSE_CAPTURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_FLOOR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_INVERT_Y]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_SENS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_STICK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOUSE_WARP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOVIE_GATE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOVIE_GATE_SCENE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_MOVREL_WATERFALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NAN_SCRUB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NARROW_BARRIERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_1440P]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_4K]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_MOUSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_OUTPUT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_SIZE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NATIVE_WIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NEUTRAL_ALL_KINDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NEW]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_NEW_BATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NIS_RS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NONCOHERENT_NO_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NONE_SUCH]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_NOT_ZEROED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_AIM_VIGNETTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_DOF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_LENS_FLARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_MIRROR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_MIRROR_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_NEUTRAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_NEUTRAL_FROM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_SCREEN_GRADIENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_SCREEN_OVERLAY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_NO_VIGNETTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_OFF_LINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ONE_PAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_OPEN_ONE_VIEW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_OWNERLESS_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PACK_SMALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAD_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_PAD_BUTTONS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAD_EFFECTS_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAD_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAD_SECONDS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PAGE_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_MEASURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_MIN_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_MOVE_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_MOVE_TILES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_PC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_SPARSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_UNMAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_BUFFERS_WRITTEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_MAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_PACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_PARTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAGE_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAINTED_EVERY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAIRS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAIR_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_PANEL_COST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_CPU]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_FPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_GAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_GPU]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_GRAPHS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_MEMORY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_PICTURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_SEE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PANEL_SHOT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PANEL_SHOT_HEIGHT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PANEL_SPECS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PARK_COMPACT_WASTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PARK_TABLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PARTIAL_WRITTEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PARTICLE_KNEE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PASSES_HOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PATCH_CLZERO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PATCH_SSE4A]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PATCH_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAUSE_IDLE_FPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PAUSE_IDLE_SECS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PC_DXC]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PC_FSR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PICKED_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PICKED_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_ASKED_WORKERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_BOOK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_BOOST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_BOOST_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_COMPUTE_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_COMPUTE_WAIT_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_DRAW_ONCE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_DROP_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_FAST_CORES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_HITS_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_KEEP_FREE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_LOWEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_MOST_DROPPED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_NOW_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_PREFETCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_QUICK_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_RELEASE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_SIBLINGS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_SLOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_SLOW_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_SLOW_QUIET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAITED_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAIT_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAIT_FREE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAIT_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAIT_ONCE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WAIT_SHARED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PIPELINE_WORKERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_CONSTANTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_COPIED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_FILLER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_FILLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_FOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_NORMAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_ORDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_READS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_REUSE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLACED_SOURCE_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLANE_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLANE_PIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PLANE_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POKE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_FULLEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_SMALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_SMALL_APART]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_STATS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_TRIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_TRIM_CARD_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POOL_TRIM_SECS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POP_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POP_FOLDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_POP_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PORT_CBV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PORT_CBV_PLACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PORT_CONSTANTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRECOMPILE_SKIP_DONE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PREFETCH_PRESSURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_CONTROLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_DEMO]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PRELOAD_EARLY_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_JOBS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_KEEP_MARKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_LOAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_RESUME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_SAVE_EVERY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_SCHEDULE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELOAD_USED_MIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELUDES_KEPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELUDE_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELUDE_RECHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRELUDE_UPLOADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRESENT_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRESENT_PACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRESENT_QUEUE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRESENT_SENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PRESENT_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROBE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_PROBE_NEUTRAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROCESS_HEAPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROCESS_MEMORY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROCESS_MEMORY_S]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROCESS_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROFILE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROFILE_HZ]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROFILE_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_PROMPTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUAD_DIVERGENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUAD_HELPERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUERIES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_BATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_BATCH_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_CENSUS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_GAPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_HOST_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_MARKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUEUE_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUICK_FIND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUICK_MIRROR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_QUIET_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAM_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAM_TRIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAM_TRIM_FREE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAM_TRIM_SET_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAM_TRIM_SLICE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RANGE_LOCK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RANGE_MEMO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAW_HIGH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAW_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAW_VIEW_CLAMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAYMISS_CLEAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAYMISS_ESTIMATED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RAYMISS_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RDNA_FLOAT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READBACK_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READY_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_BACK_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_BOUNCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_WATCH_EVERY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_READ_WATCH_MAX_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECHECK_SOON]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECORD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECORD_ALWAYS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECORD_AT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECORD_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RECORD_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFLEX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_ADD_SIFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_FRONT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_LOCKLESS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFRESH_WITHIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REFUSED_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REF_PS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_REF_VS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_RELAUNCHED_FROM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RELAY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RELAY_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RELAY_TIMING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RELEASE_HELD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMAP_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMAP_SYNC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMAP_TIMING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMOTE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMOTE_PATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REMOVE_CINEMA_BARS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RENDERER_TEMPORAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RENDER_1080P]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_GBV]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_LEAN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_PEEK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_STEPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REPLAY_VENDOR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REQUIRE_HW_GPU]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_RESIDENCY_HIGH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RESIDENCY_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RESIDENT_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RESIDENT_LATER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RES_BOUNDED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_REUPLOAD_WHEN_FULL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RIPE_BLOCKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOM_REAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_ARG_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_CACHE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_SRV_DIRECT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_TAILS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_UAV_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_ROOT_VIEW_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_BIG_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_FAULT_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_FAULT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_HARDWARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_HEAP_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_RESOLVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_SKIP_DEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RT_SKIP_GATHER_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_RYZEN_PREP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAFE_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAFE_SINGLE_WAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAME_RECORDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAME_TABLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAMPLED_EVICT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAMPLED_MARKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAMPLER_ORDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAMPLE_MASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAVE_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_SAVE_DATA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAVE_OP]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_SAVE_SHARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SAVE_STOP]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_SCENE_POOL_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCISSOR_TEST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCOPED_WRITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_ANY_SIZE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_AT_LANDING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_CARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_E2E_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_SCRATCH_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_SHARED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCRATCH_WB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCREEN_EARLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCREEN_WAIT_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SCREEN_WAIT_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SECTION_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SECTION_WINDOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_BAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_BESIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_CHANGED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_FREE_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_KEEP_SECONDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_MOST_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_ONEPASS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_OWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_PASS_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_PASS_AWAY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SEND_WB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SETTLE_UNLOCKED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_CACHE_DAYS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_CAPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_CENSUS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_LOOP_LIMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_LOOP_LIMIT_OF]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_ONLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_OPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_REPLACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_SAVE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADER_SWITCHES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADOW_LIFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHADOW_RAYS_LIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHAPE_CACHE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARED_ALLOCATORS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARED_PRESSURE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARED_TABLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARED_ZEROS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARPEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARPENER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARPEN_AT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHARPEN_HDR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHOW_AFTER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHOW_CONSOLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SHOW_NEW_LATER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SIMD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SIMD_AUDIO]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SIMD_FMA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SIMD_MEMORY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SIMD_VERIFY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_BINK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_CPU_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_FILE_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_PIPELINES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_START]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_TITLE_ASSERTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SKIP_TO_IIS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOTS_BITMAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT_ASIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT_KEPT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT_LOW_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_EVICT_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SLOT_HOLDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SMALL_CARD_HEADROOM_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SMALL_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SMALL_COPY_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SMALL_WHEN_FULL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SMOOTHNESS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SNAPSHOT_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SNAP_BESIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SOFT_VIEWS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SPANS_QUICK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SPARE_BLOCKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SPARE_SCALE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SPLIT_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SPLIT_WAITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STACKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STACKS_AT_KILL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STAGED_ASK_ALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STAGING_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STALE_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STALL_REPORT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STARTUP_PRIORITIES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STORE_BESIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAMLINE_DIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAMLINE_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAMLINE_PRESENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAM_ARENA]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAM_BUDGET_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAM_NOTICE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAM_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STREAM_RETIRE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STRICT_JOINS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_STRIDES_WB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMISSION_TIMING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_CORE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_CORE_ALONE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_DEPTH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_PIPE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SUBMIT_SPLIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWAP_BUFFERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_AT_REST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_EVERY_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_OFF_THREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_PRESSED_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_PRESS_BY_ROOM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_THREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SWEEP_UNMAPPED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SYNC_FINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_SYNC_IN_PLACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLED_REREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLED_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLEFILL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_COPY_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_COPY_N]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_COPY_RING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_COPY_SHADERS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TABLE_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TAKE_BLOCKS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TAKE_PARTS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEAM_FAST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEARING]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEST]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_CACHE_FOLDER_PICK]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_CLOSE_FAIL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEST_D3D_DEBUG]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_DEBUG_LAYER]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_DIRECT_PLACEMENT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_DRIVER_PSO_OOM]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_DRIVING_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_DYNAMIC_SLOTS_CHILD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_HOST_TEXTURE_OOM]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_IDLE_DRIVER_RETRY]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_LOAD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_PAGE_DIR]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_PENDING_SAMPLED_COPY]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_PLACE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_PRELOAD_RESTART_RESULT]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_PSO_DIR]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_RAW]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_REFUSE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEST_ROUNDS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_TITLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEST_TITLE_OWN_LIVE_SECTIONS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEST_WARM_STDERR_FIXTURE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TEXBACK_FULL_OVERWRITE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXBACK_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXHEAP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXSPK_PASS_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_AWAY_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_BACK_TARGETS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_BUDGET_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_CATCHUP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_CATCHUP_FULL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_COMMIT_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_FILL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_FIRST_UPLOAD_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_FIRST_UPLOAD_WINDOW_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_FIRST_UPLOAD_WINDOW_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_HOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_KEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_KEEP_FREE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_NO_WAIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_ONCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_QUALITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_QUALITY_GROW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_ROOM_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_SAME]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_SOFT_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_STAGE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_STAGE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_SUPERSEDED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_SWEEP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEXTURE_TURN_SPREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_COMPACT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_DEFRAG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_DISCARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_CARD_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_COMMIT_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_HOLES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_LESS_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_LESS_SETTLE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_MAX_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_PHYS_FLOOR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PARK_SHARED_KEEP_FREE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_PASS_CLAIM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_BAND_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_FULL_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_GROW_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_HEADROOM_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_IDLE_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_IDLE_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_LEAST_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_MARKS_EVERY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_MARKS_FULL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_MAX_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_NEAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_NEAR_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_SCAN_MS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_STEP_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TEX_RESIDENCY_TINY_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_BAKE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_COALESCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_HEAP_ORDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_REPEAT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_UPLOAD_ORDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THIN_UPLOAD_WAIT_US]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THREAD_DIMENSIONS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_THREAD_TICKET]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TILES_TEST_CARD]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TILE_HEAP_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TIMELINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TIMELINE_AT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TIMELINE_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TIMELINE_STALL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TIMER_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_AFFINITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_FPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_MEMORY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_PATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_PATCHES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_PRIORITIES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_PRIORITY_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_SLOW_SPREAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_SPARE_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TITLE_WATCHDOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRAIL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRAINER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRANSLATE_JOBS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRANSLATE_ONLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRANSLATOR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TRAP_LOG]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_TWIN_AHEAD_PIECE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_TWIN_VIA_BUFFER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UAV_FOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UAV_POOL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UI_PCT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNDER_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNDER_WIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNDER_WORDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNIFIED_ALIAS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNIFIED_ALIAS_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNIFIED_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNIFIED_STATS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNIFORM_LOADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNORDERED_NOW_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UNWATCHED_FRAMES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPCOPY_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPDATE_CHECK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_AHEAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_LOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_POOL_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_QUEUE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_UPLOAD_SPACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VEHICLE_AUTO_CENTER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_BYTES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_COPY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_EXTENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_GUARD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_INLINE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_LIMIT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_READ_WINDOW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_START_REMAINDER]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VIEW_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VMEM_ALIGN4]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VOICE_LOG]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_VRAM_BUDGET_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAIT_ASK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAIT_FORCE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAIT_RESIDENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAIT_SHARE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAIT_SPIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WALLS_TRACE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARMUP_MARK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARMUP_RESTART]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARM_BAD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARM_CAPTURE_STDERR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARM_LIBRARY_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARM_SECONDS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARM_SHARED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WARP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WATCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WATCH_LARGE_XMEM]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WATCH_PIPE_EPOCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WATER_LIGHT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WATER_VOLUME_PORTALS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_DEEP_SKIPS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_FOLDED]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_FOLDED_FIRST]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_FOLDED_ONLY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_FOLDED_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_LOCAL]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_OWN_BITS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_PAIR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_PAIR_NOT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_WHY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_WIDE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_WIDE_FALLBACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WAVE_WIDE_FALLBACK_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_BAR]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_KEEP_LEFT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_NO_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_NO_BACK_MIN_BYTES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_NO_BACK_MIN_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_NO_BACK_PC]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_NO_BACK_RT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_ON_DEMAND]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WC_PIECES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WHEEL_]
+legacy = true
+help = ""
+category = ""
+prefix = true
+
+[DARNER_WHEEL_HOLD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WHEEL_SCROLL_INVERT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WHEEL_SENS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_BACK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_CHUNK]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_FILLS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_MERGE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_REFRESH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_SPIN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_TEXTURES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WIDE_THREADS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOWS_BAR_MB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOWS_BAR_PERCENT]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOWS_BUILD]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOWS_OWN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_BUFFER_END]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_GROW]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_MAX]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_OFFSCREEN]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_REACH_KB]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_READS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_TAILS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WINDOW_TAKE]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WRITE_SITES]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_WRITE_SKIP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_X]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_XMA_DUMP]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_XMA_PRIORITY]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_XMA_REFERENCE]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_XMA_STREAMS]
+legacy = true
+help = ""
+category = "test"
+
+[DARNER_XMEM_OWN_SEARCH]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_XMEM_SECTIONS]
+legacy = true
+help = ""
+category = ""
+
+[DARNER_XMEM_SEC_COMMIT]
+legacy = true
+help = ""
+category = ""
