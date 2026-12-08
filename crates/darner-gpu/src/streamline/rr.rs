@@ -8,6 +8,7 @@ pub(crate) mod native_history;
 pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod glass;
 pub(crate) mod water;
 
 use std::ffi::{CStr, c_void};
@@ -739,10 +740,16 @@ pub(super) fn ready() -> bool {
     FUNCTIONS.get().is_some() && !GIVEN_UP.load(Relaxed)
 }
 
+/// The state of the textures [`convert`] makes.
+pub(super) const GUIDE_STATE: u32 = convert::STATE;
+
 /// The guides of one upscaling, as host textures in the states Streamline is told.
 pub(super) struct Guides {
     pub(super) view: Option<View>,
     pub(super) textures: Vec<(ID3D12Resource, u32, u32)>,
+    /// The depth the specular motion pass starts its virtual point at, where it differs from the
+    /// upscale's depth: the glass in front of the room ([`glass::apply`]), in [`GUIDE_STATE`].
+    pub(super) reflector_depth: Option<ID3D12Resource>,
     #[cfg(feature = "diagnostics")]
     pub(super) motion_source: Option<ID3D12Resource>,
     #[cfg(feature = "diagnostics")]
@@ -1011,11 +1018,22 @@ pub(super) fn gather(
                 Err(why) => once!(warn, "Ray Reconstruction: {why}"),
             }
         }
+        let mut reflector_depth = None;
+        if glass::requested() && hit_distance.is_some() {
+            match glass::apply(host, camera.render, &made, view, primary_depth, &mut held, FRESH_FRAMES) {
+                Ok(Some(depth)) => {
+                    once!(info, "Ray Reconstruction: guides of glass");
+                    reflector_depth = Some(depth);
+                }
+                Ok(None) => {}
+                Err(why) => once!(warn, "Ray Reconstruction: {why}"),
+            }
+        }
         let kinds = [abi::BUFFER_ALBEDO, abi::BUFFER_SPECULAR_ALBEDO, abi::BUFFER_NORMAL_ROUGHNESS, abi::BUFFER_SPECULAR_HIT_DISTANCE];
         let tagged = if hit_distance.is_some() { 4 } else { 3 };
         let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
         textures.extend(specular_motion);
-        return Some(Guides { textures, view, packed: true, converted: true, _held: held,
+        return Some(Guides { textures, view, reflector_depth, packed: true, converted: true, _held: held,
             #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
             #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None });
     }
@@ -1033,7 +1051,7 @@ pub(super) fn gather(
         }
         textures.push((texture, legal, kind));
     }
-    Some(Guides { textures, view, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
+    Some(Guides { textures, view, reflector_depth: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
         #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
         #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None })
 }

@@ -5779,6 +5779,11 @@ impl State {
         {
             self.note_water();
         }
+        if ![x, y, z].contains(&0) && crate::streamline::rr::glass::requested()
+            && p.stages.first().is_some_and(|stage| stage.shader.hash == "1069ceb574bc92ca")
+        {
+            self.note_glass();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((hash, table, present)) = reflection {
             crate::capture::RrSequence::reflection_stages(list, hash, table, false, present);
@@ -5798,6 +5803,17 @@ impl State {
             self.host_roots[1] = 0;
         }
         self.finish_depth_writes(list);
+    }
+
+    /// At the alpha resolve: the glass layer (scene table dword 936) and the glass ray's distance
+    /// (table dword 16) for [`crate::streamline::rr::glass`].
+    fn note_glass(&self) {
+        if let [Root::Table(scene), Root::Table(layer), ..] = self.roots_ref(true).as_slice()
+            && let Some(View::Shader(glass, _)) = crate::descriptor::view(scene + 936 * 4)
+            && let Some(View::Shader(distance, _)) = crate::descriptor::view(layer + 16 * 4)
+        {
+            crate::streamline::rr::glass::note(glass, distance);
+        }
     }
 
     /// At a water ray prepass: its water target (table dword 72), water depth (24), ray distance
@@ -8314,6 +8330,8 @@ impl State {
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "7168dd781ca7efb9" | "fd8393c7f4e0e3da"));
         let water = kind == DISPATCH && max != 0 && crate::streamline::rr::water::requested()
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "11276d0c8bbe180a" | "049459e0c78e0d50"));
+        let glass = kind == DISPATCH && max != 0 && crate::streamline::rr::glass::requested()
+            && p.stages.first().is_some_and(|stage| stage.shader.hash == "1069ceb574bc92ca");
         #[cfg(feature = "diagnostics")]
         let reflection = (kind == DISPATCH && max != 0).then(|| self.reflection_compute(p)).flatten();
         #[cfg(feature = "diagnostics")]
@@ -8449,6 +8467,9 @@ impl State {
                 }
                 if water {
                     self.note_water();
+                }
+                if glass {
+                    self.note_glass();
                 }
                 if reflection_hit
                     && let [Root::Table(scene), Root::Table(reflections), ..] = self.roots_ref(true).as_slice()

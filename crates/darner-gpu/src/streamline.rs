@@ -2636,6 +2636,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             if let Some((distance, state)) = &guides.hit_distance {
                 sequence.save(host, distance, *state, "hit-distance", camera.render);
             }
+            if let Some(depth) = &guides.reflector_depth {
+                sequence.save(host, depth, rr::GUIDE_STATE, "reflector-depth", camera.render);
+            }
             for (texture, state, kind) in &guides.textures {
                 if *kind == abi::BUFFER_SPECULAR_MOTION_VECTORS && let Some(mask) = &guides.motion_source {
                     sequence.save(host, mask, *state, "specular-motion-source", camera.render);
@@ -3033,6 +3036,7 @@ fn record_guided(
             && let Some((normal, _, _)) = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS)
         {
             let prior = previous.filter(|_| constants.reset == abi::FALSE).map_or(v, |(_, view)| view);
+            let depth = guides.reflector_depth.as_ref().unwrap_or(depth);
             match rr::specular_motion::record(host, camera.render, depth, primary, &guides.textures[index].0, normal,
                 &v, &prior, constants.mvec_scale)
             {
