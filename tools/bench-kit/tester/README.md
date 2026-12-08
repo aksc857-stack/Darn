@@ -54,6 +54,9 @@ At the start the tester asks what to test:
    title and puts your own saves back.
 3. It **shows the result**, then asks before sending it. Your choices in the F1 menu (ray tracing and so on) apply.
 
+For PR comparisons, a yellow speed result means that either scored flight created a pipeline or recorded a positive
+pipeline wait, or that pipeline counters were incomplete. Each counted run shows the available totals.
+
 ## What is sent
 
 Sending happens only after you say yes. Two files go to a staff-only channel:

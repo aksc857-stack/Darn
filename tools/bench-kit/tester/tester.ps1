@@ -295,6 +295,8 @@ function Set-PrKit($cfg, [string]$mainSrc) {
     $kit = Join-Path $cfg.Home 'kit-pr'
     & robocopy (Join-Path $mainSrc 'tools\bench-kit') $kit /E /NFL /NDL /NJH /NJS /NP /XD tester | Out-Null
     if ($LASTEXITCODE -ge 8) { Stop-Tester 'could not copy the bench kit' }
+    # Both builds use the reporter shipped with this scorer, including its per-counter sample counts.
+    Copy-Item -LiteralPath (Join-Path $here 'kit\tools\bench-report.py') -Destination (Join-Path $kit 'tools\bench-report.py') -Force -ErrorAction Stop
     [ordered]@{
         GameExe = $cfg.GameExe; LayerDir = (Join-Path $cfg.Home 'layer-main'); CacheDir = (Join-Path $cfg.Home 'cache-main'); Python = $script:py
         ResultsDir = 'results'; SaveBackupDir = 'save-backups'; Res = '1440'; Dlss = 'off'; FrameGen = 0; LayerSettings = @()
@@ -596,9 +598,10 @@ function Show-Result($files) {
         if ($m -and $p -and $m.fps_median) {
             $d = 100 * ($p.fps_median - $m.fps_median) / $m.fps_median
             $v = if ($d -ge 2) { 'FASTER' } elseif ($d -le -2) { 'SLOWER' } else { 'NO CHANGE' }
-            if ($m.pipeline_activity -or $p.pipeline_activity) { $v = 'PIPELINE ACTIVITY DURING SCORED FLIGHT' }
-            elseif ($null -eq $m.pipeline_activity -or $null -eq $p.pipeline_activity) { $v = 'PIPELINE COUNTERS INCOMPLETE' }
-            Say ("Pull request vs main: {0} ({1:+0.0;-0.0} %, fps {2} -> {3})" -f $v, $d, $m.fps_median, $p.fps_median) Green
+            $warning = if ($m.pipeline_activity -or $p.pipeline_activity) { 'PIPELINE ACTIVITY DURING SCORED FLIGHT' }
+                elseif ($null -eq $m.pipeline_activity -or $null -eq $p.pipeline_activity) { 'PIPELINE COUNTERS INCOMPLETE' }
+            $line = "Pull request vs main: {0} ({1:+0.0;-0.0} %, fps {2} -> {3})" -f $v, $d, $m.fps_median, $p.fps_median
+            if ($warning) { Say "$line - $warning" Yellow } else { Say $line Green }
         }
     }
     Say ''
