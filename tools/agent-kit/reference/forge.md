@@ -118,6 +118,9 @@ Task: <ID>
 - What Darner does today: ... (file:line at main <commit>)
 - The difference and the plan: ...
 
+## Contributor role (optional)
+- Fluxer ID: <the user's Fluxer ID, or leave the value empty>
+
 ## What it changes
 - The problem on main: ...
 <the change; effect on players; defaults>

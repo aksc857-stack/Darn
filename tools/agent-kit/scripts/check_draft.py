@@ -91,7 +91,7 @@ def problems(t, brief=False, user=None, pc=None):
         if not re.search(r'@(anthropic\.com|noreply\.git\.gtahub\.st)\Z', m.group(0), re.I):
             p.append('an e-mail address at line %d (redact it)' % line_of(t, m.start()))
     if not re.search(r'Written with AI assistance \(Claude Code\)|Generated with \[Claude Code\]', t):
-        p.append('no Claude Code line')
+        p.append("no Claude Code line (the kit's default, not an AGENTS.md rule; your user's own rules win)")
     return p
 
 
@@ -185,7 +185,7 @@ def self_test():
         ('code is left out: `<commit>` and a fenced block', count(ok.replace('Fine', 'use `<commit>`\n```\nVec<u8> <x>\n```\n')) == 0),
         ('"p95 < 20 ms and > 5" is not a placeholder', count(ok.replace('Fine', 'p95 < 20 ms and > 5')) == 0),
         ('an HTML comment', count(ok.replace('Fine', '<!-- DETAILS -->')) == 1),
-        ('no Claude Code line', count(ok.replace('Written with AI assistance (Claude Code).', '')) == 1),
+        ("no Claude Code line (the kit's default)", count(ok.replace('Written with AI assistance (Claude Code).', '')) == 1),
         ('a user folder path', count(ok.replace('Fine', 'C:\\Users\\someone\\AppData\\Local\\darner\\logs')) == 1),
         ('C:\\Users\\<name> and %USERPROFILE% are fine', count(ok.replace('Fine', 'C:\\Users\\<name>\\x and %USERPROFILE%\\x and C:\\Users\\Public\\x')) == 1),   # the <name> placeholder only
         ('the user and PC names', count(ok.replace('Fine', 'built by Someone on BOX-01'), user='someone', pc='box-01') == 2),
