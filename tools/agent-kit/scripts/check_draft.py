@@ -105,7 +105,7 @@ def pr_problems(body, title=None, labels=None):
     # AGENTS.md: "Task: <id>" or "Fixes #N" as line 1, or no such line when there is no issue. One that is malformed or
     # further down is a mistake.
     if not task and not re.match(r'(Fixes|Refs) #\d+\Z', first) and (
-            re.match(r'(Task|Fixes|Refs)\b', first, re.I) or re.search(r'^(Task:|Fixes #)', body, re.M | re.I)):
+            re.match(r'(Task\s*:|(Fixes|Refs)\W*#?\d)', first, re.I) or re.search(r'^(Task:|Fixes #)', body, re.M | re.I)):
         p.append('a "Task:", "Fixes" or "Refs" line is malformed or not line 1 (AGENTS.md: "Task: <ID>" or "Fixes #N" first, or none)')
     if task and not re.search(r'^## Research$', body, re.M):
         p.append('a ROADMAP task needs a "## Research" section right under the Task line')
@@ -206,6 +206,7 @@ def self_test():
          and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', 'This adds a tool staff asked for.'))) == 0
          and len(pr_problems(body.replace('Task: C12', 'Task: c12'))) == 1 and len(pr_problems(body.replace('Task: C12', 'Fixes 70'))) == 1
          and len(pr_problems(body.replace('Task: C12', '\nTask: C12'))) == 1
+         and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', 'Fixes the null page that 5.1 gets.'))) == 0
          and len(pr_problems(body.replace('Task: C12\n\n## Research\n- x', '## Research\n- x\n\nTask: C12'))) == 1),
         ('title: two type tags, no MULDER, an unknown tag', len(pr_problems(body, '[pr-fix][pr-tests][memory] x')) == 2
          and len(pr_problems(body, '[pr-fix][MULDER][licence] x', ['pr-fix', 'MULDER'])) == 1
