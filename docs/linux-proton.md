@@ -485,3 +485,62 @@ A diagnostic `/proc/PID/syscall` read was denied and produced audit messages;
 it has been removed from the local observer. Scheduled screenshots missed
 the scene the user saw. Controllable gameplay, sustained FPS, long-run
 stability and a matched performance improvement remain unverified.
+
+## NVIDIA baseline: `main` for 30 minutes on an RTX 5080 (2026-12-08)
+
+ROADMAP L2a: today's `main` under Proton on an NVIDIA card for 30 minutes,
+with frame rate and memory. The AMD (Mesa RADV) run is L2b.
+
+| | |
+|---|---|
+| System | Arch, kernel 7.3.7, Ryzen 7 7800X3D, 30 GB RAM, KDE Plasma (Wayland) |
+| Card and driver | GeForce RTX 5080 16 GB (Resizable BAR on), NVIDIA 620.85.02 |
+| Proton | Proton Experimental 11.0-20261203b (`proton`'s `wine` directly, no Steam, no gamescope), with the wine server from "Wine server: memory views in a tree" above |
+| Build | `main` at `45958bfb`, cross-built with `cargo-xwin` (release), plus two input-only patches of the test harness (key release and the scripted stick) |
+| Start | `darner.exe run <exe> --execute --console series-x`, with `darner play`'s own defaults for this build passed as environment |
+| Settings | Series X, 2560x1440 fullscreen, DLSS quality (scene 1706x960), no frame generation, ray tracing off (as the play log says), frame rate uncapped |
+| Wine settings | `VKD3D_CONFIG=no_descriptor_heap` (vkd3d-proton's descriptor heap left off: see #562), native `d3d12`/`d3d12core`/`dxgi` (Agility SDK) and `d3dcompiler_47`, NVIDIA's shader disk cache on, `DARNER_VRAM_BUDGET_MB=10500` set by hand (`darner play` would pick the card less 3 GB, about 13 GB, by itself under Wine: L8) |
+| Route | our own save (not the bench kit's), the same for every run; menus, the opening cutscene skipped, 150 s of walking forward, then standing in place until the end. Mostly a still scene: a city flight (the bench kit, Windows only) loads the card more |
+| Runs | 1 counted run of 1869 s in the world, after one 7-minute run of the same build to fill the shader caches |
+
+Frame rate, from the per-frame record (`DARNER_BENCH_CSV`), from 30 s after
+the first frame with 1,000 draws:
+
+| minutes in the world | median fps | p99 frame time |
+|---|---|---|
+| 0-5 | 26.0 | 54.8 ms |
+| 5-10 | 25.8 | 47.6 ms |
+| 10-15 | 25.9 | 44.6 ms |
+| 15-20 | 26.2 | 68.3 ms |
+| 20-25 | 25.3 | 51.8 ms |
+| 25-31 | 24.3 | 46.6 ms |
+| **all** (46,237 frames) | **25.5** | **55.8 ms** (1 % low 17.9 fps), p99.9 84.3 ms, longest 163 ms |
+
+No second below 5 fps, 109 frames over 50 ms and twice the median, no
+crash, no `Xid` or `NVRM` line in the kernel log, no pipeline refused by
+the driver. The median eased from about 26 to 24.3 fps in the last ten
+minutes while standing in the same place.
+
+Memory:
+
+- **The process** (the record's `proc_private_mb`): 6.75 to 6.77 GB for
+  the first 15 minutes, then one step to 7.09 to 7.13 GB, flat to the end.
+- **The card** (the play log's card ledger, every 5 minutes): DXGI local
+  use 9,440 MB from minute 2, 9,545 MB from minute 17 to the end, of the
+  10,500 MB budget; the ledger's sum 8,233 to 8,338 MB, `unaccounted`
+  1,199 to 1,244 MB (no steps as in L6, which saw them with frame
+  generation). Shared: 4,628 MB at minute 2, 5,709 MB at the end, the
+  ledger and DXGI within 40 MB of each other.
+- **The cgroup** (`scripts/linux_cgroup_sample.py` on a `systemd-run --user
+  --scope` around the run): `memory.current` 13.9 to 18.4 GiB (it includes
+  the page cache of the title's files, so it moves with what the kernel
+  keeps cached); swap 2.4 GiB by minute 5, then 2.0 to 2.3 GiB; host
+  `MemAvailable` at least 5.1 GiB; no `high`, `max` or `oom` events.
+
+The same route on the `main` of the day before (`8f2b058b`, 1849 s) gave
+25.4 fps median and a 65.0 ms p99, the process at 7.2 GB and the card at
+9,370 MB, flat after minute 10.
+
+So on this PC `main` holds a steady frame rate and memory for 30 minutes
+of a mostly still scene. Not measured here: a moving route, frame
+generation, ray tracing, a card with less memory.
