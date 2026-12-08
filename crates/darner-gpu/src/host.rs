@@ -21907,12 +21907,12 @@ impl Host {
                     );
                     crate::start_notice::add(&["The card's memory is not mapped: this needs Windows 11 24H2", "or newer (and Resizable BAR on) for speed, and the card", "is lost (device removed) far less often", ""]);
                 } else if let Some(name) = self.adapter_name().map(|(n, _)| n).filter(|n| no_resizable_bar(n)) {
-                    // A BIOS setting does nothing for these cards (#82): say so, no advice.
+                    // A BIOS setting does nothing for these cards (#82), and the player can change
+                    // nothing: the log keeps it, no notice on the picture at every start.
                     tracing::warn!(
                         card = %name,
                         "the CPU cannot map the card's memory: this card has no Resizable BAR; slower, less tested"
                     );
-                    crate::start_notice::add(&["This card has no Resizable BAR, so its memory", "is not mapped: slower, and nothing to change", ""]);
                 } else {
                     tracing::warn!(
                         "the CPU cannot map the card's memory: GPU upload heaps are unavailable; check driver support and whether Resizable BAR is enabled"
