@@ -27,6 +27,8 @@ pub(super) struct Resolve {
     extent: u32,
 }
 
+/// The opaque resolve's material texture (B8G8R8A8): the roughness in alpha.
+const ROUGHNESS: u32 = 96;
 const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, extent: 0 };
 /// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
 /// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
@@ -269,6 +271,56 @@ impl Lower<'_> {
                 channels.map(|ch| m.bin(c, Bin::Mul, ch, ratio))
             }
             None => channels,
+        };
+        let channels = if crate::emit::limit_blend() && resolve.owner.is_none() {
+            // `t = saturate(a · r + b)` as `CS_GenerateMaterialMasks` makes it: r is the alpha of
+            // table dword 96, (a, b) the frame constants 0x100/0x104 where bit 3 of the green of
+            // the masks pass' stencil is set, else 0x108/0x10c. The resolve's own scene table and
+            // stencil (dword 56) are other views, so the host gives the masks pass' view. The
+            // masks' view term is left out: on the bench floor the roughness term alone gives the
+            // title's traced share per roughness bin.
+            let words = crate::emit::LIMIT_BLEND_WORDS.map(|dword| self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, dword));
+            let f32t = self.s.t.f32;
+            let i32t = self.s.t.i32;
+            let [roughness, stencil, probe] = [(base, 4 * ROUGHNESS), (words[4], 0), (words[5], 0)].map(|(table, offset)| {
+                let m = &mut self.s.m;
+                let offset = m.i32(offset);
+                let address = m.bin(c, Bin::Add, table, offset);
+                let index = m.bin(c, Bin::LShr, address, shift);
+                let source = self.s.heap_handle_at(c, index, false, false, (2, 0x409), false);
+                self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu])
+            });
+            let m = &mut self.s.m;
+            let rough = m.extract(c, roughness, 3);
+            let stencil = m.extract(c, stencil, 1);
+            let stencil = m.cast(c, Cast::Bitcast, stencil, i32t);
+            let (three, one, none) = (m.i32(3), m.i32(1), m.i32(0));
+            let bit = m.bin(c, Bin::LShr, stencil, three);
+            let bit = m.bin(c, Bin::And, bit, one);
+            let first = m.cmp(c, pred::NE, bit, none);
+            let [a0, b0, a1, b1] = [words[0], words[1], words[2], words[3]].map(|w| m.cast(c, Cast::Bitcast, w, f32t));
+            let a = m.select(c, first, a0, a1);
+            let b = m.select(c, first, b0, b1);
+            let term = m.bin(c, Bin::Mul, a, rough);
+            let term = m.bin(c, Bin::Add, term, b);
+            let (lo, hi) = (m.f32(0), m.f32(1.0f32.to_bits()));
+            let above = m.cmp(c, pred::OGT, term, lo);
+            let term = m.select(c, above, term, lo);
+            let below = m.cmp(c, pred::OLT, term, hi);
+            let term = m.select(c, below, term, hi);
+            let noted = [words[4], words[5]].map(|w| m.cmp(c, pred::NE, w, none));
+            let noted = m.bin(c, Bin::And, noted[0], noted[1]);
+            let term = m.select(c, noted, term, lo);
+            let mut k = 0;
+            channels.map(|raw| {
+                let p = m.extract(c, probe, k);
+                k += 1;
+                let step = m.bin(c, Bin::Sub, p, raw);
+                let step = m.bin(c, Bin::Mul, step, term);
+                m.bin(c, Bin::Add, raw, step)
+            })
+        } else {
+            channels
         };
         let word = self.reflection_rgb9e5(channels);
         #[cfg(feature = "diagnostics")]

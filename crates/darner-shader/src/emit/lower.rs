@@ -198,8 +198,10 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
     settings.sample_cycle = super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.ray_numbers = super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.reflection_dither = super::reflection_dither(digest) && parts.native.stage == HwStage::Cs;
+    settings.probe_everywhere = super::probe_everywhere(digest) && parts.native.stage == HwStage::Cs;
     if settings.particle_knee.is_none() && settings.hw_samples.is_none() && settings.resolve_store.is_none()
         && settings.sample_cycle.is_none() && settings.ray_numbers.is_none() && !settings.reflection_dither
+        && !settings.probe_everywhere
     {
         return lower(parts);
     }
@@ -221,6 +223,7 @@ struct LowerSettings {
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
     reflection_dither: bool,
+    probe_everywhere: bool,
 }
 
 fn lower_with_settings(parts: &Parts, counted: bool, settings: LowerSettings) -> Result<Lowered, ShaderError> {
@@ -263,6 +266,7 @@ fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayqu
         lower.sample_cycle = settings.sample_cycle;
         lower.ray_numbers = settings.ray_numbers;
         lower.reflection_dither = settings.reflection_dither;
+        lower.probe_everywhere = settings.probe_everywhere;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -725,6 +729,7 @@ struct Lower<'a> {
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
     reflection_dither: bool,
+    probe_everywhere: bool,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     particle_source_scale: Option<(usize, V)>,
@@ -2106,6 +2111,7 @@ impl<'a> Lower<'a> {
             sample_cycle: None,
             ray_numbers: None,
             reflection_dither: false,
+            probe_everywhere: false,
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
@@ -12709,6 +12715,23 @@ impl<'a> Lower<'a> {
             let flag = m.bin(c, Bin::And, frame, bit);
             let title = m.cmp(c, pred::NE, flag, zero);
             m.select(c, title, r, opened)
+        } else {
+            r
+        };
+        // `CS_FinalGather` stores 0 as the probe term where `stencil & 4` is 0 (a traced pixel);
+        // with [`super::probe_everywhere`] that compare is false, so it samples the probe there too.
+        // The site is found by its pattern: the game may lower a rewritten program.
+        let r = if self.probe_everywhere && inst.name() == "v_cmpx_eq_u32"
+            && let Fields::Valu(v) = &inst.fields
+            && let [Operand::Const(zero), Operand::Vector { reg, .. }, ..] = v.src[..]
+            && crate::resource::inline(zero) == Some(0)
+            && let Some(value) = inst.read(Reg::V(reg))
+            && self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                i.name() == "v_and_b32" && i.write(Reg::V(reg)) == Some(value)
+                    && matches!(&i.fields, Fields::Valu(a) if matches!(a.src.first(), Some(&Operand::Const(k)) if crate::resource::inline(k) == Some(4)))
+            })
+        {
+            self.s.m.bool(false)
         } else {
             r
         };

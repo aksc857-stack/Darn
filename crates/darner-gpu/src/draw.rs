@@ -19,6 +19,8 @@ static DEFRAG_GROUPS: AtomicU64 = AtomicU64::new(0);
 static DEFRAG_INDIRECT: AtomicU64 = AtomicU64::new(0);
 
 static CURRENT_REFLECTION_RESOLVE: AtomicBool = AtomicBool::new(false);
+/// The host words of [`darner_shader::emit::LIMIT_BLEND_WORDS`] ([`State::note_limit_blend`]).
+static LIMIT_BLEND: [std::sync::atomic::AtomicU32; 6] = [const { std::sync::atomic::AtomicU32::new(0) }; 6];
 pub(crate) static DIRECT_REFLECTION_OWNERS: AtomicBool = AtomicBool::new(false);
 
 /// Selects the opaque color and hit-distance paths for the patched title.
@@ -2723,6 +2725,9 @@ impl State {
             return crate::streamline::rr::reflection_sample_frame();
         }
         if kind == darner_shader::emit::USER_REFLECTION_RESOLVE {
+            if let Some(k) = darner_shader::emit::LIMIT_BLEND_WORDS.iter().position(|&word| word == dword) {
+                return LIMIT_BLEND[k].load(Ordering::Relaxed);
+            }
             if dword == darner_shader::emit::WATER_RESOLVE_EXTENT {
                 return self.water_resolve_extent().unwrap_or_default();
             }
@@ -5767,6 +5772,7 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        self.note_limit_blend(p);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if ![x, y, z].contains(&0) && crate::streamline::rr::asked()
@@ -5803,6 +5809,36 @@ impl State {
             self.host_roots[1] = 0;
         }
         self.finish_depth_writes(list);
+    }
+
+    /// For [`darner_shader::emit::limit_blend`]: at `CS_GenerateMaterialMasks` its roughness term's
+    /// constants (bytes 0x100..0x10c of the CBV at scene table dword 1376) and the heap offset of
+    /// its stencil view (scene table dword 432); at `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`
+    /// the heap offset of its current probe term (slot-1 table dword 88).
+    fn note_limit_blend(&self, p: &HostPipeline) {
+        if !darner_shader::emit::limit_blend() {
+            return;
+        }
+        let roots = self.roots_ref(true);
+        match (p.stages.first().map(|stage| stage.shader.hash.as_str()), roots.as_slice()) {
+            (Some("f0c91b4d2578f5bf"), [Root::Table(scene), ..]) => {
+                let mut words = [0; 16];
+                if matches!(crate::descriptor::view(scene + 1376 * 4), Some(View::Constant(address, size))
+                        if size >= 0x110 && crate::host::read_into((address + 0x100) as *const u8, &mut words))
+                {
+                    for (word, bytes) in LIMIT_BLEND.iter().zip(words.chunks_exact(4)) {
+                        word.store(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), Ordering::Relaxed);
+                    }
+                }
+                let stencil = self.heap_of(*scene).map_or(0, |heap| (scene - heap.start + 432 * 4) as u32);
+                LIMIT_BLEND[4].store(stencil, Ordering::Relaxed);
+            }
+            (Some("34fb51b8a0312e82"), [_, Root::Table(table), ..]) => {
+                let probe = self.heap_of(*table).map_or(0, |heap| (table - heap.start + 88 * 4) as u32);
+                LIMIT_BLEND[5].store(probe, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     /// At the alpha resolve: the glass layer (scene table dword 936) and the glass ray's distance
@@ -8325,6 +8361,9 @@ impl State {
         let reflection_hit = kind == DISPATCH && max == 1 && count.is_none()
             && crate::streamline::rr::hit::requested()
             && p.stages.first().is_some_and(|stage| stage.shader.hash == "63381c3250b287fa");
+        if kind == DISPATCH {
+            self.note_limit_blend(p);
+        }
         let reflection_camera = kind == DISPATCH && max == 1 && count.is_none()
             && crate::streamline::rr::asked()
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "7168dd781ca7efb9" | "fd8393c7f4e0e3da"));

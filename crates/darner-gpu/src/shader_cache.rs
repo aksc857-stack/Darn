@@ -549,6 +549,17 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         let mut variant = blake3::Hasher::new();
         variant.update(&key);
         variant.update(b"DARNER_DIAG_RR_RAW_REFLECTION");
+        if emit::limit_blend() {
+            variant.update(b"DARNER_RR_LIMIT_BLEND roughness of dword 96, stencil of the masks pass, probe term of the final gather");
+        }
+        *variant.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if emit::probe_everywhere_for(container) {
+        let mut variant = blake3::Hasher::new();
+        variant.update(&key);
+        variant.update(b"DARNER_RR_LIMIT_BLEND probe term at every pixel");
         *variant.finalize().as_bytes()
     } else {
         key
@@ -1300,6 +1311,9 @@ mod tests {
             "DARNER_DIAG_RR_MIRROR_RAYS",
             // The material masks, keyed through `reflection_dither_for`.
             "DARNER_RR_ROUGH_RAYS",
+            // The opaque resolve and the final gather, keyed through `raw_reflection_for` and
+            // `probe_everywhere_for`.
+            "DARNER_RR_LIMIT_BLEND",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

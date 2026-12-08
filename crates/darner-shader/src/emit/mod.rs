@@ -345,6 +345,42 @@ pub fn rough_rays() -> bool {
     *ON.get_or_init(|| own_rays() && std::env::var_os("DARNER_RR_ROUGH_RAYS").is_some_and(|v| v == "1"))
 }
 
+/// The opaque resolve stores `(1 - t) · raw + t · P` at a pixel with its own ray: `t` is the term of
+/// `CS_GenerateMaterialMasks` at that pixel, `P` the current screen-probe term of `CS_FinalGather`.
+/// The title keeps `P` at a share `t` of the pixels (stencil bit 2) and traces the others, so the
+/// blend is the mean of the title's dither. It darkens the reflection of a rough surface toward
+/// the probe value (bench floor, roughness 0.35 to 0.40: 0.47 stored against 2.8 raw), so it is
+/// on only with `DARNER_RR_LIMIT_BLEND=1`.
+pub fn limit_blend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| own_rays() && !rough_rays() && std::env::var_os("DARNER_RR_LIMIT_BLEND").is_some_and(|v| v == "1"))
+}
+
+/// `USER_REFLECTION_RESOLVE` dwords of [`limit_blend`]: 1 to 4 the masks' frame constants
+/// 0x100..0x10c as float bits, 5 the heap offset of the masks pass' scene table dword 432 (its
+/// stencil), 6 the heap offset of the current screen-probe term (slot-1 table dword 88 of
+/// `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`). 0 before the passes ran: `t` is 0.
+pub const LIMIT_BLEND_WORDS: [u32; 6] = [1, 2, 3, 4, 5, 6];
+
+/// `indirect_diffuse_lighting:CS_FinalGather_0_1_1_0` (2dc364df5d3278b8) and `_1_1_1_0`
+/// (940c2635dc1312f4). They sample the specular screen probe for slot-1 table dword 96 only where
+/// stencil bit 2 is set (green of slot-1 dword 64, `and 4`, then `v_cmpx_eq_u32 exec, 0` before the
+/// store of 0: 0x1ff4 and 0x2cd4) and store 0 at every traced pixel (SARC0010 floor: 0 at all 86,314
+/// traced pixels, 0.093 mean at the others).
+const FINAL_GATHER: [[u8; 16]; 2] = [
+    [0xff, 0x32, 0x59, 0x58, 0xa4, 0x13, 0x5c, 0x86, 0x45, 0xde, 0xdc, 0x53, 0x4e, 0x1c, 0x2f, 0x3c],
+    [0xf7, 0x5c, 0x3d, 0x45, 0x4a, 0x44, 0xe1, 0xf9, 0x4d, 0xeb, 0xb9, 0xa7, 0x0c, 0xa6, 0x25, 0x27],
+];
+
+/// With [`limit_blend`] the final gather samples the probe at every pixel.
+pub(crate) fn probe_everywhere(digest: [u8; 16]) -> bool {
+    FINAL_GATHER.contains(&digest) && limit_blend()
+}
+
+pub fn probe_everywhere_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC") && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).is_some_and(probe_everywhere)
+}
+
 pub fn ray_numbers_for(container: &[u8]) -> Option<RayNumbers> {
     if !container.starts_with(b"DXBC") {
         return None;
