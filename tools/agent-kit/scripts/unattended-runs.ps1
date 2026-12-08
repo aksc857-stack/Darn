@@ -32,11 +32,12 @@
 # header (build label, every -Set switch, no other run's switch, the config's require/forbid lists); waits for the world
 # line; collects the Windows crash report; appends a row to <Root>\results.csv. The first problem stops the series.
 #
-# Files outside the run folder: %LOCALAPPDATA%\darner\rig-launcher.json (play-rig writes its "darner" entry) and
-# rig-runs.csv (play-rig appends a line a run) are copied to <Root>\<file>.before-<Name> first; an existing backup is
-# never overwritten. At the end, also after a stop or Ctrl+C, rig-launcher.json is restored; the lines the runs added
-# to rig-runs.csv are saved to <Root>\rig-runs.added-<Name>.csv and stay in rig-runs.csv unless -RestoreRunsCsv.
-# darner-settings.txt is not touched (switches go through -Set). Logs in %LOCALAPPDATA%\darner\logs are kept.
+# Files outside the run folder, in darner's folder (DARNER_HOME if set, else %LOCALAPPDATA%\darner, as play-rig picks
+# it): rig-launcher.json (play-rig writes its "darner" entry) and rig-runs.csv (play-rig appends a line a run) are
+# copied to <Root>\<file>.before-<Name> first; an existing backup is never overwritten. At the end, also after a stop
+# or Ctrl+C, rig-launcher.json is restored; the lines the runs added to rig-runs.csv are saved to
+# <Root>\rig-runs.added-<Name>.csv and stay in rig-runs.csv unless -RestoreRunsCsv. darner-settings.txt is not touched
+# (switches go through -Set). The play logs in that folder's logs are kept.
 #
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only. Variable names never differ only in case.
 [CmdletBinding()]
@@ -76,7 +77,8 @@ $headerForbid = @($cfg.HeaderForbid | Where-Object { $_ })
 $parseScript = if ($cfg.ParseScript) { if ([IO.Path]::IsPathRooted($cfg.ParseScript)) { $cfg.ParseScript } else { Join-Path $root $cfg.ParseScript } } else { $null }
 if ($To -le 0) { $To = $order.Count }
 
-$darnerHome = Join-Path $env:LOCALAPPDATA 'darner'
+function Get-DarnerHome { if ($env:DARNER_HOME) { $env:DARNER_HOME } else { Join-Path $env:LOCALAPPDATA 'darner' } }   # as play-rig.ps1 picks it
+$darnerHome = Get-DarnerHome
 $launcherJson = Join-Path $darnerHome 'rig-launcher.json'
 $runsCsv = Join-Path $darnerHome 'rig-runs.csv'
 $logsDir = Join-Path $darnerHome 'logs'
@@ -153,6 +155,14 @@ if ($SelfTest) {
         $okRestore = Restore-FromBackup "$tmp\backup.json" "$tmp\live.json"
         Assert-That 'a restore puts the backup back and checks its hash' ($okRestore -and [IO.File]::ReadAllText("$tmp\live.json") -ceq '{"darner":"C:\\play\\darner.exe"}')
     } finally { Remove-Item -Recurse -Force $tmp }
+    $savedHome = $env:DARNER_HOME
+    try {
+        $env:DARNER_HOME = 'D:\elsewhere\darner'
+        $setHome = Get-DarnerHome
+        Remove-Item Env:\DARNER_HOME
+        $unsetHome = Get-DarnerHome
+    } finally { if ($null -eq $savedHome) { Remove-Item Env:\DARNER_HOME -ErrorAction SilentlyContinue } else { $env:DARNER_HOME = $savedHome } }
+    Assert-That 'darner''s folder: DARNER_HOME when set, else %LOCALAPPDATA%\darner' ($setHome -ceq 'D:\elsewhere\darner' -and $unsetHome -ceq (Join-Path $env:LOCALAPPDATA 'darner'))
     if ($script:fails) { "$($script:fails) failed"; exit 1 } else { 'all passed'; exit 0 }
 }
 

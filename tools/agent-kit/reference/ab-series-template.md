@@ -32,7 +32,7 @@ Runs start only after the gates or tests have finished (no cargo job during a ga
      empty folder in the notes folder, warmed as in step 6.
    - **Two builds (main against a branch, or against a PR):** `LayerDir` = `{{MAIN_WORKTREE}}` with `CacheDir` =
      `{{NOTES}}\cache-main`, and `AltLayerDir` = `{{BRANCH_WORKTREE}}` with `AltCacheDir` = `{{NOTES}}\cache-new`. Both
-     folders are new and empty. **Never the play-warmed cache (`%LOCALAPPDATA%\darner\cache`) on one side.** Record the
+     folders are new and empty. **Never the play-warmed cache (`DARNER_CACHE_DIR`, else `cache` in `DARNER_HOME` or `%LOCALAPPDATA%\darner`) on one side.** Record the
      play-warmed cache's file count and size before and after; it must not change.
    - The default path: {{DEFAULT_PATH_NOTE}} (for example `DARNER_THIN=0` on both arms when the change is bypassed with
      thin lists on, and the PR says so).
