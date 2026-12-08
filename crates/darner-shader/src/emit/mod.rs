@@ -309,6 +309,13 @@ pub fn own_rays() -> bool {
     *ON.get_or_init(|| rr_route("DARNER_RR_OWN_RAYS", "0"))
 }
 
+/// The material-mask gate denies no reflective pixel, also where the title's term reaches 1
+/// (`DARNER_RR_ROUGH_RAYS=0`: those pixels keep stencil bit 2).
+pub fn rough_rays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| own_rays() && rr_route("DARNER_RR_ROUGH_RAYS", "0"))
+}
+
 pub fn ray_numbers_for(container: &[u8]) -> Option<RayNumbers> {
     if !container.starts_with(b"DXBC") {
         return None;

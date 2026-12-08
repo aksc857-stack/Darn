@@ -538,6 +538,9 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         let mut variant = blake3::Hasher::new();
         variant.update(&key);
         variant.update(b"DARNER_RR_OWN_RAYS reflection dither, frame word");
+        if emit::rough_rays() {
+            variant.update(b"DARNER_RR_ROUGH_RAYS");
+        }
         *variant.finalize().as_bytes()
     } else {
         key
@@ -1295,6 +1298,8 @@ mod tests {
             // `hw_samples_for`, `raw_reflection_for` and `reflection_dither_for`.
             "DARNER_RR_OWN_RAYS",
             "DARNER_DIAG_RR_MIRROR_RAYS",
+            // The material masks, keyed through `reflection_dither_for`.
+            "DARNER_RR_ROUGH_RAYS",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

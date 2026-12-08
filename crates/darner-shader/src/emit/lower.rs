@@ -12657,9 +12657,9 @@ impl<'a> Lower<'a> {
             r
         };
         // `CS_GenerateMaterialMasks` sets stencil bit 2 (no ray) where its roughness and view
-        // term is above an interleaved gradient noise of pixel and frame. Only a term of 1,
-        // where the title traces no pixel, keeps the bit, unless the host frame word asks
-        // for the title's dither.
+        // term is above an interleaved gradient noise of pixel and frame. With
+        // [`super::rough_rays`] no pixel keeps the bit; else only a term of 1, where the title
+        // traces no pixel. The host frame word can ask for the title's dither.
         let r = if self.reflection_dither && super::REFLECTION_DITHER_TESTS.contains(&inst.machine.offset)
             && inst.name() == "v_cmp_gt_f32"
         {
@@ -12667,8 +12667,12 @@ impl<'a> Lower<'a> {
             let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
             let c = self.cur;
             let m = &mut self.s.m;
-            let one = m.f32(1.0f32.to_bits());
-            let opened = m.cmp(c, pred::OGE, term, one);
+            let opened = if super::rough_rays() {
+                m.bool(false)
+            } else {
+                let one = m.f32(1.0f32.to_bits());
+                m.cmp(c, pred::OGE, term, one)
+            };
             let (bit, zero) = (m.i32(super::REFLECTION_FRAME_DITHER), m.i32(0));
             let flag = m.bin(c, Bin::And, frame, bit);
             let title = m.cmp(c, pred::NE, flag, zero);
