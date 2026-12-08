@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod switch_audit;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,12 +27,23 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Report on the DARNER_ switches: names in code vs docs vs the play profile
+    /// and the F1 menu, with read-site counts. Report only; never fails on findings.
+    SwitchAudit {
+        /// Print JSON instead of markdown.
+        #[arg(long)]
+        json: bool,
+        /// Add one table row per name to the markdown report.
+        #[arg(long)]
+        table: bool,
+    },
 }
 
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::SwitchAudit { json, table } => switch_audit::run(&root, json, table),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
