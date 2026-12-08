@@ -125,100 +125,25 @@ type Files = HashMap<(String, &'static str), File>;
 /// folder cannot be read.
 static FILES: OnceLock<Files> = OnceLock::new();
 
-/// The replacements built into the executable: `BUILT_IN` (name, bytes) and
-/// `BUILT_IN_SET`, both written by `build.rs` (`replacements`).
-mod built {
-    include!(concat!(env!("OUT_DIR"), "/replacements.rs"));
-}
-
-/// Where the replacements come from, by `DARNER_SHADER_REPLACE`'s value.
-#[derive(Debug, PartialEq)]
-enum Source {
-    /// Unset, empty or `0`.
-    Off,
-    /// `1`: the files built into the executable.
-    BuiltIn,
-    /// Any other value names a folder.
-    Folder(PathBuf),
-}
-
-fn source(value: Option<&OsStr>) -> Source {
-    match value {
-        None => Source::Off,
-        Some(v) if v.is_empty() || v == "0" => Source::Off,
-        Some(v) if v == "1" => Source::BuiltIn,
-        Some(v) => Source::Folder(PathBuf::from(v)),
-    }
-}
-
-/// Writes `files` (name, bytes) into `dir`, each file whose bytes there
-/// differ (or that is missing) through a `.part` file and a rename, so a
-/// reader never sees half a file. Returns how many were written.
-fn unpack(dir: &Path, files: &[(&str, &[u8])]) -> Result<usize, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut written = 0;
-    for (name, bytes) in files {
-        let to = dir.join(name);
-        if std::fs::read(&to).is_ok_and(|there| there == *bytes) {
-            continue;
-        }
-        let part = dir.join(format!("{name}.part"));
-        std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
-        std::fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-        written += 1;
-    }
-    Ok(written)
-}
-
-/// The folder the built-in files are unpacked into: `shader-replace\<set>`
-/// in the cache folder the pipelines use, else in `%LOCALAPPDATA%\darner`.
-fn built_in_folder() -> Option<PathBuf> {
-    let base = super::cache_root().or_else(|| {
-        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("darner"))
-    })?;
-    Some(base.join("shader-replace").join(built::BUILT_IN_SET))
-}
-
-/// The built-in files unpacked; the folder to read, or why there is none.
-fn unpacked() -> Result<PathBuf, String> {
-    if built::BUILT_IN.is_empty() {
-        return Err("this build has no built-in replacements (shaders/replace/ had none, or dxc was not found when it was built)".to_owned());
-    }
-    let dir = built_in_folder().ok_or("no cache folder and no LOCALAPPDATA to unpack them into")?;
-    let written = unpack(&dir, built::BUILT_IN)?;
-    tracing::info!(
-        folder = %dir.display(),
-        files = built::BUILT_IN.len(),
-        written,
-        "shader replacements: the built-in files unpacked"
-    );
-    Ok(dir)
+/// The folder `DARNER_SHADER_REPLACE`'s value names; `None` when it is
+/// unset, empty or `0` (off).
+fn folder(value: Option<&OsStr>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty() && v.to_str() != Some("0")).map(PathBuf::from)
 }
 
 /// The usable files, read once.
 fn files() -> &'static Files {
     FILES.get_or_init(|| {
         let value = std::env::var_os("DARNER_SHADER_REPLACE");
-        let dir = match source(value.as_deref()) {
-            Source::Off => {
-                if value.is_some_and(|v| v == "0") {
-                    tracing::info!(
-                        "shader replacements: off (DARNER_SHADER_REPLACE=0), every shader is the translation's"
-                    );
-                }
-                return Files::new();
+        let Some(dir) = folder(value.as_deref()) else {
+            if value.is_some_and(|v| v == "0") {
+                tracing::info!(
+                    "shader replacements: off (DARNER_SHADER_REPLACE=0), every shader is the translation's"
+                );
             }
-            Source::Folder(dir) => dir,
-            Source::BuiltIn => match unpacked() {
-                Ok(dir) => dir,
-                Err(why) => {
-                    // Not a reason to stop the game, as a folder that cannot be read below.
-                    tracing::warn!("shader replacements: off (DARNER_SHADER_REPLACE=1): {why}");
-                    return Files::new();
-                }
-            },
+            return Files::new();
         };
-        read(&dir).unwrap_or_else(|why| {
+        read_chosen(&dir).unwrap_or_else(|why| {
             // Not a reason to stop the game: every shader is the translation's, as without the switch.
             tracing::warn!(folder = %dir.display(), "shader replacements: off: {why}");
             Files::new()
@@ -841,6 +766,119 @@ fn apply_from(
     true
 }
 
+/// The replacements built into the executable: `BUILT_IN` (name, bytes) and
+/// `BUILT_IN_SET`, both written by `build.rs` (`replacements`).
+mod built {
+    include!(concat!(env!("OUT_DIR"), "/replacements.rs"));
+}
+
+/// Writes `files` (name, bytes) into `dir`, each file whose bytes there
+/// differ (or that is missing) through a `.part` file and a rename, so a
+/// reader never sees half a file. Returns how many were written.
+fn unpack(dir: &Path, files: &[(&str, &[u8])]) -> Result<usize, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut written = 0;
+    for (name, bytes) in files {
+        let to = dir.join(name);
+        if std::fs::read(&to).is_ok_and(|there| there == *bytes) {
+            continue;
+        }
+        let part = dir.join(format!("{name}.part"));
+        std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
+        std::fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// The folder the built-in files are unpacked into: `shader-replace\<set>`
+/// in the cache folder the pipelines use, else in `%LOCALAPPDATA%\darner`.
+fn built_in_folder() -> Option<PathBuf> {
+    let base = super::cache_root().or_else(|| {
+        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("darner"))
+    })?;
+    Some(base.join("shader-replace").join(built::BUILT_IN_SET))
+}
+
+/// The built-in files unpacked; the folder to read, or why there is none.
+fn unpacked() -> Result<PathBuf, String> {
+    if built::BUILT_IN.is_empty() {
+        return Err("this build has no built-in replacements (shaders/replace/ had none, or dxc was not found when it was built)".to_owned());
+    }
+    let dir = built_in_folder().ok_or("no cache folder and no LOCALAPPDATA to unpack them into")?;
+    let written = unpack(&dir, built::BUILT_IN)?;
+    tracing::info!(
+        folder = %dir.display(),
+        files = built::BUILT_IN.len(),
+        written,
+        "shader replacements: the built-in files unpacked"
+    );
+    Ok(dir)
+}
+
+/// The folder `DARNER_SHADER_REPLACE` names, read: the value `1` names the
+/// files built into the executable, unpacked first ([`unpacked`]).
+fn read_chosen(dir: &Path) -> Result<Files, String> {
+    if dir == Path::new("1") {
+        return read(&unpacked()?);
+    }
+    read(dir)
+}
+
+#[cfg(test)]
+mod built_in_tests {
+    use super::*;
+
+    #[test]
+    fn the_value_one_reads_the_built_in_files_and_a_folder_reads_the_folder() {
+        assert_eq!(folder(Some(OsStr::new("1"))), Some(PathBuf::from("1")));
+        // `1` is the built-in files: an error only when this build has none
+        let one = read_chosen(Path::new("1"));
+        assert_eq!(one.is_err(), built::BUILT_IN.is_empty(), "{:?}", one.as_ref().err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_chosen(dir.path()).is_ok_and(|f| f.is_empty()));
+        assert!(read_chosen(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn unpack_writes_missing_and_changed_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("set");
+        let files: [(&str, &[u8]); 2] = [("a.compute.dxil", b"first"), ("a.compute.views", b"views")];
+        assert_eq!(unpack(&to, &files).unwrap(), 2);
+        assert_eq!(std::fs::read(to.join("a.compute.dxil")).unwrap(), b"first");
+        // The same bytes: nothing written.
+        assert_eq!(unpack(&to, &files).unwrap(), 0);
+        // Same size, other bytes (#773): written again.
+        std::fs::write(to.join("a.compute.dxil"), b"fir5t").unwrap();
+        assert_eq!(unpack(&to, &files).unwrap(), 1);
+        assert_eq!(std::fs::read(to.join("a.compute.dxil")).unwrap(), b"first");
+        // No `.part` file is left behind.
+        let left: Vec<_> = std::fs::read_dir(&to).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    /// Whatever `shaders/replace/` held when this was built: unpacked, the
+    /// folder reader takes every container (none when the folder has none).
+    #[test]
+    fn the_built_in_files_unpack_into_a_folder_the_loader_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unpack(dir.path(), built::BUILT_IN).unwrap(), built::BUILT_IN.len());
+        let files = read(dir.path()).unwrap();
+        let containers = built::BUILT_IN.iter().filter(|(name, _)| name.ends_with(".dxil")).count();
+        assert_eq!(files.len(), containers);
+    }
+
+    #[test]
+    fn the_built_in_set_is_named_by_sixteen_hex_digits() {
+        assert_eq!(built::BUILT_IN_SET.len(), 16);
+        assert!(built::BUILT_IN_SET.bytes().all(|b| b.is_ascii_hexdigit()));
+        for (name, _) in built::BUILT_IN {
+            assert!(key(name, ".dxil").is_some() || name.ends_with(".views") || name.ends_with(".interface"), "{name}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,50 +980,11 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_names_a_folder_the_built_in_files_or_is_off() {
-        assert_eq!(source(None), Source::Off);
-        assert_eq!(source(Some(OsStr::new(""))), Source::Off);
-        assert_eq!(source(Some(OsStr::new("0"))), Source::Off);
-        assert_eq!(source(Some(OsStr::new("1"))), Source::BuiltIn);
-        assert_eq!(source(Some(OsStr::new(r"C:\replace"))), Source::Folder(PathBuf::from(r"C:\replace")));
-    }
-
-    #[test]
-    fn unpack_writes_missing_and_changed_files_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let to = dir.path().join("set");
-        let files: [(&str, &[u8]); 2] = [("a.compute.dxil", b"first"), ("a.compute.views", b"views")];
-        assert_eq!(unpack(&to, &files).unwrap(), 2);
-        assert_eq!(std::fs::read(to.join("a.compute.dxil")).unwrap(), b"first");
-        // The same bytes: nothing written.
-        assert_eq!(unpack(&to, &files).unwrap(), 0);
-        // Same size, other bytes (#773): written again.
-        std::fs::write(to.join("a.compute.dxil"), b"fir5t").unwrap();
-        assert_eq!(unpack(&to, &files).unwrap(), 1);
-        assert_eq!(std::fs::read(to.join("a.compute.dxil")).unwrap(), b"first");
-        // No `.part` file is left behind.
-        let left: Vec<_> = std::fs::read_dir(&to).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left.len(), 2, "{left:?}");
-    }
-
-    /// Whatever `shaders/replace/` held when this was built: unpacked, the
-    /// folder reader takes every container (none when the folder has none).
-    #[test]
-    fn the_built_in_files_unpack_into_a_folder_the_loader_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unpack(dir.path(), built::BUILT_IN).unwrap(), built::BUILT_IN.len());
-        let files = read(dir.path()).unwrap();
-        let containers = built::BUILT_IN.iter().filter(|(name, _)| name.ends_with(".dxil")).count();
-        assert_eq!(files.len(), containers);
-    }
-
-    #[test]
-    fn the_built_in_set_is_named_by_sixteen_hex_digits() {
-        assert_eq!(built::BUILT_IN_SET.len(), 16);
-        assert!(built::BUILT_IN_SET.bytes().all(|b| b.is_ascii_hexdigit()));
-        for (name, _) in built::BUILT_IN {
-            assert!(key(name, ".dxil").is_some() || name.ends_with(".views") || name.ends_with(".interface"), "{name}");
-        }
+    fn the_switch_names_a_folder_or_is_off() {
+        assert_eq!(folder(None), None);
+        assert_eq!(folder(Some(OsStr::new(""))), None);
+        assert_eq!(folder(Some(OsStr::new("0"))), None);
+        assert_eq!(folder(Some(OsStr::new(r"C:\replace"))), Some(PathBuf::from(r"C:\replace")));
     }
 
     #[test]
