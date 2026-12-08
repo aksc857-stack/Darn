@@ -35,10 +35,12 @@ const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, f
 /// sample. A texel with bit 29 keeps the resolve's fill (`CS_TemporalResolveWater` 0x02b8..0x02f4).
 const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, extent: crate::emit::WATER_RESOLVE_EXTENT };
 /// The alpha resolve (glass) has the water resolve's table layout. At the panes of the porch
-/// window (deck save) 0.24 of the ray words are plain and 0.72 have bit 29; both hold a sample
-/// of their own at dword 72. With the store at the plain words only, the reflected tree stays a
-/// mosaic (output error at rest 0.0041, p90 0.118, at the pane with the near leaves); at every
-/// texel with a ray it is 0.0017 (0.028), against 0.0090 (0.054) with stock SR.
+/// window (deck save) 0.25 of the ray words are plain and 0.75 have bit 29: one ray for four
+/// pixels, at a pixel that changes each frame. A texel with bit 29 holds a copy of a traced
+/// neighbour's sample at dword 72 (0.22 of the pane's values are distinct), which the store takes
+/// too: the title's resolve fills such a pixel from another random neighbour each frame. Output
+/// error at rest at the pane with the near leaves: 0.0017 (p90 0.028) with the store at every
+/// texel with a ray word, 0.0041 (0.118) at the plain words only, 0.0090 (0.054) with stock SR.
 const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, extent: crate::emit::WATER_RESOLVE_EXTENT };
 
 pub const REFLECTION_STRIPE_BIT: u32 = 1 << 31;
