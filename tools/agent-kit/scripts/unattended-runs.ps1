@@ -12,7 +12,8 @@
 #
 #   .\unattended-runs.ps1 -Config ... -NoWarmup                             skip the config's warm-up runs
 #   .\unattended-runs.ps1 -Config ... -Restore                              after a series that was killed: put
-#                                                                           rig-launcher.json back from the backup
+#                                                                           rig-launcher.json back from the backup,
+#                                                                           into the folder the series used
 #   .\unattended-runs.ps1 -SelfTest                                         the helpers and the plan, no game, no launcher file
 #
 # Always start a series in the background: it runs longer than a tool call may. If the process is killed, its restore
@@ -34,10 +35,12 @@
 #
 # Files outside the run folder, in darner's folder (DARNER_HOME if set, else %LOCALAPPDATA%\darner, as play-rig picks
 # it): rig-launcher.json (play-rig writes its "darner" entry) and rig-runs.csv (play-rig appends a line a run) are
-# copied to <Root>\<file>.before-<Name> first; an existing backup is never overwritten. At the end, also after a stop
-# or Ctrl+C, rig-launcher.json is restored; the lines the runs added to rig-runs.csv are saved to
-# <Root>\rig-runs.added-<Name>.csv and stay in rig-runs.csv unless -RestoreRunsCsv. darner-settings.txt is not touched
-# (switches go through -Set). The play logs in that folder's logs are kept.
+# copied to <Root>\<file>.before-<Name> first; an existing backup is never overwritten. That folder's path goes to
+# <Root>\darner-home.before-<Name>, and -Restore writes back into the folder it names, not the current shell's. At the
+# end, also after a stop or Ctrl+C, rig-launcher.json is restored and the backups and the note are renamed to
+# <file>.restored-<Name>-<stamp> and darner-home.restored-<Name>-<stamp>; the lines the runs added to rig-runs.csv are
+# saved to <Root>\rig-runs.added-<Name>.csv and stay in rig-runs.csv unless -RestoreRunsCsv. darner-settings.txt is
+# not touched (switches go through -Set). The play logs in that folder's logs are kept.
 #
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only. Variable names never differ only in case.
 [CmdletBinding()]
@@ -61,6 +64,7 @@ $cfg = if ($SelfTest) {
 
 $seriesName = if ($cfg.Name) { [string]$cfg.Name } else { [IO.Path]::GetFileNameWithoutExtension($Config) }
 $root = [string]$cfg.Root
+if ($root) { $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($root) }   # a full path: [IO.File] and the cmdlets agree
 $repo = if ($cfg.Repo) { [string]$cfg.Repo } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')) }   # the checkout this kit is in
 $order = @($cfg.Order)
 $builds = $cfg.Builds
@@ -78,6 +82,7 @@ $parseScript = if ($cfg.ParseScript) { if ([IO.Path]::IsPathRooted($cfg.ParseScr
 if ($To -le 0) { $To = $order.Count }
 
 function Get-DarnerHome { if ($env:DARNER_HOME) { $env:DARNER_HOME } else { Join-Path $env:LOCALAPPDATA 'darner' } }   # as play-rig.ps1 picks it
+function Get-RestoreHome($note, $current) { if (Test-Path -LiteralPath $note) { [IO.File]::ReadAllText($note).Trim() } else { $current } }   # the series' folder, whatever DARNER_HOME is now
 $darnerHome = Get-DarnerHome
 $launcherJson = Join-Path $darnerHome 'rig-launcher.json'
 $runsCsv = Join-Path $darnerHome 'rig-runs.csv'
@@ -155,6 +160,9 @@ if ($SelfTest) {
         [IO.File]::WriteAllText("$tmp\live.json", '{"darner":"C:\\selftest-run\\run\\darner.exe"}')
         $okRestore = Restore-FromBackup "$tmp\backup.json" "$tmp\live.json"
         Assert-That 'a restore puts the backup back and checks its hash' ($okRestore -and [IO.File]::ReadAllText("$tmp\live.json") -ceq '{"darner":"C:\\play\\darner.exe"}')
+        $noNote = Get-RestoreHome "$tmp\darner-home.before-x" 'C:\now'
+        [IO.File]::WriteAllText("$tmp\darner-home.before-x", 'D:\series\darner')
+        Assert-That '-Restore: the folder the note names, else the current one' ((Get-RestoreHome "$tmp\darner-home.before-x" 'C:\now') -ceq 'D:\series\darner' -and $noNote -ceq 'C:\now')
     } finally { Remove-Item -Recurse -Force $tmp }
     $savedHome = $env:DARNER_HOME
     try {
@@ -170,11 +178,9 @@ if ($SelfTest) {
 if ($Restore) {
     # After a series that was killed (a tool's time limit, a closed session): its finally block never ran.
     if (-not (Test-Path -LiteralPath $jsonBackup)) { Write-Host "nothing to restore: no $jsonBackup (the last series put rig-launcher.json back itself)"; exit 0 }
-    if (Test-Path -LiteralPath $homeBackup) {   # the folder the series used, whatever DARNER_HOME is in this shell
-        $darnerHome = [IO.File]::ReadAllText($homeBackup).Trim()
-        $launcherJson = Join-Path $darnerHome 'rig-launcher.json'
-        $runsCsv = Join-Path $darnerHome 'rig-runs.csv'
-    }
+    $darnerHome = Get-RestoreHome $homeBackup $darnerHome
+    $launcherJson = Join-Path $darnerHome 'rig-launcher.json'
+    $runsCsv = Join-Path $darnerHome 'rig-runs.csv'
     $busy = @(Get-Process darner -ErrorAction SilentlyContinue)
     if ($busy.Count) { Write-Host "STOP: darner is running (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')): close it first"; exit 1 }
     if (-not (Restore-FromBackup $jsonBackup $launcherJson)) { Write-Host "RESTORE FAILED: $launcherJson does not match $jsonBackup; the backup is left in place"; exit 1 }
