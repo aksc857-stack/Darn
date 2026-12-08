@@ -145,24 +145,27 @@ that.
   it found no audio output). Darner does not yet: it only warns at the start.
   That could be ported.
 
-## `+0x247af2d`: at the start, after a changed picture size (from larp's guide)
+## `+0x247af2d`: at the start, with a picture size the game does not take
 
 - **What you see:** an `0x80000003` at `System Init`, frame 0, at every start
-  after the picture size was set to something other than the console preset's
-  own output (3840x2160 for Series X, 1920x1080 for Series S), for example
-  2560x1440 on Series X, or an ultrawide size. This is from larp's guide; no
-  Darner report has this address. Darner's own sizes (2560x1440 by default on
-  Series X) have not been checked against this stop.
+  after the picture size was changed. larp's guide lists it for any size other
+  than the console preset's own output (3840x2160 for Series X, 1920x1080 for
+  Series S), with 2560x1440 and 1920x1080 on Series X and ultrawide sizes as
+  examples.
 - **What it is:** in larp's guide, the game's check of its pool of interface
   render targets fails when the output size is not the preset's.
-- **What to do:** if you see this address after changing the picture size,
-  put the preset's size back: in F1, set RESOLUTION to 3840X2160 on Series X
-  (`DARNER_MENU_RES=4k`, which sets neither `DARNER_NATIVE_1440P` nor
-  `DARNER_NATIVE_SIZE`). If you set `DARNER_NATIVE_1440P` or
-  `DARNER_NATIVE_SIZE` yourself, remove both. The default, 2560X1440, is `DARNER_NATIVE_1440P=1`, and
-  `DARNER_NATIVE_SIZE` sets other sizes; both are sizes larp names as a
-  trigger. Start once, and open an issue with both logs and the setting you
-  changed.
+- **In Darner:** Darner patches the game for its own sizes, so its default on
+  Series X, 2560x1440 (`DARNER_NATIVE_1440P`, on in `darner.exe`), starts. The
+  stop was seen once in Darner, with `DARNER_NATIVE_SIZE=1920x1080` on
+  Series X (2026-12-03, noted in `apps/darner/src/native_1440p.rs`). Since
+  then a `DARNER_NATIVE_SIZE` with fewer than 1440 lines, or taller than 16:9,
+  is left out: the log says `DARNER_NATIVE_SIZE=... left out` and 2560x1440 is
+  used. Other sizes have not been checked against this stop one by one.
+- **What to do:** if you see this address, take `DARNER_NATIVE_SIZE` out of
+  your settings and start once. If it still stops, put the preset's size back:
+  in F1, set RESOLUTION to 3840X2160 on Series X (`DARNER_MENU_RES=4k`, which
+  sets neither `DARNER_NATIVE_1440P` nor `DARNER_NATIVE_SIZE`). Then open an
+  issue with both logs and the size you had set.
 
 ## `+0x1dac734`: during Game Init
 
