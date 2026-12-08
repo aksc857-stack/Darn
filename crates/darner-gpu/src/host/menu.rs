@@ -4669,7 +4669,8 @@ mod binds {
 
         /// What the file sets `name` to, upper case ("" if nothing).
         pub(super) fn value(&self, name: &str) -> String {
-            self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
+            let text = self.text.strip_prefix('\u{feff}').unwrap_or(&self.text);
+            text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
         }
 
         /// `name` set to `value` (its first line replaced, others of it dropped), written.
@@ -4750,11 +4751,15 @@ mod binds {
 
     /// The value of a `name = value` line (case aside), comments cut.
     fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-        let (k, v) = line.split('#').next()?.split_once('=')?;
+        let (k, v) = line.split(['#', ';']).next()?.split_once('=')?;
         k.trim().eq_ignore_ascii_case(name).then_some(v)
     }
 
     fn with(text: &str, name: &str, value: &str) -> String {
+        let (bom, text) = match text.strip_prefix('\u{feff}') {
+            Some(rest) => ("\u{feff}", rest),
+            None => ("", text),
+        };
         let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let mut out: Vec<String> = Vec::new();
         let mut done = false;
@@ -4771,7 +4776,7 @@ mod binds {
         if !done {
             out.push(format!("{name} = {value}"));
         }
-        out.join(end) + end
+        format!("{bom}{}{end}", out.join(end))
     }
 
     /// A key as the bindings file names it (what the input module reads).
@@ -5619,6 +5624,16 @@ mod tests {
                 Row::Setting { var: S_RES, value, .. } if value == "ULTRA PERFORMANCE (1280X720)")));
             menu.change(resolution, 1);
         }
+    }
+
+    #[test]
+    fn first_binding_with_bom_is_displayed_and_replaced() {
+        let text = "\u{feff}Y = F ; car\r\nRT = Mouse1 # aim\r\nY = G\r\n";
+        let b = binds::Binds::of(text);
+        assert_eq!(b.value("Y"), "F");
+        assert_eq!(b.value("RT"), "MOUSE1");
+        assert_eq!(binds::edited(text, "Y", "E"), "\u{feff}Y = E\r\nRT = Mouse1 # aim\r\n");
+        assert_eq!(binds::edited("\u{feff}", "Y", "E"), "\u{feff}Y = E\n");
     }
 
     #[test]
