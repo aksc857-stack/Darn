@@ -123,8 +123,9 @@ that.
 - **What you see:** an `0x80000003` about 15 seconds after the start, around
   frame 82. larp's guide gives the registers `rax = 0x17fb0`, `rbx = 0x50`,
   `rsi = r8 = 0x6c0`. This address is from larp's guide for its build of the
-  game; it has not been seen in a Darner report, and Darner's own address for
-  it has not been looked up.
+  game, which has the same image id (`b99f876b74d4a77f`) as the one in the
+  example at the top of this page, so its offsets are for the same executable.
+  It has not been seen in a Darner report.
 - **What it is:** the game could not set up the default playback device (it uses
   Windows' spatial audio, `ISpatialAudioClient`, on it) and went on with no
   output. In that mode its audio mix takes the audio stream's lock and returns
@@ -139,22 +140,29 @@ that.
   sound set, and setting it once (Settings > System > Sound > your device >
   Spatial sound > Windows Sonic for Headphones, then back to Off if you like)
   made the setup succeed from then on. Which step failed there is not known.
+  larp avoids this stop in code (the game's early return now goes through its
+  own unlocking exit, so the game keeps running without sound and the log says
+  it found no audio output). Darner does not yet: it only warns at the start.
+  That could be ported.
 
-## `+0x247af2d`: at the start, after a changed picture size (from larp, not seen in Darner)
+## `+0x247af2d`: at the start, after a changed picture size (from larp's guide)
 
 - **What you see:** an `0x80000003` at `System Init`, frame 0, at every start
   after the picture size was set to something other than the console preset's
   own output (3840x2160 for Series X, 1920x1080 for Series S), for example
   2560x1440 on Series X, or an ultrawide size. This is from larp's guide; no
-  Darner report has this address, and Darner patches the game itself for its
-  1440p picture (`DARNER_NATIVE_SIZE`), so whether the same stop is reachable
-  there has not been checked.
+  Darner report has this address. Darner's own sizes (2560x1440 by default on
+  Series X) have not been checked against this stop.
 - **What it is:** in larp's guide, the game's check of its pool of interface
   render targets fails when the output size is not the preset's.
-- **What to do:** if you see this address after changing the picture size in F1,
-  put the size back (the F1 menu's PICTURE SIZE / RESOLUTION at its first
-  value, or delete `%LOCALAPPDATA%\darner\darner-settings.txt`), start once,
-  and open an issue with both logs and the setting you changed.
+- **What to do:** if you see this address after changing the picture size,
+  put the preset's size back: in F1, set RESOLUTION to 3840X2160 on Series X
+  (`DARNER_MENU_RES=4k`, which sets neither `DARNER_NATIVE_1440P` nor
+  `DARNER_NATIVE_SIZE`). If you set `DARNER_NATIVE_1440P` or
+  `DARNER_NATIVE_SIZE` yourself, remove both. The default, 2560X1440, is `DARNER_NATIVE_1440P=1`, and
+  `DARNER_NATIVE_SIZE` sets other sizes; both are sizes larp names as a
+  trigger. Start once, and open an issue with both logs and the setting you
+  changed.
 
 ## `+0x1dac734`: during Game Init
 

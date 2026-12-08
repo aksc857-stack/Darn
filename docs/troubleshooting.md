@@ -78,7 +78,7 @@ device is then lost with no page fault and empty breadcrumbs (issues #4 and
 #100). larp's troubleshooting guide names the same cause.
 
 - Open PowerShell **as administrator**, in the folder with `darner.exe`, and run
-  `darner.exe nv-profile --mb 2048`. Use `--mb 1024` on an 8 GB card.
+  `darner.exe nv-profile --mb 2048`. larp's guide says to use `--mb 1024` on an 8 GB card.
 - `darner.exe nv-profile --status` shows what the driver applies now (no
   administrator needed). `darner.exe nv-profile --remove` deletes the profile
   again. If the exe is renamed, add `--exe <name>`.
@@ -86,8 +86,9 @@ device is then lost with no page fault and empty breadcrumbs (issues #4 and
   **Hardware-accelerated GPU scheduling** on. Neither is something Darner
   has measured against this error.
 - If it still happens with the heap set, say so in the issue and attach the
-  play log: the log line `no breadcrumbs` only means the driver's device-removed
-  data was off, and the `0x887A0005` after it is the reason.
+  play log: the log line `breadcrumbs not kept in this run` only means the driver's
+  device-removed data was off, and the `0x887A0005` before it is the reason.
+  `no breadcrumbs (<error>)` means reading them failed.
 
 ### The game runs on the wrong card (laptop, or a CPU with graphics)
 
