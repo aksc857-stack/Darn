@@ -50,6 +50,24 @@ fn miss_estimated_asked() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_RAYMISS_ESTIMATED").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `DARNER_RAYMISS_CLEAR=1` (off by default): where the miss program is left out
+/// ([`State::sky_miss_left_out`]) its image is cleared to zero instead, so the rays that found
+/// nothing reflect nothing, not earlier frames' bytes (those tiles are written only by it).
+fn miss_clear_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clear_asked(std::env::var("DARNER_RAYMISS_CLEAR").ok().as_deref()))
+}
+
+fn clear_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The miss program's image: the one at its usual place if the program declares it, else the
+/// first declared unordered view of a 2D R11G11B10 texture (`others`: view, whether it is one).
+fn rays_image<T>(usual: Option<T>, mut others: impl Iterator<Item = (T, bool)>) -> Option<T> {
+    usual.or_else(|| others.find(|(_, fits)| *fits).map(|(view, _)| view))
+}
+
 /// Mirror lights recorded and held back because a texture was in another layout.
 static MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +119,48 @@ impl State {
                         && crate::ambient::on(Role::Miss)
                 },
             )
+    }
+
+    /// A left-out dispatch of the miss program `p` (`DARNER_RAYMISS_CLEAR=1`): its image is
+    /// cleared to zero. Not done where the list's record says the texture is in a layout
+    /// that does not allow it.
+    pub(super) fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
+        if !miss_clear_asked() {
+            return;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else { return };
+        let uavs = || t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table);
+        let resource_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else { return None };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(r, ..) => Some(r),
+                _ => None,
+            }
+        };
+        let is_image = |r: usize| {
+            // SAFETY: a live resource.
+            crate::resource::host_resource(r as This)
+                .is_some_and(|h| unsafe { h.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && unsafe { h.GetDesc() }.Format.0 == 26)
+        };
+        let usual = uavs().any(|u| (u.slot, u.table_offset_dwords) == MISS_LIGHT).then(|| resource_at(MISS_LIGHT)).flatten();
+        let others = uavs().filter_map(|u| resource_at((u.slot, u.table_offset_dwords))).map(|r| (r, is_image(r)));
+        let Some(resource) = rays_image(usual, others) else { return };
+        let Some(host) = crate::resource::host_resource(resource as This) else { return };
+        let ok = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+        ];
+        if !layout_holds(list, resource, &ok) {
+            once!("DARNER_RAYMISS_CLEAR: the miss program's image is in another layout here; not cleared");
+            return;
+        }
+        if crate::ambient::clear_to_zero(list, host, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT) {
+            once!("reflections' miss program's image cleared where the program is left out (DARNER_RAYMISS_CLEAR=1)");
+            self.after_foreign(list);
+        }
     }
 
     /// After a dispatch of `p` of `role` (`crate::ambient`): the stand-in's passes, if they
@@ -431,7 +491,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::miss_left_out;
+    use super::{clear_asked, miss_left_out, rays_image};
 
     #[test]
     fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {
@@ -444,5 +504,18 @@ mod tests {
         assert!(!miss_left_out(None, true, || panic!("not asked with rays")));
         assert!(miss_left_out(None, false, || false));
         assert!(!miss_left_out(None, false, || true));
+    }
+
+    #[test]
+    fn the_clear_is_asked_for_by_one_only() {
+        assert!(clear_asked(Some("1")) && clear_asked(Some(" 1 ")));
+        assert!(!clear_asked(None) && !clear_asked(Some("0")) && !clear_asked(Some("yes")));
+    }
+
+    #[test]
+    fn the_rays_image_is_the_usual_place_else_the_first_r11g11b10() {
+        assert_eq!(rays_image(Some(1), [(2, true)].into_iter()), Some(1));
+        assert_eq!(rays_image(None, [(2, false), (3, true), (4, true)].into_iter()), Some(3));
+        assert_eq!(rays_image::<u8>(None, [(2, false)].into_iter()), None);
     }
 }
