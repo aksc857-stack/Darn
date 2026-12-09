@@ -515,13 +515,16 @@ impl Pending {
         self.make_with(|driver_oom| {
             let began = Instant::now();
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            // Passed over at warm-up (its file on disk): nothing was made, so its time says nothing.
+            if !super::library::blobs::passed_over() {
+                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            }
             made
         });
         MAKING_NOW.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
+    fn make_with(&self, mut build: impl FnMut(&mut bool) -> Option<HostPipeline>) {
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() && self.retry_blocked() {
@@ -532,9 +535,25 @@ impl Pending {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
                 let began = Instant::now();
+                // With pipeline files (`DARNER_PIPELINE_BLOBS=1`), one made ahead only to be let go
+                // is not made at all when the library lacks it and its file is on disk; one a draw
+                // asked for meanwhile, or kept as drawn, is. `releases_unasked` is asked once per
+                // build (it may take a kept-as-drawn place): here when passed over, else below.
+                let warming = super::library::blobs::store().is_some() && self.may_release_unasked();
+                let mut passed = false;
+                let mut release = None;
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (mut built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
+                let (mut built, deferred) = match catch_unwind(AssertUnwindSafe(|| {
+                    let (made, was_passed) = super::library::blobs::unless_on_disk(warming, || build(&mut driver_oom));
+                    if !was_passed {
+                        return made;
+                    }
+                    let unasked = self.releases_unasked();
+                    release = Some(unasked);
+                    passed = unasked;
+                    if unasked { made } else { build(&mut driver_oom) }
+                })) {
                     Ok(pipeline) => {
                         let guarded = crate::memguard::take_deferred();
                         if driver_oom && pipeline.is_none() {
@@ -548,7 +567,12 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if let Some(made) = built.take_if(|_| self.releases_unasked()) {
+                if passed {
+                    // Its file is on disk and no draw asked for it: as if made and let go
+                    // below, the first draw that asks makes it from its file.
+                    self.was_released.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                } else if let Some(made) = built.take_if(|_| release.unwrap_or_else(|| self.releases_unasked())) {
                     // Made ahead and no draw asked for it: it is in the pipeline library
                     // now, and the first draw that asks makes it again from there
                     // ([`release_ahead`]). The queue lets it be asked for again.
@@ -700,12 +724,26 @@ impl Pending {
     /// Whether a build of this one just made is let go ([`release_ahead`]):
     /// graphics, no draw has asked for it, nobody waits for it.
     fn releases_unasked(&self) -> bool {
+        self.unasked() && !self.kept_as_drawn()
+    }
+
+    /// [`releases_unasked`](Self::releases_unasked) taking no kept-as-drawn place: whether a
+    /// build of this one made now would be let go. Asked before the build, for the pass-over
+    /// at warm-up (`super::library::blobs::unless_on_disk`).
+    fn may_release_unasked(&self) -> bool {
+        self.unasked()
+            && !(premake_drawn()
+                && super::library::listed(&self.key)
+                && DRAWN_KEPT.load(Ordering::Relaxed) < drawn_keep_max())
+    }
+
+    /// What both ask first: graphics, released ahead, no draw has asked for it, nobody waits.
+    fn unasked(&self) -> bool {
         release_ahead()
             && self.graphics.is_some()
             && !self.used.load(Ordering::Relaxed)
             && self.waiters.load(Ordering::Relaxed) == 0
             && self.left_out.is_none()
-            && !self.kept_as_drawn()
     }
 
     /// [`premake_drawn`]: a graphics pipeline a draw of an earlier run asked
@@ -2772,6 +2810,15 @@ fn drained() {
             waiting_for_translations_s = super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines all made"
         );
+        if super::library::blobs::store().is_some() {
+            use super::library::blobs::{LOADED, MADE, PASSED_OVER};
+            tracing::info!(
+                from_file = LOADED.load(Ordering::Relaxed),
+                made_without_file = MADE.load(Ordering::Relaxed),
+                passed_over = PASSED_OVER.load(Ordering::Relaxed),
+                "host pipelines all made: from their files (DARNER_PIPELINE_BLOBS)"
+            );
+        }
     }
     super::refused::summary(false);
     super::library::save(false);

@@ -58,6 +58,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+// (Pipelines kept one file each, `DARNER_PIPELINE_BLOBS=1`: `blobs.rs` beside this file.)
+#[path = "blobs.rs"]
+pub(super) mod blobs;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Sets the shared list directory and the root for adapter libraries.
@@ -1064,10 +1068,12 @@ pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
     NAME_ONLY.with(|n| n.borrow_mut().take().flatten())
 }
 
-/// Whether this thread is inside [`name_only`]: a pipeline that did not come
-/// is not refused, retried or reported.
+/// Whether this thread is inside [`name_only`], or the pipeline it was last
+/// asked for was passed over because its file is on disk
+/// (`blobs::unless_on_disk`): a pipeline that did not come is not refused,
+/// retried or reported.
 pub(crate) fn naming_only() -> bool {
-    NAME_ONLY.with(|n| n.borrow().is_some())
+    NAME_ONLY.with(|n| n.borrow().is_some()) || blobs::passed_over()
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -1087,8 +1093,18 @@ pub(crate) fn pipeline(
     if named {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
     }
+    // Asked for every pipeline: only the first one asked for at a warm-up may be passed over.
+    let may_pass = blobs::may_pass_over();
+    // Static samplers that may not go into the library may not go into a file either; nor is a
+    // file read where the library may not be (`DARNER_LIBRARY_LOADS=never`).
+    let files = blobs::store().filter(|_| !STATIC_SAMPLERS.get() && !never_load());
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        if let Some(files) = files {
+            let (pso, made) = from_file(files, name, may_pass, load, create)?;
+            (if made { &MADE } else { &LOADED }).fetch_add(1, Ordering::Relaxed);
+            return Ok(pso);
+        }
         // The driver's compiler takes gigabytes for a big program, and where
         // it finds no memory it ends the process: not started while the PC is
         // short (`crate::compilemem`); the maker is told, and makes the
@@ -1117,7 +1133,7 @@ pub(crate) fn pipeline(
             let during_save = SAVING.load(Ordering::Relaxed);
             let _call = call("load", name);
             let loaded = if shard_count() > 1 {
-                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+                load_sharded(library, PCWSTR(wide.as_ptr()), name, &load)
             } else {
                 load(&library.library, PCWSTR(wide.as_ptr()))
             };
@@ -1152,20 +1168,34 @@ pub(crate) fn pipeline(
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
+            if let Some(files) = files {
+                // No file yet (made before the switch was on): one for the next translator change.
+                blobs::keep_for(files, name, || entry_of(&wide, &pso));
+            }
             return Ok(pso);
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
-        };
-        let _call = call("make", name);
-        create()?
+    // Compiled outside any lock: compiles take up to seconds. With the pipeline files, from its own
+    // file where there is one (after a translator change), and stored in the library all the same.
+    let (pso, made) = match files {
+        Some(files) => from_file(files, name, may_pass, load, create)?,
+        None => {
+            let Some(_permit) = crate::compilemem::begin(name) else {
+                return Err(crate::memguard::refusal());
+            };
+            let _call = call("make", name);
+            (create()?, true)
+        }
     };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // One from its file counts as loaded (`blobs` counts the files apart).
+    if made {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    } else {
+        LOADED.fetch_add(1, Ordering::Relaxed);
+        LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
@@ -1175,7 +1205,8 @@ pub(crate) fn pipeline(
         } else {
             format!("the library did not load it: {refused}")
         };
-        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
+        let how = if made { "made" } else { "from its file" };
+        format!("pipeline library: {how} {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
     });
     note_live(&wide, &pso);
     let _all = one_call();
@@ -1191,6 +1222,67 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
+}
+
+/// [`pipeline`] with `DARNER_PIPELINE_BLOBS=1`, for a pipeline the library
+/// does not hold: from its own file (`blobs`), else made by `create`, its file
+/// then made by [`entry_of`]. The pipeline, and whether it was made.
+fn from_file(
+    store: &blobs::Store,
+    name: &str,
+    may_pass: bool,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<(ID3D12PipelineState, bool)> {
+    let device = crate::host::host().and_then(|host| host.device.cast::<ID3D12Device1>().ok());
+    let wide = HSTRING::from(name);
+    let create = std::cell::Cell::new(Some(create));
+    let made = std::cell::Cell::new(false);
+    let pso = blobs::pipeline_in(
+        store,
+        name,
+        may_pass,
+        |entry| match entry {
+            Some(entry) => {
+                let device = device.as_ref().ok_or_else(no_device)?;
+                let _call = call("load", name);
+                let library = make(device, entry.bytes())?;
+                let pso = load(&library, PCWSTR(wide.as_ptr()))?;
+                // The library points into the entry: both stay for the run.
+                blobs::keep_loaded(library, entry);
+                Ok(pso)
+            }
+            None => {
+                // The driver's compiler and memory, as in [`pipeline`].
+                let Some(_permit) = crate::compilemem::begin(name) else {
+                    return Err(crate::memguard::refusal());
+                };
+                let _call = call("make", name);
+                made.set(true);
+                create.take().map_or_else(|| Err(windows::Win32::Foundation::E_UNEXPECTED.into()), |create| create())
+            }
+        },
+        |pso| entry_of(&wide, pso),
+    )?;
+    Ok((pso, made.get()))
+}
+
+/// What a pipeline's file holds: `pso` stored alone in a new host pipeline
+/// library, serialised.
+fn entry_of(wide: &HSTRING, pso: &ID3D12PipelineState) -> windows::core::Result<Vec<u8>> {
+    let device = crate::host::host().and_then(|host| host.device.cast::<ID3D12Device1>().ok()).ok_or_else(no_device)?;
+    let library = make(&device, &[])?;
+    // SAFETY: a live library and pipeline; the name outlives the call.
+    unsafe { library.StorePipeline(PCWSTR(wide.as_ptr()), pso)? };
+    // SAFETY: a live library.
+    let mut bytes = vec![0u8; unsafe { library.GetSerializedSize() }];
+    // SAFETY: the buffer holds the size the library asked for.
+    unsafe { library.Serialize(&mut bytes)? };
+    Ok(bytes)
+}
+
+fn no_device() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
 }
 
 /// Whether any library call (load, make, store, serialise) is running on any
@@ -1340,6 +1432,11 @@ pub(crate) fn save(now: bool) {
 /// after the final write succeeds and the library has no pending entries.
 pub(super) fn save_preload() -> std::io::Result<()> {
     let saved = save_inner(true);
+    // The pipeline files the writer still holds are waited for, not required: one not written by
+    // the end is made from the library at the next start (`blobs::keep_for`).
+    if blobs::store().is_some() && !blobs::end("a preload's end", std::time::Duration::from_secs(120)) {
+        tracing::warn!("pipeline files: some were still queued at the preload's end; the next start writes them");
+    }
     let pending = library().map_or(0, |library| library.added.load(Ordering::Relaxed));
     check_preload_save(saved, pending)
 }
@@ -1886,6 +1983,11 @@ fn compact() {
 pub(crate) fn finish() {
     compact();
     save(true);
+    // The pipeline files the writer still holds, after the library: a run killed meanwhile has
+    // saved the library already.
+    if blobs::store().is_some() {
+        blobs::end("the end", std::time::Duration::from_secs(2));
+    }
 }
 
 /// How long a save waits after the last one while a run goes on, for a
@@ -2215,6 +2317,42 @@ mod tests {
         assert!(!open(&device, empty).expect("an empty library").warm);
         assert_eq!(std::fs::read(&tmp).unwrap(), reopened._blob.bytes());
         eprintln!("checked a D3D12 library of {size} bytes in the legacy root");
+    }
+
+    /// A pipeline loaded from its file (`DARNER_PIPELINE_BLOBS`) goes into the
+    /// library as a made one does, and its file can be made from it again.
+    #[test]
+    fn a_pipeline_from_its_file_goes_into_the_library() {
+        const CS: &str = "#define R \"RootFlags(0)\"\n[RootSignature(R)] [numthreads(1, 1, 1)] void main() {}";
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = host.device.cast::<ID3D12Device1>().unwrap();
+        let code = crate::host::compile(CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: plain object creation; the code lives through the calls,
+        // the root signature is inside it.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code).unwrap() };
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer to a live root signature, as the descriptions take it.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: a valid description whose objects live through the call.
+        let made: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc).unwrap() };
+        let name = HSTRING::from("from-its-file");
+        let entry = entry_of(&name, &made).expect("the file's bytes");
+        let from_file = make(&device, &entry).expect("a library from the file");
+        // SAFETY: the description the pipeline was made from; the library lives through the call.
+        let loaded: ID3D12PipelineState = unsafe { from_file.LoadComputePipeline(PCWSTR(name.as_ptr()), &desc) }.expect("loaded from the file");
+        let library = make(&device, &[]).unwrap();
+        // SAFETY: a live library and pipeline; the name outlives the call.
+        unsafe { library.StorePipeline(PCWSTR(name.as_ptr()), &loaded) }.expect("stored in the library");
+        // SAFETY: a plain query.
+        let size = unsafe { library.GetSerializedSize() };
+        let again = entry_of(&name, &loaded).expect("its file made again");
+        assert!(size > 0 && !again.is_empty());
+        eprintln!("checked a pipeline from a file of {} bytes stored in a library of {size} bytes", entry.len());
     }
 
     #[test]
