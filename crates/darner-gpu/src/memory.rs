@@ -505,11 +505,16 @@ impl Memory {
         if crate::pieces::holds(page * PAGE, PAGE) {
             return self.map_piece(page);
         }
-        if !self.possible(page) {
+        let start = page * PAGE;
+        // A page of a ReBAR pool (`crate::rebar_pool`) is the title's memory on the card itself,
+        // never watched since nothing is copied from it, so `possible` turned it down and its reads
+        // gave 0 (faces drawn white, #852). It is read through the copy `shadow::find` gives: its
+        // buffer's, or a window placed over the pool. An arena's copy would read the pool on the CPU.
+        let pooled = page < u64::from(MEMORY_PAGES) - 1 && !self.refused.contains(&page) && crate::rebar_pool::contains(start, PAGE);
+        if !pooled && !self.possible(page) {
             return false;
         }
-        let start = page * PAGE;
-        if crate::shadow::in_buffer(start, PAGE).is_some() {
+        if pooled || crate::shadow::in_buffer(start, PAGE).is_some() {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
                 return false;
             };
