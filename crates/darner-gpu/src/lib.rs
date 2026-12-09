@@ -213,6 +213,8 @@ mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
 #[cfg(windows)]
+mod headroom;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};

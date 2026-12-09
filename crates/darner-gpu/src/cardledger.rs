@@ -1301,6 +1301,9 @@ pub(crate) fn summary_line() {
     if let Some(tc) = tex {
         split_spare(&mut samples, [tc.fill[0], tc.fill_free[0]]);
     }
+    // (The small-card headroom follows the same unaccounted figure the line below tells; off unless
+    // `DARNER_CARD_HEADROOM_ADAPT=1`.)
+    crate::headroom::observe(memory[1], local(&samples), memory[0]);
     for line in lines(crate::frame::current(), &samples, &LEDGER.shared_samples(), Some(memory)) {
         tracing::info!("{line}");
     }

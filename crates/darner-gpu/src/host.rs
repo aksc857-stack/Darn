@@ -2828,25 +2828,23 @@ const SMALL_CARD_BUDGET: u64 = 7680 << 20;
 /// from 1.1 to 4.9 GB in ten seconds, frames to 12 a second). An RTX 3050 8 GB at its budget
 /// line had MMU faults and a silent hang (#145). The other lines under the budget keep 500-700 MB
 /// (`DARNER_DEMOTE_HEADROOM_MB`, `DARNER_HOT_PAGES_HEADROOM_MB`, `DARNER_TEX_RESIDENCY_HEADROOM_MB`).
-fn small_card_headroom() -> u64 {
-    static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("DARNER_SMALL_CARD_HEADROOM_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
-            .min(2048)
-    }) << 20
+///
+/// Read from `crate::headroom`: the player's value or 512 as before, or, with
+/// `DARNER_CARD_HEADROOM_ADAPT=1` and no value of the player's, a figure that follows the card's own use,
+/// which is also taken off a card of [`SMALL_CARD_BUDGET`] or more (`planned_budget`'s `adaptive`).
+fn small_card_headroom(system: u64) -> u64 {
+    crate::headroom::current(system)
 }
 
 /// The budget planned with for a system budget of `system` bytes: `cap` when given (the
-/// player's limit, as before); else, on a card under [`SMALL_CARD_BUDGET`], `system` less
-/// `headroom`, never under 2 GiB nor over `system`; else `system`.
-fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+/// player's limit, as before); else, on a card under [`SMALL_CARD_BUDGET`] (or any card when `adaptive`,
+/// `DARNER_CARD_HEADROOM_ADAPT=1`), `system` less `headroom`, never under 2 GiB nor over
+/// `system`; else `system`.
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64, adaptive: bool) -> u64 {
     if let Some(cap) = cap {
         return system.min(cap);
     }
-    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+    if system == 0 || (system >= SMALL_CARD_BUDGET && !adaptive) || headroom == 0 {
         return system;
     }
     system.saturating_sub(headroom).max(2048 << 20).min(system)
@@ -2860,17 +2858,29 @@ mod planned_budget_tests {
     #[test]
     fn small_cards_plan_under_their_budget_others_as_before() {
         // RTX 4050 Laptop 6 GB: 5,116 MB less 512.
-        assert_eq!(planned_budget(5116 * MB, None, 512 * MB), 4604 * MB);
+        assert_eq!(planned_budget(5116 * MB, None, 512 * MB, false), 4604 * MB);
         // An explicit limit decides, as before.
-        assert_eq!(planned_budget(5116 * MB, Some(4096 * MB), 512 * MB), 4096 * MB);
-        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB), 5116 * MB);
+        assert_eq!(planned_budget(5116 * MB, Some(4096 * MB), 512 * MB, false), 4096 * MB);
+        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB, false), 5116 * MB);
         // A 12 GB card and an unknown budget: unchanged.
-        assert_eq!(planned_budget(11_000 * MB, None, 512 * MB), 11_000 * MB);
-        assert_eq!(planned_budget(0, None, 512 * MB), 0);
+        assert_eq!(planned_budget(11_000 * MB, None, 512 * MB, false), 11_000 * MB);
+        assert_eq!(planned_budget(0, None, 512 * MB, false), 0);
         // Off, and never under 2 GiB.
-        assert_eq!(planned_budget(5116 * MB, None, 0), 5116 * MB);
-        assert_eq!(planned_budget(2300 * MB, None, 512 * MB), 2048 * MB);
-        assert_eq!(planned_budget(1500 * MB, None, 512 * MB), 1500 * MB);
+        assert_eq!(planned_budget(5116 * MB, None, 0, false), 5116 * MB);
+        assert_eq!(planned_budget(2300 * MB, None, 512 * MB, false), 2048 * MB);
+        assert_eq!(planned_budget(1500 * MB, None, 512 * MB, false), 1500 * MB);
+    }
+
+    #[test]
+    fn a_large_card_is_planned_under_the_headroom_only_when_adapting() {
+        // 9,800 MB budget: left alone, as before, unless adapting is on.
+        assert_eq!(planned_budget(9800 * MB, None, 512 * MB, false), 9800 * MB);
+        assert_eq!(planned_budget(9800 * MB, None, 512 * MB, true), 9288 * MB);
+        // The player's limit still decides; no headroom plans nothing off; the 2 GiB floor stands.
+        assert_eq!(planned_budget(9800 * MB, Some(8192 * MB), 512 * MB, true), 8192 * MB);
+        assert_eq!(planned_budget(9800 * MB, None, 0, true), 9800 * MB);
+        assert_eq!(planned_budget(5116 * MB, None, 1280 * MB, true), 3836 * MB);
+        assert_eq!(planned_budget(2300 * MB, None, 1280 * MB, true), 2048 * MB);
     }
 }
 
@@ -24287,7 +24297,8 @@ impl Host {
         }
         // (`DARNER_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
         // small card is planned under its budget, [`small_card_headroom`])
-        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        let headroom = small_card_headroom(own.Budget);
+        let budget = planned_budget(own.Budget, vram_budget_cap(), headroom, crate::headroom::adapting());
         static SAID: std::sync::Once = std::sync::Once::new();
         if budget < own.Budget && vram_budget_cap().is_none() {
             SAID.call_once(|| {

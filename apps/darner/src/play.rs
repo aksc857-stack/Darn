@@ -1614,6 +1614,31 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert("DARNER_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
+    // The room the planner keeps under the system's budget (`small_card_headroom`, 512 MB)
+    // is too little with frame generation on, by either path (DLSS or FSR 3/4): the card
+    // memory no planner counts (frame generation's buffers, the upscaler, the driver, the
+    // swap chain) is the same kind on every vendor, and `headroom.rs` / `cardledger.rs`
+    // measure it from DXGI's figures on any card. Measured on an RTX 2070 SUPER 8 GB with
+    // DLSS 3x (#899): in a session of 1 h 53 min the "unaccounted" figure in the card ledger
+    // settled at 1.16-1.21 GB, the card's use rose up to 1.56 GB over the planned budget,
+    // and Windows moved about 3 GB (3,365 MB at most) into shared memory. Not measured on
+    // AMD or Intel. So the headroom follows that figure (`DARNER_CARD_HEADROOM_ADAPT`; it
+    // starts at the floor, 512 MB (256 MB on a card of 7680 MB or more), and applies to
+    // every card size: play cannot know the budget). A value in the settings file or a
+    // `--set`, of `DARNER_SMALL_CARD_HEADROOM_MB` (fixed then), `..._ADAPT` or
+    // `DARNER_VRAM_BUDGET_MB` (which replaces the headroom), is the player's.
+    // (The environment is not asked: `prepare` clears it, and after a restart from
+    // F1 it holds this start's own value.) Not set on a start with frame generation
+    // off or only ready, so nothing of it outlives that.
+    if framegen && (s.contains_key("DARNER_FRAMEGEN") || s.contains_key("DARNER_FSR_FRAMEGEN")) {
+        let given = |k: &str| {
+            menu.iter().any(|(n, _)| n == k)
+                || o.more.iter().map(|m| darner_core::renamed::new_names(m)).any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k))
+        };
+        if !given("DARNER_SMALL_CARD_HEADROOM_MB") && !given("DARNER_CARD_HEADROOM_ADAPT") && !given("DARNER_VRAM_BUDGET_MB") {
+            s.insert("DARNER_CARD_HEADROOM_ADAPT".to_owned(), "1".to_owned());
+        }
+    }
     if reflex != "off"
         && let Some(dir) = streamline
     {
@@ -4517,6 +4542,54 @@ DARNER_MENU_S_RES=360
         assert_eq!((get("DARNER_DLSS"), get("DARNER_FRAMEGEN")), (None, None));
         assert_eq!(get("DARNER_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("DARNER_AMBIENT"), get("DARNER_NEW")), (Some("0"), Some("2")));
+    }
+
+    #[test]
+    fn small_card_headroom_adapts_only_with_frame_generation_on() {
+        let dir = Path::new(r"C:\nvidia");
+        let adapt = |o: &Play, menu: &[(String, String)]| settings(o, menu, Some(dir)).0.get("DARNER_CARD_HEADROOM_ADAPT").cloned();
+        let fixed = |o: &Play, menu: &[(String, String)]| settings(o, menu, Some(dir)).0.get("DARNER_SMALL_CARD_HEADROOM_MB").cloned();
+        let mut on = options();
+        on.framegen = Some(3);
+        assert_eq!(adapt(&on, &[]).as_deref(), Some("1"));
+        assert_eq!(fixed(&on, &[]), None);
+        // ready but off, and no frame generation: the layer's own 512 MB
+        let mut ready = options();
+        ready.framegen_ready = true;
+        assert_eq!(adapt(&ready, &[]), None);
+        assert_eq!(adapt(&options(), &[]), None);
+        // FSR frame generation is the same: on from the start by the PC FSR path (fsr4) or beside
+        // DLSS upscaling (fsr), it adapts; ready but off, it does not
+        for fg_type in ["fsr4", "fsr"] {
+            let mut fsr = on.clone();
+            fsr.fg_type = fg_type.to_owned();
+            let (s, _) = settings(&fsr, &[], Some(dir));
+            assert!(s.contains_key("DARNER_FSR_FRAMEGEN"), "{fg_type}");
+            assert_eq!(s.get("DARNER_CARD_HEADROOM_ADAPT").map(String::as_str), Some("1"), "{fg_type}");
+            assert_eq!(adapt(&fsr, &parse_menu("DARNER_SMALL_CARD_HEADROOM_MB=768\n")), None, "{fg_type}");
+            let mut fsr_ready = ready.clone();
+            fsr_ready.fg_type = fg_type.to_owned();
+            let (s, _) = settings(&fsr_ready, &[], Some(dir));
+            assert!(s.contains_key("DARNER_FSR_FRAMEGEN"), "{fg_type}");
+            assert_eq!(s.get("DARNER_CARD_HEADROOM_ADAPT"), None, "{fg_type}");
+        }
+        // the player's value, from the file or `--set`, stays and is fixed; so does a budget they gave
+        assert_eq!(adapt(&on, &parse_menu("DARNER_SMALL_CARD_HEADROOM_MB=768\n")), None);
+        assert_eq!(fixed(&on, &parse_menu("DARNER_SMALL_CARD_HEADROOM_MB=768\n")).as_deref(), Some("768"));
+        assert_eq!(adapt(&on, &parse_menu("DARNER_SMALL_CARD_HEADROOM_MB=\n")), None);
+        let mut set_by_hand = on.clone();
+        set_by_hand.more = vec!["DARNER_SMALL_CARD_HEADROOM_MB=0".to_owned()];
+        assert_eq!(fixed(&set_by_hand, &[]).as_deref(), Some("0"));
+        assert_eq!(adapt(&set_by_hand, &[]), None);
+        let mut own_adapt = on.clone();
+        own_adapt.more = vec!["DARNER_CARD_HEADROOM_ADAPT=0".to_owned()];
+        assert_eq!(adapt(&own_adapt, &[]).as_deref(), Some("0"));
+        assert_eq!(adapt(&on, &parse_menu("DARNER_VRAM_BUDGET_MB=6144\n")), None);
+        let mut budget = on.clone();
+        budget.more = vec!["DARNER_VRAM_BUDGET_MB=6144".to_owned()];
+        assert_eq!(adapt(&budget, &[]), None);
+        // frame generation turned off in F1 later: nothing of play's stays
+        assert_eq!(adapt(&on, &parse_menu("DARNER_MENU_FRAMEGEN=0\n")), None);
     }
 
     #[test]
