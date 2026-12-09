@@ -3074,11 +3074,12 @@ fn record_guided(
             && let Some(index) = guides.textures.iter().position(|(_, _, k)| *k == abi::BUFFER_SPECULAR_HIT_DISTANCE)
             && let Some((normal, _, _)) = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS)
         {
-            let prior = previous.filter(|_| constants.reset == abi::FALSE).map_or(v, |(_, view)| view);
-            let depth = guides.reflector_depth.as_ref().unwrap_or(depth);
-            match rr::specular_motion::record(host, camera.render, depth, primary, &guides.textures[index].0, normal,
-                &v, &prior, constants.mvec_scale)
-            {
+            let prior = previous.filter(|_| constants.reset == abi::FALSE).map(|(_, view)| view);
+            let recorded = rr::object_motion::prepare(host, camera.render, &v, prior.as_ref(), guides.hit_owners)
+                .ok_or_else(|| String::from("no buffers for the reflected objects' transforms"))
+                .and_then(|object| rr::specular_motion::record(host, camera.render, guides.reflector_depth.as_ref().unwrap_or(depth),
+                    depth, primary, &guides.textures[index].0, normal, &v, prior.as_ref().unwrap_or(&v), constants.mvec_scale, &object));
+            match recorded {
                 Ok(motion) => {
                     #[cfg(feature = "diagnostics")]
                     { guides.hit_distance = Some((guides.textures[index].0.clone(), guides.textures[index].1)); }

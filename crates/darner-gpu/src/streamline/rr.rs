@@ -8,6 +8,7 @@ pub(crate) mod native_history;
 pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod object_motion;
 pub(crate) mod glass;
 pub(crate) mod water;
 
@@ -763,6 +764,8 @@ pub(super) struct Guides {
     /// The depth the specular motion pass starts its virtual point at, where it differs from the
     /// upscale's depth: the glass in front of the room ([`glass::apply`]), in [`GUIDE_STATE`].
     pub(super) reflector_depth: Option<ID3D12Resource>,
+    /// The title's texture of the reflection hits' owners, where the hit distance is the opaque trace's.
+    pub(super) hit_owners: Option<usize>,
     #[cfg(feature = "diagnostics")]
     pub(super) motion_source: Option<ID3D12Resource>,
     #[cfg(feature = "diagnostics")]
@@ -940,6 +943,7 @@ pub(super) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_distance = None;
+    let hit_owners = reflection.as_ref().map(|hit| hit.resources[1].get() as usize);
     if hit::requested() && map.converts() && map.specular_motion.is_none() {
         let name = buffer_name(abi::BUFFER_SPECULAR_HIT_DISTANCE);
         let found = match reflection {
@@ -1061,7 +1065,7 @@ pub(super) fn gather(
         let tagged = if hit_distance.is_some() { 4 } else { 3 };
         let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
         textures.extend(specular_motion);
-        return Some(Guides { textures, view, reflector_depth, packed: true, converted: true, _held: held,
+        return Some(Guides { textures, view, reflector_depth, hit_owners, packed: true, converted: true, _held: held,
             #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
             #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None });
     }
@@ -1079,7 +1083,7 @@ pub(super) fn gather(
         }
         textures.push((texture, legal, kind));
     }
-    Some(Guides { textures, view, reflector_depth: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
+    Some(Guides { textures, view, reflector_depth: None, hit_owners: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
         #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
         #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None })
 }

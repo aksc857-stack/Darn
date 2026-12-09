@@ -103,6 +103,7 @@ the logs and what to include.
 | `DARNER_RR_PROBE` | `<n>` | off | every pass of `n` frames written to `DARNER_RR_PROBE_DIR`, to find the G-buffer pass |
 | `DARNER_RR_HIT` | `0` | on | Reflection guide from the opaque reflection tiles with matching depth and jitter: Darner builds specular motion vectors from the title's ray distance. `0`: no reflection guide |
 | `DARNER_RR_HIT_DISTANCE` | `1` | off | Tag the title's ray distance as the specular hit distance in place of the specular motion vectors |
+| `DARNER_RR_OBJECT_MOTION` | `0` | on with own rays | The specular motion vectors follow a reflected object that moves as a rigid body: its transform in the traced top level at this upscaling and at the one before ([`object_motion.rs`](../crates/darner-gpu/src/streamline/rr/object_motion.rs)), on the in-place structure path. `0`: the camera's motion alone |
 | `DARNER_RR_FULL_GRID` | `0` | on with RR | `0`: the title's half grid. With RR on the supported Xbox build, opaque reflections are traced at the DLSS input size. |
 | `DARNER_RR_OPAQUE_SSR` | `1` | off with RR | `1`: the opaque reflection prepass keeps the title's screen-space tracing. With RR on the supported Xbox build, the prepass without it runs. |
 | `DARNER_RR_OWN_RAYS` | `0` | on with RR | `0`: the title's ray budget and reflection dither (see Opaque reflections for Ray Reconstruction). |

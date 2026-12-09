@@ -23,7 +23,7 @@ const SOURCE: &str = r#"
 #ifdef DYNAMIC
 #define RS "RootConstants(num32BitConstants=60, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=4))"
 #else
-#define RS "RootConstants(num32BitConstants=28, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0))"
+#define RS "RootConstants(num32BitConstants=44, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0)), UAV(u1), UAV(u2)"
 #endif
 cbuffer Constants : register(b0) {
     uint2 size;
@@ -43,6 +43,11 @@ cbuffer Constants : register(b0) {
     uint vectors_jittered;
     row_major float3x3 world_to_current;
     row_major float3x3 world_to_previous;
+#else
+    row_major float3x4 world_to_view;
+    float3 eye_step;
+    // The texels of the hit words; 0: none, no reflected object's motion is read.
+    uint hit_texels;
 #endif
 };
 Texture2D<float> depth_in : register(t0);
@@ -52,7 +57,8 @@ Texture2D<float4> normal_in : register(t3);
 RWTexture2D<float2> motion_out : register(u0);
 static const float2 ndc_to_uv = float2(0.5, -0.5);
 
-float2 virtual_motion(uint2 texel, float hardware_depth, float distance, float2 primary) {
+// `moved`: where the virtual point was at the upscaling before, from where it is, in view axes.
+float2 virtual_motion(uint2 texel, float hardware_depth, float distance, float2 primary, float3 moved) {
     float2 ndc = ((float2(texel) + 0.5) / size - 0.5) / ndc_to_uv + jitter;
     // The inverse projection maps this clip point to a direction with world w = 0.
     float4 clip = float4(ndc, -depth_bias, 1.0);
@@ -67,7 +73,8 @@ float2 virtual_motion(uint2 texel, float hardware_depth, float distance, float2 
         }
         float ray_length = length(float3(ndc / projection_scale, 1.0));
         float virtual_z = primary_z + distance / ray_length;
-        clip = float4(ndc * virtual_z, depth_scale - depth_bias * virtual_z, virtual_z);
+        clip = float4(ndc * virtual_z, depth_scale - depth_bias * virtual_z, virtual_z)
+            + float4(moved.xy * projection_scale, moved.z * depth_bias, -moved.z);
     }
     float4 previous = mul(clip, clip_to_previous);
     if (!all(isfinite(previous)) || previous.w <= 1e-6) {
@@ -212,6 +219,68 @@ uint visible_reflection(uint2 texel, float hardware_depth, float distance, float
 #endif
 
 #ifndef DYNAMIC
+Texture2D<float> scene_depth_in : register(t4);
+// Three words a texel of the reflection trace's hits (read only).
+RWByteAddressBuffer hit_words : register(u1);
+// `object_motion.rs`: the count, then each instance's transform now and at the upscaling before.
+RWByteAddressBuffer instance_pairs : register(u2);
+
+// The step of the mirror image of the point the texel's reflection ray hit, back to the upscaling
+// before, in view axes: the hit instance's own motion, mirrored at the reflecting surface (after
+// RTXPT, Rtxpt/Shaders/PathTracer/PathTracerDenoisingLayersHandleHit.hlsli:275-291). Zero where
+// the instance rests, behind glass, and where there is no hit.
+float3 reflected_object_motion(uint2 texel, float hardware_depth, float distance, float3 world_normal) {
+    if (hit_texels == 0 || !(distance > 0.0) || distance >= 65504.0
+            || scene_depth_in.Load(int3(texel, 0)) != hardware_depth) {
+        return 0.0;
+    }
+    // (Each read lies inside its buffer whatever the compiler does with the tests around it: the
+    // pairs hold 32768 instances.)
+    uint3 hit = hit_words.Load3(12 * min(texel.y * size.x + texel.x, max(hit_texels, 1) - 1));
+    uint instance = hit.y >> 17;
+    if ((hit.z & 0xa0000000) != 0x80000000 || instance >= instance_pairs.Load(0)) {
+        return 0.0;
+    }
+    float z = depth_scale / (hardware_depth + depth_bias);
+    float3x3 to_view = (float3x3)world_to_view;
+    float3 normal = mul(world_normal, to_view);
+    float squared = dot(normal, normal);
+    if (!isfinite(z) || z <= 0.0 || !(squared > 0.5)) {
+        return 0.0;
+    }
+    normal /= sqrt(squared);
+    float2 ndc = ((float2(texel) + 0.5) / size - 0.5) / ndc_to_uv + jitter;
+    float3 surface = float3(ndc * z / projection_scale, -z);
+    float3 ray = normalize(surface);
+    if (dot(ray, normal) >= 0.0) {
+        return 0.0;
+    }
+    // The hit, from the eye in world axes: the space of the top level's instances.
+    float3 at = mul(to_view, surface + reflect(ray, normal) * distance);
+    uint pair = 16 + 96 * instance;
+    float4 now[3], before[3];
+    for (uint r = 0; r < 3; ++r) {
+        now[r] = asfloat(instance_pairs.Load4(pair + 16 * r));
+        before[r] = asfloat(instance_pairs.Load4(pair + 48 + 16 * r));
+    }
+    float3 offset = at - float3(now[0].w, now[1].w, now[2].w);
+    float3 c0 = cross(now[1].xyz, now[2].xyz);
+    float volume = dot(now[0].xyz, c0);
+    if (!(abs(volume) > 1e-12)) {
+        return 0.0;
+    }
+    float3 local = (c0 * offset.x + cross(now[2].xyz, now[0].xyz) * offset.y + cross(now[0].xyz, now[1].xyz) * offset.z) / volume;
+    float3 was = float3(dot(before[0].xyz, local) + before[0].w, dot(before[1].xyz, local) + before[1].w,
+        dot(before[2].xyz, local) + before[2].w);
+    float3 shift = was - at + eye_step;
+    float reach = length(shift);
+    if (!(reach > 1e-4 * (1.0 + length(at))) || reach > 4.0) {
+        return 0.0;
+    }
+    float3 seen = mul(shift, to_view);
+    return seen - 2.0 * normal * dot(normal, seen);
+}
+
 // The mean distance of the 5x5 neighbours on the same surface (depth within 2 %, normals within
 // 25 degrees), after RTXPT's DenoiseSpecHitT (Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:61-125):
 // one sampled ray per pixel gives each pixel its own distance, and the vectors made from them
@@ -292,10 +361,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     distance = neighbourhood_distance(int2(id.xy), depth, normal.xyz, distance);
-    motion_out[id.xy] = lerp(virtual_motion(id.xy, depth, distance, primary), primary, surface);
+    float3 moved = reflected_object_motion(id.xy, depth, distance, normal.xyz);
+    motion_out[id.xy] = lerp(virtual_motion(id.xy, depth, distance, primary, moved), primary, surface);
     return;
 #endif
-    motion_out[id.xy] = virtual_motion(id.xy, depth, distance, primary);
+    motion_out[id.xy] = virtual_motion(id.xy, depth, distance, primary, 0.0);
 }
 "#;
 
@@ -332,6 +402,8 @@ fn rough_range() -> [f32; 2] {
     #[cfg(not(feature = "diagnostics"))]
     [0.25, 0.25]
 }
+/// [`WORDS`], then the world-to-view rows, the eye's step and whether reflected objects' motion is read.
+const OBJECT_WORDS: usize = 44;
 const DYNAMIC_WORDS: usize = 60;
 
 fn constants(render: [u32; 2], current: &View, previous: &View, mvec_scale: [f32; 2]) -> Result<[u32; WORDS], String> {
@@ -363,21 +435,31 @@ fn constants(render: [u32; 2], current: &View, previous: &View, mvec_scale: [f32
 static TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
 
 /// Records a render-size motion texture from inputs already in shader-resource state, with the
-/// converted normals and roughness (`normal_roughness`). The returned texture is in
-/// [`convert::STATE`].
+/// converted normals and roughness (`normal_roughness`). `depth` is the reflecting surface's,
+/// `scene_depth` the upscale's; `object` the reflected objects' transforms. The returned texture
+/// is in [`convert::STATE`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::streamline) fn record(
     host: &HostList,
     render: [u32; 2],
     depth: &ID3D12Resource,
+    scene_depth: &ID3D12Resource,
     motion: &ID3D12Resource,
     hit_distance: &ID3D12Resource,
     normal_roughness: &ID3D12Resource,
     current: &View,
     previous: &View,
     mvec_scale: [f32; 2],
+    object: &super::object_motion::Pairs,
 ) -> Result<ID3D12Resource, String> {
-    let words = constants(render, current, previous, mvec_scale)?;
+    let mut words = [0; OBJECT_WORDS];
+    words[..WORDS].copy_from_slice(&constants(render, current, previous, mvec_scale)?);
+    for (out, value) in words[WORDS..].iter_mut().zip(current.world_to_view[..3].iter().flatten()) {
+        *out = value.to_bits();
+    }
+    words[40..43].copy_from_slice(&object.eye_step.map(f32::to_bits));
+    words[43] = object.texels;
+    let scene = input_formats(render, scene_depth, motion, hit_distance)?[0];
     let device = &crate::host::host().ok_or("no host device")?.device;
     let inputs = input_formats(render, depth, motion, hit_distance)?;
     // SAFETY: the caller holds the converted normal texture.
@@ -396,7 +478,8 @@ pub(in crate::streamline) fn record(
             }
         }
     };
-    record_pass(host, device, render, &[inputs[0], inputs[1], inputs[2], (normal_roughness, NORMAL_FORMAT)], &[&output], &words)?;
+    record_pass(host, device, render, &[inputs[0], inputs[1], inputs[2], (normal_roughness, NORMAL_FORMAT), scene], &[&output], &words,
+        Some([object.words, object.pairs]))?;
     Ok(output)
 }
 
@@ -475,7 +558,7 @@ pub(in crate::streamline) fn record_dynamic(
         .map_or((inputs[0], packed_normal), |past| ((&past.depth, DXGI_FORMAT_R32_FLOAT), &past.normal_roughness));
     record_pass(host, device, render,
         &[inputs[0], inputs[1], inputs[2], (packed_normal, NORMAL_FORMAT), past_depth, (past_normal, NORMAL_FORMAT)],
-        &[&history.motion, &history.depth, &history.normal_roughness, &history.source], &words)?;
+        &[&history.motion, &history.depth, &history.normal_roughness, &history.source], &words, None)?;
     host.hold(Box::new(Arc::clone(&history)));
     if let Some(past) = previous_history { host.hold(Box::new(Arc::clone(past))); }
     Ok((history.motion.clone(), Arc::clone(&history), history.source.clone()))
@@ -545,11 +628,12 @@ fn record_pass(
     inputs: &[(&ID3D12Resource, DXGI_FORMAT)],
     outputs: &[&ID3D12Resource],
     words: &[u32],
+    object: Option<[u64; 2]>,
 ) -> Result<(), String> {
     let dynamic = words.len() == DYNAMIC_WORDS;
     static PIPELINES: [OnceLock<Result<Pipeline, String>>; 2] = [const { OnceLock::new() }; 2];
     let pipeline = PIPELINES[usize::from(dynamic)].get_or_init(|| Pipeline::new(device, dynamic)).as_ref().map_err(Clone::clone)?;
-    let heap = encode(&host.list, device, pipeline, render, inputs, outputs, words)?;
+    let heap = encode(&host.list, device, pipeline, render, inputs, outputs, words, object)?;
     for (input, _) in inputs {
         host.keep(*input);
     }
@@ -588,6 +672,7 @@ fn encode(
     inputs: &[(&ID3D12Resource, DXGI_FORMAT)],
     outputs: &[&ID3D12Resource],
     words: &[u32],
+    object: Option<[u64; 2]>,
 ) -> Result<ID3D12DescriptorHeap, String> {
     // SAFETY: the open list reads prepared inputs. The caller keeps the textures and heap alive through execution.
     unsafe {
@@ -622,6 +707,10 @@ fn encode(
         list.SetPipelineState(&pipeline.state);
         list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        // (The hit words and the pairs of transforms: `object_motion.rs`.)
+        for (i, at) in object.into_iter().flatten().enumerate() {
+            list.SetComputeRootUnorderedAccessView(2 + i as u32, at);
+        }
         list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
         for &texture in outputs {
             crate::barstat::rb(list, &[crate::host::transition(texture, write, rest)]);
@@ -713,7 +802,7 @@ mod tests {
             let words = dynamic_constants(render, &view, &view, [1.0; 2], true, false).unwrap();
             let inputs = std::array::from_fn::<_, 6, _>(|i| (&textures[i], formats[i]));
             let outputs = outputs.each_ref();
-            let _bindings = encode(&gpu.list, &gpu.device, &made, render, &inputs, &outputs, &words).unwrap();
+            let _bindings = encode(&gpu.list, &gpu.device, &made, render, &inputs, &outputs, &words, None).unwrap();
             for (i, (texture, format)) in [(outputs[0], FORMAT), (outputs[3], DXGI_FORMAT_R32_UINT)].into_iter().enumerate() {
                 crate::barstat::rb(&gpu.list, &[crate::host::transition(texture, rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let source = D3D12_TEXTURE_COPY_LOCATION {
@@ -746,13 +835,15 @@ mod tests {
     fn reprojects_static_virtual_points_and_preserves_primary_motion_on_warp() {
         let Some(mut gpu) = WarpHarness::new() else { return };
         let source = format!("{SOURCE}{}", r#"
-RWByteAddressBuffer verified : register(u1);
-[RootSignature("RootConstants(num32BitConstants=28, b0), UAV(u1)")]
-[numthreads(5, 1, 1)]
+RWByteAddressBuffer verified : register(u3);
+[RootSignature("RootConstants(num32BitConstants=44, b0), UAV(u3)")]
+[numthreads(6, 1, 1)]
 void verify(uint3 id : SV_DispatchThreadID) {
-    const float depths[5] = {0.5, 0.0, 0.5, asfloat(0x7fc00000), 0.5};
-    const float distances[5] = {4.0, 65504.0, 0.0, 4.0, asfloat(0x7fc00000)};
-    float2 motion = virtual_motion(uint2(1, 0), depths[id.x], distances[id.x], float2(2.0, -3.0));
+    const float depths[6] = {0.5, 0.0, 0.5, asfloat(0x7fc00000), 0.5, 0.5};
+    const float distances[6] = {4.0, 65504.0, 0.0, 4.0, asfloat(0x7fc00000), 4.0};
+    // (The last one: a virtual point that was 0.6 to the right at the upscaling before.)
+    float3 moved = id.x == 5 ? float3(0.6, 0.0, 0.0) : 0.0;
+    float2 motion = virtual_motion(uint2(1, 0), depths[id.x], distances[id.x], float2(2.0, -3.0), moved);
     verified.Store2(id.x * 8, asuint(motion));
 }
 "#);
@@ -780,7 +871,7 @@ void verify(uint3 id : SV_DispatchThreadID) {
             (view, panned, [1.125, 0.0], [1.125, 0.0]),
             (view, behind, [2.0, -3.0], [0.0; 2]),
         ];
-        let stride = 5 * size_of::<[f32; 2]>();
+        let stride = 6 * size_of::<[f32; 2]>();
         let bytes = (stride * cases.len()) as u64;
         let output = gpu.default_uav(bytes);
         let (readback, mapped, _) = gpu.shared_buffer(bytes);
@@ -797,16 +888,19 @@ void verify(uint3 id : SV_DispatchThreadID) {
             gpu.list.SetComputeRootSignature(&root);
             gpu.list.SetPipelineState(&state);
             for (i, (current, previous, _, _)) in cases.iter().enumerate() {
-                let words = constants([3, 1], current, previous, [1.0 / 3.0, -1.0]).unwrap();
-                gpu.list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                let mut words = [0; OBJECT_WORDS];
+                words[..WORDS].copy_from_slice(&constants([3, 1], current, previous, [1.0 / 3.0, -1.0]).unwrap());
+                gpu.list.SetComputeRoot32BitConstants(0, OBJECT_WORDS as u32, words.as_ptr().cast(), 0);
                 gpu.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress() + (i * stride) as u64);
                 gpu.list.Dispatch(1, 1, 1);
             }
             crate::barstat::rb(&gpu.list, &[crate::host::transition(&output, write, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             gpu.list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
             gpu.submit_and_wait();
-            let actual = std::slice::from_raw_parts(mapped.cast::<[f32; 2]>(), cases.len() * 5);
-            for (row, (_, _, finite, infinity)) in actual.chunks_exact(5).zip(cases) {
+            let actual = std::slice::from_raw_parts(mapped.cast::<[f32; 2]>(), cases.len() * 6);
+            // (At rest the virtual point is 6 deep: 0.6 to the right is 0.1 of the half width, 0.15 texels of 3.)
+            assert!((actual[5][0] - 0.15).abs() < 1e-5 && actual[5][1].abs() < 1e-5, "{:?}", actual[5]);
+            for (row, (_, _, finite, infinity)) in actual.chunks_exact(6).zip(cases) {
                 let expected = [finite, infinity, [2.0, -3.0], [2.0, -3.0], [2.0, -3.0]];
                 for (value, wanted) in row.iter().flatten().zip(expected.into_iter().flatten()) {
                     assert!((*value - wanted).abs() < 1e-5, "{row:?} vs {expected:?}");

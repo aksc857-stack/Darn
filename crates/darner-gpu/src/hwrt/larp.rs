@@ -3987,6 +3987,12 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        // (Ray Reconstruction follows the instances of the top level its reflection rays trace.)
+        for (desc, ..) in descs.iter().filter(|d| d.0.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+            crate::streamline::rr::object_motion::built(
+                l, desc.DestAccelerationStructureData, desc.Inputs.Anonymous.InstanceDescs, desc.Inputs.NumDescs,
+            );
+        }
         let mut after = if full_barriers() { Vec::from(full()) } else { vec![uav_barrier()] };
         after.extend(readable(false));
         crate::barstat::rb(&l4,&after);

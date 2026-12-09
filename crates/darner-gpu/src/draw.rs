@@ -4928,6 +4928,14 @@ impl State {
                             };
                             // (`top_level` keeps the host structure on the list.)
                             self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                            // (Ray Reconstruction follows the instances of the top level its reflection rays trace.)
+                            if k == 1 && stage.shader.hash == "6d7fe7745ab9c6d8" && crate::streamline::rr::object_motion::on()
+                                && let [_, Root::Table(reflections), ..] = self.roots_ref(true).as_slice()
+                                && let Some(View::Unordered(owners, _, _)) = crate::descriptor::view(reflections + 160 * 4)
+                                && let Some(words) = crate::descriptor::view(reflections + 128 * 4)
+                            {
+                                crate::streamline::rr::object_motion::traced(gpu, owners as usize, &words);
+                            }
                             continue;
                         }
                         // The legacy side: a view of the list's own, written at the submission
