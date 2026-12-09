@@ -184,6 +184,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         list.SetPipelineState(&rest.pso);
         if mode == Mode::Draw {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.DrawInstanced(1, 1, 0, 0);
         }
     }
@@ -202,6 +203,8 @@ mod tests {
     /// point, then copies, closes and runs with the device still there.
     #[test]
     fn rest_pipeline_binds_draws_and_runs() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else { return };
         let rest = make(&host.device).expect("the rest pipeline");
         let list = host.new_list().unwrap();

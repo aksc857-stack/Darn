@@ -559,14 +559,14 @@ fn made_for(size: u64) -> u64 {
 ///
 /// At world load one submission's sends took 1.2 to 2.2 GB of upload memory
 /// in one buffer (`made_mib=1231` and `made_mib=2174` in the sweep's line, in
-/// runs of VIctory with this same take), made while the PC had about 0.1 GB
+/// earlier runs with this same take), made while the PC had about 0.1 GB
 /// of RAM free. With a most, a submission whose sends plan more is cut
 /// ([`cut`]): every byte of each copy's dirty ranges in one piece, in their
 /// order. The pieces go through one buffer, one after the other
 /// ([`Own::in_pieces`]): each but the last on a list of its own, sent at
 /// once and waited for until the card has copied it out; the last stays in
 /// the buffer for the submission's own list, as the whole did. Peak send
-/// memory: the most, not the submission's bytes (a VIctory run with this
+/// memory: the most, not the submission's bytes (an earlier run with this
 /// change at 256: 3.4 GB sent in 14 pieces, 272 ms waited, free RAM never
 /// under 538 MB). What it costs is the card's time to reach each piece: the
 /// thread that takes waits for the queue's work ahead and the copying, once
@@ -1484,10 +1484,12 @@ impl Own {
                 (|| -> windows::core::Result<()> {
                     ahead.allocator.Reset()?;
                     ahead.list.Reset(&ahead.allocator, None)?;
-                    self.record(host, &ahead.list, dirty, |_| false, None, |_| false);
+                    self.record(host, &ahead.list, dirty, |_| false, None, |_| false, false);
                     ahead.list.Close()?;
                     before_send(&host.queue);
+                    let _cq = crate::host::compute_queue::to_queue(&host.queue);
                     host.queue.ExecuteCommandLists(&[Some(ahead.list.cast()?)]);
+                    drop(_cq);
                     ahead.value += 1;
                     host.queue.Signal(&ahead.fence, ahead.value)?;
                     let waiting = std::time::Instant::now();
@@ -1523,6 +1525,7 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
         hashed: impl Fn(&Shadow) -> bool,
+        fed: bool,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1531,10 +1534,12 @@ impl Own {
         let mut scratch = RecordScratchGuard::take();
         let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
         for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
-            let copy_runs = self.plan.copy_runs(copy);
+            // (`fed`: the runs went on the heap feed's copy queue
+            // ([`Own::fed_copies`]); the copy is in the common state here.)
+            let copy_runs: &[(usize, u64, usize)] = if fed { &[] } else { self.plan.copy_runs(copy) };
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
+                if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
             }
             let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
             if copy.has_pairs() {
@@ -1575,7 +1580,10 @@ impl Own {
                             let n = (words - done).min(MOST);
                             let constants = [at as u32 + done * 8, n];
                             list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            crate::barstat::work(list, crate::barstat::Work::Other);
+                            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                                list.Dispatch(n.div_ceil(64), 1, 1);
+                            }
                             done += n;
                         }
                     }
@@ -1585,6 +1593,20 @@ impl Own {
                 crate::barstat::rb(list, last);
             }
         }
+    }
+
+    /// `DARNER_HEAP_FEED=1` ([`super::heapfeed`]): the long runs as copies
+    /// (destination, offset there, source, offset there, bytes) out of this
+    /// submission's memory, for the copy queue; [`Own::record`] is then told
+    /// `fed` and records only the pairs and the states.
+    pub(super) fn fed_copies<'a>(
+        &'a self,
+        dirty: &'a [(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> impl Iterator<Item = (&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64)> + 'a {
+        let source = &self.memory.buffer;
+        dirty.iter().zip(&self.plan.copies).flat_map(move |((shadow, _), copy)| {
+            self.plan.copy_runs(copy).iter().map(move |&(a, from, n)| (&shadow.buffer, a as u64, source, from, n as u64))
+        })
     }
 
     /// `DARNER_SPLIT_CHECK=1` ([`super::split2::check`]): the bytes this

@@ -94,12 +94,6 @@ pub fn file_in(home: &Path) -> PathBuf {
     home.join(FILE_NAME)
 }
 
-/// The file F1 saves to in this process (`DARNER_MENU_FILE`, else in `DARNER_HOME`, else in
-/// `%LOCALAPPDATA%\darner`).
-pub fn default_file() -> Option<PathBuf> {
-    crate::host::settings_file()
-}
-
 /// The `DARNER_` lines of a settings file's text, in order, as `darner play` reads them.
 pub fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -233,7 +227,7 @@ mod tests {
         // unlisted empty launcher choice is left out, an empty switch is written.
         std::fs::write(
             &file,
-            "VICTORY_PANEL=1\r\nDARNER_MENU_DLSS=off\r\nDARNER_THIN=1\r\n",
+            format!("{}PANEL=1\r\nDARNER_MENU_DLSS=off\r\nDARNER_THIN=1\r\n", darner_core::renamed::old::PREFIXES[0].0),
         )
         .unwrap();
         write(
