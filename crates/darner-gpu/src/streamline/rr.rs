@@ -9,6 +9,7 @@ pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
 pub(crate) mod object_motion;
+pub(crate) mod energy;
 pub(crate) mod glass;
 pub(crate) mod water;
 

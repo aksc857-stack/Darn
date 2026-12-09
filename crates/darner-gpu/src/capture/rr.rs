@@ -337,6 +337,7 @@ impl RrSequence {
             ("b0b1393933688a5a", false) => (0, &tile),
             ("791a92afb55bdaf6", false) => (5, &tile),
             ("4031c6c05fa7ec48", false) => (10, &[("resolve-input", 48, 26, false, false), ("resolve-output", 120, 67, true, false)]),
+            ("energy", false) => (29, &[("weighted", 120, 67, true, false)]),
             ("34fb51b8a0312e82", true) => (12, &[("caustics-input", 152, 67, true, false)]),
             ("34fb51b8a0312e82", false) => (13, &[("caustics-output", 152, 67, true, false)]),
             ("63381c3250b287fa", false) => (14, &spatial),

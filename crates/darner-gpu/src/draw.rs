@@ -7624,6 +7624,7 @@ impl State {
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "7168dd781ca7efb9" | "fd8393c7f4e0e3da"))
         {
             self.record_reflection_camera();
+            self.note_reflection_rays(p);
         }
         if ![x, y, z].contains(&0) && crate::streamline::rr::water::requested()
             && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "11276d0c8bbe180a" | "049459e0c78e0d50"))
@@ -7653,7 +7654,85 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        if ![x, y, z].contains(&0) {
+            self.reflection_energy_after(list, p, false);
+        }
         self.finish_depth_writes(list);
+    }
+
+    /// Records the opaque ray words texture (`table + 136 * 4`) written by `CS_RayPrePass_Opaque`
+    /// (`fd8393c7f4e0e3da`) for [`crate::streamline::rr::energy`].
+    fn note_reflection_rays(&self, p: &HostPipeline) {
+        use crate::streamline::rr::energy;
+        if !energy::on() || p.stages.first().is_none_or(|stage| stage.shader.hash != "fd8393c7f4e0e3da") {
+            return;
+        }
+        let [_, Root::Table(table), ..] = self.roots_ref(true).as_slice() else { return };
+        if let Some(View::Unordered(rays, _, _)) = crate::descriptor::view(table + 136 * 4) {
+            energy::note_rays(rays);
+        }
+    }
+
+    /// Runs [`crate::streamline::rr::energy::apply`] right after `4031c6c05fa7ec48` so the
+    /// lighting reads per-pixel samples whose mean matches the title's two-stage weighted mean.
+    fn reflection_energy_after(&mut self, list: &HostList, p: &HostPipeline, indirect: bool) {
+        use crate::streamline::rr::energy;
+        if !energy::on() || !CURRENT_REFLECTION_RESOLVE.load(Ordering::Relaxed)
+            || p.stages.first().is_none_or(|stage| stage.shader.hash != "4031c6c05fa7ec48")
+        {
+            return;
+        }
+        let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice() else { return };
+        let (scene, table) = (*scene, *table);
+        let [Some(View::Shader(samples, _)), Some(View::Shader(material, mat_words)),
+             Some(View::Unordered(lit, 0, _)), Some(View::Unordered(alias, 0, _))] =
+            [48, 96, 120, 136].map(|slot| crate::descriptor::view(table + slot * 4))
+        else {
+            return;
+        };
+        if samples == lit || lit != alias {
+            return;
+        }
+        let Some(View::Shader(exposure, exp_words)) = crate::descriptor::view(scene + 688 * 4) else { return };
+        let read_f32 = |view: &Option<View>, at: u64| -> Option<f32> {
+            let (address, size) = match view.as_ref()? {
+                View::Constant(address, size) => (*address, u64::from(*size)),
+                buffer => {
+                    let (_, address, size) = crate::descriptor::host::buffer_copy(buffer)?;
+                    (address, size)
+                }
+            };
+            let mut bytes = [0u8; 4];
+            (size >= at + 4 && crate::host::read_into((address + at) as *const u8, &mut bytes))
+                .then(|| f32::from_le_bytes(bytes))
+        };
+        let frame = crate::descriptor::view(scene + 1032 * 4);
+        let scales = crate::descriptor::view(scene + 176 * 4);
+        let (Some(in_scale), Some(out_scale), Some(s1_const), Some(s2_const)) = (
+            read_f32(&scales, 0),
+            read_f32(&scales, 4),
+            read_f32(&frame, 0x190),
+            read_f32(&frame, 0x90),
+        ) else {
+            return;
+        };
+        let constants = energy::Constants {
+            in_scale,
+            out_scale,
+            s1_const,
+            s2_const,
+            spatial_taps: read_f32(&frame, 0x74).unwrap_or(2.0),
+        };
+        if indirect {
+            unsettle_indirect(list);
+        }
+        if energy::apply(list, samples, material, mat_words, exposure, exp_words, lit, constants) {
+            #[cfg(feature = "diagnostics")]
+            if let Some(present) = crate::capture::RrSequence::reflection_present() {
+                crate::capture::RrSequence::reflection_stages(list, "energy", table, false, present);
+            }
+            self.replay(list);
+        }
     }
 
     /// For [`darner_shader::emit::limit_blend`]: at `CS_GenerateMaterialMasks` its roughness term's
@@ -11036,6 +11115,7 @@ impl State {
                 };
                 if reflection_camera {
                     self.record_reflection_camera();
+                    self.note_reflection_rays(p);
                 }
                 if water {
                     self.note_water();
@@ -11110,6 +11190,9 @@ impl State {
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
         // execution held back is recorded first. (Not after one joined to
         // the run before: the tables noted are another program's.)
+        if kind == DISPATCH && !joined && max != 0 {
+            self.reflection_energy_after(list, p, true);
+        }
         if kind == DISPATCH
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
