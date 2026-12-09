@@ -751,12 +751,12 @@ is left alone, and said so.
 `darner.exe play --set DARNER_NO_VIGNETTE=1 --set DARNER_NO_SCREEN_GRADIENT=1`, or the same
 `NAME=1` lines in `darner-settings.txt`.
 
-The same page's WEATHER row (GAME by default) set to VARIED is `DARNER_WEATHER=classic`: the
-weather that stays the same sunny day after day walks every weather type on the game clock
-instead, so rain, storms and fog return; seasons and story chapters are no longer followed. It
-patches six places of the 1.0.2.1 executable (all compared first; another build is left alone)
-and takes effect at the next start. ZiZc3's VI-Patch "Weather fix Classic", as the port source carries
-it for this build.
+The same page's WEATHER row (STOCK by default: the game as shipped) set to DYNAMIC is
+`DARNER_WEATHER=dynamic`: it repairs the game's own weather code, so weather a mission or a
+script forced is handed back and the weather cycle, with its seasons and story chapters, runs
+again. It changes eleven places of the 1.0.2.1 executable (one three-byte rewrite and ten
+detours, all compared first; another build is left alone) and takes effect at the next start;
+it changes nothing in a save. sov87's larp-weather-fix (GPL-3.0-or-later), ported in #863.
 
 ## Every DARNER_ setting
 

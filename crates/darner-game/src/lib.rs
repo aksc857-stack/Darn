@@ -782,8 +782,8 @@ mod tests {
         assert!(checked > 0, "no build has the rain height range");
     }
 
-    /// The weather fix (`darner_loader::weather`, `DARNER_WEATHER=classic`):
-    /// its six rewrites, apart from every other change to title code the
+    /// The weather fix (`darner_loader::weather`, `DARNER_WEATHER=dynamic`):
+    /// its rewrite and ten detours, apart from every other change to title code the
     /// tables know (`subrender`'s, the range allocator's, the audio lock's and
     /// the console instructions' too), and from one another.
     #[cfg(windows)]

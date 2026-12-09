@@ -760,8 +760,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_NO_SCREEN_OVERLAY", label: "menu.setting.screen_overlay", values: EFFECT, live: false },
     Item { var: "DARNER_NO_LENS_FLARE", label: "menu.setting.lens_flare", values: EFFECT, live: false },
     Item { var: "DARNER_NO_DOF", label: "menu.setting.depth_of_field", values: EFFECT, live: false },
-    // The weather fix of VI-Patch, read at the start (`darner_loader::weather`).
-    Item { var: "DARNER_WEATHER", label: "menu.setting.weather", values: &[("", "menu.option.weather.game"), ("classic", "menu.option.weather.varied")], live: false },
+    // The weather fix (after larp-weather-fix), read at the start (`darner_loader::weather`).
+    Item { var: "DARNER_WEATHER", label: "menu.setting.weather", values: &[("", "menu.option.weather.stock"), ("dynamic", "menu.option.weather.dynamic")], live: false },
     // TOOLS: where our files are kept (`folder_choices`).
     Item { var: HOME_ROW, label: "menu.setting.data_folder", values: &[("", "menu.option.data_folder.default")], live: false },
     Item { var: CACHE_ROW, label: "menu.setting.shader_cache_folder", values: &[("", "menu.option.shader_cache_folder.default")], live: false },
