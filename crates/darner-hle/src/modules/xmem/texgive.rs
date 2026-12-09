@@ -732,6 +732,51 @@ pub(crate) fn content_name(at: usize, len: usize) -> Option<u64> {
     (next == end).then(|| h.finish())
 }
 
+/// Why pages were or were not given up, counted, logged every 5 s.
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static WHY_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn why(i: usize) {
+    WHY[i].fetch_add(1, Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let last = WHY_LOGGED.load(Relaxed);
+    if now >= last + 5000 && WHY_LOGGED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let w: Vec<u64> = WHY.iter().map(|w| w.load(Relaxed)).collect();
+        tracing::info!(
+            give_no_physical_pieces = w[0],
+            give_page_without_record = w[1],
+            give_no_whole_4k_recorded = w[2],
+            give_page_tried = w[3],
+            written_with_replay = w[4],
+            written_without_replay = w[5],
+            written_page_not_in_table = w[6],
+            written_page_recorded = w[7],
+            given_kb = COUNTS[1].load(Relaxed) >> 10,
+            refused_kb = COUNTS[4].load(Relaxed) >> 10,
+            trimmed_kb = COUNTS[6].load(Relaxed) >> 10,
+            "texture discard, title side (DARNER_TEX_DISCARD)"
+        );
+        let r: Vec<u64> = REASONS.iter().map(|r| r.load(Relaxed) >> 12).collect();
+        tracing::info!(
+            pages_given = r[R_GIVEN],
+            refused_not_mapped = r[R_NOT_MAPPED],
+            refused_title_view = r[R_REFUSED_TITLE],
+            refused_title_view_error = LAST_ERROR[0].load(Relaxed),
+            refused_window = r[R_REFUSED_WINDOW],
+            refused_window_error = LAST_ERROR[1].load(Relaxed),
+            partial_taken_back = r[R_PARTIAL_UNDONE],
+            partial_given = r[R_PARTIAL_GIVEN],
+            raced_title_write = r[R_RACED],
+            restored_intact = r[R_INTACT],
+            restored_made = r[R_MADE],
+            restored_left_written = r[R_FOREIGN],
+            restored_left_title_wrote = r[R_TITLE_WROTE],
+            restored_without_source = r[R_WITHOUT],
+            "texture discard pages, 4 KiB each (DARNER_TEX_DISCARD)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SUB, covered, inside, meeting, runs};
@@ -775,50 +820,5 @@ mod tests {
         assert!(covered(&spans, 0, super::PAGE));
         trim(&mut spans, 0, super::PAGE);
         assert!(spans.is_empty());
-    }
-}
-
-/// Why pages were or were not given up, counted, logged every 5 s.
-static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static WHY_LOGGED: AtomicU64 = AtomicU64::new(0);
-
-fn why(i: usize) {
-    WHY[i].fetch_add(1, Relaxed);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let last = WHY_LOGGED.load(Relaxed);
-    if now >= last + 5000 && WHY_LOGGED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-        let w: Vec<u64> = WHY.iter().map(|w| w.load(Relaxed)).collect();
-        tracing::info!(
-            give_no_physical_pieces = w[0],
-            give_page_without_record = w[1],
-            give_no_whole_4k_recorded = w[2],
-            give_page_tried = w[3],
-            written_with_replay = w[4],
-            written_without_replay = w[5],
-            written_page_not_in_table = w[6],
-            written_page_recorded = w[7],
-            given_kb = COUNTS[1].load(Relaxed) >> 10,
-            refused_kb = COUNTS[4].load(Relaxed) >> 10,
-            trimmed_kb = COUNTS[6].load(Relaxed) >> 10,
-            "texture discard, title side (DARNER_TEX_DISCARD)"
-        );
-        let r: Vec<u64> = REASONS.iter().map(|r| r.load(Relaxed) >> 12).collect();
-        tracing::info!(
-            pages_given = r[R_GIVEN],
-            refused_not_mapped = r[R_NOT_MAPPED],
-            refused_title_view = r[R_REFUSED_TITLE],
-            refused_title_view_error = LAST_ERROR[0].load(Relaxed),
-            refused_window = r[R_REFUSED_WINDOW],
-            refused_window_error = LAST_ERROR[1].load(Relaxed),
-            partial_taken_back = r[R_PARTIAL_UNDONE],
-            partial_given = r[R_PARTIAL_GIVEN],
-            raced_title_write = r[R_RACED],
-            restored_intact = r[R_INTACT],
-            restored_made = r[R_MADE],
-            restored_left_written = r[R_FOREIGN],
-            restored_left_title_wrote = r[R_TITLE_WROTE],
-            restored_without_source = r[R_WITHOUT],
-            "texture discard pages, 4 KiB each (DARNER_TEX_DISCARD)"
-        );
     }
 }
