@@ -294,7 +294,7 @@ pub(in crate::streamline) fn prepare(host: &HostList, render: [u32; 2], current:
     let pairs = unsafe { store.pairs.GetGPUVirtualAddress() };
     let words = owners.filter(|_| on() && TAKEN.load(Relaxed) != 0).and_then(|owners| {
         let known = WORDS.lock().unwrap_or_else(|e| e.into_inner());
-        
+
         let (_, buffer, offset, bytes) = known.iter().find(|k| k.0 == owners)?;
         (*bytes == u64::from(render[0]) * u64::from(render[1]) * 12).then(|| {
             host.keep(buffer);

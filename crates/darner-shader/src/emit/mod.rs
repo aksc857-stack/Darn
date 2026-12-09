@@ -409,8 +409,36 @@ pub fn limit_blend() -> bool {
     *ON.get_or_init(|| own_rays() && !rough_rays() && std::env::var_os("DARNER_RR_LIMIT_BLEND").is_some_and(|v| v == "1"))
 }
 
-/// `USER_REFLECTION_RESOLVE` dwords of [`limit_blend`]: 1 to 4 the masks' frame constants
-/// 0x100..0x10c as float bits, 5 the heap offset of the masks pass' scene table dword 432 (its
+/// The most luminance of an opaque reflection sample with its own ray, in units of the current
+/// screen-probe term of `CS_FinalGather` at that pixel (`DARNER_RR_REFLECTION_LIMIT=<factor>`, `0`:
+/// no limit). The title's resolves average in a compressed space: a bright sample among dark ones
+/// counts for little, and a surround that is bright as a whole keeps its level. Kitchen floor
+/// with window glare (save SARC0001, roughness 0.24): the mean sample is 2.0 times the probe term
+/// and the limit keeps 0.51 of the samples' sum; floor over wall in the picture is 2.6 to 2.9,
+/// against 2.6 to 2.8 with stock DLSS Super Resolution and 3.9 with no limit. Car paint in the sun
+/// (SARC0012): the mean sample is 1.1 times the probe term and 0.95 stays.
+pub fn reflection_limit() -> Option<f32> {
+    static LIMIT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let factor = match std::env::var("DARNER_RR_REFLECTION_LIMIT") {
+            Ok(text) => text.trim().parse().ok()?,
+            Err(_) => 2.0,
+        };
+        (own_rays() && factor > 0.0).then_some(factor)
+    })
+}
+
+/// [`reflection_limit`] where the probe term holds less: the limit in units of `1 / s`, the
+/// luminance at which the compression `x / (1 + s·Y(x))` of the title's resolve saturates.
+pub(crate) const REFLECTION_LIMIT_DARK: f32 = 0.35;
+
+/// The final gather samples the probe at every pixel and the host notes its view.
+pub fn probe_term() -> bool {
+    limit_blend() || reflection_limit().is_some()
+}
+
+/// `USER_REFLECTION_RESOLVE` dwords of [`limit_blend`] and [`reflection_limit`]: 1 to 4 the masks'
+/// frame constants 0x100..0x10c as float bits, 5 the heap offset of the masks pass' scene table dword 432 (its
 /// stencil), 6 the heap offset of the current screen-probe term (slot-1 table dword 88 of
 /// `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`). 0 before the passes ran: `t` is 0.
 pub const LIMIT_BLEND_WORDS: [u32; 6] = [1, 2, 3, 4, 5, 6];
@@ -425,9 +453,8 @@ const FINAL_GATHER: [[u8; 16]; 2] = [
     [0xf7, 0x5c, 0x3d, 0x45, 0x4a, 0x44, 0xe1, 0xf9, 0x4d, 0xeb, 0xb9, 0xa7, 0x0c, 0xa6, 0x25, 0x27],
 ];
 
-/// With [`limit_blend`] the final gather samples the probe at every pixel.
 pub(crate) fn probe_everywhere(digest: [u8; 16]) -> bool {
-    FINAL_GATHER.contains(&digest) && limit_blend()
+    FINAL_GATHER.contains(&digest) && probe_term()
 }
 
 pub fn probe_everywhere_for(container: &[u8]) -> bool {

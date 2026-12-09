@@ -693,6 +693,10 @@ fn shader_variant_with(
         if emit::limit_blend() {
             variant.update(b"DARNER_RR_LIMIT_BLEND roughness of dword 96, stencil of the masks pass, probe term of the final gather");
         }
+        if let Some(factor) = emit::reflection_limit() {
+            variant.update(b"DARNER_RR_REFLECTION_LIMIT in units of the probe term");
+            variant.update(&factor.to_bits().to_le_bytes());
+        }
         *variant.finalize().as_bytes()
     } else {
         key
@@ -700,7 +704,7 @@ fn shader_variant_with(
     let key = if emit::probe_everywhere_for(container) {
         let mut variant = blake3::Hasher::new();
         variant.update(&key);
-        variant.update(b"DARNER_RR_LIMIT_BLEND probe term at every pixel");
+        variant.update(b"probe term at every pixel");
         *variant.finalize().as_bytes()
     } else {
         key
@@ -1673,6 +1677,7 @@ mod tests {
             // The opaque resolve and the final gather, keyed through `raw_reflection_for` and
             // `probe_everywhere_for`.
             "DARNER_RR_LIMIT_BLEND",
+            "DARNER_RR_REFLECTION_LIMIT",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
             // In `host_settings` (triangles only, with DARNER_HW_RT=1).

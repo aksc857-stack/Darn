@@ -7656,12 +7656,12 @@ impl State {
         self.finish_depth_writes(list);
     }
 
-    /// For [`darner_shader::emit::limit_blend`]: at `CS_GenerateMaterialMasks` its roughness term's
+    /// For [`darner_shader::emit::probe_term`]: at `CS_GenerateMaterialMasks` its roughness term's
     /// constants (bytes 0x100..0x10c of the CBV at scene table dword 1376) and the heap offset of
     /// its stencil view (scene table dword 432); at `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`
     /// the heap offset of its current probe term (slot-1 table dword 88).
     fn note_limit_blend(&self, p: &HostPipeline) {
-        if !darner_shader::emit::limit_blend() {
+        if !darner_shader::emit::probe_term() {
             return;
         }
         let roots = self.roots_ref(true);
