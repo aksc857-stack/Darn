@@ -32,6 +32,8 @@
 //! these moves with the park alone (`=1`) too, against a target that follows
 //! DXGI's budget: a twentieth of it under it, 256 MB at least
 //! (`crate::pool::card_guard_target`; with `=2` the lower of the two).
+//! With the park alone it brings back only the copies it parked: those the
+//! park made in the PC's memory stay there, as without the guard.
 //!
 //! With the guard, over its target, the card's texture blocks are compacted
 //! too (`DARNER_CARD_COMPACT`, `crate::pool::card_compact_on`): a block is
@@ -219,12 +221,26 @@ struct Candidate {
     /// Moved lately ([`PROTECT_MS`]): not parked or promoted again, though
     /// compaction still moves it out of a block it empties.
     protected: bool,
+    /// In the PC's memory because a move parked it ([`super::Hosted::park`]),
+    /// not because the park placed it there when it was made.
+    moved_out: bool,
 }
 
 impl Candidate {
     /// Whether parking or promotion may take it.
     fn movable(&self) -> bool {
         !self.busy && !self.protected && self.bytes >= LEAST
+    }
+
+    /// Whether promotion may take it: a parked copy, and with the card guard
+    /// alone (no `moves`, `DARNER_TEX_PARK=1`) only one a move parked. The
+    /// park alone never moves a copy it made in the PC's memory, and the
+    /// guard's target is above the park's own (with ReBAR on, 14.4 GB of a
+    /// 15.1 GB budget against 12.9 GB): copies the guard brought back that it
+    /// had never parked came over the park's target, and signs and walls in
+    /// view showed their lowest levels (kit runs of 2026-12-09).
+    fn promotable(&self, moves: bool) -> bool {
+        self.parked && self.movable() && (moves || self.moved_out)
     }
 }
 
@@ -327,7 +343,7 @@ fn tick() {
             !crate::host::long_ago(c.used, RECENT_MS, 0) || uses.get(&c.raw).is_some_and(|s| s.used)
         };
         let chosen =
-            choose_promote(found.iter().filter(|c| c.parked && c.movable() && wanted(c)).copied().collect(), promote_room);
+            choose_promote(found.iter().filter(|c| c.promotable(on()) && wanted(c)).copied().collect(), promote_room);
         moved.extend(move_copies(&chosen, To::Card));
     }
     // Compaction: what parking took this look leaves the card; the rest of
@@ -520,6 +536,7 @@ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate>
                 len: piece.map_or(bytes, |(_, len)| len),
                 busy,
                 protected: protected.contains(&at),
+                moved_out: r.host.park.load(Relaxed),
             });
         }
         drop(all);
@@ -603,7 +620,34 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn c(at: usize, bytes: u64, used: u64, block_full: u64) -> Candidate {
-        Candidate { at, raw: at + 1, bytes, used, parked: false, block_full, block: None, len: bytes, busy: false, protected: false }
+        Candidate {
+            at,
+            raw: at + 1,
+            bytes,
+            used,
+            parked: false,
+            block_full,
+            block: None,
+            len: bytes,
+            busy: false,
+            protected: false,
+            moved_out: false,
+        }
+    }
+
+    /// The moves (`DARNER_TEX_PARK=2`) bring back any parked copy; the card
+    /// guard alone only the copies a move parked, never one the park made
+    /// in the PC's memory.
+    #[test]
+    fn the_card_guard_alone_brings_back_only_what_it_parked() {
+        let made_parked = Candidate { parked: true, ..c(1, MIB, 0, 0) };
+        let moved_out = Candidate { moved_out: true, ..made_parked };
+        assert!(made_parked.promotable(true) && moved_out.promotable(true));
+        assert!(!made_parked.promotable(false));
+        assert!(moved_out.promotable(false));
+        // Never a card copy, nor a parked one a list holds.
+        assert!(!c(1, MIB, 0, 0).promotable(true));
+        assert!(!Candidate { busy: true, ..moved_out }.promotable(false));
     }
 
     /// Parking and promotion take neither a copy a list holds now nor one
