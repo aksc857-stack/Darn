@@ -238,13 +238,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_LAZY_NARROW", "1"),
     ("DARNER_TABLE_SAME", "1"),
     // D6b (#693), 12-09: DARNER_TABLEFILL and DARNER_COMPUTE_QUEUE stay off (unset).
-    // TABLEFILL=1 on main 35006bc3, 6 alternating 7-min walks, RTX 5080 under
-    // Proton: fps median 34.7-37.0 off, 35.9-38.0 on (+3.5% in the mean), on
-    // ahead in 5 of 6; the ranges overlap and the gain is under the noise floor
-    // of T7 (#817), so no difference. COMPUTE_QUEUE=1 changes nothing on main's
-    // defaults: every compute submission holds work of the layer's own and stays
-    // on the direct queue (0.0 a frame on the second queue in every line of two
-    // runs). Both stay for DARNER_PORT_PROFILE (port_profile.rs).
+    // TABLEFILL=1 on main 35006bc3, alternating 7-min walks under Proton: RTX 5080
+    // without TEST_PROFILE, 6 rounds, fps median 34.7-37.0 off, 35.9-38.0 on (+3.5%
+    // in the mean, under the noise floor of T7, #817); RTX 4060 Laptop with it, 2
+    // rounds, 8.9 off, 7.8 on (-13%). No gain on either. COMPUTE_QUEUE=1 changes
+    // nothing on main's defaults, with TEST_PROFILE or without: every compute
+    // submission holds work of the layer's own and stays on the direct queue (0.0
+    // a frame on the second queue in every line of three runs). Both stay for
+    // DARNER_PORT_PROFILE (port_profile.rs).
     ("DARNER_CARD_CPU_FILE", "1"),
     // Not the #3838 copy-back classes (DARNER_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
