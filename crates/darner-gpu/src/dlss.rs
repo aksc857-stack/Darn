@@ -928,9 +928,11 @@ pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, descript
         );
     }
     let upper = description.to_ascii_uppercase();
+    // The Turing Quadro RTX 4000/5000 share these prefixes with newer cards;
+    // the RTX 3050 A Laptop is Ada despite its 30-series name.
     if upper.contains("BLACKWELL")
-        || upper.contains("RTX 40")
-        || upper.contains("RTX 50")
+        || upper.contains("RTX 3050 A LAPTOP")
+        || (!upper.contains("QUADRO RTX") && !upper.contains("TITAN RTX") && (upper.contains("RTX 40") || upper.contains("RTX 50")))
         || upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA")
     {
         return false;
@@ -1990,9 +1992,14 @@ mod tests {
         assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
         assert!(!is_pre_ada_nvidia_adapter(0x8086, 0xe20b, "Intel(R) Arc(TM) B580 Graphics"));
         // Device id 0: the description decides.
-        for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA A100", "NVIDIA GeForce RTX 3080 Ti Laptop GPU", "NVIDIA RTX A5000"] {
+        for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA A100", "NVIDIA GeForce RTX 3080 Ti Laptop GPU", "NVIDIA RTX A5000", "Quadro RTX 4000", "Quadro RTX 5000", "NVIDIA GeForce RTX 3050 Laptop GPU"] {
             assert!(is_pre_ada_nvidia_adapter(0x10de, 0, name), "{name}");
         }
+        // Same names by PCI id (Altroo, larpcity/larp#2546).
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0x1eb1, "Quadro RTX 4000"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0x1eb0, "Quadro RTX 5000"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 3050 A Laptop GPU"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0x28a3, "NVIDIA GeForce RTX 3050 A Laptop GPU"));
         for name in ["NVIDIA GeForce RTX 4080", "NVIDIA GeForce RTX 5090", "NVIDIA RTX 4000 Ada Generation"] {
             assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, name), "{name}");
         }
