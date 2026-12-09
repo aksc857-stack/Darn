@@ -951,6 +951,9 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
+            // Before the warm, as the start that opened the window looked: with the pipeline book
+            // on and none to make from, no mark below (`play::preload_leaves_mark`).
+            let leaves = play::preload_leaves_mark();
             warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)?;
             // Every known pipeline made, for the whole title: what the first start's preload
@@ -959,7 +962,7 @@ fn main() -> Result<()> {
             // DARNER_WARM_SHARED: here in the environment only (the window's child gets it from the
             // start's settings, which `prepare` puts there), so given, not read again.
             if !used && whole_title {
-                play::record_preload(warm::shared_on());
+                play::record_preload(warm::shared_on(), leaves);
             }
             Ok(())
         }

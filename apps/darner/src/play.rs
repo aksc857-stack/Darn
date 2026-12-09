@@ -850,12 +850,9 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
-    // Looked at before the preload runs: whether it has a pipeline book to make from
-    // ([`mark_to_write`]). A cache folder that cannot be told counts as having one, as before.
-    let book = match darner_core::Config::load() {
-        Ok(cfg) => has_book(&cfg.cache_dir.join("pipelines")),
-        Err(_) => true,
-    };
+    // Looked at before the preload runs ([`mark_to_write`]); the `darner preload` it starts looks
+    // the same way before its warm, since it writes the same mark ([`record_preload`]).
+    let leaves = preload_leaves_mark();
     // In a window of its own (`preload_ui`): how far it is, and a button to play now.
     let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
@@ -875,24 +872,49 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     if !matches!(&done, Ok(s) if s.success()) {
         keep_progress(warmup_mark);
     }
-    finish_preload(done, mark_to_write(warmup_mark, book), began.elapsed().as_secs_f64() / 60.0);
+    finish_preload(done, mark_to_write(warmup_mark, leaves), began.elapsed().as_secs_f64() / 60.0);
 }
 
 /// Whether a preload has a pipeline book to make from: `known-pipelines.bin` in the cache's
 /// `pipelines` folder. Without one (a fresh cache, `darner clear-shaders`, a folder deleted by
-/// hand) a preload ends at once with nothing made, and the game records the book as it plays.
+/// hand) a preload makes no pipelines (it still translates the title's shaders), and the game
+/// records the book as it plays.
 fn has_book(pipelines: &Path) -> bool {
     pipelines.join("known-pipelines.bin").is_file()
 }
 
-/// The mark a preload that ended well writes: none when it had no pipeline book to make from
-/// (`book` false). Written then, as before, it told every later start of this exe that its
-/// shaders were preloaded: none opened the window again, and each pipeline was made when the
-/// game first used it, run after run, until F1's PRELOAD SHADERS (reported on v2026.12.08.01:
-/// frames of 0.5 to 8 s about 8 times a minute after `darner clear-shaders`). Left unwritten, the
-/// next start asks again, and preloads from the book the run recorded.
-fn mark_to_write(mark: Option<&Path>, book: bool) -> Option<&Path> {
-    mark.filter(|_| book)
+/// Whether a preload that ends well leaves its done mark: it had a pipeline book to make from, or
+/// this start keeps none (`book_on` false: `DARNER_PIPELINE_BOOK` other than 1, which README lists
+/// for a player to set). With the book off no run writes one, so a mark left unwritten for want
+/// of it would open the preload window at every start, each time with no pipeline to make (the
+/// "window opens on every start" of #128): it is written then, once per exe, as before.
+fn leaves_mark(pipelines: &Path, book_on: bool) -> bool {
+    has_book(pipelines) || !book_on
+}
+
+/// [`leaves_mark`] for this start's cache and settings, looked at before a preload makes anything:
+/// by the start that opens the preload window ([`preload`]) and by the `darner preload` the window
+/// runs, which writes the same mark ([`record_preload`]). The switch as the title's run reads it
+/// (darner-gpu `pipeline/known.rs`, on only when exactly 1), from the environment `prepare` put
+/// the start's settings into (`apply_defaults` the plain ones, for a `darner preload` from a
+/// shell). A cache folder that cannot be told counts as having a book, as before.
+pub(crate) fn preload_leaves_mark() -> bool {
+    let book_on = std::env::var_os("DARNER_PIPELINE_BOOK").is_some_and(|v| v == "1");
+    match darner_core::Config::load() {
+        Ok(cfg) => leaves_mark(&cfg.cache_dir.join("pipelines"), book_on),
+        Err(_) => true,
+    }
+}
+
+/// The mark a preload that ended well writes: none when it leaves none ([`leaves_mark`] false:
+/// no pipeline book to make from, with the book on). Written then, as before, it told every later
+/// start of this exe that its shaders were preloaded: none opened the window again, and each
+/// pipeline was made when the game first used it, run after run, until F1's PRELOAD SHADERS
+/// (reported on v2026.12.08.01: frames of 0.5 to 8 s about 8 times a minute after
+/// `darner clear-shaders`). Left unwritten, the next start asks again, and preloads from the book
+/// the run recorded.
+fn mark_to_write(mark: Option<&Path>, leaves: bool) -> Option<&Path> {
+    mark.filter(|_| leaves)
 }
 
 /// `DARNER_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
@@ -938,15 +960,25 @@ fn write_mark(mark: &Path) {
 /// `darner play` waits for ([`done_mark`], `shared`: DARNER_WARM_SHARED), so that start does not
 /// run the whole preload a second time (it did, 30.6 min, after a script's
 /// `darner preload <game folder> --all` that had just finished).
+/// The window's own `darner preload` (`preload_ui`) comes here too, and ends well only after it:
+/// `leaves` is [`preload_leaves_mark`] as it was before the warm, so that a preload with no
+/// pipeline book (with the book on) leaves no mark here either.
 /// Not with a named cache (benches, tests): the mark is for the default cache.
-pub(crate) fn record_preload(shared: bool) {
+pub(crate) fn record_preload(shared: bool, leaves: bool) {
     if darner_core::folders::cache_named() {
         return;
     }
     let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
     let by_content = shared.then(|| shared_mark(&home)).flatten();
-    if let Some(mark) = done_mark(&home, &program, by_content) {
-        write_mark(&mark);
+    record_preload_in(&home, &program, by_content, leaves);
+}
+
+/// [`record_preload`] under `home` for `program`: the mark [`done_mark`] names, if [`mark_to_write`]
+/// keeps it.
+fn record_preload_in(home: &Path, program: &Path, by_content: Option<PathBuf>, leaves: bool) {
+    let mark = done_mark(home, program, by_content);
+    if let Some(mark) = mark_to_write(mark.as_deref(), leaves) {
+        write_mark(mark);
     }
 }
 
@@ -3588,8 +3620,8 @@ mod tests {
         assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
-    /// A preload with no pipeline book made nothing: it leaves no mark, and the next start asks
-    /// again (the first preload on a fresh cache or after `darner clear-shaders`).
+    /// A preload with no pipeline book (and the book on) made no pipelines: it leaves no mark, and
+    /// the next start asks again (the first preload on a fresh cache or after `darner clear-shaders`).
     #[test]
     fn a_preload_without_a_pipeline_book_leaves_no_mark() {
         use std::os::windows::process::ExitStatusExt;
@@ -3603,7 +3635,7 @@ mod tests {
 
         // No book: a preload that ends well writes nothing, so this exe still asks.
         assert!(!has_book(&pipelines));
-        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), has_book(&pipelines)), 0.0);
+        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), leaves_mark(&pipelines, true)), 0.0);
         assert!(!mark.exists());
         assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
 
@@ -3611,12 +3643,71 @@ mod tests {
         std::fs::create_dir_all(&pipelines).unwrap();
         std::fs::write(pipelines.join("known-pipelines.bin"), [1u8; 8]).unwrap();
         assert!(has_book(&pipelines));
-        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), has_book(&pipelines)), 0.0);
+        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), leaves_mark(&pipelines, true)), 0.0);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
 
         // No mark asked for (a restart, a named cache): none either way.
         assert_eq!(mark_to_write(None, true), None);
+    }
+
+    /// The window's own `darner preload` writes the mark the start waits for (`record_preload`)
+    /// before it ends well, so before the start does: with the book on and none to make from it
+    /// writes none either, the exe's or the shared one (DARNER_WARM_SHARED), and the next start
+    /// still opens the window. Once the run has recorded a book, it writes the mark.
+    #[test]
+    fn the_preload_the_window_runs_leaves_no_mark_without_a_pipeline_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("darner.exe");
+        std::fs::write(&program, b"one build").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        let pipelines = dir.path().join("cache").join("pipelines");
+
+        // No book: nothing written, by the exe or by content.
+        record_preload_in(dir.path(), &program, None, leaves_mark(&pipelines, true));
+        record_preload_in(dir.path(), &program, Some(shared.clone()), leaves_mark(&pipelines, true));
+        assert!(!dir.path().join("warmed").exists());
+        assert!(window_mark(dir.path(), &program, None).is_some(), "the exe's mark");
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_some(), "the shared mark");
+
+        // The run recorded the book: the next preload makes from it and writes the mark.
+        std::fs::create_dir_all(&pipelines).unwrap();
+        std::fs::write(pipelines.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        record_preload_in(dir.path(), &program, None, leaves_mark(&pipelines, true));
+        assert!(window_mark(dir.path(), &program, None).is_none(), "the exe's mark");
+        record_preload_in(dir.path(), &program, Some(shared.clone()), leaves_mark(&pipelines, true));
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_none(), "the shared mark");
+    }
+
+    /// `DARNER_PIPELINE_BOOK=0` in a start's settings: no run writes a book, so the mark is written
+    /// without one, by the window's `darner preload` and by the start, once per exe as before.
+    /// Left unwritten, every start would open the window to make no pipelines (#128).
+    #[test]
+    fn a_start_with_the_pipeline_book_off_still_marks_its_preload() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pipelines = dir.path().join("cache").join("pipelines");
+        assert!(!has_book(&pipelines));
+        assert!(leaves_mark(&pipelines, false));
+        assert!(!leaves_mark(&pipelines, true));
+
+        // The window's `darner preload`.
+        let child = dir.path().join("one.exe");
+        std::fs::write(&child, b"build one").unwrap();
+        record_preload_in(dir.path(), &child, None, leaves_mark(&pipelines, false));
+        assert!(window_mark(dir.path(), &child, None).is_none());
+
+        // The start, once its preload ended well.
+        let start = dir.path().join("two.exe");
+        std::fs::write(&start, b"build two").unwrap();
+        let mark = warmup_mark(dir.path(), &start).unwrap();
+        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), leaves_mark(&pipelines, false)), 0.0);
+        assert!(warmup_mark(dir.path(), &start).is_none());
+
+        // Nor does the missing book ask for a preload: the next start opens no window.
+        assert!(!needs_pipelines(&pipelines));
     }
 
     #[test]
