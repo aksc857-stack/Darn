@@ -230,7 +230,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    defines: &[&str],
+    defines: &[String],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);

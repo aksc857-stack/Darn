@@ -1,11 +1,11 @@
 #[path = "../build_support/shader_defines.rs"]
 mod shader_defines;
 
-use shader_defines::{defines, same, stamp};
+use shader_defines::{RT_COUNTS, defines, same, stamp};
 
 #[test]
 fn only_diagnostics_builds_compile_the_ray_tracing_counters() {
-    assert_eq!(defines(true), ["-DDARNER_RT_COUNTS"]);
+    assert_eq!(defines(true), [format!("-D{RT_COUNTS}")]);
     assert!(defines(false).is_empty());
 }
 
