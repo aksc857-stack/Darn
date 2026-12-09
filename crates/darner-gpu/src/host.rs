@@ -621,6 +621,7 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod sendprep;
 pub(crate) mod specs;
 /// The benchmark record's row of every presented frame (`DARNER_BENCH_CSV`, `crate::bench`).
 pub(crate) mod frame_log;
@@ -10860,6 +10861,45 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        self.join_flight(lists, order, sent);
+        drop(submitted);
+    }
+
+    /// [`Host::execute_late`] for one group of a split submission
+    /// ([`sendprep`]): the caller holds the submission lock (`submitted`)
+    /// and entered the group's guard `active` before taking it.
+    fn execute_late_group(
+        &self,
+        submitted: &mut [u64; 2],
+        active: ActiveGuard,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+    ) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        late_threads();
+        let _submission = crate::submitzones::submission();
+        let bench_called = crate::bench::on().then(std::time::Instant::now);
+        let sent = {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            self.submit_locked(submitted, active, bench_called, &runs, true, false, queue, [0; 2])
+        };
+        let Some(sent) = sent else {
+            crate::list::recycle(lists, &order);
+            return;
+        };
+        self.join_flight(lists, order, sent);
+    }
+
+    /// The second half of [`Host::execute_late`]: the submission `sent` joins
+    /// the line of flights (the submission lock is held by the caller, which
+    /// lets it go afterwards, or sends the next group of a split submission
+    /// first: [`sendprep`]).
+    fn join_flight(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, sent: Sent) {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -10913,7 +10953,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11048,11 +11087,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let queue = if late { queue } else { crate::queues::GRAPHICS };
-        // Diagnostics, with the fed heap's check: the lists' host queue,
-        // for its lines (`crate::heapfeed::Reads::check`).
-        #[cfg(feature = "diagnostics")]
-        let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
@@ -11061,15 +11095,40 @@ impl Host {
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
+        // One submission at a time from preparation to copy-back: snapshots
+        // and the ranges shaders write are per host copy, not per submission.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.submit_locked(&mut submitted, active, bench_called, runs, late, own, queue, after)?;
+        Some((submitted, sent))
+    }
+
+    /// [`Host::submit`] with the submission lock `submitted` held by the
+    /// caller and the submission's guard `active` entered before it was
+    /// taken (the order [`Host::submit`] keeps), so [`sendprep`] can send
+    /// the groups of a split submission under one hold of the lock.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_locked(
+        &self,
+        submitted: &mut [u64; 2],
+        active: ActiveGuard,
+        bench_called: Option<std::time::Instant>,
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<Sent> {
+        let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // Diagnostics, with the fed heap's check: the lists' host queue,
+        // for its lines (`crate::heapfeed::Reads::check`).
+        #[cfg(feature = "diagnostics")]
+        let _fed = crate::heapfeed::Submitting::to(queue);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
-        // One submission at a time from preparation to copy-back: snapshots
-        // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11085,7 +11144,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
@@ -11096,7 +11155,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
-                self.settle(&mut submitted, why);
+                self.settle(submitted, why);
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
@@ -11235,7 +11294,7 @@ impl Host {
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
+                    self.settle(submitted, WHY_STALE);
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
@@ -11359,7 +11418,7 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(submitted, WHY_MOST);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
@@ -11435,7 +11494,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        self.sends_signal(submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -11495,7 +11554,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -11552,7 +11611,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`DARNER_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -11577,7 +11636,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -11705,7 +11764,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, submitted, &mut std::collections::HashSet::new());
         }
         hand_back(&back);
         if let Some(card) = card {
@@ -11743,11 +11802,9 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // What waited for this submission goes once the submission lock is
-        // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
-        // submission is done.
-        drop(submitted);
+        // What waited for this submission goes before the caller hears that
+        // the submission is done (with the lock still the caller's:
+        // [`Host::submit_locked`]).
         bury(this_submission);
         working(was_working);
         None
