@@ -486,7 +486,7 @@ it has been removed from the local observer. Scheduled screenshots missed
 the scene the user saw. Controllable gameplay, sustained FPS, long-run
 stability and a matched performance improvement remain unverified.
 
-## NVIDIA baseline: `main` for 30 minutes on an RTX 5080 (2026-12-08)
+## NVIDIA baseline: `main` for 30 minutes on an RTX 5080 (2026-12-08, before rebar merged)
 
 ROADMAP L2a: today's `main` under Proton on an NVIDIA card for 30 minutes,
 with frame rate and memory. The AMD (Mesa RADV) run is L2b.
@@ -496,12 +496,23 @@ with frame rate and memory. The AMD (Mesa RADV) run is L2b.
 | System | Arch, kernel 7.3.7, Ryzen 7 7800X3D, 30 GB RAM, KDE Plasma (Wayland) |
 | Card and driver | GeForce RTX 5080 16 GB (Resizable BAR on), NVIDIA 620.85.02 |
 | Proton | Proton Experimental 11.0-20261203b (`proton`'s `wine` directly, no Steam, no gamescope), with the wine server from "Wine server: memory views in a tree" above |
-| Build | `main` at `45958bfb`, cross-built with `cargo-xwin` (release), plus two input-only patches of the test harness (key release and the scripted stick) |
-| Start | `darner.exe run <exe> --execute --console series-x`, with `darner play`'s own defaults for this build passed as environment |
+| Build | `main` at `45958bfb` (before rebar's memory work merged), cross-built with `cargo-xwin` (release), plus two input-only patches of the test harness (key release and the scripted stick) |
+| Start | `darner.exe run <exe> --execute --console series-x`, with `darner play`'s `SETTINGS` table of this build passed as environment, `DARNER_VRAM_BUDGET_MB` replaced by hand (CPU mirrors on `/dev/shm`, 15 GB free, as `darner play` picks under Wine); every `DARNER_*` value set is in `settings.txt` attached to #877 |
 | Settings | Series X, 2560x1440 fullscreen, DLSS quality (scene 1706x960), no frame generation, ray tracing off (as the play log says), frame rate uncapped |
-| Wine settings | `VKD3D_CONFIG=no_descriptor_heap` (vkd3d-proton's descriptor heap left off: see #562), native `d3d12`/`d3d12core`/`dxgi` (Agility SDK) and `d3dcompiler_47`, NVIDIA's shader disk cache on, `DARNER_VRAM_BUDGET_MB=10500` set by hand (`darner play` would pick the card less 3 GB, about 13 GB, by itself under Wine: L8) |
-| Route | our own save (not the bench kit's), the same for every run; menus, the opening cutscene skipped, 150 s of walking forward, then standing in place until the end. Mostly a still scene: a city flight (the bench kit, Windows only) loads the card more |
+| Wine settings | `VKD3D_CONFIG=no_descriptor_heap` (vkd3d-proton's descriptor heap left off: see the note below); `WINEDLLOVERRIDES=d3d12=n;d3d12core=n;dxgi=n;d3dcompiler_47=n`, where `d3d12.dll` and `d3d12core.dll` are the vkd3d-proton files and `dxgi.dll` the DXVK file (v3.1.1-240-g9e57fa0b) that Proton Experimental 11.0-20261203b itself puts in the prefix's `system32` (byte for byte the same as its `files/lib/wine/vkd3d-proton` and `dxvk`), so no Agility SDK and nothing from outside Proton; `d3dcompiler_47.dll` is Microsoft's 10.0.22000.832, copied beside `darner.exe` from another Windows game's install, not the one winetricks installs ("Wine's own HLSL compiler" above); NVIDIA's shader disk cache on, `DARNER_VRAM_BUDGET_MB=10500` set by hand (`darner play` would pick the card less 3 GB, about 13 GB, by itself under Wine: L8) |
+| Route | my own save (not the bench kit's), the same for every run; menus, the opening cutscene skipped, 150 s of walking forward, then standing in place until the end. Mostly a still scene: a city flight (the bench kit, Windows only) loads the card more |
 | Runs | 1 counted run of 1869 s in the world, after one 7-minute run of the same build to fill the shader caches |
+
+`no_descriptor_heap` on an RTX 50 card: "GPU hangs" above saw `Xid 109` or
+`Xid 13` with it on an RTX 5070 Ti in 8 of 8 runs and says RTX 50 cards
+should leave it off. This RTX 5080 ran 31 minutes with it and the kernel log
+had no `Xid`, on a different driver and Proton (620.85.02 and Proton
+Experimental 11.0-20261203b here; 620.73.04 open module and GE-Proton11-16
+there): the hangs above do not come on every RTX 50 setup. It was set for
+#562's reason: with the descriptor heap on, this build's static samplers
+reach the driver only with each pipeline and in thread order, so NVIDIA's
+shader cache missed at every start and each start compiled all the
+pipelines again.
 
 Frame rate, from the per-frame record (`DARNER_BENCH_CSV`), from 30 s after
 the first frame with 1,000 draws:
@@ -525,7 +536,7 @@ Memory:
 
 - **The process** (the record's `proc_private_mb`): 6.75 to 6.77 GB for
   the first 15 minutes, then one step to 7.09 to 7.13 GB, flat to the end.
-- **The card** (the play log's card ledger, every 5 minutes): DXGI local
+- **The card** (the play log's card ledger, written every 5 s, read at 5-minute marks): DXGI local
   use 9,440 MB from minute 2, 9,545 MB from minute 17 to the end, of the
   10,500 MB budget; the ledger's sum 8,233 to 8,338 MB, `unaccounted`
   1,199 to 1,244 MB (no steps as in L6, which saw them with frame
@@ -542,5 +553,9 @@ The same route on the `main` of the day before (`8f2b058b`, 1849 s) gave
 9,370 MB, flat after minute 10.
 
 So on this PC `main` holds a steady frame rate and memory for 30 minutes
-of a mostly still scene. Not measured here: a moving route, frame
-generation, ray tracing, a card with less memory.
+of a mostly still scene. This was not stock Proton: the patched wine server
+("Wine server: memory views in a tree" measured 19.1 and 19.3 fps with it,
+13.7 and 15.3 without), Microsoft's `d3dcompiler_47` and a budget set by
+hand, so stock Proton Experimental should not be expected to reach 25 fps
+here. Not measured here: a moving route, frame generation, ray tracing, a
+card with less memory.
