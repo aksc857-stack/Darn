@@ -119,6 +119,7 @@ pub(crate) fn read_back_region(
                 SubresourceIndex: sub,
             },
         };
+        crate::texcopy::region(crate::texcopy::Cause::Tools, &to, &from, area.as_ref().map(std::ptr::from_ref));
         list.CopyTextureRegion(&to, 0, 0, 0, &from, area.as_ref().map(std::ptr::from_ref));
         Some((buffer, footprint))
     }
