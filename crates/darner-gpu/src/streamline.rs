@@ -2540,6 +2540,11 @@ pub(crate) fn camera_inputs_wanted() -> bool {
 /// restarts generation, whose history was made with the other (larp
 /// restarts its context on the switch, `dlssfg.rs:2010-2013`).
 static CAMERA_SOURCE: AtomicI8 = AtomicI8::new(-1);
+/// Whether the title's camera has reached a present yet: the first frame it
+/// does gets its line named once, whatever `CAMERA_SOURCE` read before it
+/// (a present with no pose stores `0`, so a first real feed after one must
+/// not lose the line to the switch branch).
+static CAMERA_PROVED: AtomicBool = AtomicBool::new(false);
 /// The last frame's view-and-projection, to make this frame's
 /// clip-to-previous-clip (larp keeps the earlier view for the same,
 /// `for_streamline`, `dlssfg.rs:2010-2014`).
@@ -3331,13 +3336,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 // on this switch, `dlssfg.rs:2010-2013`).
                 constants.reset = abi::TRUE;
                 tracing::info!(real, "DLSS Frame Generation: the camera inputs changed source, so generation restarts");
-            } else if last < 0 && real {
+            }
+            if real && !CAMERA_PROVED.swap(true, Relaxed) {
                 // The first present the title's camera reaches. Without it
                 // the run where poses arrive from the first frame and the
                 // run where none ever does log the same nothing, and a
                 // game test could not tell the two apart (the #844 A/B
                 // session on Windows, 2026-12-08: no line appeared, and
-                // nothing else said why).
+                // nothing else said why). Named once, and not from
+                // `last < 0` alone: the first run's poses can arrive a
+                // present after generation starts, and that first real
+                // feed reads as a source change from the stored `0` (the
+                // #844 session-2 run B1, 2026-12-09: the line above it
+                // fired, this one never did, and a tester grepping for
+                // proof would have called the run a miss).
                 tracing::info!("DLSS Frame Generation: generation receives the title's camera from this present");
             }
             match pose {
