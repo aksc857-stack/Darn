@@ -31,6 +31,9 @@
 //!
 //! A readback object's bytes (`crate::copyback`) stay on the drawing queue,
 //! behind what shaders of earlier submissions wrote, as in the port source.
+//! So do a taken buffer's copied out of a ReBAR pool on the card
+//! (`crate::shadow::OwnedSend::pooled`): the copy reads the pool when it
+//! runs, where earlier submissions' card work may write.
 //!
 //! The destinations are buffers made in the common state that no list of
 //! ours moves by a barrier: they promote to a copy destination on the copy
@@ -213,13 +216,15 @@ static EVER: AtomicBool = AtomicBool::new(false);
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own), its fence signals, the times a queue went behind the
 /// copies, those of them with a wait put on the queue, and the readback
-/// objects' sends on the drawing queue and their bytes.
-static COUNTS: [AtomicU64; 2 * COPY_CLASSES + 6] = [const { AtomicU64::new(0) }; 2 * COPY_CLASSES + 6];
+/// objects' sends on the drawing queue and their bytes, then the taken
+/// buffers' out of ReBAR pools there and theirs.
+static COUNTS: [AtomicU64; 2 * COPY_CLASSES + 8] = [const { AtomicU64::new(0) }; 2 * COPY_CLASSES + 8];
 const LISTS: usize = 2 * COPY_CLASSES;
 const SIGNALS: usize = LISTS + 1;
 const BEHIND: usize = LISTS + 2;
 const WAITS: usize = LISTS + 3;
 const READBACKS: usize = LISTS + 4;
+const POOLED: usize = LISTS + 6;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -540,8 +545,9 @@ static DIRECT: Mutex<Option<Direct>> = Mutex::new(None);
 ///   (`crate::heapfeed`), whichever threads queued them, go to the copy
 ///   queue in one send, in the order they were taken; the submission's lists
 ///   go behind them where they are sent ([`behind_copies`]);
-/// - a readback object's bytes go to the drawing queue (see the module's
-///   text), behind every submission published before (`super::wait_sent`).
+/// - a readback object's bytes, and a taken buffer's out of a ReBAR pool,
+///   go to the drawing queue (see the module's text), behind every
+///   submission published before (`super::wait_sent`).
 ///
 /// The upload buffers of their own and the copies they go into are kept
 /// until this submission has finished (`super::retire`; an arena's piece is
@@ -573,7 +579,7 @@ fn relay_ahead(host: &Host, number: u64, runs: &[&HostList]) {
         }
     }
     let owned_all = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-    let (owned, up): (Vec<_>, Vec<_>) = owned_all.into_iter().partition(|send| send.copy.readback().is_some());
+    let (owned, up): (Vec<_>, Vec<_>) = owned_all.into_iter().partition(|send| send.pooled || send.copy.readback().is_some());
     let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
     let total = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
     if total > 0 {
@@ -612,23 +618,24 @@ fn relay_ahead(host: &Host, number: u64, runs: &[&HostList]) {
         }
     }
     if !owned.is_empty() {
-        readbacks_send(host, owned);
+        drawing_queue_send(host, owned);
     }
 }
 
-/// The readback objects' uploads `owned`, in the order they were made (a
-/// later one holds later bytes), on the drawing queue behind what shaders
-/// of the submissions before wrote.
-fn readbacks_send(host: &Host, owned: Vec<crate::shadow::OwnedSend>) {
-    // Behind every submission published and not yet sent: their shaders'
-    // writes come first.
+/// The readback objects' uploads and the taken buffers' out of ReBAR pools,
+/// `owned`, in the order they were made (a later one holds later bytes), on
+/// the drawing queue behind what the submissions before wrote.
+fn drawing_queue_send(host: &Host, owned: Vec<crate::shadow::OwnedSend>) {
+    // Behind every submission published and not yet sent: their writes come
+    // first (shaders', and card steps' copies into pools, whose lists end
+    // with the barriers for it: `card_steps::pool_done`).
     wait_sent();
     let mut pool = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
     if pool.is_none() {
         // SAFETY: a plain fence of our own.
         match unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
             Ok(fence) => *pool = Some(Direct { fence, signalled: 0, idle: Vec::new() }),
-            Err(e) => fail(format_args!("no fence for the readback objects' sends ({e})")),
+            Err(e) => fail(format_args!("no fence for the drawing queue's sends of the relay ({e})")),
         }
     }
     let Some(direct) = pool.as_mut() else { return };
@@ -652,7 +659,7 @@ fn readbacks_send(host: &Host, owned: Vec<crate::shadow::OwnedSend>) {
             // What shaders of submissions before wrote, first.
             own.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             {
-                let _m = crate::marks::copy(&own.list, "ours: readback objects' bytes up");
+                let _m = crate::marks::copy(&own.list, "ours: readback objects' bytes up, taken buffers' out of pools");
                 for send in &owned {
                     own.list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -672,13 +679,14 @@ fn readbacks_send(host: &Host, owned: Vec<crate::shadow::OwnedSend>) {
             let _ = unsafe { host.queue.Signal(&direct.fence, direct.signalled) };
             direct.idle.push(own);
         }
-        Err(e) => fail(format_args!("readback objects' bytes could not be sent up ({e})")),
+        Err(e) => fail(format_args!("readback objects' and pooled taken buffers' bytes could not be sent up ({e})")),
     }
     drop(pool);
     host.card_sent();
-    count(READBACKS, owned.len() as u64);
-    count(READBACKS + 1, owned.iter().map(|s| s.len).sum());
     for send in owned {
+        let at = if send.pooled { POOLED } else { READBACKS };
+        count(at, 1);
+        count(at + 1, send.len);
         if send.own_buffer() {
             retire(send.upload);
         }
@@ -691,12 +699,12 @@ pub(super) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let c: [f64; 2 * COPY_CLASSES + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let c: [f64; 2 * COPY_CLASSES + 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let class = |i: usize| format!("{:.1} copies {:.2} MB", c[2 * i], c[2 * i + 1] / 1e6);
     tracing::info!(
         "DARNER_PORTED_CORE_UPLOAD: the copy queue per frame: the fed heap {}, buffer objects {}, taken buffers {}, pieces {}; \
          {:.1} lists, {:.1} fence signals; queues went behind the copies {:.1} times, {:.1} of them with a wait on the queue; \
-         readback objects on the drawing queue {:.1} copies {:.2} MB",
+         on the drawing queue: readback objects {:.1} copies {:.2} MB, taken buffers out of ReBAR pools {:.1} copies {:.2} MB",
         class(0),
         class(1),
         class(2),
@@ -707,6 +715,8 @@ pub(super) fn line(frames: f64) {
         c[WAITS],
         c[READBACKS],
         c[READBACKS + 1] / 1e6,
+        c[POOLED],
+        c[POOLED + 1] / 1e6,
     );
     ported_core_pieces::line(frames);
 }

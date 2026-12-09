@@ -13557,6 +13557,10 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// `upload` is a ReBAR pool's own buffer ([`pool_upload`]): the copy
+    /// reads the pool when it runs, so the caller sends it on the drawing
+    /// queue behind earlier submissions.
+    pub(crate) pooled: bool,
 }
 
 impl OwnedSend {
@@ -13598,8 +13602,8 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]),
 /// with the piece of upload memory cut for it, under the table's write lock
 /// before the copy is stored in the table ([`lookup_buffer`]). `Err` where
-/// upload memory must be made first (with no lock held). The one place the
-/// two locks nest, in this order.
+/// upload memory must be made first (with no lock held). The two locks nest
+/// only here and in [`pool_upload`] from `ported_make`, in this order.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
@@ -13620,17 +13624,38 @@ fn first_sends(
 /// v2026.12.08.01). False, with nothing queued, for bytes not wholly in a
 /// pool and for buffer and readback objects (whose bytes are hashed on the
 /// CPU).
+///
+/// The copy reads the pool when it runs, not at the lock's close, and the
+/// card can write a taken buffer's bytes there: a title copy partly over it
+/// is made in title memory (`list.rs`, counted as
+/// `crate::regions::Refused::CopyPart`), a window partly over it is the pool
+/// written in place (`crate::regions::window_over_taken`), and card steps
+/// copy into pools (`crate::rebar_pool::dest_buffer_of`). So these sends do
+/// not go to the relay's copy queue, which orders nothing sent before it:
+/// they go on the drawing queue behind every submission sent before, as
+/// readback objects' bytes do (`host/ported_core_upload.rs`), and the copy
+/// reads what those wrote. The CPU read this replaces (`host::read_title`)
+/// waited for none of them.
+///
+/// Start and length in whole 4-byte units, the card copy's unit as
+/// `rebar_pool::read_via_card` takes it; others go up on the CPU as before.
+/// `DARNER_REBAR_POOL_UPLOAD=0` sends every upload up on the CPU, as before
+/// (both sides of an A/B with one exe, or a way back).
 fn pool_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
+    // (One load without a pool.)
+    if !crate::rebar_pool::any() || !crate::toggled!("DARNER_REBAR_POOL_UPLOAD") {
+        return false;
+    }
     let at = shadow.start as usize;
-    // (4 bytes: the card copy's unit, as `rebar_pool::read_via_card` takes it.)
-    if shadow.uploaded.is_some() || shadow.readback.is_some() || !at.is_multiple_of(4) {
+    if shadow.uploaded.is_some() || shadow.readback.is_some() || !(at | shadow.len as usize).is_multiple_of(4) {
         return false;
     }
     let Some((pool, base)) = crate::rebar_pool::buffer_of(at, shadow.len as usize) else {
         return false;
     };
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: pool, offset: (at - base) as u64, len: shadow.len, arena: None });
+    let offset = (at - base) as u64;
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: pool, offset, len: shadow.len, arena: None, pooled: true });
     OWNED_WAITING.store(true, Ordering::Release);
     let i = why as usize * 2;
     OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
@@ -13744,7 +13769,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena, pooled: false });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -13788,7 +13813,7 @@ mod pool_upload_tests {
         let sends = owned_sends(1);
         let send = sends.iter().find(|s| Arc::ptr_eq(&s.copy, &taken)).expect("queued");
         assert!(crate::rebar_pool::is_buffer(&send.upload), "the pool's own buffer is the source");
-        assert_eq!((send.offset, send.len, send.own_buffer()), (at as u64, 0x3000, true));
+        assert_eq!((send.offset, send.len, send.own_buffer(), send.pooled), (at as u64, 0x3000, true, true));
         let outside = Arc::new(Shadow::owned_copy(0x10_0000, 0x3000, false).expect("a copy"));
         assert!(!pool_upload(&outside, Upload::Written), "outside every pool");
         drop(sends);
