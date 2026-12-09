@@ -13610,11 +13610,42 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// A taken buffer's bytes that lie wholly in a ReBAR pool (`crate::rebar_pool`)
+/// go up from the pool's own buffer: the card copies them ahead of the next
+/// submission ([`owned_sends`]; the clone of the pool's buffer is retired as a
+/// buffer of its own, held until the copy has run) and the CPU reads none. A
+/// CPU read of the pool is about 1 us: on the CPU these uploads were all of
+/// the pool's reads, about 8 MB a frame under [`OWNED_SENDS`], in runs where
+/// ReBAR on took the frame from about 40 ms to 150 ms (RTX 5080,
+/// v2026.12.08.01). False, with nothing queued, for bytes not wholly in a
+/// pool and for buffer and readback objects (whose bytes are hashed on the
+/// CPU).
+fn pool_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
+    let at = shadow.start as usize;
+    // (4 bytes: the card copy's unit, as `rebar_pool::read_via_card` takes it.)
+    if shadow.uploaded.is_some() || shadow.readback.is_some() || !at.is_multiple_of(4) {
+        return false;
+    }
+    let Some((pool, base)) = crate::rebar_pool::buffer_of(at, shadow.len as usize) else {
+        return false;
+    };
+    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: pool, offset: (at - base) as u64, len: shadow.len, arena: None });
+    OWNED_WAITING.store(true, Ordering::Release);
+    let i = why as usize * 2;
+    OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+    OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+    true
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`]). Upload
 /// memory is made with the lock let go (`crate::staging`).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if pool_upload(shadow, why) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -13736,6 +13767,33 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         s.staging.taken(send.arena, number);
     }
     sends
+}
+
+#[cfg(test)]
+mod pool_upload_tests {
+    use super::*;
+
+    /// A taken buffer in a ReBAR pool goes up as a card copy out of the pool's own buffer, at the
+    /// buffer's place in it; one outside every pool is left to the CPU. In a process of its own
+    /// (a pool steers the address space): `cargo test --release --locked -p darner-gpu --lib
+    /// pool_upload_tests -- --ignored --test-threads=1` (the game must not be running).
+    #[test]
+    #[ignore = "wants the card with GPU upload heaps, and a process of its own"]
+    fn a_taken_buffer_in_a_pool_goes_up_from_the_pool() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let base = crate::rebar_pool::make_on(&host.device, 4usize << 30, (1usize << 37) - 1, 64 << 20, 0).expect("a pool");
+        let at = 0x2_0100usize;
+        let taken = Arc::new(Shadow::owned_copy((base + at) as u64, 0x3000, false).expect("a copy"));
+        assert!(pool_upload(&taken, Upload::Written));
+        let sends = owned_sends(1);
+        let send = sends.iter().find(|s| Arc::ptr_eq(&s.copy, &taken)).expect("queued");
+        assert!(crate::rebar_pool::is_buffer(&send.upload), "the pool's own buffer is the source");
+        assert_eq!((send.offset, send.len, send.own_buffer()), (at as u64, 0x3000, true));
+        let outside = Arc::new(Shadow::owned_copy(0x10_0000, 0x3000, false).expect("a copy"));
+        assert!(!pool_upload(&outside, Upload::Written), "outside every pool");
+        drop(sends);
+        assert!(crate::rebar_pool::free(base));
+    }
 }
 
 /// Give a test a real upload resource as the parent found by buffer views.
@@ -14801,8 +14859,10 @@ fn ported_make(state: &mut Buffers, key: (u64, usize)) -> Option<Ported> {
         Plan::Fed(from, to) => return Some(Ported::Fed { bytes, from, to }),
     };
     let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+    // (Queued now, under the table's lock as `first_sends` would be: no later upload comes first.)
+    let pooled = first && pool_upload(&copy, Upload::First);
     let mut upload: Option<crate::staging::Made> = None;
-    let sends = if first {
+    let sends = if first && !pooled {
         loop {
             match first_sends(copy.len, &mut upload) {
                 Ok(sends) => break Some(sends),
@@ -14830,7 +14890,7 @@ fn ported_make(state: &mut Buffers, key: (u64, usize)) -> Option<Ported> {
     stage_changed(key.0, entry.end);
     match sends {
         Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-        None if first => no_upload(&copy),
+        None if first && !pooled => no_upload(&copy),
         None => {}
     }
     drop(upload);
