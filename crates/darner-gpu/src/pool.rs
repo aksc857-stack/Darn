@@ -1454,7 +1454,7 @@ fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
         0
     };
     let status = crate::residency::memory_status();
-    let phys_free = status.map(|s| s.ullAvailPhys);
+    let phys_free = status.map(|s| crate::residency::planned_free(s.ullAvailPhys));
     let instant_commit = status.map(|s| s.ullAvailPageFile);
     let critical = crate::residency::critical_commit();
     let headroom = park_shared_headroom(

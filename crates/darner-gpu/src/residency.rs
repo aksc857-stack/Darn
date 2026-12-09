@@ -2,6 +2,8 @@
 //! placement ledger: which heap class the API reports for the host buffers the layer creates, and
 //! which copies had to stay in system memory. With `DARNER_CARD_CLASSES=1` (off by default) it also
 //! writes larp's card-budget line ("The card's budget and its target" below); nothing decides from it.
+//! With `DARNER_RAM_BUDGET_MB=<MB>` (off unless given) the admission rules plan as on a PC of that
+//! much memory ("The PC's memory the layer plans with" below).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -273,9 +275,134 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+// --- The PC's memory the layer plans with -----------------------------------
+//
+// Every rule here that looks at the PC's memory looks at the whole PC: how much it has and what is
+// free of it. On a PC with much of it nothing is given back: with 12 GiB free, idle staging and
+// windows stay five minutes (`crate::host::keep_freed`), no pressure comes ([`next_pressure`]) and
+// the defaults are a large PC's ([`small_host_ram`], [`limited_host_ram`]). The card's memory has a
+// budget a player can set under the system's (`DARNER_VRAM_BUDGET_MB`); this is the same for the
+// PC's memory.
+//
+// `DARNER_RAM_BUDGET_MB=<MB>` (off unless given; at least 4,096): the layer plans as on a PC of that
+// much memory. The PC's memory counts as the budget when it has more ([`planned_total`]), and what
+// is free of it as what the process's own use leaves of the budget, when that is less than the PC
+// has free ([`planned_free`]). The process's use is its private working set, the "Memory" column of
+// Task Manager (its whole working set where Windows does not tell the private one).
+//
+// Nothing is refused for the budget and no new rule gives memory back: the rules that already do on
+// a PC short of memory run as they would there (the pressure trims of `Host::sweep_pass`, the idle
+// times of `crate::host::ram_idle_ms` and [`host_texture_idle_ms`], the spares of `crate::pool`, the
+// defaults sized by [`small_host_ram`]). A budget under what the title and the layer need at the
+// least keeps them running all the time. Commit is not planned with it: what is left to commit is
+// the system's as before ([`available_commit`]), and so are the memory guard's figures
+// (`crate::memguard`) and the lines that tell the PC's memory (`memory now:`, the bench's
+// `sys_avail_phys_mb`).
+
+/// The least budget of the PC's memory taken: a smaller one is raised to it.
+const RAM_BUDGET_LEAST: u64 = 4 * GIB;
+
+/// `DARNER_RAM_BUDGET_MB` as a budget in bytes: a whole number of MB, at least
+/// [`RAM_BUDGET_LEAST`]; none when not given, 0 or not a number.
+fn ram_budget_of(spec: Option<&str>) -> Option<u64> {
+    let mb = spec?.trim().parse::<u64>().ok().filter(|&mb| mb != 0)?;
+    Some(mb.saturating_mul(MIB).max(RAM_BUDGET_LEAST))
+}
+
+/// The budget of the PC's memory the layer plans with (`DARNER_RAM_BUDGET_MB`), if one is given.
+pub(crate) fn ram_budget() -> Option<u64> {
+    static BUDGET: OnceLock<Option<u64>> = OnceLock::new();
+    *BUDGET.get_or_init(|| ram_budget_of(std::env::var("DARNER_RAM_BUDGET_MB").ok().as_deref()))
+}
+
+/// Says the budget once, at the first [`refresh`] (the defaults sized by the PC's memory may be
+/// asked for before the log is there).
+fn say_ram_budget(pc: u64) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some(budget) = ram_budget() else { return };
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            budget_mib = budget >> 20,
+            pc_mib = pc >> 20,
+            "RAM budget (DARNER_RAM_BUDGET_MB): the layer plans as on a PC of that much memory; its own use (the private working set) counts against it, and what its rules call free is what that use leaves of the budget"
+        );
+    }
+}
+
+/// The PC's memory as planned with under `budget`: the smaller of the two.
+fn total_under(budget: Option<u64>, total: u64) -> u64 {
+    budget.map_or(total, |budget| total.min(budget))
+}
+
+/// What is free of the PC's memory as planned with under `budget`, the process using `own` bytes:
+/// what that use leaves of the budget, and never more than the PC has free.
+fn free_under(budget: Option<u64>, free: u64, own: u64) -> u64 {
+    budget.map_or(free, |budget| free.min(budget.saturating_sub(own)))
+}
+
+/// Whether the process's use is over a budget of `budget` at this look, having been (`was`) at the
+/// last: over as soon as it passes the budget, and back under only a sixteenth of the budget below
+/// it, so that a use at the budget is not said at every look.
+fn next_ram_over(was: bool, budget: u64, own: u64) -> bool {
+    if was { own > budget.saturating_sub(budget / 16) } else { own > budget }
+}
+
+/// Whether the process's use was over the budget at the last look ([`next_ram_over`]).
+static RAM_OVER: AtomicBool = AtomicBool::new(false);
+
+/// The process's own use of the PC's memory in bytes: its private working set, or its whole
+/// working set where Windows does not tell that one (before Windows 11 22H2); 0 if neither.
+fn own_use_now() -> u64 {
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure (the second extended one starts with the
+    // plain one, which the call takes by pointer and size; a system that does not know this
+    // size fails the call and writes nothing).
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
+    if ok { c.PrivateWorkingSetSize as u64 } else { crate::procmem::process_memory().0 }
+}
+
+/// [`own_use_now`], looked at no more than four times a second, and a line each time the use
+/// passes the budget or is back under it ([`next_ram_over`]).
+fn own_use(budget: u64) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static OWN: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now.saturating_add(250), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let own = own_use_now();
+        OWN.store(own, Ordering::Relaxed);
+        let was = RAM_OVER.load(Ordering::Relaxed);
+        let over = next_ram_over(was, budget, own);
+        if over != was && RAM_OVER.compare_exchange(was, over, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            tracing::info!(
+                budget_mib = budget >> 20,
+                own_mib = own >> 20,
+                frame = crate::frame::current(),
+                "RAM budget (DARNER_RAM_BUDGET_MB): the process's use is {}",
+                if over { "over the budget" } else { "back under the budget" }
+            );
+        }
+    }
+    OWN.load(Ordering::Relaxed)
+}
+
+/// The PC's memory as the layer plans with it: `total` bytes, or the budget when that is less.
+pub(crate) fn planned_total(total: u64) -> u64 {
+    total_under(ram_budget(), total)
+}
+
+/// What is free of the PC's memory as the layer plans with it: `free` bytes, or what the
+/// process's own use leaves of the budget when that is less.
+pub(crate) fn planned_free(free: u64) -> u64 {
+    let Some(budget) = ram_budget() else { return free };
+    free_under(Some(budget), free, own_use(budget))
+}
+
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| planned_total(s.ullTotalPhys) <= 32 * GIB))
 }
 
 /// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
@@ -289,7 +416,7 @@ pub(crate) fn limited_host_ram() -> bool {
 /// small: nothing is scaled then, as the launcher did before.
 pub(crate) fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
-    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| planned_total(s.ullTotalPhys) < 24 * GIB))
 }
 
 /// The default of a switch whose size follows [`small_host_ram`]: the value
@@ -348,10 +475,12 @@ pub(crate) fn refresh() {
         card_look();
     }
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+    // (The PC's memory as planned with: under `DARNER_RAM_BUDGET_MB`, the budget's.)
+    say_ram_budget(status.ullTotalPhys);
+    let (physical, commit) = (planned_free(status.ullAvailPhys), available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     // `DARNER_RAM_TRIM` (the driver's cache files unless set): handing untouched memory back.
-    crate::ramtrim::second(physical, status.ullTotalPhys);
+    crate::ramtrim::second(physical, planned_total(status.ullTotalPhys));
     let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
     let commit_now = next_commit_pressure(commit_was, commit);
     if commit_now != commit_was {
@@ -389,9 +518,10 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
-/// The PC's memory free now, in bytes (0 if Windows does not say).
+/// The PC's memory free now, in bytes (0 if Windows does not say), as the
+/// layer plans with it ([`planned_free`]).
 pub(crate) fn physical_free() -> u64 {
-    memory_status().map_or(0, |s| s.ullAvailPhys)
+    memory_status().map_or(0, |s| planned_free(s.ullAvailPhys))
 }
 
 pub(crate) fn pressured() -> bool {
@@ -422,7 +552,7 @@ pub(crate) fn host_room_low() -> bool {
 
 fn total_physical() -> u64 {
     static TOTAL: OnceLock<u64> = OnceLock::new();
-    *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
+    *TOTAL.get_or_init(|| memory_status().map_or(0, |s| planned_total(s.ullTotalPhys)))
 }
 
 fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
@@ -1182,5 +1312,74 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn a_ram_budget_is_megabytes_at_least_4_gib_and_none_when_not_given() {
+        assert_eq!(ram_budget_of(Some("12288")), Some(12 * GIB));
+        assert_eq!(ram_budget_of(Some(" 16384 ")), Some(16 * GIB));
+        // Under the least, it is raised to it.
+        assert_eq!(ram_budget_of(Some("1024")), Some(RAM_BUDGET_LEAST));
+        assert_eq!(ram_budget_of(Some("4096")), Some(4 * GIB));
+        // Not given, 0, or not a whole number of MB: no budget.
+        assert_eq!(ram_budget_of(None), None);
+        assert_eq!(ram_budget_of(Some("0")), None);
+        assert_eq!(ram_budget_of(Some("")), None);
+        assert_eq!(ram_budget_of(Some("12GB")), None);
+        assert_eq!(ram_budget_of(Some("-1")), None);
+        // A number of MB past what bytes can say does not wrap.
+        assert_eq!(ram_budget_of(Some("18446744073709551615")), Some(u64::MAX));
+    }
+
+    #[test]
+    fn under_a_ram_budget_the_pc_is_no_larger_than_it_and_free_is_what_the_use_leaves() {
+        // No budget: the system's figures.
+        assert_eq!(total_under(None, 64 * GIB), 64 * GIB);
+        assert_eq!(free_under(None, 14 * GIB, 17 * GIB), 14 * GIB);
+        // The PC counts as the budget when it has more, and as itself when it has less.
+        assert_eq!(total_under(Some(12 * GIB), 64 * GIB), 12 * GIB);
+        assert_eq!(total_under(Some(64 * GIB), 16 * GIB), 16 * GIB);
+        // Free is what the process's use leaves of the budget...
+        assert_eq!(free_under(Some(12 * GIB), 40 * GIB, 9 * GIB), 3 * GIB);
+        // ... nothing once the use is at or past it...
+        assert_eq!(free_under(Some(12 * GIB), 40 * GIB, 12 * GIB), 0);
+        assert_eq!(free_under(Some(12 * GIB), 40 * GIB, 17 * GIB), 0);
+        // ... and never more than the PC has free.
+        assert_eq!(free_under(Some(12 * GIB), GIB, 2 * GIB), GIB);
+    }
+
+    #[test]
+    fn the_ram_budget_is_passed_at_once_and_back_under_a_sixteenth_below_it() {
+        let budget = 16 * GIB;
+        assert!(!next_ram_over(false, budget, budget));
+        assert!(next_ram_over(false, budget, budget + 1));
+        // Over, it stays so until the use is a sixteenth of the budget under it.
+        assert!(next_ram_over(true, budget, budget));
+        assert!(next_ram_over(true, budget, 15 * GIB + 1));
+        assert!(!next_ram_over(true, budget, 15 * GIB));
+        assert!(!next_ram_over(true, budget, 0));
+    }
+
+    /// The case the budget is for: a 64 GB PC with 14 GB free, the process holding 17 GB, and a
+    /// budget of 12 GB. The rules decide as on a PC of 12 GB with nothing free.
+    #[test]
+    fn a_large_pc_under_a_small_ram_budget_decides_as_a_small_pc_short_of_memory() {
+        let budget = Some(12 * GIB);
+        let (total, free) = (total_under(budget, 64 * GIB), free_under(budget, 14 * GIB, 17 * GIB));
+        // Its defaults are a small PC's ([`small_host_ram`], [`limited_host_ram`]).
+        assert!(total < 24 * GIB && total <= 32 * GIB);
+        // It is pressured, though commit is plentiful, and stays so.
+        assert!(next_pressure(false, free, 40 * GIB));
+        assert!(next_pressure(true, free, 40 * GIB));
+        // Host copies of textures whose title memory is gone go after a second.
+        assert_eq!(host_texture_idle_for(free, total), Some(1_000));
+        // Without the budget none of this holds on that PC.
+        assert!(!next_pressure(false, free_under(None, 14 * GIB, 17 * GIB), 40 * GIB));
+        assert_eq!(host_texture_idle_for(20 * GIB, total_under(None, 64 * GIB)), None);
+        // Under its budget again (9 GB held), the process is given what is left and no more.
+        let free = free_under(budget, 14 * GIB, 9 * GIB);
+        assert_eq!(free, 3 * GIB);
+        assert!(next_pressure(false, free, 40 * GIB));
+        assert!(!next_pressure(false, free_under(budget, 14 * GIB, 8 * GIB), 40 * GIB));
     }
 }
