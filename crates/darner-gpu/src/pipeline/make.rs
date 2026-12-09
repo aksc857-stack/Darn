@@ -1612,6 +1612,8 @@ fn parse_quad_prewarm(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+mod shader_progress;
+
 /// `DARNER_PORTED_HOLD=1` (off by default): the base's own preloader, as it
 /// was before Darner's replaced it: every pipeline the list of earlier runs
 /// names is queued at the title's first creation ([`listed`]), the title is
@@ -1722,7 +1724,7 @@ fn finished() {
 fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
+    const SHOWN_FROM: u64 = shader_progress::SHOWN_FROM;
     let spawned = std::thread::Builder::new().name("darner-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1730,6 +1732,9 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown_stats: Option<shader_progress::Stats> = None;
+        let mut rate = shader_progress::Rate::default();
+        let since_start = Instant::now();
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
@@ -1797,6 +1802,8 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    rate = shader_progress::Rate::default();
+                    shown_stats = None;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1806,9 +1813,21 @@ fn progress() {
                 empty_since = None;
             }
             // The panel is the base's preloader's (`DARNER_PORTED_HOLD=1`).
-            if ported_hold() && (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if ported_hold() {
+                if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+                    shown = Some((made, of, loading_cache));
+                    crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                }
+            } else if shader_progress::enabled() {
+                // Darner's own popup (`DARNER_SHADER_PROGRESS`): while the title
+                // waits on its loading screen, then for a batch of `SHOWN_FROM`.
+                let rate_tenths = rate.update(since_start.elapsed().as_secs_f64(), made);
+                let stats = shader_progress::Stats { made, of, cached: loaded, compiled, rate_tenths };
+                if shader_progress::wanted(AT_PHASES.load(Ordering::Relaxed), of) && shown_stats != Some(stats) {
+                    shown_stats = Some(stats);
+                    shown = Some((made, of, loading_cache));
+                    crate::overlay::show_at_top(shader_progress::panel(stats));
+                }
             }
         }
     });
