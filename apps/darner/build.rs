@@ -40,6 +40,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "build_support/shader_defines.rs"]
+mod shader_defines;
+
 /// The commit the program is built from, for the first line of its log
 /// (`src/header.rs`): `DARNER_COMMIT` where the build sets it (a source
 /// archive has no repository), else what git says of the checkout, with
@@ -227,6 +230,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    defines: &[&str],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -235,6 +239,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DDARNER_VIEW_HEAP_SIZE={size}u"));
+    }
+    for def in defines {
+        command.arg(def);
     }
     let run = command
         .arg(from)
@@ -266,8 +273,21 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    // The dxc defines the outputs were compiled with, in a file beside the output folder (that
+    // folder is packaged whole): another set (a diagnostics build after a plain one, or the other
+    // way) compiles every replacement again.
+    let stamp = out.with_extension("defines");
+    let defines = shader_defines::defines(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
+    let defines_stamp = shader_defines::stamp(&defines);
+    let previous = std::fs::read_to_string(&stamp).ok();
+    let same_defines = shader_defines::same(&defines, previous.as_deref());
+    if !same_defines {
+        let _ = std::fs::remove_file(&stamp);
+    }
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=DARNER_DXC_JOBS");
     // The compiler is an input too: a newer dxc can emit different DXIL, and
@@ -364,7 +384,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
@@ -385,7 +405,7 @@ fn replacements() {
                         let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, &defines) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -397,4 +417,7 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if !same_defines {
+        std::fs::write(&stamp, &defines_stamp).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
 }
