@@ -8964,8 +8964,18 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
+        let loading_pixel = (!compute && crate::reload_phase::draw_trial_active())
+            .then(|| stages.iter().find(|s| s.shader.stage == "pixel"
+                && s.shader.hash == "82ba5eae46a856a4"))
+            .flatten();
+        if let Some(pixel) = loading_pixel {
+            // Experimental pass signature, not a texture-ID whitelist.
+            // Only request through the normal rebuild path before binding tables.
+            self.request_loading_art(pixel);
+        }
         let mut fresh = [0u64; 4];
         let mut cbv_own = [0u64; 4];
+        let mut repaired = [0u64; 4];
         // Once for the call (`DARNER_AB` may change them meanwhile): whether
         // tables are shared, and the list views' way (its slab of slots).
         let shared = shared_tables();
@@ -8992,7 +9002,20 @@ impl State {
                 }),
                 _ => false,
             };
-            let needs_snapshot = cbvs_fresh || snapshot;
+            let repair = if let Some(pixel) = loading_pixel {
+                match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+                        heap.host().is_some_and(|host| stale_loading_srv(group, pixel, heap, host, table))
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if repair {
+                repaired[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            let needs_snapshot = cbvs_fresh || snapshot || repair;
             if needs_snapshot {
                 crate::tally::add(&TABLES[1], 1);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -9092,6 +9115,18 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                }
+                // The guest descriptor words do not change when a higher-detail
+                // host copy replaces a cut one. In the opt-in loading pass,
+                // key the cached table by the backing allocation as well.
+                if loading_pixel.is_some() {
+                    for u in entries.iter().filter(|u| u.kind == ResourceType::Srv) {
+                        let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { continue };
+                        let Some(view) = crate::descriptor::view(handle) else { continue };
+                        let Some((this, _)) = loading_draw_view(&view) else { continue };
+                        let serial = crate::resource::made_copy(this).map_or(0, |copy| copy.serial);
+                        h.add([u.table_offset_dwords, serial as u32, (serial >> 32) as u32]);
+                    }
                 }
                 // (Slots left null for constant buffers read as root views make
                 // another table than one with their views.)
@@ -9342,7 +9377,7 @@ impl State {
                 }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                if list_views && !selected_slot(&repaired, slot)
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
                         host.make_listed_batched(
@@ -9555,6 +9590,33 @@ impl State {
             }
         }
         out
+    }
+
+    /// Requests more detail only for the loading pass's declared mip-zero views.
+    fn request_loading_art(&self, pixel: &crate::pipeline::host::Stage) {
+        for u in pixel.translated().used.iter().filter(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table
+        }) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else { continue };
+            let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { continue };
+            let Some(heap) = self.heap_of(handle) else { continue };
+            let Some(index) = heap.index(handle) else { continue };
+            let Some(view) = crate::descriptor::view(handle) else { continue };
+            let Some((this, 0)) = loading_draw_view(&view) else { continue };
+            let Some(copy) = crate::resource::made_copy(this) else { continue };
+            // SAFETY: the retained copy holds its resource through this query.
+            let d = unsafe { copy.texture.GetDesc() };
+            if matches!(d.Format.0, 97..=99)
+                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.DepthOrArraySize == 1
+                && d.Width.max(u64::from(d.Height)) >= 256
+                && copy.base == 1
+                && copy.cut_saved != 0
+                && heap.host().and_then(|host| host.shows(index, &copy.texture)) == Some(true)
+            {
+                crate::resource::want_loading_draw_level(this);
+            }
+        }
     }
 
     fn record_framegen_camera(&self, list: &HostList) {
@@ -10983,6 +11045,39 @@ impl FreshTable {
 /// Whether a table a list reads again, with nothing changed in the list
 /// since, is left as it is (`DARNER_READY_ONCE=0`: every entry is gone
 /// through again at every draw).
+fn loading_draw_view(view: &View) -> Option<(This, u32)> {
+    match view {
+        View::Shader(this, d) if *this != 0 => Some((*this as This, d.as_ref().map_or(0, |d| crate::resource::first_mip(d)))),
+        View::Placed(false, r, d) if r[0] != 1 => {
+            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+            Some((crate::resource::texture_at_made(address, r)?, crate::resource::first_mip(d)))
+        }
+        _ => None,
+    }
+}
+
+/// Keep already-recorded commands on their original descriptor. Only the
+/// loading trial's promoted, statically bound mip-zero SRV can take a fresh
+/// table in place of a direct slot still naming the old allocation.
+fn stale_loading_srv(group: &TableGroup, pixel: &crate::pipeline::host::Stage, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, table: u64) -> bool {
+    if heap.samplers() || (table - heap.start) % 32 != 0
+        || group.max_dword >= 8 || group.has_cbv || group.has_uav
+        || !group.indexed.is_empty() || !group.rooted.is_empty()
+        || group.entries.len() != 1 || group.entries[0].kind != ResourceType::Srv
+        || group.entries[0].table_offset_dwords != 0
+        || !pixel.translated().used.iter().any(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot == group.slot && u.table_offset_dwords == 0
+        })
+    {
+        return false;
+    }
+    let Some(index) = heap.index(table).filter(|&i| i < host.count()) else { return false };
+    let Some(view) = crate::descriptor::view(table) else { return false };
+    let Some((this, mip)) = loading_draw_view(&view) else { return false };
+    let Some(copy) = crate::resource::made_copy(this) else { return false };
+    crate::reload_phase::snapshot_promoted_srv(copy.was_promoted_for_loading_draw(), copy.base, mip, host.shows(index, &copy.texture))
+}
+
 fn ready_once() -> bool {
     crate::toggled!("DARNER_READY_ONCE")
 }

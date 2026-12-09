@@ -348,6 +348,32 @@ pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<
     why_not_desc(&r.desc, q, from)
 }
 
+/// Extra layout bytes for promoting a cut Medium loading texture.
+fn loading_art_extra(this: This, r: &Resource, have: u32, asked: u32) -> Option<u64> {
+    if asked != 0 || have != 1
+        || !ROOM.load(Relaxed) || mode() != Quality::Medium
+        || r.host.cut.load(Relaxed) != CUT
+    {
+        return None;
+    }
+    let d = &r.desc;
+    if !matches!(super::pc_format(d.format), 98 | 99)
+        || u32::from(d.mip_levels) >= d.width.max(u64::from(d.height)).ilog2() + 1
+        || crate::texture::host_wrote(this as usize)
+    {
+        return None;
+    }
+    Some(saved(d, asked, have))
+}
+
+/// Caller holds the texture's made lock.
+pub(super) fn reserve_loading_draw(this: This, r: &Resource, have: u32, asked: u32) -> Option<crate::reload_phase::DrawReservation> {
+    if !crate::reload_phase::draw_trial_active() {
+        return None;
+    }
+    let extra = loading_art_extra(this, r, have, asked)?;
+    crate::reload_phase::reserve_draw(extra)
+}
 /// The level a copy of `r` that would begin at `from` begins at for the
 /// setting (`from` if it is not cut).
 pub(super) fn target(r: &Resource, from: u32) -> u32 {

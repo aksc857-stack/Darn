@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+pub mod reload_phase;
+#[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
 mod allocators;
@@ -711,7 +713,9 @@ pub(crate) fn world_frame(drawn: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     // `DARNER_FRAME_INTERVAL_DRAWS`: the clock by the frame's draws.
-    crate::frame::frame_drew(drawn.saturating_sub(before));
+    let draws = drawn.saturating_sub(before);
+    crate::reload_phase::note_present(draws);
+    crate::frame::frame_drew(draws);
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
         tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
     }

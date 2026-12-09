@@ -2127,6 +2127,8 @@ pub(crate) struct HostTexture {
     /// console-layout bytes that saves (0: not cut), counted alive in
     /// [`quality::COUNTS`] while it lives.
     pub(crate) cut_saved: u64,
+    // Declared after the resource so its budget is returned after that handle drops.
+    loading_draw: Option<crate::reload_phase::DrawReservation>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2202,6 +2204,9 @@ struct Hosted {
     /// least for the run (0: whole), decided at its first copy
     /// ([`quality::cut`]). Not small: such a copy never waits to grow.
     cut: std::sync::atomic::AtomicU32,
+    // Access only while holding made's lock. The reservation moves into a
+    // newly made copy or is returned on a failed or ineligible creation.
+    loading_pending: std::sync::Mutex<Option<crate::reload_phase::DrawReservation>>,
     /// Its host copy was moved whole ([`park`]) and the new one's upload has
     /// not been seen run by a slot yet: its slots show the old copy until
     /// then (`descriptor::host`'s `texture_slot_flip_moved`), never the new
@@ -2342,6 +2347,17 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// one go on showing it until that is done).
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
+    want_level_inner(this, first, false);
+}
+
+/// Requests the top level of a texture declared by the loading pass.
+#[cfg(windows)]
+pub(crate) fn want_loading_draw_level(this: This) {
+    want_level_inner(this, 0, true);
+}
+
+#[cfg(windows)]
+fn want_level_inner(this: This, first: u32, draw: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() || !held_only() {
         return;
@@ -2369,9 +2385,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     // With room on the card a cut whose view now asks for more is lifted
     // ([`quality::lift`]): the copy is made again with the levels asked for.
     let asked = base_level(&r.desc, first);
-    if host.base == 0
-        || (host.base <= quality::target(r, asked) && !quality::lift(r, host.base, asked))
-    {
+    if host.base == 0 || (!draw && host.base <= quality::target(r, asked) && !quality::lift(r, host.base, asked)) {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -2381,6 +2395,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     // (`crate::list`, [`placed_twins`]).
     if placed_copied() && crate::texture::host_wrote(this as usize) {
         return;
+    }
+    if draw {
+        let Some(ticket) = quality::reserve_loading_draw(this, r, host.base, asked) else { return };
+        let mut pending = r.host.loading_pending.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(pending.is_none());
+        *pending = Some(ticket);
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
@@ -3146,7 +3166,11 @@ fn hosted_with(
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         let state = r.host.creation.load(Relaxed);
-        if !make || state == CREATION_REFUSED {
+        if !make {
+            return Ok(None);
+        }
+        let mut loading_draw = r.host.loading_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if state == CREATION_REFUSED {
             return Ok(None);
         }
         if state == CREATION_PRESSURED && crate::residency::upload_refused() {
@@ -3239,7 +3263,16 @@ fn hosted_with(
             base = base.max(r.host.small.load(Relaxed));
             // `DARNER_TEXTURE_QUALITY`: a level or two after the one its
             // views show (a level the host can have as level 0 too).
-            if quality_on {
+            // This exception belongs to this copy, not every future copy of
+            // the title resource. Keep normal cuts on re-creation.
+            let keep_this_copy = loading_draw.is_some() && base == 0
+                && texture.is_none()
+                && quality::mode() == quality::Quality::Medium
+                && !crate::texture::host_wrote(this as usize);
+            if !keep_this_copy {
+                loading_draw = None;
+            }
+            if quality_on && !keep_this_copy {
                 match quality::cut(this, r, base, false) {
                     Ok(cut) => {
                         cut_saved = quality::saved(&r.desc, base, cut);
@@ -3251,6 +3284,7 @@ fn hosted_with(
                 }
             }
         } else if quality_on {
+            loading_draw = None;
             why = Some(if tiled.is_some() || crate::tiles::wanted() {
                 quality::Why::LevelsOnDemand
             } else if !shape_fits {
@@ -3262,6 +3296,9 @@ fn hosted_with(
             } else {
                 quality::Why::Other
             });
+        }
+        if !quality_on {
+            loading_draw = None;
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
         let created = match texture {
@@ -3305,6 +3342,7 @@ fn hosted_with(
             (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.loading_draw = loading_draw;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if cut_saved > 0 {
             host.cut_saved = cut_saved;
@@ -7007,6 +7045,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn was_promoted_for_loading_draw(&self) -> bool {
+        self.loading_draw.is_some()
+    }
+
     /// The bytes the host gives it (`crate::ported_mips`).
     pub(crate) fn host_bytes(&self) -> u64 {
         self.bytes
@@ -7049,6 +7091,7 @@ impl HostTexture {
             aliased_rt: None,
             _overflow_tiles: None,
             cut_saved: 0,
+            loading_draw: None,
         }
     }
 
@@ -7088,6 +7131,7 @@ impl HostTexture {
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
             cut_saved: 0,
+            loading_draw: None,
         }
     }
 
@@ -7117,6 +7161,7 @@ impl HostTexture {
             aliased_rt: None,
             _overflow_tiles: None,
             cut_saved: 0,
+            loading_draw: None,
         }
     }
 }
@@ -7958,6 +8003,7 @@ fn fresh_hosted(state: u32, clear: *const c_void) -> Hosted {
         asked: std::sync::atomic::AtomicU64::new(0),
         park: std::sync::atomic::AtomicBool::new(false),
         cut: std::sync::atomic::AtomicU32::new(0),
+        loading_pending: Default::default(),
         moved: std::sync::atomic::AtomicBool::new(false),
         host_written: std::sync::atomic::AtomicBool::new(false),
         locked: std::sync::atomic::AtomicBool::new(false),

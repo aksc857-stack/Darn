@@ -158,6 +158,8 @@ pub use darner_gpu::slfg;
 pub use darner_gpu::copyback;
 pub use darner_gpu::descriptor::translate_as_host;
 pub use darner_gpu::reflex;
+#[cfg(windows)]
+pub use darner_gpu::reload_phase;
 pub use modules::xmem::alias_pool_pages;
 pub use darner_gpu::title_wc_heap;
 pub use darner_gpu::descriptor::view_slot_freed;

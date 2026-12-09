@@ -1060,9 +1060,11 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    darner_hle::reload_phase::note_game_tick(true);
     darner_hle::reflex::tick_begin();
     let result = original(state);
     darner_hle::reflex::tick_end();
+    darner_hle::reload_phase::note_game_tick(false);
     result
 }
 
