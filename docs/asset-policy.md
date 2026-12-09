@@ -37,6 +37,27 @@ accepted.
 The project's own logo (`docs/darner-logo.png`) and icon (`apps/darner/darner.ico`) are the owner's
 pictures, not anything from a title, and are entered in `xtask/src/policy.rs` the same way.
 
+## The port source
+
+`reference/port-source/` holds an upstream copy as it was published, kept read-only so
+contributors can port its improvements (see the ROADMAP issue). Its
+replacement shaders under `reference/port-source/shaders/replace/` are decompiled
+programs of the title, edited by the port source's authors; they are here by the project
+owner's decision (2026-12-06), entered as a folder exception in
+`xtask/src/policy.rs`. Binary files are still refused there. Nothing in that
+folder is built, run or shipped, and nothing outside it may copy from those
+shaders except through the roadmap's shader tasks.
+
+## The bench save
+
+`tools/bench-kit/save/bench-base/` holds the owner's own save, the one every
+bench-kit run starts from so everyone's results start from the same place.
+It is here by the project owner's decision (2026-12-06), entered as a folder
+exception in `xtask/src/policy.rs`. The files are the title's save format,
+unedited, and were checked for profile names and other personal data before
+they were added. A save is a player's progress, not the title's data; no
+other save and nothing else of that kind is accepted.
+
 ## Where data lives
 
 Outside the repository, configured in `darner.toml`: `game_dir` (the
@@ -50,7 +71,8 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
    type, be under 1 MiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   in `xtask/src/policy.rs` with a reason and the checks it waives; every
+   other check still runs on that file.
 3. At runtime, everything that writes derived data calls
    `darner_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables

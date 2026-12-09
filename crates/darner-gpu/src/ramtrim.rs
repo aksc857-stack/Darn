@@ -1,5 +1,5 @@
 //! Handing memory the process does not touch back to Windows
-//! (`DARNER_RAM_TRIM`; off unless asked for).
+//! (`DARNER_RAM_TRIM`; unset, only the display driver's shader cache files).
 //!
 //! The process commits about 32 GB and holds 20 to 38 GB in its working set
 //! downtown; most of it is not touched again for minutes: the display
@@ -27,7 +27,7 @@
 //!
 //! Modes:
 //!
-//! - `whole`: the behaviour of KyleS98/VIctory-Neo's `mod trim` in
+//! - `whole`: the behaviour of a contributor's fork `mod trim` in
 //!   `crates/darner-gpu/src/residency.rs` (GPL-3.0-or-later; commits
 //!   `87f89c5`, `18231b9`, `bbb0995`, `d9d2c3d`; reasoning in its
 //!   `docs/memory.md`), as reported in issue 4687: `K32EmptyWorkingSet` of
@@ -75,6 +75,16 @@
 //!      What is "cold" is checked afterwards: when a range comes round again,
 //!      what of it is in memory again was touched since. A range of which more
 //!      than a quarter came back is left alone for 1, 2, 4 ... 16 rounds.
+//! - `driver-cache` (the default, `DARNER_RAM_TRIM` unset): `soft` with its
+//!   first class alone, at the same lines, pace and gates (above all: never
+//!   while pipelines are made, and only after a minute with none). The
+//!   NVIDIA driver maps its `DXCache\*.nvph` files whole: a moving run's
+//!   memory census (2026-12-06) showed a 4,096 MB mapping with about
+//!   2,000 MB of it resident for the whole run. Clean pages of a file: no
+//!   page file is written, the driver reads back what it needs. (Gimzzy-Larp
+//!   2.0.0's `larp-gpu/src/drivercache.rs`, GPL-3.0-or-later, does the same
+//!   with five looks a minute apart and no pipeline gate.) `0`, `off` or any
+//!   other value that is not a mode turns every class off.
 //!
 //! In every mode, a page is taken out only when `QueryWorkingSetEx` says it
 //! is resident, not locked (`VirtualLock`: `VirtualUnlock` would unlock it)
@@ -88,7 +98,9 @@
 //! at that size; the launcher leaves it off when this is on.
 //!
 //! Every 600 frames a line: the working set at the last line and now, the MB
-//! taken out by class, what came back, and the milliseconds spent.
+//! taken out by class, what came back, and the milliseconds spent; and the
+//! MB taken out by class since the start. In `driver-cache` the line is left
+//! out when nothing was taken and nothing came back since the last.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -107,14 +119,37 @@ pub(crate) enum Mode {
     Off,
     Whole,
     Soft,
+    /// `soft` with only [`Class::DriverCache`].
+    DriverCache,
 }
 
-/// `DARNER_RAM_TRIM`: `whole` or `soft`; anything else (unset, `0`) off.
+/// `DARNER_RAM_TRIM`: unset, `driver-cache`; `whole` or `soft`; any other
+/// value (`0`, `off`, empty, ...) off.
 pub(crate) fn mode_of(spec: Option<&str>) -> Mode {
     match spec.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("driver-cache") => Mode::DriverCache,
         Some("whole") => Mode::Whole,
         Some("soft") => Mode::Soft,
         _ => Mode::Off,
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Off => "off",
+        Mode::Whole => "whole",
+        Mode::Soft => "soft",
+        Mode::DriverCache => "driver-cache",
+    }
+}
+
+/// Whether `mode` takes ranges of `class` (the classes of `soft`; `whole`
+/// takes none of them, it empties the whole working set).
+pub(crate) fn class_runs(mode: Mode, class: Class) -> bool {
+    match mode {
+        Mode::Soft => true,
+        Mode::DriverCache => class == Class::DriverCache,
+        Mode::Whole | Mode::Off => false,
     }
 }
 
@@ -202,6 +237,26 @@ pub(crate) fn soft_wanted(lines: Lines, free: u64, working_set: u64, armed: bool
     }
 }
 
+/// `soft`: whether a new list of ranges is made now. `gone_through`: the
+/// last list has no range left; `took`: something was taken out of it;
+/// `age_ms`: since it was made, `None` before the first list (made at once).
+/// A list is made again when it is `list_ms` old; sooner, `least_ms` after it
+/// was made, only when it is gone through and gave something. A list with
+/// nothing to take (no range, or only ranges of classes that are shut or left
+/// alone) is gone through in the frame after it was made, and the walk of the
+/// address space that makes the next one asks about every region (`VirtualQuery`, 240,000 of them in play),
+/// each question under the address space's lock: half a second a walk.
+///
+/// Before, a list gone through was made again at once, so the walks followed
+/// one another: run of 2026-12-03 (v2026.12.03.01, RTX 4050 Laptop 6 GB,
+/// 32 GB PC, frame generation on, `DARNER_RAM_TRIM=soft`), 20,589 ms spent
+/// in 600 frames (43 s) with 0 MB taken out in every class. With a walk
+/// every `least_ms` (5 s) whatever the list gave, the same run spent 4,791 ms
+/// in 600 frames, still for 0 MB.
+pub(crate) fn list_due(gone_through: bool, took: bool, age_ms: Option<u64>, list_ms: u64, least_ms: u64) -> bool {
+    age_ms.is_none_or(|age| age >= list_ms || (gone_through && took && age >= least_ms))
+}
+
 /// The classes of `soft`, in the order they are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -212,6 +267,7 @@ pub(crate) enum Class {
 }
 const CLASSES: usize = 4;
 const CLASS_NAMES: [&str; CLASSES] = ["driver-cache", "mapped-file", "own", "title"];
+const CLASS_ORDER: [Class; CLASSES] = [Class::DriverCache, Class::MappedFile, Class::Own, Class::Title];
 
 /// Whether a class may be taken now: the driver's cache files only after a
 /// minute with no pipeline whatever the reason, the rest by [`gate_open`].
@@ -273,6 +329,8 @@ pub(crate) fn runs(flags: &[usize]) -> Vec<(usize, usize)> {
 /// Bytes taken out by class since the last line, what came back, µs spent,
 /// whole-process hand-backs and their bytes, frames the pipeline gate held.
 static TAKEN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Bytes taken out by class since the start.
+static TAKEN_ALL: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static BACK: AtomicU64 = AtomicU64::new(0);
 static SPENT_US: AtomicU64 = AtomicU64::new(0);
 static WHOLE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -349,15 +407,21 @@ pub(crate) fn second(free: u64, total: u64) {
         let floor = hard_minimum();
         tracing::info!(
             target: "darner_gpu::memory",
-            "RAM trim (DARNER_RAM_TRIM={}): the process's untouched memory is handed back below {} MB free or above {} MB held, \
-             never while pipelines are made; it frees RAM, not commit{}",
-            if mode == Mode::Whole { "whole" } else { "soft" },
+            "RAM trim (DARNER_RAM_TRIM={}): {} handed back below {} MB free or above {} MB held, \
+             never while pipelines are made; it frees RAM, not commit{}{}",
+            mode_name(mode),
+            if mode == Mode::DriverCache {
+                "only the display driver's shader cache files (the default) are"
+            } else {
+                "the process's untouched memory is"
+            },
             lines.short / MIB,
             lines.large / MIB,
             floor.map_or(String::new(), |b| format!(
                 "; a hard minimum working set of {} MB is set (DARNER_KEEP_RAM_GB) and stops it there",
                 b / MIB
-            ))
+            )),
+            if mode == Mode::DriverCache { "; DARNER_RAM_TRIM=0 turns it off" } else { "" }
         );
     }
     let busy = crate::pipeline::driver_busy();
@@ -366,7 +430,7 @@ pub(crate) fn second(free: u64, total: u64) {
     QUIET_MS.store(quiet_ms, Relaxed);
     match mode {
         Mode::Whole => whole::look(lines, free, quiet_ms, busy, now),
-        Mode::Soft => {
+        Mode::Soft | Mode::DriverCache => {
             let armed = WANT.load(Relaxed) != 0;
             // (The working set is asked only when the PC is not short.)
             let want = if free < lines.short + if armed { GIB } else { 0 } {
@@ -397,7 +461,7 @@ pub(crate) fn frame(frame: u64) {
     if mode == Mode::Off {
         return;
     }
-    if mode == Mode::Soft && WANT.load(Relaxed) != 0 {
+    if matches!(mode, Mode::Soft | Mode::DriverCache) && WANT.load(Relaxed) != 0 {
         soft::wake();
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -414,20 +478,40 @@ pub(crate) fn frame(frame: u64) {
     let set = working_set();
     let before = SET_AT_LINE.swap(set, Relaxed);
     let taken: [u64; CLASSES] = std::array::from_fn(|k| TAKEN[k].swap(0, Relaxed));
-    let classes = CLASS_NAMES.iter().zip(taken).map(|(n, b)| format!("{n} {}", b / MIB)).collect::<Vec<_>>().join(", ");
+    let back = BACK.swap(0, Relaxed);
+    let (spent_us, gated) = (SPENT_US.swap(0, Relaxed), GATED.swap(0, Relaxed));
+    let whole_bytes = WHOLE[1].swap(0, Relaxed);
+    let whole_count = WHOLE[0].swap(0, Relaxed);
+    if mode == Mode::DriverCache && taken.iter().all(|b| *b == 0) && back == 0 {
+        // The default mode says something only when it moved.
+        return;
+    }
+    let all: [u64; CLASSES] = std::array::from_fn(|k| TAKEN_ALL[k].fetch_add(taken[k], Relaxed) + taken[k]);
+    let in_mb = |bytes: [u64; CLASSES]| {
+        CLASS_NAMES
+            .iter()
+            .zip(bytes)
+            .enumerate()
+            .filter(|(k, _)| mode == Mode::Whole || class_runs(mode, CLASS_ORDER[*k]))
+            .map(|(_, (n, b))| format!("{n} {}", b / MIB))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     tracing::info!(
         target: "darner_gpu::memory",
-        "RAM trim (DARNER_RAM_TRIM={}), frame {frame}: working set {} -> {} MB over 600 frames, {} MB free; taken out MB: {classes}, \
-         whole-process {} ({} hand-backs); came back {} MB; {} ms spent; held for pipelines {} times",
-        if mode == Mode::Whole { "whole" } else { "soft" },
+        "RAM trim (DARNER_RAM_TRIM={}), frame {frame}: working set {} -> {} MB over 600 frames, {} MB free; taken out MB: {}, \
+         whole-process {} ({} hand-backs); came back {} MB; {} ms spent; held for pipelines {} times; taken out since the start MB: {}",
+        mode_name(mode),
         before / MIB,
         set / MIB,
         crate::residency::physical_free() / MIB,
-        WHOLE[1].swap(0, Relaxed) / MIB,
-        WHOLE[0].swap(0, Relaxed),
-        BACK.swap(0, Relaxed) / MIB,
-        SPENT_US.swap(0, Relaxed) / 1000,
-        GATED.swap(0, Relaxed),
+        in_mb(taken),
+        whole_bytes / MIB,
+        whole_count,
+        back / MIB,
+        spent_us / 1000,
+        gated,
+        in_mb(all),
     );
 }
 
@@ -561,8 +645,10 @@ mod soft {
         })
     }
     const SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
-    /// A list is made again after this long, or when it is gone through.
+    /// A list is made again after this long, or when it is gone through,
+    /// gave something and is at least `LIST_LEAST_MS` old ([`list_due`]).
     const LIST_MS: u64 = 60_000;
+    const LIST_LEAST_MS: u64 = 5_000;
     /// Title pages idle this many frames are cold; at most this many 64 KiB
     /// pages of them in one list (4 GiB).
     const TITLE_IDLE: u32 = 3_600;
@@ -592,9 +678,12 @@ mod soft {
     struct State {
         list: Vec<Range>,
         at: usize,
-        made_at: u64,
+        /// When the list was made (`crate::host::coarse_ms`); `None` before the first.
+        made_at: Option<u64>,
         past: std::collections::HashMap<(usize, u8), Past>,
         title_from: usize,
+        /// Bytes taken out of this list's ranges so far.
+        took: u64,
         info: Vec<crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION>,
     }
 
@@ -602,9 +691,10 @@ mod soft {
         let mut state = State {
             list: Vec::new(),
             at: 0,
-            made_at: 0,
+            made_at: None,
             past: std::collections::HashMap::new(),
             title_from: 0,
+            took: 0,
             info: Vec::with_capacity(1024),
         };
         let mut seen = 0u64;
@@ -640,11 +730,17 @@ mod soft {
     fn slice(state: &mut State, why: Why, quiet_ms: u64, busy: bool) {
         let began = std::time::Instant::now();
         let now = crate::host::coarse_ms();
-        if state.at >= state.list.len() || now.saturating_sub(state.made_at) >= LIST_MS {
+        let gone_through = state.at >= state.list.len();
+        let age = state.made_at.map(|made| now.saturating_sub(made));
+        if list_due(gone_through, state.took > 0, age, LIST_MS, LIST_LEAST_MS) {
             close_round(state);
             make_list(state);
-            state.made_at = now;
+            state.made_at = Some(now);
             // The list's walk is this frame's work.
+            return;
+        }
+        if gone_through {
+            // Nothing left of this list: the next one waits ([`list_due`]).
             return;
         }
         let made = MADE_SEEN.load(Relaxed);
@@ -658,7 +754,7 @@ mod soft {
             }
             let range = &mut state.list[state.at];
             let key = (range.at, range.class as u8);
-            if !class_open(range.class, why, quiet_ms, busy) || state.past.get(&key).is_some_and(|p| p.skip > 0) {
+            if !class_runs(mode(), range.class) || !class_open(range.class, why, quiet_ms, busy) || state.past.get(&key).is_some_and(|p| p.skip > 0) {
                 state.at += 1;
                 continue;
             }
@@ -678,6 +774,7 @@ mod soft {
                 let got = take_range(range.at + range.done, piece, &mut state.info);
                 range.done += piece;
                 range.found += got;
+                state.took += got;
                 taken += got;
                 TAKEN[range.class as usize].fetch_add(got, Relaxed);
             }
@@ -733,8 +830,10 @@ mod soft {
     }
 
     /// A new list: the walk of host addresses for mapped files, our idle
-    /// mirrors, and idle title pages from the page map.
+    /// mirrors, and idle title pages from the page map; of these only the
+    /// classes the mode runs ([`class_runs`]).
     fn make_list(state: &mut State) {
+        let mode = mode();
         use crate::memcalls::sys::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
         use crate::memcalls::ps::K32GetMappedFileNameW;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -771,17 +870,21 @@ mod soft {
                 std::thread::yield_now();
             }
         }
-        let mut mirrors = Vec::new();
-        crate::shadow::idle_cpu_mirrors(30_000, 600, &mut mirrors);
-        list.extend(mirrors.into_iter().map(|(at, len)| range(at, len, Class::Own)));
-        if crate::pagemap::on() {
+        if class_runs(mode, Class::Own) {
+            let mut mirrors = Vec::new();
+            crate::shadow::idle_cpu_mirrors(30_000, 600, &mut mirrors);
+            list.extend(mirrors.into_iter().map(|(at, len)| range(at, len, Class::Own)));
+        }
+        if class_runs(mode, Class::Title) && crate::pagemap::on() {
             let (runs, next) = crate::pagemap::idle_runs(state.title_from, crate::frame::current(), TITLE_IDLE, TITLE_MOST);
             state.title_from = next;
             list.extend(runs.into_iter().map(|(at, len)| range(at as usize, len as usize, Class::Title)));
         }
+        list.retain(|r| class_runs(mode, r.class));
         list.sort_by_key(|r| (r.class as u8, r.at));
         state.list = list;
         state.at = 0;
+        state.took = 0;
     }
 }
 
@@ -791,12 +894,27 @@ mod tests {
 
     #[test]
     fn the_mode_is_named() {
-        assert_eq!(mode_of(None), Mode::Off);
+        // Unset: the driver's cache files alone.
+        assert_eq!(mode_of(None), Mode::DriverCache);
+        assert_eq!(mode_of(Some(" Driver-Cache ")), Mode::DriverCache);
+        // Any value set that is not a mode: off.
         assert_eq!(mode_of(Some("")), Mode::Off);
         assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("off")), Mode::Off);
+        assert_eq!(mode_of(Some("OFF")), Mode::Off);
         assert_eq!(mode_of(Some("1")), Mode::Off);
         assert_eq!(mode_of(Some(" Whole ")), Mode::Whole);
         assert_eq!(mode_of(Some("soft")), Mode::Soft);
+    }
+
+    #[test]
+    fn the_default_takes_only_the_drivers_cache_files() {
+        for class in CLASS_ORDER {
+            assert_eq!(class_runs(Mode::DriverCache, class), class == Class::DriverCache, "{class:?}");
+            assert!(class_runs(Mode::Soft, class), "{class:?}");
+            assert!(!class_runs(Mode::Whole, class) && !class_runs(Mode::Off, class), "{class:?}");
+        }
+        assert!(CLASS_ORDER.iter().enumerate().all(|(k, c)| *c as usize == k));
     }
 
     #[test]
@@ -878,6 +996,28 @@ mod tests {
     }
 
     #[test]
+    fn a_list_gone_through_is_not_made_again_at_once() {
+        // A list gone through that gave something: the next walk waits for
+        // the least time, not for the next frame.
+        assert!(!list_due(true, true, Some(0), 60_000, 5_000));
+        assert!(!list_due(true, true, Some(4_999), 60_000, 5_000));
+        assert!(list_due(true, true, Some(5_000), 60_000, 5_000));
+        // One that gave nothing is gone through in the frame after it was
+        // made: the next walk waits until it is old.
+        assert!(!list_due(true, false, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(true, false, Some(59_999), 60_000, 5_000));
+        assert!(list_due(true, false, Some(60_000), 60_000, 5_000));
+        // A list with ranges left is gone on with until it is old.
+        assert!(!list_due(false, true, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(false, true, Some(59_999), 60_000, 5_000));
+        assert!(list_due(false, true, Some(60_000), 60_000, 5_000));
+        // The first list is made at once, at any time of the clock (none
+        // was made yet, so there is nothing to wait for).
+        assert!(list_due(true, false, None, 60_000, 5_000));
+        assert!(list_due(false, false, None, 60_000, 5_000));
+    }
+
+    #[test]
     fn driver_caches_and_read_only_views_are_told_apart() {
         use crate::memcalls::sys::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY};
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\0002a9ddd953f4b6.nvph"));
@@ -918,10 +1058,12 @@ mod tests {
             for i in 0..len {
                 *at.add(i) = (i * 7) as u8;
             }
-            // Page 3 locked: left in.
+            // Page 3 locked: left in. Wine's VirtualLock keeps no lock the
+            // working set reports, so there every page may be taken.
             assert!(VirtualLock(at.add(3 * PAGE).cast(), PAGE) != 0);
             let taken = take_range(at as usize, len, &mut info);
-            assert!(taken > 0 && taken <= (len - PAGE) as u64, "{taken}");
+            let most = if crate::resource::on_wine() { len } else { len - PAGE };
+            assert!(taken > 0 && taken <= most as u64, "{taken}");
             assert!(VirtualUnlock(at.add(3 * PAGE).cast(), PAGE) != 0, "the locked page stayed locked");
             // Every page written still reported by write watching.
             let mut found = vec![std::ptr::null_mut(); 64];

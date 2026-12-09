@@ -31,6 +31,19 @@
 //! hooked globally; only the objects handed to `slUpgradeInterface` are
 //! proxies (the device that makes the direct queue, the factory that makes
 //! the swap chain, and what they make).
+//!
+//! The port source's `reference/port-source/crates/*-gpu/src/dlss.rs` and `reflex.rs`
+//! (roadmap E5c) have nothing this file lacks. Both are the files on Darner's
+//! `Merge` branch (commit 56d937bf5, 2026-12-05) with three changes: DittoSR, a
+//! second FidelityFX runtime, as a third answer to the title's upscaler (left
+//! out: see `darner-hle`'s `fidelityfx/pc.rs` and roadmap E5b); their status texts
+//! through the port source's translations (this file has no such status text; its notices
+//! are drawn in capitals by the picture's own font); and Reflex sent through
+//! Streamline while the port source's Streamline frame generation runs, forced on there,
+//! which this file already does (`slReflexSleep`, `slReflexSetOptions`, PCL
+//! markers, and `effective_reflex_mode`). Neither the port source's `dlss.rs` nor this
+//! file changes the DLSS preset while the title runs (the Merge branch does);
+//! here `DARNER_DLSS_PRESET` and the F1 menu pick it for the next start.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -461,6 +474,34 @@ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// The title's upscale dispatches so far, those DLSS did not take included
+/// ([`upscale`]), and DLSS's history ([`History`]).
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static HISTORY: History = History::new();
+
+/// Only the dispatch following a successful evaluation can reproject from
+/// DLSS's history: the title's motion vectors span one frame. After a
+/// dispatch DLSS skipped (the title's own upscaling ran) or an evaluation
+/// that failed, the next one restarts it. Ported from larp (larpcity),
+/// commit 61ad5b8.
+struct History {
+    /// Dispatches are counted from one. Zero means there is no history.
+    next_dispatch: AtomicU64,
+}
+
+impl History {
+    const fn new() -> History {
+        History { next_dispatch: AtomicU64::new(0) }
+    }
+
+    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    }
+
+    fn evaluated(&self, dispatch: u64, succeeded: bool) {
+        self.next_dispatch.store(if succeeded { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    }
+}
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// MFG Unlocker is in this process: [`load_mfg`] loaded it. Its wrapping of NVIDIA's frame
@@ -540,7 +581,14 @@ pub fn init(asked: &Asked) -> Available {
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_requested = asked.fsr_framegen && available.dlss;
+    // AUTO can wait until swap-chain creation to load its FSR 3 fallback
+    // when Streamline reports that DLSS Frame Generation is supported.
+    let defer_fsr = fsr_requested && available.framegen && !fsr::ml_requested();
+    if defer_fsr {
+        fsr::defer(&asked.fidelityfx_dir);
+    }
+    let fsr_framegen = fsr_requested && !defer_fsr && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -747,7 +795,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
-    } else if f.fsr_asked && !f.fsr_loaded {
+    } else if f.fsr_asked && !f.fsr_loaded && !fsr::may_load() {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, DARNER_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
@@ -1129,7 +1177,7 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// The highest shader model of the card the title's device is made on
 /// (`hardware_adapter`; else the first adapter), from a device made for the
 /// question; `None` without one. Windows' first adapter can be an integrated GPU
-/// (foxhound issue #14), whose answer is not the card's. Windows 10's own
+/// (upstream issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which darner.exe asks for) runs 6.6. Made in a process of
 /// its own (`darner shader-model`), since a process keeps the first runtime it loads.
@@ -1165,9 +1213,12 @@ pub fn card_hardware_rt() -> Option<bool> {
 
 /// Whether the game's card offers GPU upload heaps (memory of its own the CPU maps: Resizable
 /// BAR, and a Windows and driver that have them), asked of a device of our own; `None`: no
-/// device.
+/// device. No with `DARNER_GPU_UPLOAD=0` (for testing, `crate::barcap`), as the game's host says.
 pub fn card_upload_heaps() -> Option<bool> {
     let device = game_device()?;
+    if crate::barcap::forced_off() {
+        return Some(false);
+    }
     let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {
@@ -1204,7 +1255,7 @@ fn game_device() -> Option<ID3D12Device> {
 /// before a start; `None` where either cannot be read.
 pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let key = wide(Path::new(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"));
     let name = wide(Path::new("PagingFiles"));
@@ -1217,7 +1268,7 @@ pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
             return None;
         }
         let read = |buf: *mut u16, size: &mut u32| {
-            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.cast(), size)
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, std::ptr::null_mut(), buf.cast(), size)
         };
         let mut size = 0u32;
         if read(std::ptr::null_mut(), &mut size) != ERROR_SUCCESS {
@@ -1371,12 +1422,6 @@ fn load(path: &Path) -> Result<Sl, String> {
         shutdown: get!(c"slShutdown", abi::SlShutdown),
         _library: library,
     })
-}
-
-/// Whether the title's FidelityFX calls are to be served (DLSS or frame
-/// generation is on): `darner_hle` then puts its own in front of them.
-pub fn fsr4_requested() -> bool {
-    fsr::ml_requested()
 }
 
 /// Prepares the AMD presentation path after the host FidelityFX upscaler
@@ -1671,14 +1716,16 @@ pub(crate) fn simulation_end(frame: u32) {
 
 /// Called right before the first host `ExecuteCommandLists` of a frame to
 /// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
-pub(crate) fn render_submit_begin() {
+/// `frame`: the title's frame the lists were submitted in, counted as
+/// `simulation_begin` counts it (`queue::presented() + 1` on the title's
+/// thread), so a frame id's markers are one title frame's. Not read here:
+/// the line (`queue::behind`) runs a frame's submissions after the title has
+/// presented it, and they then took the next frame's id.
+pub(crate) fn render_submit_begin(frame: u64) {
     if !pcl_active() {
         return;
     }
-    // The title's frame being made, counted as `simulation_begin` counts it
-    // (`queue::presented`), so a frame id's markers are one title frame's:
-    // the host's presents run behind the title's with the relay.
-    let frame = (crate::queue::presented().wrapping_add(1) as u32).max(1);
+    let frame = (frame as u32).max(1);
     if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
         return;
     }
@@ -1873,6 +1920,8 @@ pub fn upscale(up: &Upscale) -> Taken {
     if DLSS_GIVEN_UP.load(Relaxed) {
         return Taken::No("the driver refused DLSS's upscalings (DLSS and frame generation are off for the run)");
     }
+    // Counted before anything can refuse it: a dispatch DLSS does not take breaks its history.
+    let dispatch = DISPATCHES.fetch_add(1, Relaxed).wrapping_add(1);
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
@@ -1908,7 +1957,7 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
-            let evaluated = dlss && evaluate(host, &up, id);
+            let evaluated = dlss && evaluate(host, &up, id, dispatch);
             if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
@@ -2119,6 +2168,8 @@ fn snapshot_fg_inputs(
         // these: `crate::alias_rt::Site::FgSnapshot`.)
         crate::alias_rt::layer(crate::alias_rt::Site::FgSnapshot, || {
             crate::list::ensure_state(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            crate::texcopy::resource(crate::texcopy::Cause::Upscaler, &snapshot.textures[index], sources[index]);
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: the source is in COPY_SOURCE and the matching snapshot is in COPY_DEST.
             unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
             // (Back to the state the evaluation reads it in: no use.)
@@ -2500,11 +2551,14 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
-/// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+/// title's list is now). Whether it recorded anything. `dispatch` is the
+/// title's dispatch's number ([`History`]).
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let mut camera = up.camera;
+    camera.reset = HISTORY.needs_reset(dispatch, camera.reset);
     let fail = |why: &str| {
+        HISTORY.evaluated(dispatch, false);
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
@@ -2551,6 +2605,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    HISTORY.evaluated(dispatch, true);
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
     if let Some((output, state)) = textures[OUTPUT].as_ref() {
@@ -2670,7 +2725,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 
 /// `DARNER_DLSS_PLANES_ORDER=1` (read once; off by default): DLSS upscaling
 /// is told the camera's planes in order, nearer first ([`plan::Camera::for_upscaling`];
-/// from stasadance's PR #3743 on the old GitHub repo), and its constants are logged
+/// from a contributor's PR #3743 on the old GitHub repo), and its constants are logged
 /// 8 in a row every 240 upscalings. Unset or any other value: the planes as named.
 fn dlss_planes_order_on() -> bool {
     crate::asked_for!("DARNER_DLSS_PLANES_ORDER")
@@ -2781,7 +2836,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
-    // stasadance's PR #3743 on the old GitHub repo, a48d4df058 + 29cdc4af46): the nearer
+    // a contributor's PR #3743 on the old GitHub repo): the nearer
     // plane as the near one, as frame generation has it. The title names the
     // far plane first (near 10000, far 0.05, inverted depth), which as named
     // made an endless projection from 10000 on and DLSS linearised depth
@@ -2871,7 +2926,7 @@ pub fn upscaler_destroyed(context: usize) {
 /// in every frame listing of 2026-11-26 (stock 3840x2160 output: once a
 /// frame, after the scene's composite into the same texture) and bound from
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
-/// (DexNom's) names the same draw.
+/// (a contributor's) names the same draw.
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame
@@ -2994,6 +3049,9 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
+    crate::texcopy::resource(crate::texcopy::Cause::Upscaler, &copy, texture);
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
+    // SAFETY: as above.
     unsafe { list.list.CopyResource(&copy, texture) };
     list.keep(&copy);
     list.keep(texture);
@@ -3089,7 +3147,8 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 /// it), the host states they are in, and the back buffer's size.
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
-    pub overlay: Option<(&'a ID3D12Resource, u32)>,
+    pub has_overlay: bool,
+    pub ui_color: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
 }
 
@@ -3163,10 +3222,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
 
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
+    let mut submitted_tag_code = None;
     let on = if fg_active {
         // Where the interface is no plane of its own (Series X): the copy of
         // this texture taken in front of the title's interface composite.
-        let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+        let hudless = if !planes.has_overlay && hudless_wanted() { hudless_for(planes.base.0) } else { None };
         let fresh = {
             let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
             latest
@@ -3198,10 +3258,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // blends it). On an HDR output the interface plane is SDR and the
             // back buffer PQ, so only the scene (PQ, as the back buffer) is
             // tagged and frame generation finds the interface by the difference.
-            if let Some((over, over_state)) = planes.overlay {
+            if planes.has_overlay {
                 resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-                if !crate::host::hdr_active() {
-                    resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+                if let Some((ui, state)) = planes.ui_color.filter(|_| !crate::host::hdr_active()) {
+                    resources.push((abi::Resource::texture(ui.as_raw(), state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
                 }
             } else if let Some(copy) = &hudless {
                 // One plane with the interface drawn into it: the copy taken in
@@ -3220,6 +3280,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // SAFETY: tags of live textures in the states they are in at the
             // present (the line of submissions sends the present after them).
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            submitted_tag_code = Some(code);
             if code != 0 {
                 once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
@@ -3228,7 +3289,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?planes.size,
-                interface_plane = planes.overlay.is_some(),
+                interface_plane = planes.has_overlay,
+                ui_color = planes.ui_color.is_some(),
                 interface_free_copy = hudless.is_some(),
                 depth_state = format_args!("{:#x}", resources[0].0.state),
                 motion_state = format_args!("{:#x}", resources[1].0.state),
@@ -3275,7 +3337,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let mut calls = calls();
     let wanted = if fg_active { framegen_wanted() } else { 0 };
-    let on = on && wanted != 0 && !crate::frame::pause_idle_active();
+    let pause_idle_veto = (on && wanted != 0).then(crate::frame::pause_idle_active);
+    let on = pause_idle_veto == Some(false);
     let desired_reflex = effective_reflex_mode(fg_active && on, asked_reflex_mode());
     if desired_reflex.as_sl() != calls.reflex_mode {
         sync_reflex(functions, &mut calls, desired_reflex);
@@ -3319,6 +3382,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 times = if on { generated + 1 } else { 0 },
                 code,
                 result = abi::result_name(code),
+                requested_multiplier = wanted,
+                video,
+                submitted_tag_code,
+                pause_idle_veto,
                 "DLSS Frame Generation switched"
             );
             // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
@@ -3442,7 +3509,7 @@ const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
@@ -3737,7 +3804,7 @@ fn shut_down() -> Option<String> {
     let sl = SL.get()?;
     if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
         resizing();
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         fsr::drop_swap_chain();
         host.drop_presenter();
     }
@@ -3939,7 +4006,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             host.present_planes(&base, 0, None, frame, false);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         lines.push(format!(
             "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
             FG_ON_ALL.load(Relaxed) - on,
@@ -4023,7 +4090,7 @@ fn check_present_with_fsr(
             active += u32::from(fsr::shown_per_frame() == Some(2));
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         // SAFETY: a plain query on the live host device.
         unsafe { device.GetDeviceRemovedReason() }.map_err(|e| e.to_string())?;
         lines.push(format!("FSR 3 + DLSS {render:?} -> {output:?}: 72 DLSS evaluations, {active}/72 presents with FSR active"));
@@ -4429,6 +4496,38 @@ mod card_tests {
         assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
         assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
         assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+}
+
+/// Ported from larp (larpcity), commit 61ad5b8.
+#[cfg(test)]
+mod history_tests {
+    use super::History;
+
+    #[test]
+    fn a_missed_dispatch_resets_history_once() {
+        let history = History::new();
+        assert!(history.needs_reset(1, false));
+        history.evaluated(1, true);
+        assert!(!history.needs_reset(2, false));
+        // Dispatch 2 has no host list or input, so DLSS never sees it.
+        assert!(history.needs_reset(3, false));
+        history.evaluated(3, true);
+        assert!(!history.needs_reset(4, false));
+    }
+
+    #[test]
+    fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
+        let history = History::new();
+        history.evaluated(1, true);
+        assert!(history.needs_reset(2, true));
+        history.evaluated(2, false);
+        assert!(history.needs_reset(3, false));
+        history.evaluated(3, false);
+        assert!(history.needs_reset(4, false));
+        history.evaluated(4, true);
+        assert!(!history.needs_reset(5, false));
+        assert!(History::new().needs_reset(5, false));
     }
 }
 

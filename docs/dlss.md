@@ -109,7 +109,7 @@ renderer selection at title+0x7e9421 picks renderer 7 (the FidelityFX path)
 only when the console is a Series S (title+0x75140 tests the device type for
 6, Lockhart) and a capability bit is set; Series X takes renderer 6, the
 title's own temporal pass. So with DLSS or frame generation available, the app
-patches the image (`native_1440p::prepare_upscaler`, from DexNom's
+patches the image (`native_1440p::prepare_upscaler`, from a contributor's
 `prepare_fsr_4k`): renderer 7 always, and the FidelityFX path's render size
 code at title+0x28ef69a notes the FidelityFX quality mode of `DARNER_DLSS_MODE`
 and takes its scaled branch, whose scale is the mode's. The title computes the
@@ -339,7 +339,7 @@ NVIDIA's place: Streamline then reports DLSS Frame Generation as supported, and
 the mod makes the frames itself (FSR 3.1 based), so the F1 menu's 2X to 6X run
 on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
 an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
-(`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
+(`PLAY_FRAMEGEN.cmd`, `scripts\build-darner.ps1`).
 
 1. Its `version.dll` goes beside `target\release\darner.exe` as `winmm.dll`:
    darner.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there
@@ -406,4 +406,4 @@ focus.
   shutdown (exit code 0xC0000409): no fault of the run before it.
 
 Credits: the FidelityFX description layouts and the image patch of the
-FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
+FidelityFX path are a contributor's (a contributor's fork, GPL-3.0-or-later).

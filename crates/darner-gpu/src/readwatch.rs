@@ -308,13 +308,14 @@ pub(crate) fn remapped(at: usize, len: usize) {
 }
 
 /// Where our own code lies: from, to.
-fn ours() -> (usize, usize) {
+pub(crate) fn ours() -> (usize, usize) {
     static OURS: OnceLock<(usize, usize)> = OnceLock::new();
     *OURS.get_or_init(|| module_of(ours as fn() -> (usize, usize) as usize).map_or((0, 0), |(base, size, _)| (base, base + size)))
 }
 
-/// The module holding `at`: its base, size and file name.
-fn module_of(at: usize) -> Option<(usize, usize, String)> {
+/// The module holding `at`: its base, size and file name (also for
+/// `crate::land`'s reads).
+pub(crate) fn module_of(at: usize) -> Option<(usize, usize, String)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
         GetModuleHandleExW,

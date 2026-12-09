@@ -9,6 +9,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -123,7 +124,13 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    // An A-suffix API hands the path out in the ANSI code page, as
+    // `GetCommandLineA` does and as `files::narrow` decodes a path the title
+    // hands back. The UTF-8 bytes of `path` were neither: a title that took
+    // its directory from here and opened a file under it sent us bytes its
+    // own code page never produced, and the file was not found.
+    let narrow = host::ansi(&path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+    copy_truncated(narrow.as_bytes(), title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -250,13 +257,15 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         }
         return title_export(module, name, host::get_proc_address(module, name));
     };
-    // Values below 0x10000 are ordinals; we export by name only.
+    // Values below 0x10000 are ordinals; we export by name only. A miss
+    // fails as the host's does, with the last error set (from the port source).
     if (name as usize) < 0x1_0000 {
         tracing::warn!(
             module = m.name,
             ordinal = name as usize,
             "GetProcAddress by ordinal"
         );
+        host::set_last_error(ERROR_PROC_NOT_FOUND);
         return std::ptr::null_mut();
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
@@ -265,6 +274,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         Some(e) => e.address as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            host::set_last_error(ERROR_PROC_NOT_FOUND);
             std::ptr::null_mut()
         }
     }
@@ -367,7 +377,12 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // Pads released on every exit path (ported from larp (larpcity), commit
+    // bb3ce1d).
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
@@ -377,7 +392,10 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// nothing and only our notices can. The CRT's atexit functions do not run,
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    super::gameinput::shutdown();
     #[cfg(windows)]
     darner_loader::exit_notices();
     host::exit_process(code)
@@ -386,6 +404,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -393,6 +412,7 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -400,6 +420,40 @@ pub extern "C" fn terminate() -> ! {
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
     host::abort()
+}
+
+/// Logs where the host C runtime's `abort` was called from: an exit with
+/// code 3 that the title's own hooks above never see, from inside a host
+/// DLL the title passes through to (its C++ runtime terminating on an
+/// exception nothing catches, a library's own fatal check) or from ours.
+/// Under Proton the title vanished this way during its first load with
+/// nothing in any log. The handler returns, and the abort goes on.
+pub fn report_host_aborts() {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn on_abort(_: i32) {
+        let mut frames = [std::ptr::null_mut(); 40];
+        // SAFETY: fills at most `frames.len()` return addresses.
+        let n = unsafe {
+            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        };
+        let stack: Vec<_> = frames[..usize::from(n)]
+            .iter()
+            .map(|&f| darner_loader::locate(f as usize))
+            .collect();
+        let thread = std::thread::current();
+        darner_loader::log_crash(&format!(
+            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+            thread.id(),
+            thread.name().unwrap_or("unnamed"),
+            stack.join(" < ")
+        ));
+    }
+    const SIGABRT: i32 = 22;
+    // SAFETY: the C runtime's `signal` with a handler of the right type.
+    unsafe { signal(SIGABRT, on_abort) };
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -428,6 +482,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -626,6 +681,7 @@ fn refuse(file: &str) {
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// The title's argument list: the program, then what was given after `--`.
 /// The host's own would be ours (`darner run <exe> ...`), and the title
@@ -641,11 +697,21 @@ unsafe impl Send for TitleArgv {}
 // SAFETY: as above.
 unsafe impl Sync for TitleArgv {}
 
+/// A title argument in the ANSI code page, as Windows' narrow `argv` gives
+/// it, and as [`GetCommandLineA`] writes the same text. `None` for one with a
+/// NUL in it: a C string cannot hold the rest.
+fn narrow_arg(a: &str) -> Option<std::ffi::CString> {
+    if a.contains('\0') {
+        return None;
+    }
+    Some(host::ansi(&a.encode_utf16().chain(Some(0)).collect::<Vec<_>>()))
+}
+
 /// Kept for the whole run: the title holds on to the pointers.
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
     let list: Vec<*mut c_char> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
-        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .filter_map(narrow_arg)
         .map(std::ffi::CString::into_raw)
         .collect();
     let count = list.len() as i32;
@@ -660,11 +726,13 @@ fn title_argv(program: &str, args: &[String]) -> TitleArgv {
 fn argv() -> &'static TitleArgv {
     static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
     ARGV.get_or_init(|| {
-        // The program's name stays what the host says (as it was before).
-        let program = std::env::args_os().next().unwrap_or_default();
+        // The program's name stays what the host says (as it was before);
+        // `DARNER_PORTED_TITLE_ARGV0=1`: the title's executable, as the port source gives it.
+        let program = ported_argv0()
+            .unwrap_or_else(|| std::env::args_os().next().unwrap_or_default().to_string_lossy().into_owned());
         let args = runtime::title_args();
         tracing::info!(?args, "the title's arguments");
-        title_argv(&program.to_string_lossy(), args)
+        title_argv(&program, args)
     })
 }
 
@@ -676,6 +744,43 @@ pub extern "C" fn __p___argc() -> *mut i32 {
 /// See [`TitleArgv`].
 pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
     argv().list.get()
+}
+
+/// The title's executable, as the port source's start passes it ([`set_title_args`]).
+static TITLE_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// the ported way of giving the title its arguments: the executable and what
+/// was given after `--`. Here the arguments go to [`runtime::set_title_args`]
+/// (the first set wins, so Darner's own start, which sets them first, is
+/// unchanged), and the executable is kept for `argv[0]`, used only with
+/// `DARNER_PORTED_TITLE_ARGV0=1` (the port source's `argv[0]`; Darner's default is the
+/// host program's name).
+pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
+    let _ = TITLE_EXE.set(exe.to_string_lossy().into_owned());
+    runtime::set_title_args(args.to_vec());
+}
+
+/// `argv[0]` as the port source has it, when `DARNER_PORTED_TITLE_ARGV0=1` asks for it.
+fn ported_argv0() -> Option<String> {
+    let on = std::env::var_os("DARNER_PORTED_TITLE_ARGV0").is_some_and(|v| v == "1");
+    on.then(|| TITLE_EXE.get().cloned()).flatten()
+}
+
+/// `_register_thread_local_exe_atexit_callback`, which the title's C runtime
+/// calls at its start with what runs the destructors of its executable's
+/// thread-local objects. By default it goes to the host's C runtime, as
+/// before. `DARNER_PORTED_TLS_ATEXIT=1` (the ported way): taken here and dropped.
+/// The host's keeps a single callback for the process and ends the process
+/// at a second (`terminate`), and the host program's own start-up may have
+/// registered one first (the port source's build with the Tracy client does). The
+/// title's is then not called: it would run at the title's return from
+/// `main`, where the process ends.
+pub extern "C" fn _register_thread_local_exe_atexit_callback(callback: usize) {
+    static PORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PORTED.get_or_init(|| std::env::var_os("DARNER_PORTED_TLS_ATEXIT").is_some_and(|v| v == "1")) {
+        return;
+    }
+    host!("ucrtbase.dll", "_register_thread_local_exe_atexit_callback": extern "C" fn(usize))(callback)
 }
 
 /// One argument as `CommandLineToArgvW` and the C runtime read it back:
@@ -956,6 +1061,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         );
     }
     drop(asked);
+    #[cfg(windows)]
+    super::placement::log_priority(thread, priority, given);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
@@ -974,13 +1081,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
 /// order is the host's own and nothing changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TitleAffinity {
+pub(crate) enum TitleAffinity {
     Fast,
     Free,
     Keep,
 }
 
-fn title_affinity() -> TitleAffinity {
+pub(crate) fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("DARNER_TITLE_AFFINITY")
@@ -1202,7 +1309,7 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
     out
 }
 
-/// [`title_affinity`].
+/// [`title_affinity`], or `DARNER_CORES` where it is set (`placement`).
 #[cfg(windows)]
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
@@ -1212,6 +1319,14 @@ pub extern "system" fn SetThreadGroupAffinity(
     use windows_sys::Win32::System::Threading::{
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
+    super::placement::log_group_affinity(thread, affinity);
+    // `DARNER_TITLE_CORES=workers`: a worker on a core of its own (CPU sets);
+    // its mask is then dealt with as below.
+    super::placement::place_worker(thread, affinity);
+    // `DARNER_CORES` set: its placement instead of `DARNER_TITLE_AFFINITY`.
+    if let Some(done) = super::placement::set_thread_group_affinity(thread, affinity, previous) {
+        return done;
+    }
     let mode = title_affinity();
     if affinity.is_null() || mode == TitleAffinity::Keep {
         // SAFETY: the title's arguments, as given.
@@ -1274,6 +1389,7 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(__p___argc),
             hle_export!(__p___argv),
+            hle_export!(_register_thread_local_exe_atexit_callback),
             hle_export!(GetCommandLineA),
             hle_export!(GetCommandLineW),
             hle_export!(GetModuleHandleW),
@@ -1924,6 +2040,65 @@ mod tests {
         let ascii = r#"C:\darner.exe -skipToIIS "a b""#;
         assert_eq!(host::ansi(&w(ascii)).as_bytes(), ascii.as_bytes());
         assert_eq!(host::ansi(&w("a\0b")).as_bytes(), b"a");
+    }
+
+    /// `GetModuleFileNameA` hands the path out in the ANSI code page, as
+    /// `GetCommandLineA` does, not as the UTF-8 bytes of a Rust `String`: a
+    /// title that took its directory from here and opened a file under it
+    /// sent us bytes its own code page never produced.
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_module_name_is_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let base = 0x7400_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\Spiele\Zoë\game.exe"));
+        let recorded = runtime::image_path(base).unwrap();
+        let text = recorded.to_string_lossy();
+        let module = base as *mut c_void;
+        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
+        let n = GetModuleFileNameW(module, wide.as_mut_ptr(), 512);
+        assert_eq!(n, text.chars().count() as u32);
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(
+            &narrow[..m as usize],
+            host::ansi(&w(&text)).as_bytes(),
+            "the ANSI code page"
+        );
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(&narrow[..m as usize], text.as_bytes(), "not UTF-8");
+        }
+        // ASCII is unchanged either way.
+        let base = 0x7410_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(&narrow[..m as usize], br"C:\title\game.exe");
+    }
+
+    /// The title's narrow arguments are in the ANSI code page too, and match
+    /// what [`GetCommandLineA`] writes for the same text.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_arguments_are_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let read = |made: &TitleArgv| -> Vec<Vec<u8>> {
+            // SAFETY: made here, kept for the whole run.
+            unsafe {
+                let (count, list) = (*made.count.get() as usize, *made.list.get());
+                (0..count)
+                    .map(|i| CStr::from_ptr(*list.add(i)).to_bytes().to_vec())
+                    .collect()
+            }
+        };
+        let got = read(&title_argv("darner.exe", &["-name=Zoë".into(), "-x=1".into()]));
+        assert_eq!(got[0], b"darner.exe");
+        assert_eq!(got[1], host::ansi(&w("-name=Zoë")).as_bytes());
+        assert_eq!(got[2], b"-x=1");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(got[1], "-name=Zoë".as_bytes(), "not UTF-8");
+        }
     }
 
     #[cfg(windows)]

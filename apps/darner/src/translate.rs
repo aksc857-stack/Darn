@@ -2,11 +2,12 @@
 //! what it cannot handle yet is tallied (decision 0003).
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use darner_shader::emit::host::{self, Host};
@@ -17,7 +18,11 @@ use darner_shader::{
 };
 use darner_shader::{io, resource};
 
+use darner_hle::modules::d3d12x::shader_replace;
+
 use crate::shader::{MAX_FILE, Source, sources};
+
+mod stamps;
 
 #[derive(Default)]
 struct Tally {
@@ -71,6 +76,19 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Programs whose code was replaced by our own (the port source's `shader_replace`,
+    /// `DARNER_PORTED_SHADER_REPLACE=1`).
+    replaced: usize,
+    /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
+    /// without a live lane leaves there; every lane goes on), and those translated with
+    /// killed lanes leaving at the kill, as before (`structure::without_live_quads`). From the port source.
+    live_quads: usize,
+    live_quad_kills: [usize; 2],
+    live_quads_before: usize,
+    /// Compute programs emitted as console waves in two host waves that meet around their LDS
+    /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out. From the port source.
+    lds_split: usize,
+    lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +150,14 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.replaced += other.replaced;
+        self.live_quads += other.live_quads;
+        self.live_quad_kills[0] += other.live_quad_kills[0];
+        self.live_quad_kills[1] += other.live_quad_kills[1];
+        self.live_quads_before += other.live_quads_before;
+        self.lds_split += other.lds_split;
+        self.lds_meetings[0] += other.lds_meetings[0];
+        self.lds_meetings[1] += other.lds_meetings[1];
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -153,6 +179,25 @@ struct Checks<'a> {
     keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
+}
+
+/// The port source's replacement shaders in the offline translation (`DARNER_PORTED_SHADER_REPLACE=1`, off
+/// by default), as the layer applies them: read once; a folder that cannot be read is said and
+/// the translation goes on without replacements.
+fn replacing() -> bool {
+    static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OPEN.get_or_init(|| {
+        if !std::env::var("DARNER_PORTED_SHADER_REPLACE").is_ok_and(|v| v.trim() == "1") {
+            return false;
+        }
+        match shader_replace::open() {
+            Ok(()) => true,
+            Err(e) => {
+                println!("replaced     none: {e}");
+                false
+            }
+        }
+    })
 }
 
 /// A missing scan root is an input error. Once inside a title folder, keep
@@ -280,6 +325,8 @@ pub fn run(
         darner_core::ensure_outside_repo(Path::new(dir))?;
     }
     let paths = crate::default_paths(paths)?;
+    // As the layer does, with the port source's replacements when asked for (`DARNER_PORTED_SHADER_REPLACE=1`).
+    let _ = replacing();
     // `DARNER_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("DARNER_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
@@ -324,9 +371,14 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
+                        if darner_tracy::ON {
+                            let n = named.fetch_add(1, Ordering::Relaxed);
+                            darner_tracy::thread_name(&format!("darner-translate-{n}"));
+                        }
                         let mut t = Tally {
                             list,
                             ..Tally::default()
@@ -399,6 +451,24 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    println!(
+        "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
+         without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
+         translated with them leaving at the kill, as before",
+        t.live_quads, t.live_quad_kills[0], t.live_quad_kills[1], t.live_quads_before
+    );
+    println!(
+        "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
+         LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
+        t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
+    );
+    if replacing() {
+        let [_, refused, untranslated] = shader_replace::counts();
+        println!(
+            "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
+            t.replaced
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -523,13 +593,22 @@ mod scan_tests {
 fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
     match threads.min(jobs.len()) {
         0 => (),
-        1 => jobs.iter().for_each(work),
+        1 => jobs.iter().for_each(|job| {
+            crate::preload_gate::wait_turn(0, 1);
+            work(job)
+        }),
         n => {
-            let next = AtomicUsize::new(0);
+            let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
             std::thread::scope(|s| {
                 for _ in 0..n {
                     s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let slot = slots.fetch_add(1, Ordering::Relaxed);
+                        // Parked here while paused or over the preload's limit (off unless
+                        // DARNER_PRELOAD_CONTROLS=1), before a shader is taken.
+                        while let Some(job) = {
+                            crate::preload_gate::wait_turn(slot, n);
+                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        } {
                             work(job);
                         }
                     });
@@ -563,17 +642,111 @@ pub(crate) fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: 
     )
 }
 
+/// What the files of a `precompile` share.
+struct Run {
+    threads: usize,
+    /// Every shader seen so far, and whether it came out clean (translated and stored). A
+    /// shader a file saw before is not translated again, so a failure must follow it.
+    seen: Mutex<HashMap<blake3::Hash, bool>>,
+    failed: Mutex<BTreeMap<String, (usize, String)>>,
+    /// Shaders in the cache, of them those translated now.
+    done: AtomicUsize,
+    new: AtomicUsize,
+}
+
+/// One title file's shaders, translated with `translate` (whether it was in the cache
+/// already, or why not); `unstored` counts the translations that were not kept. Returns
+/// whether the file came out clean: no shader of it failed or panicked, none it shares with
+/// an earlier file failed there, and every translation was stored.
+fn precompile_file(
+    run: &Run,
+    data: &[u8],
+    translate: impl Fn(&[u8]) -> Result<bool, String> + Sync,
+    unstored: impl Fn() -> u64,
+    progress: impl Fn(usize) + Sync,
+) -> bool {
+    let clean = AtomicBool::new(true);
+    // The shaders this file saw first: if a translation was not kept, which one it was is
+    // not known (they run at once), so all of them count as not stored for later files.
+    let fresh = Mutex::new(Vec::new());
+    let unstored_before = unstored();
+    let jobs = sources(data);
+    for_sources(&jobs, run.threads, |job| {
+        // Not a shader: not a failure either.
+        let Some(bytes) = job.bytes() else { return };
+        let hash = blake3::hash(&bytes);
+        match lock(&run.seen).entry(hash) {
+            Entry::Occupied(seen) => {
+                if !*seen.get() {
+                    clean.store(false, Ordering::Relaxed);
+                }
+                return;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(true);
+            }
+        }
+        lock(&fresh).push(hash);
+        match contain_panic(|| translate(&bytes)) {
+            Ok(was_there) => {
+                if !was_there {
+                    run.new.fetch_add(1, Ordering::Relaxed);
+                }
+                progress(run.done.fetch_add(1, Ordering::Relaxed) + 1);
+            }
+            Err(why) => {
+                clean.store(false, Ordering::Relaxed);
+                lock(&run.seen).insert(hash, false);
+                let mut failed = lock(&run.failed);
+                failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+            }
+        }
+    });
+    // Files run one at a time, so the counter changed only for this file's translations.
+    if unstored() != unstored_before {
+        clean.store(false, Ordering::Relaxed);
+        let mut seen = lock(&run.seen);
+        for hash in lock(&fresh).iter() {
+            seen.insert(*hash, false);
+        }
+    }
+    clean.load(Ordering::Relaxed)
+}
+
 /// Every shader found into the cache runs translate from.
+///
+/// `DARNER_PRECOMPILE_SKIP_DONE=1` (off by default): a title file this finished cleanly before,
+/// under the same translator, switches, host and cache generation, and unchanged since (same
+/// size and modification time), is not read or scanned again; `stamps` keeps the list in the
+/// shader cache's folder. A file with a shader that failed, panicked or was not stored is not
+/// listed and is read again every run. A restarted preload then goes straight to what was
+/// not done. A concurrent preload skips, in its current run, files it read from the list
+/// before another process pruned the cache; the next run reads them again.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    use darner_hle::modules::d3d12x;
     let cfg = darner_core::Config::load()?;
-    darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders = cfg.cache_subdir("shaders")?;
+    d3d12x::use_shader_cache(shaders.clone());
+    // The generation is read after the prune that `DARNER_SHADER_CACHE_DAYS` starts is over.
+    let mut stamps = stamps::asked_for()
+        .then(|| {
+            d3d12x::shader_wait_for_prune();
+            Some((d3d12x::shader_build_key()?, d3d12x::shader_cache_generation()?))
+        })
+        .flatten()
+        .map(|(key, generation)| stamps::Stamps::open(&shaders, &key, &generation));
+    let (mut skipped, mut unlisted) = (0, 0);
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let run = Run {
+        threads,
+        seen: Mutex::new(HashMap::new()),
+        failed: Mutex::new(BTreeMap::new()),
+        done: AtomicUsize::new(0),
+        new: AtomicUsize::new(0),
+    };
     // Counted first, from metadata alone, so progress has a total to print against.
     let mut files = Vec::new();
     for root in &paths {
@@ -582,48 +755,62 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let len = entry.metadata().map_or(0, |m| m.len());
+            let meta = entry.metadata().ok();
+            let len = meta.as_ref().map_or(0, |m| m.len());
             if len <= MAX_FILE {
-                files.push((entry.into_path(), len));
+                let stamp = meta.as_ref().and_then(stamps::identity);
+                files.push((entry.into_path(), len, stamp));
             }
         }
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
     let mut bytes_before = 0;
-    for (index, (path, len)) in files.iter().enumerate() {
+    for (index, (path, len, stamp)) in files.iter().enumerate() {
         let at = (index + 1, files.len(), bytes_before, total_bytes);
         bytes_before += len;
+        // A finished file prints nothing and is not read.
+        if let (Some(stamps), Some((size, nanos))) = (&stamps, stamp)
+            && stamps.is_done(path, *size, *nanos)
+        {
+            skipped += 1;
+            continue;
+        }
         // Before the read: the first files hold no shaders, so the count of shaders alone
         // printed nothing for the first 15 to 20 s and the preload window looked stuck.
-        println!("{}", progress_line(done.load(Ordering::Relaxed), at, started.elapsed().as_secs_f64()));
+        println!("{}", progress_line(run.done.load(Ordering::Relaxed), at, started.elapsed().as_secs_f64()));
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        let jobs = sources(&data);
-        for_sources(&jobs, threads, |job| {
-            let Some(bytes) = job.bytes() else { return };
-            let hash = blake3::hash(&bytes);
-            if !lock(&seen).insert(hash) {
-                return;
-            }
-            match contain_panic(|| darner_hle::modules::d3d12x::precompile(&bytes)) {
-                Ok(_) => {
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(1000) {
-                        println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
-                    }
+        let clean = precompile_file(
+            &run,
+            &data,
+            d3d12x::precompile,
+            d3d12x::shader_cache_unstored,
+            |n| {
+                if n.is_multiple_of(1000) {
+                    println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
                 }
-                Err(why) => {
-                    let mut failed = lock(&failed);
-                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                }
+            },
+        );
+        if let (Some(stamps), Some((size, nanos))) = (&mut stamps, stamp) {
+            if clean {
+                stamps.record(path, *size, *nanos);
+            } else {
+                unlisted += 1;
             }
-        });
+        }
     }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    if skipped > 0 || unlisted > 0 {
+        println!(
+            "{skipped} of {} files skipped: finished by an earlier run; {unlisted} not listed: a shader failed or was not stored (DARNER_PRECOMPILE_SKIP_DONE)",
+            files.len()
+        );
+    }
+    let failed = run.failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (done, new) = (run.done.load(Ordering::Relaxed), run.new.load(Ordering::Relaxed));
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        "{done} shaders in the cache ({new} new, {} from the cache), {} do not translate, {:.0} s",
+        done.saturating_sub(new),
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
@@ -647,6 +834,7 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let _zone = darner_tracy::zone!("translate (offline)", "{hash}");
     // Diagnostics: `DARNER_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -708,7 +896,7 @@ fn translate(
     let dump = std::env::var_os("DARNER_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // (with the loop limit `DARNER_SHADER_LOOP_LIMIT_OF` names for the program, as a run has it)
-    emit::with_program_loop_limit(&bytes, || translate_programs(&container, &bytes, programs, &example, t, checks));
+    emit::with_program_loop_limit(&bytes, || translate_programs(&container, &bytes, &hash, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -724,111 +912,204 @@ fn translate(
 fn translate_programs(
     container: &Container,
     bytes: &[u8],
+    hash: &str,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
     for p in programs {
-        t.programs += 1;
-        match darner_shader::spill::build(&p) {
-            Ok(program) => {
-                t.translated += 1;
-                t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-                // Per-lane descriptors are traced on the per-lane form; its
-                // failure is listed after the resources' and I/O's.
-                let structured = structure::structure(&program);
-                let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
-                    Ok(r) => {
-                        tally_resources(&p, &r, t);
-                        Some(r)
-                    }
-                    Err(ShaderError::Unsupported { offset, what }) => {
-                        t.fail(format!("resources: {what}"), || {
-                            format!("{} {:?} at {offset:#x}", example(), p.stage)
-                        });
-                        None
-                    }
-                    Err(e) => {
-                        t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
-                let compute = p.stage == HwStage::Cs;
-                let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
-                    t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
-                        Ok(r) => {
-                            if graphics {
-                                tally_io(&r, t);
-                            }
-                            raised = Some(r);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("I/O: {what}"), || {
-                                format!("{} {:?} at {offset:#x}", example(), p.stage)
-                            }),
-                        Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
-                    }
-                }
-                let structured = match structured {
-                    Ok(s) => {
-                        tally_structured(&program, &s, t);
-                        Some(s)
-                    }
-                    Err(e) => {
-                        let reason = match e {
-                            ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
-                            ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
-                            e => e.to_string(),
-                        };
-                        t.fail(reason, || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
-                    let label = || format!("{} {:?}", example(), p.stage);
-                    *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
-                        Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
-                            // `DARNER_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
-                            if let Some(dir) = std::env::var_os("DARNER_EMIT_OUT") {
-                                let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                                let _ = std::fs::create_dir_all(&dir);
-                                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
-                            }
-                            let line = label();
-                            if line.contains("02384a60fda6f2d0") {
-                                let (lds_reads, lds_writes) = emit::defrag_lds_sites();
-                                eprintln!(
-                                    "meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}",
-                                    emit::defrag_meet_sites()
-                                );
-                            }
-                            *counter(t, p.stage, 1) += 1;
-                            check(shader, bytes, t, checks, label);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("emit: {what}"), || {
-                                format!("{} at {offset:#x}", label())
-                            }),
-                        Err(e) => t.fail(format!("emit: {e}"), label),
-                    }
-                }
-            }
-            Err(e) => {
-                let reason = match e {
-                    ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
-                    e => e.to_string(),
-                };
-                t.fail(reason, || format!("{} {:?}", example(), p.stage));
+        // A pixel program whose killed lanes go on with their quad and does not translate so:
+        // once more with them leaving at the kill, as `emit::translate` does
+        // (`structure::without_live_quads`; from the port source).
+        let mut first = Tally { list: t.list, ..Tally::default() };
+        let emitted = translate_program(container, bytes, hash, &p, example, &mut first, checks);
+        let quads = || {
+            darner_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+        };
+        if emitted || !quads() {
+            t.merge(first);
+            continue;
+        }
+        let mut again = Tally { list: t.list, ..Tally::default() };
+        if structure::without_live_quads(|| translate_program(container, bytes, hash, &p, example, &mut again, checks)) {
+            again.live_quads_before += 1;
+            if again.list {
+                // (the reason, and where: the example's offset)
+                let why = first.failed.iter().next().map_or(String::new(), |(why, (_, e))| {
+                    format!("{why}{}", e.rfind(" at 0x").map_or("", |at| &e[at..]))
+                });
+                again.lines.push(format!(
+                    "{} {:?}  killed lanes leave at the kill, as before (going on with their quad: {why})",
+                    example(),
+                    p.stage
+                ));
             }
         }
+        t.merge(again);
     }
+}
+
+/// [`translate_programs`] of one program: whether it was emitted.
+#[allow(clippy::too_many_arguments)]
+fn translate_program(
+    container: &Container,
+    bytes: &[u8],
+    hash: &str,
+    p: &NativeProgram,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) -> bool {
+    let _zone = darner_tracy::zone!("translate program", "{:?}", p.stage);
+    let mut emitted = false;
+    t.programs += 1;
+    match darner_shader::spill::build(p) {
+        Ok(program) => {
+            // Listed structure walks as host ray queries, as the layer translates them (from the port source).
+            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+            t.translated += 1;
+            t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+            // Per-lane descriptors are traced on the per-lane form; its
+            // failure is listed after the resources' and I/O's.
+            let structured = structure::structure(&program);
+            let lanes = structured.as_ref().ok();
+            let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+                Ok(r) => {
+                    tally_resources(p, &r, t);
+                    Some(r)
+                }
+                Err(ShaderError::Unsupported { offset, what }) => {
+                    t.fail(format!("resources: {what}"), || {
+                        format!("{} {:?} at {offset:#x}", example(), p.stage)
+                    });
+                    None
+                }
+                Err(e) => {
+                    t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
+                    None
+                }
+            };
+            let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
+            let compute = p.stage == HwStage::Cs;
+            let mut raised = None;
+            if graphics || compute || p.stage == HwStage::Ms {
+                t.io_programs += usize::from(graphics);
+                match io::raise(&program, p) {
+                    Ok(r) => {
+                        if graphics {
+                            tally_io(&r, t);
+                        }
+                        raised = Some(r);
+                    }
+                    Err(ShaderError::Unsupported { offset, what }) => t
+                        .fail(format!("I/O: {what}"), || {
+                            format!("{} {:?} at {offset:#x}", example(), p.stage)
+                        }),
+                    Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
+                }
+            }
+            let structured = match structured {
+                Ok(s) => {
+                    tally_structured(&program, &s, t);
+                    Some(s)
+                }
+                Err(e) => {
+                    let reason = match e {
+                        ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
+                        ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
+                        e => e.to_string(),
+                    };
+                    t.fail(reason, || format!("{} {:?}", example(), p.stage));
+                    None
+                }
+            };
+            if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
+                let label = || format!("{} {:?}", example(), p.stage);
+                *counter(t, p.stage, 0) += 1;
+                match emit::emit(container, p, &program, &s, &i, &r) {
+                    Ok(mut shader) => {
+                        emitted = true;
+                        census_line(&label(), p, &program, &shader);
+                        // Kills whose killed lanes go on with their quad (from the port source).
+                        let [by_quad, on] = emit::live_quads_lowered();
+                        if by_quad + on > 0 {
+                            t.live_quads += 1;
+                            t.live_quad_kills[0] += by_quad as usize;
+                            t.live_quad_kills[1] += on as usize;
+                            if t.list {
+                                t.lines.push(format!(
+                                    "{}  killed lanes go on with their quad: {by_quad} kills a quad without a live lane leaves at, {on} every lane goes on past",
+                                    label()
+                                ));
+                            }
+                        }
+                        let [made, left] = shader.lds_meetings;
+                        if made + left > 0 {
+                            t.lds_split += 1;
+                            t.lds_meetings[0] += made as usize;
+                            t.lds_meetings[1] += left as usize;
+                            if t.list {
+                                t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
+                            }
+                        }
+                        // The port source's replacement in place of the translation's code, as the layer
+                        // does (`DARNER_PORTED_SHADER_REPLACE=1`); the checks below are then of it.
+                        if replacing()
+                            && let Some(file) = shader_replace::stage_name(shader.stage)
+                                .and_then(|stage| shader_replace::apply(hash, stage, &mut shader))
+                        {
+                            t.replaced += 1;
+                            if t.list {
+                                t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                            }
+                        }
+                        // `DARNER_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
+                        if let Some(dir) = std::env::var_os("DARNER_EMIT_OUT") {
+                            let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
+                        }
+                        *counter(t, p.stage, 1) += 1;
+                        check(shader, bytes, t, checks, label);
+                    }
+                    Err(ShaderError::Unsupported { offset, what }) => t
+                        .fail(format!("emit: {what}"), || {
+                            format!("{} at {offset:#x}", label())
+                        }),
+                    Err(e) => t.fail(format!("emit: {e}"), label),
+                }
+            }
+        }
+        Err(e) => {
+            let reason = match e {
+                ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
+                e => e.to_string(),
+            };
+            t.fail(reason, || format!("{} {:?}", example(), p.stage));
+        }
+    }
+    if !emitted
+        && replacing()
+        && let Some(stage) = shader_replace::stage_name(p.stage)
+    {
+        // As the layer does: a replacement with an interface of its own made from the layout.
+        let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
+            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+        });
+        match replaced {
+            Some((shader, file)) => {
+                t.replaced += 1;
+                let label = || format!("{} {:?}", example(), p.stage);
+                if t.list {
+                    t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+                }
+                check(shader, bytes, t, checks, label);
+            }
+            None => shader_replace::untranslated(hash, stage),
+        }
+    }
+    emitted
 }
 
 /// `DARNER_SHADER_CENSUS=<file>`: one line per emitted program, appended:
@@ -888,6 +1169,24 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    if t.list && !shader.half_views.is_empty() {
+        t.lines.push(format!(
+            "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
+            label(),
+            shader.half_views,
+            shader.half_accesses
+        ));
+    }
+    if t.list && !shader.slot_views.is_empty() {
+        t.lines.push(format!(
+            "{}  takes as a view's slot alone the table entries (table, entry) {:?}",
+            label(),
+            shader.slot_views
+        ));
+    }
+    if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
+        t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    }
     let oversized = shader.stage == HwStage::Ms
         && emit::mesh_link_enabled()
         && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
@@ -1137,7 +1436,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
         for &g in guards.iter().flatten() {
             t.guarded += 1;
             let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
+            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
         }
     }
     for exit in &s.exits {
@@ -1170,6 +1469,95 @@ mod tests {
         let unknown: Result<(), String> =
             super::contain_panic(|| std::panic::panic_any(17_u32));
         assert_eq!(unknown, Err("translation panicked: non-string panic".to_owned()));
+    }
+
+    /// A file of empty 32-byte containers, one for each of `ids`, that differ in their digest.
+    fn file_of(ids: &[u8]) -> Vec<u8> {
+        let mut data = b"carrier".to_vec();
+        for id in ids {
+            let mut shader = *b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+            shader[8] = *id;
+            data.extend_from_slice(&shader);
+        }
+        data
+    }
+
+    fn a_run(threads: usize) -> super::Run {
+        super::Run {
+            threads,
+            seen: Default::default(),
+            failed: Default::default(),
+            done: Default::default(),
+            new: Default::default(),
+        }
+    }
+
+    /// Runs `file` through `precompile_file`; shader `id` fails when `fails(id)`, panics when
+    /// `panics(id)`, and is not stored when `unkept(id)`.
+    fn run_file(
+        run: &super::Run,
+        file: &[u8],
+        fails: impl Fn(u8) -> bool + Sync,
+        panics: impl Fn(u8) -> bool + Sync,
+        unkept: impl Fn(u8) -> bool + Sync,
+    ) -> bool {
+        let unstored = std::sync::atomic::AtomicU64::new(0);
+        super::precompile_file(
+            run,
+            file,
+            |bytes| {
+                let id = bytes[8];
+                if panics(id) {
+                    panic!("bad shader {id}");
+                }
+                if fails(id) {
+                    return Err(format!("does not translate {id}"));
+                }
+                if unkept(id) {
+                    unstored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(false)
+            },
+            || unstored.load(std::sync::atomic::Ordering::Relaxed),
+            |_| (),
+        )
+    }
+
+    #[test]
+    fn a_failed_or_panicking_shader_leaves_its_file_unstamped() {
+        for threads in [1, 3] {
+            let run = a_run(threads);
+            assert!(run_file(&run, &file_of(&[1, 2, 3]), |_| false, |_| false, |_| false), "all well");
+            assert!(!run_file(&run, &file_of(&[4, 5]), |id| id == 5, |_| false, |_| false), "one failed");
+            assert!(!run_file(&run, &file_of(&[6, 7]), |_| false, |id| id == 7, |_| false), "one panicked");
+            assert!(run_file(&run, &file_of(&[8]), |_| false, |_| false, |_| false), "the next file is not hurt");
+            assert_eq!(run.done.load(std::sync::atomic::Ordering::Relaxed), 3 + 1 + 1 + 1);
+            assert_eq!(run.new.load(std::sync::atomic::Ordering::Relaxed), 6);
+            assert_eq!(run.failed.lock().unwrap().len(), 2);
+        }
+        // A file with no shader in it is clean.
+        assert!(run_file(&a_run(2), b"no shaders", |_| true, |_| true, |_| true));
+    }
+
+    #[test]
+    fn a_failure_seen_in_an_earlier_file_taints_a_later_one() {
+        let run = a_run(2);
+        assert!(!run_file(&run, &file_of(&[1, 2]), |id| id == 2, |_| false, |_| false));
+        // Shader 2 is not translated again here, so the earlier failure must follow it.
+        assert!(!run_file(&run, &file_of(&[2, 3]), |_| false, |_| false, |_| false));
+        // A file that shares only a good shader is clean.
+        assert!(run_file(&run, &file_of(&[1, 4]), |_| false, |_| false, |_| false));
+    }
+
+    #[test]
+    fn an_unstored_translation_is_not_clean() {
+        let run = a_run(2);
+        assert!(!run_file(&run, &file_of(&[1, 2]), |_| false, |_| false, |id| id == 2));
+        // Which one was not kept is not known, so a later file with either is not clean.
+        assert!(!run_file(&run, &file_of(&[1]), |_| false, |_| false, |_| false));
+        assert!(!run_file(&run, &file_of(&[2]), |_| false, |_| false, |_| false));
+        assert!(run_file(&run, &file_of(&[3]), |_| false, |_| false, |_| false));
+        assert_eq!(run.failed.lock().unwrap().len(), 0, "not a failure to translate");
     }
 
     #[test]

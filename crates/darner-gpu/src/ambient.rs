@@ -2,19 +2,19 @@
 //!
 //! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
 //! the title's rays find nothing. Its program that resolves the diffuse light
-//! of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) then leaves the
+//! of its screen probes (its temporal resolve, [`Role::Resolve`]) then leaves the
 //! sky's light outdoors, nothing indoors (walls are black where no lamp or
 //! sun reaches) and, in blocks of the picture's tiles, what the probes'
 //! memory held. Right after that program the light is raised to an estimate
 //! and bounded by a multiple of it.
 //!
 //! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
+//! is a contributor's find (a contributor's fork, 06031237, 4f45ab88, cd9f78ce,
 //! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
 //! scene's depth. The estimate here is worked out from the frame instead, so
 //! it follows the hour, the room and its lamps by itself: the light the
 //! visible surfaces send out (the title keeps it for its own screen traces:
-//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
+//! [`Role::Radiance`], the frame before) is averaged in 64x36
 //! cells, and every point gets the mean of the cells weighted by the share of
 //! its surroundings they cover, as a directional value (first-order harmonics
 //! at 160x90 points, taken between them by depth).
@@ -32,13 +32,13 @@
 //! estimate (`DARNER_AMBIENT`'s share: without one, or with a constant,
 //! the band does nothing); reflections and the air stay the title's then,
 //! and `DARNER_PROBE_NEUTRAL` does not replace the traced light.
-//! From avatarmanz/VIctory-7900XTX 77137b9 and 126acb3 (GPL-3.0-or-later),
+//! From a contributor's fork (GPL-3.0-or-later),
 //! which ships it at 0.7,1.5.
 //!
 //! `DARNER_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>`: the constant, as a contributor's fork has it.
 //!
 //! `DARNER_PROBE_NEUTRAL=<level>` replaces diffuse screen-probe light with
 //! neutral irradiance (positive finite, capped at 2; unset/0: unchanged).
@@ -55,9 +55,9 @@
 //! bounds what the air scatters by a multiple of the light around.
 //!
 //! Reflections are traced too, at half the picture's size: rays the
-//! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
+//! title's screen-space march resolves take the
 //! light seen on screen; the others go to the structures, find nothing, and
-//! `CS_RayMiss` gives each the sky's light from the sky's cube maps (in a
+//! the reflections' miss program ([`Role::Miss`]) gives each the sky's light from the sky's cube maps (in a
 //! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
 //! the eyes and floors are in, and blue). `DARNER_AMBIENT_SPECULAR` puts in,
 //! right after that program, the same estimate taken along the reflected
@@ -72,6 +72,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+use crate::program_text::Text;
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,37 +85,60 @@ pub(crate) enum Role {
     /// that writes that volume before it is summed up along the view).
     Air,
     /// Filters the light transparent surfaces and particles get, a volume
-    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
-    /// it; `DARNER_AMBIENT_ALPHA`).
+    /// before the eye (its spatial filter, the last program that writes it;
+    /// `DARNER_AMBIENT_ALPHA`).
     Alpha,
     /// Gives the reflection rays that found nothing the sky's light
-    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+    /// (the reflections' miss program, not the volumetrics' one nor the
+    /// screen probes').
     Miss,
 }
 
+/// The texts of the title's program names [`role`] looks for, one per role
+/// ([`crate::program_text`]).
+struct RoleTexts {
+    resolve: Text,
+    radiance: Text,
+    air: Text,
+    alpha: Text,
+    /// Followed by the eight hex digits of a variant's hash and `_`.
+    miss: Text,
+}
+
+const ROLES: RoleTexts = RoleTexts {
+    resolve: Text::new(31, 0xF917_60D0_9E1B_E54D),
+    radiance: Text::new(27, 0xBA1F_7BE3_9D9E_F11E),
+    air: Text::new(41, 0x679A_F7A2_C0C9_AF57),
+    alpha: Text::new(21, 0x7CB4_4D95_99AE_83ED),
+    miss: Text::new(11, 0x3342_8CD1_26A0_2D00),
+};
+
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
-    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
+    role_in(container, &ROLES, alpha() > 0.0)
+}
+
+fn role_in(container: &[u8], t: &RoleTexts, alpha_on: bool) -> Option<Role> {
+    if t.resolve.is_in(container) {
         Some(Role::Resolve)
-    } else if has(b"CS_CacheScreenSpaceRadiance") {
+    } else if t.radiance.is_in(container) {
         Some(Role::Radiance)
-    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+    } else if t.air.is_in(container) {
         Some(Role::Air)
-    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+    } else if alpha_on && t.alpha.is_in(container) {
         Some(Role::Alpha)
-    } else if is_miss(container) {
+    } else if is_miss(container, t.miss) {
         Some(Role::Miss)
     } else {
         None
     }
 }
 
-/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_RayMiss_";
-    container.windows(NAME.len() + 9).any(|w| {
-        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+/// The miss program's text, then the eight hex digits of a variant's hash and `_`.
+fn is_miss(container: &[u8], miss: Text) -> bool {
+    let n = miss.len();
+    miss.any_at(container, |at| {
+        container.get(at + n..at + n + 9).is_some_and(|w| w[..8].iter().all(u8::is_ascii_hexdigit) && w[8] == b'_')
     })
 }
 
@@ -126,7 +150,7 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
-/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// Where the alpha layer's spatial filter writes the light of transparent surfaces and
 /// particles (a volume of R11G11B10).
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
@@ -289,6 +313,12 @@ fn parse_specular(set: &str) -> Option<Specular> {
     let share = parts.next().flatten().filter(|v| *v > 0.0)?;
     let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
     Some(Specular { share, sky })
+}
+
+/// Whether the reflection stand-in is asked for (`DARNER_AMBIENT_SPECULAR`): only then does
+/// anything follow a dispatch of the miss program.
+pub(crate) fn specular_on() -> bool {
+    specular().is_some()
 }
 
 fn specular() -> Option<Specular> {
@@ -498,7 +528,11 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). With AIR_ROOM
+// (`DARNER_AMBIENT_AIR_ROOM=1`, [`air_room_asked`]) the near air is held to the
+// lesser of the room's light and the surface's in that direction, so a room
+// mean raised by a menu, a lamp or the outdoors before cannot fill a dark
+// interior with a milky veil (old GitHub #1395).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -514,7 +548,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
         seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     }
     float far = float(at.z) / float(d);
+#ifdef AIR_ROOM
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room_luma = min(max(dot(room.rgb, LUMA), 0.0), seen_luma);
+    float cap = air * lerp(room_luma, seen_luma, far);
+#else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
+#endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -637,7 +677,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // How open it is.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
@@ -688,8 +728,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // blue): dropped. Seen on an RTX 5080 as a purple-blue glow on a lit
     // sheet of paper in the prison cell; not an AMD-only fault.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
@@ -741,6 +780,19 @@ const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
+/// `DARNER_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
+/// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
+/// camera to the lesser of the room's light and the light of the surface seen in that direction,
+/// instead of the room's light alone. Without it, in a dark interior whose room mean is raised by a
+/// menu's white text, a lamp or the outdoors of the last seconds, the near air may glow up to that
+/// mean: a milky green veil over garages, bedrooms at night and the wardrobe and mod-shop menus with
+/// ray tracing off (old GitHub issue #1395). Towards a bright window the cap still rises with the
+/// distance to the window's light, so daylight haze and sunbeams outdoors stay. Port of
+/// a contributor's fork, where it was unconditional.
+fn air_room_asked() -> bool {
+    crate::asked_for!("DARNER_AMBIENT_AIR_ROOM")
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -782,7 +834,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
+    let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
@@ -961,7 +1013,10 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
         l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetPipelineState(&pass.pipeline);
-        l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        crate::barstat::work(l, crate::barstat::Work::Other);
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Lighting) {
+            l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        }
         uav_barrier(l);
     }
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -982,6 +1037,24 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_AMBIENT_SPECULAR_FILL=1` (off by default; with the reflection stand-in on): every
+/// dispatch of the miss program for opaque and transparent surfaces is followed by
+/// [`without_depth`], which gives every texel of the rays' image the light around, in place of the
+/// estimate along the reflected direction and of the bound; and the opaque layer's program, left
+/// out otherwise, runs (`draw.rs`, `sky_miss_left_out`).
+///
+/// Why: the rays' image is written in tiles, and only the miss program writes the tiles of rays
+/// that found nothing. Left out (for the white grain of its sky light on floors), those tiles kept
+/// bytes of earlier frames: pieces of the picture from other views and black blocks, read by every
+/// glossy surface as a shimmer that moves with the camera (a blue bucket, blinds, a counter; a
+/// fork's frame capture, 2026-11-28). The estimate along the reflected direction makes its normals
+/// from the depth and is the grain itself on a floor seen at a grazing angle. The light around has
+/// no direction and no texel of its own: nothing to be ragged. Port of the fill in a contributor's
+/// fork commit dd8979582 (fork PR #4347), where it was on by default.
+pub(crate) fn fill_asked() -> bool {
+    crate::asked_for!("DARNER_AMBIENT_SPECULAR_FILL") && specular().is_some()
 }
 
 /// What the passes read and write, as views in the heap the list has set.
@@ -1079,7 +1152,7 @@ pub(crate) fn note_miss(note: MissNote) {
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
     tracing::info!(
         "a stand-in for reflections (DARNER_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
-         {} frames, {} directional passes recorded after CS_RayMiss (surfaces: {}); {} of water or the alpha layer \
+         {} frames, {} directional passes recorded after the miss program (surfaces: {}); {} of water or the alpha layer \
          and {} without usable views left as the title had them; {} depth-free passes recorded \
          (DARNER_AMBIENT_SPECULAR_BOUND=1: now {})",
         now.duration_since(since).as_secs_f32(),
@@ -1107,7 +1180,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
-    if !bound_asked() {
+    if !(bound_asked() || fill_asked()) {
         return false;
     }
     let Some(pass) = pass() else {
@@ -1145,7 +1218,10 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
-        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        crate::barstat::work(l, crate::barstat::Work::Other);
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Lighting) {
+            l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        }
         uav_barrier(l);
     }
     true
@@ -1213,7 +1289,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
-            l.Dispatch(x, y, z);
+            crate::barstat::work(l, crate::barstat::Work::Other);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::Lighting) {
+                l.Dispatch(x, y, z);
+            }
             uav_barrier(l);
         };
         match role {
@@ -1258,6 +1337,7 @@ mod tests {
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
+            ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
         ];
@@ -1266,6 +1346,39 @@ mod tests {
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    /// In dark interiors or menus, the near air cap must not exceed the local
+    /// surface light seen in that direction, avoiding milky haze (#1395): the
+    /// sum `clear_air` makes with AIR_ROOM, on numbers. (A contributor's test.)
+    #[test]
+    fn clear_air_cap_bounds_dark_interiors() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+
+        // A screen mean raised by a white menu or a distant lamp, the camera
+        // on a dark interior wall.
+        let cells_luma = dot_luma([0.8, 0.8, 0.8]);
+        let seen_luma = dot_luma([0.01, 0.01, 0.01]);
+        let room = cells_luma.min(seen_luma);
+        let air = 1.5f32;
+
+        // Near slices (far = 0): bounded by the wall, not the menu.
+        let cap_near = air * (room + (seen_luma - room) * 0.0);
+        let cap_far = air * (room + (seen_luma - room) * 1.0);
+        assert!((cap_near - air * seen_luma).abs() < 1e-6);
+        assert!((cap_far - air * seen_luma).abs() < 1e-6);
+        assert!(cap_near < 0.02, "cap_near {cap_near} should not blow out to menu level");
+
+        // A dark room, looking towards a bright window.
+        let r_luma = dot_luma([0.03, 0.03, 0.03]);
+        let w_luma = dot_luma([2.0, 2.0, 2.0]);
+        let room_win = r_luma.min(w_luma);
+        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
+        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
+        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
+        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
+        assert!(cap_room_near < cap_room_far);
     }
 
     #[test]
@@ -1311,6 +1424,10 @@ mod tests {
         use crate::indirect::tests::WarpHarness;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
 
+        if crate::resource::on_wine() {
+            eprintln!("skipping: Wine has no WARP adapter");
+            return;
+        }
         let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
         let pass = make_neutral(&gpu.device).unwrap();
         let (initial, initial_bytes, _) = gpu.shared_buffer(256);
@@ -1488,17 +1605,36 @@ mod tests {
         assert_eq!(alpha_from("0.75"), 0.75);
     }
 
+    /// `DARNER_KNOWN_SHADERS=<a local known-shaders.bin> cargo test --release -p darner-gpu --lib
+    /// -- --ignored --nocapture local_cache`: a line per shader with the role the labels give it
+    /// (the alpha one asked for), to compare with what the texts themselves gave.
+    #[test]
+    #[ignore = "reads a local shader cache of the title (DARNER_KNOWN_SHADERS)"]
+    fn the_local_cache_by_label_in_ambient() {
+        crate::program_text::each_known(|hash, c| println!("ambient {hash} {:?}", role_in(c, &ROLES, true)));
+    }
+
     #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
-        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
-        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
-        assert_eq!(role(b"CS_TemporalResolve"), None);
-        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
-        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
-        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        const T: RoleTexts = RoleTexts {
+            resolve: Text::of(b"ExProbeResolve"),
+            radiance: Text::of(b"ExSurfaceLight"),
+            air: Text::of(b"ExAirLamps"),
+            alpha: Text::of(b"ExAlphaFilter"),
+            miss: Text::of(b"ExMiss_"),
+        };
+        let role = |c: &[u8]| role_in(c, &T, true);
+        assert_eq!(role(b"..ExProbeResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+        assert_eq!(role(b"..ExSurfaceLight_eed2fc35.."), Some(Role::Radiance));
+        assert_eq!(role(b"ExAirLamps_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"..ex_folder:ExAlphaFilter_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role_in(b"..ExAlphaFilter_08e7839f_Wrapped..", &T, false), None);
+        assert_eq!(role(b"..ExVarianceFilter_b92710bc_Wrapped.."), None);
+        assert_eq!(role(b"ExResolve"), None);
+        assert_eq!(role(b"..ExMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+        assert_eq!(role(b"..ExMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
+        assert_eq!(role(b"..ExMiss_xx..ExMiss_de6b91a6_.."), Some(Role::Miss));
+        assert_eq!(role(b"..ExMiss_de6b91a6"), None);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

@@ -1,7 +1,7 @@
 //! The run's numbers on the picture, in every build (`DARNER_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): a slim box of names and numbers in the upper left corner of what
+//! with `DARNER_CALL_STATS=1` only): a slim box of names and numbers in the upper left corner of what
 //! is shown, so that a screenshot carries them, with what it costs itself on
 //! the submitting thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
@@ -66,7 +66,8 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::AliasHeap => ("ALI", "panel.vram.alias_heap", (235, 130, 180)),
         K::SwapChain => ("SWP", "panel.vram.swap_chain", (170, 155, 255)),
         K::Streamline => ("SL", "panel.vram.streamline", (150, 215, 60)),
-        K::BufferCopy | K::BufferCopyMapped => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
+        // (Streamed buffers' pieces stand in for their copies.)
+        K::BufferCopy | K::BufferCopyMapped | K::PieceChunks => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
         K::BeforeTwin => ("BTW", "panel.vram.before_twin", (215, 165, 110)),
         K::Window | K::WindowMapped => ("WIN", "panel.vram.window", (255, 140, 70)),
         K::PagedTiles => ("PGT", "panel.vram.paged_tiles", (245, 215, 120)),
@@ -81,7 +82,9 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::Indirect => ("IND", "panel.vram.indirect", (255, 200, 165)),
         K::DescriptorHeap => ("DSC", "panel.vram.descriptor_heap", (200, 190, 160)),
         K::External => ("EXT", "panel.vram.external", theme::LABEL),
-        K::OtherMapped | K::OtherLocal | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
+        // (The pieces' heaps, `crate::heaps`, with the pieces path on: their own figures are
+        // in the pieces' frame line.)
+        K::OtherMapped | K::OtherLocal | K::PieceHeaps | K::Shared | K::PieceSpare => (OTHER, OTHER_NAME, theme::MUTED),
     }
 }
 
@@ -496,6 +499,12 @@ enum StatRow {
     Bar { name: &'static str, unit: Unit, pieces: Vec<Piece>, whole: u64, mark: u64, over: bool, hover: Option<usize> },
 }
 
+/// The GAME RAM value from bytes: the working set, and committed memory after it.
+fn game_ram(working: u64, private: u64) -> String {
+    let gb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 30) as f64);
+    tr_format("panel.metric.game_ram_value", &[&gb(working), &gb(private)])
+}
+
 fn metric(label: &str, value: String, color: Rgb) -> StatRow {
     StatRow::Metric { label: tr(label).to_owned(), value, color, bold: false, small: false }
 }
@@ -615,7 +624,9 @@ struct Numbers {
     cost: f64,
     c: [f64; COUNTERS],
     pc: Pc,
-    /// The game's committed memory, and the card's: the budget, what is used, and shared.
+    /// The game's memory (its working set, and committed), and the card's: the budget,
+    /// what is used, and shared.
+    working: u64,
     private: u64,
     budget: u64,
     windows_budget: u64,
@@ -693,7 +704,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         let vram = if n.budget > 0 && n.used as f64 > n.budget as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
         let label = if n.budget < n.windows_budget { "panel.metric.vram_limit" } else { "panel.metric.vram" };
         groups.push(vec![
-            metric("panel.metric.game_ram", format!("{:.1} GB", gb(n.private)), theme::TEXT),
+            metric("panel.metric.game_ram", game_ram(n.working, n.private), theme::TEXT),
             metric(label, format!("{:.1}/{:.1} GB", gb(n.used), gb(n.budget)), vram),
             metric("panel.metric.shared_vram", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
         ]);
@@ -755,7 +766,11 @@ fn below(n: &Numbers, parts: Parts) -> Vec<StatRow> {
 /// The numbers now. `c`: [`Counters`] per frame, `output` the picture's size.
 #[allow(clippy::too_many_arguments)]
 fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
+    // The RAM row: first the private memory in the PC's physical memory,
+    // the number Task Manager shows (as the port source's panel does), in
+    // place of the whole working set; the committed bytes after it.
     let (_, private) = process_memory();
+    let working = super::private_resident();
     let ([budget, used, _, shared], windows_budget) = host.video_memory_with_windows_budget().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "panel.console.series_s",
@@ -777,6 +792,7 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         cost,
         c,
         pc,
+        working,
         private,
         budget,
         windows_budget,
@@ -1234,6 +1250,7 @@ impl Buffers {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w.min(width - at.0), bottom: h.min(height - at.1), back: 1 };
+            crate::texcopy::region(crate::texcopy::Cause::Overlay, &to, &from, Some(&part));
             list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
         }
     }
@@ -1317,7 +1334,7 @@ impl Panel {
             None => (0.0, 0.0),
         };
         let (free, total, commit_left) = pc_memory();
-        let (_, private) = process_memory();
+        let private = super::private_resident();
         let [budget, used, ..] = host.video_memory().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
         let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
@@ -1543,6 +1560,12 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("DARNER_ADVISOR")))
 }
 
+/// Whether the stats panel (F3) or the advisor (F2) is asked for: the window then shows the
+/// pointer, as it does while F1 is open (the first start's automatic minute does not count).
+pub fn panels_open() -> bool {
+    shown().load(Ordering::Relaxed) || advisor_shown().load(Ordering::Relaxed)
+}
+
 /// The lines [`advice`] may fill; the first start's two ([`FIRST_START`]) come under them.
 const ADVICE_LINES: usize = 7;
 /// The longest line of the advisor, in characters.
@@ -1580,7 +1603,7 @@ fn first_start_of_build() -> bool {
     if std::env::var_os("DARNER_ADVISOR_FIRST").is_some_and(|v| v == "0") {
         return false;
     }
-    // Under DARNER_HOME when it is set, as the settings file is (codeberg #171).
+    // Under DARNER_HOME when it is set, as the settings file is (old tracker #171).
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let Some(home) = set("DARNER_HOME").or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner"))) else { return false };
     let build: String = env!("DARNER_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
@@ -1619,6 +1642,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full: on a
@@ -1627,7 +1653,7 @@ struct Sample {
 const SHARED_FULL: f64 = 0.9;
 
 /// Under this much RAM + page file left (GB), the advisor says so first: allocations start to
-/// fail there and the run ends (codeberg logs of 2026-12-02: 0.2 to 0.3 GB left with 5.7 GB of
+/// fail there and the run ends (logs of 2026-12-02: 0.2 to 0.3 GB left with 5.7 GB of
 /// RAM free, a fixed page file, then 0x8007000E and a lost copy of title memory).
 const COMMIT_LEFT_LOW_GB: f64 = 2.0;
 
@@ -1702,6 +1728,10 @@ fn advice(s: &Sample) -> Vec<String> {
             help,
         );
     }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(tr_format("advisor.note.ram_below_xmp", &[&running, &made_for]), "advisor.help.enable_xmp");
+    }
     if s.windows_budget > 0.0 && s.vram >= s.windows_budget * 0.97 {
         add(
             tr_format(
@@ -1752,6 +1782,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1821,6 +1853,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1994,6 +2027,13 @@ mod tests {
         rows_fit(&[fsr_upscaler("4.1.2", Some(Mode::UltraPerformance), true)]);
     }
 
+    /// GAME RAM shows the working set first and the committed memory after it.
+    #[test]
+    fn game_ram_shows_the_working_set() {
+        assert_eq!(game_ram(12 << 30, 19 << 30), "12.0 GB");
+        rows_fit(&[metric("panel.metric.game_ram", game_ram(99 << 30, 999 << 30), theme::TEXT)]);
+    }
+
     /// Each row's name and number lie beside each other inside the box, with a space
     /// between, at every scale.
     fn rows_fit(rows: &[StatRow]) {
@@ -2029,7 +2069,8 @@ mod tests {
             cost: 99_999.0,
             c,
             pc: Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 },
-            private: 99 << 30,
+            working: 99 << 30,
+            private: 999 << 30,
             budget: 48 << 30,
             windows_budget: 48 << 30,
             used: 47 << 30,
@@ -2198,7 +2239,11 @@ mod tests {
             assert_eq!(long.pixel(mark + 3, y), theme::CYAN, "past the mark at {pct}%");
             let (cut, _) = draw(&bar(part(99_000)));
             let top = y + 1 - m.graph;
-            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| cut.pixel(x, y) == theme::CORAL)), "no warning at {pct}%");
+            // Under Wine the name is drawn in a face standing in for Consolas
+            // ([`super::font`]), whose small bold letters may cover no pixel
+            // fully: there a pixel close to the warning colour is enough.
+            let warned = |(r, g, b): Rgb| (r, g, b) == theme::CORAL || (crate::resource::on_wine() && r >= 0xE0 && g < 0x80 && b < 0xA0);
+            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| warned(cut.pixel(x, y)))), "no warning at {pct}%");
         }
     }
 
@@ -2431,6 +2476,11 @@ mod tests {
         assert!(copying[1].starts_with("LIMIT: YOUR CPU"), "{copying:?}");
         let waited = advice(&Sample { gpu_ms: 30.0, wait_ms: 15.0, ..base });
         assert!(waited[1].starts_with("LIMIT: YOUR GPU"), "{waited:?}");
+        let slow = advice(&Sample { gpu_ms: 20.0, ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: WINDOWS VRAM BUDGET"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
@@ -2528,6 +2578,7 @@ mod tests {
             worst: 52.0,
             c,
             pc: Pc { cpu_game: 31.0, cpu_pc: 44.0, free: 14 << 30, total: 32 << 30, commit_left: 21 << 30 },
+            working: 9 << 30,
             private: 11 << 30,
             budget: 11 << 30,
             windows_budget: 11 << 30,

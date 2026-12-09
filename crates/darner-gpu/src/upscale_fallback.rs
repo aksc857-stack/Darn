@@ -187,9 +187,10 @@ pub(crate) fn record(
         list.SetPipelineState(&p.pso);
         list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
+        crate::barstat::work(list,crate::barstat::Work::Other);
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         // What reads the output next sees all of it.
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(&list, &[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -252,6 +253,7 @@ mod tests {
     /// half, over four output pixels: red, blends, green.
     #[test]
     fn the_render_region_is_stretched_over_the_output() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             eprintln!("skipping: no D3D12 device");
             return;

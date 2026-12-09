@@ -103,6 +103,11 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
+    // The page now contains executable code; make the generated thunk visible to the CPU.
+    // SAFETY: our own page, just written.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
+    }
     Ok(page as usize)
 }
 
@@ -180,6 +185,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
+/// (From the port source.)
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
@@ -191,6 +197,39 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     }
     // SAFETY: the caller's promise.
     unsafe { write_code(at, new) }
+}
+
+/// Replaces the whole function at `at`, whose first bytes are `expected` (at
+/// least the 5 a `jmp rel32` covers), with `target`: the entry becomes a
+/// jump to a stub near it, `jmp [rip+0]` to `target`. The title's calls of
+/// the function run `target` with the same arguments and get its return
+/// value; nothing of the original runs any more. Refuses, changing nothing,
+/// if the bytes differ.
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet, and `target` is an
+/// `extern "system"` function with the original's signature.
+pub unsafe fn replace_function(at: usize, expected: &[u8], target: usize) -> Result<()> {
+    if expected.len() < 5 {
+        bail!("{} bytes compared at {at:#x}: a jump needs 5", expected.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    let Some(stub) = crate::console_insn::near(at) else {
+        bail!("no room for code near {at:#x}");
+    };
+    let mut body = vec![0xff, 0x25, 0, 0, 0, 0];
+    body.extend((target as u64).to_le_bytes());
+    // SAFETY: fresh executable memory of ours, which nothing runs yet.
+    unsafe { write_code(stub, &body)? };
+    let mut jump = vec![0xe9];
+    jump.extend(rel32(at + 5, stub)?);
+    jump.resize(expected.len(), 0x90);
+    // SAFETY: the caller's code, compared above.
+    unsafe { write_code(at, &jump) }
 }
 
 /// The address of a stub that calls `after` (see the module); one per
@@ -289,6 +328,7 @@ mod tests {
         // SAFETY: our page.
         unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         let site = probe + 4;
+        // SAFETY: our executable page with that four-argument Win64 routine.
         let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
         // Wrong target: refused, nothing changed.
         // SAFETY: our page, not running.
@@ -320,6 +360,7 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
         // SAFETY: our page, not running.
         unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
+        // SAFETY: our executable page with that two-argument Win64 routine.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
         ENTRY_SEEN.lock().unwrap().clear();
         RETURNED.lock().unwrap().clear();

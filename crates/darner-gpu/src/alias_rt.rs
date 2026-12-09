@@ -1799,6 +1799,7 @@ pub(crate) unsafe fn record_activation(
     // moved to the state the discard needs and back.
     unsafe {
         crate::barstat::rb(list, &first);
+        crate::barstat::work(list, crate::barstat::Work::Other);
         list.DiscardResource(texture, None);
         if discard != state {
             crate::barstat::rb(list, &[crate::host::transition(texture, host_state(discard), host_state(state))]);
@@ -2419,6 +2420,7 @@ pub(crate) fn try_create(
                 };
                 // SAFETY: live reserved texture, live Tier-2 heap chunk, valid coordinate and runs summing to `span`.
                 unsafe {
+                    let _cq = crate::host::compute_queue::to_queue(&queue);
                     queue.UpdateTileMappings(
                         &texture,
                         1,
@@ -2431,6 +2433,7 @@ pub(crate) fn try_create(
                         Some(counts.as_ptr()),
                         D3D12_TILE_MAPPING_FLAG_NONE,
                     );
+                    drop(_cq);
                 }
                 off += span;
             }
@@ -2718,6 +2721,7 @@ mod tests {
                 let flag = D3D12_TILE_RANGE_FLAG_NONE;
                 let start = 0u32;
                 let count = 1u32;
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     &r,
                     1,
@@ -2730,6 +2734,7 @@ mod tests {
                     Some(&raw const count),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
                 r
             };
             let rt_a = make_rt(D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2776,7 +2781,9 @@ mod tests {
                 f(&list);
                 list.Close().expect("list close");
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).expect("cast");
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.ExecuteCommandLists(&[Some(cmd)]);
+                drop(_cq);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).expect("signal");
                 if fence.GetCompletedValue() < fence_val {
@@ -3688,7 +3695,9 @@ float4 ps() : SV_Target { return colour; }
                 list.Reset(&alloc, None).expect("list reset");
                 f(&list);
                 list.Close().expect("list close");
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).expect("cast"))]);
+                drop(_cq);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).expect("signal");
                 if fence.GetCompletedValue() < fence_val {
@@ -3726,6 +3735,7 @@ float4 ps() : SV_Target { return colour; }
                 let region = D3D12_TILE_REGION_SIZE { NumTiles: 4, ..Default::default() };
                 let flag = D3D12_TILE_RANGE_FLAG_NONE;
                 let count = 4u32;
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     r,
                     1,
@@ -3738,6 +3748,7 @@ float4 ps() : SV_Target { return colour; }
                     Some(&raw const count),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
             };
             let reserved = || -> ID3D12Resource {
                 let mut r: Option<ID3D12Resource> = None;
@@ -3936,7 +3947,9 @@ float4 ps() : SV_Target { return colour; }
                 list.Reset(&alloc, None).expect("list reset");
                 f(&list);
                 list.Close().expect("list close");
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).expect("cast"))]);
+                drop(_cq);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).expect("signal");
                 if fence.GetCompletedValue() < fence_val {
@@ -3980,6 +3993,7 @@ float4 ps() : SV_Target { return colour; }
                 let region = D3D12_TILE_REGION_SIZE { NumTiles: total, ..Default::default() };
                 let flag = D3D12_TILE_RANGE_FLAG_NONE;
                 let start = 0u32;
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     &r,
                     1,
@@ -3992,6 +4006,7 @@ float4 ps() : SV_Target { return colour; }
                     Some(&raw const total),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
                 (r, total)
             };
             let depth_desc = texture_desc(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
