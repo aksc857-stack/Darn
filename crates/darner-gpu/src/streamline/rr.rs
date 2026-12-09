@@ -13,7 +13,7 @@ pub(crate) mod water;
 
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
@@ -476,9 +476,27 @@ impl RecordedView {
         }
         views.push_back(observation);
     }
+
+    /// Whether this is a view of the upscaling with `camera` at present `frame`, over depth texture `depth`.
+    fn fits(&self, camera: &plan::Camera, frame: u64, depth: u64) -> bool {
+        (frame.saturating_sub(2)..=frame.saturating_add(1)).contains(&self.frame) && self.depth == depth && (0..2).all(|i| {
+            let extent = camera.render[i] as f32;
+            let jitter = self.view.jitter[i] * extent * [-0.5, 0.5][i];
+            (self.viewport[i] - extent).abs() < 0.5 && (jitter - camera.jitter[i]).abs() < 0.015
+        })
+    }
 }
 
 static VIEWS: Mutex<std::collections::VecDeque<RecordedView>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Told at every view [`note_view`] records.
+static VIEW_RECORDED: Condvar = Condvar::new();
+
+/// Whether the upscaling before this one had its title camera.
+static CAMERA_MATCHED: AtomicBool = AtomicBool::new(false);
+
+/// The longest an upscaling waits for its title camera ([`gather`]).
+const CAMERA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct ReflectionHold {
     view: View,
@@ -616,6 +634,7 @@ pub(crate) fn note_view(bytes: &[u8; 480], viewport: Option<[f32; 2]>, depth: us
         }
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         RecordedView::push(&mut views, RecordedView { frame, viewport, depth: depth.serial, view, prepass, consumed: false });
+        VIEW_RECORDED.notify_all();
     }
 }
 
@@ -627,13 +646,7 @@ pub(super) fn velocity_view(camera: &plan::Camera, frame: u64, depth: u64, consu
 fn associate_view(camera: &plan::Camera, frame: u64, depth: u64, consume: bool) -> Result<Option<View>, ()> {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     views.retain(|v| v.frame >= frame.saturating_sub(FRESH_FRAMES));
-    let matches = |sample: &RecordedView| {
-        (frame.saturating_sub(2)..=frame.saturating_add(1)).contains(&sample.frame) && sample.depth == depth && (0..2).all(|i| {
-            let extent = camera.render[i] as f32;
-            let jitter = sample.view.jitter[i] * extent * [-0.5, 0.5][i];
-            (sample.viewport[i] - extent).abs() < 0.5 && (jitter - camera.jitter[i]).abs() < 0.015
-        })
-    };
+    let matches = |sample: &RecordedView| sample.fits(camera, frame, depth);
     let available = |sample: &RecordedView| !sample.consumed && matches(sample);
     let selected = views.iter().rev().find(|sample| !sample.prepass && available(sample))
         .or_else(|| views.iter().rev().find(|sample| available(sample)));
@@ -873,6 +886,22 @@ pub(super) fn gather(
     if let Some(why) = primary_motion_error(camera, &motion, mvec_multiplier) {
         return fallback(&why);
     }
+    let camera_requested = crate::toggled!("DARNER_RR_CAMERA");
+    let depth_serial = camera_requested.then(|| crate::resource::made_copy(depth as crate::object::This).map(|d| d.serial)).flatten();
+    // The threads that translate the title's lists (`DARNER_THIN=1`) record the frame's camera (the velocity
+    // pass, the reflection prepass) and this upscaling in any order: an upscaling behind one that had its
+    // camera waits for its own.
+    if built_in() && crate::list::thin::on() && CAMERA_MATCHED.load(Relaxed) && let Some(serial) = depth_serial {
+        let deadline = std::time::Instant::now() + CAMERA_WAIT;
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        while !views.iter().any(|sample| !sample.consumed && sample.fits(camera, crate::queue::presented() + 1, serial)) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            views = VIEW_RECORDED.wait_timeout(views, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
     let now = crate::queue::presented() + 1;
     let Some(bound) = gbuffer::latest(depth) else {
         return fallback(&format!(
@@ -897,8 +926,6 @@ pub(super) fn gather(
     } else {
         None
     };
-    let camera_requested = crate::toggled!("DARNER_RR_CAMERA");
-    let depth_serial = camera_requested.then(|| crate::resource::made_copy(depth as crate::object::This).map(|d| d.serial)).flatten();
     let view = camera_requested.then(|| {
         let camera_view = depth_serial.map_or(Ok(None), |serial| associate_view(camera, now, serial, true));
         match camera_view {
@@ -907,6 +934,7 @@ pub(super) fn gather(
             Err(()) => None,
         }
     }).flatten();
+    CAMERA_MATCHED.store(view.is_some(), Relaxed);
     if built_in() && camera_requested && view.is_none() {
         return fallback("the title camera does not match the upscale jitter and viewport");
     }
