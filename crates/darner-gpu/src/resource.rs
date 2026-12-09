@@ -2397,7 +2397,17 @@ fn want_level_inner(this: This, first: u32, draw: bool) {
         return;
     }
     if draw {
-        let Some(ticket) = quality::reserve_loading_draw(this, r, host.base, asked) else { return };
+        let identified_only = crate::reload_phase::identified_only();
+        if identified_only && !crate::texture::identified_loading_art(this, host.serial) {
+            return;
+        }
+        let Some(ticket) = quality::reserve_loading_draw(this, r, host.base, asked, identified_only, host.serial) else { return };
+        #[cfg(feature = "diagnostics")]
+        if identified_only {
+            tracing::info!(target: "darner_gpu::texture::loading_art_probe", serial = host.serial,
+                width = r.desc.width, height = r.desc.height, format = pc_format(r.desc.format),
+                "loading art confirmed promotion reserved");
+        }
         let mut pending = r.host.loading_pending.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(pending.is_none());
         *pending = Some(ticket);
@@ -3343,6 +3353,11 @@ fn hosted_with(
         };
         host.base = base;
         host.loading_draw = loading_draw;
+        if host.was_promoted_for_loading_draw() {
+            let mut art = LOADING_ART_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            if art.len() >= 512 { art.pop_front(); }
+            art.push_back((this as usize, host.serial));
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if cut_saved > 0 {
             host.cut_saved = cut_saved;
@@ -5922,7 +5937,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush };
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush, art_only: false };
     // A flush (F7, F8) says at once what it let go, so it looks here; so
     // does the sweep's own thread (`DARNER_SWEEP_OFF_THREAD`), already off
     // the submitting thread, which hands its look on to no other.
@@ -5966,6 +5981,59 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     (n, bytes)
 }
 
+/// Reuse the existing slot-idle and GPU-retirement path
+/// only for copies with a content-verified loading-art reservation.
+#[cfg(windows)]
+static LOADING_ART_COPIES: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(windows)]
+pub(crate) fn queue_loading_art_recycle() {
+    use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    let need = crate::reload_phase::art_reclaim_needed(crate::reload_phase::live_draw_bytes());
+    if need == 0
+        || SLOT_HAS_READY.load(Acquire) || SLOT_LOOKING.load(Acquire) { return; }
+    // The per-submission entry point never starts more than one look a second.
+    // All candidate/descriptor inspection remains off the submitting thread.
+    let now = crate::host::now_ms();
+    let next = NEXT_MS.load(Relaxed);
+    if now < next || NEXT_MS.compare_exchange(next, now.saturating_add(1000), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let evict_idle_ms = 2_000;
+    let frame = crate::frame::current();
+    let Some(cutoff) = record_frame_ring(frame, now, evict_idle_ms) else { return };
+    slot_look_aside(SlotJob { need, evict_idle_ms, frames: 30, frame, cutoff,
+        protect_ms: 0, flush: 0, art_only: true });
+}
+
+#[cfg(windows)]
+fn loading_art_slot_look(job: &SlotJob) -> SlotLook {
+    use std::sync::atomic::Ordering::Relaxed;
+    let candidates = LOADING_ART_COPIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut look = SlotLook::default();
+    let all = textures();
+    for (at, serial) in candidates {
+        if !all.contains(&at) { continue; }
+        // SAFETY: the live table remains locked while inspecting this entry.
+        let r = unsafe { &*(at as *const Resource) };
+        if !r.host.placed.load(Relaxed) || !fills(&r.desc) || crate::texture::host_wrote(at) { continue; }
+        let stamp = r.host.used.load(Relaxed);
+        if stamp == 0 || !crate::host::long_ago(stamp, job.evict_idle_ms, job.frames) { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, None)) = made.as_ref() else { continue };
+        if host.serial != serial || host.tiled.is_some() || host.aliased_rt.is_some()
+            || std::sync::Arc::strong_count(host) != 1 { continue; }
+        let Some(ticket) = host.loading_draw.as_ref() else { continue };
+        let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+        look.copies.push((at, stamp & 0xffff_ffff, ticket.bytes()));
+        look.raws.insert(raw, at);
+        if crate::host::references(&host.texture) == 1 { look.unbound.push(at); }
+    }
+    look
+}
+
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and
 /// for how many frames a copy must have been unused, the frame of the pass
 /// and the frame `evict_idle_ms` before it, how long a texture that came
@@ -5980,6 +6048,7 @@ struct SlotJob {
     cutoff: u64,
     protect_ms: u64,
     flush: u8,
+    art_only: bool,
 }
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
@@ -5989,6 +6058,8 @@ struct SlotJob {
 struct SlotLook {
     copies: Vec<(usize, u64, u64)>,
     raws: std::collections::HashMap<usize, usize>,
+    // Copies with no external COM references at the candidate check. Used only by art jobs.
+    unbound: Vec<usize>,
 }
 
 /// A texture [`slot_choose`] picked: its address, its host texture (raw
@@ -6032,7 +6103,7 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
 #[cfg(windows)]
 fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     use std::sync::atomic::Ordering::Relaxed;
-    let SlotLook { mut copies, raws } = look;
+    let SlotLook { mut copies, raws, unbound } = look;
     if copies.is_empty() {
         return Vec::new();
     }
@@ -6040,10 +6111,14 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff);
     crate::host::sweeper::held(crate::host::sweeper::Held::Heaps, held);
     crate::host::sweeper::slice("the slot eviction's evicting");
-    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
-    SLOT_STATE[2].store(blocked, Relaxed);
-    SLOT_STATE[1].store(kept, Relaxed);
-    {
+    if job.art_only {
+        // Unlike the general policy, never recycle an indexed descriptor.
+        slots.retain(|_, entries| !entries.iter().any(|entry| entry.indexed));
+        for at in unbound { slots.entry(at).or_default(); }
+    } else {
+        SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+        SLOT_STATE[2].store(blocked, Relaxed);
+        SLOT_STATE[1].store(kept, Relaxed);
         let cold: std::collections::HashSet<usize> = cold.into_iter().collect();
         let bytes: u64 = copies.iter().filter(|c| cold.contains(&c.0)).map(|c| c.2).sum();
         crate::sampled::COLD[0].store(blocked, Relaxed);
@@ -6130,7 +6205,8 @@ fn slot_look_aside(job: SlotJob) {
         let began = std::time::Instant::now();
         let mut look = SlotLook::default();
         let mut from = 0usize;
-        loop {
+        if job.art_only { look = loading_art_slot_look(&job); }
+        while !job.art_only {
             let all = textures();
             let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
             for &at in &part {
@@ -6185,7 +6261,15 @@ pub(crate) fn slot_evict_ready() {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true);
+    if job.art_only && crate::reload_phase::art_reclaim_needed(crate::reload_phase::live_draw_bytes()) == 0 {
+        return;
+    }
+    let (_n, _bytes) = slot_apply(victims, &job, true);
+    #[cfg(feature = "diagnostics")]
+    if job.art_only && _n != 0 {
+        tracing::info!(target: "darner_gpu::texture::loading_art_probe", copies = _n, host_bytes = _bytes,
+            live = crate::reload_phase::live_draw_bytes(), "loading art idle copies queued for retirement");
+    }
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -6208,6 +6292,10 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
                 && crate::host::long_ago(stamp, job.evict_idle_ms, job.frames)
                 && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
                     std::sync::Arc::strong_count(host) == 1
+                        && (!job.art_only || host.was_promoted_for_loading_draw()
+                            && host.tiled.is_none() && host.aliased_rt.is_none()
+                            && !crate::texture::host_wrote(victim.at)
+                            && (!victim.slots.is_empty() || crate::host::references(&host.texture) == 1))
                         && windows::core::Interface::as_raw(&host.texture) as usize == victim.raw
                 })
         }
@@ -6252,6 +6340,12 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
                             && windows::core::Interface::as_raw(&host.texture) as usize == raw
+                            && (!job.art_only || host.was_promoted_for_loading_draw()
+                                && host.tiled.is_none() && host.aliased_rt.is_none()
+                                && !crate::texture::host_wrote(at)
+                                // For reset slots the COM clones are already in the GPU retirement
+                                // queue. The HostTexture and its budget ticket retire behind them.
+                                && (!slots.is_empty() || crate::host::references(&host.texture) == 1))
                     });
                     if idle {
                         // As the sweep lets a copy go (`let_go_idle`).
@@ -9169,6 +9263,7 @@ mod tests {
             cutoff: 50,
             protect_ms: super::PROTECT_MS,
             flush: 0,
+            art_only: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -9206,6 +9301,7 @@ mod tests {
             cutoff: 0,
             protect_ms: 0,
             flush: 0,
+            art_only: false,
         };
         let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
             let _busy = host.lock_made_for_test(0);
@@ -9261,7 +9357,7 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0 };
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0, art_only: false };
                 let result = super::slot_apply(vec![victim], &job, false);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)

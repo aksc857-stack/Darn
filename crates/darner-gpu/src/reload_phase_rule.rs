@@ -1,3 +1,10 @@
+//! Rules for loading-art phase detection, memory reservations, and safe SRV replacement.
+//!
+//! Low draw counts and tick gaps are only hints: a pause can also satisfy them.
+//! The caller separately verifies the loading artwork draw before using these
+//! rules to promote a copy. Tests cover both the accepted cases and the gates
+//! that reject in-world activity, exhausted budgets, and unrelated views.
+
 /// Conservative diagnostic gate, not a proof of loading: pause may also qualify.
 pub(crate) fn likely_loading(since_game_ms: Option<u64>, draws_in_row: u64, in_tick: bool) -> bool {
     !in_tick && draws_in_row >= 12 && since_game_ms.is_some_and(|ms| ms >= 160)
@@ -13,6 +20,37 @@ pub(crate) fn render_only_loading(tick_seen: bool, world_seen: bool, last_draws:
 /// verified pixel pass, a bound mip-0 view and normal memory headroom.
 pub(crate) fn startup_loading(enabled: bool, world_seen: bool, last_draws: u64) -> bool {
     enabled && !world_seen && (1..=96).contains(&last_draws)
+}
+
+/// Begin before saturation, but keep a hot set for repeated illustrations.
+pub(crate) fn art_reclaim_needed(live: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if live < 16 * MIB { 0 } else { (live - 12 * MIB).min(8 * MIB) }
+}
+
+#[cfg(test)]
+#[test]
+fn art_reclaim_is_bounded_and_starts_before_saturation() {
+    let mib = 1 << 20;
+    assert_eq!(art_reclaim_needed(16 * mib - 1), 0);
+    assert_eq!(art_reclaim_needed(16 * mib), 4 * mib);
+    assert_eq!(art_reclaim_needed(32 * mib), 8 * mib);
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_credit_admits_the_four_previously_refused_large_layers() {
+    let mib = 1 << 20;
+    let cap = 32 * mib;
+    let live = 30 * mib + mib / 4; // Measured when two consecutive groups were refused.
+    let wanted = 2 * mib;
+    assert_eq!(reserve(live, wanted, cap), None);
+    // Model a completed retirement, not merely a queued GPU retirement.
+    let mut after = live - art_reclaim_needed(live);
+    for _ in 0..4 {
+        after = reserve(after, wanted, cap).expect("new layer fits after retirement");
+    }
+    assert_eq!(after, live);
 }
 
 pub(crate) fn reserve(used: u64, extra: u64, cap: u64) -> Option<u64> {
@@ -34,7 +72,6 @@ impl<'a> Reservation<'a> {
         Some(Self { used, extra })
     }
 
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 { self.extra }
 }
 
@@ -121,4 +158,19 @@ fn loading_snapshot_requires_an_observed_stale_promoted_top_level() {
     assert!(!snapshot_promoted_srv(false, 0, 0, Some(false)));
     assert!(!snapshot_promoted_srv(true, 1, 0, Some(false)));
     assert!(!snapshot_promoted_srv(true, 0, 1, Some(false)));
+}
+
+/// Formats the loading pass may consider. The extra formats are available
+/// only when the caller requires a verified content fingerprint.
+pub(crate) fn art_copy_format(format: u32, identified_only: bool) -> bool {
+    matches!(format, 97..=99) || (identified_only && matches!(format, 70..=72 | 76..=78))
+}
+
+#[cfg(test)]
+#[test]
+fn verified_art_allows_bc1_and_bc3_but_never_world_only_formats() {
+    for format in 0..=132 {
+        assert_eq!(art_copy_format(format, false), matches!(format, 97..=99));
+        assert_eq!(art_copy_format(format, true), matches!(format, 70..=72 | 76..=78 | 97..=99));
+    }
 }

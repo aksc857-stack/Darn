@@ -24,6 +24,9 @@ pub(crate) mod ahead;
 pub(crate) mod claim;
 pub(crate) mod hoist;
 
+#[path = "texture/loading_art_probe.rs"]
+mod loading_art_probe;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +69,7 @@ pub(crate) struct Staging {
     read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
+    identified_loading_art: std::sync::atomic::AtomicBool,
     holds: Arc<crate::resource::Holds>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
@@ -3891,6 +3895,10 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.identified_loading_art.store(
+            loading_art_probe::observe(&self.layout, tiled, self.first, self.serial),
+            std::sync::atomic::Ordering::Release,
+        );
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         self.detiled_at.store(crate::frame::current().max(1), std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
@@ -3994,6 +4002,19 @@ pub(crate) fn unstage(resource: This) {
         map.remove(&(resource as usize));
     }
 }
+
+/// The current staging copy (not an earlier resource at the same address)
+/// has matched the indexed loading art.
+pub(crate) fn identified_loading_art(resource: This, serial: u64) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|map| map.get(&(resource as usize))).is_some_and(|s| {
+        s.serial == serial && s.identified_loading_art.load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
+pub(crate) use loading_art_probe::index_available as loading_art_index_available;
+#[cfg(feature = "diagnostics")]
+pub(crate) use loading_art_probe::note_route as note_loading_art_route;
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
@@ -4581,6 +4602,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         level0,
         read,
         serial: copy.serial,
+        identified_loading_art: std::sync::atomic::AtomicBool::new(false),
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: upload_bytes,

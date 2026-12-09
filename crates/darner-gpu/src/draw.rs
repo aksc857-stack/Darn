@@ -8969,8 +8969,8 @@ impl State {
                 && s.shader.hash == "82ba5eae46a856a4"))
             .flatten();
         if let Some(pixel) = loading_pixel {
-            // Experimental pass signature, not a texture-ID whitelist.
             // Only request through the normal rebuild path before binding tables.
+            // The local content-gated experiment checks identity again under the copy lock.
             self.request_loading_art(pixel);
         }
         let mut fresh = [0u64; 4];
@@ -9602,19 +9602,34 @@ impl State {
             let Some(heap) = self.heap_of(handle) else { continue };
             let Some(index) = heap.index(handle) else { continue };
             let Some(view) = crate::descriptor::view(handle) else { continue };
-            let Some((this, 0)) = loading_draw_view(&view) else { continue };
+            let Some((this, mip)) = loading_draw_view(&view) else { continue };
+            if mip != 0 && !crate::reload_phase::identified_only() { continue; }
             let Some(copy) = crate::resource::made_copy(this) else { continue };
+            if mip != 0 {
+                #[cfg(feature = "diagnostics")]
+                if crate::texture::identified_loading_art(this, copy.serial) {
+                    crate::texture::note_loading_art_route(copy.serial, "view_starts_reduced", mip, copy.base, 0, 0);
+                }
+                continue;
+            }
             // SAFETY: the retained copy holds its resource through this query.
             let d = unsafe { copy.texture.GetDesc() };
-            if matches!(d.Format.0, 97..=99)
+            if crate::reload_phase::art_copy_format(d.Format.0 as u32, crate::reload_phase::identified_only())
                 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && d.DepthOrArraySize == 1
                 && d.Width.max(u64::from(d.Height)) >= 256
                 && copy.base == 1
                 && copy.cut_saved != 0
-                && heap.host().and_then(|host| host.shows(index, &copy.texture)) == Some(true)
             {
-                crate::resource::want_loading_draw_level(this);
+                let binding = heap.host().and_then(|host| host.shows(index, &copy.texture));
+                if binding == Some(true) {
+                    crate::resource::want_loading_draw_level(this);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    if crate::reload_phase::identified_only() && crate::texture::identified_loading_art(this, copy.serial) {
+                        crate::texture::note_loading_art_route(copy.serial, if binding == Some(false) { "other_copy_bound" } else { "binding_unknown" }, mip, copy.base, 0, 0);
+                    }
+                }
             }
         }
     }
@@ -11042,9 +11057,7 @@ impl FreshTable {
     }
 }
 
-/// Whether a table a list reads again, with nothing changed in the list
-/// since, is left as it is (`DARNER_READY_ONCE=0`: every entry is gone
-/// through again at every draw).
+/// Resolve a loading-pass shader view to its texture and first mip.
 fn loading_draw_view(view: &View) -> Option<(This, u32)> {
     match view {
         View::Shader(this, d) if *this != 0 => Some((*this as This, d.as_ref().map_or(0, |d| crate::resource::first_mip(d)))),
@@ -11060,7 +11073,7 @@ fn loading_draw_view(view: &View) -> Option<(This, u32)> {
 /// loading trial's promoted, statically bound mip-zero SRV can take a fresh
 /// table in place of a direct slot still naming the old allocation.
 fn stale_loading_srv(group: &TableGroup, pixel: &crate::pipeline::host::Stage, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, table: u64) -> bool {
-    if heap.samplers() || (table - heap.start) % 32 != 0
+    if heap.samplers() || !(table - heap.start).is_multiple_of(32)
         || group.max_dword >= 8 || group.has_cbv || group.has_uav
         || !group.indexed.is_empty() || !group.rooted.is_empty()
         || group.entries.len() != 1 || group.entries[0].kind != ResourceType::Srv
@@ -11078,6 +11091,9 @@ fn stale_loading_srv(group: &TableGroup, pixel: &crate::pipeline::host::Stage, h
     crate::reload_phase::snapshot_promoted_srv(copy.was_promoted_for_loading_draw(), copy.base, mip, host.shows(index, &copy.texture))
 }
 
+/// Whether a table a list reads again, with nothing changed in the list
+/// since, is left as it is (`DARNER_READY_ONCE=0`: every entry is gone
+/// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("DARNER_READY_ONCE")
 }

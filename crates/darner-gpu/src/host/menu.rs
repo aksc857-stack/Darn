@@ -281,6 +281,7 @@ const RT: &str = "DARNER_MENU_RT";
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "DARNER_MENU_PAGE";
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
+const LOADING_ART: &str = "DARNER_LOADING_ART";
 
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
@@ -292,7 +293,7 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" | "DARNER_GPU_UPLOAD" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
-        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
+        "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" | LOADING_ART => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
@@ -653,6 +654,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PANEL_COST", label: "menu.setting.stats_cost", values: UNSET_ON, live: true },
     Item { var: "DARNER_FULLSCREEN", label: "menu.setting.fullscreen", values: UNSET_ON, live: false },
     Item { var: "DARNER_HDR", label: "menu.setting.hdr", values: UNSET_ON, live: false },
+    Item { var: LOADING_ART, label: "menu.setting.loading_art", values: &[("0", "menu.value.off"), ("1", "menu.value.on")], live: false },
     Item { var: "DARNER_CONTROLS", label: "menu.setting.controls", values: &[("", "menu.value.auto"), ("keyboard", "menu.option.controls.keyboard"), ("gamepad", "menu.option.controls.gamepad"), ("dualsense", "menu.option.controls.dualsense")], live: false },
     Item { var: "DARNER_MOUSE_CAPTURE", label: "menu.setting.mouse_capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\darner (apps\darner\src\play.rs).
@@ -1082,6 +1084,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.texture_no_wait.help.1",
             "menu.setting.texture_no_wait.help.2",
             "menu.setting.texture_no_wait.help.3",
+        ],
+        LOADING_ART => [
+            "menu.setting.loading_art.help.1",
+            "menu.setting.loading_art.help.2",
+            "menu.setting.loading_art.help.3",
         ],
         "DARNER_TEXTURE_QUALITY" => [
             "menu.setting.texture_quality.help.1",
@@ -1696,6 +1703,9 @@ fn format_fps_line(tenths: u32, per: u32) -> String {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
+    if item.var == LOADING_ART && value.is_empty() {
+        return Some(0);
+    }
     if matches!(item.var, "DARNER_SHADOW_LIFT" | SHARPEN | PRELOAD_JOBS) && value.is_empty() {
         return Some(0);
     }
@@ -2694,7 +2704,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     // The values the row takes, the one it has marked (a short list, as many as fit).
     if let Some(Row::Setting { var, place: Some((at, of)), detail: None, .. }) = picked
         && !matches!(*var, PAGE | PRESET)
-        && (3..=12).contains(of)
+        && ((3..=12).contains(of) || (*var == LOADING_ART && *of == 2))
         && let Some(item) = ITEMS.iter().find(|i| i.var == *var)
     {
         let values = about_values(item, *at);
@@ -2952,6 +2962,10 @@ impl Menu {
 
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
+        self.hidden_with_loading_art(row, || crate::reload_phase::menu_art_available())
+    }
+
+    fn hidden_with_loading_art(&self, row: usize, available: impl FnOnce() -> bool) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
         let page = match self.value(PAGE) {
             "" => "picture",
@@ -2965,6 +2979,7 @@ impl Menu {
             (if series_s { i.var == X_RES || i.var == ASPECT } else { i.var == S_RES || i.var == S_OUT })
                 || (HW_RT_ROWS.contains(&i.var) && self.value(RT) != "hardware")
                 || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+                || (i.var == LOADING_ART && !available())
         })
     }
 
@@ -6081,6 +6096,39 @@ mod tests {
     }
 
     #[test]
+    fn standard_build_can_expose_loading_art_without_a_launcher() {
+        assert!(crate::reload_phase::menu_art_available());
+        let mut menu = blank_menu();
+        turn_to(&mut menu, "display");
+        let row = ITEMS.iter().position(|item| item.var == LOADING_ART).unwrap();
+        assert!(!menu.hidden_with_loading_art(row, crate::reload_phase::menu_art_available));
+    }
+
+    #[test]
+    fn loading_art_is_an_opt_in_display_setting() {
+        let mut menu = blank_menu();
+        let row = ITEMS.iter().position(|item| item.var == LOADING_ART).unwrap();
+        assert!(menu.hidden_with_loading_art(row, || true));
+        turn_to(&mut menu, "display");
+        assert!(menu.hidden_with_loading_art(row, || false));
+        assert!(!menu.hidden_with_loading_art(row, || true));
+        assert!(!ITEMS[row].live);
+        assert_eq!(setting_value(&ITEMS[row], "").0, "menu.value.off");
+        assert_eq!(setting_value(&ITEMS[row], "0").0, "menu.value.off");
+        assert_eq!(setting_value(&ITEMS[row], "1").0, "menu.value.on");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        for (started, picked) in [("0", "1"), ("1", "0")] {
+            started.clone_into(&mut menu.started[row]);
+            picked.clone_into(&mut menu.values[row]);
+            menu.write_settings(&path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(saved.lines().filter(|l| l.starts_with(LOADING_ART)).collect::<Vec<_>>(),
+                [format!("{LOADING_ART}={picked}")]);
+        }
+    }
+
+    #[test]
     fn ray_tracing_row_shows_the_running_mode_alongside_the_saved_or_pending_choice() {
         use crate::hwrt::Mode;
 
@@ -6925,12 +6973,13 @@ mod tests {
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (preset, page) = (at(PRESET), at(PAGE));
         let mut on_a_page = vec![0u32; ITEMS.len() + ACTIONS.len()];
+        let local_art_available = crate::reload_phase::menu_art_available();
         for (name, shown) in ITEMS[page].values {
             assert_eq!(menu.values[page], *name);
             menu.at = page;
             let rows = menu.rows();
             assert_eq!(&rows[..2], &[preset, page]);
-            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT && !HW_RT_ROWS.contains(&ITEMS[i].var)));
+            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT && !HW_RT_ROWS.contains(&ITEMS[i].var) && (ITEMS[i].var != LOADING_ART || local_art_available)));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
             assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
@@ -6971,7 +7020,7 @@ mod tests {
             let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
             // (Blank, the console is Series X: the Series S sizes are left out; so are the
             // hardware ray tracing rows, shown only with RAY TRACING at hardware.)
-            let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES || i.var == S_OUT || HW_RT_ROWS.contains(&i.var)) { 0 } else if everywhere { pages } else { 1 };
+            let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES || i.var == S_OUT || HW_RT_ROWS.contains(&i.var) || (i.var == LOADING_ART && !local_art_available)) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");
         }
         // The page turned to is not saved: every start opens on the first.

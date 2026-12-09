@@ -349,7 +349,7 @@ pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<
 }
 
 /// Extra layout bytes for promoting a cut Medium loading texture.
-fn loading_art_extra(this: This, r: &Resource, have: u32, asked: u32) -> Option<u64> {
+fn loading_art_extra(this: This, r: &Resource, have: u32, asked: u32, identified: bool) -> Option<u64> {
     if asked != 0 || have != 1
         || !ROOM.load(Relaxed) || mode() != Quality::Medium
         || r.host.cut.load(Relaxed) != CUT
@@ -357,22 +357,47 @@ fn loading_art_extra(this: This, r: &Resource, have: u32, asked: u32) -> Option<
         return None;
     }
     let d = &r.desc;
-    if !matches!(super::pc_format(d.format), 98 | 99)
-        || u32::from(d.mip_levels) >= d.width.max(u64::from(d.height)).ilog2() + 1
-        || crate::texture::host_wrote(this as usize)
+    let format = super::pc_format(d.format);
+    if crate::texture::host_wrote(this as usize) {
+        return None;
+    }
+    // A verified texture need not have the shortened mip chain of V9's
+    // heuristic. It must still be a supported block-compressed colour format.
+    if identified {
+        if !crate::reload_phase::art_copy_format(format, true) {
+            return None;
+        }
+    } else if !matches!(format, 98 | 99)
+        || u32::from(d.mip_levels) > d.width.max(u64::from(d.height)).ilog2()
     {
         return None;
     }
-    Some(saved(d, asked, have))
+    let extra = saved(d, asked, have);
+    (extra != 0).then_some(extra)
 }
 
 /// Caller holds the texture's made lock.
-pub(super) fn reserve_loading_draw(this: This, r: &Resource, have: u32, asked: u32) -> Option<crate::reload_phase::DrawReservation> {
+pub(super) fn reserve_loading_draw(this: This, r: &Resource, have: u32, asked: u32, identified: bool, _serial: u64) -> Option<crate::reload_phase::DrawReservation> {
+    #[cfg(feature = "diagnostics")]
+    let note = |event, extra| {
+        if identified {
+            crate::texture::note_loading_art_route(_serial, event, asked, have, extra, crate::reload_phase::live_draw_bytes());
+        }
+    };
     if !crate::reload_phase::draw_trial_active() {
+        #[cfg(feature = "diagnostics")]
+        note("phase_closed", 0);
         return None;
     }
-    let extra = loading_art_extra(this, r, have, asked)?;
-    crate::reload_phase::reserve_draw(extra)
+    let Some(extra) = loading_art_extra(this, r, have, asked, identified) else {
+        #[cfg(feature = "diagnostics")]
+        note(if ROOM.load(Relaxed) { "copy_ineligible" } else { "vram_headroom" }, 0);
+        return None;
+    };
+    let ticket = crate::reload_phase::reserve_draw(extra);
+    #[cfg(feature = "diagnostics")]
+    note(if ticket.is_some() { "reserved" } else { "reservation_refused" }, extra);
+    ticket
 }
 /// The level a copy of `r` that would begin at `from` begins at for the
 /// setting (`from` if it is not cut).

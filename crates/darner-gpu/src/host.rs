@@ -1518,6 +1518,9 @@ fn sweep() {
     // Slot eviction chosen off this thread since the last sweep: carried out
     // here, at every submission's sweep (`DARNER_SLOT_EVICT_ASIDE`).
     crate::resource::slot_evict_ready();
+    // This small cache has its own cap. Give it a chance before ordinary
+    // memory-pressure work submits a whole-heap look to the same worker.
+    crate::resource::queue_loading_art_recycle();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
