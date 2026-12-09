@@ -850,6 +850,12 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
+    // Looked at before the preload runs: whether it has a pipeline book to make from
+    // ([`mark_to_write`]). A cache folder that cannot be told counts as having one, as before.
+    let book = match darner_core::Config::load() {
+        Ok(cfg) => has_book(&cfg.cache_dir.join("pipelines")),
+        Err(_) => true,
+    };
     // In a window of its own (`preload_ui`): how far it is, and a button to play now.
     let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
@@ -869,7 +875,24 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     if !matches!(&done, Ok(s) if s.success()) {
         keep_progress(warmup_mark);
     }
-    finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+    finish_preload(done, mark_to_write(warmup_mark, book), began.elapsed().as_secs_f64() / 60.0);
+}
+
+/// Whether a preload has a pipeline book to make from: `known-pipelines.bin` in the cache's
+/// `pipelines` folder. Without one (a fresh cache, `darner clear-shaders`, a folder deleted by
+/// hand) a preload ends at once with nothing made, and the game records the book as it plays.
+fn has_book(pipelines: &Path) -> bool {
+    pipelines.join("known-pipelines.bin").is_file()
+}
+
+/// The mark a preload that ended well writes: none when it had no pipeline book to make from
+/// (`book` false). Written then, as before, it told every later start of this exe that its
+/// shaders were preloaded: none opened the window again, and each pipeline was made when the
+/// game first used it, run after run, until F1's PRELOAD SHADERS (reported on v2026.12.08.01:
+/// frames of 0.5 to 8 s about 8 times a minute after `darner clear-shaders`). Left unwritten, the
+/// next start asks again, and preloads from the book the run recorded.
+fn mark_to_write(mark: Option<&Path>, book: bool) -> Option<&Path> {
+    mark.filter(|_| book)
 }
 
 /// `DARNER_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
@@ -2772,7 +2795,7 @@ fn needs_pipelines(pipelines: &Path) -> bool {
             }
         })
     }
-    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
+    has_book(pipelines) && !made_in(pipelines)
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -3563,6 +3586,37 @@ mod tests {
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    /// A preload with no pipeline book made nothing: it leaves no mark, and the next start asks
+    /// again (the first preload on a fresh cache or after `darner clear-shaders`).
+    #[test]
+    fn a_preload_without_a_pipeline_book_leaves_no_mark() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = warmup_mark(dir.path(), &program).unwrap();
+        let pipelines = dir.path().join("cache").join("pipelines");
+
+        // No book: a preload that ends well writes nothing, so this exe still asks.
+        assert!(!has_book(&pipelines));
+        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), has_book(&pipelines)), 0.0);
+        assert!(!mark.exists());
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        // The run recorded the book: the next preload makes from it, and its mark is written.
+        std::fs::create_dir_all(&pipelines).unwrap();
+        std::fs::write(pipelines.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(has_book(&pipelines));
+        finish_preload(Ok(ExitStatus::from_raw(0)), mark_to_write(Some(&mark), has_book(&pipelines)), 0.0);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
+
+        // No mark asked for (a restart, a named cache): none either way.
+        assert_eq!(mark_to_write(None, true), None);
     }
 
     #[test]
