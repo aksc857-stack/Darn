@@ -345,6 +345,25 @@ pub(crate) fn held_all() -> u64 {
     HELD_PORTED.load(Ordering::Relaxed)
 }
 
+/// Pure decision for `DARNER_WINE_NO_SPARSE`: on by default under Wine, off
+/// elsewhere; an explicit `"0"` disables it and any other explicit value enables it.
+fn wine_no_sparse_from(env: Option<&str>, on_wine: bool) -> bool {
+    match env {
+        Some(v) => v.trim() != "0",
+        None => on_wine,
+    }
+}
+
+/// Whether `DARNER_WINE_NO_SPARSE` disables reserved (tiled) buffers for this run
+/// (on by default under Wine; `=0` turns it off).
+pub(crate) fn wine_no_sparse() -> bool {
+    wine_no_sparse_from(std::env::var("DARNER_WINE_NO_SPARSE").ok().as_deref(), crate::host::on_wine())
+}
+
+/// The tier streamed-buffer pieces and stream windows (`Sparse::new` without
+/// `DARNER_PORTED_CORE_SPARSE`) are made at, decided once (-1: not yet; 0: none).
+static PIECES_TIER: AtomicI32 = AtomicI32::new(-1);
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -356,11 +375,31 @@ fn tier(device: &ID3D12Device) -> i32 {
     let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32) };
     let tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
     TIER.store(tier, Ordering::Relaxed);
-    if tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+    tier
+}
+
+/// The tier [`Sparse::new`] uses for non-ported buffers (`DARNER_PIECES`, stream windows),
+/// honoring `DARNER_WINE_NO_SPARSE` (on by default under Wine) so `UpdateTileMappings` /
+/// `vkQueueBindSparse` cannot trigger the NVIDIA GPU VA mapping crash under Wine.
+fn pieces_tier(device: &ID3D12Device) -> i32 {
+    let known = PIECES_TIER.load(Ordering::Relaxed);
+    if known >= 0 {
+        return known;
+    }
+    let mut tier = tier(device);
+    if tier >= D3D12_TILED_RESOURCES_TIER_2.0 && wine_no_sparse() {
+        tracing::warn!(
+            tier,
+            "DARNER_WINE_NO_SPARSE: no reserved buffers for streamed buffers' pieces (NVIDIA GPU VA mapping crash under \
+             Wine); made whole (DARNER_WINE_NO_SPARSE=0 to undo)"
+        );
+        tier = 0;
+    } else if tier < D3D12_TILED_RESOURCES_TIER_2.0 {
         tracing::warn!(tier, "sparse: tiled resources below tier 2 on the host device: the buffers of streamed buffers' pieces are made whole");
     } else {
         tracing::info!(tier, "sparse: the buffers of streamed buffers' pieces are reserved buffers, mapped where they are used");
     }
+    PIECES_TIER.store(tier, Ordering::Relaxed);
     tier
 }
 
@@ -397,10 +436,7 @@ fn ported_tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("DARNER_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    let no_sparse = wine_no_sparse();
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -451,10 +487,7 @@ fn hw_rt_tier(device: &ID3D12Device) -> i32 {
         return known;
     }
     let mut tier = tier(device);
-    let no_sparse = match std::env::var("DARNER_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    let no_sparse = wine_no_sparse();
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -519,7 +552,7 @@ impl Sparse {
             if ported_tier(&host.device) < class.tier() {
                 return None;
             }
-        } else if class.ray_tracing() || tier(&host.device) < class.tier() {
+        } else if class.ray_tracing() || pieces_tier(&host.device) < class.tier() {
             return None;
         }
         Self::make(&host.device, size, chunk, state, class, ported, crate::cardledger::Kind::PieceChunks)
@@ -1304,6 +1337,17 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn wine_no_sparse_defaults_to_on_under_wine_and_honors_override() {
+        use super::wine_no_sparse_from;
+        assert!(wine_no_sparse_from(None, true));
+        assert!(!wine_no_sparse_from(None, false));
+        assert!(!wine_no_sparse_from(Some("0"), true));
+        assert!(!wine_no_sparse_from(Some(" 0 "), true));
+        assert!(wine_no_sparse_from(Some("1"), false));
+        assert!(wine_no_sparse_from(Some("1"), true));
     }
 }
 

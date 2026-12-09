@@ -202,6 +202,14 @@ pub(crate) fn on() -> bool {
         if mode == 0 {
             return false;
         }
+        if crate::sparse::wine_no_sparse() {
+            tracing::warn!(
+                mode,
+                "DARNER_WINE_NO_SPARSE: page buffers (DARNER_PAGE_BUFFERS={mode}) disabled under Wine \
+                 (NVIDIA GPU VA mapping crash on UpdateTileMappings; DARNER_WINE_NO_SPARSE=0 to undo)"
+            );
+            return false;
+        }
         let Some(host) = crate::host::host() else {
             return false;
         };
