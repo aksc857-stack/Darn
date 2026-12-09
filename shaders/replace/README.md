@@ -4,7 +4,7 @@ HLSL of our own for title programs whose translation is the wrong shape. Each fi
 `<hash>.<stage>.hlsl`, is compiled by `darner-gpu`'s build into a DXIL container and built into
 `darner.exe`. A run that asks for replacements uses that container in place of the translator's code for
 that program. The mechanism, what it checks and what it logs: `crates/darner-gpu/src/pipeline/replace.rs`.
-Made from larp's `shaders/replace/README.md` (v1.1.0, `reference/larp/shaders/replace/README.md`), for
+Made from the port source's `shaders/replace/README.md` (v1.1.0, `reference/port-source/shaders/replace/README.md`), for
 Darner's loader.
 
 - `<hash>`: the program's 16 lower-case hex digits as Darner's log prints them (`hash=` in "first bind" and
@@ -63,7 +63,7 @@ The index `k` binds the structure at `t<230+k> space1` (Darner's `SLOT_TLAS_BASE
 `t230` to `t241`); the root table slot must be a view table the translation reads. A line `heap`, with at
 least one structure line, says the replacement also takes structures from Darner's hardware ray-tracing
 descriptor heap by index. A
-replacement with a `.views` file is used only with hardware ray tracing on (`DARNER_HW_RT=1`). larp's
+replacement with a `.views` file is used only with hardware ray tracing on (`DARNER_HW_RT=1`). The port source's
 `positions` (the hit triangle's positions) is refused: Darner's host does not bind them.
 
 ## A program that does not translate: `<hash>.<stage>.interface`
@@ -76,14 +76,14 @@ strides                                        # t255, the heap's buffer strides
 sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four words (hex); `compare` after them
 ```
 
-Samplers are numbered from 0 without gaps. larp's `user <n> group-base` is refused: Darner's dispatch does
-not give a group base yet, and so are bindings to larp's table-list and shift views.
+Samplers are numbered from 0 without gaps. The port source's `user <n> group-base` is refused: Darner's dispatch does
+not give a group base yet, and so are bindings to the port source's table-list and shift views.
 
 ## Compiling
 
 `cargo build` of `darner-gpu` (any build of `darner`) compiles this folder (`crates/darner-gpu/build.rs`,
 `replacements`): each `<hash>.<stage>.hlsl` whose output is missing or older than it or than any
-`*.hlsli` here, with larp's flags (`-HV 2021 -O3 -Qstrip_reflect -Qstrip_debug`, validation on, so the
+`*.hlsli` here, with the port source's flags (`-HV 2021 -O3 -Qstrip_reflect -Qstrip_debug`, validation on, so the
 container carries the hash native D3D12 checks). `.views` and `.interface` files are built in beside their
 container. A misnamed file, or one dxc refuses, fails the build. The compiler is the one `DXC` names,
 else the newest in the Windows Kits, else `dxc` on the path; with none found the build goes on without
@@ -95,7 +95,7 @@ One file by hand, into a folder of one's own for `DARNER_SHADER_REPLACE=<folder>
 dxc -nologo -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug <hash>.compute.hlsl -Fo <folder>\<hash>.compute.dxil
 ```
 
-The shared heap-layout header (`view_heap_layout.hlsli`, roadmap task B4) and larp's two heap-size
+The shared heap-layout header (`view_heap_layout.hlsli`, roadmap task B4) and the port source's two heap-size
 variants are not here yet.
 
 ## What the log says

@@ -10,12 +10,12 @@
 //! (`build.rs` compiles `shaders/replace/`, roadmap task B3), so players need
 //! no folder of their own. They are unpacked once into
 //! `<cache>\shader-replace\<set>` (the cache folder the pipelines use, else
-//! `%LOCALAPPDATA%\darner`), where `<set>` names the files and their bytes, so
-//! a build with other replacements gets a folder of its own; then that folder
-//! is read as above. A file already there is written again only when its
-//! bytes differ, not its size alone (MasterWolf's #773 on staff's earlier
-//! `post-merge` version, f6f49da). Still off by default: roadmap task B9
-//! makes the built-in files the default.
+//! `DARNER_HOME`, else `%LOCALAPPDATA%\darner`), where `<set>` names the
+//! files and their bytes, so a build with other replacements gets a folder of
+//! its own; then that folder is read as above. A file already there is
+//! written again only when its bytes differ, not its size alone
+//! (MasterWolf's #773 on staff's earlier `post-merge` version, f6f49da).
+//! Still off by default: roadmap task B9 makes the built-in files the default.
 //!
 //! The shader cache still holds the translation. A replacement keeps the
 //! translation's bindings and can add acceleration structures named in a
@@ -791,21 +791,24 @@ fn unpack(dir: &Path, files: &[(&str, &[u8])]) -> Result<usize, String> {
     Ok(written)
 }
 
-/// The folder the built-in files are unpacked into: `shader-replace\<set>`
-/// in the cache folder the pipelines use, else in `%LOCALAPPDATA%\darner`.
-fn built_in_folder() -> Option<PathBuf> {
-    let base = super::cache_root().or_else(|| {
+/// The folder the built-in files are unpacked under: the cache folder the
+/// pipelines use, else `DARNER_HOME` (Darner's rule for everything of ours,
+/// `darner_core::config::home_override`), else `%LOCALAPPDATA%\darner`.
+fn built_in_base() -> Option<PathBuf> {
+    super::cache_root().or_else(darner_core::config::home_override).or_else(|| {
         std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("darner"))
-    })?;
-    Some(base.join("shader-replace").join(built::BUILT_IN_SET))
+    })
 }
 
-/// The built-in files unpacked; the folder to read, or why there is none.
-fn unpacked() -> Result<PathBuf, String> {
+/// The built-in files unpacked into `shader-replace\<set>` under the folder
+/// `base` gives ([`built_in_base`] in a run, a temporary folder in a test);
+/// the folder to read, or why there is none.
+fn unpacked_into(base: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
     if built::BUILT_IN.is_empty() {
         return Err("this build has no built-in replacements (shaders/replace/ had none, or dxc was not found when it was built)".to_owned());
     }
-    let dir = built_in_folder().ok_or("no cache folder and no LOCALAPPDATA to unpack them into")?;
+    let base = base().ok_or("no cache folder, no DARNER_HOME and no LOCALAPPDATA to unpack them into")?;
+    let dir = base.join("shader-replace").join(built::BUILT_IN_SET);
     let written = unpack(&dir, built::BUILT_IN)?;
     tracing::info!(
         folder = %dir.display(),
@@ -817,10 +820,15 @@ fn unpacked() -> Result<PathBuf, String> {
 }
 
 /// The folder `DARNER_SHADER_REPLACE` names, read: the value `1` names the
-/// files built into the executable, unpacked first ([`unpacked`]).
+/// files built into the executable, unpacked first ([`unpacked_into`]).
 fn read_chosen(dir: &Path) -> Result<Files, String> {
+    read_chosen_under(dir, built_in_base)
+}
+
+/// [`read_chosen`], the value `1` unpacking under the folder `base` gives.
+fn read_chosen_under(dir: &Path, base: impl FnOnce() -> Option<PathBuf>) -> Result<Files, String> {
     if dir == Path::new("1") {
-        return read(&unpacked()?);
+        return read(&unpacked_into(base)?);
     }
     read(dir)
 }
@@ -832,9 +840,15 @@ mod built_in_tests {
     #[test]
     fn the_value_one_reads_the_built_in_files_and_a_folder_reads_the_folder() {
         assert_eq!(folder(Some(OsStr::new("1"))), Some(PathBuf::from("1")));
-        // `1` is the built-in files: an error only when this build has none
-        let one = read_chosen(Path::new("1"));
+        // `1` is the built-in files: an error only when this build has none.
+        // They are unpacked under a temporary folder, never the developer's own.
+        let base = tempfile::tempdir().unwrap();
+        let one = read_chosen_under(Path::new("1"), || Some(base.path().to_path_buf()));
         assert_eq!(one.is_err(), built::BUILT_IN.is_empty(), "{:?}", one.as_ref().err());
+        let unpacked = base.path().join("shader-replace").join(built::BUILT_IN_SET);
+        assert_eq!(unpacked.is_dir(), !built::BUILT_IN.is_empty());
+        // with no folder to unpack under, `1` is an error, not a write elsewhere
+        assert!(read_chosen_under(Path::new("1"), || None).is_err());
         let dir = tempfile::tempdir().unwrap();
         assert!(read_chosen(dir.path()).is_ok_and(|f| f.is_empty()));
         assert!(read_chosen(&dir.path().join("missing")).is_err());
