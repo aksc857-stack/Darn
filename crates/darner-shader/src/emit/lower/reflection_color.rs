@@ -160,9 +160,9 @@ impl Lower<'_> {
         // (0x1f38). The wave64 fold (`fold.rs`) holds each of them twice, at other offsets. One
         // store serves both outputs: three floats and a zero into slot 120, or one packed RGB9E5
         // word in all four registers into slot 136.
-        let limit = crate::emit::reflection_limit().filter(|_| resolve.owner.is_none());
-        let ratio = !(raw_reflection_enabled() || resolve.owner.is_some());
-        let scales = if ratio || limit.is_some() {
+        let resolved = if raw_reflection_enabled() || resolve.owner.is_some() {
+            None
+        } else {
             let before = |name: &'static str| {
                 self.x.p.blocks.iter().flat_map(|b| &b.insts)
                     .filter(move |i| i.machine.offset < inst.machine.offset && i.name() == name)
@@ -172,11 +172,8 @@ impl Lower<'_> {
                 .ok_or("the resolve's compression scale")?;
             let output = before("v_mul_legacy_f32").filter_map(|i| Some((i.machine.offset, i.read(Reg::S(4))?)))
                 .max_by_key(|found| found.0).map(|found| found.1).ok_or("the resolve's output scale")?;
-            Some((self.i32_of(scale)?, self.i32_of(output)?))
-        } else {
-            None
-        };
-        let resolved = if let (true, Some((scale, output))) = (ratio, scales) {
+            let scale = self.i32_of(scale)?;
+            let output = self.i32_of(output)?;
             let mut data = [scale; 4];
             for (k, value) in data.iter_mut().enumerate() {
                 let v = inst.read(Reg::V(reg + k as u16)).ok_or("the resolve's result")?;
@@ -206,8 +203,6 @@ impl Lower<'_> {
                 })
             };
             Some((title, self.as_float(scale), self.as_float(output)))
-        } else {
-            None
         };
         let c = self.cur;
         let extent = self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, resolve.extent);
@@ -284,92 +279,53 @@ impl Lower<'_> {
             }
             None => channels,
         };
-        let blend = crate::emit::limit_blend() && resolve.owner.is_none();
-        let channels = if limit.is_some() || blend {
+        let channels = if crate::emit::limit_blend() && resolve.owner.is_none() {
+            // `t = saturate(a · r + b)` as `CS_GenerateMaterialMasks` makes it: r is the alpha of
+            // table dword 96, (a, b) the frame constants 0x100/0x104 where bit 3 of the green of
+            // the masks pass' stencil is set, else 0x108/0x10c. The resolve's own scene table and
+            // stencil (dword 56) are other views, so the host gives the masks pass' view. The
+            // masks' view term is left out: on the bench floor the roughness term alone gives the
+            // title's traced share per roughness bin.
             let words = crate::emit::LIMIT_BLEND_WORDS.map(|dword| self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, dword));
-            let load = |lower: &mut Self, table: V, offset: u32| {
-                let m = &mut lower.s.m;
+            let f32t = self.s.t.f32;
+            let i32t = self.s.t.i32;
+            let [roughness, stencil, probe] = [(base, 4 * ROUGHNESS), (words[4], 0), (words[5], 0)].map(|(table, offset)| {
+                let m = &mut self.s.m;
                 let offset = m.i32(offset);
                 let address = m.bin(c, Bin::Add, table, offset);
                 let index = m.bin(c, Bin::LShr, address, shift);
-                let source = lower.s.heap_handle_at(c, index, false, false, (2, 0x409), false);
-                lower.s.op(c, "textureLoad.f32", Attr::ReadOnly, lower.s.t.res_ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu])
-            };
-            let probe = load(self, words[5], 0);
-            let probe = [0, 1, 2].map(|k| self.s.m.extract(c, probe, k));
-            let none = self.s.m.i32(0);
-            let noted = [words[4], words[5]].map(|w| self.s.m.cmp(c, pred::NE, w, none));
-            let channels = match (limit, scales) {
-                (Some(factor), Some((scale, output))) => {
-                    // The sample keeps its colour with at most `factor` times the luminance of the
-                    // probe term `P`, the title's smooth estimate of the light this pixel reflects.
-                    // Where the probe holds less, the limit is `REFLECTION_LIMIT_DARK / s` of the
-                    // pre-exposed space: `1 / s` is where the resolve's `x / (1 + s·Y(x))` saturates.
-                    let (scale, output) = (self.as_float(scale), self.as_float(output));
-                    let m = &mut self.s.m;
-                    let weights = [0.2125f32, 0.7154, 0.0721].map(|w| m.f32(w.to_bits()));
-                    let [luma, smooth] = [channels, probe].map(|rgb| {
-                        let mut luma = m.f32(0);
-                        for (ch, w) in rgb.into_iter().zip(weights) {
-                            let term = m.bin(c, Bin::Mul, ch, w);
-                            luma = m.bin(c, Bin::Add, luma, term);
-                        }
-                        luma
-                    });
-                    let (factor, dark) = (m.f32(factor.to_bits()), m.f32(crate::emit::REFLECTION_LIMIT_DARK.to_bits()));
-                    let top = m.bin(c, Bin::Mul, smooth, factor);
-                    let least = m.bin(c, Bin::Mul, output, dark);
-                    let least = m.bin(c, Bin::SDiv, least, scale);
-                    let low = m.cmp(c, pred::OLT, top, least);
-                    let top = m.select(c, low, least, top);
-                    let over = m.cmp(c, pred::OGT, luma, top);
-                    let over = m.bin(c, Bin::And, over, noted[1]);
-                    let down = m.bin(c, Bin::SDiv, top, luma);
-                    let one = m.f32(1.0f32.to_bits());
-                    let down = m.select(c, over, down, one);
-                    channels.map(|ch| m.bin(c, Bin::Mul, ch, down))
-                }
-                _ => channels,
-            };
-            if blend {
-                // `t = saturate(a · r + b)` as `CS_GenerateMaterialMasks` makes it: r is the alpha of
-                // table dword 96, (a, b) the frame constants 0x100/0x104 where bit 3 of the green of
-                // the masks pass' stencil is set, else 0x108/0x10c. The resolve's own scene table and
-                // stencil (dword 56) are other views, so the host gives the masks pass' view. The
-                // masks' view term is left out: on the bench floor the roughness term alone gives the
-                // title's traced share per roughness bin.
-                let f32t = self.s.t.f32;
-                let i32t = self.s.t.i32;
-                let roughness = load(self, base, 4 * ROUGHNESS);
-                let stencil = load(self, words[4], 0);
-                let m = &mut self.s.m;
-                let rough = m.extract(c, roughness, 3);
-                let stencil = m.extract(c, stencil, 1);
-                let stencil = m.cast(c, Cast::Bitcast, stencil, i32t);
-                let (three, one) = (m.i32(3), m.i32(1));
-                let bit = m.bin(c, Bin::LShr, stencil, three);
-                let bit = m.bin(c, Bin::And, bit, one);
-                let first = m.cmp(c, pred::NE, bit, none);
-                let [a0, b0, a1, b1] = [words[0], words[1], words[2], words[3]].map(|w| m.cast(c, Cast::Bitcast, w, f32t));
-                let a = m.select(c, first, a0, a1);
-                let b = m.select(c, first, b0, b1);
-                let term = m.bin(c, Bin::Mul, a, rough);
-                let term = m.bin(c, Bin::Add, term, b);
-                let (lo, hi) = (m.f32(0), m.f32(1.0f32.to_bits()));
-                let above = m.cmp(c, pred::OGT, term, lo);
-                let term = m.select(c, above, term, lo);
-                let below = m.cmp(c, pred::OLT, term, hi);
-                let term = m.select(c, below, term, hi);
-                let noted = m.bin(c, Bin::And, noted[0], noted[1]);
-                let term = m.select(c, noted, term, lo);
-                [0, 1, 2].map(|k| {
-                    let step = m.bin(c, Bin::Sub, probe[k], channels[k]);
-                    let step = m.bin(c, Bin::Mul, step, term);
-                    m.bin(c, Bin::Add, channels[k], step)
-                })
-            } else {
-                channels
-            }
+                let source = self.s.heap_handle_at(c, index, false, false, (2, 0x409), false);
+                self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu])
+            });
+            let m = &mut self.s.m;
+            let rough = m.extract(c, roughness, 3);
+            let stencil = m.extract(c, stencil, 1);
+            let stencil = m.cast(c, Cast::Bitcast, stencil, i32t);
+            let (three, one, none) = (m.i32(3), m.i32(1), m.i32(0));
+            let bit = m.bin(c, Bin::LShr, stencil, three);
+            let bit = m.bin(c, Bin::And, bit, one);
+            let first = m.cmp(c, pred::NE, bit, none);
+            let [a0, b0, a1, b1] = [words[0], words[1], words[2], words[3]].map(|w| m.cast(c, Cast::Bitcast, w, f32t));
+            let a = m.select(c, first, a0, a1);
+            let b = m.select(c, first, b0, b1);
+            let term = m.bin(c, Bin::Mul, a, rough);
+            let term = m.bin(c, Bin::Add, term, b);
+            let (lo, hi) = (m.f32(0), m.f32(1.0f32.to_bits()));
+            let above = m.cmp(c, pred::OGT, term, lo);
+            let term = m.select(c, above, term, lo);
+            let below = m.cmp(c, pred::OLT, term, hi);
+            let term = m.select(c, below, term, hi);
+            let noted = [words[4], words[5]].map(|w| m.cmp(c, pred::NE, w, none));
+            let noted = m.bin(c, Bin::And, noted[0], noted[1]);
+            let term = m.select(c, noted, term, lo);
+            let mut k = 0;
+            channels.map(|raw| {
+                let p = m.extract(c, probe, k);
+                k += 1;
+                let step = m.bin(c, Bin::Sub, p, raw);
+                let step = m.bin(c, Bin::Mul, step, term);
+                m.bin(c, Bin::Add, raw, step)
+            })
         } else {
             channels
         };
