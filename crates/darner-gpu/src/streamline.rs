@@ -286,8 +286,6 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
-#[cfg(feature = "diagnostics")]
-pub mod replay_pose;
 pub(crate) mod rr;
 pub use crate::draw::set_reflection_routes;
 pub use rr::FILES as RR_FILES;
@@ -403,10 +401,6 @@ struct Calls {
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     rr_camera: Option<(u64, rr::View)>,
-    #[cfg(feature = "diagnostics")]
-    reflection_history: Option<std::sync::Arc<rr::specular_motion::History>>,
-    #[cfg(feature = "diagnostics")]
-    reflection_pool: Vec<std::sync::Arc<rr::specular_motion::History>>,
     /// Frame generation: on, and the frames shown for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
@@ -418,10 +412,6 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
     rr_camera: None,
-    #[cfg(feature = "diagnostics")]
-    reflection_history: None,
-    #[cfg(feature = "diagnostics")]
-    reflection_pool: Vec::new(),
     framegen_on: false,
     framegen_times: 0,
     reflex_mode: abi::REFLEX_OFF,
@@ -2639,18 +2629,6 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) 
         host, &camera, up.resources[DEPTH].0 as usize, textures[DEPTH].as_ref(), textures[MOTION].as_ref().map(|(motion, _)| motion),
         plan.asked.mvec,
     );
-    #[cfg(feature = "diagnostics")]
-    let present = crate::queue::presented() + 1;
-    #[cfg(feature = "diagnostics")]
-    let sequence = crate::capture::RrSequence::next(id, present, camera.render);
-    #[cfg(feature = "diagnostics")]
-    if let Some(sequence) = sequence {
-        for (slot, name, size) in [(COLOUR, "input", camera.render), (OUTPUT, "before", camera.output), (MOTION, "scene-motion", camera.motion_size())] {
-            if let Some((texture, state)) = &textures[slot] {
-                sequence.save(host, texture, *state, name, size);
-            }
-        }
-    }
     let recorded = record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_mut().map(|g| (host, g)));
     crate::cardmeter::end(&host.list, timed);
     let recorded = match recorded {
@@ -2663,47 +2641,6 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) 
         }
     };
     HISTORY.evaluated(dispatch, true);
-    #[cfg(feature = "diagnostics")]
-    if let Some(sequence) = sequence {
-        if let Some((texture, state)) = &textures[OUTPUT] {
-            sequence.save(host, texture, *state, "output", camera.output);
-        }
-        if recorded.rr && let Some(guides) = &guides {
-            if let Some(hits) = &guides.native_hits {
-                rr::native_history::capture(host, id, hits);
-            }
-            if let Some((distance, state)) = &guides.hit_distance {
-                sequence.save(host, distance, *state, "hit-distance", camera.render);
-            }
-            if let Some(depth) = &guides.reflector_depth {
-                sequence.save(host, depth, rr::GUIDE_STATE, "reflector-depth", camera.render);
-            }
-            for (texture, state, kind) in &guides.textures {
-                if *kind == abi::BUFFER_SPECULAR_MOTION_VECTORS && let Some(mask) = &guides.motion_source {
-                    sequence.save(host, mask, *state, "specular-motion-source", camera.render);
-                }
-                let name = match *kind {
-                    abi::BUFFER_ALBEDO => "albedo",
-                    abi::BUFFER_SPECULAR_ALBEDO => "specular-albedo",
-                    abi::BUFFER_NORMAL_ROUGHNESS => "normal-roughness",
-                    abi::BUFFER_NORMALS => "normals",
-                    abi::BUFFER_ROUGHNESS => "roughness",
-                    abi::BUFFER_SPECULAR_HIT_DISTANCE => "hit-distance",
-                    abi::BUFFER_SPECULAR_MOTION_VECTORS => "specular-motion",
-                    _ => continue,
-                };
-                sequence.save(host, texture, *state, name, camera.render);
-            }
-        }
-        let view = match &guides {
-            Some(guides) => guides.view,
-            None => crate::resource::made_copy(up.resources[DEPTH].0)
-                .and_then(|depth| rr::velocity_view(&camera, present, depth.serial, false)),
-        };
-        tracing::info!(id, rr = recorded.rr, reset = recorded.reset, present, jitter = ?recorded.jitter,
-            pre_exposure = up.pre_exposure, position = ?view.map(|v| v.position),
-            forward = ?view.map(|v| [0, 1, 2].map(|i| -v.view_to_world[2][i])), "Ray Reconstruction sequence frame");
-    }
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
     if let Some((output, state)) = textures[OUTPUT].as_ref() {
@@ -2764,10 +2701,6 @@ fn formats(textures: &Textures) -> Vec<i32> {
 
 /// What [`record`] recorded.
 struct Recorded {
-    #[cfg(feature = "diagnostics")]
-    rr: bool,
-    #[cfg(feature = "diagnostics")]
-    reset: bool,
     mode: u32,
     optimal: Option<[u32; 2]>,
     /// Another mode or size than the last time.
@@ -2989,10 +2922,6 @@ fn record_guided(
     }
     // Ray Reconstruction reads its world-space guides and reflections by the title's camera.
     let previous = calls.rr_camera.take();
-    #[cfg(feature = "diagnostics")]
-    let old_history = calls.reflection_history.take();
-    #[cfg(feature = "diagnostics")]
-    let mut next_history = None;
     let rr_view = guides.as_ref().and_then(|(_, guides)| guides.view);
     let mut guides = guides;
     if let Some(v) = rr_view {
@@ -3015,59 +2944,8 @@ fn record_guided(
         } else {
             constants.reset = abi::TRUE;
         }
-        #[cfg(feature = "diagnostics")]
-        if rr::native_history::enabled() && let Some((host, guides)) = guides.as_mut()
-            && let Some(depth_serial) = guides.depth_serial
-        {
-            guides.native_hits = rr::native_history::take(host, id, depth_serial, camera.render, &v,
-                constants.jitter_offset, constants.reset != abi::FALSE);
-        }
-        #[cfg(feature = "diagnostics")]
+        // RR takes specular motion vectors built from the hit distance.
         if let Some((host, guides)) = guides.as_mut()
-            && camera.motion_size() == camera.render
-            && let Some((depth, _)) = &textures[DEPTH]
-            && let Some((primary, _)) = &textures[MOTION]
-            && (rr::native_history::enabled() || crate::asked_for!("DARNER_DIAG_RR_VISIBLE_MOTION"))
-            && let Some(index) = guides.textures.iter().position(|(_, _, k)| *k == abi::BUFFER_SPECULAR_HIT_DISTANCE)
-        {
-            let prior = previous.filter(|_| constants.reset == abi::FALSE).map(|(_, view)| view);
-            let hit = &guides.textures[index].0;
-            let motion = {
-                let normal = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS);
-                normal.map(|(normal, _, _)| {
-                    let usable = prior.is_some() && old_history.is_some();
-                    rr::specular_motion::record_dynamic(host, camera.render, depth, primary, hit, normal, &v,
-                        prior.as_ref().unwrap_or(&v), old_history.as_ref().filter(|_| usable), &mut calls.reflection_pool,
-                        constants.mvec_scale, constants.motion_vectors_jittered == abi::TRUE)
-                        .map(|(mut motion, history, mut source)| {
-                            if let (Some(frames), Some(past), Some(old)) = (&guides.native_hits, old_history.as_ref(), prior)
-                                && constants.motion_vectors_jittered == abi::FALSE
-                            {
-                                match rr::specular_motion::record_native(host, frames, &history, past, primary, &v, &old, constants.mvec_scale) {
-                                    Ok(result) => { (motion, source) = result; }
-                                    Err(why) => once!(warn, "Ray Reconstruction: native reflection motion unavailable: {why}"),
-                                }
-                            }
-                            next_history = Some(history);
-                            if usable { guides.motion_source = Some(source); }
-                            usable.then_some(motion)
-                        })
-                })
-            };
-            match motion {
-                Some(Ok(Some(motion))) => {
-                    guides.textures[index].0 = motion;
-                    guides.textures[index].2 = abi::BUFFER_SPECULAR_MOTION_VECTORS;
-                    once!(info, "Ray Reconstruction: tagged computed specular motion");
-                }
-                Some(Err(why)) => once!(warn, "Ray Reconstruction: specular motion unavailable: {why}"),
-                _ => {}
-            }
-        }
-        // RR takes specular motion vectors built from the hit distance in place of the distance
-        // itself (`DARNER_RR_HIT_DISTANCE=1` tags the distance), as NVIDIA's RTXPT sample does
-        // (Rtxpt/Sample.cpp:3740, Rtxpt/ProcessingPasses/DenoisingGuidesBaker.hlsl:517-553).
-        if !rr::hit::distance_tagged() && let Some((host, guides)) = guides.as_mut()
             && camera.motion_size() == camera.render
             && let Some((depth, _)) = &textures[DEPTH]
             && let Some((primary, _)) = &textures[MOTION]
@@ -3081,8 +2959,6 @@ fn record_guided(
                     depth, primary, &guides.textures[index].0, normal, &v, prior.as_ref().unwrap_or(&v), constants.mvec_scale, &object));
             match recorded {
                 Ok(motion) => {
-                    #[cfg(feature = "diagnostics")]
-                    { guides.hit_distance = Some((guides.textures[index].0.clone(), guides.textures[index].1)); }
                     guides.textures[index].0 = motion;
                     guides.textures[index].2 = abi::BUFFER_SPECULAR_MOTION_VECTORS;
                     once!(info, "Ray Reconstruction: tagged specular motion vectors");
@@ -3145,8 +3021,6 @@ fn record_guided(
     let over_budget = match by_rr {
         Some(over_budget) => {
             calls.rr_camera = rr_view.map(|view| (id, view));
-            #[cfg(feature = "diagnostics")]
-            { calls.reflection_history = next_history; }
             rr::took(true);
             over_budget
         }
@@ -3183,10 +3057,6 @@ fn record_guided(
         spent(T_UPSCALE, began);
     }
     Ok(Recorded {
-        #[cfg(feature = "diagnostics")]
-        rr: by_rr.is_some(),
-        #[cfg(feature = "diagnostics")]
-        reset: constants.reset == abi::TRUE,
         mode,
         optimal: optimal_of_mode(mode),
         changed,
@@ -3209,11 +3079,6 @@ pub fn upscaler_destroyed(context: usize) {
     rr::free(sl, &viewport);
     calls.last = None;
     calls.rr_camera = None;
-    #[cfg(feature = "diagnostics")]
-    {
-        calls.reflection_history = None;
-        calls.reflection_pool.clear();
-    }
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 

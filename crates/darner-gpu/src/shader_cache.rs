@@ -574,21 +574,6 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn hw_sample_key(key: [u8; 32], samples: Option<darner_shader::emit::HwSamples>) -> [u8; 32] {
-    let Some(samples) = samples else { return key };
-    let mut sample = blake3::Hasher::new();
-    sample.update(&key);
-    sample.update(b"DARNER_RR_HW_SAMPLE_RATE");
-    sample.update(&samples.quarters.to_le_bytes());
-    if samples.tile {
-        sample.update(b"tile");
-    }
-    if samples.adaptive {
-        sample.update(b"adaptive");
-    }
-    *sample.finalize().as_bytes()
-}
-
 fn shader_variant_as(
     container: &[u8],
     link: Option<MeshLink<'_>>,
@@ -657,62 +642,21 @@ fn shader_variant_with(
         }
     }
     let key = conservative_key(key, conservative);
-    let key = hw_sample_key(key, emit::hw_samples_for(container));
-    let key = if emit::sample_cycle_for(container) {
-        let mut variant = blake3::Hasher::new();
-        variant.update(&key);
-        variant.update(b"DARNER_RR sample cycle 64");
-        *variant.finalize().as_bytes()
-    } else {
-        key
-    };
-    let key = match emit::ray_numbers_for(container) {
-        Some(mode) => {
+    let mut key = key;
+    for (active, tag) in [
+        (emit::keep_all_rays_for(container), b"DARNER_RR keep all opaque and glass rays".as_slice()),
+        (emit::sample_cycle_for(container), b"DARNER_RR sample cycle 64"),
+        (emit::ray_numbers_for(container), b"DARNER_RR ray numbers PCG3D"),
+        (emit::reflection_dither_for(container), b"DARNER_RR reflection dither"),
+        (emit::raw_reflection_for(container), b"DARNER_RR raw reflection"),
+    ] {
+        if active {
             let mut variant = blake3::Hasher::new();
             variant.update(&key);
-            variant.update(if mode == emit::RayNumbers::Hash { b"ray numbers: PCG3D".as_slice() } else { b"ray numbers: mirror" });
-            *variant.finalize().as_bytes()
+            variant.update(tag);
+            key = *variant.finalize().as_bytes();
         }
-        None => key,
-    };
-    let key = if emit::reflection_dither_for(container) {
-        let mut variant = blake3::Hasher::new();
-        variant.update(&key);
-        variant.update(b"DARNER_RR_OWN_RAYS reflection dither, frame word");
-        if emit::rough_rays() {
-            variant.update(b"DARNER_RR_ROUGH_RAYS");
-        }
-        *variant.finalize().as_bytes()
-    } else {
-        key
-    };
-    let key = if emit::raw_reflection_for(container) {
-        let mut variant = blake3::Hasher::new();
-        variant.update(&key);
-        variant.update(b"DARNER_DIAG_RR_RAW_REFLECTION");
-        if emit::limit_blend() {
-            variant.update(b"DARNER_RR_LIMIT_BLEND roughness of dword 96, stencil of the masks pass, probe term of the final gather");
-        }
-        *variant.finalize().as_bytes()
-    } else {
-        key
-    };
-    let key = if emit::probe_everywhere_for(container) {
-        let mut variant = blake3::Hasher::new();
-        variant.update(&key);
-        variant.update(b"DARNER_RR_LIMIT_BLEND probe term at every pixel");
-        *variant.finalize().as_bytes()
-    } else {
-        key
-    };
-    let key = if emit::reflection_stripes_for(container) {
-        let mut variant = blake3::Hasher::new();
-        variant.update(&key);
-        variant.update(b"DARNER_DIAG_RR_REFLECTION_STRIPES");
-        *variant.finalize().as_bytes()
-    } else {
-        key
-    };
+    }
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1193,20 +1137,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn opaque_hardware_sampling_variants_have_distinct_cache_keys() {
-        use darner_shader::emit::{HwSamples, hw_samples_for};
-
-        let base = [47; 32];
-        assert_eq!(hw_sample_key(base, hw_samples_for(b"DXBC unrelated shader")), base);
-        let mut keys = std::collections::HashSet::from([base]);
-        for tile in [false, true] {
-            for (quarters, adaptive) in [(1, false), (2, false), (1, true)] {
-                assert!(keys.insert(hw_sample_key(base, Some(HwSamples { quarters, tile, adaptive }))));
-            }
-        }
-    }
-
     fn shader() -> HostShader {
         HostShader {
             ray_queries: Default::default(),
@@ -1657,22 +1587,8 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
-            // Only the opaque cull uses these keys.
-            "DARNER_RR_HW_SAMPLE_RATE",
-            "DARNER_DIAG_HW_SAMPLE_PATTERN",
-            "DARNER_DIAG_RR_REFLECTION_STRIPES",
-            "DARNER_DIAG_RR_RAW_REFLECTION",
-            // Only the reflection ray prepasses use it.
+            // Keyed per shader for the reflection prepasses, cull, resolves, and material masks.
             "DARNER_RR",
-            // The opaque and water prepasses, the cull, both resolves and the material masks; keyed
-            // through `ray_numbers_for`, `hw_samples_for`, `raw_reflection_for` and `reflection_dither_for`.
-            "DARNER_RR_OWN_RAYS",
-            "DARNER_DIAG_RR_MIRROR_RAYS",
-            // The material masks, keyed through `reflection_dither_for`.
-            "DARNER_RR_ROUGH_RAYS",
-            // The opaque resolve and the final gather, keyed through `raw_reflection_for` and
-            // `probe_everywhere_for`.
-            "DARNER_RR_LIMIT_BLEND",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
             // In `host_settings` (triangles only, with DARNER_HW_RT=1).
@@ -1707,10 +1623,6 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
-            "DARNER_TEST_OPAQUE_REFLECTION_SHADER",
-            // (title patches the start applies: `rr_full_grid`, `rr_opaque_without_ssr`)
-            "DARNER_RR_FULL_GRID",
-            "DARNER_RR_OPAQUE_SSR",
             // (the runtime replacement rules' tests: where the captured console programs are)
             "DARNER_PORTED_CAPTURE",
             "DARNER_PORTED_RT_SHADERS",

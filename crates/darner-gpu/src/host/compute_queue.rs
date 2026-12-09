@@ -97,9 +97,7 @@ pub(crate) const KEPT_UPLOADS: u8 = 16;
 pub(crate) const KEPT_BACKS: u8 = 32;
 /// Depth textures with a colour twin (copied through a drawn pass).
 pub(crate) const KEPT_TWINS: u8 = 64;
-#[cfg(any(feature = "diagnostics", test))]
-const KEPT_RR_HISTORY: u8 = 128;
-const KEPT_BITS: usize = 8;
+const KEPT_BITS: usize = 7;
 
 /// Why the second queue waited for everything sent to the direct queue.
 pub(crate) const WHY_MAIN: usize = 0;
@@ -135,10 +133,6 @@ impl Ask {
                 kept |= KEPT_UPLOADS;
             }
             let deferred = list.deferred();
-            #[cfg(feature = "diagnostics")]
-            if deferred.rr_native_history {
-                kept |= KEPT_RR_HISTORY;
-            }
             if !deferred.texture_backs.is_empty() {
                 kept |= KEPT_BACKS;
             }
@@ -465,7 +459,7 @@ pub(crate) fn line(frames: f64) {
          direct queue's work (no wait), waits for everything on the direct queue: other work put there {:.1}, a memory \
          value a flight writes {:.1}, a shared texture {:.1}; compute submissions kept on the direct queue for steps on the \
          card {:.1}, copies in the card's memory {:.1}, fills beside {:.1}, blocks left on the card {:.1}, uploads {:.1}, \
-         read-backs {:.1}, depth twins {:.1}, RR native history {:.1}; plain direct submissions {:.1}, other submissions {:.1}",
+         read-backs {:.1}, depth twins {:.1}; plain direct submissions {:.1}, other submissions {:.1}",
         s[SENT],
         s[FREE],
         s[WAITS + WHY_MAIN],
@@ -478,7 +472,6 @@ pub(crate) fn line(frames: f64) {
         s[KEPT + 4],
         s[KEPT + 5],
         s[KEPT + 6],
-        s[KEPT + 7],
         s[PLAIN],
         s[OTHER],
     );
@@ -506,7 +499,7 @@ mod tests {
         assert_eq!(route(&ask(Some(0), KEPT_CARD, 0, &[]), false, 0, 0, &none), Route::Main { plain: false });
         assert_eq!(route(&ask(Some(3), 0, 0, &[]), false, 0, 0, &none), Route::Main { plain: false });
         assert_eq!(route(&ask(None, 0, 0, &[]), false, 0, 0, &none), Route::Main { plain: false });
-        for kept in [KEPT_STEPS, KEPT_CARD, KEPT_BESIDE, KEPT_OWNED, KEPT_UPLOADS, KEPT_BACKS, KEPT_TWINS, KEPT_RR_HISTORY] {
+        for kept in [KEPT_STEPS, KEPT_CARD, KEPT_BESIDE, KEPT_OWNED, KEPT_UPLOADS, KEPT_BACKS, KEPT_TWINS] {
             assert_eq!(route(&ask(Some(2), kept, 0, &[]), false, 0, 0, &none), Route::Main { plain: false });
         }
         assert_eq!(route(&ask(Some(2), 0, 0, &[]), false, 0, 0, &none), Route::Compute { wait: None });

@@ -27,8 +27,6 @@ pub(super) struct Resolve {
     extent: u32,
 }
 
-/// The opaque resolve's material texture (B8G8R8A8): the roughness in alpha.
-const ROUGHNESS: u32 = 96;
 const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, extent: 0 };
 /// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
 /// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
@@ -38,49 +36,8 @@ const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, f
 const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, extent: crate::emit::WATER_RESOLVE_EXTENT };
 /// The alpha resolve (glass) has the water resolve's table layout. With [`crate::emit::own_rays`]
 /// the budget cull traces every glass ray, so each texel with a ray word holds a sample of its own
-/// at dword 72. With the title's cull three of four texels at the porch window panes (deck save)
-/// hold a copy of a traced neighbour's sample, which shows as horizontal steps in a camera pan.
-/// Output error at the pane with the near leaves, median (p90), at rest and in a pan: 0.0019 and
-/// 0.033 (0.25) with every glass ray traced, 0.0060 and 0.044 (0.37) with the title's cull, 0.0103
-/// and 0.024 (0.12) with stock SR.
+/// at dword 72.
 const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, extent: crate::emit::WATER_RESOLVE_EXTENT };
-
-pub const REFLECTION_STRIPE_BIT: u32 = 1 << 31;
-#[cfg(feature = "diagnostics")]
-pub const REFLECTION_STRIPE_PERIOD: u32 = 32;
-#[cfg(feature = "diagnostics")]
-pub const REFLECTION_STRIPE_WIDTH: u32 = 16;
-
-pub fn reflection_stripes_enabled() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("DARNER_DIAG_RR_REFLECTION_STRIPES").is_some_and(|value| value == "1"))
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    false
-}
-
-pub fn reflection_stripes_for(container: &[u8]) -> bool {
-    reflection_stripes_enabled() && container.starts_with(b"DXBC")
-        && container.get(4..20) == Some(&OPAQUE_RESOLVE)
-}
-
-/// The current color is stored without the ratio to the resolve's own result: with
-/// [`crate::emit::own_rays`] (the ratio form makes a bright sample a function of the resolve's
-/// 3x3 mean, so neighbouring pixels of RR Color Input correlate at 0.55), or with
-/// `DARNER_DIAG_RR_RAW_REFLECTION=1`.
-pub fn raw_reflection_enabled() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            crate::emit::own_rays() || std::env::var_os("DARNER_DIAG_RR_RAW_REFLECTION").is_some_and(|value| value == "1")
-        })
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    crate::emit::own_rays()
-}
 
 pub fn raw_reflection_for(container: &[u8]) -> bool {
     container.starts_with(b"DXBC")
@@ -88,10 +45,13 @@ pub fn raw_reflection_for(container: &[u8]) -> bool {
 }
 
 fn resolve(digest: [u8; 16]) -> Option<Resolve> {
+    if !crate::emit::rr_enabled() {
+        return None;
+    }
     match digest {
-        OPAQUE_RESOLVE if raw_reflection_enabled() => Some(OPAQUE),
-        WATER_RESOLVE if crate::emit::own_rays() => Some(WATER),
-        ALPHA_RESOLVE if crate::emit::own_rays() => Some(ALPHA),
+        OPAQUE_RESOLVE => Some(OPAQUE),
+        WATER_RESOLVE => Some(WATER),
+        ALPHA_RESOLVE => Some(ALPHA),
         _ => None,
     }
 }
@@ -105,10 +65,7 @@ fn descriptor(parts: &Parts, source: &Source) -> Option<(usize, u32)> {
 }
 
 pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<(usize, Resolve)> {
-    let resolve = match digest {
-        OPAQUE_RESOLVE => OPAQUE,
-        _ => self::resolve(digest)?,
-    };
+    let resolve = resolve(digest)?;
     if parts.native.stage != HwStage::Cs {
         return None;
     }
@@ -134,19 +91,9 @@ pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<(usize, Resolve)>
     matched.into_iter().all(|found| found).then_some((input?, resolve))
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires the local opaque reflection shader container"]
-fn lowers_current_color_for_the_opaque_resolve_fixture() {
-    let path = std::env::var_os("DARNER_TEST_OPAQUE_REFLECTION_SHADER").expect("set DARNER_TEST_OPAQUE_REFLECTION_SHADER");
-    let native = std::fs::read(path).unwrap();
-    let shader = crate::emit::translate(&native).unwrap();
-    assert!(shader.user_data.iter().any(|entry| entry.root == RootType::Other(USER_REFLECTION_RESOLVE)));
-}
-
 impl Lower<'_> {
     pub(super) fn current_reflection_store(
-        &mut self, site: Site, src: &Source, cs: &[V], guard: Option<V>, inst: &Inst, reg: u16,
+        &mut self, site: Site, src: &Source, cs: &[V], guard: Option<V>, _inst: &Inst, _reg: u16,
     ) -> Result<Option<V>, Why> {
         let Some((table, resolve)) = self.resolve_store else { return Ok(guard) };
         let leaves = src.leaves();
@@ -154,69 +101,12 @@ impl Lower<'_> {
         if leaves.is_empty() || slots.len() != leaves.len() || slots.iter().any(|slot| !resolve.outputs.contains(slot)) {
             return Ok(guard);
         }
-        // The resolve's own result `T`, its compression scale `s` and its output scale, both the
-        // same for every lane: `s` is the factor of the last `v_fma_f32` before the store
-        // (`1 - s·Y`, 0x1f18), the output scale the s4 of the last `v_mul_legacy_f32` by it
-        // (0x1f38). The wave64 fold (`fold.rs`) holds each of them twice, at other offsets. One
-        // store serves both outputs: three floats and a zero into slot 120, or one packed RGB9E5
-        // word in all four registers into slot 136.
-        let resolved = if raw_reflection_enabled() || resolve.owner.is_some() {
-            None
-        } else {
-            let before = |name: &'static str| {
-                self.x.p.blocks.iter().flat_map(|b| &b.insts)
-                    .filter(move |i| i.machine.offset < inst.machine.offset && i.name() == name)
-            };
-            let scale = before("v_fma_f32").max_by_key(|i| i.machine.offset)
-                .and_then(|i| i.reads.iter().find(|read| i.write(read.0).is_none()).map(|read| read.1))
-                .ok_or("the resolve's compression scale")?;
-            let output = before("v_mul_legacy_f32").filter_map(|i| Some((i.machine.offset, i.read(Reg::S(4))?)))
-                .max_by_key(|found| found.0).map(|found| found.1).ok_or("the resolve's output scale")?;
-            let scale = self.i32_of(scale)?;
-            let output = self.i32_of(output)?;
-            let mut data = [scale; 4];
-            for (k, value) in data.iter_mut().enumerate() {
-                let v = inst.read(Reg::V(reg + k as u16)).ok_or("the resolve's result")?;
-                *value = self.i32_of(v)?;
-            }
-            let floats = [0, 1, 2].map(|k| self.as_float(data[k]));
-            let title = {
-                let word = data[0];
-                let c = self.cur;
-                let m = &mut self.s.m;
-                let (e_shift, bias, mant, nine, eighteen, f_shift) = (m.i32(27), m.i32(103), m.i32(511), m.i32(9), m.i32(18), m.i32(23));
-                // RGB9E5: mantissa · 2^(exponent − 24), the power made as float bits.
-                let exponent = m.bin(c, Bin::LShr, word, e_shift);
-                let exponent = m.bin(c, Bin::Add, exponent, bias);
-                let exponent = m.bin(c, Bin::Shl, exponent, f_shift);
-                let power = m.cast(c, Cast::Bitcast, exponent, self.s.t.f32);
-                let zero = m.i32(0);
-                let packed = m.cmp(c, pred::EQ, data[3], word);
-                let mut k = 0;
-                [zero, nine, eighteen].map(|at| {
-                    let v = m.bin(c, Bin::LShr, word, at);
-                    let v = m.bin(c, Bin::And, v, mant);
-                    let v = m.cast(c, Cast::UiToFp, v, self.s.t.f32);
-                    let v = m.bin(c, Bin::Mul, v, power);
-                    k += 1;
-                    m.select(c, packed, v, floats[k - 1])
-                })
-            };
-            Some((title, self.as_float(scale), self.as_float(output)))
-        };
         let c = self.cur;
         let extent = self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, resolve.extent);
         let half = self.s.m.i32(16);
         let bits = self.s.m.i32(0xffff);
         let width = self.s.m.bin(c, Bin::And, extent, bits);
         let height = self.s.m.bin(c, Bin::LShr, extent, half);
-        #[cfg(feature = "diagnostics")]
-        let height = if reflection_stripes_enabled() {
-            let mask = self.s.m.i32((!REFLECTION_STRIPE_BIT) >> 16);
-            self.s.m.bin(c, Bin::And, height, mask)
-        } else {
-            height
-        };
         let within_x = self.s.m.cmp(c, pred::IULT, cs[0], width);
         let within_y = self.s.m.cmp(c, pred::IULT, cs[1], height);
         let replace = self.s.m.bin(c, Bin::And, within_x, within_y);
@@ -254,100 +144,7 @@ impl Lower<'_> {
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
         let channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
-        let channels = match resolved {
-            Some((title, scale, output)) => {
-                // The resolve averages `c(x) = x / (1 + s·Y(x))` over its neighbourhood, in the
-                // pre-exposed space (stored value ÷ output scale), and stores the inverse `T`.
-                // `x · (1 + s·Y(T)) / (1 + s·Y(x))` keeps the sample; the neighbourhood's
-                // weighted mean in the compressed space is the title's.
-                let m = &mut self.s.m;
-                let one = m.f32(1.0f32.to_bits());
-                let weights = [0.2125f32, 0.7154, 0.0721].map(|w| m.f32(w.to_bits()));
-                let mut factor = [one; 2];
-                for (k, rgb) in [title, channels].into_iter().enumerate() {
-                    let mut luma = m.f32(0);
-                    for (ch, w) in rgb.into_iter().zip(weights) {
-                        let term = m.bin(c, Bin::Mul, ch, w);
-                        luma = m.bin(c, Bin::Add, luma, term);
-                    }
-                    let luma = m.bin(c, Bin::SDiv, luma, output);
-                    let luma = m.bin(c, Bin::Mul, luma, scale);
-                    factor[k] = m.bin(c, Bin::Add, one, luma);
-                }
-                let ratio = m.bin(c, Bin::SDiv, factor[0], factor[1]);
-                channels.map(|ch| m.bin(c, Bin::Mul, ch, ratio))
-            }
-            None => channels,
-        };
-        let channels = if crate::emit::limit_blend() && resolve.owner.is_none() {
-            // `t = saturate(a · r + b)` as `CS_GenerateMaterialMasks` makes it: r is the alpha of
-            // table dword 96, (a, b) the frame constants 0x100/0x104 where bit 3 of the green of
-            // the masks pass' stencil is set, else 0x108/0x10c. The resolve's own scene table and
-            // stencil (dword 56) are other views, so the host gives the masks pass' view. The
-            // masks' view term is left out: on the bench floor the roughness term alone gives the
-            // title's traced share per roughness bin.
-            let words = crate::emit::LIMIT_BLEND_WORDS.map(|dword| self.host_word(RootType::Other(USER_REFLECTION_RESOLVE), 1, dword));
-            let f32t = self.s.t.f32;
-            let i32t = self.s.t.i32;
-            let [roughness, stencil, probe] = [(base, 4 * ROUGHNESS), (words[4], 0), (words[5], 0)].map(|(table, offset)| {
-                let m = &mut self.s.m;
-                let offset = m.i32(offset);
-                let address = m.bin(c, Bin::Add, table, offset);
-                let index = m.bin(c, Bin::LShr, address, shift);
-                let source = self.s.heap_handle_at(c, index, false, false, (2, 0x409), false);
-                self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu])
-            });
-            let m = &mut self.s.m;
-            let rough = m.extract(c, roughness, 3);
-            let stencil = m.extract(c, stencil, 1);
-            let stencil = m.cast(c, Cast::Bitcast, stencil, i32t);
-            let (three, one, none) = (m.i32(3), m.i32(1), m.i32(0));
-            let bit = m.bin(c, Bin::LShr, stencil, three);
-            let bit = m.bin(c, Bin::And, bit, one);
-            let first = m.cmp(c, pred::NE, bit, none);
-            let [a0, b0, a1, b1] = [words[0], words[1], words[2], words[3]].map(|w| m.cast(c, Cast::Bitcast, w, f32t));
-            let a = m.select(c, first, a0, a1);
-            let b = m.select(c, first, b0, b1);
-            let term = m.bin(c, Bin::Mul, a, rough);
-            let term = m.bin(c, Bin::Add, term, b);
-            let (lo, hi) = (m.f32(0), m.f32(1.0f32.to_bits()));
-            let above = m.cmp(c, pred::OGT, term, lo);
-            let term = m.select(c, above, term, lo);
-            let below = m.cmp(c, pred::OLT, term, hi);
-            let term = m.select(c, below, term, hi);
-            let noted = [words[4], words[5]].map(|w| m.cmp(c, pred::NE, w, none));
-            let noted = m.bin(c, Bin::And, noted[0], noted[1]);
-            let term = m.select(c, noted, term, lo);
-            let mut k = 0;
-            channels.map(|raw| {
-                let p = m.extract(c, probe, k);
-                k += 1;
-                let step = m.bin(c, Bin::Sub, p, raw);
-                let step = m.bin(c, Bin::Mul, step, term);
-                m.bin(c, Bin::Add, raw, step)
-            })
-        } else {
-            channels
-        };
         let word = self.reflection_rgb9e5(channels);
-        #[cfg(feature = "diagnostics")]
-        let word = if reflection_stripes_enabled() {
-            let m = &mut self.s.m;
-            let period_mask = m.i32(REFLECTION_STRIPE_PERIOD - 1);
-            let x = m.bin(c, Bin::And, cs[0], period_mask);
-            let width = m.i32(REFLECTION_STRIPE_WIDTH);
-            let in_stripe = m.cmp(c, pred::IULT, x, width);
-            let phase_bit = m.i32(REFLECTION_STRIPE_BIT);
-            let phase = m.bin(c, Bin::And, extent, phase_bit);
-            let zero = m.i32(0);
-            let marked = m.cmp(c, pred::NE, phase, zero);
-            let suppress = m.bin(c, Bin::And, marked, in_stripe);
-            let red_mask = m.i32(!0x1ff);
-            let without_red = m.bin(c, Bin::And, word, red_mask);
-            m.select(c, suppress, without_red, word)
-        } else {
-            word
-        };
         let output = self.handle(site, src, false, (0x1002, 0x405))?;
         let all_channels = self.s.m.i8(15);
         self.s.op(c, "textureStore.i32", Attr::NoUnwind, self.s.t.void, 67,

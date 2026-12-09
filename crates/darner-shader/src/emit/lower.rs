@@ -229,16 +229,14 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
         settings.particle_knee = super::particle_knee();
     }
     if digest == super::RAY_BUDGET_CULL && parts.native.stage == HwStage::Cs {
-        settings.hw_samples = super::hw_sample_setting();
+        settings.keep_all_rays = super::rr_enabled();
     }
     settings.resolve_store = reflection_color::table(parts, digest);
     settings.sample_cycle = super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.ray_numbers = super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.reflection_dither = super::reflection_dither(digest) && parts.native.stage == HwStage::Cs;
-    settings.probe_everywhere = super::probe_everywhere(digest) && parts.native.stage == HwStage::Cs;
-    if settings.particle_knee.is_none() && settings.hw_samples.is_none() && settings.resolve_store.is_none()
+    if settings.particle_knee.is_none() && !settings.keep_all_rays && settings.resolve_store.is_none()
         && settings.sample_cycle.is_none() && settings.ray_numbers.is_none() && !settings.reflection_dither
-        && !settings.probe_everywhere
     {
         return lower(parts);
     }
@@ -255,12 +253,11 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
 #[derive(Clone, Copy, Default)]
 struct LowerSettings {
     particle_knee: Option<f32>,
-    hw_samples: Option<super::HwSamples>,
+    keep_all_rays: bool,
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
-    ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
+    ray_numbers: Option<super::RayPass>,
     reflection_dither: bool,
-    probe_everywhere: bool,
 }
 
 fn lower_with_settings(parts: &Parts, counted: bool, settings: LowerSettings) -> Result<Lowered, ShaderError> {
@@ -314,12 +311,11 @@ fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayqu
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, &ask, &together, &wavewise, rq);
         lower.particle_knee = settings.particle_knee;
-        lower.hw_samples = settings.hw_samples;
+        lower.keep_all_rays = settings.keep_all_rays;
         lower.resolve_store = settings.resolve_store;
         lower.sample_cycle = settings.sample_cycle;
         lower.ray_numbers = settings.ray_numbers;
         lower.reflection_dither = settings.reflection_dither;
-        lower.probe_everywhere = settings.probe_everywhere;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -975,12 +971,11 @@ struct Lower<'a> {
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
     particle_knee: Option<f32>,
-    hw_samples: Option<super::HwSamples>,
+    keep_all_rays: bool,
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
-    ray_numbers: Option<(super::RayNumbers, super::RayPass)>,
+    ray_numbers: Option<super::RayPass>,
     reflection_dither: bool,
-    probe_everywhere: bool,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     particle_source_scale: Option<(usize, V)>,
@@ -3313,12 +3308,11 @@ impl<'a> Lower<'a> {
             mode16: round16::Mode::Default,
             code_table: None,
             particle_knee: None,
-            hw_samples: None,
+            keep_all_rays: false,
             resolve_store: None,
             sample_cycle: None,
             ray_numbers: None,
             reflection_dither: false,
-            probe_everywhere: false,
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
@@ -13602,7 +13596,7 @@ impl<'a> Lower<'a> {
                     Some((source, load.reads.iter().find(|r| matches!(r.0, Reg::V(_)))?.1))
                 };
                 let site = match self.ray_numbers {
-                    Some((mode, super::RayPass::Opaque)) if [super::RAY_NUMBERS_CVT, super::RAY_NUMBERS_CVT + 4].contains(&offset) => {
+                    Some(super::RayPass::Opaque) if [super::RAY_NUMBERS_CVT, super::RAY_NUMBERS_CVT + 4].contains(&offset) => {
                         let native = |at: usize| self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at);
                         let x = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(10))).ok_or("ray pixel X")?;
                         let y = native(super::RAY_NUMBERS_PIXEL).and_then(|i| i.read(Reg::V(11))).ok_or("ray pixel Y")?;
@@ -13612,9 +13606,9 @@ impl<'a> Lower<'a> {
                         let sixteen = self.s.m.i32(16);
                         let attempt = self.s.m.bin(c, Bin::Shl, attempt, sixteen);
                         let x = self.s.m.bin(c, Bin::Xor, x, attempt);
-                        Some((mode, x, y, offset == super::RAY_NUMBERS_CVT))
+                        Some((x, y, offset == super::RAY_NUMBERS_CVT))
                     }
-                    Some((mode, super::RayPass::Water)) if matches!(name, "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1") && let Some((word, index)) = table_read(self.x.p) => {
+                    Some(super::RayPass::Water) if matches!(name, "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1") && let Some((word, index)) = table_read(self.x.p) => {
                         // The table word and its index differ between the tries of a pixel and
                         // between the two console lanes of one host lane; group and thread
                         // differ between the host lanes of the dispatch.
@@ -13629,18 +13623,17 @@ impl<'a> Lower<'a> {
                         let x = m.bin(c, Bin::Add, x, index);
                         let y = m.bin(c, Bin::Shl, group, eight);
                         let y = m.bin(c, Bin::Add, y, thread);
-                        Some((mode, x, y, name == "v_cvt_f32_ubyte1"))
+                        Some((x, y, name == "v_cvt_f32_ubyte1"))
                     }
                     _ => None,
                 };
                 let r = match site {
-                    Some((mode, x, y, second)) => {
-                        let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
+                    Some((x, y, second)) => {
+                        let z = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
                         let c = self.cur;
                         let f32t = self.s.t.f32;
                         let m = &mut self.s.m;
-                        let (sixteen, count) = (m.i32(16), m.i32(super::REFLECTION_FRAME_COUNT));
-                        let z = m.bin(c, Bin::And, frame, count);
+                        let sixteen = m.i32(16);
                         // PCG3D (Jarzynski and Olano, "Hash Functions for GPU Rendering", 2020).
                         let (mul, add) = (m.i32(1_664_525), m.i32(1_013_904_223));
                         let mut v = [x, y, z].map(|a| {
@@ -13665,15 +13658,7 @@ impl<'a> Lower<'a> {
                         let scale = m.f32((256.0f32 / 16_777_216.0).to_bits());
                         let half = m.f32((-0.5f32).to_bits());
                         let u = m.bin(c, Bin::Mul, u, scale);
-                        let u = m.bin(c, Bin::Add, u, half);
-                        if mode == super::RayNumbers::Mirror {
-                            let (bit, zero) = (m.i32(super::REFLECTION_FRAME_MIRROR), m.i32(0));
-                            let flag = m.bin(c, Bin::And, frame, bit);
-                            let mirror = m.cmp(c, pred::NE, flag, zero);
-                            m.select(c, mirror, half, u)
-                        } else {
-                            u
-                        }
+                        m.bin(c, Bin::Add, u, half)
                     }
                     _ => r,
                 };
@@ -15686,108 +15671,31 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
-        let r = if let Some(samples) = self.hw_samples
+        // Keep every opaque and glass reflection ray past the title's budget cull.
+        let r = if self.keep_all_rays
             && inst.machine.offset == 0x0a4c
             && inst.name() == "v_cmpx_ne_u32"
         {
-            let native = |offset| {
-                self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == offset)
-            };
-            let layer = native(0x0038).and_then(|i| i.read(Reg::S(6))).ok_or("reflection layer")?;
-            let x = native(0x0194).and_then(|i| i.write(Reg::V(2))).ok_or("reflection texel X")?;
-            let y = native(0x0198).and_then(|i| i.write(Reg::V(3))).ok_or("reflection texel Y")?;
+            let layer = self.x.p.blocks.iter().flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == 0x0038)
+                .and_then(|i| i.read(Reg::S(6)))
+                .ok_or("reflection layer")?;
             let layer = self.i32_of(layer)?;
-            let x = self.i32_of(x)?;
-            let y = self.i32_of(y)?;
-            let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
             let m = &mut self.s.m;
-            let (x, y, phase_frame) = if samples.tile {
-                let one = m.i32(1);
-                let parity = m.bin(c, Bin::Xor, x, y);
-                let diagonal = m.bin(c, Bin::And, parity, one);
-                let local_y = m.bin(c, Bin::And, y, one);
-                let row = m.bin(c, Bin::Shl, local_y, one);
-                let phase = m.bin(c, Bin::Or, row, diagonal);
-                let tile_x = m.bin(c, Bin::LShr, x, one);
-                let tile_y = m.bin(c, Bin::LShr, y, one);
-                (tile_x, tile_y, m.bin(c, Bin::Add, frame, phase))
-            } else {
-                (x, y, frame)
-            };
-            let salt_x = m.i32(0x9e3779b1);
-            let salt_y = m.i32(0x85ebca77);
-            let x = m.bin(c, Bin::Mul, x, salt_x);
-            let y = m.bin(c, Bin::Mul, y, salt_y);
-            let hash = m.bin(c, Bin::Xor, x, y);
-            let sixteen = m.i32(16);
-            let mixed = m.bin(c, Bin::LShr, hash, sixteen);
-            let hash = m.bin(c, Bin::Xor, hash, mixed);
-            let salt = m.i32(0x7feb352d);
-            let hash = m.bin(c, Bin::Mul, hash, salt);
-            let fifteen = m.i32(15);
-            let mixed = m.bin(c, Bin::LShr, hash, fifteen);
-            let hash = m.bin(c, Bin::Xor, hash, mixed);
-            let phase = m.bin(c, Bin::Add, hash, phase_frame);
-            let period_mask = m.i32(4 / samples.quarters - 1);
-            let phase = m.bin(c, Bin::And, phase, period_mask);
-            let zero = m.i32(0);
-            let keep = m.cmp(c, pred::EQ, phase, zero);
-            let other_layer = m.cmp(c, pred::NE, layer, zero);
-            let keep = m.bin(c, Bin::Or, keep, other_layer);
-            let keep = if samples.adaptive {
-                let full_rate = m.cmp(c, pred::SLT, frame, zero);
-                m.bin(c, Bin::Or, keep, full_rate)
-            } else {
-                keep
-            };
-            if samples.quarters == 4 {
-                let two = m.i32(2);
-                let opaque_or_glass = m.cmp(c, pred::IULT, layer, two);
-                m.bin(c, Bin::Or, r, opaque_or_glass)
-            } else {
-                m.bin(c, Bin::And, r, keep)
-            }
+            let two = m.i32(2);
+            let opaque_or_glass = m.cmp(c, pred::IULT, layer, two);
+            m.bin(c, Bin::Or, r, opaque_or_glass)
         } else {
             r
         };
         // `CS_GenerateMaterialMasks` sets stencil bit 2 (no ray) where its roughness and view
-        // term is above an interleaved gradient noise of pixel and frame. With
-        // [`super::rough_rays`] no pixel keeps the bit; else only a term of 1, where the title
-        // traces no pixel. The host frame word can ask for the title's dither.
+        // term is above an interleaved gradient noise. Keep bit 2 only where the term reaches 1.
         let r = if self.reflection_dither && super::REFLECTION_DITHER_TESTS.contains(&inst.machine.offset)
             && inst.name() == "v_cmp_gt_f32"
         {
             let term = self.fsrc(inst, 0)?;
-            let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
-            let c = self.cur;
-            let m = &mut self.s.m;
-            let opened = if super::rough_rays() {
-                m.bool(false)
-            } else {
-                let one = m.f32(1.0f32.to_bits());
-                m.cmp(c, pred::OGE, term, one)
-            };
-            let (bit, zero) = (m.i32(super::REFLECTION_FRAME_DITHER), m.i32(0));
-            let flag = m.bin(c, Bin::And, frame, bit);
-            let title = m.cmp(c, pred::NE, flag, zero);
-            m.select(c, title, r, opened)
-        } else {
-            r
-        };
-        // `CS_FinalGather` stores 0 as the probe term where `stencil & 4` is 0 (a traced pixel);
-        // with [`super::probe_everywhere`] that compare is false, so it samples the probe there too.
-        // The site is found by its pattern: the game may lower a rewritten program.
-        let r = if self.probe_everywhere && inst.name() == "v_cmpx_eq_u32"
-            && let Fields::Valu(v) = &inst.fields
-            && let [Operand::Const(zero), Operand::Vector { reg, .. }, ..] = v.src[..]
-            && crate::resource::inline(zero) == Some(0)
-            && let Some(value) = inst.read(Reg::V(reg))
-            && self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                i.name() == "v_and_b32" && i.write(Reg::V(reg)) == Some(value)
-                    && matches!(&i.fields, Fields::Valu(a) if matches!(a.src.first(), Some(&Operand::Const(k)) if crate::resource::inline(k) == Some(4)))
-            })
-        {
-            self.s.m.bool(false)
+            let one = self.s.m.f32(1.0f32.to_bits());
+            self.s.m.cmp(self.cur, pred::OGE, term, one)
         } else {
             r
         };

@@ -760,8 +760,6 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-pub use super::library::warm_scoped;
-
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);

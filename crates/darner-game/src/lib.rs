@@ -20,18 +20,11 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
-    /// The title's own spatial filters for its ray traced reflections and
-    /// shadows left out, through its own paths: what DLSS Ray Reconstruction
-    /// (`DARNER_RR=1`) denoises in their place. All or none.
-    pub denoiser_filters: &'static [CodePatch],
-    /// Camera-cut reflection resolve with one-frame history.
-    pub reflection_history_bypass: &'static [CodePatch],
-    /// Probe GI history bypass for explicit title-denoiser diagnostics.
-    pub probe_history_bypass: &'static [CodePatch],
-    /// Full-resolution reflection trace presets for Ray Reconstruction.
-    pub rr_full_grid: &'static [CodePatch],
-    /// Opaque reflection prepass without screen-space tracing.
-    pub rr_opaque_no_ssr: &'static [CodePatch],
+    /// Title patches for DLSS Ray Reconstruction (`DARNER_RR=1`): disable
+    /// separate reflection filters and shadow denoising, bypass reflection
+    /// history, trace opaque reflections at full resolution, and disable
+    /// opaque screen-space tracing.
+    pub rr_patches: &'static [CodePatch],
     /// The RPF9 archive the title opens first during its start, beside the executable.
     pub startup_archive: &'static str,
     /// The archives beside the executable, by name.
@@ -215,7 +208,8 @@ pub struct RequiredFile {
     pub without: &'static str,
 }
 
-/// A checked replacement for bytes at a title image offset.
+/// A change to title code: at `rva`, the bytes `expect` (a short signature
+/// checked before anything is written) become `write`, our own code.
 #[derive(Debug, Clone, Copy)]
 pub struct CodePatch {
     /// Our name for it, as logged.
@@ -235,17 +229,6 @@ const FULL_GRID: &[u8] = &[0; 12];
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Xbox Series master",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
-    rr_full_grid: &[
-        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d780, expect: HALF_GRID, write: FULL_GRID },
-        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d880, expect: HALF_GRID, write: FULL_GRID },
-        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d980, expect: HALF_GRID, write: FULL_GRID },
-    ],
-    rr_opaque_no_ssr: &[CodePatch {
-        name: "opaque reflections without screen-space tracing",
-        rva: 0x359_2879,
-        expect: &[0x0f, 0x93, 0xc0],
-        write: &[0xb0, 0x00, 0x90],
-    }],
     // The title picks its upscaler by console: on a Series S with the
     // FidelityFX upscaler's capability, FSR 4 (type 7), else its own
     // (type 6, as on a Series X). Both functions that make the choice
@@ -272,14 +255,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: UPSCALER_6,
         },
     ],
-    // Paths the title has itself: its settings switches, its camera-cut
-    // state, the shadow mask's denoise stage left uncalled. Dispatch capture
-    // with both lists (night lot): no `SpatialFilter_Std`, `SpatialFilter`,
-    // `TemporalResolve2`, `TemporalResolve1_Alpha`, `BilateralBlur`,
-    // `UpdateHistory` or `DenoiseShadowMaskLDSPacked`; `TemporalResolveOpaque`,
-    // `Alpha` and `Water` resolve in their place. None of the passes left out
-    // is among the 60 most costly pipelines (0.06 ms a frame each at most).
-    denoiser_filters: &[
+    rr_patches: &[
         // `seta` -> `mov byte, 0` in the settings loader: the reflections
         // take the plain resolve in place of the spatial filter path.
         CodePatch {
@@ -309,13 +285,6 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
             write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
-    ],
-    // The two history lengths in the reflections' constants (bytes 0x80 and
-    // 0x84, stored at 0x358e470 and 0x358e486) stay as the title sets them:
-    // `CS_RayPrePass_Opaque` picks each pixel's ray sample from layer
-    // `frame mod length` of its 128x128x8 sample table. A length of 1 traces
-    // the same direction at a pixel in every frame.
-    reflection_history_bypass: &[
         // The `je` past the camera-cut branch of the reflections' frame setup:
         // their history is invalid every frame.
         CodePatch {
@@ -324,15 +293,14 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
-    ],
-    probe_history_bypass: &[
-        // The `cmove` that sets the GI's history-valid flag: the camera-cut
-        // path every frame (history lengths 16 -> 1, a default history texture).
+        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d780, expect: HALF_GRID, write: FULL_GRID },
+        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d880, expect: HALF_GRID, write: FULL_GRID },
+        CodePatch { name: "full-resolution reflection trace", rva: 0x6b4_d980, expect: HALF_GRID, write: FULL_GRID },
         CodePatch {
-            name: "GI: camera cut each frame",
-            rva: 0x22_a3e9,
-            expect: &[0x0f, 0x44, 0xd1],
-            write: &[0x0f, 0x1f, 0x00],
+            name: "opaque reflections without screen-space tracing",
+            rva: 0x359_2879,
+            expect: &[0x0f, 0x93, 0xc0],
+            write: &[0xb0, 0x00, 0x90],
         },
     ],
     startup_archive: "appdata0.rpf",
@@ -1018,10 +986,7 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches.iter().chain(build.denoiser_filters)
-                .chain(build.reflection_history_bypass).chain(build.probe_history_bypass)
-                .chain(build.rr_full_grid).chain(build.rr_opaque_no_ssr)
-            {
+            for patch in build.patches.iter().chain(build.rr_patches) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
@@ -1052,7 +1017,11 @@ mod tests {
 
     #[test]
     fn full_grid_replaces_three_aligned_u32_fields_per_preset() {
-        let patches = KNOWN_BUILDS[0].rr_full_grid;
+        let patches: Vec<_> = KNOWN_BUILDS[0]
+            .rr_patches
+            .iter()
+            .filter(|patch| patch.name == "full-resolution reflection trace")
+            .collect();
         assert_eq!(patches.len(), 3);
         for patch in patches {
             assert!(patch.rva.is_multiple_of(4));

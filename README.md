@@ -114,7 +114,10 @@ with a PlayStation pad connected or mouse and keyboard on)
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
 bindings file keeps the gamepad pictures.
 
-- The first start offers to download DLSS, Ray Reconstruction and frame generation from NVIDIA (about 120 MB).
+- The first start asks once whether to download NVIDIA's DLSS, Ray
+  Reconstruction and frame generation files (about 120 MB) from NVIDIA's own
+  GitHub. They are NVIDIA's and are not part of this program; say no and the
+  game still runs, with its own upscaling and no frame generation.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\darner`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without
@@ -906,7 +909,6 @@ For logs and tests:
 | `DARNER_RT_SKIP_DEAD` | 1 = on | off (not set) | *Advanced.* With ray tracing off: skips compute passes that only feed or trace ray-tracing structures (skinning and hair for them, probe and reflection traces), since every ray misses anyway. Ignored with ray tracing on. | Faster (less GPU); not measured. |
 | `DARNER_RT_SKIP_GATHER_COPY` | 1 = on | off (not set) | *Advanced.* With ray tracing off: also skips the primary probe gather/copy pass. Ignored with ray tracing on. | Faster (less GPU); not measured. |
 | `DARNER_SHADOW_RAYS_LIT` | 1 = on | off (not set) | *Advanced.* With ray tracing off, shadow rays miss as other rays do. Off by default: on made a grid of white dots on walls, skin and clothes in the shade. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None. |
-| `DARNER_TITLE_DENOISERS` | 0 = every one off, 1 = every one kept | off (not set): kept, except the spatial filters that Ray Reconstruction (`DARNER_RR=1`) replaces | *Advanced.* The game's own denoisers for its ray-traced reflections, shadows and indirect light, left out through paths the game has (its settings switches, its camera-cut state). With RAY RECONSTRUCTION on, the reflections' spatial filter and blur and the shadow denoise are off, and the history of reflections and GI stays: without it the picture boils in motion, also with RR. 0 leaves out the history too, for tests (shadows sharp and grainy, GI that changes every frame); 1 keeps every one with RR. Applied at the start. | None measured: the passes left out take under 0.06 ms a frame each (RTX 5070 Ti, 4K output, DLSS Performance). |
 | `DARNER_WATER_VOLUME_PORTALS` | 1 = on | off (not set) | *Advanced.* Gives one more water-lighting shader the wide translation, as a trial. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 
 For logs and tests:

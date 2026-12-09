@@ -635,14 +635,9 @@ pub extern "system" fn CreateWindowExA(
 /// minimized or hidden: the title renders and presents as on screen. The
 /// scripted keys (`DARNER_KEYS`) work without focus. Fullscreen and mouse
 /// capture are skipped for it. (Port of a contributor's tree 5831360.)
-pub(super) fn offscreen() -> bool {
+fn offscreen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"))
-}
-
-fn no_activate() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| enabled("DARNER_WINDOW_NOACTIVATE"))
 }
 
 /// Where [`offscreen`] puts a window.
@@ -650,12 +645,8 @@ const OFFSCREEN: i32 = -32000;
 
 /// [`offscreen`]: a top-level window's extended style and place at creation.
 fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
-    if !parent.is_null() {
+    if !offscreen() || !parent.is_null() {
         return (ex_style, x, y);
-    }
-    if !offscreen() {
-        let style = if no_activate() { (ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_APPWINDOW) & !wm::WS_EX_TOOLWINDOW } else { ex_style };
-        return (style, x, y);
     }
     tracing::info!("the title's window is kept off the screen (DARNER_WINDOW_OFFSCREEN=1)");
     (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
@@ -1186,18 +1177,15 @@ extern "system" fn window_proc(
     // screen, and nothing activates it.
     if message == wm::WM_WINDOWPOSCHANGING
         && lparam != 0
-        && (offscreen() || no_activate())
+        && offscreen()
         // SAFETY: a plain query of the window this message is for.
         && unsafe { wm::GetParent(hwnd) }.is_null()
     {
         // SAFETY: the system passes a WINDOWPOS with this message.
         let pos = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
-        pos.flags |= wm::SWP_NOACTIVATE;
-        if offscreen() {
-            pos.x = OFFSCREEN;
-            pos.y = OFFSCREEN;
-            pos.flags &= !wm::SWP_NOMOVE;
-        }
+        pos.x = OFFSCREEN;
+        pos.y = OFFSCREEN;
+        pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
     // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
     // or mouse message either. It took those as "a keyboard is in use" and showed its key

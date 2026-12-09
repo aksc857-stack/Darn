@@ -1058,7 +1058,7 @@ fn has_streamline(dir: &Path) -> bool {
     dir.join("sl.interposer.dll").is_file()
 }
 
-/// Streamline files for DLSS Super Resolution, Frame Generation and Reflex.
+/// What `scripts\get-nvidia-sdks.ps1` fetches (its `$dlls`).
 const STREAMLINE_FILES: [&str; 8] = [
     "sl.interposer.dll",
     "sl.common.dll",
@@ -1070,7 +1070,9 @@ const STREAMLINE_FILES: [&str; 8] = [
     "nvngx_dlssg.dll",
 ];
 
-/// Whether the managed folder can supply DLSS Super Resolution, Frame Generation and Reflex.
+/// Whether a fetch into `dir` finished: every file of it is there. The interposer alone is
+/// left by one that stopped part way (the connection lost, or a file that failed its signature
+/// check and was removed), and counted as done, it was never offered or fetched again.
 fn fetched_streamline(dir: &Path) -> bool {
     STREAMLINE_FILES.iter().all(|f| dir.join(f).is_file())
 }

@@ -33,8 +33,7 @@ struct Noted {
 static LATEST: Mutex<Option<Noted>> = Mutex::new(None);
 
 pub(crate) fn requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::asked() && crate::toggled!("DARNER_RR_WATER_GUIDES"))
+    super::asked()
 }
 
 /// At a water prepass dispatch: its water target, depth and ray distance, and the frame constant

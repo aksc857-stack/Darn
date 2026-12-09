@@ -218,9 +218,9 @@ fn store() -> Option<&'static Store> {
     }).as_ref()
 }
 
-/// `DARNER_RR_OBJECT_MOTION`, on unless `0`, with Ray Reconstruction's own reflection rays.
+/// Active whenever Ray Reconstruction is enabled.
 pub(crate) fn on() -> bool {
-    super::hit::requested() && darner_shader::emit::own_rays() && crate::toggled!("DARNER_RR_OBJECT_MOTION")
+    super::asked()
 }
 
 /// The host address of the top level the opaque reflection rays trace.
@@ -338,7 +338,7 @@ mod tests {
     fn pairs_each_instance_with_its_nearest_of_the_upscaling_before_on_warp() {
         let Some(mut gpu) = WarpHarness::new() else { return };
         let (root, stages) = passes(&gpu.device).unwrap();
-        let (built, data, built_at) = gpu.upload_buffer(5 * 64);
+        let (_built, data, built_at) = gpu.upload_buffer(5 * 64);
         let [(now, _, now_at), (before, _, before_at), (pairs, read, pairs_at)] = [16 + 64 * 64, 16 + 64 * 64, PAIR_BYTES].map(|bytes| gpu.shared_buffer(bytes));
         // An instance at `place`, of the bottom level named `blas`.
         let instance = |place: [f32; 3], blas: u32| -> [u32; 16] {

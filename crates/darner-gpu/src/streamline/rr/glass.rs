@@ -38,8 +38,7 @@ struct Noted {
 static LATEST: Mutex<Option<Noted>> = Mutex::new(None);
 
 pub(crate) fn requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::asked() && crate::toggled!("DARNER_RR_GLASS_GUIDES"))
+    super::asked()
 }
 
 /// At an alpha resolve dispatch: its glass layer and the glass ray's distance.

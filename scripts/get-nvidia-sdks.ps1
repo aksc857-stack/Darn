@@ -1,4 +1,8 @@
-# Installs NVIDIA's Streamline DLLs and licences in nvidia-sdk\Streamline\bin\x64.
+# Fetches the NVIDIA files DLSS, Ray Reconstruction and DLSS frame generation need (about 120 MB) from NVIDIA's own GitHub into
+# nvidia-sdk\Streamline\bin\x64 here (git-ignored), where scripts\build-darner.ps1 looks for them. They are
+# NVIDIA's, under NVIDIA's licences (saved beside them: read them); this repository does not and may not carry
+# them, so each person gets them from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
+# Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`darner get-dlss` names one under %LOCALAPPDATA%\darner).
@@ -11,6 +15,7 @@ $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar ma
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
 $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
+# What is loaded when the game runs: Streamline's interposer and plugins, DLSS, Ray Reconstruction and the frame generation model.
 $dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll', 'sl.dlss_d.dll', 'nvngx_dlssd.dll'
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
@@ -115,7 +120,7 @@ function Assert-NvidiaSigned([string[]]$Names) {
     Write-Host '  signatures: all valid, signed by NVIDIA'
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS, Ray Reconstruction and frame generation from github.com/NVIDIA-RTX/Streamline:"
+Write-Host "NVIDIA Streamline $StreamlineTag with DLSS, Ray Reconstruction and frame generation, from github.com/NVIDIA-RTX/Streamline (about 120 MB):"
 $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if (-not $missing) {
     Write-Host "  all there already: $bin"

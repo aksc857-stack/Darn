@@ -353,7 +353,10 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
 }
 
-/// The R32_UINT view preserves a shared-exponent texel with a float NaN bit pattern.
+/// A word put together from bit fields and stored to all four channels (a
+/// packed texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) reaches a
+/// uint texture bit for bit, also when its bits read as a float NaN: through
+/// a float store such words came out 0 on NVIDIA (2026-11-30).
 #[test]
 fn a_packed_word_is_stored_bit_for_bit() {
     let words = [

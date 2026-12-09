@@ -3,8 +3,6 @@
 //! The velocity pass supplies the camera. The opaque reflection tiles supply hit distance.
 
 mod convert;
-#[cfg(feature = "diagnostics")]
-pub(crate) mod native_history;
 pub(super) mod specular_motion;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
@@ -18,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_UINT};
 use windows::core::Interface;
 
 use super::{Sl, abi, plan};
@@ -288,21 +286,10 @@ impl Map {
     }
 }
 
-/// The G-buffer map, parsed once: `DARNER_RR_GBUFFER`, else [`BUILT_IN`]; `None` for
-/// `DARNER_RR_GBUFFER=none` (Ray Reconstruction then never finds its guides).
-pub(crate) fn map() -> Option<&'static Result<Map, String>> {
-    static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
-    MAP.get_or_init(|| match std::env::var("DARNER_RR_GBUFFER").ok().map(|v| v.trim().to_owned()) {
-        Some(v) if v.eq_ignore_ascii_case("none") => None,
-        Some(v) if !v.is_empty() => Some(Map::parse(&v)),
-        _ => Some(Map::parse(BUILT_IN)),
-    })
-    .as_ref()
-}
-
-fn built_in() -> bool {
-    static BUILT_IN_MAP: OnceLock<bool> = OnceLock::new();
-    *BUILT_IN_MAP.get_or_init(|| std::env::var("DARNER_RR_GBUFFER").map_or(true, |v| v.trim().is_empty()))
+/// The built-in G-buffer map of the Xbox Series build, parsed once.
+pub(crate) fn map() -> &'static Map {
+    static MAP: OnceLock<Map> = OnceLock::new();
+    MAP.get_or_init(|| Map::parse(BUILT_IN).expect("built-in G-buffer map"))
 }
 
 /// What a guide's texture format must be (`ProgrammingGuideDLSS_RR.md`, 4.1).
@@ -500,65 +487,8 @@ static CAMERA_MATCHED: AtomicBool = AtomicBool::new(false);
 /// The longest an upscaling waits for its title camera ([`gather`]).
 const CAMERA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-struct ReflectionHold {
-    view: View,
-    viewport: [f32; 2],
-    present: u64,
-    jitter: [f32; 2],
-    observations: u8,
-}
-
-impl ReflectionHold {
-    fn permits_sparse_at(&self, frame: u64) -> bool {
-        self.present <= frame && frame - self.present <= 2 && self.observations >= 5
-    }
-
-    fn observe(state: &mut Option<Self>, frame: u64, viewport: [f32; 2], view: View) {
-        let stable = state.as_ref().is_some_and(|hold| {
-            hold.present <= frame && frame - hold.present <= 2 && hold.viewport == viewport
-                && hold.view.scale.iter().zip(view.scale).all(|(a, b)| (a - b).abs() < 0.00001)
-                && hold.view.position.iter().zip(view.position).all(|(a, b)| (a - b).abs() < 0.001)
-                && hold.view.view_to_world[..3].iter().flatten().zip(view.view_to_world[..3].iter().flatten())
-                    .all(|(a, b)| (a - b).abs() < 0.0001)
-        });
-        match state.as_mut() {
-            Some(hold) if stable => {
-                if hold.present != frame || hold.jitter != view.jitter {
-                    hold.observations = hold.observations.saturating_add(1);
-                }
-                hold.present = frame;
-                hold.jitter = view.jitter;
-            }
-            _ => *state = Some(Self { view, viewport, present: frame, jitter: view.jitter, observations: 1 }),
-        }
-    }
-}
-
-static REFLECTION_HOLD: Mutex<Option<ReflectionHold>> = Mutex::new(None);
-
-fn adaptive_sampling() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("DARNER_RR_HW_SAMPLE_RATE").is_some_and(|v| v == "adaptive"))
-}
-
 pub(crate) fn reflection_sample_frame() -> u32 {
-    let frame = crate::queue::presented() + 1;
-    let mut phase = frame as u32 & darner_shader::emit::REFLECTION_FRAME_COUNT;
-    // Mirror rays in alternate windows of 24 presents, for a same-run comparison with sampled rays.
-    if crate::asked_for!("DARNER_DIAG_RR_MIRROR_RAYS") && (frame / 24) % 2 == 1 {
-        phase |= darner_shader::emit::REFLECTION_FRAME_MIRROR;
-    }
-    // The title's reflection dither in alternate windows of 8 presents, for a same-run comparison.
-    if crate::asked_for!("DARNER_DIAG_RR_DITHER_TOGGLE") && (frame / 8) % 2 == 1 {
-        phase |= darner_shader::emit::REFLECTION_FRAME_DITHER;
-    }
-    if adaptive_sampling() {
-        let state = REFLECTION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.as_ref().is_some_and(|hold| hold.permits_sparse_at(frame)) {
-            return phase | 0x8000_0000;
-        }
-    }
-    phase
+    (crate::queue::presented() + 1) as u32
 }
 
 impl View {
@@ -612,10 +542,6 @@ impl View {
 pub(crate) fn note_view(bytes: &[u8; 480], viewport: Option<[f32; 2]>, depth: usize) {
     if let Some(view) = View::of_constants(bytes) {
         let frame = crate::queue::presented() + 1;
-        #[cfg(feature = "diagnostics")]
-        if let Some(viewport) = viewport {
-            super::replay_pose::record(frame, viewport, &view);
-        }
         let Some(depth) = crate::resource::made_copy(depth as crate::object::This) else { return };
         let prepass = viewport.is_none();
         let viewport = if let Some(viewport) = viewport {
@@ -630,17 +556,13 @@ pub(crate) fn note_view(bytes: &[u8; 480], viewport: Option<[f32; 2]>, depth: us
             }
             [desc.Width as f32, desc.Height as f32]
         };
-        if prepass && adaptive_sampling() {
-            let mut state = REFLECTION_HOLD.lock().unwrap_or_else(|e| e.into_inner());
-            ReflectionHold::observe(&mut state, frame, viewport, view);
-        }
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         RecordedView::push(&mut views, RecordedView { frame, viewport, depth: depth.serial, view, prepass, consumed: false });
         VIEW_RECORDED.notify_all();
     }
 }
 
-#[cfg(any(feature = "diagnostics", test))]
+#[cfg(test)]
 pub(super) fn velocity_view(camera: &plan::Camera, frame: u64, depth: u64, consume: bool) -> Option<View> {
     associate_view(camera, frame, depth, consume).ok().flatten()
 }
@@ -695,18 +617,8 @@ pub(super) fn loads(dlss: bool, dir: &std::path::Path) -> bool {
             return false;
         }
     }
-    match map() {
-        None => tracing::warn!(
-            "Ray Reconstruction is loaded, but DARNER_RR_GBUFFER=none names no G-buffer: DLSS SR upscales (DARNER_RR_PROBE finds it)"
-        ),
-        Some(Err(why)) => tracing::warn!("Ray Reconstruction: DARNER_RR_GBUFFER: {why}; DLSS SR upscales"),
-        Some(Ok(map)) => tracing::info!(
-            ?map,
-            built_in = built_in(),
-            converted = map.converts(),
-            "Ray Reconstruction: the G-buffer (DARNER_RR_GBUFFER, else the built-in map of GTA VI's Xbox build); converted: a pass of ours makes the guides of it"
-        ),
-    }
+    let map = map();
+    tracing::info!(?map, converted = map.converts(), "Ray Reconstruction: G-buffer map loaded");
     true
 }
 
@@ -724,7 +636,7 @@ pub(super) fn check(sl: &Sl, supported: Result<(), Option<i32>>) -> bool {
         tracing::info!(required = ?named, "DLSS Ray Reconstruction: the tags Streamline says it requires");
     }
     SUPPORTED.store(ok, Release);
-    ok && map().is_some_and(Result::is_ok)
+    ok
 }
 
 /// With the device set: the feature's functions (`slDLSSDGetOptimalSettings`, `slDLSSDSetOptions`).
@@ -755,27 +667,15 @@ pub(super) fn ready() -> bool {
     FUNCTIONS.get().is_some() && !GIVEN_UP.load(Relaxed)
 }
 
-/// The state of the textures [`convert`] makes.
-pub(super) const GUIDE_STATE: u32 = convert::STATE;
-
 /// The guides of one upscaling, as host textures in the states Streamline is told.
 pub(super) struct Guides {
     pub(super) view: Option<View>,
     pub(super) textures: Vec<(ID3D12Resource, u32, u32)>,
     /// The depth the specular motion pass starts its virtual point at, where it differs from the
-    /// upscale's depth: the glass in front of the room ([`glass::apply`]), in [`GUIDE_STATE`].
+    /// upscale's depth: the glass in front of the room ([`glass::apply`]).
     pub(super) reflector_depth: Option<ID3D12Resource>,
     /// The title's texture of the reflection hits' owners, where the hit distance is the opaque trace's.
     pub(super) hit_owners: Option<usize>,
-    #[cfg(feature = "diagnostics")]
-    pub(super) motion_source: Option<ID3D12Resource>,
-    #[cfg(feature = "diagnostics")]
-    pub(super) depth_serial: Option<u64>,
-    #[cfg(feature = "diagnostics")]
-    pub(super) native_hits: Option<[ID3D12Resource; 2]>,
-    /// The hit distance the specular motion vectors were made from, for the sequence capture.
-    #[cfg(feature = "diagnostics")]
-    pub(super) hit_distance: Option<(ID3D12Resource, u32)>,
     packed: bool,
     /// [`convert`]'s pass was recorded into the list: the title's state is set again after
     /// the upscaling even when nothing else is recorded ([`Guides::recorded_work`]).
@@ -867,11 +767,7 @@ pub(super) fn gather(
     if !ready() {
         return None;
     }
-    let map = match map() {
-        None => return fallback("DARNER_RR_GBUFFER=none names no G-buffer (albedo, specular albedo, normals, roughness are unknown); DARNER_RR_PROBE finds it"),
-        Some(Err(why)) => return fallback(&format!("DARNER_RR_GBUFFER: {why}")),
-        Some(Ok(map)) => map,
-    };
+    let map = map();
     if camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE == 0 {
         return fallback("the title's colour is not HDR, and Ray Reconstruction takes HDR colour only");
     }
@@ -890,12 +786,11 @@ pub(super) fn gather(
     if let Some(why) = primary_motion_error(camera, &motion, mvec_multiplier) {
         return fallback(&why);
     }
-    let camera_requested = crate::toggled!("DARNER_RR_CAMERA");
-    let depth_serial = camera_requested.then(|| crate::resource::made_copy(depth as crate::object::This).map(|d| d.serial)).flatten();
+    let depth_serial = crate::resource::made_copy(depth as crate::object::This).map(|d| d.serial);
     // The threads that translate the title's lists (`DARNER_THIN=1`) record the frame's camera (the velocity
     // pass, the reflection prepass) and this upscaling in any order: an upscaling behind one that had its
     // camera waits for its own.
-    if built_in() && crate::list::thin::on() && CAMERA_MATCHED.load(Relaxed) && let Some(serial) = depth_serial {
+    if crate::list::thin::on() && CAMERA_MATCHED.load(Relaxed) && let Some(serial) = depth_serial {
         let deadline = std::time::Instant::now() + CAMERA_WAIT;
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         while !views.iter().any(|sample| !sample.consumed && sample.fits(camera, crate::queue::presented() + 1, serial)) {
@@ -930,16 +825,14 @@ pub(super) fn gather(
     } else {
         None
     };
-    let view = camera_requested.then(|| {
-        let camera_view = depth_serial.map_or(Ok(None), |serial| associate_view(camera, now, serial, true));
-        match camera_view {
-            Ok(Some(view)) => Some(view),
-            Ok(None) => reflection.as_ref().and_then(|hit| hit.view),
-            Err(()) => None,
-        }
-    }).flatten();
+    let camera_view = depth_serial.map_or(Ok(None), |serial| associate_view(camera, now, serial, true));
+    let view = match camera_view {
+        Ok(Some(view)) => Some(view),
+        Ok(None) => reflection.as_ref().and_then(|hit| hit.view),
+        Err(()) => None,
+    };
     CAMERA_MATCHED.store(view.is_some(), Relaxed);
-    if built_in() && camera_requested && view.is_none() {
+    if view.is_none() {
         return fallback("the title camera does not match the upscale jitter and viewport");
     }
     let mut held = Vec::new();
@@ -948,7 +841,7 @@ pub(super) fn gather(
     if hit::requested() && map.converts() && map.specular_motion.is_none() {
         let name = buffer_name(abi::BUFFER_SPECULAR_HIT_DISTANCE);
         let found = match reflection {
-            Some(hit::Matched { resources: [distance, owners], stamp, trace, .. }) if view.is_some() => (|| {
+            Some(hit::Matched { resources: [distance, owners], stamp, .. }) => (|| {
                 let half = camera.render.map(|pixels| pixels.div_ceil(2));
                 let validate = |texture: &ID3D12Resource, format, size: [u32; 2]| {
                     // SAFETY: a live texture.
@@ -972,18 +865,11 @@ pub(super) fn gather(
                 validate(&distance, DXGI_FORMAT_R16G16_FLOAT, grid)?;
                 let (owners, _) = prepared_texture(host, owners.get() as usize, name, &mut held, grid)?;
                 validate(&owners, DXGI_FORMAT_R32_UINT, grid)?;
-                let trace = trace.filter(|_| grid == camera.render).and_then(|(trace, serial)| {
-                    let (texture, _) = prepared_texture(host, trace.get() as usize, name, &mut held, grid).ok()?;
-                    validate(&texture, DXGI_FORMAT_R11G11B10_FLOAT, grid).ok()?;
-                    Some((texture, serial))
-                });
                 Ok(convert::HitInputs {
                     textures: [distance, owners, primary_depth.clone()],
                     stamp,
-                    trace,
                 })
             })(),
-            Some(_) => Err(format!("{name}: camera matrices are missing")),
             None => Err(format!("{name}: no reflection tile binding matches the upscale depth and size")),
         };
         match found {
@@ -991,8 +877,7 @@ pub(super) fn gather(
                 once!(info, "Ray Reconstruction: bound reflection tile hit distance");
                 hit_distance = Some(textures);
             }
-            Err(why) if built_in() && camera_requested => return fallback(&why),
-            Err(why) => once!(warn, "Ray Reconstruction: {why}"),
+            Err(why) => return fallback(&why),
         }
     }
     if map.converts() {
@@ -1066,9 +951,7 @@ pub(super) fn gather(
         let tagged = if hit_distance.is_some() { 4 } else { 3 };
         let mut textures: Vec<_> = made.into_iter().zip(kinds).take(tagged).map(|(t, kind)| (t, convert::STATE, kind)).collect();
         textures.extend(specular_motion);
-        return Some(Guides { textures, view, reflector_depth, hit_owners, packed: true, converted: true, _held: held,
-            #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
-            #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None });
+        return Some(Guides { textures, view, reflector_depth, hit_owners, packed: true, converted: true, _held: held });
     }
     let mut textures = Vec::new();
     for (slot, kind, check) in map.guides() {
@@ -1084,9 +967,7 @@ pub(super) fn gather(
         }
         textures.push((texture, legal, kind));
     }
-    Some(Guides { textures, view, reflector_depth: None, hit_owners: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held,
-        #[cfg(feature = "diagnostics")] motion_source: None, #[cfg(feature = "diagnostics")] depth_serial,
-        #[cfg(feature = "diagnostics")] native_hits: None, #[cfg(feature = "diagnostics")] hit_distance: None })
+    Some(Guides { textures, view, reflector_depth: None, hit_owners: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held })
 }
 
 /// Says (once per change of reason) why this upscaling goes to SR; always `None`.
@@ -1281,40 +1162,6 @@ pub(super) fn free(sl: &Sl, viewport: &abi::ViewportHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn adaptive_reflections_count_fresh_stable_observations() {
-        let mut view = View {
-            world_to_view: plan::IDENTITY,
-            view_to_world: plan::IDENTITY,
-            position: [1.0, 2.0, 3.0],
-            scale: [1.0; 2],
-            jitter: [0.0; 2],
-            projection: plan::IDENTITY,
-            inverse_projection: plan::IDENTITY,
-        };
-        let viewport = [1920.0, 1080.0];
-        let mut hold = None;
-        for frame in [40, 40, 41, 43, 44] {
-            ReflectionHold::observe(&mut hold, frame, viewport, view);
-            assert!(!hold.as_ref().unwrap().permits_sparse_at(frame));
-        }
-        view.jitter = [0.125, -0.25];
-        ReflectionHold::observe(&mut hold, 44, viewport, view);
-        assert!(hold.as_ref().unwrap().permits_sparse_at(44));
-        assert!(hold.as_ref().unwrap().permits_sparse_at(46));
-        assert!(!hold.as_ref().unwrap().permits_sparse_at(47));
-
-        view.position[0] += 0.01;
-        ReflectionHold::observe(&mut hold, 45, viewport, view);
-        assert!(!hold.as_ref().unwrap().permits_sparse_at(45));
-        for frame in 46..50 {
-            ReflectionHold::observe(&mut hold, frame, viewport, view);
-        }
-        assert!(hold.as_ref().unwrap().permits_sparse_at(49));
-        ReflectionHold::observe(&mut hold, 50, [1600.0, 900.0], view);
-        assert!(!hold.as_ref().unwrap().permits_sparse_at(50));
-    }
 
     #[test]
     fn a_full_map_parses_with_packed_roughness() {

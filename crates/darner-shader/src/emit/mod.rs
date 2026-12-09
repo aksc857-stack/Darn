@@ -190,9 +190,7 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{TableBufferSites, host_settings, host_uses_wave32, last_table_buffer_sites, table_buffer_totals, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use lower::{pin_droppable, set_host_min_wave};
-pub use lower::reflection_color::{REFLECTION_STRIPE_BIT, raw_reflection_for, reflection_stripes_enabled, reflection_stripes_for};
-#[cfg(feature = "diagnostics")]
-pub use lower::reflection_color::{REFLECTION_STRIPE_PERIOD, REFLECTION_STRIPE_WIDTH};
+pub use lower::reflection_color::raw_reflection_for;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -243,19 +241,10 @@ pub fn particle_knee() -> Option<f32> {
 
 /// `sr_tracing:CS_RayBudgeting_Cull_RayBinning` (03e3e26783a5799b), dispatched once per layer
 /// with the layer in s6: 0 opaque, 1 glass, 2 water. A ray it culls gets bit 29 in its ray word
-/// (0x0b84). It keeps every ray, three, two or one of four by a rate that it computes from the
-/// budget in the frame constants (0x230 + 16 * layer) and the ray counts of the frame. On the
-/// full grid it culls 0.75 of the glass rays at the porch window panes (deck save).
+/// (0x0b84). With [`own_rays`] every opaque and glass ray is kept.
 const RAY_BUDGET_CULL: [u8; 16] = [
     0x46, 0x5a, 0x92, 0x75, 0xaf, 0x3b, 0xb2, 0xb2, 0xd1, 0x75, 0x0b, 0xf4, 0x5f, 0x96, 0x21, 0xa6,
 ];
-
-#[derive(Clone, Copy)]
-pub struct HwSamples {
-    pub quarters: u32,
-    pub tile: bool,
-    pub adaptive: bool,
-}
 
 /// Where `CS_RayPrePass_Opaque` and its SSR variant form the sample-table texel and read the
 /// title's frame counter (constant byte 0x180).
@@ -266,13 +255,18 @@ pub(crate) struct SampleCycle {
     pub frame_sgpr: u8,
 }
 
+/// `DARNER_RR=1`: Ray Reconstruction is active.
+pub(crate) fn rr_enabled() -> bool {
+    static RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RR.get_or_init(|| std::env::var_os("DARNER_RR").is_some_and(|v| v == "1"))
+}
+
 /// Ray Reconstruction accumulates longer than the title's 8-frame reflection history, so with
 /// `DARNER_RR=1` each pixel's ray sample sequence has the 64-frame period of the frame counter.
 pub(crate) fn sample_cycle(digest: [u8; 16]) -> Option<SampleCycle> {
     const OPAQUE: [u8; 16] = [0x33, 0xf4, 0xd8, 0x6f, 0x45, 0xf9, 0x18, 0x6a, 0xbc, 0x1f, 0xce, 0x2d, 0x84, 0x3c, 0x01, 0x8b];
     const OPAQUE_SSR: [u8; 16] = [0xad, 0x9b, 0x96, 0x01, 0xbb, 0x2b, 0x2a, 0x5e, 0x7a, 0x77, 0xfb, 0xdc, 0x6a, 0x44, 0x12, 0x60];
-    static RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*RR.get_or_init(|| std::env::var_os("DARNER_RR").is_some_and(|v| v == "1")) {
+    if !rr_enabled() {
         return None;
     }
     match digest {
@@ -281,24 +275,6 @@ pub(crate) fn sample_cycle(digest: [u8; 16]) -> Option<SampleCycle> {
         _ => None,
     }
 }
-
-/// The two random numbers of `CS_RayPrePass_Opaque`'s GGX sample, in place of its 128x128 table.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RayNumbers {
-    /// [`own_rays`]: a hash of pixel, Darner's frame count and the try.
-    Hash,
-    /// `DARNER_DIAG_RR_MIRROR_RAYS=1`: [`Self::Hash`], and in the frames the host marks with
-    /// [`REFLECTION_FRAME_MIRROR`] the first point of the sampled cap, the same ray in every such frame.
-    Mirror,
-}
-
-/// `USER_REFLECTION_FRAME`: Darner's frame count in these bits.
-pub const REFLECTION_FRAME_COUNT: u32 = 0x1fff_ffff;
-/// `USER_REFLECTION_FRAME`: the frame keeps the title's reflection dither of
-/// `CS_GenerateMaterialMasks` (`DARNER_DIAG_RR_DITHER_TOGGLE=1`).
-pub const REFLECTION_FRAME_DITHER: u32 = 0x2000_0000;
-/// `USER_REFLECTION_FRAME`: the frame traces the mirror ray (`DARNER_DIAG_RR_MIRROR_RAYS=1`).
-pub const REFLECTION_FRAME_MIRROR: u32 = 0x4000_0000;
 
 /// Offsets in `CS_RayPrePass_Opaque`: `v_cvt_f32_ubyte1` of the table read (phi; `ubyte0`, u1, follows
 /// at +4), the image load that reads the pixel in v[10:11], and the try counter s15 of the GGX loop.
@@ -309,7 +285,7 @@ pub(crate) const RAY_NUMBERS_TRY: usize = 0x1a90;
 /// `USER_REFLECTION_RESOLVE` dword of the extent of the water or alpha resolve (0: the opaque resolve's).
 pub const WATER_RESOLVE_EXTENT: u32 = 16;
 
-/// The prepass whose sample-table numbers [`RayNumbers`] replaces.
+/// The prepass whose sample-table numbers are replaced by a per-pixel, per-frame hash.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RayPass {
     /// `CS_RayPrePass_Opaque`, at [`RAY_NUMBERS_CVT`].
@@ -322,30 +298,19 @@ pub(crate) enum RayPass {
     Water,
 }
 
-pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<(RayNumbers, RayPass)> {
+pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<RayPass> {
     const WATER_SSR: [u8; 16] = [0x05, 0x88, 0xa5, 0x45, 0x32, 0x26, 0xb3, 0xbd, 0x8a, 0x99, 0xd2, 0x58, 0x65, 0x1f, 0xe7, 0x7f];
     const WATER: [u8; 16] = [0x73, 0x68, 0x2c, 0x7e, 0x5b, 0xb2, 0x57, 0x4b, 0x4e, 0xf8, 0xf1, 0xa0, 0x91, 0xcc, 0x47, 0x32];
-    let pass = match digest {
-        WATER_SSR | WATER => RayPass::Water,
+    if !rr_enabled() {
+        return None;
+    }
+    match digest {
+        WATER_SSR | WATER => Some(RayPass::Water),
         _ => {
             sample_cycle(digest).filter(|cycle| cycle.table == 0x1930)?;
-            RayPass::Opaque
+            Some(RayPass::Opaque)
         }
-    };
-    Some((ray_number_setting()?, pass))
-}
-
-pub fn ray_number_setting() -> Option<RayNumbers> {
-    static MODE: std::sync::OnceLock<Option<RayNumbers>> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        if std::env::var_os("DARNER_DIAG_RR_MIRROR_RAYS").is_some_and(|v| v == "1") {
-            Some(RayNumbers::Mirror)
-        } else if own_rays() {
-            Some(RayNumbers::Hash)
-        } else {
-            None
-        }
-    })
+    }
 }
 
 /// `tiled_lighting:CS_GenerateMaterialMasks` (f0c91b4d2578f5bf).
@@ -355,90 +320,20 @@ const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed
 /// branch: a pixel whose term is above the interleaved gradient noise gets stencil bit 2, and
 /// `CS_RayPrePass_Opaque` gives it no ray (`PS_TiledUpscale` fills it from its neighbours). The
 /// term is `saturate(cb0[0x100] * roughness + cb0[0x104])` (or `0x108`/`0x10c`), or a view term
-/// if larger. On the bench floor the traced fraction is 1 at roughness 0.2 and 0 at 0.4.
+/// if larger.
 pub(crate) const REFLECTION_DITHER_TESTS: [usize; 8] = [0x334c, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4];
 
 pub(crate) fn reflection_dither(digest: [u8; 16]) -> bool {
-    digest == MATERIAL_MASKS && own_rays()
+    digest == MATERIAL_MASKS && rr_enabled()
 }
 
 pub fn reflection_dither_for(container: &[u8]) -> bool {
     container.starts_with(b"DXBC") && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).is_some_and(reflection_dither)
 }
 
-/// A part of the Ray Reconstruction reflection route: on with `DARNER_RR=1` unless its switch
-/// `name` is `off`.
-fn rr_route(name: &str, off: &str) -> bool {
-    std::env::var_os("DARNER_RR").is_some_and(|v| v == "1") && std::env::var_os(name).is_none_or(|v| v != off)
-}
-
-/// The opaque reflections traced at the DLSS input size (`DARNER_RR_FULL_GRID=0`: the title's
-/// half grid). The title patch `rr_full_grid` of a supported build.
-pub fn rr_full_grid() -> bool {
-    rr_route("DARNER_RR_FULL_GRID", "0")
-}
-
-/// The opaque reflections without the title's screen-space tracing (`DARNER_RR_OPAQUE_SSR=1`
-/// keeps it). The title patch `rr_opaque_no_ssr` of a supported build.
-pub fn rr_opaque_without_ssr() -> bool {
-    rr_route("DARNER_RR_OPAQUE_SSR", "1")
-}
-
-/// Every opaque and glass reflective pixel traces its own ray in every frame (`DARNER_RR_OWN_RAYS=0`: the
-/// title's ray budget and its reflection dither).
-pub fn own_rays() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rr_route("DARNER_RR_OWN_RAYS", "0"))
-}
-
-/// `DARNER_RR_ROUGH_RAYS=1`: the material-mask gate denies no reflective pixel, also where the
-/// title's term reaches 1. Else those pixels keep stencil bit 2.
-pub fn rough_rays() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| own_rays() && std::env::var_os("DARNER_RR_ROUGH_RAYS").is_some_and(|v| v == "1"))
-}
-
-/// The opaque resolve stores `(1 - t) · raw + t · P` at a pixel with its own ray: `t` is the term of
-/// `CS_GenerateMaterialMasks` at that pixel, `P` the current screen-probe term of `CS_FinalGather`.
-/// The title keeps `P` at a share `t` of the pixels (stencil bit 2) and traces the others, so the
-/// blend is the mean of the title's dither. It darkens the reflection of a rough surface toward
-/// the probe value (bench floor, roughness 0.35 to 0.40: 0.47 stored against 2.8 raw), so it is
-/// on only with `DARNER_RR_LIMIT_BLEND=1`.
-pub fn limit_blend() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| own_rays() && !rough_rays() && std::env::var_os("DARNER_RR_LIMIT_BLEND").is_some_and(|v| v == "1"))
-}
-
-/// `USER_REFLECTION_RESOLVE` dwords of [`limit_blend`]: 1 to 4 the masks' frame constants
-/// 0x100..0x10c as float bits, 5 the heap offset of the masks pass' scene table dword 432 (its
-/// stencil), 6 the heap offset of the current screen-probe term (slot-1 table dword 88 of
-/// `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`). 0 before the passes ran: `t` is 0.
-pub const LIMIT_BLEND_WORDS: [u32; 6] = [1, 2, 3, 4, 5, 6];
-
-/// `indirect_diffuse_lighting:CS_FinalGather_0_1_1_0` (2dc364df5d3278b8) and `_1_1_1_0`
-/// (940c2635dc1312f4). They sample the specular screen probe for slot-1 table dword 96 only where
-/// stencil bit 2 is set (green of slot-1 dword 64, `and 4`, then `v_cmpx_eq_u32 exec, 0` before the
-/// store of 0: 0x1ff4 and 0x2cd4) and store 0 at every traced pixel (SARC0010 floor: 0 at all 86,314
-/// traced pixels, 0.093 mean at the others).
-const FINAL_GATHER: [[u8; 16]; 2] = [
-    [0xff, 0x32, 0x59, 0x58, 0xa4, 0x13, 0x5c, 0x86, 0x45, 0xde, 0xdc, 0x53, 0x4e, 0x1c, 0x2f, 0x3c],
-    [0xf7, 0x5c, 0x3d, 0x45, 0x4a, 0x44, 0xe1, 0xf9, 0x4d, 0xeb, 0xb9, 0xa7, 0x0c, 0xa6, 0x25, 0x27],
-];
-
-/// With [`limit_blend`] the final gather samples the probe at every pixel.
-pub(crate) fn probe_everywhere(digest: [u8; 16]) -> bool {
-    FINAL_GATHER.contains(&digest) && limit_blend()
-}
-
-pub fn probe_everywhere_for(container: &[u8]) -> bool {
-    container.starts_with(b"DXBC") && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).is_some_and(probe_everywhere)
-}
-
-pub fn ray_numbers_for(container: &[u8]) -> Option<RayNumbers> {
-    if !container.starts_with(b"DXBC") {
-        return None;
-    }
-    container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers).map(|(mode, _)| mode)
+pub fn ray_numbers_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC")
+        && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers).is_some()
 }
 
 pub fn sample_cycle_for(container: &[u8]) -> bool {
@@ -446,30 +341,8 @@ pub fn sample_cycle_for(container: &[u8]) -> bool {
         && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(sample_cycle).is_some()
 }
 
-pub fn hw_samples_for(container: &[u8]) -> Option<HwSamples> {
-    if container.starts_with(b"DXBC") && container.get(4..20) == Some(&RAY_BUDGET_CULL) {
-        hw_sample_setting()
-    } else {
-        None
-    }
-}
-
-pub fn hw_sample_setting() -> Option<HwSamples> {
-    static SAMPLES: std::sync::OnceLock<Option<HwSamples>> = std::sync::OnceLock::new();
-    *SAMPLES.get_or_init(|| {
-        // Four quarters: every opaque and glass ray the prepass marks is traced, past the title's budget.
-        if own_rays() {
-            return Some(HwSamples { quarters: 4, tile: false, adaptive: false });
-        }
-        let (quarters, adaptive) = match std::env::var("DARNER_RR_HW_SAMPLE_RATE").as_deref() {
-            Ok("quarter") => (1, false),
-            Ok("half") => (2, false),
-            Ok("adaptive") => (1, true),
-            _ => return None,
-        };
-        let tile = std::env::var_os("DARNER_DIAG_HW_SAMPLE_PATTERN").is_some_and(|v| v == "tile");
-        Some(HwSamples { quarters, tile, adaptive })
-    })
+pub fn keep_all_rays_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC") && container.get(4..20) == Some(&RAY_BUDGET_CULL) && rr_enabled()
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first

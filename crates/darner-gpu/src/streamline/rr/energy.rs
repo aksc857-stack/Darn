@@ -278,9 +278,9 @@ fn pass() -> Option<&'static Pass> {
     }).as_ref()
 }
 
-/// On with Ray Reconstruction's own reflection rays unless `DARNER_RR_REFLECTION_ENERGY=0`.
+/// Active whenever Ray Reconstruction is enabled.
 pub(crate) fn on() -> bool {
-    darner_shader::emit::own_rays() && crate::toggled!("DARNER_RR_REFLECTION_ENERGY")
+    super::asked()
 }
 
 /// Ray words texture (`DXGI_FORMAT_R32_UINT`) written by `CS_RayPrePass_Opaque` (`fd8393c7f4e0e3da`).

@@ -10,10 +10,6 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
-#[cfg(all(windows, feature = "diagnostics"))]
-#[path = "reflection_quality.rs"]
-mod reflection_quality;
-
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -697,7 +693,18 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_s_asked().or(s_4k.then_some(heap_budget::S_4K_SCENE_POOL)).filter(|_| !series_x) {
+    let rr_full_grid = available.ray_reconstruction
+        && build.is_some_and(|b| !b.rr_patches.is_empty());
+    let pool_s = heap_budget::scene_pool_s_asked().or_else(|| {
+        [
+            s_4k.then_some(heap_budget::S_4K_SCENE_POOL),
+            rr_full_grid.then_some(heap_budget::RR_FULL_GRID_SCENE_POOL_S),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    });
+    let images = match pool_s.filter(|_| !series_x) {
         Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
             Ok(()) => {
                 println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
@@ -710,7 +717,16 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
+    let pool_x = heap_budget::scene_pool_asked().or_else(|| {
+        [
+            wide.map(|(_, pool)| (pool + if rr_full_grid { heap_budget::RR_FULL_GRID_WIDE_EXTRA_MB } else { 0 }) * 16),
+            rr_full_grid.then_some(heap_budget::RR_FULL_GRID_SCENE_POOL),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    });
+    let images = match pool_x.filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
@@ -1432,10 +1448,7 @@ pub fn run(
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
-    {
-        reflection_quality::install(&image, hash.as_str())?;
-        diagnostics(&image, &cfg);
-    }
+    diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build
@@ -3369,31 +3382,14 @@ fn apply_title_patches(
             names.push(p.name.to_owned());
         }
     }
-    let denoisers = std::env::var("DARNER_TITLE_DENOISERS").unwrap_or_default();
-    let (why, lists) = denoiser_lists(build, &denoisers, ray_reconstruction);
-    if !why.is_empty() && lists.is_none_or(|l| l.iter().all(|l| l.is_empty())) {
-        println!("title patch    {why}: the denoisers are not known for this build, they stay");
-    }
-    for p in lists.into_iter().flatten().flatten() {
-        patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
-        names.push(format!("{why}, {}", p.name));
-    }
-    for (name, value, on, sites) in [
-        ("DARNER_RR_FULL_GRID", "1", darner_shader::emit::rr_full_grid(), build.map(|build| build.rr_full_grid)),
-        ("DARNER_RR_OPAQUE_SSR", "0", darner_shader::emit::rr_opaque_without_ssr(), build.map(|build| build.rr_opaque_no_ssr)),
-    ] {
-        if !on {
-            continue;
-        }
-        if !ray_reconstruction {
-            println!("title patch    {name}={value} requires Ray Reconstruction");
-        } else if let Some(sites) = sites.filter(|sites| !sites.is_empty()) {
+    if ray_reconstruction {
+        if let Some(sites) = build.map(|b| b.rr_patches).filter(|sites| !sites.is_empty()) {
             for p in sites {
                 patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
-                names.push(format!("{name}={value}, {}", p.name));
+                names.push(format!("DARNER_RR=1, {}", p.name));
             }
         } else {
-            println!("title patch    {name}={value} requires a supported title build");
+            println!("title patch    DARNER_RR=1: Ray Reconstruction patches are not known for this build");
         }
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
@@ -3417,21 +3413,9 @@ fn apply_title_patches(
         return Ok(());
     }
     prepared.patch(&patches)?;
-    let full_grid = ray_reconstruction
-        && darner_shader::emit::rr_full_grid()
-        && build.is_some_and(|b| !b.rr_full_grid.is_empty());
-    let current_reflection_resolve = full_grid && denoisers.trim().is_empty()
-        && std::env::var_os("DARNER_DIAG_RR_TITLE_RESOLVE").is_none_or(|value| value != "1")
-        && build.is_some_and(|b| !b.reflection_history_bypass.is_empty());
-    let direct_owners = full_grid && std::env::var_os("DARNER_HW_RT").is_some_and(|value| value == "1")
-        && darner_shader::emit::rr_opaque_without_ssr()
-        && build.is_some_and(|b| !b.rr_opaque_no_ssr.is_empty());
-    darner_hle::streamline::set_reflection_routes(current_reflection_resolve, direct_owners);
-    #[cfg(feature = "diagnostics")]
-    if current_reflection_resolve && darner_shader::emit::reflection_stripes_enabled() {
-        use darner_shader::emit::{REFLECTION_STRIPE_PERIOD, REFLECTION_STRIPE_WIDTH};
-        println!("reflection    DARNER_DIAG_RR_REFLECTION_STRIPES=1, even recording presents clear packed red at render x modulo {REFLECTION_STRIPE_PERIOD} in [0,{REFLECTION_STRIPE_WIDTH})");
-    }
+    let rr_patched = ray_reconstruction && build.is_some_and(|b| !b.rr_patches.is_empty());
+    let direct_owners = rr_patched && std::env::var_os("DARNER_HW_RT").is_some_and(|value| value == "1");
+    darner_hle::streamline::set_reflection_routes(rr_patched, direct_owners);
     for ((rva, old, new), name) in patches.iter().zip(names) {
         println!(
             "title patch    +{rva:#x} {name}: {} -> {}",
@@ -3440,54 +3424,6 @@ fn apply_title_patches(
         );
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn denoiser_lists(
-    build: Option<&darner_game::KnownBuild>,
-    setting: &str,
-    ray_reconstruction: bool,
-) -> (&'static str, Option<[&'static [darner_game::CodePatch]; 3]>) {
-    match setting.trim() {
-        "0" => ("DARNER_TITLE_DENOISERS=0", build.map(|b| [b.denoiser_filters, b.reflection_history_bypass, b.probe_history_bypass])),
-        "" if ray_reconstruction => ("DARNER_RR=1", build.map(|b| [b.denoiser_filters, b.reflection_history_bypass, &[][..]])),
-        _ => ("", None),
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn ray_reconstruction_bypasses_reflection_history_and_keeps_probe_history() {
-    let build = &darner_game::KNOWN_BUILDS[0];
-    let (why, lists) = denoiser_lists(Some(build), "", true);
-    let [filters, reflection, probe] = lists.unwrap();
-    assert_eq!(why, "DARNER_RR=1");
-    assert!(std::ptr::eq(filters, build.denoiser_filters));
-    assert_eq!(reflection.iter().map(|patch| patch.rva).collect::<Vec<_>>(), [0x22af09]);
-    assert!(probe.is_empty());
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn title_denoiser_override_selects_the_same_routes_with_sr_and_rr() {
-    let build = &darner_game::KNOWN_BUILDS[0];
-    for rr in [false, true] {
-        assert!(denoiser_lists(Some(build), "1", rr).1.is_none());
-        let (_, lists) = denoiser_lists(Some(build), "0", rr);
-        let [filters, reflection, probe] = lists.unwrap();
-        assert!(std::ptr::eq(filters, build.denoiser_filters));
-        assert!(std::ptr::eq(reflection, build.reflection_history_bypass));
-        assert!(std::ptr::eq(probe, build.probe_history_bypass));
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn stock_sr_and_an_unknown_build_keep_title_denoisers() {
-    let build = &darner_game::KNOWN_BUILDS[0];
-    assert!(denoiser_lists(Some(build), "", false).1.is_none());
-    assert!(denoiser_lists(None, "", true).1.is_none());
-    assert!(denoiser_lists(None, "0", true).1.is_none());
 }
 
 /// Bytes from hex digits.

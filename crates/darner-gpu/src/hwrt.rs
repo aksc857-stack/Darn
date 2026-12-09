@@ -42,17 +42,6 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
-#[cfg(feature = "diagnostics")]
-mod tlas_capture;
-#[cfg(feature = "diagnostics")]
-mod tlas_history;
-#[cfg(feature = "diagnostics")]
-pub(crate) mod tlas_order;
-#[cfg(feature = "diagnostics")]
-pub(crate) use tlas_capture::capture_tlas_binding;
-#[cfg(feature = "diagnostics")]
-pub(crate) use tlas_history::capture_blas_versions;
-
 // (the port source's top levels: built in place, copies cloned; `DARNER_PORTED_CORE_RT=1`)
 #[path = "ported_core_rt.rs"]
 mod ported_core_rt;
@@ -2295,8 +2284,6 @@ struct HostAs {
     kind: AsKind,
     buffer: ID3D12Resource,
     gpu_va: u64,
-    #[cfg(feature = "diagnostics")]
-    history: Option<ID3D12Resource>,
     size: u64,
     allow_update: bool,
     base_flags: i32,
@@ -3802,8 +3789,6 @@ impl HwRtManager {
             kind: AsKind::Tlas,
             buffer,
             gpu_va,
-            #[cfg(feature = "diagnostics")]
-            history: None,
             size,
             allow_update: false,
             base_flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
@@ -4112,8 +4097,6 @@ impl HwRtManager {
             kind,
             buffer,
             gpu_va,
-            #[cfg(feature = "diagnostics")]
-            history: (kind == AsKind::Tlas).then(|| tlas_history::allocate(&self.device)).flatten(),
             size: alloc_size,
             allow_update,
             base_flags,
@@ -4429,12 +4412,6 @@ impl HwRtManager {
             self.compacted_sizes(list, list4, wave);
         }
 
-        #[cfg(feature = "diagnostics")]
-        {
-            tlas_capture::blas_wave(list, wave);
-            tlas_history::record_blas_wave(list, wave);
-        }
-
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
         let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
             wave.iter().map(|r| r.dest_as.built.clone()).collect();
@@ -4579,8 +4556,6 @@ impl HwRtManager {
                 // (A compacted copy is not compacted again.)
                 compact: Mutex::new(None),
                 aliases: Mutex::new(Vec::new()),
-                #[cfg(feature = "diagnostics")]
-                history: None,
             });
             let swapped = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -5759,15 +5734,6 @@ impl HwRtManager {
                 }
             });
 
-            #[cfg(feature = "diagnostics")]
-            {
-                tlas_order::note(list, tlas_order::Update::Build { guest: b.dest_va, gpu: dest_as.gpu_va });
-                tlas_capture::record(list, &dest_as, b.instance_descs_va, inputs.NumDescs, dst_inst_used.as_ref());
-                if let Some(history) = &dest_as.history {
-                    tlas_history::record(list, &list4, history, inputs.NumDescs, dst_inst_used.as_ref());
-                }
-            }
-
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -5989,8 +5955,6 @@ impl HwRtManager {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        tlas_order::note(list, tlas_order::Update::Copy { dest, src });
         list.at_submit(move || {
             let Some(mgr) = manager() else { return };
             let mut structures = mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner());
@@ -6489,29 +6453,9 @@ pub(crate) fn ordered_tlas() -> bool {
     !larp::wanted() && !crate::bvh::hooked()
 }
 
-#[derive(Default)]
-pub(crate) struct TlasBinding {
-    #[cfg(feature = "diagnostics")]
-    pub(crate) sidecar: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
-    #[cfg(feature = "diagnostics")]
-    pub(crate) selection: Option<Arc<Mutex<Option<(u64, usize)>>>>,
-}
-
 /// Writes a private SRV for the TLAS at this position in the submitted list.
-pub(crate) fn bind_tlas(
-    list: &HostList, guest: u64, slot: D3D12_CPU_DESCRIPTOR_HANDLE,
-    #[cfg(feature = "diagnostics")] sidecar: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)>,
-    #[cfg(feature = "diagnostics")] observe: bool,
-) -> Option<TlasBinding> {
+pub(crate) fn bind_tlas(list: &HostList, guest: u64, slot: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<()> {
     let mgr = manager()?;
-    #[cfg(feature = "diagnostics")]
-    let selection = observe.then(|| Arc::new(Mutex::new(None)));
-    let binding = TlasBinding {
-        #[cfg(feature = "diagnostics")]
-        sidecar: sidecar.map(|(_, gpu)| gpu),
-        #[cfg(feature = "diagnostics")]
-        selection: selection.clone(),
-    };
     list.note_ordered_tlas();
     let retained = std::cell::Cell::new(None::<Arc<HostAs>>);
     list.at_submit(move || {
@@ -6524,31 +6468,9 @@ pub(crate) fn bind_tlas(
         unsafe {
             mgr.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&crate::descriptor::host::tlas_srv(owner.gpu_va)), slot);
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            if let Some(selection) = &selection {
-                *selection.lock().unwrap_or_else(|e| e.into_inner()) = Some((owner.gpu_va, Arc::as_ptr(&owner) as usize));
-            }
-            if let Some((at, _)) = sidecar {
-                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            NumElements: (tlas_history::BYTES / 4) as u32,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                            ..Default::default()
-                        },
-                    },
-                };
-                // SAFETY: the sidecar slot is private to the list and the retained TLAS owns its buffer.
-                unsafe { mgr.device.CreateShaderResourceView(owner.history.as_ref(), Some(&desc), at) };
-            }
-        }
         retained.set(Some(owner));
     });
-    Some(binding)
+    Some(())
 }
 
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
@@ -6674,8 +6596,6 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
         }
     }
     let gone = |va: u64| in_spans(&spans, va);
-    #[cfg(feature = "diagnostics")]
-    tlas_order::forget(gone);
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
     map.retain(|&va, _| !gone(va));
