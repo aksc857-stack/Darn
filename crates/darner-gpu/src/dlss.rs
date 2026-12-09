@@ -361,7 +361,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: the CNN preset asked by default on pre-Ada NVIDIA GPUs.
+const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default elsewhere.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -903,31 +905,85 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`DARNER_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
-    let value = std::env::var("DARNER_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "DARNER_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+/// The default preset: E on Turing and Ampere NVIDIA GPUs, else M.
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+}
+
+/// Whether `(vendor_id, device_id, description)` identifies a Turing or Ampere
+/// NVIDIA GPU, which lacks the Ada/Blackwell FP8 Tensor Cores. The PCI device id
+/// decides; the description only when the id is 0 (some Wine paths).
+pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
+    if vendor_id != 0x10de {
+        return false;
+    }
+    if device_id != 0 {
+        return matches!(
+            device_id,
+            0x1e00..=0x1fff // Turing TU102/TU104/TU106/TU117
+                | 0x2080..=0x20ff // Ampere GA100
+                | 0x2180..=0x21ff // Turing TU116
+                | 0x2200..=0x22ff // Ampere GA102
+                | 0x2400..=0x25ff // Ampere GA103/GA104/GA106/GA107
         );
-        PRESET_M
-    })
+    }
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL")
+        || upper.contains("RTX 40")
+        || upper.contains("RTX 50")
+        || upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("GTX 16")
+        || upper.contains("RTX 20")
+        || upper.contains("RTX 30")
+        || upper.contains("TITAN RTX")
+        || upper.contains("QUADRO RTX")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "A100" | "A10" | "A30" | "A40"))
+        || upper
+            .match_indices("RTX A")
+            .any(|(i, m)| upper.as_bytes().get(i + m.len()).is_some_and(u8::is_ascii_digit))
+}
+
+/// The preset asked (`DARNER_DLSS_PRESET`: a letter or the number), else `default`,
+/// and whether that default was used (for the startup line).
+/// Read once, at NGX's start: a value it does not know is said once.
+fn preset(default: u32) -> (u32, bool) {
+    let value = std::env::var("DARNER_DLSS_PRESET").ok();
+    resolve_preset(value.as_deref(), default)
+}
+
+fn resolve_preset(value: Option<&str>, default: u32) -> (u32, bool) {
+    match parse_preset(value) {
+        Ok(Some(n)) => (n, false),
+        Ok(None) => (default, true),
+        Err(v) => {
+            tracing::warn!(
+                "DARNER_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+                preset_name(default)
+            );
+            (default, true)
+        }
+    }
 }
 
 /// `DARNER_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// Unset or blank is `Ok(None)`, for the caller's own default; anything else is
+/// the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(None);
     }
     match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
+        Ok(n @ 0..=15) => Ok(Some(n)),
         Ok(_) => Err(v),
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            [c @ b'A'..=b'O'] => Ok(Some(u32::from(c - b'A') + 1)),
             _ => Err(v),
         },
     }
@@ -1040,7 +1096,9 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: DARNER_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let (preset, used_default) = preset(default_preset(pre_ada_nvidia));
+    let auto_pre_ada = used_default && pre_ada_nvidia;
     let negate_jitter = parse_negate_jitter(std::env::var("DARNER_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1054,9 +1112,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if auto_pre_ada { " (default for pre-Ada NVIDIA; DARNER_DLSS_PRESET=M restores M)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (DARNER_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1814,7 +1873,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{
+        History, PRESET_E, PRESET_M, default_preset, is_pre_ada_nvidia_adapter, parse_negate_jitter,
+        parse_preset, resolve_preset,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1875,16 +1937,26 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        assert_eq!(default_preset(true), PRESET_E);
+        assert_eq!(default_preset(false), PRESET_M);
+        // Unset or blank: None, so the caller picks the per-adapter default.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(None), "{value:?}");
+            assert_eq!(resolve_preset(value, default_preset(true)), (PRESET_E, true));
+            assert_eq!(resolve_preset(value, default_preset(false)), (PRESET_M, true));
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(parse_preset(Some("L")), Ok(Some(12)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(Some(11)));
+        assert_eq!(parse_preset(Some("13")), Ok(Some(13)));
+        assert_eq!(parse_preset(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_preset(Some("15")), Ok(Some(15)));
+        // An explicit valid value wins, also on pre-Ada NVIDIA.
+        assert_eq!(resolve_preset(Some("M"), default_preset(true)), (PRESET_M, false));
+        assert_eq!(resolve_preset(Some(" k "), default_preset(true)), (11, false));
+        assert_eq!(resolve_preset(Some("E"), default_preset(false)), (PRESET_E, false));
+        assert_eq!(resolve_preset(Some("Z"), default_preset(true)), (PRESET_E, true));
+        assert_eq!(resolve_preset(Some("16"), default_preset(false)), (PRESET_M, true));
+        // Refused, with the trimmed value for the warning: the caller's default is asked.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1892,6 +1964,38 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn pre_ada_nvidia_is_turing_and_ampere_only() {
+        for (id, name) in [
+            (0x1e04, "NVIDIA GeForce RTX 2080 Ti"),
+            (0x1e84, "NVIDIA GeForce RTX 2070 SUPER"),
+            (0x20b0, "NVIDIA A100-SXM4-40GB"),
+            (0x2182, "NVIDIA GeForce GTX 1660 Ti"),
+            (0x2208, "NVIDIA GeForce RTX 3080 Ti"),
+            (0x2230, "NVIDIA RTX A6000"),
+            (0x2484, "NVIDIA GeForce RTX 3070"),
+            (0x2503, "NVIDIA GeForce RTX 3060"),
+        ] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, id, name), "{id:#x} {name}");
+        }
+        for (id, name) in [
+            (0x2684, "NVIDIA GeForce RTX 4090"),
+            (0x2882, "NVIDIA GeForce RTX 4060"),
+            (0x2b85, "NVIDIA GeForce RTX 5090"),
+        ] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, id, name), "{id:#x} {name}");
+        }
+        assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
+        assert!(!is_pre_ada_nvidia_adapter(0x8086, 0xe20b, "Intel(R) Arc(TM) B580 Graphics"));
+        // Device id 0: the description decides.
+        for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA A100", "NVIDIA GeForce RTX 3080 Ti Laptop GPU", "NVIDIA RTX A5000"] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, 0, name), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 4080", "NVIDIA GeForce RTX 5090", "NVIDIA RTX 4000 Ada Generation"] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, name), "{name}");
+        }
     }
 }
 

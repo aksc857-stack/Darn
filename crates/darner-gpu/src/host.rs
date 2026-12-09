@@ -18037,6 +18037,28 @@ impl Host {
         })
     }
 
+    /// Whether the active adapter is a Turing or Ampere NVIDIA GPU (no native FP8 Tensor
+    /// Cores); picks DLSS's default preset ([`crate::dlss`]). Port of larpcity/larp#2546.
+    pub(crate) fn is_pre_ada_nvidia(&self) -> bool {
+        static PRE_ADA: OnceLock<bool> = OnceLock::new();
+        *PRE_ADA.get_or_init(|| {
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                return false;
+            };
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            crate::dlss::is_pre_ada_nvidia_adapter(desc.VendorId, desc.DeviceId, &name)
+        })
+    }
+
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.
     fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
         let build = ((umd >> 16) & 0xffff) as u32;
