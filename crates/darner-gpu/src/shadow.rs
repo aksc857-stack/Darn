@@ -1015,7 +1015,17 @@ pub(crate) fn card_room_kept() -> u64 {
     // pool's heaps there, which no copy count has: without them the room kept would stay at its
     // most for good, and the textures would never have it.)
     let paged = if crate::pagebuf::two() { crate::pagebuf::card_heaps() } else { 0 };
-    card_room_kept_of(card_limits().1, card_held().saturating_add(paged), CARD_REFUSED[1].load(Ordering::Relaxed))
+    // (A ReBAR pool (`crate::rebar_pool`) likewise: the title buffers in it are on the card there,
+    // in use already, and get no copy. With REBAR MEMORY on the copies stayed at 110 (202 MB)
+    // against 6,000 (975 MB) off, so some 800 MB stayed kept for copies that never came: the
+    // texture queue crossed its line with the card 1.1 GB under it, and slots held for room
+    // showed signs and walls at their lowest levels (kit runs of 2026-12-09).)
+    let pooled = crate::rebar_pool::live_bytes();
+    card_room_kept_of(
+        card_limits().1,
+        card_held().saturating_add(paged).saturating_add(pooled),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+    )
 }
 
 /// `DARNER_PAGE_BUFFERS=2`'s default for the most bytes of the pool's heaps on the card

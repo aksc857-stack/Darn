@@ -136,6 +136,11 @@ pub(crate) fn any() -> bool {
     ranges().is_some_and(|r| r.n > 0)
 }
 
+/// The bytes of the live pools, all on the card (0 when the switch is off).
+pub(crate) fn live_bytes() -> u64 {
+    ranges().map_or(0, |r| r.range[..r.n].iter().map(|&(s, e)| e - s).sum())
+}
+
 /// The part of `[at, end)` inside the first pool it meets, if any.
 pub(crate) fn clip(at: usize, end: usize) -> Option<(usize, usize)> {
     let r = ranges()?;
