@@ -95,29 +95,75 @@ pub struct MenuView {
     pub text: f32,
 }
 
-/// The box in units: its size, the list (its left and right, the first row's top, a row's
-/// height and how many rows show), and the description beside it.
+/// The box in units at its smallest (the size it always had): its size, the list (its left and
+/// right, the first row's top, a row's height and how many rows show), and the description
+/// beside it. A bigger output grows the box (see [`layout`]).
 const BOX_W: f32 = 1180.0;
 const BOX_H: f32 = 700.0;
 const LIST_LEFT: f32 = 24.0;
 const LIST_RIGHT: f32 = 760.0;
 const LIST_TOP: f32 = 136.0;
 const ROW_H: f32 = 44.0;
-const ROWS: usize = 11;
-/// The rows shown when buttons stand under the list (Darner's nine), the buttons' top and
-/// height.
-const ROWS_OVER_BUTTONS: usize = 9;
+/// The buttons' top and height, the footer line and the description's left, at the smallest box.
 const BUTTONS_TOP: f32 = 548.0;
 const BUTTON_H: f32 = 36.0;
 const ABOUT_LEFT: f32 = 800.0;
 const FOOT_LINE: f32 = 652.0;
+/// How much of the output (in units) the box may take, and its largest size in units (an
+/// ultrawide output gets no wider box than this).
+const BOX_SHARE: f32 = 0.88;
+const BOX_MAX_W: f32 = 1700.0;
+const BOX_MAX_H: f32 = 1000.0;
+/// The share of the extra width the list takes (the description gets the rest).
+const LIST_SHARE: f32 = 0.35;
 const REPO: &str = "git.gtahub.st/trustno1/darner";
 
-/// The scale and size of the box for a picture `height` lines high: pixels a unit (1 at 1080
-/// lines), and the box's width and height.
-fn layout(height: u32) -> (f32, u32, u32) {
+/// The box laid out for an output: the scale (pixels a unit, 1 at 1080 lines), the box's size
+/// in units and pixels, the places that move with its size, and the rows the list shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lay {
+    k: f32,
+    w: f32,
+    h: f32,
+    px_w: u32,
+    px_h: u32,
+    list_right: f32,
+    about_left: f32,
+    buttons_top: f32,
+    foot_line: f32,
+    /// Rows shown with no buttons, and with buttons under the list.
+    rows: usize,
+    rows_buttons: usize,
+}
+
+/// The box for an output `out` pixels big, the picture `height` lines high for its scale: never
+/// smaller than the old 1180 x 700 units, up to [`BOX_SHARE`] of the output otherwise. The extra
+/// width goes mostly to the description, the extra height to the list; the buttons and the
+/// footer stay at the box's bottom.
+fn layout(height: u32, out: (u32, u32)) -> Lay {
     let k = layout_scale(ui_scale(height.max(1))) as f32 / 117.0;
-    (k, (BOX_W * k).round() as u32, (BOX_H * k).round() as u32)
+    let (ow, oh) = (out.0 as f32 / k, out.1 as f32 / k);
+    let w = (ow * BOX_SHARE).clamp(BOX_W, BOX_MAX_W.max(BOX_W)).floor();
+    let h = (oh * BOX_SHARE).clamp(BOX_H, BOX_MAX_H.max(BOX_H)).floor();
+    let (more_w, more_h) = (w - BOX_W, h - BOX_H);
+    let list_right = LIST_RIGHT + (more_w * LIST_SHARE).floor();
+    let buttons_top = BUTTONS_TOP + more_h;
+    let foot_line = FOOT_LINE + more_h;
+    // The old box kept 16 units between the last row and the buttons, 32 above the footer.
+    let fit = |bottom: f32| ((bottom - LIST_TOP) / ROW_H).floor().max(1.0) as usize;
+    Lay {
+        k,
+        w,
+        h,
+        px_w: (w * k).round() as u32,
+        px_h: (h * k).round() as u32,
+        list_right,
+        about_left: list_right + (ABOUT_LEFT - LIST_RIGHT),
+        buttons_top,
+        foot_line,
+        rows: fit(foot_line - 32.0),
+        rows_buttons: fit(buttons_top - 16.0),
+    }
 }
 
 /// The first row shown of `total` so that `at` shows, with a row of context under it when
@@ -151,9 +197,12 @@ pub fn list_top(top: Option<(usize, bool)>, at: Option<usize>, total: usize, sho
     }
 }
 
-/// How many list rows a box shows: fewer when buttons sit under the list.
+/// How many list rows the box last painted shows (before any painting: the smallest box's
+/// rows, 11, or 9 when buttons sit under the list).
 pub fn rows_shown(has_buttons: bool) -> usize {
-    if has_buttons { ROWS_OVER_BUTTONS } else { ROWS }
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.fits);
+    let (rows, rows_buttons) = last.unwrap_or((11, 9));
+    if has_buttons { rows_buttons } else { rows }
 }
 
 /// The list as last painted: its tab, first row, rows in all and rows shown.
@@ -183,6 +232,8 @@ struct Hits {
     answers: Vec<(bool, [u32; 4])>,
     /// The list: its tab, first row, rows in all and rows shown ([`painted_list`]).
     list: (usize, usize, usize, usize),
+    /// The rows the box shows without and with buttons under the list ([`rows_shown`]).
+    fits: (usize, usize),
 }
 
 static LAST: Mutex<Option<Hits>> = Mutex::new(None);
@@ -320,10 +371,11 @@ fn cut(c: &mut Canvas, text: &str, face: Face, room: i32) -> String {
 }
 
 /// The box's picture for a picture `height` lines high: its size and the canvas.
-fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
-    let (k, width, box_h) = layout(height);
+fn render(v: &MenuView, height: u32, out: (u32, u32)) -> Option<(Canvas, Hits)> {
+    let lay = layout(height, out);
+    let (k, width, box_h) = (lay.k, lay.px_w, lay.px_h);
     let mut c = Canvas::new(width, box_h)?;
-    let mut hits = Hits::default();
+    let mut hits = Hits { fits: (lay.rows, lay.rows_buttons), ..Hits::default() };
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         [
             (x0 * k).round().max(0.0) as u32,
@@ -340,7 +392,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
             bold,
         )
     };
-    let (w, h) = (BOX_W, BOX_H);
+    let (w, h) = (lay.w, lay.h);
     let hair = p(1.0).max(1.0);
     let pct = ui_scale(height.max(1));
 
@@ -473,9 +525,9 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         .filter(|&i| matches!(v.rows[i], MenuRow::Action(_)))
         .collect();
     let shown = if buttons.is_empty() {
-        ROWS
+        lay.rows
     } else {
-        ROWS_OVER_BUTTONS
+        lay.rows_buttons
     };
     let total = listed.len();
     let picked_at = listed.iter().position(|&i| i == v.picked);
@@ -507,7 +559,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
                     (
                         p(LIST_LEFT),
                         p(top + ROW_H) - hair,
-                        p(LIST_RIGHT),
+                        p(lay.list_right),
                         p(top + ROW_H),
                     ),
                     theme::PINK,
@@ -533,7 +585,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
                 (
                     p(LIST_LEFT),
                     p(top + 1.0),
-                    p(LIST_RIGHT),
+                    p(lay.list_right),
                     p(top + ROW_H - 1.0),
                 ),
                 theme::PINK,
@@ -558,7 +610,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
                 (
                     p(LIST_LEFT),
                     p(top + ROW_H) - hair,
-                    p(LIST_RIGHT),
+                    p(lay.list_right),
                     p(top + ROW_H),
                 ),
                 theme::BORDER,
@@ -577,7 +629,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         let face = font(19.0, picked);
         let colour = if dim { theme::MUTED } else { tone_colour(tone) };
         let label_x = px(LIST_LEFT + 16.0);
-        let right = LIST_RIGHT - 16.0;
+        let right = lay.list_right - 16.0;
         let mut back = None;
         let value_left = match toggle {
             Some(on) => {
@@ -657,16 +709,16 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         let name = cut(&mut c, &name, face, room);
         c.text_mid(label_x, mid, &name, face, ink, false);
         hits.rows
-            .push((i, rect(LIST_LEFT, top, LIST_RIGHT, top + ROW_H), back));
+            .push((i, rect(LIST_LEFT, top, lay.list_right, top + ROW_H), back));
     }
     // A scroll bar when not every row fits.
     if total > shown {
         let (top, height) = (LIST_TOP, shown as f32 * ROW_H);
         c.round_rect(
             (
-                p(LIST_RIGHT + 6.0),
+                p(lay.list_right + 6.0),
                 p(top),
-                p(LIST_RIGHT + 9.0),
+                p(lay.list_right + 9.0),
                 p(top + height),
             ),
             p(1.5),
@@ -679,9 +731,9 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         let at = top + height * top_row as f32 / total as f32;
         c.round_rect(
             (
-                p(LIST_RIGHT + 5.0),
+                p(lay.list_right + 5.0),
                 p(at),
-                p(LIST_RIGHT + 10.0),
+                p(lay.list_right + 10.0),
                 p(at + part),
             ),
             p(2.5),
@@ -694,7 +746,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
 
     // The actions, as buttons under the list (a second line if they do not fit in one).
     let face = font(15.0, true);
-    let (mut x, mut y) = (LIST_LEFT + 8.0, BUTTONS_TOP);
+    let (mut x, mut y) = (LIST_LEFT + 8.0, lay.buttons_top);
     for &i in &buttons {
         let MenuRow::Action(text) = &v.rows[i] else {
             continue;
@@ -732,12 +784,12 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
 
     // Beside the list: what the row picked is and does.
     let right = px(w - 36.0);
-    let left = px(ABOUT_LEFT);
+    let left = px(lay.about_left);
     // The description stops above the buttons.
     let floor = if buttons.is_empty() {
-        px(FOOT_LINE - 10.0)
+        px(lay.foot_line - 10.0)
     } else {
-        px(BUTTONS_TOP - 8.0)
+        px(lay.buttons_top - 8.0)
     };
     let head = font(23.0, true);
     let mut top = px(140.0);
@@ -846,29 +898,29 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
     c.shade(
         (
             p(LIST_LEFT),
-            p(FOOT_LINE),
+            p(lay.foot_line),
             p(w - LIST_LEFT),
-            p(FOOT_LINE) + hair,
+            p(lay.foot_line) + hair,
         ),
         theme::BORDER,
         theme::BORDER,
         1.0,
         1.0,
     );
-    let link_w = c.text_mid(px(w - 36.0), px(674.0), REPO, foot, theme::MUTED, true);
+    let link_w = c.text_mid(px(w - 36.0), px(lay.foot_line + 22.0), REPO, foot, theme::MUTED, true);
     let build = format!("darner {}", v.build);
     let link_w = link_w
         + px(18.0)
         + c.text_mid(
             px(w - 36.0) - link_w - px(18.0),
-            px(674.0),
+            px(lay.foot_line + 22.0),
             &build,
             foot,
             theme::LABEL,
             true,
         );
     let note = cut(&mut c, &v.note, foot, px(w - 72.0) - link_w - px(24.0));
-    c.text_mid(px(36.0), px(674.0), &note, foot, theme::AMBER, false);
+    c.text_mid(px(36.0), px(lay.foot_line + 22.0), &note, foot, theme::AMBER, false);
 
     // The reset question over the middle of the box.
     if let Some(q) = &v.question {
@@ -962,7 +1014,7 @@ fn paint_scaled(
     (width, height): (u32, u32),
     scale: u32,
 ) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    let (c, mut hits) = render(v, scale)?;
+    let (c, mut hits) = render(v, scale, (width, height))?;
     if c.width > width.max(1) || c.height > height.max(1) {
         // A picture smaller than the box (a small window): the box at the scale it fits.
         let fits = (scale as f32 * width as f32 / c.width as f32)
@@ -1059,7 +1111,7 @@ mod tests {
     #[test]
     fn the_box_is_painted_at_the_pictures_scale() {
         let (w, h, px) = paint(&view(), 1920, 1080).expect("painted");
-        assert_eq!((w, h), (1180, 700));
+        assert!(w >= 1180 && h >= 700 && w <= 1920 && h <= 1080, "grown with the output, inside it");
         assert_eq!(px.len(), (w * h) as usize);
         assert!(px.iter().all(|p| p[3] == 255), "solid by default");
         let (w2, h2, _) = paint(&view(), 2560, 1440).expect("painted");
@@ -1083,12 +1135,12 @@ mod tests {
 
     #[test]
     fn the_row_picked_stays_in_the_list() {
-        assert_eq!(first_shown(0, 30, ROWS), 0);
-        assert_eq!(first_shown(9, 30, ROWS), 0);
-        assert_eq!(first_shown(10, 30, ROWS), 1);
-        assert_eq!(first_shown(29, 30, ROWS), 19);
-        assert_eq!(first_shown(5, 8, ROWS), 0);
-        assert_eq!(first_shown(8, 30, ROWS_OVER_BUTTONS), 1);
+        assert_eq!(first_shown(0, 30, 11), 0);
+        assert_eq!(first_shown(9, 30, 11), 0);
+        assert_eq!(first_shown(10, 30, 11), 1);
+        assert_eq!(first_shown(29, 30, 11), 19);
+        assert_eq!(first_shown(5, 8, 11), 0);
+        assert_eq!(first_shown(8, 30, 9), 1);
         // Left where it was while the picked row is on it; the wheel's page keeps it off.
         assert_eq!(list_top(Some((0, false)), Some(9), 30, 10), 0, "hover on the last row shown");
         assert_eq!(list_top(Some((5, false)), Some(15), 30, 10), 7, "a key past the bottom");
@@ -1096,6 +1148,38 @@ mod tests {
         assert_eq!(list_top(Some((12, true)), Some(0), 30, 10), 12, "the wheel's page");
         assert_eq!(list_top(Some((40, true)), Some(0), 30, 10), 20, "never past the end");
         assert_eq!(list_top(Some((12, false)), None, 30, 10), 12, "a button picked: the list stays");
+    }
+
+    #[test]
+    fn the_box_grows_with_the_output_and_never_under_the_old_size() {
+        for (w, h, min_rows) in [(1920, 1080, 14), (2560, 1440, 14), (3440, 1440, 14), (1280, 720, 9), (1280, 800, 9)] {
+            let l = layout(h, (w, h));
+            assert!(l.px_w <= w && l.px_h <= h || (l.w, l.h) == (BOX_W, BOX_H), "{w}x{h}: box inside");
+            assert!(l.w >= BOX_W && l.h >= BOX_H && l.w <= BOX_MAX_W && l.h <= BOX_MAX_H, "{w}x{h}");
+            assert!(l.rows_buttons >= min_rows && l.rows > l.rows_buttons, "{w}x{h}: {l:?}");
+            // The last row ends above the buttons, the buttons above the footer, the footer
+            // inside the box; the list ends before the description starts.
+            assert!(LIST_TOP + l.rows_buttons as f32 * ROW_H <= l.buttons_top);
+            assert!(LIST_TOP + l.rows as f32 * ROW_H <= l.foot_line);
+            assert!(l.buttons_top + 2.0 * BUTTON_H + 10.0 <= l.foot_line);
+            assert!(l.foot_line + 40.0 <= l.h);
+            assert!(l.list_right + 10.0 < l.about_left && l.about_left + 300.0 < l.w - 36.0);
+            assert!(l.list_right - LIST_LEFT <= 1000.0, "list stays narrow");
+        }
+        let small = layout(1080, (1280, 720));
+        assert_eq!((small.w, small.h, small.rows, small.rows_buttons), (BOX_W, BOX_H, 11, 9));
+    }
+
+    #[test]
+    fn what_paints_is_what_rows_shown_and_the_hits_say() {
+        let mut v = view();
+        v.rows.push(MenuRow::Action("Restart now".into()));
+        let (c, hits) = render(&v, 1080, (1920, 1080)).expect("painted");
+        let l = layout(1080, (1920, 1080));
+        assert_eq!((c.width, c.height), (l.px_w, l.px_h));
+        assert_eq!(hits.fits, (l.rows, l.rows_buttons));
+        assert_eq!(hits.list.3, l.rows_buttons, "buttons: the shorter list");
+        assert_eq!(list_top(None, Some(l.rows_buttons + 3), 40, l.rows_buttons), 5);
     }
 
     #[test]
@@ -1115,7 +1199,7 @@ mod tests {
         let chooser = v.rows.len() - 1;
         v.picked = chooser;
         // Units are pixels at 1080 lines (the 1180 x 700 box), the box at (370, 190).
-        let (_, mut h) = render(&v, 1080).expect("painted");
+        let (_, mut h) = render(&v, 1080, (1280, 720)).expect("painted");
         h.at = (370, 190);
         let at = |x: u32, y: u32| h.hit((370 + x, 190 + y));
         assert_eq!(at(45, 95), Some(Hit::Tab(v.tabs.len() - 1)), "Q turns back");
@@ -1152,7 +1236,7 @@ mod tests {
             yes: "Yes".into(),
             no: "No".into(),
         });
-        let (_, mut hq) = render(&q, 1080).expect("painted");
+        let (_, mut hq) = render(&q, 1080, (1280, 720)).expect("painted");
         hq.at = (370, 190);
         assert_eq!(
             hq.hit((370 + 130, 190 + 95)),
