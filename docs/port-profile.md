@@ -124,7 +124,7 @@ Port-source paths are under `reference/port-source/`, with `*` for its crate pre
 | Unasked made-ahead pipelines released | `pipeline/make.rs:165-181` | `DARNER_PIPELINE_RELEASE` | on | none | matched |
 | Keep graphics pipelines off | `apps/*/src/run.rs:40` | `DARNER_KEEP_GRAPHICS_PIPELINES` | off | none | matched |
 | Keep drawn pipelines on | `pipeline/make.rs:340` | none | n/a | none | not ported |
-| Pipeline blobs on disk | `pipeline/blobs.rs` | `DARNER_PIPELINE_BLOBS` | on | none | matched |
+| Pipeline blobs on disk | `pipeline/blobs.rs` | none (`darner-gpu` `pipeline/blobs.rs` is not compiled; one library per card, `pipeline/library.rs`) | n/a | none | not ported: ROADMAP A5b |
 | Workers: 3/4 of logical processors (2 to 24), capped by RAM (4/6/12/16/24) | `pipeline/make.rs:1494-1557` | `DARNER_PIPELINE_WORKERS` | 3/4, 2 to 24 (2 to 8 on limited RAM) | worked out at the start, as the port source does | profile |
 | More workers while held at the menu | `make.rs` `hold_workers_for` | none | n/a | none | not ported |
 | Title held at its menu for the first compile | `make.rs:1072-1152` | `DARNER_PORTED_HOLD` | off | `1` | profile |
