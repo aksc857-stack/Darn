@@ -100,8 +100,11 @@ use windows::Win32::Graphics::Direct3D12::{
 pub const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Whether buffers in the pool get owned copies (`DARNER_POOL_OWNED`, on unless `0`, read once).
+/// Owned copies only make sense when `DARNER_REBAR_POOLS` makes the pool card memory;
+/// without it, the card writes to its own copy while the title writes to title memory,
+/// and they diverge → corruption → device removal (#908) and CTD (#911).
 pub fn on() -> bool {
-    crate::toggled!("DARNER_POOL_OWNED")
+    crate::toggled!("DARNER_POOL_OWNED") && crate::rebar_pool::any()
 }
 
 /// The pool's current reservation, `[start, end)`; empty when there is none.
