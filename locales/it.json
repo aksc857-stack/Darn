@@ -336,6 +336,8 @@
         "look.start.advisor.label": "Consigli all'avvio",
         "look.start.aim_vignette.about": "Off: nessuna vignettatura mirando o andando veloce. Serve l'eseguibile 1.0.2.1 del titolo; un altro resta com'è.",
         "look.start.aim_vignette.label": "Vignettatura di mira e velocità",
+        "look.start.aniso.about": "Rende più nitide le texture viste di sbieco, come strade e terreno lontani, a costo di un po' di prestazioni. Off lascia il filtro del titolo. Vale solo per i campionatori dinamici del titolo; quelli a punto, di confronto e min/max restano intatti. Subito per i campionatori creati da allora.",
+        "look.start.aniso.label": "Filtro anisotropico",
         "look.start.aspect_ratio.about": "La forma dell'immagine: solo Series X a 2560x1440 (non a 3840x2160 né con Series S). Scegli la forma del monitor per riempirlo; un'altra è mostrata con bande nere. 16:9 è 2560x1440.",
         "look.start.aspect_ratio.label": "Proporzioni",
         "look.start.async_submit.about": "In Darner: il lavoro per la scheda parte in ordine da un thread di Darner. Richiede la coda di invii di Darner.",

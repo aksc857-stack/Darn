@@ -336,6 +336,8 @@
         "look.start.advisor.label": "Start-up advice",
         "look.start.aim_vignette.about": "Off: no vignette when aiming or moving fast. Needs the title's 1.0.2.1 executable; another one is left as it is.",
         "look.start.aim_vignette.label": "Aim and speed vignette",
+        "look.start.aniso.about": "Sharpens textures seen at a slant, such as distant roads and ground, at some cost in speed. Off keeps the title's own filtering. Applies to the title's dynamic samplers only; point, comparison and min/max samplers are left alone. Takes effect at once for the samplers made from then on.",
+        "look.start.aniso.label": "Anisotropic filtering",
         "look.start.aspect_ratio.about": "The shape of the picture: Series X at 2560x1440 only (not at 3840x2160 or with Series S). Pick your monitor's shape to fill it; another shape is shown with black bars. 16:9 is 2560x1440.",
         "look.start.aspect_ratio.label": "Aspect ratio",
         "look.start.async_submit.about": "In Darner: the work for the card is sent from a thread of Darner's, in order. Needs Darner's line of submissions.",

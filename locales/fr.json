@@ -339,6 +339,8 @@
         "look.start.advisor.label": "Conseils au démarrage",
         "look.start.aim_vignette.about": "Désactivé : pas de vignettage en visant ou en allant vite. Demande l'exécutable 1.0.2.1 du titre ; un autre reste tel quel.",
         "look.start.aim_vignette.label": "Vignettage de visée et de vitesse",
+        "look.start.aniso.about": "Affine les textures vues en biais, comme les routes et le sol au loin, au prix d'un peu de performance. Désactivé garde le filtrage du titre. Ne concerne que les échantillonneurs dynamiques du titre ; ceux de point, de comparaison et min/max restent intacts. Immédiat pour les échantillonneurs créés ensuite.",
+        "look.start.aniso.label": "Filtrage anisotrope",
         "look.start.aspect_ratio.about": "La forme de l'image : Series X en 2560x1440 seulement (pas en 3840x2160 ni avec Series S). Choisissez la forme de votre écran pour le remplir ; une autre est montrée avec des bandes noires. 16:9 est 2560x1440.",
         "look.start.aspect_ratio.label": "Format d'image",
         "look.start.async_submit.about": "Dans Darner : le travail pour la carte est envoyé dans l'ordre depuis un thread de Darner. Nécessite la file d'envois de Darner.",

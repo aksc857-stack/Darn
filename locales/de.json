@@ -339,6 +339,8 @@
         "look.start.advisor.label": "Hinweise beim Start",
         "look.start.aim_vignette.about": "Aus: keine Vignette beim Zielen oder schnellen Fahren. Braucht die Programmdatei 1.0.2.1 des Titels; eine andere bleibt, wie sie ist.",
         "look.start.aim_vignette.label": "Ziel- und Tempo-Vignette",
+        "look.start.aniso.about": "Schärft schräg gesehene Texturen, etwa ferne Straßen und Boden, gegen etwas Leistung. Aus lässt die Filterung des Titels. Gilt nur für die dynamischen Sampler des Titels; Punkt-, Vergleichs- und Min/Max-Sampler bleiben unberührt. Wirkt sofort für die danach erstellten Sampler.",
+        "look.start.aniso.label": "Anisotrope Filterung",
         "look.start.aspect_ratio.about": "Die Form des Bildes: nur Series X bei 2560x1440 (nicht bei 3840x2160 oder mit Series S). Die Form des Monitors füllt ihn; eine andere wird mit schwarzen Balken gezeigt. 16:9 ist 2560x1440.",
         "look.start.aspect_ratio.label": "Seitenverhältnis",
         "look.start.async_submit.about": "In Darner: Die Arbeit für die Karte geht der Reihe nach von einem Thread Darners hinaus. Braucht Darners Übergabeschlange.",

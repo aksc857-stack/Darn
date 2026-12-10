@@ -339,6 +339,8 @@
         "look.start.advisor.label": "启动提示",
         "look.start.aim_vignette.about": "关闭：瞄准或高速移动时没有暗角。需要游戏的 1.0.2.1 可执行文件；其他版本保持原样。",
         "look.start.aim_vignette.label": "瞄准与高速暗角",
+        "look.start.aniso.about": "让斜视的纹理（如远处的道路和地面）更清晰，会损失一些速度。关闭则保留游戏自己的过滤。仅作用于游戏的动态采样器；点采样、比较和最小/最大采样器保持不变。对之后创建的采样器立即生效。",
+        "look.start.aniso.label": "各向异性过滤",
         "look.start.aspect_ratio.about": "画面的形状：仅限 Series X 的 2560x1440（3840x2160 或 Series S 不适用）。选择显示器的比例即可铺满；其他比例会显示黑边。16:9 即 2560x1440。",
         "look.start.aspect_ratio.label": "画面比例",
         "look.start.async_submit.about": "在 Darner 中：显卡的工作由 Darner 的一个线程按顺序发送。需要 Darner 的提交队列。",

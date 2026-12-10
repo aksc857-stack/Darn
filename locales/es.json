@@ -337,6 +337,8 @@
         "look.start.advisor.label": "Avisos al iniciar",
         "look.start.aim_vignette.about": "Desactivado: sin viñeta al apuntar o al ir rápido. Necesita el ejecutable 1.0.2.1 del título; otro se deja como está.",
         "look.start.aim_vignette.label": "Viñeta al apuntar y a velocidad",
+        "look.start.aniso.about": "Afila las texturas vistas en ángulo, como carreteras y suelo lejanos, a cambio de algo de rendimiento. Desactivado deja el filtrado del título. Solo afecta a los muestreadores dinámicos del título; los de punto, comparación y mín/máx no se tocan. Se aplica al momento a los muestreadores creados desde entonces.",
+        "look.start.aniso.label": "Filtrado anisotrópico",
         "look.start.aspect_ratio.about": "La forma de la imagen: solo Series X a 2560x1440 (no a 3840x2160 ni con Series S). Elige la forma de tu monitor para llenarlo; otra se muestra con franjas negras. 16:9 es 2560x1440.",
         "look.start.aspect_ratio.label": "Relación de aspecto",
         "look.start.async_submit.about": "En Darner: el trabajo para la tarjeta se envía, en orden, desde un hilo de Darner. Necesita la cola de envíos de Darner.",

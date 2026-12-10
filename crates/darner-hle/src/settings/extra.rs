@@ -101,6 +101,10 @@ const MIP_BIASES: &[(&str, &str)] = &[
     ("1", "+1.00"),
 ];
 
+/// Darner's ANISOTROPIC FILTERING values (`darner_gpu::aniso`): off (the
+/// title's own) or a level.
+const ANISOS: &[(&str, &str)] = &[("", "menu.choice.off"), ("2", "2x"), ("4", "4x"), ("8", "8x"), ("16", "16x")];
+
 /// Darner's SCREEN EFFECTS rows: the effect shown (`1`) or left out (`0`,
 /// as Darner's play defaults have each); `darner run` sets the effect's
 /// `DARNER_NO_...` switch from it.
@@ -422,6 +426,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "sharpener", store: Store::Menu, values: &[("nis", "NIS"), ("cas", "CAS")], first: Some("DARNER_SHARPENER") },
     Start { key: "mip_bias", store: Store::Menu, values: MIP_BIASES, first: Some("DARNER_MIP_BIAS") },
+    Start { key: "aniso", store: Store::Menu, values: ANISOS, first: Some("DARNER_ANISO") },
     // Darner's Screen effects rows (`darner_loader::title_patch`, `darner_loader::weather`,
     // `darner_shader::emit` postfx).
     Start { key: "vignette", store: Store::Menu, values: EFFECT, first: Some("DARNER_NO_VIGNETTE") },

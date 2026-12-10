@@ -336,6 +336,8 @@
         "look.start.advisor.label": "Başlangıç tavsiyeleri",
         "look.start.aim_vignette.about": "Kapalı: nişan alırken veya hızlı giderken vinyet yok. Oyunun 1.0.2.1 yürütülebilir dosyası gerekir; başkası olduğu gibi kalır.",
         "look.start.aim_vignette.label": "Nişan ve hız vinyeti",
+        "look.start.aniso.about": "Uzak yollar ve zemin gibi eğik görülen dokuları, biraz hız karşılığında keskinleştirir. Kapalı oyunun kendi filtrelemesini bırakır. Yalnızca oyunun dinamik örnekleyicilerini etkiler; nokta, karşılaştırma ve min/maks örnekleyicilere dokunulmaz. Sonradan yapılan örnekleyiciler için hemen etkili.",
+        "look.start.aniso.label": "Anizotropik filtreleme",
         "look.start.aspect_ratio.about": "Görüntünün şekli: yalnızca 2560x1440'ta Series X (3840x2160'ta veya Series S ile değil). Ekranı doldurmak için monitörünüzün şeklini seçin; başka bir şekil siyah bantlarla gösterilir. 16:9, 2560x1440'tır.",
         "look.start.aspect_ratio.label": "En boy oranı",
         "look.start.async_submit.about": "Darner'da: kart için iş, Darner'ın bir iş parçacığından sırayla gönderilir. Darner'ın gönderim kuyruğu gerekir.",

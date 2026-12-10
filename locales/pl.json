@@ -335,6 +335,8 @@
         "look.start.advisor.label": "Porady przy starcie",
         "look.start.aim_vignette.about": "Wył.: bez winiety przy celowaniu lub szybkiej jeździe. Wymaga pliku wykonywalnego 1.0.2.1 tytułu; inny zostaje bez zmian.",
         "look.start.aim_vignette.label": "Winieta celowania i prędkości",
+        "look.start.aniso.about": "Wyostrza tekstury oglądane pod kątem, np. odległe drogi i grunt, kosztem odrobiny wydajności. Wył. zostawia filtrowanie tytułu. Dotyczy tylko dynamicznych samplerów tytułu; samplery punktowe, porównujące i min/max pozostają bez zmian. Działa od razu dla samplerów tworzonych potem.",
+        "look.start.aniso.label": "Filtrowanie anizotropowe",
         "look.start.aspect_ratio.about": "Kształt obrazu: tylko Series X przy 2560x1440 (nie przy 3840x2160 ani z Series S). Wybierz kształt monitora, aby go wypełnić; inny kształt jest pokazany z czarnymi pasami. 16:9 to 2560x1440.",
         "look.start.aspect_ratio.label": "Proporcje obrazu",
         "look.start.async_submit.about": "W Darnerze: praca dla karty jest wysyłana po kolei z wątku Darnera. Wymaga kolejki zgłoszeń Darnera.",

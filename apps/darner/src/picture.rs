@@ -27,6 +27,10 @@ fn switch_of(key: &str, saved: Option<&str>) -> Option<(&'static str, String)> {
             let v = saved.filter(|v| !v.is_empty() && darner_gpu::mip_bias::parse(v) != darner_gpu::mip_bias::Mode::Off)?;
             Some(("DARNER_MIP_BIAS", v.to_owned()))
         }
+        "aniso" => {
+            let v = saved.filter(|v| darner_gpu::aniso::parse(v) != 0)?;
+            Some(("DARNER_ANISO", v.to_owned()))
+        }
         "weather" => (saved == Some("classic")).then(|| ("DARNER_WEATHER", "classic".to_owned())),
         _ => None,
     }
@@ -43,11 +47,12 @@ const EFFECTS: [(&str, &str); 6] = [
 ];
 
 /// The rows [`menu_choices`] reads.
-const ROWS: [&str; 11] = [
+const ROWS: [&str; 12] = [
     "aspect_ratio",
     "adapter",
     "sharpener",
     "mip_bias",
+    "aniso",
     "vignette",
     "aim_vignette",
     "screen_gradient",
@@ -163,6 +168,9 @@ mod tests {
         assert_eq!(switch_of("mip_bias", None), None);
         assert_eq!(switch_of("mip_bias", Some("nonsense")), None);
         assert_eq!(switch_of("mip_bias", Some("-1.5")), Some(("DARNER_MIP_BIAS", "-1.5".to_owned())));
+        assert_eq!(switch_of("aniso", None), None);
+        assert_eq!(switch_of("aniso", Some("nonsense")), None);
+        assert_eq!(switch_of("aniso", Some("8")), Some(("DARNER_ANISO", "8".to_owned())));
         assert_eq!(switch_of("adapter", Some("")), None);
         assert_eq!(switch_of("adapter", Some("#0")), None);
         assert_eq!(switch_of("hw_rt_host", Some("legacy")), None);
