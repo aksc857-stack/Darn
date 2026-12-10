@@ -588,14 +588,6 @@ fn offer_due(menu_values: &std::collections::BTreeMap<String, String>) -> bool {
     !menu_values.contains_key(rig::AUTO_KEY) && !menu_values.contains_key(rig::OFFERED_KEY)
 }
 
-/// Whether a question can be asked and answered: a console on both ends. A launcher that reads
-/// our output line by line would show a question without its line's end only later, and the
-/// start would wait unseen for an answer.
-fn can_ask() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
 /// How long the one-time offer waits for an answer.
 const OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -606,7 +598,7 @@ const OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// settings file is read ([`super::load`]).
 pub fn first_start_auto_detect(settings: &Path) {
     let values = super::menu_values(settings);
-    if !offer_due(&values) || !can_ask() {
+    if !offer_due(&values) || !crate::ask::can_ask() {
         return;
     }
     let rec = rig::recommend(&rig::detect());
@@ -622,22 +614,18 @@ pub fn first_start_auto_detect(settings: &Path) {
     );
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("console-answer".into()).spawn(move || {
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        let _ = tx.send(line);
-    });
+    // The shared reader: a read that times out here is kept, so the question after this one
+    // (`darner get-dlss`'s offer) never takes its line for its answer.
     let mut values = values;
-    match rx.recv_timeout(OFFER_WAIT) {
-        Err(_) => {
+    match crate::ask::answer(Some(OFFER_WAIT)) {
+        None => {
             println!();
             println!("No answer: not applied. F1 > Tools > AUTO-DETECT applies them later.");
         }
-        Ok(answer) if answer.trim().to_ascii_lowercase().starts_with('n') => {
+        Some(answer) if answer.trim().to_ascii_lowercase().starts_with('n') => {
             println!("Not applied. F1 > Tools > AUTO-DETECT applies them later; F1 changes any setting.");
         }
-        Ok(_) => match write_first_start(settings, &rec, &mut values) {
+        Some(_) => match write_first_start(settings, &rec, &mut values) {
             Ok(written) if written.is_empty() => println!("Every one of these settings is already yours: nothing changed."),
             Ok(_) => println!("{}", rig::summary(&rec)),
             Err(e) => println!("Auto-detect's picks not written ({e})."),

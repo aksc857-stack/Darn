@@ -19,7 +19,7 @@
 //! The fetchers are `apps/darner/scripts/get-nvidia-sdks.ps1` and `get-amd-fsr.ps1`, built in
 //! and run by Windows PowerShell.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -157,13 +157,6 @@ fn says_no(answer: &str) -> bool {
     answer.trim().to_ascii_lowercase().starts_with('n')
 }
 
-/// Whether the player can be asked here: what they type comes from a console, and what we
-/// print goes straight to one (Darner's `can_ask`: a launcher reading our output line by line
-/// shows a question that ends without a new line only when something else ends the line).
-fn can_ask() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
 /// The two downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -265,7 +258,7 @@ fn offer(kind: Kind, picked: bool, card: Option<&str>) {
         Kind::Nvidia => "play.dlss.missing",
         Kind::Amd => "play.fsr.missing",
     };
-    if !can_ask() || !should_ask(std::fs::read_to_string(&declined).ok().as_deref(), picked) {
+    if !darner_hle::ask::can_ask() || !should_ask(std::fs::read_to_string(&declined).ok().as_deref(), picked) {
         println!("{}", tr(missing));
         return;
     }
@@ -288,8 +281,8 @@ fn offer(kind: Kind, picked: bool, card: Option<&str>) {
     }
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    // Through the shared reader: the first-start question may have left a timed-out read of its own.
+    let answer = darner_hle::ask::answer(None).unwrap_or_default();
     if says_no(&answer) {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, declined_text(kind.command(), picked));
