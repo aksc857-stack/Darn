@@ -1,11 +1,24 @@
-# DLSS, DLSS Frame Generation, and NVIDIA Reflex (NVIDIA Streamline)
+# DLSS, Ray Reconstruction, Frame Generation, and NVIDIA Reflex
 
-Three switches, all off by default:
+1. Install the Streamline SDK for `darner play`.
+
+   ```powershell
+   .\darner.exe get-dlss
+   ```
+
+2. Enable DLSS and ray tracing. Select **F1 → Picture → Ray Reconstruction** and restart.
+
+`get-dlss` installs the Ray Reconstruction plugin and model with the other Streamline DLLs. Run the same command to add them to an existing installation. For a custom `DARNER_STREAMLINE_DIR`, put `sl.dlss_d.dll` and `nvngx_dlssd.dll` from the same SDK release beside the interposer.
+
+## Streamline settings
+
+Streamline switches are off by default with `darner run`.
 
 - `DARNER_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
+- `DARNER_RR=1`: Ray Reconstruction denoises ray-traced reflections and shadows during DLSS upscaling.
 - `DARNER_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
 - `DARNER_REFLEX=off|on|boost`: NVIDIA Reflex low latency (`slReflexSleep`,
@@ -81,6 +94,7 @@ the logs and what to include.
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `DARNER_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -91,6 +105,8 @@ the logs and what to include.
 | `DARNER_SHARPEN` | `0`..`2` (above `1`: past each filter's own most) | `0` (off) | NIS NVSharpen on the scene plane at the present, after the title's tone mapping and before the interface, when the title presents two planes (Series S); else, or with `DARNER_SHARPEN_AT=dlss`, on the DLSS output before the tone mapping (`sharpen.rs`); live (F1 PICTURE page, SHARPEN AMOUNT in steps of 0.05 up to 1, then 0.1; saved at once); nothing without DLSS. The plane is 8-bit display colour (NIS's SDR mode); the DLSS output is linear HDR, so NIS's HDR linear mode is used on it (`DARNER_SHARPEN_HDR=0`: the SDR mode) |
 | `DARNER_SHARPENER` | `cas` | NIS | AMD CAS instead of NIS, at `DARNER_SHARPEN`'s amount (1 = AMD's most; above it the edge gain grows on, 8x at 2 against 4x at 1), only where the picture is 8-bit display colour, as the scene plane at the present is when the title presents two planes (else NIS); live (F1 PICTURE page, SHARPENER) |
 | `DARNER_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+
+**Reflections and guides for Ray Reconstruction.** With `DARNER_RR=1` on the supported Xbox build, Darner disables the title's separate reflection spatial filters and shadow denoiser, raises the scene pool budget for the full-size reflection ray grid, and supplies one current-frame reflection sample per reflective pixel. A compute pass after the opaque reflection resolve applies two-stage weight normalisation using the title's own spatial, temporal, and tap-count constants ([`energy.rs`](../crates/darner-gpu/src/streamline/rr/energy.rs)) so reflections match the brightness of the title's weighted filters without temporal history. Water and glass receive surface guides from their own passes ([`water.rs`](../crates/darner-gpu/src/streamline/rr/water.rs), [`glass.rs`](../crates/darner-gpu/src/streamline/rr/glass.rs)). For specular motion vectors ([`specular_motion.rs`](../crates/darner-gpu/src/streamline/rr/specular_motion.rs)), Darner reprojects the virtual reflection point from the ray distance below roughness 0.25, includes rigid motion of reflected instances ([`object_motion.rs`](../crates/darner-gpu/src/streamline/rr/object_motion.rs)), and uses surface motion on rougher surfaces. The title patches and shader hooks are described in [ray tracing](fork-ray-tracing.md).
 
 ## How it works
 
@@ -141,11 +157,10 @@ the upscaling's number.
 Constants from the dispatch: jitter, motion-vector scale (FidelityFX's scale
 over the render size), near, far, vertical field of view, reset; from the
 context's flags: HDR, inverted depth, auto exposure (no exposure texture),
-display-resolution motion vectors, jittered motion vectors. The title passes
-no camera matrices: the projection is made of the field of view, the render
-aspect and the depth range; camera motion is in the motion vectors, so the
-clip-to-previous-clip matrices are the identity and the camera stands at the
-origin. DLSS Super Resolution reads none of the matrices; frame generation may.
+display-resolution motion vectors, jittered motion vectors. RR matches the velocity-pass
+camera to the render size and signed jitter. If that draw is missing, RR uses the
+reflection tile camera with matching depth and jitter. Consecutive RR frames
+supply the current and previous clip transforms. The projection excludes jitter.
 
 **Frame generation.** Streamline is used with manual hooking: nothing of D3D12
 or DXGI is hooked globally. The host device is handed over (`slSetD3DDevice`);
@@ -388,7 +403,7 @@ focus.
   seen running in the title. Interface drawn into the frame by another
   pipeline is not told apart. The interface's own colour and alpha are not
   tagged there.
-- Camera matrices are made, not the title's (see above).
+- Frame generation builds its projection from the dispatch camera planes and field of view. RR uses the velocity-pass projection when the render size and jitter match.
 - "presentCommon() was not observed" (Streamline, once a run, with DLSS and no
   frame generation): our swap chain is not Streamline's then, so its common
   plugin sees no present; it frees nothing it retired (what DLSS let go of when

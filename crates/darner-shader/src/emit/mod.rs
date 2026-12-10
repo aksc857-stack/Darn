@@ -190,12 +190,14 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{TableBufferSites, host_settings, host_uses_wave32, last_table_buffer_sites, table_buffer_totals, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use lower::{pin_droppable, set_host_min_wave};
+pub use lower::reflection_color::raw_reflection_for;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_FAR, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_fast, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
+    USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -235,6 +237,112 @@ pub fn particle_knee() -> Option<f32> {
         std::env::var("DARNER_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
             .filter(|value| (0.0001..=1.0).contains(value))
     })
+}
+
+/// `sr_tracing:CS_RayBudgeting_Cull_RayBinning` (03e3e26783a5799b), dispatched once per layer
+/// with the layer in s6: 0 opaque, 1 glass, 2 water. A ray it culls gets bit 29 in its ray word
+/// (0x0b84). With [`own_rays`] every opaque and glass ray is kept.
+const RAY_BUDGET_CULL: [u8; 16] = [
+    0x46, 0x5a, 0x92, 0x75, 0xaf, 0x3b, 0xb2, 0xb2, 0xd1, 0x75, 0x0b, 0xf4, 0x5f, 0x96, 0x21, 0xa6,
+];
+
+/// Where `CS_RayPrePass_Opaque` and its SSR variant form the sample-table texel and read the
+/// title's frame counter (constant byte 0x180).
+#[derive(Clone, Copy)]
+pub(crate) struct SampleCycle {
+    pub table: usize,
+    pub frame_read: usize,
+    pub frame_sgpr: u8,
+}
+
+/// `DARNER_RR=1`: Ray Reconstruction is active.
+pub(crate) fn rr_enabled() -> bool {
+    static RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RR.get_or_init(|| std::env::var_os("DARNER_RR").is_some_and(|v| v == "1"))
+}
+
+/// Ray Reconstruction accumulates longer than the title's 8-frame reflection history, so with
+/// `DARNER_RR=1` each pixel's ray sample sequence has the 64-frame period of the frame counter.
+pub(crate) fn sample_cycle(digest: [u8; 16]) -> Option<SampleCycle> {
+    const OPAQUE: [u8; 16] = [0x33, 0xf4, 0xd8, 0x6f, 0x45, 0xf9, 0x18, 0x6a, 0xbc, 0x1f, 0xce, 0x2d, 0x84, 0x3c, 0x01, 0x8b];
+    const OPAQUE_SSR: [u8; 16] = [0xad, 0x9b, 0x96, 0x01, 0xbb, 0x2b, 0x2a, 0x5e, 0x7a, 0x77, 0xfb, 0xdc, 0x6a, 0x44, 0x12, 0x60];
+    if !rr_enabled() {
+        return None;
+    }
+    match digest {
+        OPAQUE => Some(SampleCycle { table: 0x1930, frame_read: 0x19dc, frame_sgpr: 56 }),
+        OPAQUE_SSR => Some(SampleCycle { table: 0x1980, frame_read: 0x1a3c, frame_sgpr: 64 }),
+        _ => None,
+    }
+}
+
+/// Offsets in `CS_RayPrePass_Opaque`: `v_cvt_f32_ubyte1` of the table read (phi; `ubyte0`, u1, follows
+/// at +4), the image load that reads the pixel in v[10:11], and the try counter s15 of the GGX loop.
+pub(crate) const RAY_NUMBERS_CVT: usize = 0x1ab8;
+pub(crate) const RAY_NUMBERS_PIXEL: usize = 0x0328;
+pub(crate) const RAY_NUMBERS_TRY: usize = 0x1a90;
+
+/// `USER_REFLECTION_RESOLVE` dword of the extent of the water or alpha resolve (0: the opaque resolve's).
+pub const WATER_RESOLVE_EXTENT: u32 = 16;
+
+/// The prepass whose sample-table numbers are replaced by a per-pixel, per-frame hash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RayPass {
+    /// `CS_RayPrePass_Opaque`, at [`RAY_NUMBERS_CVT`].
+    Opaque,
+    /// `CS_RayPrePass_Water_SSR` (11276d0c8bbe180a) and `CS_RayPrePass_Water` (049459e0c78e0d50):
+    /// every `v_cvt_f32_ubyte0`/`ubyte1` of a `buffer_load_format_x` result, which only the GGX
+    /// loop's table read is. On a 32-lane host the water prepass is translated from the folded
+    /// program ([`crate::fold`]), whose offsets are not the console's, so the hash takes the
+    /// group, the host thread, the table word and its index in place of pixel and try.
+    Water,
+}
+
+pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<RayPass> {
+    const WATER_SSR: [u8; 16] = [0x05, 0x88, 0xa5, 0x45, 0x32, 0x26, 0xb3, 0xbd, 0x8a, 0x99, 0xd2, 0x58, 0x65, 0x1f, 0xe7, 0x7f];
+    const WATER: [u8; 16] = [0x73, 0x68, 0x2c, 0x7e, 0x5b, 0xb2, 0x57, 0x4b, 0x4e, 0xf8, 0xf1, 0xa0, 0x91, 0xcc, 0x47, 0x32];
+    if !rr_enabled() {
+        return None;
+    }
+    match digest {
+        WATER_SSR | WATER => Some(RayPass::Water),
+        _ => {
+            sample_cycle(digest).filter(|cycle| cycle.table == 0x1930)?;
+            Some(RayPass::Opaque)
+        }
+    }
+}
+
+/// `tiled_lighting:CS_GenerateMaterialMasks` (f0c91b4d2578f5bf).
+const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed, 0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2];
+
+/// Offsets in `CS_GenerateMaterialMasks` of `v_cmp_gt_f32 vcc, term, noise`, one per material
+/// branch: a pixel whose term is above the interleaved gradient noise gets stencil bit 2, and
+/// `CS_RayPrePass_Opaque` gives it no ray (`PS_TiledUpscale` fills it from its neighbours). The
+/// term is `saturate(cb0[0x100] * roughness + cb0[0x104])` (or `0x108`/`0x10c`), or a view term
+/// if larger.
+pub(crate) const REFLECTION_DITHER_TESTS: [usize; 8] = [0x334c, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4];
+
+pub(crate) fn reflection_dither(digest: [u8; 16]) -> bool {
+    digest == MATERIAL_MASKS && rr_enabled()
+}
+
+pub fn reflection_dither_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC") && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).is_some_and(reflection_dither)
+}
+
+pub fn ray_numbers_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC")
+        && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(ray_numbers).is_some()
+}
+
+pub fn sample_cycle_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC")
+        && container.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()).and_then(sample_cycle).is_some()
+}
+
+pub fn keep_all_rays_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC") && container.get(4..20) == Some(&RAY_BUDGET_CULL) && rr_enabled()
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first

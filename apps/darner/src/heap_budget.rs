@@ -258,6 +258,16 @@ pub(super) fn scene_pool_s_asked() -> Option<u32> {
 /// world with them; the stock ones stop at the title screen.
 pub(super) const S_4K_RT_HEAP: u64 = SERIES_X.stock_heap;
 pub(super) const S_4K_SCENE_POOL: u32 = STOCK_UNITS;
+/// Scene pool sizes (64 KiB units) with the full-size reflection ray grid
+/// for Ray Reconstruction. At 2560x1440 (4K DLSS Quality or 1440p DLAA) the
+/// title asks for 770 MiB against the stock 710 MiB Series X pool and stops
+/// at +0x2473e88; 960 MB covers it with headroom. On Series S, 480 MB fits
+/// inside the title's own 710 MB array.
+pub(super) const RR_FULL_GRID_SCENE_POOL: u32 = 960 * 16;
+pub(super) const RR_FULL_GRID_SCENE_POOL_S: u32 = 480 * 16;
+/// Extra scene pool room (MB) added to a wide-scene budget when the
+/// full-size reflection ray grid is active.
+pub(super) const RR_FULL_GRID_WIDE_EXTRA_MB: u32 = 250;
 
 fn scene_pool_s_units(mb: u32) -> Option<u32> {
     mb.checked_mul(16).filter(|units| *units > STOCK_UNITS_S && *units <= STOCK_UNITS)

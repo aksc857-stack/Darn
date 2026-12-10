@@ -2537,6 +2537,7 @@ struct HwRtManager {
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    submitted_tlas: RwLock<HashMap<u64, Arc<HostAs>>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
@@ -3700,6 +3701,7 @@ impl HwRtManager {
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
+            submitted_tlas: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
             shown: RwLock::new(HashMap::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -5577,6 +5579,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
+            let mut remap_owner = None;
             if n > 0 && b.instance_descs_va != 0 && tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
@@ -5606,7 +5609,6 @@ impl HwRtManager {
                     + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
-                let tlas_va = b.dest_va;
                 // The marks of the BLASes its instances name (#3706): a
                 // word per slot, copied back, read when the list is reset.
                 let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
@@ -5617,25 +5619,14 @@ impl HwRtManager {
                 };
                 let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                 let given_fill = given.clone();
+                let owner = Arc::new(OnceLock::<Arc<HostAs>>::new());
+                let built = owner.clone();
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
                     let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
                     *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
-                    // The TLAS keeps the BLASes the table names until its
-                    // next build (those its builds in flight name are
-                    // retired, past them).
-                    // Under the map's read lock, with no clone of the TLAS held: a clone
-                    // raised its count, and a build recorded meanwhile on a worker thread
-                    // (DARNER_THIN) then took a new buffer and named it in the views before
-                    // it was built (`alloc_or_reuse_as`). (`refs` is locked only here.)
-                    let old = {
-                        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        match map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas) {
-                            Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
-                            None => Some(refs),
-                        }
-                    };
+                    let old = built.get().and_then(|tlas| tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs));
                     if let Some(old) = old {
                         retire(old);
                     }
@@ -5643,6 +5634,7 @@ impl HwRtManager {
                 }) else {
                     return;
                 };
+                remap_owner = Some(owner);
                 list.keep(&table_buf);
                 let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
                 list.keep(&readback);
@@ -5731,6 +5723,16 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            if let Some(owner) = remap_owner {
+                let _ = owner.set(dest_as.clone());
+            }
+            let owner = dest_as.clone();
+            let guest = b.dest_va;
+            list.at_submit(move || {
+                if let Some(mgr) = manager() {
+                    mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner()).insert(guest, owner.clone());
+                }
+            });
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -5953,6 +5955,11 @@ impl HwRtManager {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut structures = mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner());
+            alias_submitted_tlas(&mut structures, dest, src);
+        });
         if ported_core_rt::on() && self.clone_top_level(list, dest, src) {
             return;
         }
@@ -5989,6 +5996,29 @@ impl HwRtManager {
             self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
         }
     }
+}
+
+fn alias_submitted_tlas<T: Clone>(structures: &mut HashMap<u64, T>, dest: u64, src: u64) {
+    if let Some(source) = structures.get(&src).cloned() {
+        structures.insert(dest, source);
+    } else {
+        structures.remove(&dest);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_submitted_copy_retains_its_tlas_until_the_destination_changes() {
+    let mut structures = HashMap::from([(1, Arc::new(101))]);
+    alias_submitted_tlas(&mut structures, 2, 1);
+    let first = Arc::downgrade(&structures[&2]);
+    structures.insert(1, Arc::new(102));
+    assert_eq!(**first.upgrade().as_ref().unwrap(), 101);
+    alias_submitted_tlas(&mut structures, 2, 1);
+    assert_eq!(*structures[&2], 102);
+    assert!(first.upgrade().is_none());
+    alias_submitted_tlas(&mut structures, 2, 3);
+    assert!(!structures.contains_key(&2));
 }
 
 fn manager() -> Option<&'static HwRtManager> {
@@ -6416,6 +6446,33 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     bound
 }
 
+/// Whether a translated query's structure view is the list's own, written at the submission ([`bind_tlas`]):
+/// the legacy side, whose map of structures changes between a list's recording and its submission. The
+/// in-place side and the port source's hooks name a structure by an address that holds.
+pub(crate) fn ordered_tlas() -> bool {
+    !larp::wanted() && !crate::bvh::hooked()
+}
+
+/// Writes a private SRV for the TLAS at this position in the submitted list.
+pub(crate) fn bind_tlas(list: &HostList, guest: u64, slot: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<()> {
+    let mgr = manager()?;
+    list.note_ordered_tlas();
+    let retained = std::cell::Cell::new(None::<Arc<HostAs>>);
+    list.at_submit(move || {
+        let actual = mgr.submitted_tlas.read().unwrap_or_else(|e| e.into_inner()).get(&guest).cloned();
+        if guest != 0 {
+            STATS[if actual.is_some() { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+        }
+        let owner = actual.unwrap_or_else(|| mgr.empty_tlas.clone());
+        // SAFETY: the list owns the volatile slots through its completion fence.
+        unsafe {
+            mgr.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&crate::descriptor::host::tlas_srv(owner.gpu_va)), slot);
+        }
+        retained.set(Some(owner));
+    });
+    Some(())
+}
+
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
@@ -6544,6 +6601,7 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     map.retain(|&va, _| !gone(va));
     let mut removed = before - map.len();
     drop(map);
+    mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner()).retain(|&va, _| !gone(va));
     mgr.hide(gone);
     // Requests waiting for a structure there go with it.
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));

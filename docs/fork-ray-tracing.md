@@ -143,6 +143,32 @@ after it was given them as an unordered access view.
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
 
+## The title's denoisers and Ray Reconstruction (F1: PICTURE > RAY RECONSTRUCTION)
+
+The title filters its ray-traced reflections (`sr_denoising`), sun and lamp
+shadows (`shadowmask`) and GI (`indirect_diffuse_lighting`) itself. No setting
+of the title leaves them out, but each has a path that does
+(`darner_game::KnownBuild`):
+
+| Group | Effect | Path | Code |
+| --- | --- | --- | --- |
+| `denoiser_filters` | Reflections, spatial filter | the settings loader writes 0 to the spatial-filter bool: `TemporalResolveOpaque` in place of `SpatialFilter_Std`, `SpatialFilter` and `TemporalResolve2` | `0x15eb674` |
+| `denoiser_filters` | Reflections, blur | the profile's blur count is 0: no `BilateralBlur`, no `UpdateHistory` | `0x1eed726` |
+| `denoiser_filters` | Shadows | the mask's denoise stage (passes 12 to 21, in place) is not called; the lighting reads the traced checkerboard mask | `0x1428187`, `0x14281d4` |
+| `reflection_history_bypass` | Reflections, history | The reflection resolve uses its camera-cut path. The history lengths stay at the title's values: they also set the period of the per-pixel ray sample sequence | `0x22af09` |
+| `probe_history_bypass` | GI, history | The probe resolve uses its camera-cut path and one-frame history | `0x22a3e9` |
+
+On a supported title build, an RR launch selects the reflection camera-cut path, disables the separate reflection filters and shadow denoiser, keeps probe GI history, and raises the scene pool budget for the full-size reflection ray grid. An SR launch keeps the title denoisers.
+
+With RR on a supported title build, the reflection path runs as follows:
+
+1. The title traces opaque reflections at the DLSS input size without opaque screen-space tracing (title patches `rr_full_grid` and `rr_opaque_no_ssr`).
+2. `tiled_lighting:CS_GenerateMaterialMasks` keeps stencil bit 2 only where the title's reflection roughness term reaches 1, and `CS_RayBudgeting_Cull_RayBinning` keeps every opaque and glass ray.
+3. The opaque and water ray prepasses replace their 128x128x8 sample table with a per-pixel, per-frame PCG3D hash.
+4. The opaque, water, and alpha reflection resolves store each traced pixel's current sample ([`reflection_color.rs`](../crates/darner-shader/src/emit/lower/reflection_color.rs)).
+5. After the opaque resolve, a compute pass ([`energy.rs`](../crates/darner-gpu/src/streamline/rr/energy.rs)) applies two-stage weight normalisation using the title's own spatial, temporal, and tap-count constants so floor reflections match stock SR brightness while each pixel keeps its own current-frame sample.
+6. Specular motion vectors ([`specular_motion.rs`](../crates/darner-gpu/src/streamline/rr/specular_motion.rs)) reproject the virtual reflection point from the ray distance with rigid motion of reflected instances ([`object_motion.rs`](../crates/darner-gpu/src/streamline/rr/object_motion.rs)), and water and glass supply surface guides ([`water.rs`](../crates/darner-gpu/src/streamline/rr/water.rs), [`glass.rs`](../crates/darner-gpu/src/streamline/rr/glass.rs)).
+
 ## Known gaps
 
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of

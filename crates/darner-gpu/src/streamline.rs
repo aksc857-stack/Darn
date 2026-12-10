@@ -228,6 +228,7 @@ impl Asked {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Available {
     pub dlss: bool,
+    pub ray_reconstruction: bool,
     pub framegen: bool,
     /// NVIDIA Reflex low latency and PCL markers are supported on this GPU.
     pub reflex: bool,
@@ -285,6 +286,9 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub(crate) mod rr;
+pub use crate::draw::set_reflection_routes;
+pub use rr::FILES as RR_FILES;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -396,6 +400,7 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    rr_camera: Option<(u64, rr::View)>,
     /// Frame generation: on, and the frames shown for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
@@ -406,6 +411,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    rr_camera: None,
     framegen_on: false,
     framegen_times: 0,
     reflex_mode: abi::REFLEX_OFF,
@@ -832,6 +838,11 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
     }
+    // DLSS Ray Reconstruction (`DARNER_RR=1`, [`rr`]): a mode of DLSS, loaded beside it.
+    let rr_loaded = rr::loads(asked.dlss, &asked.dir);
+    if rr_loaded {
+        features.push(abi::FEATURE_DLSS_RR);
+    }
     if framegen_asked {
         features.push(abi::FEATURE_DLSS_G);
     }
@@ -889,6 +900,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         Some(Err(code)) => Some(NoDlss::from_code(code)),
         _ => None,
     };
+    let ray_reconstruction = rr_loaded && dlss && rr::check(sl, supported(abi::FEATURE_DLSS_RR));
     let (mut framegen, mut no_dlss_fg, mut reflex) = (false, None, false);
     if asked.framegen {
         if !framegen_asked {
@@ -939,7 +951,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex });
-    Ok(InitOutcome { available: Available { dlss, framegen, reflex, fsr_framegen: false }, no_dlss, no_dlss_fg })
+    Ok(InitOutcome { available: Available { dlss, ray_reconstruction, framegen, reflex, fsr_framegen: false }, no_dlss, no_dlss_fg })
 }
 
 /// Logs whether a feature is supported, with its requirements; passes through the result.
@@ -1010,7 +1022,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
-            if text.contains("NGX evaluate feature failed") {
+            // Ray Reconstruction's refusals are its own: it is given up, DLSS SR goes on ([`rr::refused_by_ngx`]).
+            if rr::refusal_is_ours(text) {
+                rr::refused_by_ngx(text);
+            } else if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
         }
@@ -1553,6 +1568,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
+        if ready {
+            rr::fetch(sl, &function);
+        }
     }
     let mut reflex_ok = false;
     if plan.reflex {
@@ -2580,17 +2598,24 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) 
                 continue;
             }
             let (resource, state) = up.resources[i];
-            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-                return Err("an input could not be prepared");
+            let prepared = (|| {
+                if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                    return Err("an input could not be prepared");
+                }
+                let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+                let (texture, legal) = crate::external::host_texture(host, resource, wanted).ok_or("a texture has no host copy")?;
+                if legal != wanted {
+                    return Err("a texture cannot be in the state DLSS needs");
+                }
+                Ok((texture, legal))
+            })();
+            match prepared {
+                Ok(texture) => textures[i] = Some(texture),
+                Err(why) if i == EXPOSURE || i == REACTIVE => {
+                    once!(warn, i, "DLSS omitted optional input {i}: {why}");
+                }
+                Err(why) => return Err(why),
             }
-            let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-            let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-                return Err("a texture has no host copy");
-            };
-            if legal != wanted {
-                return Err("a texture cannot be in the state DLSS needs");
-            }
-            textures[i] = Some((texture, legal));
         }
         Ok(())
     });
@@ -2599,11 +2624,21 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) 
     }
     // (`DARNER_CARD_TIMES=1`: the evaluation's own time on the card.)
     let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
-    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    // Ray Reconstruction's G-buffer guides, prepared on the same list; none: SR, said why ([`rr`]).
+    let mut guides = rr::gather(
+        host, &camera, up.resources[DEPTH].0 as usize, textures[DEPTH].as_ref(), textures[MOTION].as_ref().map(|(motion, _)| motion),
+        plan.asked.mvec,
+    );
+    let recorded = record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_mut().map(|g| (host, g)));
     crate::cardmeter::end(&host.list, timed);
     let recorded = match recorded {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(why) => {
+            // The pass that made the guides set its own pipeline and heap in the list: the
+            // title's are set again all the same (`crate::list::external`).
+            let pass_recorded = guides.as_ref().is_some_and(rr::Guides::recorded_work);
+            return fail(&why) || pass_recorded;
+        }
     };
     HISTORY.evaluated(dispatch, true);
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
@@ -2698,6 +2733,18 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Whether constants set a second time for one frame and viewport are the ones Streamline now
+/// has: on ok (they were the same as the first), and on "duplicated constants" (27), which
+/// sl.common answers for other ones after it has put them in place of the first
+/// (`ViewportIdFrameData::set`, `commonInterface.h` of 2.14.16; its log then says "Setting
+/// different 'common' constants multiple times within the same frame is NOT allowed!"). Taken
+/// as a failure, a frame Ray Reconstruction refused was left without an upscaler: the second
+/// `slSetConstants` (another `reset` for SR) answered 27, the recording returned, and DLSS SR
+/// never took the frame ([`record_guided`]).
+fn constants_set_again(code: i32) -> bool {
+    matches!(code, abi::RESULT_OK | abi::RESULT_DUPLICATED_CONSTANTS)
+}
+
 /// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
 /// and on [`OUT_OF_VRAM`], which it returns like the evaluation does, with
 /// the state read and the card's memory past its budget. #856, an RTX 5060
@@ -2732,6 +2779,20 @@ fn dlss_planes_order_on() -> bool {
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
+    record_guided(list, textures, camera, pre_exposure, id, selected, None)
+}
+
+/// [`record_mode`], by DLSS Ray Reconstruction when `guides` are given and it takes them
+/// (else, and when Streamline refuses it, by DLSS SR as always).
+fn record_guided(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    selected: Option<u32>,
+    guides: Option<(&crate::host::HostList, &mut rr::Guides)>,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -2819,7 +2880,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
     let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
-    options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    options.pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
@@ -2835,6 +2896,15 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         RENDER_RATIO.store((camera.render[0] as f32 / output[0] as f32).to_bits(), Relaxed);
     }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    // Ray Reconstruction's options, and what it refuses without an evaluation (a render outside
+    // its range), before the constants: they are set once a frame, for the upscaler that takes it.
+    let guides = guides.filter(|(_, g)| match rr::prepare(&viewport, mode, camera, options.pre_exposure, g) {
+        Ok(()) => true,
+        Err(why) => {
+            rr::failed(&why);
+            false
+        }
+    });
     // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
     // a contributor's PR #3743 on the old GitHub repo): the nearer
     // plane as the near one, as frame generation has it. The title names the
@@ -2843,7 +2913,60 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // against it (a smear, worst where depth tells most apart). Off: the
     // planes as named, as upscaling was recorded before.
     let in_order = dlss_planes_order_on();
-    let constants = camera.for_upscaling(in_order).constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.for_upscaling(in_order || guides.is_some()).constants(plan.asked.jitter, plan.asked.mvec);
+    // Ray Reconstruction and SR keep histories of their own: the one that takes over from the
+    // other starts from what it last saw, frames or minutes ago, unless told to start anew.
+    let by_rr_planned = guides.is_some();
+    if rr::switching(by_rr_planned) {
+        constants.reset = abi::TRUE;
+    }
+    // Ray Reconstruction reads its world-space guides and reflections by the title's camera.
+    let previous = calls.rr_camera.take();
+    let rr_view = guides.as_ref().and_then(|(_, guides)| guides.view);
+    let mut guides = guides;
+    if let Some(v) = rr_view {
+        let axis = |row: usize, sign: f32| std::array::from_fn(|i| sign * v.view_to_world[row][i]);
+        constants.camera_pos = v.eye_position();
+        constants.camera_right = axis(0, 1.0);
+        constants.camera_up = axis(1, 1.0);
+        constants.camera_fwd = axis(2, -1.0);
+        constants.camera_view_to_clip = v.projection;
+        constants.clip_to_camera_view = v.inverse_projection;
+        constants.camera_fov = 2.0 * v.scale[1].recip().atan();
+        constants.camera_aspect_ratio = v.scale[1] / v.scale[0];
+        if !changed && constants.reset == abi::FALSE
+            && let Some((index, previous)) = previous
+            && index.checked_add(1) == Some(id)
+        {
+            constants.clip_to_prev_clip = v.clip_to_previous(&previous);
+            constants.prev_clip_to_clip = previous.clip_to_previous(&v);
+            once!(info, "Ray Reconstruction: consecutive velocity-pass cameras supply the clip transforms");
+        } else {
+            constants.reset = abi::TRUE;
+        }
+        // RR takes specular motion vectors built from the hit distance.
+        if let Some((host, guides)) = guides.as_mut()
+            && camera.motion_size() == camera.render
+            && let Some((depth, _)) = &textures[DEPTH]
+            && let Some((primary, _)) = &textures[MOTION]
+            && let Some(index) = guides.textures.iter().position(|(_, _, k)| *k == abi::BUFFER_SPECULAR_HIT_DISTANCE)
+            && let Some((normal, _, _)) = guides.textures.iter().find(|(_, _, kind)| *kind == abi::BUFFER_NORMAL_ROUGHNESS)
+        {
+            let prior = previous.filter(|_| constants.reset == abi::FALSE).map(|(_, view)| view);
+            let recorded = rr::object_motion::prepare(host, camera.render, &v, prior.as_ref(), guides.hit_owners)
+                .ok_or_else(|| String::from("no buffers for the reflected objects' transforms"))
+                .and_then(|object| rr::specular_motion::record(host, camera.render, guides.reflector_depth.as_ref().unwrap_or(depth),
+                    depth, primary, &guides.textures[index].0, normal, &v, prior.as_ref().unwrap_or(&v), constants.mvec_scale, &object));
+            match recorded {
+                Ok(motion) => {
+                    guides.textures[index].0 = motion;
+                    guides.textures[index].2 = abi::BUFFER_SPECULAR_MOTION_VECTORS;
+                    once!(info, "Ray Reconstruction: tagged specular motion vectors");
+                }
+                Err(why) => once!(warn, "Ray Reconstruction: specular motion unavailable, hit distance tagged: {why}"),
+            }
+        }
+    }
     if in_order {
         // The jitter sequence and the rest of what upscaling is told, now and then: a smear
         // that comes and goes is matched to these by time.
@@ -2887,10 +3010,48 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
-    // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    let Some(over_budget) = evaluated(code) else {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    // Ray Reconstruction overrides SR completely (NVIDIA's guide): one or the other per frame.
+    let by_rr = guides.and_then(|(_, g)| match rr::evaluate(sl, token, list, mode, camera, &inputs, g) {
+        Ok(over_budget) => Some(over_budget),
+        Err(why) => {
+            rr::failed(&why);
+            None
+        }
+    });
+    let over_budget = match by_rr {
+        Some(over_budget) => {
+            calls.rr_camera = rr_view.map(|view| (id, view));
+            rr::took(true);
+            over_budget
+        }
+        None => {
+            // Streamline refused Ray Reconstruction's evaluation after the constants said
+            // whether to start anew for it: SR needs its own answer (anew after Ray
+            // Reconstruction's frames, not after its own). Only where the two differ are the
+            // constants set a second time, and SR takes the frame whatever Streamline says of
+            // that ([`constants_set_again`]): returning here left the frame to neither upscaler,
+            // 30 times in a row before Ray Reconstruction is given up.
+            let anew = abi::boolean(camera.reset || rr::switching(false));
+            if by_rr_planned && anew != constants.reset {
+                constants.reset = anew;
+                // SAFETY: constants for this frame and viewport, set again before the evaluation.
+                let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+                if !constants_set_again(code) {
+                    once!(
+                        warn,
+                        "DLSS: slSetConstants a second time for a frame Ray Reconstruction refused: {} ({code}); DLSS SR takes the frame with the constants as they were set for Ray Reconstruction",
+                        abi::result_name(code)
+                    );
+                }
+            }
+            rr::took(false);
+            // SAFETY: an open command list; inputs that live through the call.
+            let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+            let Some(over_budget) = evaluated(code) else {
+                return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+            };
+            over_budget
+        }
     };
     if let Some(began) = began {
         spent(T_UPSCALE, began);
@@ -2915,7 +3076,9 @@ pub fn upscaler_destroyed(context: usize) {
     let mut calls = calls();
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    rr::free(sl, &viewport);
     calls.last = None;
+    calls.rr_camera = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -4336,6 +4499,18 @@ mod tests {
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
         *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A frame Ray Reconstruction refused goes to SR with SR's own `reset`: Streamline answers
+    /// those other constants with "duplicated constants" and has taken them all the same; that
+    /// answer must not leave the frame without an upscaler.
+    #[test]
+    fn other_constants_for_a_frame_count_as_set_on_streamlines_duplicate_answer() {
+        assert_eq!(abi::RESULT_DUPLICATED_CONSTANTS, 27, "sl::Result::eErrorDuplicatedConstants of 2.14.16");
+        assert!(constants_set_again(abi::RESULT_OK));
+        assert!(constants_set_again(abi::RESULT_DUPLICATED_CONSTANTS));
+        assert!(!constants_set_again(26), "missing constants");
+        assert!(!constants_set_again(abi::RESULT_WARN_OUT_OF_VRAM));
     }
 
     /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is

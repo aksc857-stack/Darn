@@ -114,10 +114,10 @@ with a PlayStation pad connected or mouse and keyboard on)
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
 bindings file keeps the gamepad pictures.
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
+- The first start asks once whether to download NVIDIA's DLSS, Ray
+  Reconstruction and frame generation files (about 120 MB) from NVIDIA's own
+  GitHub. They are NVIDIA's and are not part of this program; say no and the
+  game still runs, with its own upscaling and no frame generation.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\darner`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without
@@ -782,7 +782,7 @@ Settings marked *Advanced* are tuned already: change one only to test a problem,
 it back if nothing improves. Each group ends with the settings that only add logging or are
 for tests; they don't change how the game plays.
 
-<details><summary><b>Picture and upscaling</b> (27 settings)</summary>
+<details><summary><b>Picture and upscaling</b> (28 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -795,10 +795,11 @@ for tests; they don't change how the game plays.
 | `DARNER_SHADOW_LIFT` | 0 to 0.3 (0.03 = 10% in the menu) | 0 (off) | Brightens the darkest pixels of the picture before the HUD is drawn. For scenes that look too dark on your screen. Changes live. Also in F1: LIGHTING > GRAY SHADOW LIFT. | None. |
 | `DARNER_MIP_BIAS` | empty = the game's own, auto, auto-soft, or a number such as -1.5 | off (not set) | Adds a texture LOD bias to the samplers the game makes, so textures stay sharper under DLSS. `auto` is NVIDIA's advice for DLSS (log2 of render width over display width, minus 1; about -2.0 at 720p to 1440p), `auto-soft` leaves out the minus 1, a number is added as it is. Comparison, min/max and point samplers and ones without mips are left alone. Changes live for samplers made from then on (full effect at the next start). Also in F1: PICTURE > TEXTURE LOD BIAS. | A larger minus is sharper but can shimmer and flicker in motion. Can cost frame rate: on an RTX 4070 Ti at 2K output (the reporter's wording) on Series X with DLSS Performance, AUTO gave roughly 2 fps (9 %) less than OFF in one player's uneven runs (#121). Try AUTO SOFT or OFF if frame rate matters more. |
 | `DARNER_EXPOSURE` | -2 to 2 (EV; the menu offers -1, -0.5, 0, 0.5, 1) | 0 (off) | Scales the picture's light by 2 to the power of this number (+1 is twice as bright, -1 half), before the HUD is drawn. Output side only: the game's own exposure and its adaptation speed are not changed. Changes live. Also in F1: LIGHTING > EXPOSURE. | None. |
+| `DARNER_RR` | 1 = on | off | DLSS Ray Reconstruction replaces Super Resolution. Enable DLSS and ray tracing, then select **F1 → Picture → Ray Reconstruction** and restart. Darner keeps the title's spatial filters if the Streamline startup check fails. | Measured on an RTX 5070 Ti at 4K output: about 4 ms more GPU time per frame in DLSS Performance (DLSS pass 4.0 ms vs 1.9 ms; 2 to 6% lower FPS, +0.4 to 0.5 GB VRAM), and about 19% lower FPS in DLSS Quality from full-grid ray tracing at 1440p. |
 | `DARNER_COMPOSE_NAN` | 0 = off | on (not set) | *Advanced.* When the display layers are put together, invalid colour values do not come out black. | Not measured. |
 | `DARNER_DEPTH_TWINS` | 0, stencil, nodepth | on (not set) | *Advanced.* Depth textures that shaders also write get a colour twin the PC side can write, copied back and forth. 0 makes none (those views are left empty); stencil only for formats with a stencil part; nodepth none for the depth part of such formats. | Not measured. |
 | `DARNER_TWIN_VIA_BUFFER` | 1 = on | off (not set) | *Advanced, a test.* Depth textures without a stencil part are copied to and from their colour twin through a buffer, one slice and mip at a time, as the stencil ones are, not by one copy between a depth and a colour texture. For AMD cards that hang right after new depth twins are made. | Not measured: a little more copying where twins change sides. |
-| `DARNER_DLSS` | 1 = on | 1 (on) in darner.exe when NVIDIA's DLSS files are present and the DLSS row is not OFF; off otherwise | *Advanced.* NVIDIA DLSS does the game's upscaling instead of its own upscaler. darner.exe sets it from the F1 DLSS row (and asks once to download NVIDIA's files, about 70 MB); change that row rather than this. Also in F1: PICTURE > DLSS. | Faster than OFF at the same output size, since the game draws a smaller picture (except DLAA). |
+| `DARNER_DLSS` | 1 = on | 1 (on) in darner.exe when NVIDIA's DLSS files are present and the DLSS row is not OFF; off otherwise | *Advanced.* NVIDIA DLSS does the game's upscaling instead of its own upscaler. darner.exe sets it from the F1 DLSS row (and asks once to download NVIDIA's files, about 120 MB); change that row rather than this. Also in F1: PICTURE > DLSS. | Faster than OFF at the same output size, since the game draws a smaller picture (except DLAA). |
 | `DARNER_DLSS_JITTER` | x,y multipliers | 1,1 | *Advanced.* Scales or flips the camera jitter given to DLSS, for when a run needs a sign fix. | None. |
 | `DARNER_DLSS_MODE` | dlaa, quality, balanced, performance, ultraperformance | quality | *Advanced.* The size the game draws at before DLSS (or another upscaler) brings it to full size: quality is the largest and sharpest, ultraperformance the smallest; dlaa draws at full size. darner.exe sets it from the F1 DLSS row; DLAA becomes quality on Series S and where the full-size picture has no room (the 4K output). Also in F1: PICTURE > DLSS. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest; DLAA is the slowest. |
 | `DARNER_DLSS_MV` | x,y multipliers | 1,1 | *Advanced.* Scales or flips the motion vectors given to DLSS, for when a run needs a sign fix. | None. |
@@ -1705,7 +1706,7 @@ For logs and tests:
 | `DARNER_GAME_DIR` | a folder path | not set | The folder of your own copy of the game, for Play-Darner.cmd and the developer tools (which otherwise read it from darner.toml). | None. |
 | `DARNER_HOME` | a folder path | %LOCALAPPDATA%\darner | The folder for everything of ours: settings, logs, shader caches, saves and downloads. Useful when C: is full (e.g. setx DARNER_HOME D:\darner). F1, TOOLS, DARNER FOLDER picks one too: the next start copies settings, saves and downloads there (the old folder is kept) and moves the shader cache. A variable set in Windows wins over F1's pick. Set it as a Windows environment variable, not in the settings file, which lives in this folder. | None. |
 | `DARNER_SHADER_CACHE_DAYS` | a number of days | off (not set: nothing removed) | Removes translated shaders not used for that many days from the shader cache. A cache kept across many versions reached 2.7 GB. | Saves disk space; removed shaders are built again if needed. |
-| `DARNER_STREAMLINE_DIR` | a folder path | found automatically: %LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64 (where darner get-dlss puts them), or beside darner.exe | The folder with NVIDIA's Streamline, DLSS and frame generation files. Only needed if you keep them somewhere else. | None. |
+| `DARNER_STREAMLINE_DIR` | a folder path | found automatically: %LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64 (where darner get-dlss puts them), or beside darner.exe | The folder with NVIDIA's Streamline, DLSS, Ray Reconstruction and frame generation files. Only needed if you keep them somewhere else. | None. |
 | `DARNER_ARCHIVE_CHECK` | 0 = skip the check | on (checked) | *Advanced.* Before the known game build starts, its .rpf archives are checked: each must be beside the executable and start as a valid archive. A missing or damaged one (for example from a resumed download) stops the start with a message naming it; 0 skips this check. | None. |
 | `DARNER_CONFIG` | a file path | darner.toml | *Advanced.* Which config file (darner.toml) names the game, cache and save folders, for the developer tools and runs that do not set them otherwise. | None. |
 | `DARNER_DSTORAGE_BUFFERS` | 0 = off | on (not set) | *Advanced.* Each loading worker keeps a few of its read buffers for the next read instead of getting fresh memory every time. Loading data is the same either way. | On is faster loading (less memory work for Windows). |
@@ -2326,7 +2327,7 @@ close" after 4-20 minutes.
   something in testing were switched off again and listed by name in the
   notes.
 - **NVIDIA's and AMD's files come from NVIDIA and AMD**: the first start asks
-  once (about 70 MB from NVIDIA, about 85 MB from AMD), checks their
+  once (about 120 MB from NVIDIA, about 85 MB from AMD), checks their
   signatures, and the game still runs if you say no. Their licences don't let
   a repository carry them. `Get-NVIDIA-DLSS.cmd` does the same for a build of
   your own.
@@ -2469,7 +2470,7 @@ Agility SDK installed.
 git clone https://git.gtahub.st/TrustNo1/Darner
 cd Darner
 copy darner.example.toml darner.toml      # then set game_dir to your dump's folder, outside this one
-.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
+.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS, Ray Reconstruction and frame generation files, about 120 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
 scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```

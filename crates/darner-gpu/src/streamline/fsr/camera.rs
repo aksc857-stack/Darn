@@ -95,7 +95,7 @@ impl Sample {
         }
         Some(Self {
             pose: Pose {
-                position: vec3(words, 48),
+                position: vec3(words, 48).map(|offset| -offset),
                 right: axes[0],
                 up: axes[1],
                 forward: axes[2].map(|value| -value),
@@ -214,7 +214,7 @@ mod tests {
     fn decodes_world_axes_and_rejects_non_inverse_matrices() {
         let mut words = words();
         let sample = Sample::decode(&words, [1920.0, 1080.0]).unwrap();
-        assert_eq!(sample.pose.position, [20.0, 40.0, -10.0]);
+        assert_eq!(sample.pose.position, [-20.0, -40.0, 10.0]);
         assert_eq!(sample.pose.right, [0.0, 1.0, 0.0]);
         assert_eq!(sample.pose.up, [-1.0, 0.0, 0.0]);
         assert_eq!(sample.pose.forward, [0.0, 0.0, -1.0]);

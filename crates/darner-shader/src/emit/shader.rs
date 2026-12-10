@@ -410,6 +410,8 @@ pub const USER_GROUP_BASE: u32 = 0x110;
 /// Darner's [`USER_PIXEL_MASK`]: a host that sets one sets both.
 /// (`sites::USER_RTAS` is to take 0x112 to 0x115.)
 pub const USER_QUAD_MASK: u32 = 0x111;
+pub const USER_REFLECTION_FRAME: u32 = 0x118;
+pub const USER_REFLECTION_RESOLVE: u32 = 0x119;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

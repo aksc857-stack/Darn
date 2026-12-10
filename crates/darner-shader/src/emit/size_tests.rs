@@ -383,6 +383,37 @@ fn a_packed_word_is_stored_bit_for_bit() {
     }
 }
 
+#[test]
+fn a_view_join_preserves_packed_and_float_texels() {
+    for integer in [true, false] {
+        let words = [
+            0x7E00_0280, 0x7E02_0280, // v[0:1] = (0, 0)
+            0xBF06_8000 | (u32::from(!integer) << 8), // compare the table base with 0 or 1
+            0xBF84_0009, // s_cbranch_scc0 to the float view
+            0xF40C_0201, 0xFA00_0000 + 32 * u32::from(!integer),
+            0x7E0C_02FF, 0x7F80_0000,
+            0x3806_0C81, // v_or_b32 v3, 1, v6
+            0x7E08_0303, 0x7E0A_0303, 0x7E0C_0303,
+            0xBF82_0006, // s_branch to the shared store
+            0xF40C_0201, 0xFA00_0000 + 32 * u32::from(integer),
+            0x7E06_02F2, 0x7E08_0280, 0x7E0A_02F0, 0x7E0C_0280,
+            0xF020_1F08, 0x0002_0300, // image_store v[3:6], v[0:1], s[8:15]
+            0xBE84_0380, 0xBE85_0380,
+        ];
+        let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+        let packed = View::UintTextureUav(1, 1);
+        let float = View::TextureUav(1, 1);
+        let [first, second] = if integer { [packed, float] } else { [float, packed] };
+        for (label, got) in run(&shader, &[first, second, View::RawUav(2)]) {
+            if integer {
+                assert_eq!(got[0], 0x7F80_0001, "{label}");
+            } else {
+                assert_eq!(got, [1.0f32.to_bits(), 0, 0.5f32.to_bits(), 0], "{label}");
+            }
+        }
+    }
+}
+
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
 /// view is globally coherent on the host, as is every access to it.
 #[test]

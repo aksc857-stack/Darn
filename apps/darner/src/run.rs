@@ -560,7 +560,7 @@ pub fn run(
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `DARNER_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
-    apply_title_patches(&mut prepared, build, upscaler.is_none())?;
+    apply_title_patches(&mut prepared, build, upscaler.is_none(), available.ray_reconstruction)?;
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
@@ -693,7 +693,18 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_s_asked().or(s_4k.then_some(heap_budget::S_4K_SCENE_POOL)).filter(|_| !series_x) {
+    let rr_full_grid = available.ray_reconstruction
+        && build.is_some_and(|b| !b.rr_patches.is_empty());
+    let pool_s = heap_budget::scene_pool_s_asked().or_else(|| {
+        [
+            s_4k.then_some(heap_budget::S_4K_SCENE_POOL),
+            rr_full_grid.then_some(heap_budget::RR_FULL_GRID_SCENE_POOL_S),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    });
+    let images = match pool_s.filter(|_| !series_x) {
         Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
             Ok(()) => {
                 println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
@@ -706,7 +717,16 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
+    let pool_x = heap_budget::scene_pool_asked().or_else(|| {
+        [
+            wide.map(|(_, pool)| (pool + if rr_full_grid { heap_budget::RR_FULL_GRID_WIDE_EXTRA_MB } else { 0 }) * 16),
+            rr_full_grid.then_some(heap_budget::RR_FULL_GRID_SCENE_POOL),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    });
+    let images = match pool_x.filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
@@ -3340,7 +3360,7 @@ fn hex_str(bytes: &[u8]) -> String {
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
-/// choice left alone), then
+/// choice left alone), its denoiser patches, then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
@@ -3350,6 +3370,7 @@ fn apply_title_patches(
     prepared: &mut darner_loader::PreparedImage,
     build: Option<&darner_game::KnownBuild>,
     own_upscaler: bool,
+    ray_reconstruction: bool,
 ) -> Result<()> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
@@ -3359,6 +3380,16 @@ fn apply_title_patches(
         for p in build.map_or(&[][..], |b| b.patches) {
             patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
             names.push(p.name.to_owned());
+        }
+    }
+    if ray_reconstruction {
+        if let Some(sites) = build.map(|b| b.rr_patches).filter(|sites| !sites.is_empty()) {
+            for p in sites {
+                patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+                names.push(format!("DARNER_RR=1, {}", p.name));
+            }
+        } else {
+            println!("title patch    DARNER_RR=1: Ray Reconstruction patches are not known for this build");
         }
     }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
@@ -3382,6 +3413,9 @@ fn apply_title_patches(
         return Ok(());
     }
     prepared.patch(&patches)?;
+    let rr_patched = ray_reconstruction && build.is_some_and(|b| !b.rr_patches.is_empty());
+    let direct_owners = rr_patched && std::env::var_os("DARNER_HW_RT").is_some_and(|value| value == "1");
+    darner_hle::streamline::set_reflection_routes(rr_patched, direct_owners);
     for ((rva, old, new), name) in patches.iter().zip(names) {
         println!(
             "title patch    +{rva:#x} {name}: {} -> {}",

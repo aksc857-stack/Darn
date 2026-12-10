@@ -642,6 +642,21 @@ fn shader_variant_with(
         }
     }
     let key = conservative_key(key, conservative);
+    let mut key = key;
+    for (active, tag) in [
+        (emit::keep_all_rays_for(container), b"DARNER_RR keep all opaque and glass rays".as_slice()),
+        (emit::sample_cycle_for(container), b"DARNER_RR sample cycle 64"),
+        (emit::ray_numbers_for(container), b"DARNER_RR ray numbers PCG3D"),
+        (emit::reflection_dither_for(container), b"DARNER_RR reflection dither"),
+        (emit::raw_reflection_for(container), b"DARNER_RR raw reflection"),
+    ] {
+        if active {
+            let mut variant = blake3::Hasher::new();
+            variant.update(&key);
+            variant.update(tag);
+            key = *variant.finalize().as_bytes();
+        }
+    }
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1572,6 +1587,8 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Keyed per shader for the reflection prepasses, cull, resolves, and material masks.
+            "DARNER_RR",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
             // In `host_settings` (triangles only, with DARNER_HW_RT=1).

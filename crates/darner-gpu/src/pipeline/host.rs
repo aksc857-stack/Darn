@@ -798,7 +798,7 @@ impl HostPipeline {
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES
                             || slot == darner_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == darner_shader::emit::SLOT_MEMORY
-                            // (a hardware ray tracing structure, `DARNER_HW_RT`)
+                            // (a hardware ray tracing structure, `DARNER_HW_RT`; the legacy side's is a table, below)
                             || (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
                             // (a host structure of the port source's sites form, `t242..`; a structure is
@@ -811,7 +811,10 @@ impl HostPipeline {
                         rooted.push(params.len());
                         rooted_at.push((bound.len(), out.len() - 1));
                     }
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    let tlas = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX).contains(&slot)
+                        && crate::hwrt::ordered_tlas();
+                    if tlas || ((uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs()) {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
