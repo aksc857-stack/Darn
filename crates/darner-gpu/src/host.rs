@@ -11608,18 +11608,16 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, prelude_sends.as_mut());
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
         // When helper lists are coalesced into this submission's `GRAPHICS`
         // batch, their fence signal is the submission's own `send_groups`
         // signal (recorded into `sends_at` below under the submission lock).
-        let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|p| !p.is_empty()) {
-            self.sends_made.swap(false, Ordering::Relaxed)
-        } else {
-            self.sends_signal(&mut submitted, late);
-            false
-        };
+        // Taking the mark here leaves the `sends_signal` below nothing to do.
+        let defer_sends_signal =
+            prelude_sends.as_ref().is_some_and(|p| !p.is_empty()) && self.sends_made.swap(false, Ordering::Relaxed);
+        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            lists.push(Some(check));
+        }
+        self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
