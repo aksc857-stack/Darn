@@ -18038,7 +18038,7 @@ impl Host {
     }
 
     /// Whether the active adapter is a Turing or Ampere NVIDIA GPU (no native FP8 Tensor
-    /// Cores); picks DLSS's default preset ([`crate::dlss`]). Port of larpcity/larp#2546.
+    /// Cores); picks DLSS's default preset ([`crate::dlss`]).
     pub(crate) fn is_pre_ada_nvidia(&self) -> bool {
         static PRE_ADA: OnceLock<bool> = OnceLock::new();
         *PRE_ADA.get_or_init(|| {

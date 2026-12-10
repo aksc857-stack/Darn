@@ -1995,7 +1995,7 @@ mod tests {
         for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA A100", "NVIDIA GeForce RTX 3080 Ti Laptop GPU", "NVIDIA RTX A5000", "Quadro RTX 4000", "Quadro RTX 5000", "NVIDIA GeForce RTX 3050 Laptop GPU"] {
             assert!(is_pre_ada_nvidia_adapter(0x10de, 0, name), "{name}");
         }
-        // Same names by PCI id (Altroo, larpcity/larp#2546).
+        // Same names by PCI id (name list from Altroo).
         assert!(is_pre_ada_nvidia_adapter(0x10de, 0x1eb1, "Quadro RTX 4000"));
         assert!(is_pre_ada_nvidia_adapter(0x10de, 0x1eb0, "Quadro RTX 5000"));
         assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 3050 A Laptop GPU"));
