@@ -362,7 +362,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             break;
         }
         if todo.len() == before || round == ROUNDS {
-            println!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len());
             break;
         }
         println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
@@ -388,6 +387,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &names, &marks, &made, &done_out)?;
         }
     }
+    // Check after saving any completed shared work. The caller treats success
+    // as permission to write the finished-preload marker.
+    anyhow::ensure!(
+        todo.is_empty(),
+        "{} pipelines received no worker result; preload is incomplete and the next pass can retry them",
+        todo.len()
+    );
     Ok(())
 }
 
