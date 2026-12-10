@@ -50,7 +50,7 @@ float lin_max(float3 t) {
 }
 // Back to linear. The inverse blows up near 1 (t = 0.999 is 999x), so the result
 // is held under a local ceiling from the neighbourhood's brightest linear
-// channel: lim * 1.25 + 0.25, the bound VODKA (GPL-3.0, skuza-oss/vodka) uses.
+// channel: lim * 1.25 + 0.25, so nothing rises past what its neighbours hold.
 float3 store(float3 t, float lim) {
     t = clamp(t, 0.0, 0.999);
     float3 c = t / max(1.0 - max(max(t.r, t.g), t.b), 1e-3);
