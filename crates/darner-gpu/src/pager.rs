@@ -187,6 +187,33 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Whether `DARNER_STREAM_POOL=native` is set: the automatic budget then lowers
+/// the ten category budgets only and leaves the title's own pool budget, as
+/// the pool also admits loads the title's fit cannot thin (the title's
+/// resources for opening a map, say), and lowering it to a third of the card
+/// leaves those loads refused again and again with no category to thin. Read
+/// once at the start: a budget stepped while the title runs is retried
+/// tens of thousands of times a frame (`crate::cardmem`). A budget the
+/// launch asked for (`--stream-budget`, `stream_budget`) is the player's
+/// word and always lowers the pool as before. Off by default.
+fn native_pool_asked() -> bool {
+    static ASKED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| darner_core::switch::word("DARNER_STREAM_POOL", &["native"]).is_some());
+    *ASKED
+}
+
+/// Whether the pool budget is lowered too: not for an automatic budget with
+/// the native pool asked for ([`native_pool_asked`]).
+fn lowers_pool(asked_by_launch: bool, native_pool: bool) -> bool {
+    asked_by_launch || !native_pool
+}
+
+/// A category's budget `old` in the ratio of `target` to the pool's `own`,
+/// to a multiple of 64 KiB.
+fn scaled_category(old: u64, target: u64, own: u64) -> u64 {
+    ((u128::from(old) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -228,6 +255,7 @@ fn budget_from(from: u8) -> &'static str {
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let by_launch = asked != 0;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -256,22 +284,37 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scaled_category(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(from, Relaxed);
+    let pool = lowers_pool(by_launch, native_pool_asked());
+    if pool {
+        // SAFETY: the title's pool budget, as above.
+        unsafe { (t.budget as *mut u64).write_volatile(asked) };
+        BUDGET_FROM.store(from, Relaxed);
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if pool {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's pool budget stays {} MB (DARNER_STREAM_POOL=native); its category budgets \
+             lowered for {} MB ({}), from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1298,6 +1341,29 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn native_pool_lowers_categories_only_for_the_automatic_budget() {
+        const MIB: u64 = 1 << 20;
+        // Off (the default) or asked at launch: the pool is lowered as before.
+        assert!(lowers_pool(false, false));
+        assert!(lowers_pool(true, false));
+        assert!(lowers_pool(true, true));
+        // Native pool with the automatic budget: the pool stays.
+        assert!(!lowers_pool(false, true));
+        // The categories scale in the ratio of the target to the pool in both
+        // modes: 8 GB card, auto 2048 MB of a 3977 MB pool.
+        let own = 3977 * MIB;
+        let target = auto_stream_budget(0, 8 << 30, 8 << 30) & !0xFFFF;
+        assert_eq!(target, ((8u64 << 30) / 3) & !0xFFFF);
+        let cat = scaled_category(1000 * MIB, target, own);
+        assert_eq!(cat & 0xFFFF, 0);
+        assert!(cat < 1000 * MIB && cat > 600 * MIB);
+        assert_eq!(scaled_category(0, target, own), 0);
+        assert_eq!(scaled_category(own, own, own), own & !0xFFFF);
+        // The ratio is the same whatever the pool does.
+        assert_eq!(scaled_category(500 * MIB, 2048 * MIB, 4096 * MIB), 250 * MIB);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
