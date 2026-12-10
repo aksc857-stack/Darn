@@ -535,7 +535,7 @@
         "look.start.shadow_lift.label": "Relèvement gris des ombres",
         "look.start.shadow_lift.max": "100 % (max.)",
         "look.start.shadow_lift.off": "0 % (désactivé)",
-        "look.start.sharpener.about": "Ce qui rend net l'image de DLSS, selon l'intensité de netteté : NIS suit les contours, CAS (AMD Contrast Adaptive Sharpening) affine aussi les textures fines. Immédiat ; rien sans DLSS.",
+        "look.start.sharpener.about": "Ce qui rend net l'image de DLSS, selon l'intensité de netteté : NIS suit les contours, CAS (AMD Contrast Adaptive Sharpening) affine aussi les textures fines. RCAS (la netteté robuste d'AMD FSR 1) ne crée pas de halos. Immédiat ; rien sans DLSS.",
         "look.start.sharpener.label": "Filtre de netteté",
         "look.start.skip_intro.about": "Passe les vidéos jouées une fois (logos, intros), ou toutes les vidéos, y compris celles du menu.",
         "look.start.skip_intro.label": "Passer les vidéos d'intro",

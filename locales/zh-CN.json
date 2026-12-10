@@ -535,7 +535,7 @@
         "look.start.shadow_lift.label": "灰色阴影提亮",
         "look.start.shadow_lift.max": "100%（最大）",
         "look.start.shadow_lift.off": "0%（关）",
-        "look.start.sharpener.about": "按锐化强度锐化 DLSS 画面的方式：NIS 跟随边缘，CAS（AMD 对比度自适应锐化）也会锐化细节纹理。立即生效；未开 DLSS 时无效。",
+        "look.start.sharpener.about": "按锐化强度锐化 DLSS 画面的方式：NIS 跟随边缘，CAS（AMD 对比度自适应锐化）也会锐化细节纹理。RCAS（AMD FSR 1 的稳健锐化）不会产生光晕。立即生效；未开 DLSS 时无效。",
         "look.start.sharpener.label": "锐化滤镜",
         "look.start.skip_intro.about": "跳过只播放一次的视频（标志、片头），或包括菜单视频在内的所有视频。",
         "look.start.skip_intro.label": "跳过片头视频",

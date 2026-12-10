@@ -531,7 +531,7 @@
         "look.start.shadow_lift.label": "Elevação cinza das sombras",
         "look.start.shadow_lift.max": "100% (máximo)",
         "look.start.shadow_lift.off": "0% (desligado)",
-        "look.start.sharpener.about": "O que aguça a imagem do DLSS, conforme a intensidade de nitidez: NIS segue as bordas, CAS (AMD Contrast Adaptive Sharpening) aguça também a textura fina. Vale na hora; nada sem DLSS.",
+        "look.start.sharpener.about": "O que aguça a imagem do DLSS, conforme a intensidade de nitidez: NIS segue as bordas, CAS (AMD Contrast Adaptive Sharpening) aguça também a textura fina. RCAS (o aguçamento robusto do AMD FSR 1) não cria halos. Vale na hora; nada sem DLSS.",
         "look.start.sharpener.label": "Filtro de nitidez",
         "look.start.skip_intro.about": "Pula os vídeos que tocam uma vez (logos, intros) ou todos, inclusive os do menu.",
         "look.start.skip_intro.label": "Pular vídeos de introdução",

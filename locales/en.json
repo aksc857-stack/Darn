@@ -532,7 +532,7 @@
         "look.start.shadow_lift.label": "Gray shadow lift",
         "look.start.shadow_lift.max": "100% (most)",
         "look.start.shadow_lift.off": "0% (off)",
-        "look.start.sharpener.about": "What sharpens the picture DLSS makes, by Sharpen amount: NIS follows edges, CAS (AMD Contrast Adaptive Sharpening) sharpens fine texture too. Takes effect at once; nothing without DLSS.",
+        "look.start.sharpener.about": "What sharpens the picture DLSS makes, by Sharpen amount: NIS follows edges, CAS (AMD Contrast Adaptive Sharpening) sharpens fine texture too. RCAS (AMD FSR 1's robust sharpening) never overshoots into halos. Takes effect at once; nothing without DLSS.",
         "look.start.sharpener.label": "Sharpener",
         "look.start.skip_intro.about": "Skips the movies that play once (logos, intros), or all movies including the looping menu ones.",
         "look.start.skip_intro.label": "Skip intro videos",

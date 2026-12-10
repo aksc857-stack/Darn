@@ -529,7 +529,7 @@
     "look.start.shadow_lift.label": "Серый подъём теней",
     "look.start.shadow_lift.max": "100% (макс.)",
     "look.start.shadow_lift.off": "0% (выкл)",
-    "look.start.sharpener.about": "Чем повышается резкость картинки DLSS, по силе резкости: NIS следует краям, CAS (AMD Contrast Adaptive Sharpening) повышает резкость и мелких текстур. Действует сразу; без DLSS ничего.",
+    "look.start.sharpener.about": "Чем повышается резкость картинки DLSS, по силе резкости: NIS следует краям, CAS (AMD Contrast Adaptive Sharpening) повышает резкость и мелких текстур. RCAS (устойчивая резкость AMD FSR 1) не даёт ореолов. Действует сразу; без DLSS ничего.",
     "look.start.sharpener.label": "Фильтр резкости",
     "look.start.skip_intro.about": "Пропускает видео, которые играют один раз (логотипы, заставки), или все видео, включая видео меню.",
     "look.start.skip_intro.label": "Пропускать вступительные видео",

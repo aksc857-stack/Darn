@@ -532,7 +532,7 @@
         "look.start.shadow_lift.label": "Gri gölge kaldırma",
         "look.start.shadow_lift.max": "%100 (en yüksek)",
         "look.start.shadow_lift.off": "%0 (kapalı)",
-        "look.start.sharpener.about": "DLSS görüntüsünü neyin keskinleştirdiği, keskinlik miktarına göre: NIS kenarları izler, CAS (AMD Contrast Adaptive Sharpening) ince dokuyu da keskinleştirir. Hemen etkili; DLSS olmadan hiçbir şey.",
+        "look.start.sharpener.about": "DLSS görüntüsünü neyin keskinleştirdiği, keskinlik miktarına göre: NIS kenarları izler, CAS (AMD Contrast Adaptive Sharpening) ince dokuyu da keskinleştirir. RCAS (AMD FSR 1'in sağlam keskinleştirmesi) hale oluşturmaz. Hemen etkili; DLSS olmadan hiçbir şey.",
         "look.start.sharpener.label": "Keskinleştirici",
         "look.start.skip_intro.about": "Bir kez oynayan videoları (logolar, girişler) ya da menüdekiler dahil tüm videoları atlar.",
         "look.start.skip_intro.label": "Giriş videolarını atla",

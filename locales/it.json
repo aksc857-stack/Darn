@@ -532,7 +532,7 @@
         "look.start.shadow_lift.label": "Schiarimento grigio delle ombre",
         "look.start.shadow_lift.max": "100% (massimo)",
         "look.start.shadow_lift.off": "0% (off)",
-        "look.start.sharpener.about": "Cosa rende nitida l'immagine di DLSS, secondo l'intensità di nitidezza: NIS segue i bordi, CAS (AMD Contrast Adaptive Sharpening) affina anche le trame fini. Subito; nulla senza DLSS.",
+        "look.start.sharpener.about": "Cosa rende nitida l'immagine di DLSS, secondo l'intensità di nitidezza: NIS segue i bordi, CAS (AMD Contrast Adaptive Sharpening) affina anche le trame fini. RCAS (la nitidezza robusta di AMD FSR 1) non crea aloni. Subito; nulla senza DLSS.",
         "look.start.sharpener.label": "Filtro di nitidezza",
         "look.start.skip_intro.about": "Salta i video riprodotti una volta (loghi, intro) o tutti i video, anche quelli del menu.",
         "look.start.skip_intro.label": "Salta i video introduttivi",

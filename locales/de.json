@@ -535,7 +535,7 @@
         "look.start.shadow_lift.label": "Graue Schattenanhebung",
         "look.start.shadow_lift.max": "100 % (max.)",
         "look.start.shadow_lift.off": "0 % (aus)",
-        "look.start.sharpener.about": "Was das DLSS-Bild schärft, um die Schärfestärke: NIS folgt Kanten, CAS (AMD Contrast Adaptive Sharpening) schärft auch feine Texturen. Wirkt sofort; ohne DLSS nichts.",
+        "look.start.sharpener.about": "Was das DLSS-Bild schärft, um die Schärfestärke: NIS folgt Kanten, CAS (AMD Contrast Adaptive Sharpening) schärft auch feine Texturen. RCAS (AMDs robuste FSR-1-Schärfung) überschwingt nicht zu Lichthöfen. Wirkt sofort; ohne DLSS nichts.",
         "look.start.sharpener.label": "Schärfefilter",
         "look.start.skip_intro.about": "Überspringt einmalige Videos (Logos, Intros) oder alle Videos, auch die im Menü.",
         "look.start.skip_intro.label": "Intro-Videos überspringen",

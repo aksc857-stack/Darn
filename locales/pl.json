@@ -531,7 +531,7 @@
         "look.start.shadow_lift.label": "Szare rozjaśnienie cieni",
         "look.start.shadow_lift.max": "100% (maks.)",
         "look.start.shadow_lift.off": "0% (wył.)",
-        "look.start.sharpener.about": "Co wyostrza obraz DLSS, według siły wyostrzania: NIS podąża za krawędziami, CAS (AMD Contrast Adaptive Sharpening) wyostrza też drobne tekstury. Działa od razu; bez DLSS nic.",
+        "look.start.sharpener.about": "Co wyostrza obraz DLSS, według siły wyostrzania: NIS podąża za krawędziami, CAS (AMD Contrast Adaptive Sharpening) wyostrza też drobne tekstury. RCAS (odporne wyostrzanie AMD FSR 1) nie tworzy halo. Działa od razu; bez DLSS nic.",
         "look.start.sharpener.label": "Filtr wyostrzania",
         "look.start.skip_intro.about": "Pomija filmy odtwarzane raz (loga, intro) albo wszystkie filmy, także te w menu.",
         "look.start.skip_intro.label": "Pomijaj filmy wprowadzające",
