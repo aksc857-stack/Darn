@@ -16,6 +16,7 @@
 
 mod dfont;
 pub mod display;
+pub(crate) mod dprogress;
 pub mod dmenu;
 mod dstats;
 mod font;
@@ -247,6 +248,19 @@ pub(crate) fn hide_corner() {
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
+}
+
+/// Shows at the top in the middle, from the next present on, the picture `painter` paints
+/// (the shader progress popup, [`dprogress`]).
+pub(crate) fn show_painted_at_top(painter: Painter) {
+    put_content(Place::Top, Content::Painted(painter));
+}
+
+/// Whether the box at `place` stays undrawn while the middle shows something (the F10 menu
+/// or its classic panel): the top's box, which would lie over the menu. Hiding it is the
+/// simple rule that never overlaps at any output size; it comes back when the menu closes.
+fn yields_to_middle(place: Place, middle_shown: bool) -> bool {
+    place == Place::Top && middle_shown
 }
 
 /// Shows no panel at the top from the next present on.
@@ -985,6 +999,7 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| !super::yields_to_middle(place, SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire)))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1121,7 +1136,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            Place::Line | Place::Advice | Place::Notice => super::display::at(place, (f.Width, f.Height), (width, height)),
+            Place::Top | Place::Line | Place::Advice | Place::Notice => super::display::at(place, (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -1132,7 +1147,16 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Place, Row, Span, Tone, yields_to_middle};
+
+    #[test]
+    fn the_top_box_is_hidden_only_while_the_middle_shows() {
+        assert!(yields_to_middle(Place::Top, true));
+        assert!(!yields_to_middle(Place::Top, false));
+        for place in [Place::Middle, Place::Corner, Place::Line, Place::Advice, Place::Notice] {
+            assert!(!yields_to_middle(place, true), "{place:?}");
+        }
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {

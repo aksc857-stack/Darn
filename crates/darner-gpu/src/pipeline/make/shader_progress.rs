@@ -2,28 +2,22 @@
 //! the title stands on its loading screen waiting for its pipelines
 //! ([`super::wait_until_all_made`]) the screen is black, and with nothing
 //! on it a first run looked hung for minutes. The popup sits at the top
-//! centre in the look of the F10 menu: a title row, the count, a bar for
-//! the batch made so far, a thin bar splitting it into pipelines loaded
-//! from the cache and compiled ones, and the rate with the time left.
+//! centre drawn as the F10 menu is ([`crate::overlay::dprogress`]): a
+//! section name with the percentage, a bar for the batch made so far, the
+//! count and the rate with the time left, and a thin bar splitting the
+//! batch into pipelines loaded from the cache and compiled ones. It stays
+//! undrawn while the menu is open.
 //!
 //! It is on at the user's request (the plan: keep it on; the switch stays
 //! for a capture that must be clean). `DARNER_PORTED_HOLD=1` keeps its own
 //! panel ([`super::progress_panel`]).
 
-use crate::overlay::{Band, Panel, Row, Span, Tone};
+use crate::overlay::dprogress::{self, View};
 use std::sync::OnceLock;
 
 /// A batch smaller than this after the title's phases are built is not
 /// shown: a handful made in play would flash the popup.
 pub(super) const SHOWN_FROM: u64 = 10;
-
-/// Columns of the popup's grid.
-const COLUMNS: u16 = 44;
-
-/// The bar colours: the batch, pipelines loaded from the cache, compiled ones.
-const BATCH: [u8; 3] = [120, 170, 255];
-const CACHED: [u8; 3] = [110, 200, 140];
-const COMPILED: [u8; 3] = [240, 180, 90];
 
 /// Whether the popup is wanted: `DARNER_SHADER_PROGRESS`, on unless `0`
 /// (or `off`, `false`, `no`).
@@ -107,54 +101,38 @@ fn fraction(part: u64, whole: u64) -> u16 {
     (u128::from(part.min(whole)) * u128::from(u16::MAX) / u128::from(whole)) as u16
 }
 
-/// The popup: a title row, the count with its percentage, the batch bar,
-/// the thin cache/compiled bar, and the rate with the time left.
-pub(super) fn panel(s: Stats) -> Panel {
+/// The rate as the popup says it: whole pipelines a second from 10 up, else with a tenth.
+fn per_second(rate_tenths: u32) -> String {
+    if rate_tenths >= 100 { ((rate_tenths + 5) / 10).to_string() } else { format!("{}.{}", rate_tenths / 10, rate_tenths % 10) }
+}
+
+/// What the popup shows for `s`: a section name with the percentage, the batch bar, the count
+/// and the rate with the time left (or that it is being estimated), and the second bar.
+pub(super) fn view(s: Stats) -> View {
     use darner_core::i18n;
-    let percent = (s.made.min(s.of) * 100).checked_div(s.of).unwrap_or(100);
-    let count = format!("{} / {}  {percent}%", s.made, s.of);
-    let count_w = i18n::display_width(&count) as u16;
-    let batch = fraction(s.made, s.of);
-    let cached = fraction(s.cached, s.of);
-    let compiled = fraction(s.compiled, s.of).min(u16::MAX - cached);
+    let group = |n: u64| dprogress::grouped(n);
     let rate = match time_left(s.of, s.made, s.rate_tenths) {
-        Some(left) => {
-            let per_second = format!("{}.{}", s.rate_tenths / 10, s.rate_tenths % 10);
-            i18n::format("overlay.shaders_rate", &[&per_second, &left])
-        }
-        None => String::new(),
+        Some(left) => i18n::format("overlay.shaders_rate", &[&per_second(s.rate_tenths), &left]),
+        None => i18n::text("overlay.shaders_estimating").into(),
     };
-    let rate_w = i18n::display_width(&rate) as u16;
-    let mut counts = vec![
-        Span { column: 0, text: i18n::format("overlay.shaders_cached", &[&s.cached]), tone: Tone::Rgb(CACHED) },
-        Span { column: 0, text: i18n::format("overlay.shaders_compiled", &[&s.compiled]), tone: Tone::Rgb(COMPILED) },
-    ];
-    // The two counts side by side, the second after the first and a gap.
-    let first_w = i18n::display_width(&counts[0].text) as u16;
-    counts[1].column = first_w + 2;
-    if !rate.is_empty() {
-        counts.push(Span { column: COLUMNS.saturating_sub(rate_w), text: rate, tone: Tone::Dim });
+    let cached = fraction(s.cached, s.of);
+    View {
+        header: i18n::text("overlay.shaders_title").into(),
+        percent: (s.made.min(s.of) * 100).checked_div(s.of).unwrap_or(100) as u32,
+        count: format!("{} / {}", group(s.made), group(s.of)),
+        rate,
+        batch: fraction(s.made, s.of),
+        cached,
+        compiled: fraction(s.compiled, s.of).min(u16::MAX - cached),
+        cached_label: i18n::format("overlay.shaders_cached", &[&group(s.cached)]),
+        compiled_label: i18n::format("overlay.shaders_compiled", &[&group(s.compiled)]),
     }
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Title,
-                spans: vec![Span { column: 1, text: i18n::text("overlay.shaders_title").into(), tone: Tone::Heading }],
-            },
-            Row {
-                band: Band::Plain,
-                spans: vec![Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value }],
-            },
-            Row { band: Band::Meter { parts: vec![(batch, BATCH)], mark: None, thick: 4 }, spans: Vec::new() },
-            Row {
-                band: Band::Meter { parts: vec![(cached, CACHED), (compiled, COMPILED)], mark: None, thick: 2 },
-                spans: Vec::new(),
-            },
-            Row { band: Band::Plain, spans: counts },
-        ],
-    }
-    .fit(COLUMNS)
+}
+
+/// The popup's painter for `s`, for [`crate::overlay::show_painted_at_top`].
+pub(super) fn painter(s: Stats) -> crate::overlay::Painter {
+    let view = view(s);
+    std::sync::Arc::new(move |width, height| dprogress::paint(&view, width, height))
 }
 
 #[cfg(test)]
@@ -204,43 +182,48 @@ mod tests {
     }
 
     #[test]
-    fn panel_has_title_count_two_bars_and_counts() {
-        let p = panel(Stats { rate_tenths: 250, ..stats(50, 200, 30, 20) });
-        assert_eq!(p.rows.len(), 5);
-        assert_eq!(p.rows[0].band, Band::Title);
-        assert!(p.rows[1].spans[0].text.starts_with("50 / 200"));
-        assert!(p.rows[1].spans[0].text.ends_with("25%"));
-        match &p.rows[2].band {
-            Band::Meter { parts, .. } => assert_eq!(parts, &vec![(16383, BATCH)]),
-            other => panic!("{other:?}"),
-        }
-        match &p.rows[3].band {
-            Band::Meter { parts, .. } => assert_eq!(parts, &vec![(9830, CACHED), (6553, COMPILED)]),
-            other => panic!("{other:?}"),
-        }
-        // Both counts and the rate.
-        assert_eq!(p.rows[4].spans.len(), 3);
-        assert!(p.rows[4].spans[2].text.contains("25.0"));
+    fn the_view_has_percent_grouped_count_bars_and_rate() {
+        let v = view(Stats { rate_tenths: 250, ..stats(50, 200, 30, 20) });
+        assert_eq!(v.percent, 25);
+        assert_eq!(v.count, "50 / 200");
+        assert_eq!(v.batch, 16383);
+        assert_eq!((v.cached, v.compiled), (9830, 6553));
+        assert!(v.rate.contains("25") && v.rate.contains("0:06"), "{}", v.rate);
+        assert!(v.cached_label.contains("30") && v.compiled_label.contains("20"));
+        let big = view(stats(11_500, 23_000, 11_000, 500));
+        assert_eq!(big.count, "11,500 / 23,000");
+        assert_eq!(big.percent, 50);
     }
 
     #[test]
-    fn panel_without_a_rate_has_no_rate_span_and_0_of_0_is_full() {
-        let p = panel(stats(0, 0, 0, 0));
-        assert_eq!(p.rows[4].spans.len(), 2);
-        assert!(p.rows[1].spans[0].text.starts_with("0 / 0"));
-        match &p.rows[2].band {
-            Band::Meter { parts, .. } => assert_eq!(parts[0].0, u16::MAX),
-            other => panic!("{other:?}"),
-        }
+    fn the_rate_is_whole_from_ten_a_second() {
+        assert_eq!(per_second(1800), "180");
+        assert_eq!(per_second(100), "10");
+        assert_eq!(per_second(99), "9.9");
+        assert_eq!(per_second(5), "0.5");
+    }
+
+    #[test]
+    fn no_rate_yet_says_estimating_and_0_of_0_is_full() {
+        let v = view(stats(0, 0, 0, 0));
+        assert_eq!(v.rate, darner_core::i18n::text("overlay.shaders_estimating"));
+        assert_eq!(v.count, "0 / 0");
+        assert_eq!((v.batch, v.percent), (u16::MAX, 100));
     }
 
     #[test]
     fn bars_never_overrun() {
         // More loaded and compiled than the batch holds (counted from elsewhere).
-        let p = panel(stats(10, 10, 10, 10));
-        match &p.rows[3].band {
-            Band::Meter { parts, .. } => assert!(u32::from(parts[0].0) + u32::from(parts[1].0) <= u32::from(u16::MAX)),
-            other => panic!("{other:?}"),
-        }
+        let v = view(stats(10, 10, 10, 10));
+        assert!(u32::from(v.cached) + u32::from(v.compiled) <= u32::from(u16::MAX));
+    }
+
+    #[test]
+    fn the_painted_popup_fits_and_is_none_for_a_tiny_output() {
+        let paint = painter(Stats { rate_tenths: 1800, ..stats(11_500, 23_000, 11_000, 500) });
+        let (w, h, px) = paint(1920, 1080).expect("painted");
+        assert!(w <= 1920 / 3 && h <= 1080 / 4);
+        assert_eq!(px.len(), (w * h) as usize);
+        assert!(paint(100, 60).is_none());
     }
 }

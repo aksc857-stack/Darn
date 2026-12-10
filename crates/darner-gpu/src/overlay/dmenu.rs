@@ -115,7 +115,7 @@ const REPO: &str = "git.gtahub.st/trustno1/darner";
 
 /// The scale and size of the box for a picture `height` lines high: pixels a unit (1 at 1080
 /// lines), and the box's width and height.
-fn layout(height: u32) -> (f32, u32, u32) {
+pub(super) fn layout(height: u32) -> (f32, u32, u32) {
     let k = layout_scale(ui_scale(height.max(1))) as f32 / 117.0;
     (k, (BOX_W * k).round() as u32, (BOX_H * k).round() as u32)
 }

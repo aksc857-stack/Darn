@@ -1826,7 +1826,7 @@ fn progress() {
                 if shader_progress::wanted(AT_PHASES.load(Ordering::Relaxed), of) && shown_stats != Some(stats) {
                     shown_stats = Some(stats);
                     shown = Some((made, of, loading_cache));
-                    crate::overlay::show_at_top(shader_progress::panel(stats));
+                    crate::overlay::show_painted_at_top(shader_progress::painter(stats));
                 }
             }
         }
