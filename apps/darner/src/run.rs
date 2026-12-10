@@ -1049,6 +1049,19 @@ pub(crate) fn preload_menu_choices(settings: &Path) {
 
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Some(settings) = settings_file(exe) else { return (stream, card) };
+    // The earlier Darner's F1 choices (`darner-settings.txt`), once, before the menu's file is read.
+    if let Some(home) = darner_core::folders::home()
+        && let Some(t) = darner_hle::settings::take_from_main(&settings, &home)
+    {
+        println!(
+            "settings       earlier F1 choices from {}: {} taken ({}), {} left ({})",
+            darner_hle::settings::MAIN_FILE,
+            t.written.len(),
+            t.written.join(", "),
+            t.left.len(),
+            t.left.join(", ")
+        );
+    }
     let value = |key: &str| darner_hle::settings::menu_value(&settings, key);
     preload_menu_choices(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 24] = [

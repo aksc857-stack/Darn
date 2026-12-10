@@ -21,6 +21,7 @@
 mod advanced;
 mod extra;
 mod file;
+mod frommain;
 mod lighting;
 mod look;
 mod menu;
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use darner_game::hooks::SettingsManager;
 use darner_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub use frommain::{MAIN_FILE, Taken, take as take_from_main};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
