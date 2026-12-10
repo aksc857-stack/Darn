@@ -740,7 +740,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
     negate_jitter: bool,
 }
 
@@ -931,16 +930,37 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// The preset asked, as NGX's number. Set from `DARNER_DLSS_PRESET` at the
+/// first read and by the F1 menu after ([`set_preset`]).
+fn preset_cell() -> &'static AtomicU32 {
+    static CELL: OnceLock<AtomicU32> = OnceLock::new();
+    CELL.get_or_init(|| AtomicU32::new(read_preset(std::env::var("DARNER_DLSS_PRESET").ok().as_deref())))
+}
+
 /// The preset asked (`DARNER_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
-    let value = std::env::var("DARNER_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+/// A value NGX does not know is said, and M is asked.
+fn read_preset(value: Option<&str>) -> u32 {
+    parse_preset(value).unwrap_or_else(|v| {
         tracing::warn!(
             "DARNER_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
         );
         PRESET_M
     })
+}
+
+/// The preset asked now. A feature is made with it ([`make_feature`]) and
+/// made again when it no longer matches ([`dispatch`]).
+fn preset() -> u32 {
+    preset_cell().load(Relaxed)
+}
+
+/// The F1 menu's DLSS model row changed to `value` (`default`, or a letter):
+/// the next dispatch makes the feature again if the preset differs from the
+/// one it was made with. Unchanged: nothing is made again.
+pub fn set_preset(value: &str) {
+    let value = value.trim();
+    let value = if value.eq_ignore_ascii_case("default") { "" } else { value };
+    preset_cell().store(read_preset(Some(value)), Relaxed);
 }
 
 /// `DARNER_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
@@ -959,6 +979,11 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
             _ => Err(v),
         },
     }
+}
+
+/// Whether a feature made with `made` serves the preset asked now.
+fn preset_fits(made: u32, asked: u32) -> bool {
+    made == asked
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1078,7 +1103,6 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
     });
     Ok(format!(
@@ -1119,6 +1143,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// The preset it was made with (fixed at NGX's creation).
+    preset: u32,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1175,7 +1201,7 @@ struct Context {
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1482,6 +1508,8 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    // Fixed for this feature: a change of the preset makes another.
+    let preset = preset();
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1516,7 +1544,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1541,7 +1569,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1552,6 +1580,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        preset,
     })
 }
 
@@ -1719,13 +1748,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let preset = preset();
             let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
+                preset_fits(f.preset, preset)
+                    && f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -1733,12 +1764,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
+                let changed = slot.as_ref().map(|f| f.preset).filter(|&p| p != preset);
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
                 };
                 *refused = made.is_none().then_some(asked);
+                if let (Some(from), Some(_)) = (changed, &made) {
+                    tracing::info!(
+                        "DLSS: preset {} -> {}, feature made again",
+                        preset_name(from),
+                        preset_name(preset)
+                    );
+                }
                 let feature = made.map(Arc::new);
                 let old = std::mem::replace(&mut *slot, feature.clone());
                 (feature, old)
@@ -1842,7 +1881,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, PRESET_M, parse_negate_jitter, parse_preset, preset, preset_cell, preset_fits, set_preset};
+    use std::sync::atomic::Ordering::Relaxed;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1899,6 +1939,24 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn a_menu_change_reaches_the_preset_and_only_a_different_one_makes_the_feature_again() {
+        let before = preset();
+        set_preset("k");
+        assert_eq!(preset(), 11);
+        assert!(preset_fits(11, preset()), "same value: no new feature");
+        set_preset("K");
+        assert!(preset_fits(11, preset()), "set again to the same: no new feature");
+        set_preset("l");
+        assert_eq!(preset(), 12);
+        assert!(!preset_fits(11, preset()), "another preset: made again");
+        set_preset("default");
+        assert_eq!(preset(), PRESET_M);
+        set_preset("nonsense");
+        assert_eq!(preset(), PRESET_M, "refused: M is asked");
+        preset_cell().store(before, Relaxed);
     }
 
     #[test]
