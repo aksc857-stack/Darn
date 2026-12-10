@@ -2283,10 +2283,10 @@ fn cased(text: &str, title: bool) -> String {
     let mut start_of_sentence = true;
     let mut i = 0;
     while i < chars.len() {
-        if !chars[i].is_ascii_alphabetic() {
-            if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(char::is_ascii_alphanumeric) {
+        if !chars[i].is_alphabetic() {
+            if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) {
                 start_of_sentence = true;
-            } else if chars[i].is_ascii_digit() {
+            } else if chars[i].is_numeric() {
                 start_of_sentence = false;
             }
             out.push(chars[i]);
@@ -2294,27 +2294,36 @@ fn cased(text: &str, title: bool) -> String {
             continue;
         }
         let begin = i;
-        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        while i < chars.len() && chars[i].is_alphabetic() {
             i += 1;
         }
         let word: String = chars[begin..i].iter().collect();
-        let after_digit = begin > 0 && chars[begin - 1].is_ascii_digit();
-        let before_digit = chars.get(i).is_some_and(char::is_ascii_digit);
-        let upper = word.to_ascii_uppercase();
-        // A name (darner.exe), or the end of a word after an apostrophe (STEP'S, DON'T).
+        let after_digit = begin > 0 && chars[begin - 1].is_numeric();
+        let before_digit = chars.get(i).is_some_and(|c| c.is_numeric());
+        let upper = word.to_uppercase();
         let in_a_name = begin > 0 && matches!(chars[begin - 1], '.' | '\'');
         let shown = if in_a_name {
-            word.to_ascii_lowercase()
+            word.to_lowercase()
         } else if after_digit {
-            if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { word.to_ascii_lowercase() }
-        } else if before_digit || CAPITALS.contains(&upper.as_str()) || (word.len() == 1 && (title || upper != "A")) {
+            if matches!(upper.as_str(), "K" | "GB" | "MB" | "KB" | "ГБ" | "МБ" | "КБ") {
+                upper
+            } else {
+                word.to_lowercase()
+            }
+        } else if before_digit
+            || CAPITALS.contains(&upper.as_str())
+            || (word.chars().count() == 1 && (title || (upper != "A" && upper != "В" && upper != "И" && upper != "К" && upper != "С" && upper != "У")))
+        {
             upper
         } else if title || start_of_sentence {
-            let mut w = word.to_ascii_lowercase();
-            w[..1].make_ascii_uppercase();
+            let mut w = word.to_lowercase();
+            if let Some(first) = w.chars().next() {
+                let up: String = first.to_uppercase().collect();
+                w.replace_range(..first.len_utf8(), &up);
+            }
             w
         } else {
-            word.to_ascii_lowercase()
+            word.to_lowercase()
         };
         out.push_str(&shown);
         start_of_sentence = false;
@@ -2469,7 +2478,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     // The tabs, or the list's help line.
     let (tab_top, tab_bottom) = (78.0, 112.0);
     let tab_mid = px((tab_top + tab_bottom) / 2.0);
-    if let Some((tab, focused)) = view.tabs {
+        if let Some((tab, focused)) = view.tabs {
         let n = TABS.len();
         let small = font(13.0, true);
         for (box_at, (x0, key, to)) in [(30.0, "Q", (tab + n - 1) % n), (w - 60.0, "E", (tab + 1) % n)].into_iter().enumerate() {
@@ -2479,31 +2488,112 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
             c.text_mid(px(x0 + 15.0) - kw / 2, tab_mid, key, small, theme::BG, false);
             hits.tabs.push((to, rect(x0, tab_top, x0 + 30.0, tab_bottom)));
         }
+
         let (first, last) = (70.0, w - 70.0);
-        let each = (last - first) / n as f32;
+        let avail_w = last - first;
         let face = font(15.0, true);
-        for (i, name) in TABS.iter().map(|t| tr(t)).enumerate() {
-            let (x0, x1) = (first + i as f32 * each, first + (i + 1) as f32 * each);
-            let tw = c.text_size(name, face).0;
-            let centre = px((x0 + x1) / 2.0) - tw / 2;
+        let names: Vec<&str> = TABS.iter().map(|t| tr(t)).collect();
+
+        let mut widths: Vec<f32> = names
+            .iter()
+            .map(|name| (c.text_size(name, face).0 as f32 / k) + 24.0)
+            .collect();
+        let total_w: f32 = widths.iter().sum();
+
+        let scroll_x = if total_w <= avail_w {
+            let extra = (avail_w - total_w) / n as f32;
+            for tw in &mut widths {
+                *tw += extra;
+            }
+            0.0
+        } else {
+            let mut active_x0 = 0.0;
+            for (i, &tw) in widths.iter().enumerate() {
+                if i == tab {
+                    break;
+                }
+                active_x0 += tw;
+            }
+            let active_center = active_x0 + widths[tab] / 2.0;
+            (active_center - avail_w / 2.0).clamp(0.0, (total_w - avail_w).max(0.0))
+        };
+
+        let fade_w = 56.0;
+        let has_left = scroll_x > 1.0;
+        let has_right = scroll_x + avail_w < total_w - 1.0;
+
+        let edge_alpha = |x: f32| -> f32 {
+            let a_left = if has_left { ((x - first) / fade_w).clamp(0.0, 1.0) } else { 1.0 };
+            let a_right = if has_right { ((last - x) / fade_w).clamp(0.0, 1.0) } else { 1.0 };
+            a_left.min(a_right)
+        };
+
+        let fade_color = |ink: Rgb, x: f32, alpha: f32| -> Rgb {
+            let t = (x / w).clamp(0.0, 1.0);
+            let bg_r = theme::BG.0 as f32 * (1.0 - t) + theme::ROW_HI.0 as f32 * t;
+            let bg_g = theme::BG.1 as f32 * (1.0 - t) + theme::ROW_HI.1 as f32 * t;
+            let bg_b = theme::BG.2 as f32 * (1.0 - t) + theme::ROW_HI.2 as f32 * t;
+            let blend = |fg: u8, bg: f32| -> u8 { (fg as f32 * alpha + bg * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8 };
+            (blend(ink.0, bg_r), blend(ink.1, bg_g), blend(ink.2, bg_b))
+        };
+
+        let mut cur_x = first - scroll_x;
+        for (i, (&name, &tw)) in names.iter().zip(&widths).enumerate() {
+            let (x0, x1) = (cur_x, cur_x + tw);
+            cur_x = x1;
+
+            if x1 <= first + 2.0 || x0 >= last - 2.0 {
+                continue;
+            }
+            let (vx0, vx1) = (x0.max(first), x1.min(last));
+            let text_w = c.text_size(name, face).0;
+            let text_start_x = (x0 + x1) / 2.0 - (text_w as f32 / k) / 2.0;
+
             if i == tab {
-                c.round_rect((p(x0 + 2.0), p(tab_top), p(x1 - 2.0), p(tab_bottom)), p(7.0), theme::PINK, theme::CYAN, 1.0, None);
+                c.round_rect((p(vx0 + 2.0), p(tab_top), p(vx1 - 2.0), p(tab_bottom)), p(7.0), theme::PINK, theme::CYAN, 1.0, None);
                 if focused {
-                    c.round_rect((p(x0 - 1.0), p(tab_top - 3.0), p(x1 + 1.0), p(tab_bottom + 3.0)), p(9.0), theme::TEXT, theme::TEXT, 1.0, Some(p(2.0)));
+                    c.round_rect((p(vx0 - 1.0), p(tab_top - 3.0), p(vx1 + 1.0), p(tab_bottom + 3.0)), p(9.0), theme::TEXT, theme::TEXT, 1.0, Some(p(2.0)));
                 }
-                c.text_mid(centre, tab_mid, name, face, theme::BG, false);
+                c.text_mid(px(text_start_x), tab_mid, name, face, theme::BG, false);
             } else {
-                // Under the mouse: a soft pill inside the dividers, and the name lit.
-                let lit = view.hover_tab == Some(2 + i);
-                if lit {
-                    c.round_rect((p(x0 + 8.0), p(tab_top + 5.0), p(x1 - 8.0), p(tab_bottom - 5.0)), p(6.0), theme::MUTED, theme::MUTED, 0.3, None);
+                let mid_x = (vx0 + vx1) / 2.0;
+                let tab_alpha = edge_alpha(mid_x);
+                let lit = view.hover_tab == Some(hits.tabs.len()) && tab_alpha > 0.35;
+                if lit && vx1 - vx0 > 16.0 {
+                    c.round_rect((p(vx0 + 6.0), p(tab_top + 5.0), p(vx1 - 6.0), p(tab_bottom - 5.0)), p(6.0), theme::MUTED, theme::MUTED, 0.3 * tab_alpha, None);
                 }
-                c.text_mid(centre, tab_mid, name, face, if lit { theme::TEXT } else { theme::LABEL }, false);
-                if i + 1 < n && i + 1 != tab {
-                    c.shade((p(x1) - hair / 2.0, p(tab_top + 9.0), p(x1) + hair / 2.0, p(tab_bottom - 9.0)), theme::MUTED, theme::MUTED, 0.6, 0.6);
+
+                let base_ink = if lit { theme::TEXT } else { theme::LABEL };
+                let mut glyph_x = text_start_x;
+                for ch in name.chars() {
+                    let s_ch = ch.to_string();
+                    let gw = c.text_size(&s_ch, face).0;
+                    let gw_u = gw as f32 / k;
+                    let g_mid = glyph_x + gw_u / 2.0;
+                    if glyph_x >= first + 2.0 && glyph_x + gw_u <= last - 2.0 {
+                        let a = edge_alpha(g_mid);
+                        if a > 0.05 {
+                            let col = fade_color(base_ink, g_mid, a);
+                            c.text_mid(px(glyph_x), tab_mid, &s_ch, face, col, false);
+                        }
+                    }
+                    glyph_x += gw_u;
+                }
+
+                if i + 1 < n && i + 1 != tab && x1 > first + 4.0 && x1 < last - 4.0 {
+                    let sep_a = edge_alpha(x1);
+                    if sep_a > 0.05 {
+                        c.shade(
+                            (p(x1) - hair / 2.0, p(tab_top + 9.0), p(x1) + hair / 2.0, p(tab_bottom - 9.0)),
+                            theme::MUTED,
+                            theme::MUTED,
+                            0.6 * sep_a,
+                            0.6 * sep_a,
+                        );
+                    }
                 }
             }
-            hits.tabs.push((i, rect(x0, tab_top, x1, tab_bottom)));
+                        hits.tabs.push((i, rect(vx0, tab_top, vx1, tab_bottom)));
         }
     } else {
         c.text_mid(px(36.0), tab_mid, &sentence(&view.help.replace("  ", ". ")), font(15.0, false), theme::MUTED, false);
@@ -2599,6 +2689,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         hits.rows.push((i, rect(LIST_LEFT, top, LIST_RIGHT, top + ROW_H), back));
     }
     // A scroll bar when not every row fits.
+
     let (first, total) = view.scroll;
     if total > ROWS {
         let (top, height) = (LIST_TOP, ROWS as f32 * ROW_H);
@@ -6859,10 +6950,10 @@ mod tests {
 
     /// Every tab's name, in each language, is narrower than its tab at every scale: the names
     /// are centred and never cut.
-    #[test]
+        #[test]
     fn every_tab_name_fits_its_tab_at_every_scale() {
         let mut m = Measure::new();
-        let each = (BOX_W - 140.0) / TABS.len() as f32;
+        let avail = BOX_W - 140.0;
         let mut names = 0;
         for locale in [include_str!("../../../../locales/en.json"), include_str!("../../../../locales/zh-CN.json")] {
             for key in TABS {
@@ -6871,7 +6962,7 @@ mod tests {
                 for pct in SCALES {
                     let k = Layout::new(pct).k();
                     let face = Face::ui(((15.0 * k).round() as u32).max(8), true);
-                    let room = ((each - 16.0) * k).round() as i32;
+                    let room = ((avail - 24.0) * k).round() as i32;
                     assert!(m.width(name, face) <= room, "{name} at {pct}%");
                 }
                 names += 1;
@@ -6879,6 +6970,7 @@ mod tests {
         }
         assert_eq!(names, 2 * TABS.len());
     }
+
 
     /// The description beside the list ends above the buttons, whichever row of whichever page
     /// is picked, at every scale.
