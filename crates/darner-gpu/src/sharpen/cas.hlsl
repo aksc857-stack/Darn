@@ -43,9 +43,18 @@ float3 load(int2 at) {
     float3 c = max(in_texture.Load(int3(clamp(at, int2(0, 0), int2(size) - 1), 0)).rgb, 0.0);
     return c / (1.0 + max(max(c.r, c.g), c.b));
 }
-float3 store(float3 t) {
-    t = min(t, 0.999);
-    return t / (1.0 - max(max(t.r, t.g), t.b));
+// The brightest linear channel of a bounded value (the inverse of load).
+float lin_max(float3 t) {
+    float m = max(max(t.r, t.g), t.b);
+    return m / max(1.0 - m, 1e-3);
+}
+// Back to linear. The inverse blows up near 1 (t = 0.999 is 999x), so the result
+// is held under a local ceiling from the neighbourhood's brightest linear
+// channel: lim * 1.25 + 0.25, the bound VODKA (GPL-3.0, skuza-oss/vodka) uses.
+float3 store(float3 t, float lim) {
+    t = clamp(t, 0.0, 0.999);
+    float3 c = t / max(1.0 - max(max(t.r, t.g), t.b), 1e-3);
+    return min(c, lim * 1.25 + 0.25);
 }
 #else
 // Display-coded colour to linear and back as AMD suggests for CAS: gamma 2.0.
@@ -53,7 +62,10 @@ float3 load(int2 at) {
     float3 c = saturate(in_texture.Load(int3(clamp(at, int2(0, 0), int2(size) - 1), 0)).rgb);
     return c * c;
 }
-float3 store(float3 c) {
+float lin_max(float3 t) {
+    return 0.0;
+}
+float3 store(float3 c, float lim) {
     return sqrt(c);
 }
 #endif
@@ -76,5 +88,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-6)));
     float w = amp * peak;
     float3 c = saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w));
-    out_texture[id.xy] = float4(store(c), in_texture.Load(int3(at, 0)).a);
+    float lim = max(max(max(lin_max(b), lin_max(d)), max(lin_max(e), lin_max(f))), lin_max(h));
+    out_texture[id.xy] = float4(store(c, lim), in_texture.Load(int3(at, 0)).a);
 }
