@@ -6,9 +6,9 @@
 // the sharpness is a strength 0 to 1 that scales the lobe (1: AMD's most,
 // 0.1875 of the neighbours' sum).
 //
-// The linear HDR mode (RCAS_HDR 1) is taken from VODKA's HDR-safe RCAS
-// (https://github.com/skuza-oss/vodka, GPL-3.0, crates/larp-gpu/src/sharpen.rs,
-// commit 69079dbb3, skuza): the colour goes into [0, 1) by a hue-preserving
+// The linear HDR mode (RCAS_HDR 1) is adapted from a GPL-3.0-or-later port
+// source (same licence as Darner; provenance in the commit message): the colour
+// goes into [0, 1) by a hue-preserving
 // sqrt(m / (1 + m)) on its largest channel, and comes back through its
 // inverse, capped at 1.25 times the largest linear value of the five taps
 // plus 0.25, so no firefly or halo rises past what the neighbourhood holds.

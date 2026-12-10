@@ -66,8 +66,8 @@
 //! Super Resolution 1 (`sharpen/rcas.hlsl`, MIT), as a third choice in the
 //! same pass: five taps, a lobe bounded so the result stays inside [0, 1],
 //! noise damping; the strength (0 to 1) scales the lobe, 1 being AMD's most.
-//! In linear HDR mode it works as VODKA's does (skuza,
-//! <https://github.com/skuza-oss/vodka>, GPL-3.0, commit 69079dbb3): the
+//! In linear HDR mode it is adapted from a GPL-3.0-or-later port source (same
+//! licence as Darner; provenance in the commit message): the
 //! colour goes into [0, 1) by `sqrt(m / (1 + m))` on its largest channel
 //! and back through the inverse, capped at 1.25 times the largest linear
 //! value of the five taps plus 0.25. SDR mode works on the colour as it
