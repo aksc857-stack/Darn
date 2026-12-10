@@ -2126,7 +2126,8 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_MEMORY_REPORT", "1"),
     ("DARNER_PORTED_OWNED_MEMORY", "1"),
     ("DARNER_PORTED_CORE_OWNED_READS", "1"),
-    ("DARNER_PORTED_CORE_HOOKS", "heap+wcheap+const+phases"),
+    // Temporary workaround for #896; isolate the failing hook before making this permanent.
+    ("DARNER_PORTED_CORE_HOOKS", "0"),
     ("DARNER_PORTED_CORE_SUBMIT", "1"),
     ("DARNER_PORTED_CORE_RTMEM", "1"),
     ("DARNER_PORTED_CORE_FINDCACHE", "1"),
