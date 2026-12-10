@@ -3,8 +3,8 @@
 //! goes to the host GPU queue as soon as it is prepared while the CPU prepares
 //! the next group in parallel.
 //!
-//! Switch `DARNER_SENDPREP` (on unless `0`). Port of larpcity/larp#3326
-//! (larping-clanker).
+//! Switch `DARNER_SENDPREP` (on unless `0`). Idea and first version by
+//! larping-clanker.
 //!
 //! Planning and all groups execute under a single `host.submitted` lock hold so
 //! no other submission path (`drain_held`, `execute_own`, `watch_values`, or the
@@ -293,7 +293,7 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
     false
 }
 
-/// Whether splitting is on: `DARNER_SENDPREP` (on unless `0`; LARP's default).
+/// Whether splitting is on: `DARNER_SENDPREP` (on unless `0`).
 /// With it off every submission goes through [`Host::execute_late`] whole.
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
