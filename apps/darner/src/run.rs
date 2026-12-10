@@ -759,10 +759,7 @@ pub fn run(
     };
     // The port source's own pipeline folder (`DARNER_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the
     // title's settings file) where one is named; else Darner's (`<cache>\pipelines`).
-    match ported_pipelines_dir(&cfg, exe) {
-        Some(pipelines) => darner_hle::modules::d3d12x::use_shader_cache_in(cfg.cache_subdir("shaders")?, pipelines),
-        None => darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?),
-    }
+    darner_hle::modules::d3d12x::use_shader_cache_in(cfg.cache_subdir("shaders")?, pipeline_folder(&cfg, exe.parent()));
     // The port source's graphics pipelines kept made (`DARNER_KEEP_GRAPHICS_PIPELINES=1`, or
     // `keep_graphics_pipelines = on` in the title's settings file): off by default.
     if ported_keep_graphics_pipelines(&cfg, exe) {
@@ -2849,8 +2846,7 @@ fn ported_budgets_asked() -> (Option<u64>, Option<u64>) {
 
 /// The title's settings file the port source reads its layer values from (`<data>\<id>\settings.ini`).
 #[cfg(windows)]
-fn ported_settings_file(cfg: &darner_core::Config, exe: &Path) -> std::path::PathBuf {
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+fn ported_settings_file(cfg: &darner_core::Config, title_dir: &Path) -> std::path::PathBuf {
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = darner_hle::runtime::Title::from_manifest(&manifest);
     cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini")
@@ -2858,17 +2854,18 @@ fn ported_settings_file(cfg: &darner_core::Config, exe: &Path) -> std::path::Pat
 
 /// The port source's folder for compiled pipelines where one is named: `DARNER_PIPELINE_CACHE_DIR`, else
 /// `pipeline_cache_dir` of the title's settings file. A folder asked for that is inside the
-/// source tree or cannot be made is said once, and `None` keeps Darner's.
+/// source tree or cannot be made is said once, and the cache's default is used.
 #[cfg(windows)]
-fn ported_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn pipeline_folder(cfg: &darner_core::Config, title_dir: Option<&Path>) -> std::path::PathBuf {
     use darner_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
-    let settings = ported_settings_file(cfg, exe);
-    let setting = darner_hle::settings::layer_value(&settings, "pipeline_cache_dir");
+    let settings = title_dir.or(cfg.game_dir.as_deref()).map(|dir| ported_settings_file(cfg, dir));
+    let setting = settings.as_deref().and_then(|path| darner_hle::settings::layer_value(path, "pipeline_cache_dir"));
+    let default = cfg.cache_dir.join("pipelines");
     let env = std::env::var_os("DARNER_PIPELINE_CACHE_DIR");
-    let (dir, from) = pipelines_override(env.as_deref(), setting.as_deref())?;
+    let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) else { return default };
     let by = match from {
         PipelinesFrom::Env => "DARNER_PIPELINE_CACHE_DIR".to_owned(),
-        PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
+        PipelinesFrom::Settings => "pipeline_cache_dir in the title settings".to_owned(),
     };
     match cache_dir_at(&dir) {
         Ok(dir) => {
@@ -2878,11 +2875,11 @@ fn ported_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::pa
                 dir.display(),
                 if fixed { "; fixed by the environment: pipeline_cache_dir (DARNER_PIPELINE_CACHE_DIR)" } else { "" }
             );
-            Some(dir)
+            dir
         }
         Err(e) => {
             println!("pipelines      {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used", dir.display());
-            None
+            default
         }
     }
 }
@@ -2891,7 +2888,7 @@ fn ported_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::pa
 /// settings file's `keep_graphics_pipelines`.
 #[cfg(windows)]
 fn ported_keep_graphics_pipelines(cfg: &darner_core::Config, exe: &Path) -> bool {
-    let settings = ported_settings_file(cfg, exe);
+    let settings = ported_settings_file(cfg, exe.parent().unwrap_or(Path::new(".")));
     let keep = darner_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     keep_graphics_pipelines(std::env::var_os("DARNER_KEEP_GRAPHICS_PIPELINES").as_deref(), keep.as_deref())
 }

@@ -29,10 +29,10 @@ pub(crate) fn argument(early_first: bool, early_list_recorded: bool) -> &'static
 }
 
 /// The argument for this start: reads the switch and the early list.
-pub(crate) fn current_argument() -> &'static str {
+pub(crate) fn current_argument(folder: &std::path::Path) -> &'static str {
     let asked = early_first_asked();
     // Only looked at when asked for: a read error counts as no list, so `--all` stays.
-    let recorded = asked && crate::warm::used_pipelines_recorded().unwrap_or(false);
+    let recorded = asked && crate::warm::folder(Some(folder)).and_then(|dir| crate::warm::used_pipelines_recorded(&dir)).unwrap_or(false);
     let arg = argument(asked, recorded);
     if asked {
         println!(

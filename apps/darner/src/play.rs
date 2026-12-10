@@ -2820,7 +2820,7 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         return None;
     }
     let cfg = darner_core::Config::load().ok()?;
-    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
+    let empty = needs_pipelines(&crate::run::pipeline_folder(&cfg, ready.exe.parent()));
     if empty && ready.preload_mark.is_some() {
         println!("{}", tr("play.preload.cache_empty"));
         println!("{}", tr("play.preload.duration"));

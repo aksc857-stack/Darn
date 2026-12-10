@@ -722,11 +722,14 @@ fn precompile_file(
 /// listed and is read again every run. A restarted preload then goes straight to what was
 /// not done. A concurrent preload skips, in its current run, files it read from the list
 /// before another process pruned the cache; the next run reads them again.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: Option<&Path>) -> Result<()> {
     use darner_hle::modules::d3d12x;
     let cfg = darner_core::Config::load()?;
     let shaders = cfg.cache_subdir("shaders")?;
-    d3d12x::use_shader_cache(shaders.clone());
+    match pipelines {
+        Some(dir) => d3d12x::use_shader_cache_in(shaders.clone(), dir.to_owned()),
+        None => d3d12x::use_shader_cache(shaders.clone()),
+    }
     // The generation is read after the prune that `DARNER_SHADER_CACHE_DAYS` starts is over.
     let mut stamps = stamps::asked_for()
         .then(|| {

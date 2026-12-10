@@ -62,9 +62,9 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
-fn folder() -> Result<PathBuf> {
+pub(crate) fn folder(title_dir: Option<&Path>) -> Result<PathBuf> {
     let cfg = darner_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    Ok(crate::run::pipeline_folder(&cfg, title_dir))
 }
 
 fn pipeline_keys(dir: &Path) -> Result<Vec<String>> {
@@ -164,8 +164,8 @@ fn used_list_has_pipelines(list: &str, at_least: usize) -> bool {
 /// default ([`USED_LIST_MIN`]). A missing list is normal before the first
 /// run; other read errors are not silently turned into an expensive
 /// all-pipeline warm-up.
-pub fn used_pipelines_recorded() -> Result<bool> {
-    let file = folder()?.join("early-pipelines.txt");
+pub fn used_pipelines_recorded(dir: &Path) -> Result<bool> {
+    let file = dir.join("early-pipelines.txt");
     match std::fs::read_to_string(&file) {
         Ok(list) => Ok(used_list_has_pipelines(&list, used_list_min())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -173,16 +173,15 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
-    let dir = folder()?;
+pub fn run(dir: &Path, jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     if let Some(these) = these {
-        return make(&dir, &these);
+        return make(dir, &these);
     }
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let keys = pipeline_keys(&dir)?;
-    darner_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let keys = pipeline_keys(dir)?;
+    darner_hle::known_pipelines::use_translations(darner_core::Config::load()?.cache_subdir("shaders")?);
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
     // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
@@ -208,7 +207,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad_file = dir.join("warm-bad.txt");
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     // A shared mark means "stored in the library": without the library's file it is not trusted.
-    let library_dir = library_folder(&dir, std::env::var_os("DARNER_LIBRARY_DIR"));
+    let library_dir = library_folder(dir, std::env::var_os("DARNER_LIBRARY_DIR"));
     let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
     if !library_there {
         println!("DARNER_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
@@ -244,7 +243,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
-    let names = known::names(&dir, &candidates, jobs);
+    let names = known::names(dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
     let (mut all, reused, twins) = to_make(&candidates, &names, &done, again);
     all.truncate(limit.unwrap_or(usize::MAX));
@@ -291,7 +290,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let mut rest = chunk;
                         let mut failed_starts = 0;
                         while !rest.is_empty() {
-                            let (made, ended, at) = child(rest, |n, ms, there| {
+                            let (made, ended, at) = child(dir, rest, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
@@ -385,7 +384,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
         made.sort_unstable();
         if !made.is_empty() {
-            fill_library(&dir, &names, &marks, &made, &done_out)?;
+            fill_library(dir, &names, &marks, &made, &done_out)?;
         }
     }
     Ok(())
@@ -476,7 +475,7 @@ fn fill_library(
     const SAVE_EVERY: usize = 1000;
     let began = Instant::now();
     let cfg = darner_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
+    darner_hle::modules::d3d12x::use_shader_cache_in(cfg.cache_subdir("shaders")?, dir.to_owned());
     let threads = std::env::var("DARNER_WARM_LIBRARY_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -599,11 +598,10 @@ fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) 
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
-    let dir = folder()?;
-    let keys = pipeline_keys(&dir)?;
+pub fn into_library(dir: &Path, jobs: Option<usize>) -> Result<()> {
+    let keys = pipeline_keys(dir)?;
     let cfg = darner_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
+    darner_hle::modules::d3d12x::use_shader_cache_in(cfg.cache_subdir("shaders")?, dir.to_owned());
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     // As `run` took them: one that ended a process for another translator,
@@ -637,7 +635,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
-            let (count, made, dir, alive, throttle, queue, all) = (&count, &made, &dir, &alive, &throttle, &queue, &all);
+            let (count, made, dir, alive, throttle, queue, all) = (&count, &made, dir, &alive, &throttle, &queue, &all);
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
@@ -701,7 +699,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Has a process make `these`; how many it made, how it ended if not well,
 /// and the one it had begun and not made (none: it ended between them, or
 /// before it began any).
-fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>, Option<usize>) {
+fn child(dir: &Path, these: &[usize], each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>, Option<usize>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -710,7 +708,7 @@ fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> (usize, Option<
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let mut command = Command::new(exe);
-    command.args(["warm", "--these", &list.join(",")]).creation_flags(IDLE_PRIORITY_CLASS);
+    command.args(["warm", "--these", &list.join(","), "--dir"]).arg(dir).creation_flags(IDLE_PRIORITY_CLASS);
     // Opt in for a local diagnostic. Child output may contain personal paths;
     // review and redact the one-line diagnostic before sharing it.
     let capture = std::env::var_os("DARNER_WARM_CAPTURE_STDERR").is_some_and(|v| v == "1");

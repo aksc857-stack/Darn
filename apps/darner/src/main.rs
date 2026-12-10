@@ -470,6 +470,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// The pipeline book selected by the parent for these indices.
+        #[arg(long, hide = true, requires = "these")]
+        dir: Option<PathBuf>,
     },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.preload"))]
@@ -919,10 +922,16 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Shaders { paths, jobs } => {
-            translate::precompile(paths, jobs.map(NonZeroUsize::get))
+            translate::precompile(paths, jobs.map(NonZeroUsize::get), None)
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, dir } => {
+            let dir = match dir {
+                Some(dir) => dir,
+                None => warm::folder(None)?,
+            };
+            warm::run(&dir, jobs, limit, again, used, these)
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -938,8 +947,13 @@ fn main() -> Result<()> {
             // The whole title, as the window preloads it: none given (the configured folders), or
             // each one the title's folder. A subfolder or a file is part of it: not recorded below.
             let whole_title = paths.iter().all(|p| play::is_title_folder(p));
-            translate::precompile(paths, jobs)?;
-            let recorded = warm::used_pipelines_recorded()?;
+            let title = match paths.as_slice() {
+                [path] if play::is_title_folder(path) => Some(path.as_path()),
+                _ => None,
+            };
+            let dir = warm::folder(title)?;
+            translate::precompile(paths, jobs, Some(&dir))?;
+            let recorded = warm::used_pipelines_recorded(&dir)?;
             let used = preload_used(used, all, recorded);
             println!(
                 "Pipeline warm-up: {}",
@@ -951,8 +965,8 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)?;
+            warm::run(&dir, jobs, None, false, used, None)?;
+            warm::into_library(&dir, jobs)?;
             // Every known pipeline made, for the whole title: what the first start's preload
             // window runs, so recorded the same way (the next start of this darner.exe does not
             // preload again).
