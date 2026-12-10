@@ -6,7 +6,7 @@
    .\darner.exe get-dlss
    ```
 
-2. Enable DLSS and ray tracing. Select **F1 → Picture → Ray Reconstruction** and restart.
+2. Enable DLSS and ray tracing, then launch with `DARNER_RR=1`.
 
 `get-dlss` installs the Ray Reconstruction plugin and model with the other Streamline DLLs. Run the same command to add them to an existing installation. For a custom `DARNER_STREAMLINE_DIR`, put `sl.dlss_d.dll` and `nvngx_dlssd.dll` from the same SDK release beside the interposer.
 
@@ -94,7 +94,7 @@ the logs and what to include.
 | `DARNER_REFLEX` | `off`, `on`, `boost` (`1`/`2`) | `off` | NVIDIA Reflex low latency (`slReflexSleep`, PCL markers, `pace` delay bypass); live in F1 (`NVIDIA REFLEX`) once started with Reflex or frame generation (`darner play --reflex on\|boost`) |
 | `DARNER_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `DARNER_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
-| `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters if the Streamline startup check fails. |
+| `DARNER_RR` | `1` | off | [Ray Reconstruction](../crates/darner-gpu/src/streamline/rr.rs) replaces DLSS Super Resolution. Darner keeps the title's spatial filters only if the Streamline startup check fails. Once Ray Reconstruction starts, the title patches stay active for the run, so any frame handed back to DLSS SR (or a run where RR gives up after 30 refusals) runs DLSS SR on an undenoised picture. |
 | `DARNER_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `DARNER_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `DARNER_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |

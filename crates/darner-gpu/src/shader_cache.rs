@@ -644,7 +644,8 @@ fn shader_variant_with(
     let key = conservative_key(key, conservative);
     let mut key = key;
     for (active, tag) in [
-        (emit::keep_all_rays_for(container), b"DARNER_RR keep all opaque and glass rays".as_slice()),
+        (emit::rr_packed_word_enabled(), b"DARNER_RR packed word".as_slice()),
+        (emit::keep_all_rays_for(container), b"DARNER_RR keep all opaque and glass rays"),
         (emit::sample_cycle_for(container), b"DARNER_RR sample cycle 64"),
         (emit::ray_numbers_for(container), b"DARNER_RR ray numbers PCG3D"),
         (emit::reflection_dither_for(container), b"DARNER_RR reflection dither"),

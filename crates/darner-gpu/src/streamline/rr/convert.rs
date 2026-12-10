@@ -498,13 +498,13 @@ pub(super) fn record(
     let outputs = targets(device, render)?;
     crate::host::settle();
     let heap = views(device, inputs, hit, &outputs).map_err(|e| format!("its views were not made: {e}"))?;
-    // SAFETY: the list is open (the upscaling records into it); the heap and textures are kept
-    // with it below; `super::gather` moved the inputs to shader-resource state in this list.
     let mut constants = constants(render, view, hit.is_some());
     if constants[15] != 0 && crate::draw::DIRECT_REFLECTION_OWNERS.load(std::sync::atomic::Ordering::Relaxed) {
         constants[15] |= 2;
     }
     constants[18..20].copy_from_slice(&jitter.map(f32::to_bits));
+    // SAFETY: the list is open (the upscaling records into it); the heap and textures are kept
+    // with it below; `super::gather` moved the inputs to shader-resource state in this list.
     unsafe { encode(&host.list, made, &heap, &outputs, &constants, hit) };
     if let Some(hit) = hit {
         for buffer in &hit.stamp {

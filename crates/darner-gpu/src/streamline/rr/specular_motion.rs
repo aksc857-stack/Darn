@@ -326,7 +326,7 @@ fn record_pass(
 ) -> Result<(), String> {
     static PIPELINE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     let pipeline = PIPELINE.get_or_init(|| Pipeline::new(device)).as_ref().map_err(Clone::clone)?;
-    let heap = encode(&host.list, device, pipeline, render, inputs, outputs, words, object)?;
+    let heap = encode(&host.list, device, pipeline, EncodePass { render, inputs, outputs, words, object })?;
     for (input, _) in inputs {
         host.keep(*input);
     }
@@ -356,16 +356,21 @@ impl Pipeline {
     }
 }
 
+struct EncodePass<'a> {
+    render: [u32; 2],
+    inputs: &'a [(&'a ID3D12Resource, DXGI_FORMAT)],
+    outputs: &'a [&'a ID3D12Resource],
+    words: &'a [u32],
+    object: Option<[u64; 2]>,
+}
+
 fn encode(
     list: &ID3D12GraphicsCommandList,
     device: &ID3D12Device,
     pipeline: &Pipeline,
-    render: [u32; 2],
-    inputs: &[(&ID3D12Resource, DXGI_FORMAT)],
-    outputs: &[&ID3D12Resource],
-    words: &[u32],
-    object: Option<[u64; 2]>,
+    pass: EncodePass<'_>,
 ) -> Result<ID3D12DescriptorHeap, String> {
+    let EncodePass { render, inputs, outputs, words, object } = pass;
     // SAFETY: the open list reads prepared inputs. The caller keeps the textures and heap alive through execution.
     unsafe {
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

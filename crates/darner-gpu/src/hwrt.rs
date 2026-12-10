@@ -5617,16 +5617,27 @@ impl HwRtManager {
                 let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
                     return;
                 };
+                let tlas_va = b.dest_va;
+                let use_ordered = ordered_tlas();
                 let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                 let given_fill = given.clone();
-                let owner = Arc::new(OnceLock::<Arc<HostAs>>::new());
+                let owner = use_ordered.then(|| Arc::new(OnceLock::<Arc<HostAs>>::new()));
                 let built = owner.clone();
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
                     let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
                     *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
-                    let old = built.get().and_then(|tlas| tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs));
+                    let old = if let Some(built) = built.as_ref() {
+                        built.get().and_then(|tlas| tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs))
+                    } else {
+                        // The TLAS keeps the BLASes the table names until its next build.
+                        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+                        match map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas) {
+                            Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
+                            None => Some(refs),
+                        }
+                    };
                     if let Some(old) = old {
                         retire(old);
                     }
@@ -5634,7 +5645,7 @@ impl HwRtManager {
                 }) else {
                     return;
                 };
-                remap_owner = Some(owner);
+                remap_owner = owner;
                 list.keep(&table_buf);
                 let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
                 list.keep(&readback);
@@ -5726,13 +5737,15 @@ impl HwRtManager {
             if let Some(owner) = remap_owner {
                 let _ = owner.set(dest_as.clone());
             }
-            let owner = dest_as.clone();
-            let guest = b.dest_va;
-            list.at_submit(move || {
-                if let Some(mgr) = manager() {
-                    mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner()).insert(guest, owner.clone());
-                }
-            });
+            if ordered_tlas() {
+                let owner = dest_as.clone();
+                let guest = b.dest_va;
+                list.at_submit(move || {
+                    if let Some(mgr) = manager() {
+                        mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner()).insert(guest, owner.clone());
+                    }
+                });
+            }
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -5955,11 +5968,13 @@ impl HwRtManager {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
-        list.at_submit(move || {
-            let Some(mgr) = manager() else { return };
-            let mut structures = mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner());
-            alias_submitted_tlas(&mut structures, dest, src);
-        });
+        if ordered_tlas() {
+            list.at_submit(move || {
+                let Some(mgr) = manager() else { return };
+                let mut structures = mgr.submitted_tlas.write().unwrap_or_else(|e| e.into_inner());
+                alias_submitted_tlas(&mut structures, dest, src);
+            });
+        }
         if ported_core_rt::on() && self.clone_top_level(list, dest, src) {
             return;
         }
@@ -6447,10 +6462,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 }
 
 /// Whether a translated query's structure view is the list's own, written at the submission ([`bind_tlas`]):
-/// the legacy side, whose map of structures changes between a list's recording and its submission. The
-/// in-place side and the port source's hooks name a structure by an address that holds.
+/// gated on `DARNER_RR=1` on the legacy side, whose map of structures changes between a list's recording
+/// and its submission. The in-place side and the port source's hooks name a structure by an address that holds.
 pub(crate) fn ordered_tlas() -> bool {
-    !larp::wanted() && !crate::bvh::hooked()
+    crate::streamline::rr::asked() && !larp::wanted() && !crate::bvh::hooked()
 }
 
 /// Writes a private SRV for the TLAS at this position in the submitted list.

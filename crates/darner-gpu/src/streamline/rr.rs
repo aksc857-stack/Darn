@@ -796,6 +796,11 @@ pub(super) fn gather(
         while !views.iter().any(|sample| !sample.consumed && sample.fits(camera, crate::queue::presented() + 1, serial)) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
+                once!(
+                    warn,
+                    "Ray Reconstruction: timed out after {} ms waiting for the frame's camera on the recording thread",
+                    CAMERA_WAIT.as_millis()
+                );
                 break;
             }
             views = VIEW_RECORDED.wait_timeout(views, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -970,6 +975,13 @@ pub(super) fn gather(
     Some(Guides { textures, view, reflector_depth: None, hit_owners: None, packed: map.roughness == Roughness::Packed, converted: false, _held: held })
 }
 
+fn warn_undenoised_fallback() {
+    once!(
+        warn,
+        "Ray Reconstruction: DLSS Super Resolution is running on an undenoised picture because the title's reflection and shadow denoisers were disabled at startup"
+    );
+}
+
 /// Says (once per change of reason) why this upscaling goes to SR; always `None`.
 fn fallback(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
@@ -983,6 +995,7 @@ fn fallback(why: &str) -> Option<Guides> {
         );
         why.clone_into(&mut last);
     }
+    warn_undenoised_fallback();
     None
 }
 
@@ -1023,6 +1036,7 @@ pub(super) fn refused_by_ngx(text: &str) {
             last = text,
             "Ray Reconstruction: the driver (NGX) refused {GIVE_UP_AFTER} of its evaluations, which leaves the picture as it was; off for this run, DLSS SR upscales"
         );
+        warn_undenoised_fallback();
     }
 }
 

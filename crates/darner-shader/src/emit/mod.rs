@@ -345,6 +345,10 @@ pub fn keep_all_rays_for(container: &[u8]) -> bool {
     container.starts_with(b"DXBC") && container.get(4..20) == Some(&RAY_BUDGET_CULL) && rr_enabled()
 }
 
+pub fn rr_packed_word_enabled() -> bool {
+    rr_enabled()
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `DARNER_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.

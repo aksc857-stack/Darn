@@ -143,7 +143,7 @@ after it was given them as an unordered access view.
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
 
-## The title's denoisers and Ray Reconstruction (F1: PICTURE > RAY RECONSTRUCTION)
+## The title's denoisers and Ray Reconstruction (`DARNER_RR=1`)
 
 The title filters its ray-traced reflections (`sr_denoising`), sun and lamp
 shadows (`shadowmask`) and GI (`indirect_diffuse_lighting`) itself. No setting
@@ -158,7 +158,7 @@ of the title leaves them out, but each has a path that does
 | `reflection_history_bypass` | Reflections, history | The reflection resolve uses its camera-cut path. The history lengths stay at the title's values: they also set the period of the per-pixel ray sample sequence | `0x22af09` |
 | `probe_history_bypass` | GI, history | The probe resolve uses its camera-cut path and one-frame history | `0x22a3e9` |
 
-On a supported title build, an RR launch selects the reflection camera-cut path, disables the separate reflection filters and shadow denoiser, keeps probe GI history, and raises the scene pool budget for the full-size reflection ray grid. An SR launch keeps the title denoisers.
+On a supported title build, a `DARNER_RR=1` launch that passes the Streamline startup check selects the reflection camera-cut path, disables the separate reflection filters and shadow denoiser, keeps probe GI history, and raises the scene pool budget for the full-size reflection ray grid. Those title patches remain active for the run, so any frame Ray Reconstruction hands back to DLSS SR (or a run where RR gives up after 30 refusals) runs DLSS SR on an undenoised picture. An SR launch, or an RR launch that fails the startup check, keeps the title denoisers.
 
 With RR on a supported title build, the reflection path runs as follows:
 

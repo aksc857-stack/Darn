@@ -1286,7 +1286,6 @@ fn players_own(key: &str) -> bool {
         "DARNER_AMBIENT_SPECULAR",
         "DARNER_AMBIENT_AIR",
         "DARNER_WATER_LIGHT",
-        "DARNER_RR",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
         // (Saved by F1 rows too: the v2 question took them away, old tracker #80.)
@@ -1874,11 +1873,9 @@ fn fetch(to: &Path) -> Result<()> {
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
     let status = run_fetcher(&script, to).context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
-    let bin = to.join("Streamline").join("bin").join("x64");
     anyhow::ensure!(
-        status.success() && fetched_streamline(&bin)
-            && darner_hle::streamline::RR_FILES.iter().all(|file| bin.join(file).is_file()),
-        "NVIDIA's Streamline download did not complete"
+        status.success() && fetched_streamline(&to.join("Streamline").join("bin").join("x64")),
+        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
     );
     Ok(())
 }

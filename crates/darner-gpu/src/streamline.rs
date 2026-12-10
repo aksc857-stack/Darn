@@ -2611,7 +2611,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) 
             })();
             match prepared {
                 Ok(texture) => textures[i] = Some(texture),
-                Err(why) if i == EXPOSURE || i == REACTIVE => {
+                Err(why) if rr::asked() && (i == EXPOSURE || i == REACTIVE) => {
                     once!(warn, i, "DLSS omitted optional input {i}: {why}");
                 }
                 Err(why) => return Err(why),

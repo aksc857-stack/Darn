@@ -221,6 +221,11 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     lower_with_settings(parts, counted, LowerSettings::default())
 }
 
+#[cfg(test)]
+pub(super) fn lower_rr(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with_settings(parts, false, LowerSettings { rr_packed_word: true, ..LowerSettings::default() })
+}
+
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
@@ -228,15 +233,18 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
     if digest == DUST && parts.native.stage == HwStage::Ps {
         settings.particle_knee = super::particle_knee();
     }
+    let rr = super::rr_enabled();
+    settings.rr_packed_word = rr;
     if digest == super::RAY_BUDGET_CULL && parts.native.stage == HwStage::Cs {
-        settings.keep_all_rays = super::rr_enabled();
+        settings.keep_all_rays = rr;
     }
     settings.resolve_store = reflection_color::table(parts, digest);
     settings.sample_cycle = super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.ray_numbers = super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs);
     settings.reflection_dither = super::reflection_dither(digest) && parts.native.stage == HwStage::Cs;
-    if settings.particle_knee.is_none() && !settings.keep_all_rays && settings.resolve_store.is_none()
-        && settings.sample_cycle.is_none() && settings.ray_numbers.is_none() && !settings.reflection_dither
+    if settings.particle_knee.is_none() && !settings.keep_all_rays && !settings.rr_packed_word
+        && settings.resolve_store.is_none() && settings.sample_cycle.is_none()
+        && settings.ray_numbers.is_none() && !settings.reflection_dither
     {
         return lower(parts);
     }
@@ -254,6 +262,7 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
 struct LowerSettings {
     particle_knee: Option<f32>,
     keep_all_rays: bool,
+    rr_packed_word: bool,
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<super::RayPass>,
@@ -312,6 +321,7 @@ fn lower_with(parts: &Parts, counted: bool, settings: LowerSettings, plan: rayqu
         let mut lower = Lower::new_with(parts, &bad, &ask, &together, &wavewise, rq);
         lower.particle_knee = settings.particle_knee;
         lower.keep_all_rays = settings.keep_all_rays;
+        lower.rr_packed_word = settings.rr_packed_word;
         lower.resolve_store = settings.resolve_store;
         lower.sample_cycle = settings.sample_cycle;
         lower.ray_numbers = settings.ray_numbers;
@@ -972,6 +982,7 @@ struct Lower<'a> {
     latch_next: HashMap<usize, V>,
     particle_knee: Option<f32>,
     keep_all_rays: bool,
+    rr_packed_word: bool,
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<super::RayPass>,
@@ -3309,6 +3320,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             particle_knee: None,
             keep_all_rays: false,
+            rr_packed_word: false,
             resolve_store: None,
             sample_cycle: None,
             ray_numbers: None,
@@ -8614,7 +8626,7 @@ impl<'a> Lower<'a> {
                 matches!(src, Some(Operand::Const(193) | Operand::Literal(u32::MAX)))
             })
         };
-        if [a, b, c, d].into_iter().all(all_ones) {
+        if self.rr_packed_word && [a, b, c, d].into_iter().all(all_ones) {
             return Some((inst.read(Reg::V(reg))?, None));
         }
         let packed = |[a, b, c, d]: [Value; 4]| {
@@ -8624,6 +8636,9 @@ impl<'a> Lower<'a> {
         };
         if packed([a, b, c, d]) {
             return Some((inst.read(Reg::V(reg))?, None));
+        }
+        if !self.rr_packed_word {
+            return None;
         }
         let Source::Phi { block, .. } = view else { return None };
         let channel_phi = |v: Value| {

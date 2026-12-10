@@ -15,6 +15,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with(words, srv, false)
+}
+
+fn build_with(words: &[u32], srv: (u8, u32), rr: bool) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -52,7 +56,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;
-    let lowered = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -62,7 +66,8 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })?;
+    };
+    let lowered = if rr { lower::lower_rr(&parts)? } else { lower::lower(&parts)? };
     let shader = HostShader {
         ray_queries: Default::default(),
         half_views: Vec::new(),
@@ -400,7 +405,7 @@ fn a_view_join_preserves_packed_and_float_texels() {
             0xF020_1F08, 0x0002_0300, // image_store v[3:6], v[0:1], s[8:15]
             0xBE84_0380, 0xBE85_0380,
         ];
-        let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+        let shader = build_with(&[TABLE, &words, STORE].concat(), (8, 0), true).expect("translates");
         let packed = View::UintTextureUav(1, 1);
         let float = View::TextureUav(1, 1);
         let [first, second] = if integer { [packed, float] } else { [float, packed] };
