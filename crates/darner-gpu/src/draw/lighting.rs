@@ -50,7 +50,7 @@ fn miss_estimated_asked() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_RAYMISS_ESTIMATED").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `DARNER_RAYMISS_CLEAR=1` (off by default): where the miss program is left out
+/// `DARNER_RAYMISS_CLEAR=0` turns off (on by default): where the miss program is left out
 /// ([`State::sky_miss_left_out`]) its image is cleared to zero instead, so the rays that found
 /// nothing reflect nothing, not earlier frames' bytes (those tiles are written only by it).
 fn miss_clear_asked() -> bool {
@@ -59,7 +59,7 @@ fn miss_clear_asked() -> bool {
 }
 
 fn clear_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// The miss program's image: the one at its usual place if the program declares it, else the
@@ -121,7 +121,7 @@ impl State {
             )
     }
 
-    /// A left-out dispatch of the miss program `p` (`DARNER_RAYMISS_CLEAR=1`): its image is
+    /// A left-out dispatch of the miss program `p` (`DARNER_RAYMISS_CLEAR`, on unless `=0`): its image is
     /// cleared to zero. Not done where the list's record says the texture is in a layout
     /// that does not allow it.
     pub(super) fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
@@ -158,7 +158,7 @@ impl State {
             return;
         }
         if crate::ambient::clear_to_zero(list, host, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT) {
-            once!("reflections' miss program's image cleared where the program is left out (DARNER_RAYMISS_CLEAR=1)");
+            once!("reflections' miss program's image cleared where the program is left out (DARNER_RAYMISS_CLEAR=0 turns this off)");
             self.after_foreign(list);
         }
     }
@@ -507,9 +507,9 @@ mod tests {
     }
 
     #[test]
-    fn the_clear_is_asked_for_by_one_only() {
-        assert!(clear_asked(Some("1")) && clear_asked(Some(" 1 ")));
-        assert!(!clear_asked(None) && !clear_asked(Some("0")) && !clear_asked(Some("yes")));
+    fn the_clear_is_on_unless_zero() {
+        assert!(clear_asked(None) && clear_asked(Some("1")) && clear_asked(Some("yes")));
+        assert!(!clear_asked(Some("0")) && !clear_asked(Some(" 0 ")));
     }
 
     #[test]
