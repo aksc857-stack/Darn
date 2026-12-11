@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use darner_game::settings::{Page, When};
+use darner_game::settings::{Page, Target, When};
 
 use darner_gpu::overlay::dmenu;
 
@@ -822,6 +822,14 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    #[cfg(windows)]
+    let on_wine = crate::rig::on_wine();
+    #[cfg(not(windows))]
+    let on_wine = false;
+    act_on_platform(s, act, on_wine);
+}
+
+fn act_on_platform(s: &mut State, act: u32, on_wine: bool) {
     // A key (or a click) moves the selection: the list follows it again.
     if let Some((.., free)) = s.menu.look.top.as_mut() {
         *free = false;
@@ -861,15 +869,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
-    // Choosing from the row's list: up and down move, Enter takes, back leaves.
+    // Step through these rows inside the picker on Wine, where each intermediate
+    // upscaler change can otherwise trigger another expensive frame reset.
+    let confirm_upscaler = on_wine && list.get(at).is_some_and(|item| {
+        let Item::Opt(o) = *item else { return false };
+        let opt = &s.opts[o];
+        opt.env.is_none() && matches!(opt.def.target, Target::Upscaler | Target::UpscalerScale)
+    });
+
+    // Choosing from the row's list: move the highlight, Enter takes, back leaves.
     if let Some(k) = s.menu.look.choosing {
         let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
             s.menu.look.choosing = None;
             return;
         };
-        if act & UP != 0 {
+        if act & UP != 0 || (confirm_upscaler && act & LEFT != 0) {
             s.menu.look.choosing = Some((k + n - 1) % n);
-        } else if act & DOWN != 0 {
+        } else if act & DOWN != 0 || (confirm_upscaler && act & RIGHT != 0) {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
@@ -894,6 +910,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         && n > 2
     {
         s.menu.look.choosing = Some(now);
+    } else if confirm_upscaler && act & (LEFT | RIGHT) != 0
+        && let Some((n, now)) = values_of(s, &list[at])
+    {
+        let next = if act & LEFT != 0 { (now + n - 1) % n } else { (now + 1) % n };
+        s.menu.look.choosing = Some(next);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
@@ -1847,6 +1868,67 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_upscaler_arrows_browse_until_the_player_confirms() {
+        let _globals = super::super::test_globals();
+        let dir = std::env::temp_dir().join(format!("darner-upscaler-picker-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: darner_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        for key in ["upscaler", "upscaler_mode"] {
+            let option = s.opts.iter().position(|o| o.def.key == key).unwrap();
+            let (tab, row) = tabs(&s)
+                .iter()
+                .enumerate()
+                .find_map(|(tab, layout)| rows(layout).iter().position(|&i| i == Item::Opt(option)).map(|row| (tab, row)))
+                .unwrap();
+            s.menu.look.tab = tab;
+            s.menu.look.row.resize(tab + 1, 0);
+            s.menu.look.row[tab] = row;
+
+            let initial = s.opts[option].wanted;
+            let file_before = std::fs::read(&s.path).ok();
+            act_on_platform(&mut s, RIGHT, true);
+            act_on_platform(&mut s, RIGHT, true);
+            act_on_platform(&mut s, RIGHT, true);
+            assert_eq!(s.menu.look.choosing, Some(3), "{key}");
+            assert_eq!(s.opts[option].wanted, initial, "{key}");
+            assert_eq!(std::fs::read(&s.path).ok(), file_before);
+
+            act_on_platform(&mut s, BACK, true);
+            assert_eq!(s.menu.look.choosing, None);
+            assert_eq!(s.opts[option].wanted, initial);
+
+            act_on_platform(&mut s, RIGHT, true);
+            act_on_platform(&mut s, DOWN, true);
+            act_on_platform(&mut s, CONFIRM, true);
+            assert_eq!(s.opts[option].wanted, Some(1), "{key}");
+            let saved = std::fs::read_to_string(&s.path).unwrap();
+            assert!(saved.contains(&format!("{key} = {}", s.opts[option].def.choices[1].text)));
+
+            for _ in 0..3 {
+                let previous = s.opts[option].wanted;
+                act_on_platform(&mut s, RIGHT, false);
+                assert_eq!(s.menu.look.choosing, None);
+                assert_ne!(s.opts[option].wanted, previous, "{key}");
+            }
+        }
+
+        std::fs::remove_file(&s.path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     /// Every key the layout names, with its `+`/`*` mark taken off.
     fn layout_keys() -> Vec<&'static str> {
