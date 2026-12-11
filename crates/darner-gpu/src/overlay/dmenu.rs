@@ -162,11 +162,12 @@ pub fn painted_list() -> Option<(usize, usize, usize, usize)> {
 }
 
 /// What lies under a point of the box (a click): a tab, a row of [`MenuView::rows`] (and
-/// whether on its arrow that steps back), or an answer to the reset question.
+/// whether on its arrow that steps back), a value in the picker, or an answer to the reset question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Tab(usize),
     Row { row: usize, back: bool },
+    Choice { tab: usize, row: usize, index: usize },
     Answer(bool),
 }
 
@@ -180,6 +181,7 @@ struct Hits {
     at: (u32, u32),
     tabs: Vec<(usize, [u32; 4])>,
     rows: Vec<(usize, [u32; 4], Option<(u32, u32)>)>,
+    choices: Vec<(Hit, [u32; 4])>,
     answers: Vec<(bool, [u32; 4])>,
     /// The list: its tab, first row, rows in all and rows shown ([`painted_list`]).
     list: (usize, usize, usize, usize),
@@ -218,6 +220,9 @@ impl Hits {
         if !h.answers.is_empty() {
             // The question takes every click while it stands.
             return None;
+        }
+        if let Some((choice, _)) = h.choices.iter().find(|(_, r)| inside(*r, at)) {
+            return Some(*choice);
         }
         if let Some((tab, _)) = h.tabs.iter().find(|(_, r)| inside(*r, at)) {
             return Some(Hit::Tab(*tab));
@@ -801,6 +806,10 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
                 };
                 let lh = c.text_size(value, face).1;
                 let line = top + n as i32 * step;
+                if v.choosing.is_some() {
+                    let hit = Hit::Choice { tab: v.tab, row: v.picked, index };
+                    hits.choices.push((hit, [left as u32, line as u32, right as u32, (line + step) as u32]));
+                }
                 if chosen {
                     c.shade(
                         (left as f32, line as f32, right as f32, (line + lh) as f32),
@@ -1096,6 +1105,23 @@ mod tests {
         assert_eq!(list_top(Some((12, true)), Some(0), 30, 10), 12, "the wheel's page");
         assert_eq!(list_top(Some((40, true)), Some(0), 30, 10), 20, "never past the end");
         assert_eq!(list_top(Some((12, false)), None, 30, 10), 12, "a button picked: the list stays");
+    }
+
+    #[test]
+    fn only_a_visible_picker_value_can_be_clicked() {
+        let mut v = view();
+        let (_, closed) = render(&v, 1080).expect("painted");
+        assert!(closed.choices.is_empty());
+
+        v.values = (0..30).map(|i| (format!("Value {i}"), i == 0)).collect();
+        v.choosing = Some(20);
+        let (_, mut open) = render(&v, 1080).expect("painted");
+        open.at = (370, 190);
+        assert!(open.choices.len() < v.values.len());
+        let index = 20;
+        let wanted = Hit::Choice { tab: v.tab, row: v.picked, index };
+        let (_, [x, y, _, _]) = *open.choices.iter().find(|(hit, _)| *hit == wanted).expect("selected value visible");
+        assert_eq!(open.hit((370 + x, 190 + y)), Some(wanted));
     }
 
     #[test]

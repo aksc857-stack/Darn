@@ -644,7 +644,8 @@ fn set_mnk(s: &mut State, on: bool) {
 
 /// The mouse on the menu, as Darner's menu takes it: a click on a tab turns to it, on Q or E
 /// turns back or on, on a row picks it and steps its value (back on its `<`), on a button
-/// does what it does (twice for a restart), on an answer answers; the wheel moves the cursor.
+/// does what it does (twice for a restart), on a picker value takes it, on an answer
+/// answers; the wheel moves the cursor.
 /// True if anything changed.
 pub(super) fn mouse(s: &mut State) -> bool {
     let down = left_button_down();
@@ -741,8 +742,21 @@ pub(super) fn settle_top(s: &mut State) -> (usize, usize, usize, usize) {
 
 /// What a click on `hit` does.
 fn click(s: &mut State, hit: dmenu::Hit) {
+    click_on_platform(s, hit, on_wine());
+}
+
+fn click_on_platform(s: &mut State, hit: dmenu::Hit, on_wine: bool) {
     match hit {
-        dmenu::Hit::Answer(yes) => act_on(s, if yes { CONFIRM } else { BACK }),
+        dmenu::Hit::Answer(yes) => act_on_platform(s, if yes { CONFIRM } else { BACK }, on_wine),
+        dmenu::Hit::Choice { tab, row, index } => {
+            if s.menu.look.choosing.is_some()
+                && s.menu.look.tab == tab
+                && s.menu.look.row.get(tab) == Some(&row_item(s, row))
+            {
+                s.menu.look.choosing = Some(index);
+                act_on_platform(s, CONFIRM, on_wine);
+            }
+        }
         dmenu::Hit::Tab(tab) => {
             s.menu.look.tab = tab;
             s.menu.look.choosing = None;
@@ -751,17 +765,21 @@ fn click(s: &mut State, hit: dmenu::Hit) {
         dmenu::Hit::Row { row, back } => {
             let item = row_item(s, row);
             let tab = s.menu.look.tab;
-            let action = tabs(s).get(tab).map(rows).and_then(|r| r.get(item).copied()).is_some_and(|i| is_action(&i));
+            let row = tabs(s).get(tab).map(rows).and_then(|r| r.get(item).copied());
+            let action = row.is_some_and(|i| is_action(&i));
             if s.menu.look.row.len() <= tab {
                 s.menu.look.row.resize(tab + 1, 0);
             }
             // A restart's "press again" stands only on the row that said it.
-            if s.menu.look.row[tab] != item {
+            let same_row = s.menu.look.row[tab] == item;
+            if !same_row {
                 s.menu.note = None;
             }
+            if !same_row || !confirms_upscaler(s, row.as_ref(), on_wine) {
+                s.menu.look.choosing = None;
+            }
             s.menu.look.row[tab] = item;
-            s.menu.look.choosing = None;
-            act_on(s, if action { CONFIRM } else if back { LEFT } else { RIGHT });
+            act_on_platform(s, if action { CONFIRM } else if back { LEFT } else { RIGHT }, on_wine);
         }
     }
 }
@@ -820,13 +838,25 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
     Some((x.min(width - 1), y.min(height - 1)))
 }
 
+fn on_wine() -> bool {
+    #[cfg(windows)]
+    return crate::rig::on_wine();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
-    #[cfg(windows)]
-    let on_wine = crate::rig::on_wine();
-    #[cfg(not(windows))]
-    let on_wine = false;
-    act_on_platform(s, act, on_wine);
+    act_on_platform(s, act, on_wine());
+}
+
+/// These rows sit inside the picker on Wine so browsing does not reset the frame.
+fn confirms_upscaler(s: &State, item: Option<&Item>, on_wine: bool) -> bool {
+    on_wine && item.is_some_and(|item| {
+        let Item::Opt(o) = *item else { return false };
+        let opt = &s.opts[o];
+        opt.env.is_none() && matches!(opt.def.target, Target::Upscaler | Target::UpscalerScale)
+    })
 }
 
 fn act_on_platform(s: &mut State, act: u32, on_wine: bool) {
@@ -869,13 +899,7 @@ fn act_on_platform(s: &mut State, act: u32, on_wine: bool) {
         }
         return;
     }
-    // Step through these rows inside the picker on Wine, where each intermediate
-    // upscaler change can otherwise trigger another expensive frame reset.
-    let confirm_upscaler = on_wine && list.get(at).is_some_and(|item| {
-        let Item::Opt(o) = *item else { return false };
-        let opt = &s.opts[o];
-        opt.env.is_none() && matches!(opt.def.target, Target::Upscaler | Target::UpscalerScale)
-    });
+    let confirm_upscaler = confirms_upscaler(s, list.get(at), on_wine);
 
     // Choosing from the row's list: move the highlight, Enter takes, back leaves.
     if let Some(k) = s.menu.look.choosing {
@@ -889,7 +913,9 @@ fn act_on_platform(s: &mut State, act: u32, on_wine: bool) {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
-            set_to(s, list[at], k);
+            if k < n {
+                set_to(s, list[at], k);
+            }
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
@@ -1917,6 +1943,22 @@ mod tests {
             assert_eq!(s.opts[option].wanted, Some(1), "{key}");
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains(&format!("{key} = {}", s.opts[option].def.choices[1].text)));
+
+            let line = view(&s).picked;
+            let arrow = dmenu::Hit::Row { row: line, back: false };
+            click_on_platform(&mut s, arrow, true);
+            click_on_platform(&mut s, arrow, true);
+            assert_eq!(s.menu.look.choosing, Some(4), "{key}");
+            assert_eq!(std::fs::read_to_string(&s.path).unwrap(), saved);
+
+            let stale = dmenu::Hit::Choice { tab: tab + 1, row: line, index: 4 };
+            click_on_platform(&mut s, stale, true);
+            assert_eq!(s.menu.look.choosing, Some(4), "{key}");
+
+            let choice = dmenu::Hit::Choice { tab, row: line, index: 4 };
+            click_on_platform(&mut s, choice, true);
+            assert_eq!(s.menu.look.choosing, None, "{key}");
+            assert_eq!(s.opts[option].wanted, Some(3), "{key}");
 
             for _ in 0..3 {
                 let previous = s.opts[option].wanted;
