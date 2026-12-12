@@ -515,6 +515,19 @@ pub(super) fn export_path(s: &State) -> PathBuf {
     s.path.with_file_name(FILE_NAME)
 }
 
+/// The file RESET ALL writes the settings to first, beside `settings.ini`; IMPORT reads it back.
+pub(super) const BACKUP_NAME: &str = "darner-settings-before-reset.ini";
+
+/// The settings written to [`BACKUP_NAME`] (as an export, without Explorer): its file name, or
+/// why it could not be written.
+pub(super) fn backup(s: &State) -> Result<&'static str, String> {
+    let path = s.path.with_file_name(BACKUP_NAME);
+    let entries = snapshot(s);
+    save(&path, &render(&entries)).map_err(|e| e.to_string())?;
+    println!("settings       reset all: {} values backed up to {}", entries.len(), path.display());
+    Ok(BACKUP_NAME)
+}
+
 /// Writes the export and shows it in Explorer; the note says where.
 pub(super) fn export(s: &State) -> String {
     let entries = snapshot(s);

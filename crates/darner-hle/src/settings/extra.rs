@@ -132,7 +132,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "controls",
         store: Store::Menu,
         values: &[
-            ("auto", "menu.choice.auto"),
+            ("auto", "look.controls.any"),
             ("mnk", "look.controls.mnk"),
             ("pad", "look.controls.pad"),
             // Darner's DUALSENSE (NATIVE): pads only, PlayStation pads read
@@ -215,7 +215,8 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        // What shows: nothing, the FPS line alone, or a panel (the FPS line hides behind one).
+        values: &[("0", "menu.choice.off"), ("fps", "look.perf.fps"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
         first: None,
     },
     Start {
@@ -471,10 +472,8 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "graphics_preset",
         store: Store::Menu,
-        values: &[
-            ("performance", "menu.choice.performance"),
-            ("restore", "look.preset.performance.restore"),
-        ],
+        // A switch: on while the boost is applied (its backup kept), off restores the backup.
+        values: OFF_ON,
         first: None,
     },
     // Darner's F1 > Advanced (for tests), in its order; `super::advanced` says
@@ -541,8 +540,15 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
-        // (What shows now: F9 changes it too.)
-        return darner_gpu::overlay::perf::size() as usize;
+        // (What shows now: F3 and F9 change it too.)
+        use darner_gpu::overlay::perf::Size;
+        let shown = match darner_gpu::overlay::perf::size() {
+            Size::Off if darner_gpu::overlay::display::fps_line() => "fps",
+            Size::Off => "0",
+            Size::Small => "mini",
+            Size::Medium => "1",
+        };
+        return o.values.iter().position(|(v, _)| *v == shown).unwrap_or(0);
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -566,7 +572,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
+pub(super) fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
@@ -596,8 +602,22 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
     if o.key == "panel_shown" {
-        // At once and not kept: the panel at the start is `perf_overlay`'s.
-        darner_gpu::overlay::perf::set_size(darner_gpu::overlay::perf::Size::of(to as u32));
+        // At once, and kept for the next start in the rows it stands for: the panel at the
+        // start (`perf_overlay`) and the FPS line (`fps_line`, on by default).
+        // The values are `perf_overlay`'s ("0", "mini", "1"), and "fps": none with the FPS line.
+        use darner_gpu::overlay::perf::Size;
+        let (size, kept) = match value {
+            "mini" => (Size::Small, Some("mini")),
+            "1" => (Size::Medium, Some("1")),
+            _ => (Size::Off, None),
+        };
+        darner_gpu::overlay::perf::set_size(size);
+        menu::set_value(s, "perf_overlay", kept);
+        if size == Size::Off {
+            let fps = value == "fps";
+            darner_gpu::overlay::display::set_fps_line(fps);
+            menu::set_value(s, "fps_line", (!fps).then_some("0"));
+        }
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
@@ -735,7 +755,7 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
 
 /// Apply only the two graphics options with a documented, direct performance
 /// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
+fn apply_performance_preset(s: &mut State) {
     let had_backup = performance_backup_available(s);
     let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
         .iter()

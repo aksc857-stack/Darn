@@ -77,6 +77,9 @@ pub enum MenuRow {
     /// (`toggle`), its place among its values (from 1) otherwise; `pending`: changed, taking
     /// effect at the next start (a `*` after its name, as Darner marks a changed row); `dim`:
     /// it does nothing as the rest stand, or is fixed elsewhere.
+    /// `live`: when a change takes effect, a badge after the name (at once: `true`, at the next
+    /// start: `false`, none for a row that does not say); `changed`: not at its default, a dot
+    /// right of its control.
     Setting {
         label: String,
         value: String,
@@ -87,10 +90,25 @@ pub enum MenuRow {
         dim: bool,
         /// Tags between the name and the value (untested, restart, a key used twice...).
         tags: Vec<(String, Mark)>,
+        live: Option<bool>,
+        changed: bool,
     },
     /// Something the menu does (restart, preload, export...): a button under the list, as
-    /// Darner draws its actions, on every tab.
-    Action(String),
+    /// Darner draws its actions, on every tab; in group `group` of [`MenuView::groups`], red
+    /// when it deletes or resets (`danger`).
+    Action { text: String, group: usize, danger: bool },
+}
+
+/// What a setting costs, as estimated (not measured): the block's title and the word saying it
+/// is an estimate, the four parts' names (GPU, CPU, video memory, RAM), the levels' words (none
+/// to major) and each part's level (0 to 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cost {
+    pub title: String,
+    pub estimate: String,
+    pub names: [String; 4],
+    pub words: [String; 4],
+    pub levels: [u8; 4],
 }
 
 /// The reset question over the box: its title, its text, and the two answers.
@@ -121,7 +139,12 @@ pub struct MenuView {
     /// Beside the list: the row picked, what it does, the values it takes (each with whether
     /// it is the current one), and notes (a note's part after a tab is plain help).
     pub about_title: String,
+    /// When a change of the row picked takes effect, first under the title: at once or not
+    /// (its badge) and the note (its part after a tab is plain help).
+    pub when: Option<(bool, String)>,
     pub about: String,
+    /// What the row picked costs (only when the player turned the estimates on).
+    pub cost: Option<Cost>,
     pub values: Vec<(String, bool)>,
     /// The value the cursor is on while one is chosen from the list (Enter opened it).
     pub choosing: Option<usize>,
@@ -131,6 +154,10 @@ pub struct MenuView {
     /// The build, as the F3 panel names it.
     pub build: String,
     pub question: Option<Question>,
+    /// The titles of the buttons' groups ([`MenuRow::Action`]'s `group`), and the badges' words
+    /// (at once, at the next start).
+    pub groups: Vec<String>,
+    pub badges: (String, String),
     /// How much of the box's ground the game shows through, in percent.
     pub see: u8,
     /// The text's own scale (1 the reference).
@@ -158,18 +185,23 @@ const BOX_H: f32 = 700.0;
 const LIST_LEFT: f32 = 24.0;
 const LIST_RIGHT: f32 = 760.0;
 const LIST_TOP: f32 = 136.0;
-const ROW_H: f32 = 44.0;
-const ROWS: usize = 11;
-/// The rows shown when buttons stand under the list (Darner's nine), the buttons' top and
-/// height.
-const ROWS_OVER_BUTTONS: usize = 9;
-const BUTTONS_TOP: f32 = 548.0;
-const BUTTON_H: f32 = 36.0;
+const ROW_H: f32 = 38.0;
+const ROWS: usize = 13;
+/// The rows shown when buttons stand under the list, the top of the buttons' group boxes, and
+/// a button's height.
+const ROWS_OVER_BUTTONS: usize = 11;
+const BUTTONS_TOP: f32 = 574.0;
+const BUTTON_H: f32 = 30.0;
+/// The cell right of a row's control that holds its changed-from-default dot, and the
+/// control's own column (the arrows with the place between them, or a switch in its middle).
+const DOT_W: f32 = 22.0;
+const CONTROL_W: f32 = 84.0;
+/// The colours of the buttons' groups, by group.
+const GROUP_COLOURS: [Rgb; 5] = [theme::CYAN, theme::MINT, (167, 139, 250), theme::AMBER, theme::PINK];
 const ABOUT_LEFT: f32 = 800.0;
 const FOOT_LINE: f32 = 652.0;
 /// The middle of the foot's text, and the room between two buttons (across and down).
 const FOOT_TEXT: f32 = 674.0;
-const BUTTON_GAP: f32 = 10.0;
 const REPO: &str = "git.gtahub.st/trustno1/darner";
 
 /// The scale and size of the box for a picture `height` lines high: pixels a unit (1 at 1080
@@ -423,26 +455,6 @@ fn cut(c: &mut Canvas, text: &str, face: Face, room: i32) -> String {
     }
 }
 
-/// Where the buttons of the action rows `buttons` (rows of `v`) go, in units at scale `k`,
-/// each as its row, left, top and width: along a line under the list, and on the next line
-/// when the line is full. Measured with `c`'s fonts only (any canvas will do).
-fn place_buttons(c: &mut Canvas, v: &MenuView, buttons: &[usize], face: Face, k: f32) -> Vec<(usize, f32, f32, f32)> {
-    let mut placed = Vec::with_capacity(buttons.len());
-    let (mut x, mut y) = (LIST_LEFT + 8.0, BUTTONS_TOP);
-    for &i in buttons {
-        let MenuRow::Action(text) = &v.rows[i] else {
-            continue;
-        };
-        let bw = c.text_size(text, face).0 as f32 / k + 32.0;
-        if x + bw > BOX_W - LIST_LEFT && x > LIST_LEFT + 8.0 {
-            (x, y) = (LIST_LEFT + 8.0, y + BUTTON_H + BUTTON_GAP);
-        }
-        placed.push((i, x, y, bw));
-        x += bw + BUTTON_GAP;
-    }
-    placed
-}
-
 /// The box's picture for a picture `height` lines high: its size and the canvas.
 fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
     let (k, width, box_h) = layout(height);
@@ -462,21 +474,11 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
             bold,
         )
     };
-    // The actions' buttons are placed before the box is made: the box is laid out for two
-    // lines of them, and a third (13 buttons, longer words, a larger text) would run over
-    // the foot's line, so the box grows by each line past the second.
-    let buttons: Vec<usize> = (0..v.rows.len())
-        .filter(|&i| matches!(v.rows[i], MenuRow::Action(_)))
-        .collect();
-    let placed = place_buttons(&mut Canvas::new(width, 1)?, v, &buttons, font(15.0, true), k);
-    let last_line = placed.iter().map(|b| b.2).fold(BUTTONS_TOP, f32::max);
-    let extra = (last_line - BUTTONS_TOP - (BUTTON_H + BUTTON_GAP)).max(0.0);
-    let box_h = box_h + (extra * k).round() as u32;
     let mut c = Canvas::new(width, box_h)?;
     let mut hits = Hits::default();
-    let (w, h) = (BOX_W, BOX_H + extra);
-    let foot_line = FOOT_LINE + extra;
-    let foot_text = FOOT_TEXT + extra;
+    let (w, h) = (BOX_W, BOX_H);
+    let foot_line = FOOT_LINE;
+    let foot_text = FOOT_TEXT;
     let hair = p(1.0).max(1.0);
     let pct = ui_scale(height.max(1));
 
@@ -630,7 +632,10 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
 
     // The list: the rows, without the actions (buttons under it).
     let listed: Vec<usize> = (0..v.rows.len())
-        .filter(|&i| !matches!(v.rows[i], MenuRow::Action(_)))
+        .filter(|&i| !matches!(v.rows[i], MenuRow::Action { .. }))
+        .collect();
+    let buttons: Vec<usize> = (0..v.rows.len())
+        .filter(|&i| matches!(v.rows[i], MenuRow::Action { .. }))
         .collect();
     let shown = if buttons.is_empty() {
         ROWS
@@ -734,7 +739,7 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         let top = list_top_at + slot as f32 * ROW_H;
         let mid = px(top + ROW_H / 2.0);
         let picked = v.picked == i;
-        let (label, value, tone, toggle, place, pending, dim, tags) = match row {
+        let (label, value, tone, toggle, place, pending, dim, tags, live, changed) = match row {
             MenuRow::Heading(name) => {
                 // A section: its name small and muted, a hairline under it.
                 let face = font(14.0, true);
@@ -769,8 +774,10 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
                 pending,
                 dim,
                 tags,
-            } => (label, value, *tone, *toggle, *place, *pending, *dim, tags),
-            MenuRow::Action(_) => continue,
+                live,
+                changed,
+            } => (label, value, *tone, *toggle, *place, *pending, *dim, tags, *live, *changed),
+            MenuRow::Action { .. } => continue,
         };
         if picked {
             c.shade(
@@ -821,100 +828,75 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         let face = font(19.0, picked);
         let colour = if dim { theme::MUTED } else { tone_colour(tone) };
         let label_x = px(LIST_LEFT + 16.0);
-        let right = LIST_RIGHT - 16.0;
+        // The control's column ends left of the dot's cell and the value ends left of the
+        // column, so values and controls line up from row to row.
+        let right = LIST_RIGHT - 16.0 - DOT_W;
+        let ctrl_left = right - CONTROL_W;
+        let ctrl_mid = right - CONTROL_W / 2.0;
+        if changed {
+            let (cx, r) = (right + DOT_W / 2.0 + 4.0, 4.0);
+            c.round_rect(
+                (p(cx - r), p(top + ROW_H / 2.0 - r), p(cx + r), p(top + ROW_H / 2.0 + r)),
+                p(r),
+                theme::PINK,
+                theme::PINK,
+                1.0,
+                None,
+            );
+        }
         let mut back = None;
+        let value_end = px(ctrl_left - 12.0);
         let value_left = match toggle {
             Some(on) => {
-                let (x0, x1) = (right - 48.0, right);
-                let (t0, t1) = (top + ROW_H / 2.0 - 12.0, top + ROW_H / 2.0 + 12.0);
+                let (x0, x1) = (ctrl_mid - 24.0, ctrl_mid + 24.0);
+                let (t0, t1) = (top + ROW_H / 2.0 - 11.0, top + ROW_H / 2.0 + 11.0);
                 if on {
-                    c.round_rect(
-                        (p(x0), p(t0), p(x1), p(t1)),
-                        p(12.0),
-                        theme::PINK,
-                        theme::CYAN,
-                        1.0,
-                        None,
-                    );
-                    c.round_rect(
-                        (p(x1 - 21.0), p(t0 + 3.0), p(x1 - 3.0), p(t1 - 3.0)),
-                        p(9.0),
-                        theme::TEXT,
-                        theme::TEXT,
-                        1.0,
-                        None,
-                    );
+                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::PINK, theme::CYAN, 1.0, None);
+                    c.round_rect((p(x1 - 19.0), p(t0 + 3.0), p(x1 - 3.0), p(t1 - 3.0)), p(8.0), theme::TEXT, theme::TEXT, 1.0, None);
                 } else {
-                    c.round_rect(
-                        (p(x0), p(t0), p(x1), p(t1)),
-                        p(12.0),
-                        theme::MUTED,
-                        theme::MUTED,
-                        0.2,
-                        None,
-                    );
-                    c.round_rect(
-                        (p(x0), p(t0), p(x1), p(t1)),
-                        p(12.0),
-                        theme::MUTED,
-                        theme::MUTED,
-                        1.0,
-                        Some(p(1.5)),
-                    );
-                    c.round_rect(
-                        (p(x0 + 4.0), p(t0 + 4.0), p(x0 + 20.0), p(t1 - 4.0)),
-                        p(8.0),
-                        theme::MUTED,
-                        theme::MUTED,
-                        1.0,
-                        None,
-                    );
+                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::MUTED, theme::MUTED, 0.2, None);
+                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::MUTED, theme::MUTED, 1.0, Some(p(1.5)));
+                    c.round_rect((p(x0 + 4.0), p(t0 + 4.0), p(x0 + 18.0), p(t1 - 4.0)), p(7.0), theme::MUTED, theme::MUTED, 1.0, None);
                 }
-                px(x0 - 14.0) - c.text_mid(px(x0 - 14.0), mid, value, face, colour, true)
+                value_end - c.text_mid(value_end, mid, value, face, colour, true)
             }
             None => {
                 c.text_mid(px(right), mid, ">", face, colour, true);
-                c.text_mid(px(right - 26.0), mid, "<", face, colour, true);
-                back = Some(((p(right - 40.0)) as u32, (p(right - 14.0)) as u32));
-                let mut end = px(right - 48.0);
+                c.text_mid(px(ctrl_left), mid, "<", face, colour, false);
+                back = Some(((p(ctrl_left - 8.0)) as u32, (p(ctrl_left + 22.0)) as u32));
                 if let Some((at, of)) = place {
                     let count = format!("{at}/{of}");
-                    end -= c.text_mid(
-                        end,
-                        mid,
-                        &count,
-                        font(13.0, false),
-                        if picked { theme::LABEL } else { theme::MUTED },
-                        true,
-                    ) + px(12.0);
+                    let small = font(13.0, false);
+                    let cw = c.text_size(&count, small).0;
+                    c.text_mid(px(ctrl_mid) - cw / 2, mid, &count, small, if picked { theme::LABEL } else { theme::MUTED }, false);
                 }
-                let shown = cut(&mut c, value, face, px(330.0));
-                end - c.text_mid(end, mid, &shown, face, colour, true)
+                let shown = cut(&mut c, value, face, px(300.0));
+                value_end - c.text_mid(value_end, mid, &shown, face, colour, true)
             }
         };
-        // The tags, right to left before the value.
-        let tag_face = font(12.0, true);
-        let mut value_left = value_left;
-        for (word, mark) in tags.iter().rev() {
-            let tw = c.text_size(word, tag_face).0 + px(14.0);
-            let x1 = value_left - px(10.0);
-            let x0 = x1 - tw;
-            if x0 < label_x + px(160.0) {
-                break;
-            }
-            let (ty0, ty1) = (px(top + ROW_H / 2.0 - 10.0), px(top + ROW_H / 2.0 + 10.0));
-            c.round_rect((x0 as f32, ty0 as f32, x1 as f32, ty1 as f32), p(3.0), mark_colour(*mark), mark_colour(*mark), 0.9, Some(hair));
-            c.text_mid(x0 + px(7.0), mid, word, tag_face, mark_colour(*mark), false);
-            value_left = x0;
-        }
-        let room = value_left - px(16.0) - label_x;
+        // After the name: when a change takes effect, then the row's tags (untested, a key
+        // used twice...).
+        let small = font(11.0, true);
+        let badge = live
+            .map(|now| if now { (&v.badges.0, theme::MINT) } else { (&v.badges.1, theme::AMBER) })
+            .filter(|(word, _)| !word.is_empty());
+        let badges: Vec<(&String, Rgb)> = badge.into_iter().chain(tags.iter().map(|(word, mark)| (word, mark_colour(*mark)))).collect();
+        let badge_w = badges.iter().map(|(word, _)| c.text_size(word, small).0 + px(22.0)).sum::<i32>();
+        let room = (value_left - px(16.0) - label_x - badge_w).max(px(160.0));
         let name = if pending {
             format!("{label} *")
         } else {
             label.clone()
         };
         let name = cut(&mut c, &name, face, room);
-        c.text_mid(label_x, mid, &name, face, ink, false);
+        let name_w = c.text_mid(label_x, mid, &name, face, ink, false);
+        let mut bx = label_x + name_w + px(10.0);
+        for (word, tint) in badges {
+            let (bw, bh) = (c.text_size(word, small).0 + px(12.0), px(18.0));
+            c.round_rect((bx as f32, (mid - bh / 2) as f32, (bx + bw) as f32, (mid + bh / 2) as f32), p(4.0), tint, tint, if dim { 0.08 } else { 0.16 }, None);
+            c.text_mid(bx + px(6.0), mid, word, small, if dim { theme::MUTED } else { tint }, false);
+            bx += bw + px(8.0);
+        }
         hits.rows
             .push((i, rect(LIST_LEFT, top, LIST_RIGHT, top + ROW_H), back));
     }
@@ -951,37 +933,87 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         );
     }
 
-    // The actions, as buttons under the list, where `place_buttons` put them.
-    let face = font(15.0, true);
-    for &(i, x, y, bw) in &placed {
-        let MenuRow::Action(text) = &v.rows[i] else {
+    // The actions, as buttons under the list: one row of boxed groups, each titled by what its
+    // buttons work on; the face a step smaller while the row does not fit (down to the smallest
+    // size whatever the text size, so a larger text size does not cut the labels), then every
+    // box narrowed alike (the labels cut).
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &i in &buttons {
+        let MenuRow::Action { group, .. } = v.rows[i] else {
             continue;
         };
-        let (x0, x1, y0, y1) = (x, x + bw, y, y + BUTTON_H);
-        let mid = px(y + BUTTON_H / 2.0);
-        if v.picked == i {
-            c.round_rect(
-                (p(x0), p(y0), p(x1), p(y1)),
-                p(BUTTON_H / 2.0),
-                theme::PINK,
-                theme::CYAN,
-                1.0,
-                None,
-            );
-            c.text_mid(px(x0 + 16.0), mid, text, face, theme::BG, false);
-        } else {
-            c.round_rect(
-                (p(x0), p(y0), p(x1), p(y1)),
-                p(BUTTON_H / 2.0),
-                theme::TEXT,
-                theme::TEXT,
-                0.9,
-                Some(p(1.5)),
-            );
-            c.text_mid(px(x0 + 16.0), mid, text, face, theme::TEXT, false);
+        match groups.last_mut() {
+            Some((g, members)) if *g == group => members.push(i),
+            _ => groups.push((group, vec![i])),
         }
-        hits.rows.push((i, rect(x0, y0, x1, y1), None));
-        hits.buttons.push(i);
+    }
+    const PAD: f32 = 10.0;
+    const GAP: f32 = 6.0;
+    const GROUP_GAP: f32 = 10.0;
+    let room = w - 2.0 * LIST_LEFT;
+    let mut size: f32 = 13.0;
+    let (face, title_face, widths, inner) = loop {
+        let (face, title_face) = (font(size, true), font(size - 2.0, true));
+        // A button's room around its label: less at the smallest sizes, where room is short.
+        let inner = if size * v.text.clamp(0.8, 1.6) <= 11.0 { 14.0 } else { 20.0 };
+        let mut widths: Vec<(f32, Vec<f32>)> = Vec::new();
+        for (g, members) in &groups {
+            let mut bws = Vec::new();
+            for &i in members {
+                if let MenuRow::Action { text, .. } = &v.rows[i] {
+                    bws.push(c.text_size(text, face).0 as f32 / k + inner);
+                }
+            }
+            let inner = bws.iter().sum::<f32>() + GAP * bws.len().saturating_sub(1) as f32;
+            let title = v.groups.get(*g).map_or(0.0, |t| c.text_size(t, title_face).0 as f32 / k);
+            widths.push((inner.max(title) + 2.0 * PAD, bws));
+        }
+        let total = widths.iter().map(|w| w.0).sum::<f32>() + GROUP_GAP * widths.len().saturating_sub(1) as f32;
+        if total <= room || size * v.text.clamp(0.8, 1.6) <= 10.0 {
+            break (face, title_face, widths, inner);
+        }
+        size -= 1.0;
+    };
+    let total = widths.iter().map(|w| w.0).sum::<f32>() + GROUP_GAP * widths.len().saturating_sub(1) as f32;
+    let squeeze = if total > room { room / total } else { 1.0 };
+    // The box: its title, a line under it, then the buttons; its foot just over the foot line.
+    let (box_top, box_bottom) = (BUTTONS_TOP, BUTTONS_TOP + 30.0 + BUTTON_H + 10.0);
+    let mut x = LIST_LEFT;
+    for ((g, members), (gw, bws)) in groups.iter().zip(&widths) {
+        let tint = GROUP_COLOURS[g % GROUP_COLOURS.len()];
+        let gw = gw * squeeze;
+        let frame = (p(x), p(box_top), p(x + gw), p(box_bottom));
+        c.round_rect(frame, p(8.0), tint, tint, 0.06, None);
+        c.round_rect(frame, p(8.0), tint, tint, 0.7, Some(hair));
+        if let Some(title) = v.groups.get(*g) {
+            let title = cut(&mut c, title, title_face, px(gw - 2.0 * PAD) + 2);
+            c.text_mid(px(x + PAD), px(box_top + 12.0), &title, title_face, tint, false);
+        }
+        c.shade((p(x + PAD), p(box_top + 22.0), p(x + gw - PAD), p(box_top + 22.0) + hair), tint, tint, 0.45, 0.15);
+        let (y0, y1) = (box_top + 30.0, box_top + 30.0 + BUTTON_H);
+        let mid = px((y0 + y1) / 2.0);
+        let mut bx = x + PAD;
+        for (&i, bw) in members.iter().zip(bws) {
+            let MenuRow::Action { text, danger, .. } = &v.rows[i] else {
+                continue;
+            };
+            let bw = bw * squeeze;
+            let text = cut(&mut c, text, face, px(bw - inner) + 2);
+            let edge = if *danger { theme::CORAL } else { theme::TEXT };
+            let pill = (p(bx), p(y0), p(bx + bw), p(y1));
+            if v.picked == i {
+                let (l, r) = if *danger { (theme::CORAL, theme::CORAL) } else { (theme::PINK, theme::CYAN) };
+                c.round_rect(pill, p(BUTTON_H / 2.0), l, r, 1.0, None);
+                c.text_mid(px(bx + inner / 2.0), mid, &text, face, theme::BG, false);
+            } else {
+                c.round_rect(pill, p(BUTTON_H / 2.0), edge, edge, 0.9, Some(p(1.5)));
+                c.text_mid(px(bx + inner / 2.0), mid, &text, face, edge, false);
+            }
+            hits.rows.push((i, rect(bx, y0, bx + bw, y1), None));
+            hits.buttons.push(i);
+            bx += bw + GAP * squeeze;
+        }
+        x += gw + GROUP_GAP * squeeze;
     }
 
     // Beside the list: what the row picked is and does.
@@ -1035,17 +1067,19 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
             floor = y0 - px(10.0);
         }
     }
-    let head = font(23.0, true);
+    // The row's place (its tab and section), small, over a line; then when a change takes
+    // effect, what it does, what it costs, the notes and its values (none for a switch).
+    let head = font(15.0, true);
     let mut top = px(140.0);
     for line in wrapped(&mut c, &v.about_title, head, right - left) {
         let lh = c.text_size(&line, head).1;
         if top + lh > floor {
             break;
         }
-        c.text_mid(left, top + lh / 2, &line, head, theme::TEXT, false);
+        c.text_mid(left, top + lh / 2, &line, head, theme::MUTED, false);
         top += lh;
     }
-    top += px(8.0);
+    top += px(6.0);
     c.shade(
         (left as f32, top as f32, right as f32, top as f32 + hair),
         theme::PINK,
@@ -1066,7 +1100,61 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         }
         *top += gap;
     };
+    if let Some((now, text)) = &v.when {
+        let (lead, plain) = text.split_once('\t').unwrap_or((text, ""));
+        let (word, tint) = if *now { (&v.badges.0, theme::MINT) } else { (&v.badges.1, theme::AMBER) };
+        let small = font(11.0, true);
+        let mut indent = 0;
+        let lh = c.text_size("Hg", body).1;
+        if !word.is_empty() && top + lh <= floor {
+            let (bw, bh, mid) = (c.text_size(word, small).0 + px(12.0), px(18.0), top + lh / 2);
+            c.round_rect((left as f32, (mid - bh / 2) as f32, (left + bw) as f32, (mid + bh / 2) as f32), p(4.0), tint, tint, 0.16, None);
+            c.text_mid(left + px(6.0), mid, word, small, tint, false);
+            indent = bw + px(8.0);
+        }
+        for line in wrapped(&mut c, lead, body, right - left - indent) {
+            let lh = c.text_size(&line, body).1;
+            if top + lh > floor {
+                break;
+            }
+            c.text_mid(left + indent, top + lh / 2, &line, body, tint, false);
+            top += lh + px(2.0);
+        }
+        if !plain.trim().is_empty() {
+            say(&mut c, &mut top, plain, body, theme::CYAN, px(2.0));
+        }
+        top += px(8.0);
+    }
     say(&mut c, &mut top, &v.about, body, theme::LABEL, px(10.0));
+    // What it costs: a line a part, three bars filled to its level.
+    if let Some(cost) = &v.cost {
+        let small = font(13.0, true);
+        let lh = c.text_size("Hg", small).1 + px(4.0);
+        if top + lh * 5 <= floor {
+            let tw = c.text_mid(left, top + lh / 2, &cost.title, small, theme::LABEL, false);
+            c.text_mid(left + tw + px(8.0), top + lh / 2, &cost.estimate, font(11.0, true), theme::AMBER, false);
+            top += lh;
+            let mut names_w = 0;
+            for name in &cost.names {
+                names_w = names_w.max(c.text_size(name, small).0);
+            }
+            names_w += px(12.0);
+            for (name, &level) in cost.names.iter().zip(&cost.levels) {
+                let level = usize::from(level.min(3));
+                let mid = top + lh / 2;
+                c.text_mid(left, mid, name, small, theme::MUTED, false);
+                let tint = [theme::MUTED, theme::MINT, theme::AMBER, theme::CORAL][level];
+                for bar in 0..3 {
+                    let x0 = (left + names_w + bar as i32 * px(22.0)) as f32;
+                    let (fill, alpha) = if bar < level { (tint, 1.0) } else { (theme::MUTED, 0.25) };
+                    c.round_rect((x0, (mid - px(4.0)) as f32, x0 + p(18.0), (mid + px(4.0)) as f32), p(2.0), fill, fill, alpha, None);
+                }
+                c.text_mid(left + names_w + px(74.0), mid, &cost.words[level], small, tint, false);
+                top += lh;
+            }
+            top += px(8.0);
+        }
+    }
     // The notes: the pink part, and after a tab plain help in the label's colour.
     for note in &v.notes {
         let (lead, plain) = note.split_once('\t').unwrap_or((note, ""));
@@ -1078,8 +1166,10 @@ fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
         }
     }
     top += px(8.0);
-    // The values the row takes, the current one (or the one being chosen) marked.
-    if v.values.len() >= 2 {
+    // The values the row takes, the current one (or the one being chosen) marked; none for a
+    // switch, which says it.
+    let switch = matches!(v.rows.get(v.picked), Some(MenuRow::Setting { toggle: Some(_), .. }));
+    if v.values.len() >= 2 && !switch {
         let step = c.text_size("0", body).1 + px(2.0);
         let fit = (((floor - top) / step.max(1)).max(0) as usize).min(v.values.len());
         let marked = v
@@ -1312,6 +1402,32 @@ mod tests {
         assert_eq!(CUTS.with(|n| n.get()), before, "a text was cut");
     }
 
+    /// The buttons' labels fit whole at every text size (the face shrinks for them).
+    #[test]
+    fn button_labels_are_not_cut_at_any_text_size() {
+        let mut v = view();
+        let buttons = [
+            ("EXPORT", 0), ("IMPORT", 0), ("RESET ALL (F)", 0), ("EXPORT TO GAME FOLDER", 1), ("IMPORT FROM SAVES", 1),
+            ("PRELOAD", 2), ("CLEAR", 2), ("RE-RUN AUTO-DETECT", 3), ("ZIP LOGS", 3), ("CLOSE (ESC)", 4), ("CLOSE GAME", 4), ("RESTART", 4),
+        ];
+        v.rows.extend(buttons.iter().map(|&(text, group)| MenuRow::Action { text: text.into(), group, danger: false }));
+        v.groups = ["SETTINGS FILE", "GAME SAVE", "SHADERS", "HELP AND DIAGNOSTICS", "CLOSE"].map(String::from).to_vec();
+        // Cuts elsewhere in the box (none of the buttons') are counted from the box without them.
+        let mut bare = v.clone();
+        bare.rows.retain(|r| !matches!(r, MenuRow::Action { .. }));
+        for text in [1.0, 1.12, 1.25, 1.4] {
+            v.text = text;
+            bare.text = text;
+            for height in [1080, 2160] {
+                let before = CUTS.with(|n| n.get());
+                render(&bare, height).expect("painted");
+                let others = CUTS.with(|n| n.get()) - before;
+                render(&v, height).expect("painted");
+                assert_eq!(CUTS.with(|n| n.get()) - before - others, others, "a label was cut at text size {text}, {height} lines");
+            }
+        }
+    }
+
     #[test]
     fn the_box_paints_at_1280x720_and_not_at_320x180() {
         assert!(paint(&view(), 1280, 720).is_some());
@@ -1332,6 +1448,8 @@ mod tests {
             pending: false,
             dim: false,
             tags: Vec::new(),
+            live: Some(true),
+            changed: false,
         };
         let mut rows = vec![MenuRow::Heading("OUTPUT".into())];
         rows.extend((0..20).map(|i| {
@@ -1358,6 +1476,10 @@ mod tests {
             note: String::new(),
             build: "dev".into(),
             question: None,
+            groups: vec!["SETTINGS FILE".into(), "GAME SAVE".into(), "SHADERS".into(), "HELP".into(), "CLOSE".into()],
+            badges: ("LIVE".into(), "RESTART".into()),
+            when: Some((false, "Takes effect at the next start\tThis run: off".into())),
+            cost: None,
             see: 0,
             text: 1.0,
             quick: 0,
@@ -1373,30 +1495,6 @@ mod tests {
 
     /// F1's thirteen buttons need three lines; the box was laid out for two, so the third ran
     /// over the foot's line (a grey line through its buttons). The box grows by the line.
-    #[test]
-    fn a_third_line_of_buttons_grows_the_box_and_stays_above_the_foot() {
-        let plain = view();
-        let (c, _) = render(&plain, 1080).expect("painted");
-        let k = c.width as f32 / BOX_W;
-        assert_eq!(c.height, (BOX_H * k).round() as u32, "no buttons: the box as laid out");
-
-        let mut v = view();
-        let first = v.rows.len();
-        for name in [
-            "EXPORT SETTINGS", "IMPORT SETTINGS", "PRELOAD SHADERS", "CLEAR SHADER CACHE",
-            "RESET ALL TO PLAY DEFAULTS", "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
-            "IMPORT SAVE (PICK FROM SAVES)", "AUTO-DETECT: RUN AGAIN", "ZIP LOGS FOR A BUG REPORT",
-            "CLOSE", "SAVE AND CLOSE GAME", "SAVE AND RESTART NOW", "SAVE FOR NEXT START",
-        ] {
-            v.rows.push(MenuRow::Action(name.into()));
-        }
-        let (c, h) = render(&v, 1080).expect("painted");
-        let lowest = h.rows.iter().filter(|r| r.0 >= first).map(|r| r.1[3]).max().expect("buttons");
-        let foot = c.height as f32 - (BOX_H - FOOT_LINE) * k;
-        assert!(c.height > (BOX_H * k).round() as u32, "the box grew");
-        assert!((lowest as f32) < foot, "the last button ({lowest}) ends above the foot's line ({foot})");
-    }
-
     #[test]
     fn the_box_is_painted_at_the_pictures_scale() {
         let (w, h, px) = paint(&view(), 1920, 1080).expect("painted");
@@ -1425,11 +1523,11 @@ mod tests {
     #[test]
     fn the_row_picked_stays_in_the_list() {
         assert_eq!(first_shown(0, 30, ROWS), 0);
-        assert_eq!(first_shown(9, 30, ROWS), 0);
-        assert_eq!(first_shown(10, 30, ROWS), 1);
-        assert_eq!(first_shown(29, 30, ROWS), 19);
+        assert_eq!(first_shown(11, 30, ROWS), 0);
+        assert_eq!(first_shown(12, 30, ROWS), 1);
+        assert_eq!(first_shown(29, 30, ROWS), 17);
         assert_eq!(first_shown(5, 8, ROWS), 0);
-        assert_eq!(first_shown(8, 30, ROWS_OVER_BUTTONS), 1);
+        assert_eq!(first_shown(10, 30, ROWS_OVER_BUTTONS), 1);
         // Left where it was while the picked row is on it; the wheel's page keeps it off.
         assert_eq!(list_top(Some((0, false)), Some(9), 30, 10), 0, "hover on the last row shown");
         assert_eq!(list_top(Some((5, false)), Some(15), 30, 10), 7, "a key past the bottom");
@@ -1460,7 +1558,7 @@ mod tests {
     #[test]
     fn clicks_find_the_tab_the_row_its_back_arrow_and_the_buttons() {
         let mut v = view();
-        v.rows.push(MenuRow::Action("Restart now".into()));
+        v.rows.push(MenuRow::Action { text: "Restart now".into(), group: 4, danger: false });
         v.rows.push(MenuRow::Setting {
             label: "Pick".into(),
             value: "A".into(),
@@ -1470,6 +1568,8 @@ mod tests {
             pending: false,
             dim: false,
             tags: Vec::new(),
+            live: None,
+            changed: true,
         });
         let button = v.rows.len() - 2;
         let chooser = v.rows.len() - 1;
@@ -1482,14 +1582,14 @@ mod tests {
         assert_eq!(at(1135, 95), Some(Hit::Tab(1)), "E turns on");
         assert_eq!(at(130, 95), Some(Hit::Tab(0)));
         assert_eq!(
-            at(60, 560),
+            at(60, 618),
             Some(Hit::Row {
                 row: button,
                 back: false
             })
         );
-        // The picked row is the last of the list, shown in the last of nine slots.
-        let y = 136 + 8 * 44 + 20;
+        // The picked row is the last of the list, shown in the last of eleven slots.
+        let y = 136 + 10 * 38 + 19;
         assert_eq!(
             at(300, y),
             Some(Hit::Row {
@@ -1498,7 +1598,7 @@ mod tests {
             })
         );
         assert_eq!(
-            at(LIST_RIGHT as u32 - 40, y),
+            at((LIST_RIGHT - 16.0 - DOT_W - CONTROL_W) as u32 + 4, y),
             Some(Hit::Row {
                 row: chooser,
                 back: true
@@ -1560,9 +1660,13 @@ fn tests_view() -> MenuView {
         pending: false,
         dim: false,
         tags: Vec::new(),
+        live: Some(false),
+        changed: place.is_some_and(|(at, _)| at > 1),
     };
     let tagged = |r: MenuRow, tags: &[(&str, Mark)]| match r {
-        MenuRow::Setting { label, value, tone, toggle, place, pending, dim, .. } => MenuRow::Setting {
+        MenuRow::Setting { label, value, tone, toggle, place, pending, dim, live, changed, .. } => MenuRow::Setting {
+            live,
+            changed,
             label,
             value,
             tone,
@@ -1595,8 +1699,11 @@ fn tests_view() -> MenuView {
             MenuRow::Heading("CHANGED THIS SESSION".into()),
             tagged(row("Soft shadows", "Ultra", Tone::Plain, None, Some((5, 5))), &[("UNTESTED", Mark::Quiet)]),
             row("Frame-rate cap", "60", Tone::Plain, None, Some((3, 7))),
-            MenuRow::Action("SAVE AND RESTART".into()),
-            MenuRow::Action("EXPORT SETTINGS".into()),
+            MenuRow::Action { text: "PRELOAD SHADERS".into(), group: 2, danger: false },
+            MenuRow::Action { text: "CLEAR SHADER CACHE".into(), group: 2, danger: true },
+            MenuRow::Action { text: "RESTART GAME".into(), group: 4, danger: false },
+            MenuRow::Action { text: "EXPORT SETTINGS".into(), group: 0, danger: false },
+            MenuRow::Action { text: "IMPORT SETTINGS".into(), group: 0, danger: false },
         ],
         picked: 1,
         about_title: "PRESET".into(),
@@ -1607,6 +1714,10 @@ fn tests_view() -> MenuView {
         note: String::new(),
         build: "v2026.12.12.04".into(),
         question: None,
+        groups: vec!["SETTINGS FILE".into(), "GAME SAVE".into(), "SHADERS".into(), "HELP".into(), "CLOSE".into()],
+        badges: ("LIVE".into(), "RESTART".into()),
+        when: Some((false, "Takes effect at the next start\tThis run: 2560x1440".into())),
+        cost: None,
         see: 0,
         text: 1.0,
         quick: 6,

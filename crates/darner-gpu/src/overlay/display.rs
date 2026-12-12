@@ -40,6 +40,11 @@ pub fn set_fps_line(on: bool) {
     fps_line_on().store(on, Relaxed);
 }
 
+/// Whether the frame-rate line is on (it shows while no stats panel does).
+pub fn fps_line() -> bool {
+    fps_line_on().load(Relaxed)
+}
+
 fn advisor_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(darner_core::switch::on("DARNER_ADVISOR")))

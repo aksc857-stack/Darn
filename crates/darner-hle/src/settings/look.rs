@@ -7,7 +7,7 @@
 //! game's picture. M switches to the classic panel; if the picture cannot be painted the
 //! classic panel is shown instead.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use darner_game::settings::{Page, When};
 
@@ -24,15 +24,20 @@ pub(super) struct Place {
     tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
-    /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
-    /// Where the mouse was at the last poll: hover picks a row only when it moved.
-    last_cursor: Option<(u32, u32)>,
+    /// Where the mouse was on the screen at the last poll: hover picks a row only when it moved
+    /// (on the screen: the box's picture is painted at two sizes, so a place on the output can
+    /// change while the mouse stands still).
+    last_cursor: Option<(i32, i32)>,
+    /// Where the mouse stood when a key last moved the selection: hover takes the selection
+    /// back only once the mouse has really moved from there.
+    still: Option<(i32, i32)>,
+    /// Asking whether to reset the tab's options to their defaults.
+    ask_reset: bool,
     /// The tab under the mouse (lit).
     hover_tab: Option<usize>,
     /// The list's first row on a tab, as last painted or as the wheel put it, and whether the
@@ -118,6 +123,9 @@ pub(super) enum Item {
     /// An action: every key, the mouse's sensitivity and its switches back to
     /// their defaults (`mouse::reset_defaults`), on a second press.
     ResetControls,
+    /// Whether the help shows what a setting costs (`COST`, estimates), kept in the menu's
+    /// file; off by default.
+    CostHints,
 }
 
 struct Section {
@@ -132,37 +140,51 @@ struct Tab {
 
 /// The tested options' places: tab, then its sections and their keys. A
 /// key that is not an option is passed over; `*style` is the menu's style.
+/// `@key` is a KEY BINDINGS row, the control of `mouse::CONTROLS` with that key.
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    // The common order of PC games: the display first (window, resolution, frame rate, then
+    // the resolution the game renders at and the frames made between), then the graphics, the
+    // memory, the controls and the keys, the interface, Darner's own, and the tests last.
     // QUICK: the rows players change most, drawn as cards (each still in its own tab), then
     // the rows changed this session (`tabs`).
     (
         QUICK,
         &[("look.section.quick", &["+picture_preset", "resolution", "upscaler_mode", "frame_generation", "+ray_tracing", "+controls"])],
     ),
-    // Darner's F1 order: picture, screen effects, lighting, memory, frame
-    // generation, display and info, stats panel, controls, tools.
     (
-        "look.tab.picture",
-        // Darner's Picture rows in Darner's order (`super::picture`): PRESETS (the
-        // base's reversible performance preset beside it), RESOLUTION, CONSOLE, ASPECT
-        // RATIO, DLSS, FRAME RATE CAP, REFLEX, GPU, DLSS MODEL, SHARPEN AMOUNT,
-        // SHARPENER, TEXTURE LOD BIAS; the base's own beside the Darner row
-        // nearest them.
+        "look.tab.screen",
         &[
-            ("look.section.presets", &["+picture_preset", "+graphics_preset"]),
-            (
-                "look.section.output",
-                &["resolution", "*console", "+aspect_ratio", "+stretch", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+adapter"],
-            ),
-            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "taa", "draw_distance"]),
-            ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.output", &["+display_mode", "resolution", "*console", "+aspect_ratio", "+stretch", "+hdr", "+adapter"]),
+            ("look.section.brightness", &["exposure", "gamma"]),
+            ("look.section.frame_rate", &["frame_rate", "sync_interval", "+tearing", "+pace", "reflex"]),
+            ("look.tab.upscaling", &["upscaler", "upscaler_mode", "scaling_mode", "+dlss_preset", "+sharpener", "upscaler_sharpening"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr4_int8", "+movie_gate"]),
         ],
     ),
     (
-        "look.tab.effects",
+        "look.tab.graphics",
         &[
+            ("look.section.presets", &["+picture_preset", "+graphics_preset"]),
+            ("look.section.aa_detail", &["+mip_bias", "taa", "draw_distance"]),
+            ("look.section.world", &["crowd_density", "traffic_density"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "reflection_quality", "+distant_rt_shadows", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            (
+                "look.tab.lighting",
+                &[
+                    // What works with ray tracing on first; then the stand-ins for it (greyed while
+                    // it is on); the row never open in this build last.
+                    "+shadow_lift",
+                    "+water_light",
+                    "+leave_out",
+                    "+light_estimate",
+                    "+neutral_probe",
+                    "+reflection_estimate",
+                    "+fog_cap",
+                    "+chroma_scrub",
+                    "+mirror_light",
+                    "+repainted_textures",
+                ],
+            ),
             (
                 "look.section.effects",
                 &["+vignette", "+aim_vignette", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+heat_haze", "+weather"],
@@ -171,91 +193,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
-        "look.tab.lighting",
-        &[(
-            "look.section.image",
-            &[
-                "+light_estimate",
-                "+shadow_lift",
-                "exposure",
-                "gamma",
-                "+neutral_probe",
-                "+reflection_estimate",
-                "+fog_cap",
-                "+water_light",
-                "+leave_out",
-                "+repainted_textures",
-                "+chroma_scrub",
-                "+mirror_light",
-            ],
-        )],
-    ),
-    // Shadows: the ray-traced ones here, the title's own shadow settings (untested) under them.
-    ("look.tab.shadows", &[("look.section.rt_shadows", &["+distant_rt_shadows"])]),
-    (
-        "look.tab.memory",
+        "look.tab.performance",
         &[
             ("look.section.memory", &["+card_budget", "+stream_budget", "*heap", "+rebar", "nvapi_cvv"]),
-            // Darner's Memory rows: its texture quality is the base's texture
-            // detail (one row); the rest from `extra::STARTS`.
-            ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
+            // Darner's texture quality is the base's texture detail (one row).
             ("look.section.texture_memory", &["texture_detail", "+texture_pass_budget"]),
+            ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
             ("look.section.ram", &["+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr4_int8", "+movie_gate"]),
-            ("look.section.compat", &["+mfg_unlocker", "+force_mfg_rtx40"]),
-        ],
-    ),
-    (
-        "look.tab.display",
-        &[
-            // Darner's order: what is on the screen, then the window, the start and the rest.
-            ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
-            ("look.section.hud", &["hud_placement", "hud_scale"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "sync_interval", "+tearing", "+pace"]),
-            ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
-            ("look.section.power", &["+keep_awake", "+pause_idle"]),
-            ("look.section.sound", &["+dsp_gain"]),
-        ],
-    ),
-    (
-        "look.tab.stats",
-        &[
-            (
-                "look.section.panels",
-                &[
-                    "+panel_shown",
-                    "+perf_overlay",
-                    "+stats_see",
-                    "+stats_fps",
-                    "+stats_game",
-                    "+stats_picture",
-                    "+stats_gpu",
-                    "+stats_memory",
-                    "+stats_cpu",
-                    "+stats_specs",
-                    "+stats_graphs",
-                    "+stats_cost",
-                    "+panel_scale",
-                    "+panel_opacity",
-                    "+panel_color",
-                ],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
-            // Darner's Controls page: CONTROLS, MOUSE AND KEYBOARD, MOUSE CAPTURE,
-            // ENGLISH KEYBOARD; the mouse's rows with DIRECT MOUSE AIM and MAP KEY
-            // SPEED; the pads' with OTHER CONTROLLERS and STADIA CONTROLLER; and
-            // KEY BINDINGS' list (`fill_bindings`).
             ("look.section.input", &["+controls", "*mnk", "+mouse_capture", "+english_keyboard"]),
             (
                 "look.section.mouse",
@@ -264,7 +213,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving", "+wheel_hold"]),
-            ("look.section.binding_options", &["+bindings_only"]),
             (
                 "look.section.pad",
                 &[
@@ -279,24 +227,106 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+hid_pads",
                 ],
             ),
+        ],
+    ),
+    // KEY BINDINGS by when a key is used; a control none of these names lands in BINDINGS
+    // (`fill_bindings`).
+    (
+        "look.section.bindings",
+        &[
+            ("look.section.binding_options", &["*profile", "+bindings_only", "*reset_controls"]),
+            ("look.section.bind_general", &["@menu", "@view", "@dpad_up", "@dpad_down", "@dpad_left", "@dpad_right", "@interact", "@focus"]),
+            (
+                "look.section.bind_move",
+                &["@move_up", "@move_down", "@move_left", "@move_right", "@look_up", "@look_down", "@look_left", "@look_right", "@look_behind"],
+            ),
+            (
+                "look.section.bind_foot",
+                &["@sprint", "@jump", "@reload", "@crouch", "@walk", "@cover", "@aim_key", "@shoot_key", "@weapon_wheel", "@enter_vehicle"],
+            ),
+            ("look.section.bind_vehicle", &["@handbrake", "@horn", "@headlights", "@radio_wheel"]),
+            (
+                "look.section.bind_aircraft",
+                &[
+                    "@flight_throttle_up",
+                    "@flight_throttle_down",
+                    "@flight_pitch_up",
+                    "@flight_pitch_down",
+                    "@flight_roll_left",
+                    "@flight_roll_right",
+                    "@flight_yaw_left",
+                    "@flight_yaw_right",
+                    "@flight_fire",
+                    "@flight_gear",
+                ],
+            ),
+            ("look.section.bind_stick", &["@right_stick_mouse", "@left_stick_drag", "@right_stick_drag"]),
             (BINDINGS, &[]),
         ],
     ),
     (
-        "look.tab.tools",
+        "look.tab.interface",
         &[
+            ("look.section.menu", &["*see", "*text", "language"]),
+            (
+                "look.tab.stats",
+                // (Panel shown also stands for `perf_overlay` and `fps_line`: it keeps them.)
+                &["+panel_shown", "+panel_corner", "+what_limits_fps"],
+            ),
+            ("look.section.panel_small", &["+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail"]),
+            (
+                "look.section.panel_medium",
+                &[
+                    "+stats_see",
+                    "+stats_fps",
+                    "+stats_game",
+                    "+stats_picture",
+                    "+stats_gpu",
+                    "+stats_memory",
+                    "+stats_cpu",
+                    "+stats_specs",
+                    "+stats_graphs",
+                    "+stats_cost",
+                ],
+            ),
+            ("look.section.notices", &["+advisor"]),
+            // Experimental, as their help says: last in the tab, with a badge (`TRIAL`).
+            ("look.section.hud", &["hud_placement", "hud_scale"]),
+        ],
+    ),
+    (
+        "look.tab.darner",
+        &[
+            ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
+            ("look.section.shaders", &["+preload_workers"]),
             ("look.section.players", &["*add_player", "*switch_player"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import"]),
             ("look.section.folders", &["*home_folder", "*cache_folder"]),
-            ("look.section.shaders", &["*preload", "+preload_workers", "*clear_shaders"]),
-            // Darner's ACTIONS, in its order (the base's restart is its SAVE AND RESTART NOW).
+            ("look.section.power", &["+keep_awake", "+pause_idle"]),
+            ("look.section.sound", &["+dsp_gain"]),
+            ("look.section.experimental", &["*cost_hints"]),
+            // The buttons under the list, by group (`action_group`): the settings file, the
+            // game's save, the shaders, help, and closing.
             (
                 "look.section.actions",
-                &["*reset_all", "*export_save", "*import_save", "*auto_detect", "*zip_logs", "*close", "*save_quit", "*restart", "*save_now"],
+                &[
+                    "*export",
+                    "*import",
+                    "*reset_all",
+                    "*export_save",
+                    "*import_save",
+                    "*preload",
+                    "*clear_shaders",
+                    "*auto_detect",
+                    "*zip_logs",
+                    "*close",
+                    "*save_quit",
+                    "*restart",
+                ],
             ),
         ],
     ),
-    // Darner's last tab (`super::advanced`), its rows in Darner's order.
+    // Darner's last tab (`super::advanced`), its rows in Darner's order; the frame generation
+    // mods and the title's untested options (`UNTESTED_TITLES`) after them.
     (
         "look.tab.advanced",
         &[
@@ -320,26 +350,44 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.title_fixes", &["+rain_range", "+record_guard", "+skip_title_asserts"]),
+            ("look.section.compat", &["+mfg_unlocker", "+force_mfg_rtx40"]),
         ],
     ),
 ];
 
-/// The section of KEY BINDINGS (Darner's): a row per control of
-/// `mouse::CONTROLS`, filled in by [`fill_bindings`].
-const BINDINGS: &str = "look.section.bindings";
+/// The KEY BINDINGS section of the controls no group of `LAYOUT` names (a control added
+/// upstream lands here until it is placed), filled in by [`fill_bindings`].
+const BINDINGS: &str = "look.section.bindings_unsorted";
 
-/// The rows of KEY BINDINGS' section: the key layout (the classic F10
-/// Controls tab's profile), every control the keys and mouse buttons can be
-/// put on, then the action that resets them all (its Reset defaults).
+/// The rows of BINDINGS' section: every control the keys and mouse buttons can be put on that
+/// the layout's groups do not show.
 fn fill_bindings(tabs: &mut [Tab], profile: mouse::Profile) {
+    let placed: Vec<usize> = tabs
+        .iter()
+        .flat_map(|t| t.sections.iter())
+        .flat_map(|s| s.items.iter())
+        .filter_map(|i| match i {
+            Item::Bind(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
     for section in tabs.iter_mut().flat_map(|t| t.sections.iter_mut()).filter(|s| s.title == BINDINGS) {
-        section.items = std::iter::once(Item::Profile)
-            .chain(mouse::CONTROLS.iter().enumerate()
-                .filter(|(_, meta)| mouse::supports_binding(profile, meta.key))
-                .map(|(i, _)| Item::Bind(i)))
-            .chain(std::iter::once(Item::ResetControls))
+        section.items = mouse::CONTROLS
+            .iter()
+            .enumerate()
+            .filter(|(i, meta)| !placed.contains(i) && mouse::supports_binding(profile, meta.key))
+            .map(|(i, _)| Item::Bind(i))
             .collect();
     }
+}
+
+/// A KEY BINDINGS row by its control's key, if this key layout lets it be bound.
+fn bind_item(key: &str, profile: mouse::Profile) -> Option<Item> {
+    mouse::CONTROLS
+        .iter()
+        .position(|m| m.key == key)
+        .filter(|&i| mouse::supports_binding(profile, mouse::CONTROLS[i].key))
+        .map(Item::Bind)
 }
 
 /// The key layouts' names, in `mouse::Profile::ALL`'s order.
@@ -386,14 +434,13 @@ fn binding_shown(control: usize) -> String {
     if shown == "(unbound)" { t("look.bind.none").to_owned() } else { shown }
 }
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// The untested options' groups (by [`untested_tab`]): each a section of the advanced tab,
+/// after Darner's tests, as games keep options they do not vouch for out of the main tabs.
+const UNTESTED_TITLES: [&str; 4] =
+    ["look.section.untested_quality", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
 
-/// The Darner tab each group of untested options sits in (as [`UNTESTED_TABS`]): the
-/// title's quality settings under Picture, its shadows and water under Lighting, its
-/// textures under Memory (where Darner keeps texture quality), each a section of its own
-/// named by the group.
-const UNTESTED_INTO: [&str; 4] = ["look.tab.picture", "look.tab.shadows", "look.tab.memory", "look.tab.lighting"];
+/// The tab the untested options' sections go to.
+const UNTESTED_INTO: &str = "look.tab.advanced";
 
 /// The QUICK tab, first: its first section's rows drawn as cards.
 const QUICK: &str = "look.tab.quick";
@@ -424,6 +471,7 @@ fn untested_tab(key: &str) -> usize {
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
+    let profile = mouse::profile();
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
@@ -469,6 +517,18 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*mnk" {
                                 return Some(Item::Mnk);
                             }
+                            if k == "*profile" {
+                                return Some(Item::Profile);
+                            }
+                            if k == "*reset_controls" {
+                                return Some(Item::ResetControls);
+                            }
+                            if k == "*cost_hints" {
+                                return Some(Item::CostHints);
+                            }
+                            if let Some(key) = k.strip_prefix('@') {
+                                return bind_item(key, profile);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -486,23 +546,23 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    fill_bindings(&mut tabs, mouse::profile());
+    fill_bindings(&mut tabs, profile);
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
         .map(Item::Opt)
         .collect();
-    if let Some(picture) = tabs.iter_mut().find(|t| t.name == "look.tab.picture") {
-        picture.sections.push(Section { title: "look.section.other", items: other });
+    if let Some(display) = tabs.iter_mut().find(|t| t.name == "look.tab.screen") {
+        display.sections.push(Section { title: "look.section.other", items: other });
     }
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
+    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TITLES.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if opt.def.page == Page::Untested && !placed[o] {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
-    for ((title, into), items) in UNTESTED_TABS.iter().zip(UNTESTED_INTO).zip(untested) {
-        match tabs.iter_mut().find(|t| t.name == into) {
+    for (title, items) in UNTESTED_TITLES.iter().zip(untested) {
+        match tabs.iter_mut().find(|t| t.name == UNTESTED_INTO) {
             Some(tab) => tab.sections.push(Section { title, items }),
             None => tabs.push(Tab { name: title, sections: vec![Section { title, items }] }),
         }
@@ -518,18 +578,10 @@ fn tabs(s: &State) -> Vec<Tab> {
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
-    // Every button on QUICK and Tools; on the other tabs only the three that save (so the
-    // foot is one line there, not three).
+    // Every button on every tab: they are one line of titled groups.
     if !actions.is_empty() {
         for t in &mut tabs {
-            let items: Vec<Item> = if t.name == QUICK || t.name == "look.tab.tools" {
-                actions.clone()
-            } else {
-                actions.iter().copied().filter(is_save_button).collect()
-            };
-            if !items.is_empty() {
-                t.sections.push(Section { title: ACTIONS, items });
-            }
+            t.sections.push(Section { title: ACTIONS, items: actions.clone() });
         }
     }
     // QUICK's second part: the rows changed this session that are not cards already.
@@ -667,6 +719,81 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
     super::extra::not_in_build(key)
         .or_else(|| super::lighting::locked_note(key))
         .or_else(|| super::lighting::rays_note(s, key))
+        .or_else(|| panel_note(key))
+        .or_else(|| inert(s, key))
+}
+
+/// A start row's value as shown (its kept value, or the default).
+fn start_value(s: &State, key: &str) -> Option<&'static str> {
+    let i = super::extra::start(key)?;
+    Some(super::extra::STARTS[i].values.get(super::picture::current(s, i))?.0)
+}
+
+/// A title option's value as kept: `None` for the title's own (its default).
+fn title_value(s: &State, key: &str) -> Option<f64> {
+    opt_of(s, key).and_then(value_of)
+}
+
+/// The rows that do nothing as other rows stand: the rows, the reason shown, and when it holds
+/// (each rule checked in the code that reads the row). Rows read at the start follow the values
+/// shown, as the ray tracing rule does. The upscaler: none (0), DLSS (1), FSR (2), DittoSR (3);
+/// the title's own (no value) picks DLSS first.
+type Holds = fn(&State) -> bool;
+const INERT: &[(&[&str], &str, Holds)] = &[
+    // The estimate's passes: mirror light needs the light estimate; the neutral probe runs only
+    // while one of the estimates does.
+    (&["mirror_light"], "look.needs.light_estimate", |s| start_value(s, "light_estimate") == Some("0")),
+    (&["neutral_probe"], "look.needs.an_estimate", |s| {
+        start_value(s, "light_estimate") == Some("0") && start_value(s, "reflection_estimate") == Some("0")
+    }),
+    (&["upscaler_sharpening", "frame_generation"], "look.needs.upscaler", |s| title_value(s, "upscaler") == Some(0.0)),
+    // NIS or CAS runs after DLSS only, and not with the sharpening off.
+    (&["sharpener"], "look.needs.dlss_sharpening", |s| {
+        title_value(s, "upscaler").is_some_and(|v| v != 1.0) || title_value(s, "upscaler_sharpening") == Some(0.0)
+    }),
+    (&["dlss_preset"], "look.needs.dlss", |s| title_value(s, "upscaler").is_some_and(|v| v != 1.0)),
+    // Swaps AMD's upscaler file only (`apps/darner/src/display_rows.rs`), not frame generation.
+    (&["fsr4_int8"], "look.needs.fsr", |s| title_value(s, "upscaler").is_some_and(|v| v != 2.0)),
+    (&["frame_generator"], "look.needs.frame_generation", fg_off),
+    // The movie gate holds generated frames while a movie plays: none without frame generation,
+    // and no movie is watched while the intro is skipped.
+    (&["movie_gate"], "look.needs.fg_and_intro", |s| fg_off(s) || start_value(s, "skip_intro") != Some("0")),
+    (&["fg_backend"], "look.needs.dlss_fg", |s| fg_off(s) || title_value(s, "frame_generator").is_some_and(|v| v != 1.0)),
+    // Streamline's frame generation presents itself; the pacer stands aside.
+    (&["pace"], "look.needs.no_streamline_fg", |s| !fg_off(s) && start_value(s, "fg_backend") == Some("streamline")),
+    // A paced present never tears.
+    (&["tearing"], "look.needs.pace_off", |s| start_value(s, "pace").is_some_and(|v| v != "0")),
+    (&["nvapi_cvv"], "look.needs.rebar", |s| start_value(s, "rebar") == Some("0")),
+    // Darner's menu mouse needs the native mouse; without it bindings only is forced on.
+    (&["menu_mouse", "bindings_only"], "look.needs.native_mouse", |s| start_value(s, "native_mouse") == Some("0")),
+    (&["haptics_gain"], "look.needs.haptics", |s| match start_value(s, "ds_haptics") {
+        Some("0") => true,
+        Some("auto") => start_value(s, "dualsense") == Some("0"),
+        _ => false,
+    }),
+];
+
+fn fg_off(s: &State) -> bool {
+    title_value(s, "frame_generation").is_none_or(|v| v == 0.0)
+}
+
+/// Why a row does nothing as the other rows stand ([`INERT`]), or `None`.
+fn inert(s: &State, key: &str) -> Option<&'static str> {
+    INERT.iter().find(|(rows, _, _)| rows.contains(&key)).filter(|(_, _, holds)| holds(s)).map(|(_, note, _)| *note)
+}
+
+/// Why a stats panel row does nothing with the panel shown now: each panel reads its own rows.
+fn panel_note(key: &str) -> Option<&'static str> {
+    use darner_gpu::overlay::perf::Size;
+    let size = darner_gpu::overlay::perf::size();
+    match key {
+        "panel_corner" if size == Size::Off && !darner_gpu::overlay::display::fps_line() => Some("look.panel.needs_shown"),
+        "panel_scale" | "panel_opacity" | "panel_color" | "panel_small_detail" if size != Size::Small => {
+            Some("look.panel.needs_small")
+        }
+        k if size != Size::Medium && k.starts_with("stats_") => Some("look.panel.needs_medium"),
+        _ => None,
+    }
 }
 
 /// Whether a row is something the menu does rather than a setting: shown as a button.
@@ -681,8 +808,6 @@ fn is_action(item: &Item) -> bool {
             | Item::ImportSave
             | Item::AutoDetect
             | Item::ZipLogs
-            | Item::AddPlayer
-            | Item::SwitchPlayer
             | Item::Close
             | Item::SaveQuit
             | Item::SaveNow
@@ -690,9 +815,48 @@ fn is_action(item: &Item) -> bool {
 
 }
 
-/// The buttons that save, shown on every tab (the others are on QUICK and Tools only).
-fn is_save_button(item: &Item) -> bool {
-    matches!(item, Item::SaveQuit | Item::SaveNow | Item::Restart("look.save_restart"))
+/// The titles of the buttons' groups (`dmenu::MenuView::groups`): what the buttons work on.
+const GROUPS: [&str; 5] = [
+    "look.group.settings_file",
+    "look.group.game_save",
+    "look.section.shaders",
+    "look.group.help",
+    "look.close.label",
+];
+
+/// A button's group (an index into [`GROUPS`]), and whether it is red: it deletes or resets.
+fn action_group(item: Item) -> (usize, bool) {
+    match item {
+        Item::Export | Item::Import => (0, false),
+        Item::ResetAll => (0, true),
+        Item::ExportSave | Item::ImportSave => (1, false),
+        Item::Restart("look.preload") => (2, false),
+        Item::Restart("look.clear_shaders") => (2, true),
+        Item::AutoDetect | Item::ZipLogs => (3, false),
+        _ => (4, false),
+    }
+}
+
+/// A button's label: only what it does, as its group's title says what it works on; the key
+/// of the two that have one.
+fn button_label(item: Item, pad: bool) -> String {
+    let key = match item {
+        Item::Export => "look.button.export",
+        Item::Import => "look.button.import",
+        // (No key: F asks to reset the tab alone.)
+        Item::ResetAll => "look.foot.reset_all",
+        Item::ExportSave => "look.button.export_save",
+        Item::ImportSave => "look.button.import_save",
+        Item::Restart("look.preload") => "look.button.preload",
+        Item::Restart("look.clear_shaders") => "look.button.clear",
+        Item::AutoDetect => "look.button.auto",
+        Item::ZipLogs => "look.button.zip_logs",
+        Item::Close => return format!("{} ({})", t("look.close.value"), if pad { "B" } else { "Esc" }),
+        Item::SaveQuit => "look.save_quit.value",
+        Item::Restart(_) => "look.save_restart.value",
+        _ => "look.save_now.value",
+    };
+    t(key).to_owned()
 }
 
 /// Darner's Tools rows by their `LAYOUT` keys.
@@ -760,6 +924,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             Some((choices.len(), super::tools::folder_at(cache, &choices)))
         }
         Item::Mnk if mnk_fixed().is_none() => Some((2, usize::from(mouse::live_enabled()))),
+        Item::CostHints => Some((2, usize::from(cost_hints(s)))),
         Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
         _ => None,
     }
@@ -803,6 +968,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::Mnk => set_mnk(s, to != 0),
         Item::Profile => set_profile(s, to),
+        Item::CostHints => set_cost_hints(s, to != 0),
         Item::Restart(_)
         | Item::Export
         | Item::Import
@@ -819,6 +985,15 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::Bind(_)
         | Item::ResetControls => {}
     }
+}
+
+/// Whether the help shows what settings cost ([`Item::CostHints`]).
+fn cost_hints(s: &State) -> bool {
+    menu::value(s, "cost_hints").as_deref() == Some("on")
+}
+
+fn set_cost_hints(s: &mut State, on: bool) {
+    menu::set_value(s, "cost_hints", on.then_some("on"));
 }
 
 /// MOUSE AND KEYBOARD set (live, kept in `controls.ini`).
@@ -845,8 +1020,8 @@ pub(super) fn mouse(s: &mut State) -> bool {
     if menu::rebinding(s).is_some() { return false; }
     let mut changed = false;
     if notches != 0 {
-        if s.menu.look.choosing.is_some() || s.menu.look.ask_reset {
-            // A value list or the question: the wheel steps through it.
+        if s.menu.look.choosing.is_some() {
+            // A value list: the wheel steps through it.
             let act = if notches > 0 { UP } else { DOWN };
             for _ in 0..notches.unsigned_abs().min(8) {
                 act_on(s, act);
@@ -861,7 +1036,7 @@ pub(super) fn mouse(s: &mut State) -> bool {
         changed = true;
     }
     let point = cursor_on_output();
-    if hover(s, point) {
+    if hover(s, cursor_on_screen(), point) {
         changed = true;
     }
     for (at, size) in clicks {
@@ -898,9 +1073,10 @@ fn row_item(s: &State, row: usize) -> usize {
     v.lines[..row.min(v.lines.len())].iter().filter(|l| !matches!(l, Line::Heading(_))).count()
 }
 
-/// The mouse moved to `point` (none: off the box): the row under it is picked, its value left
-/// as it is, and the tab under it lit, as Darner's menu does on hover. True if anything changed.
-fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
+/// The mouse at `screen` (none: no window of ours in front), `point` on the output (none: off
+/// the box): the tab under it lit and, once it really moved, the row under it picked, its value
+/// left as it is, as Darner's menu does on hover. True if anything changed.
+fn hover(s: &mut State, screen: Option<(i32, i32)>, point: Option<(u32, u32)>) -> bool {
     let hit = point.and_then(dmenu::hit_at);
     let tab = match hit {
         Some(dmenu::Hit::Tab(tab)) => Some(tab),
@@ -908,10 +1084,15 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
     };
     let mut changed = s.menu.look.hover_tab != tab;
     s.menu.look.hover_tab = tab;
-    if point == s.menu.look.last_cursor {
+    if screen == s.menu.look.last_cursor {
         return changed;
     }
-    s.menu.look.last_cursor = point;
+    // After a key moved the selection, a nudge of a few pixels does not take it back.
+    if !moved_from(s.menu.look.still, screen) {
+        return changed;
+    }
+    s.menu.look.still = None;
+    s.menu.look.last_cursor = screen;
     if let Some(dmenu::Hit::Row { row, .. }) = hit
         && s.menu.look.choosing.is_none()
         && !s.menu.look.ask_reset
@@ -931,6 +1112,19 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
     changed
 }
 
+/// How far (in screen pixels, across and down added) the mouse must move after a key before
+/// hover picks a row again.
+const STILL_PX: u32 = 6;
+
+/// Whether the mouse at `now` has moved far enough from where it stood when a key last moved
+/// the selection (`still`; none: no key since it last moved).
+fn moved_from(still: Option<(i32, i32)>, now: Option<(i32, i32)>) -> bool {
+    match (still, now) {
+        (Some(at), Some(now)) => at.0.abs_diff(now.0) + at.1.abs_diff(now.1) >= STILL_PX,
+        _ => true,
+    }
+}
+
 /// Works out the list's first row for the picked row and keeps it (one rule, `dmenu::list_top`,
 /// the painter's own: the list stays while the picked row is on it or a button is picked, and
 /// the wheel's page stays until a key moves the selection). Returns the tab, the first row,
@@ -938,7 +1132,7 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
 pub(super) fn settle_top(s: &mut State) -> (usize, usize, usize, usize) {
     let v = view(s);
     let tab = v.tab;
-    let listed: Vec<usize> = (0..v.lines.len()).filter(|&i| !matches!(v.lines[i], Line::Action(_))).collect();
+    let listed: Vec<usize> = (0..v.lines.len()).filter(|&i| !matches!(v.lines[i], Line::Action { .. })).collect();
     let has_buttons = listed.len() < v.lines.len();
     let shown = dmenu::rows_shown(has_buttons);
     let total = listed.len();
@@ -971,7 +1165,9 @@ fn click(s: &mut State, hit: dmenu::Hit) {
             }
             s.menu.look.row[tab] = item;
             s.menu.look.choosing = None;
-            act_on(s, if action { CONFIRM } else if back { LEFT } else { RIGHT });
+            // A profile row does its one thing, as a button does.
+            let once = action || tabs(s).get(tab).map(rows).and_then(|r| r.get(item).copied()).is_some_and(|i| matches!(i, Item::AddPlayer | Item::SwitchPlayer));
+            act_on(s, if once { CONFIRM } else if back { LEFT } else { RIGHT });
         }
     }
 }
@@ -1002,6 +1198,16 @@ fn our_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     }
 }
 
+/// The mouse's place on the screen, with one of our windows in front.
+fn cursor_on_screen() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    our_window()?;
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: a plain cursor query into a local.
+    (unsafe { GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
+}
+
 /// The mouse's place in pixels of the output the menu was painted for, scaled from the
 /// window's client area (as Darner's `client_to_backbuffer`); none outside it.
 fn cursor_on_output() -> Option<(u32, u32)> {
@@ -1030,10 +1236,12 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
-    // A key (or a click) moves the selection: the list follows it again.
+    // A key (or a click) moves the selection: the list follows it again, and the mouse takes
+    // the selection back only once it moves.
     if let Some((.., free)) = s.menu.look.top.as_mut() {
         *free = false;
     }
+    s.menu.look.still = s.menu.look.last_cursor;
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -1045,8 +1253,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let armed = match list.get(at) {
         Some(Item::Restart(key)) => s.menu.note.as_deref() == Some(t(&format!("{key}.again"))),
         Some(Item::ResetControls) => s.menu.note.as_deref() == Some(t("look.reset_controls.again")),
+        Some(Item::SaveQuit) => s.menu.note.as_deref() == Some(t("look.save_quit.again")),
         _ => false,
     };
+    // RESET ALL (its button or its key) pressed once: its "press again" note stands.
+    let reset_armed = s.menu.note.as_deref() == Some(t("look.reset_all.again"));
     s.menu.note = super::tools::take_zip_note().map(str::to_owned);
     // IMPORT SAVE's or AUTO-DETECT's list, in place of the rows.
     if super::tools::list_open() {
@@ -1200,7 +1411,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::AutoDetect | Item::ZipLogs | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
                 if act & CONFIRM != 0 {
                     match item {
-                        Item::ResetAll => super::tools::reset_all(s),
+                        Item::ResetAll => reset_all(s, reset_armed),
                         Item::ExportSave => super::tools::export_save(s),
                         Item::ImportSave => super::tools::open_import(s),
                         Item::AutoDetect => super::tools::run_auto(s),
@@ -1208,6 +1419,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         Item::AddPlayer => super::tools::add_player(s),
                         Item::SwitchPlayer => super::tools::switch_player(s),
                         Item::Close => menu::close(s),
+                        Item::SaveQuit if !armed => s.menu.note = Some(t("look.save_quit.again").to_owned()),
                         Item::SaveQuit => super::tools::save_and_quit(s),
                         _ => super::tools::save_now(s),
                     }
@@ -1234,12 +1446,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
+                // A switch: any change flips it; reset turns it off (restores the backup).
+                if act & RESET != 0 {
                     super::extra::restore_performance_preset(s);
+                } else if act & (CONFIRM | LEFT | RIGHT) != 0 {
+                    super::extra::toggle_performance_preset(s);
                 }
             }
             Some(&Item::Start(i)) if super::picture::is_preset(i) => {
@@ -1299,6 +1510,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 // Off by default: the mouse is not captured unless it is on.
                 None => set_mnk(s, act & RESET == 0 && !mouse::live_enabled()),
             },
+            Some(Item::CostHints) => set_cost_hints(s, act & RESET == 0 && !cost_hints(s)),
             Some(Item::Profile) => {
                 let n = mouse::Profile::ALL.len();
                 let now = profile_index();
@@ -1375,6 +1587,22 @@ fn card_move(editing: bool, act: u32, at: usize, cards: usize, len: usize) -> Op
     None
 }
 
+/// RESET ALL: on a second press, the settings written to a backup Import reads back, then every
+/// one put back to its default; nothing is reset if the backup cannot be written.
+fn reset_all(s: &mut State, armed: bool) {
+    if !armed {
+        s.menu.note = Some(t("look.reset_all.again").to_owned());
+        return;
+    }
+    match super::share::backup(s) {
+        Ok(name) => {
+            super::tools::reset_all(s);
+            s.menu.note = Some(darner_core::i18n::format("look.reset_all.backed_up", &[&name]));
+        }
+        Err(e) => s.menu.note = Some(darner_core::i18n::format("look.reset_all.no_backup", &[&e])),
+    }
+}
+
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
@@ -1388,8 +1616,9 @@ enum Control {
 #[derive(Clone)]
 enum Line {
     Heading(String),
-    /// An action, as a button under the list: its name.
-    Action(String),
+    /// An action, as a button under the list: its name, its group and whether it is red
+    /// ([`action_group`]).
+    Action { text: String, group: usize, danger: bool },
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -1402,9 +1631,15 @@ struct View {
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
+    /// Per line: when a change takes effect (at once or not; none: the row does not say) and
+    /// whether the row is not at its default ([`row_state`]).
+    marks: Vec<(Option<bool>, bool)>,
     picked: usize,
     help_title: String,
+    /// When a change of the row picked takes effect: at once or not, and the note.
+    when: Option<(bool, String)>,
     help_text: String,
+    cost: Option<[u8; 4]>,
     options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
@@ -1437,10 +1672,13 @@ struct View {
 #[derive(Clone)]
 struct Words {
     buttons: [(String, char); 5],
+    groups: Vec<String>,
+    badges: (String, String),
     reset_title: String,
     reset_text: String,
     yes: String,
     no: String,
+    cost: dmenu::Cost,
 }
 
 fn upper(text: &str, chinese: bool) -> String {
@@ -1485,7 +1723,9 @@ fn view(s: &State) -> View {
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
+    let mut marks = Vec::new();
     let mut picked = 0;
+    let mut place = String::new();
     let mut n = 0;
     let mut pending_any = false;
     let mut line_items: Vec<(usize, Item)> = Vec::new();
@@ -1495,14 +1735,22 @@ fn view(s: &State) -> View {
             let words = s.menu.look.search.clone().unwrap_or_default();
             let found = darner_core::i18n::format("look.search.found", &[&section.items.len(), &words.trim()]);
             lines.push(Line::Heading(upper(&found, chinese)));
+            marks.push((None, false));
         } else if !buttons {
             lines.push(Line::Heading(upper(t(section.title), chinese)));
+            marks.push((None, false));
         }
         for item in &section.items {
             if n == at {
                 picked = lines.len();
+                place = format!("{} · {}", t(tabs[tab].name), t(section.title));
             }
             n += 1;
+            if !buttons {
+                line_items.push((lines.len(), *item));
+            }
+            let (live, changed) = row_state(s, *item);
+            marks.push((live, changed));
             if !buttons {
                 line_items.push((lines.len(), *item));
             }
@@ -1612,6 +1860,17 @@ fn view(s: &State) -> View {
                         pending: false,
                     }
                 }
+                Item::CostHints => {
+                    let on = cost_hints(s);
+                    Line::Row {
+                        label: t("look.cost_hints.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -1702,11 +1961,16 @@ fn view(s: &State) -> View {
                 }
             };
             lines.push(match line {
-                Line::Row { label, .. } if buttons => Line::Action(if chinese { label } else { label.to_uppercase() }),
+                Line::Row { .. } if buttons => {
+                    let (group, danger) = action_group(*item);
+                    Line::Action { text: upper(&button_label(*item, s.menu.look.pad), chinese), group, danger }
+                }
                 line => line,
             });
         }
     }
+    // When a change takes effect: the setting's own note, else the row's kind's (`when_of`).
+    let mut when = None;
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
@@ -1730,7 +1994,7 @@ fn view(s: &State) -> View {
             let key = if cache { "look.cache_folder" } else { "look.home_folder" };
             let choices = super::tools::folder_choices(cache);
             let at = super::tools::folder_at(cache, &choices);
-            let mut notes = vec![t("look.console.next").to_owned()];
+            let mut notes = Vec::new();
             if super::tools::folder_fixed(cache) {
                 notes.push(darner_core::i18n::format("look.folder.fixed", &[&if cache { "DARNER_CACHE_DIR" } else { "DARNER_HOME" }]));
             }
@@ -1757,7 +2021,7 @@ fn view(s: &State) -> View {
         ),
         Some(Item::Mnk) => {
             let on = mouse::live_enabled();
-            let mut notes = vec![t("look.mnk.now").to_owned()];
+            let mut notes = Vec::new();
             if let Some(var) = mnk_fixed() {
                 notes.push(darner_core::i18n::format("look.start.fixed_by", &[&var]));
             }
@@ -1817,27 +2081,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::picture::current(s, i);
-            let mut notes = if super::picture::live(o.key) || matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-                    | "fps_line"
-                    | "what_limits_fps"
-                    | "map_key_speed"
-                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "wheel_invert" | "lmb_melee"
-            ) || o.key.starts_with("panel_")
-                || o.key.starts_with("stats_")
-                || super::lighting::live(o.key)
-                || super::lighting::locked(o.key)
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
-                Vec::new()
-            } else {
-                vec![t("look.console.next").to_owned()]
-            };
+            let mut notes = Vec::new();
             if super::extra::fixed(i) {
                 notes.push(darner_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
@@ -1861,6 +2105,12 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(Item::CostHints) => (
+            t("look.cost_hints.label").to_owned(),
+            t("look.cost_hints.about").to_owned(),
+            vec![(t("menu.choice.off").to_owned(), !cost_hints(s)), (t("menu.choice.on").to_owned(), cost_hints(s))],
+            Vec::new(),
+        ),
         Some(Item::See) => (
             t("look.see.label").to_owned(),
             t("look.see.about").to_owned(),
@@ -1870,7 +2120,7 @@ fn view(s: &State) -> View {
         Some(Item::Console) => {
             let chosen = menu::series_s(s);
             let running = crate::console::current() == crate::console::Console::SeriesS;
-            let mut notes = vec![t("look.console.next").to_owned()];
+            let mut notes = Vec::new();
             if menu::console_fixed() {
                 notes.push(t("look.console.cli").to_owned());
             }
@@ -1904,7 +2154,10 @@ fn view(s: &State) -> View {
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
+            } else if let Some(note) = inert(s, opt.def.key) {
+                notes.push(t(note).to_owned());
             }
+            let mut when_note = None;
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(darner_core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
@@ -1915,8 +2168,9 @@ fn view(s: &State) -> View {
                     } else {
                         super::ours_status(opt.def.target)
                     };
-                    // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    // A line after a tab: plain help under the note, in white.
+                    let text = if matches!(when, When::Reset) { t("look.effect.rebuild").to_owned() } else { super::file::when_localized(when) };
+                    when_note = Some((soon, format!("{text}\t{running}")));
                 }
             }
             if opt.env.is_none() {
@@ -1927,10 +2181,18 @@ fn view(s: &State) -> View {
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
+            when = when_note;
             (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
+    let when = when.or_else(|| list.get(at).and_then(|&item| when_of(s, item)));
+    // The row's place, not its name again (the list shows that); a button's name.
+    let help_title = match list.get(at) {
+        Some(item) if !is_action(item) && !place.is_empty() => place,
+        _ => help_title,
+    };
+    let cost = list.get(at).filter(|_| cost_hints(s)).and_then(|&item| cost_of(s, item));
     // An untested option of the title's: its effect here is not known.
     if matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
@@ -1955,7 +2217,7 @@ fn view(s: &State) -> View {
             row.push((upper(t(home.name), chinese), dmenu::Mark::Quiet));
         }
         match item {
-            Item::Opt(o) if s.opts[o].def.page == Page::Untested => row.push((upper(t("look.tag.untested"), chinese), dmenu::Mark::Quiet)),
+            Item::Opt(o) if s.opts[o].def.page == Page::Untested || is_trial(s, item) => row.push((upper(t("look.tag.untested"), chinese), dmenu::Mark::Quiet)),
             Item::Bind(i) if menu::rebinding(s) == Some(i) => row.push((upper(t("look.tag.listening"), chinese), dmenu::Mark::Info)),
             Item::Bind(i) if bound[i] != unbound => {
                 let clash = (0..bound.len()).find(|&j| {
@@ -1967,9 +2229,6 @@ fn view(s: &State) -> View {
                 }
             }
             _ => {}
-        }
-        if matches!(lines.get(line), Some(Line::Row { pending: true, .. })) {
-            row.push((upper(t("look.tag.restart"), chinese), dmenu::Mark::Warn));
         }
         tags[line] = row;
     }
@@ -1988,9 +2247,12 @@ fn view(s: &State) -> View {
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
+        marks,
         picked,
         help_title: upper(&help_title, chinese),
+        when,
         help_text,
+        cost,
         options,
         choosing: s.menu.look.choosing,
         notes,
@@ -2003,16 +2265,25 @@ fn view(s: &State) -> View {
         text: text_size(s).2,
         words: Words {
             buttons: [
-                (upper(t("look.foot.reset_all"), chinese), 'Y'),
+                (upper(t("look.foot.reset_tab"), chinese), 'Y'),
                 (upper(t("look.foot.reset_default"), chinese), 'X'),
                 (upper(t("look.foot.switch_tab"), chinese), 'T'),
                 (upper(t("look.foot.select"), chinese), 'A'),
                 (upper(t("look.foot.back"), chinese), 'B'),
             ],
+            groups: GROUPS.iter().map(|g| upper(t(g), chinese)).collect(),
+            badges: (upper(t("look.badge.live"), chinese), upper(t("look.badge.restart"), chinese)),
             reset_title: upper(t("look.reset.title"), chinese),
             reset_text: t("look.reset.text").to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
+            cost: dmenu::Cost {
+                title: upper(t("look.cost.title"), chinese),
+                estimate: upper(t("look.cost.estimate"), chinese),
+                names: ["look.cost.gpu", "look.cost.cpu", "look.cost.vram", "look.cost.ram"].map(|k| upper(t(k), chinese)),
+                words: ["look.cost.none", "look.cost.minor", "look.cost.moderate", "look.cost.major"].map(|k| t(k).to_owned()),
+                levels: [0; 4],
+            },
         },
     };
     // IMPORT SAVE's or AUTO-DETECT's list in place of the tab's rows (Darner's lists).
@@ -2027,9 +2298,12 @@ fn view(s: &State) -> View {
                 pending: false,
             }))
             .collect();
+        view.marks = Vec::new();
         view.picked = list.picked + 1;
         view.help_title = upper(&list.about_title, chinese);
+        view.when = None;
         view.help_text = list.about;
+        view.cost = None;
         view.options = Vec::new();
         view.notes = Vec::new();
         view.choosing = None;
@@ -2106,6 +2380,189 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
     })
 }
 
+/// Whether a Darner row takes effect at once (the rest at the next start).
+fn start_live(key: &str) -> bool {
+    super::picture::live(key)
+        || matches!(
+            key,
+            "display_mode"
+                | "graphics_preset"
+                | "ds_trigger_strength"
+                | "ds_lightbar"
+                | "haptics_gain"
+                | "fps_line"
+                | "what_limits_fps"
+                | "map_key_speed"
+                | "sensitivity"
+                | "invert_y"
+                | "vehicle_auto_center"
+                | "wheel_invert"
+                | "lmb_melee"
+        )
+        || key.starts_with("panel_")
+        || key.starts_with("stats_")
+        || super::lighting::live(key)
+        || super::lighting::locked(key)
+        || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+}
+
+/// A Darner row's default, as RESET ALL puts it back (`super::tools::reset_all`).
+fn start_default(i: usize) -> usize {
+    let o = &super::extra::STARTS[i];
+    match o.key {
+        // (The controls file's default follows the key layout.)
+        "vehicle_auto_center" if mouse::profile() == mouse::Profile::Darner => 2,
+        _ => super::extra::default_of(o),
+    }
+}
+
+/// The rows tagged untested beside the title's untested options: their own help calls them
+/// experimental.
+const TRIAL: &[&str] = &["hud_placement", "hud_scale"];
+
+fn is_trial(s: &State, item: Item) -> bool {
+    matches!(item, Item::Opt(o) if TRIAL.contains(&s.opts[o].def.key))
+}
+
+/// A row's marks: when a change takes effect (at once: `true`, at the next start: `false`; none
+/// for a row that does not say, as a button or a key) and whether it is not at its default.
+/// A change that makes the renderer's resources again (`When::Reset`) counts as at once.
+fn row_state(s: &State, item: Item) -> (Option<bool>, bool) {
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            if opt.env.is_some() {
+                return (None, false);
+            }
+            (Some(!matches!(opt.when(s.live), When::Start(_))), opt.wanted.is_some())
+        }
+        Item::Start(i) => {
+            let changed = !super::picture::is_preset(i)
+                && !super::extra::fixed(i)
+                && waiting(s, i).is_none()
+                && super::extra::current(s, i) != start_default(i);
+            (Some(start_live(super::extra::STARTS[i].key)), changed)
+        }
+        Item::See => (Some(true), menu::see(s) != menu::SEE_DEFAULT),
+        Item::Text => (Some(true), text_size(s).0 != TEXTS[0].0),
+        Item::CostHints => (Some(true), cost_hints(s)),
+        Item::Mnk => (Some(true), mouse::live_enabled()),
+        Item::Profile => (Some(true), profile_index() != 0),
+        Item::Console | Item::Heap => (Some(false), false),
+        Item::KeyboardDriving => (Some(false), mouse::keyboard_driving_wanted()),
+        Item::Folder(cache) => {
+            let changed = !super::tools::folder_fixed(cache) && super::tools::folder_at(cache, &super::tools::folder_choices(cache)) != 0;
+            (Some(false), changed)
+        }
+        _ => (None, false),
+    }
+}
+
+/// When a change of a row takes effect, for the help: at once or not, and the note.
+fn when_of(s: &State, item: Item) -> Option<(bool, String)> {
+    let now = row_state(s, item).0?;
+    let key = match item {
+        Item::Mnk => "look.mnk.now",
+        _ if now => "menu.effect.now",
+        _ => "look.console.next",
+    };
+    Some((now, t(key).to_owned()))
+}
+
+/// What settings cost, by their `LAYOUT` keys: GPU, CPU, video memory, RAM, each 0 (none) to
+/// 3 (major). Estimates from the settings' help, not measured: to be replaced by numbers from
+/// a per-setting benchmark sweep. A row not listed shows no cost.
+const COST: &[(&str, [u8; 4])] = &[
+    ("resolution", [3, 0, 2, 0]),
+    ("upscaler", [3, 0, 1, 0]),
+    ("upscaler_mode", [3, 0, 1, 0]),
+    ("scaling_mode", [3, 0, 1, 0]),
+    ("frame_rate", [2, 2, 0, 0]),
+    ("reflex", [0, 1, 0, 0]),
+    ("+dlss_preset", [1, 0, 0, 0]),
+    ("upscaler_sharpening", [1, 0, 0, 0]),
+    ("+sharpener", [1, 0, 0, 0]),
+    ("+mip_bias", [1, 0, 1, 0]),
+    ("taa", [1, 0, 0, 0]),
+    ("+hdr", [1, 0, 0, 0]),
+    ("+pace", [0, 1, 0, 0]),
+    ("+picture_preset", [3, 1, 2, 1]),
+    ("+graphics_preset", [3, 1, 2, 1]),
+    ("+ray_tracing", [3, 1, 2, 1]),
+    ("+hw_rt_host", [1, 2, 0, 0]),
+    ("+hw_rt_positions", [1, 0, 1, 0]),
+    ("+hw_rt_compact", [0, 1, 1, 0]),
+    ("+depth_of_field", [1, 0, 0, 0]),
+    ("+lens_flare", [1, 0, 0, 0]),
+    ("+weather", [1, 1, 0, 0]),
+    ("motion_blur", [1, 0, 0, 0]),
+    ("+light_estimate", [1, 0, 0, 0]),
+    ("+reflection_estimate", [1, 0, 0, 0]),
+    ("+water_light", [1, 0, 0, 0]),
+    ("+distant_rt_shadows", [2, 0, 0, 0]),
+    ("+mirror_light", [1, 0, 0, 0]),
+    ("+neutral_probe", [1, 0, 0, 0]),
+    ("+fog_cap", [1, 0, 0, 0]),
+    ("+card_budget", [0, 0, 3, 0]),
+    ("+stream_budget", [0, 1, 2, 1]),
+    ("*heap", [0, 1, 1, 0]),
+    ("+rebar", [1, 1, 2, 0]),
+    ("nvapi_cvv", [0, 1, 1, 0]),
+    ("+wc_no_back", [0, 2, 0, 1]),
+    ("+inplace_view", [1, 1, 1, 1]),
+    ("+soft_views", [0, 1, 0, 0]),
+    ("+texture_no_wait", [0, 1, 1, 0]),
+    ("texture_detail", [0, 0, 3, 1]),
+    ("+texture_pass_budget", [0, 1, 2, 0]),
+    ("+ram_trim", [0, 1, 0, 2]),
+    ("+pipeline_release", [0, 0, 1, 2]),
+    ("+audio_heap_lock", [0, 0, 0, 1]),
+    ("frame_generation", [2, 0, 1, 0]),
+    ("frame_generator", [2, 0, 1, 0]),
+    ("+fg_backend", [0, 1, 0, 0]),
+    ("+fsr4_int8", [1, 0, 0, 0]),
+    ("+preload_workers", [0, 3, 0, 2]),
+    ("+early_depth", [1, 0, 0, 0]),
+    ("+relay", [1, 2, 0, 0]),
+    ("+card_steps", [1, 1, 0, 0]),
+    ("+narrow_barriers", [1, 0, 0, 0]),
+    ("+indirect_batch", [1, 2, 0, 0]),
+    ("+thin", [0, 2, 0, 0]),
+    ("+join_parts", [0, 1, 0, 0]),
+    ("+async_submit", [0, 2, 0, 0]),
+    ("+recording_threads", [0, 3, 0, 0]),
+    ("global_illumination_quality", [3, 0, 1, 0]),
+    ("lighting_quality", [2, 0, 0, 0]),
+    ("reflection_quality", [2, 0, 1, 0]),
+    ("particle_quality", [1, 1, 0, 0]),
+    ("tessellation", [2, 0, 0, 0]),
+    ("tree_quality", [1, 1, 1, 0]),
+    ("vehicle_hd_count", [0, 1, 2, 1]),
+    ("bvh_quality", [2, 1, 1, 0]),
+    ("vrs_enabled", [1, 0, 0, 0]),
+    ("async_compute_enabled", [1, 0, 0, 0]),
+    ("damage_models_enabled", [0, 1, 0, 0]),
+    ("directional_shadow_quality", [2, 1, 1, 0]),
+    ("local_shadow_quality", [2, 1, 1, 0]),
+    ("volumetrics_quality", [2, 0, 0, 0]),
+    ("water_quality", [1, 0, 0, 0]),
+    ("texture_quality", [0, 0, 3, 1]),
+    ("object_detail_distance", [1, 3, 1, 1]),
+    ("texture_streaming_quality", [0, 1, 2, 1]),
+    ("hair_gpu_memory_budget", [0, 0, 1, 0]),
+];
+
+/// What a row costs ([`COST`]), if it is listed.
+fn cost_of(s: &State, item: Item) -> Option<[u8; 4]> {
+    let key = match item {
+        Item::Opt(o) => s.opts[o].def.key.to_owned(),
+        Item::Start(i) => format!("+{}", super::extra::STARTS[i].key),
+        Item::Heap => "*heap".to_owned(),
+        _ => return None,
+    };
+    COST.iter().find(|(k, _)| *k == key).map(|(_, c)| *c)
+}
+
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
     s.opts.iter().find(|o| o.def.key == key)
 }
@@ -2129,7 +2586,7 @@ fn output_size(s: &State) -> (u32, u32) {
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
-    opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
+    title_value(s, "upscaler").is_none_or(|v| v != 0.0)
 }
 
 /// Whether the option does nothing as the others stand.
@@ -2137,7 +2594,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
-        _ => false,
+        key => inert(s, key).is_some(),
     }
 }
 
@@ -2183,14 +2640,16 @@ pub(super) fn show(s: &State) -> bool {
         return false;
     }
     let v = view(s);
-    // A first painting here tells whether GDI paints at all: at 1280x720, the
-    // smallest picture Darner's box is laid out for (below 200 lines it is not
-    // painted, so a smaller try would always fall back to the classic panel).
-    // `fits`, not `paint`: the trial must not move where clicks land.
-    if !dmenu::fits(&darner_view(&v), PROBE.0, PROBE.1) {
+    // A first painting tells whether GDI paints at all: at 1280x720, the smallest picture
+    // Darner's box is laid out for (below 200 lines it is not painted, so a smaller try would
+    // always fall back to the classic panel). Learned once. `fits`, not `paint`: the trial
+    // must not move where clicks land.
+    let shown = darner_view(&v);
+    static PAINTS: OnceLock<bool> = OnceLock::new();
+    if !*PAINTS.get_or_init(|| dmenu::fits(&shown, PROBE.0, PROBE.1)) {
         return false;
     }
-    darner_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    darner_gpu::overlay::show_painted(Arc::new(move |w, h| dmenu::paint(&shown, w, h)));
     true
 }
 
@@ -2209,10 +2668,11 @@ fn darner_view(v: &View) -> dmenu::MenuView {
         .lines
         .iter()
         .enumerate()
-        .map(|(n, line)| match line {
+        .map(|(i, line)| match line {
             Line::Heading(name) => dmenu::MenuRow::Heading(name.clone()),
-            Line::Action(name) => dmenu::MenuRow::Action(name.clone()),
+            Line::Action { text, group, danger } => dmenu::MenuRow::Action { text: text.clone(), group: *group, danger: *danger },
             Line::Row { label, value, values, control, dim, pending } => {
+                let (live, changed) = v.marks.get(i).copied().unwrap_or((None, false));
                 let toggle = match control {
                     Control::Switch(on) => Some(*on),
                     Control::Choice => None,
@@ -2229,8 +2689,8 @@ fn darner_view(v: &View) -> dmenu::MenuView {
                     .flatten();
                 let label = if v.chinese { label.clone() } else { label.to_uppercase() };
                 let value = if v.chinese { value.clone() } else { value.to_uppercase() };
-                let tags = v.tags.get(n).cloned().unwrap_or_default();
-                dmenu::MenuRow::Setting { label, value, tone, toggle, place, pending: *pending, dim: *dim, tags }
+                let tags = v.tags.get(i).cloned().unwrap_or_default();
+                dmenu::MenuRow::Setting { label, value, tone, toggle, place, pending: *pending, dim: *dim, tags, live, changed }
             }
         })
         .collect();
@@ -2270,7 +2730,9 @@ fn darner_view(v: &View) -> dmenu::MenuView {
         rows,
         picked: v.picked,
         about_title: v.help_title.clone(),
+        when: v.when.clone(),
         about: v.help_text.clone(),
+        cost: v.cost.map(|levels| dmenu::Cost { levels, ..v.words.cost.clone() }),
         values: v.options.clone(),
         choosing: v.choosing,
         notes,
@@ -2282,6 +2744,8 @@ fn darner_view(v: &View) -> dmenu::MenuView {
             yes: format!("{}  {}", keys[3], v.words.yes),
             no: format!("{}  {}", keys[4], v.words.no),
         }),
+        groups: v.words.groups.clone(),
+        badges: v.words.badges.clone(),
         see: v.see,
         text: v.text,
         quick: v.quick,
@@ -2296,6 +2760,7 @@ fn darner_view(v: &View) -> dmenu::MenuView {
 }
 
 /// The menu's picture for an output `w` x `h`, as Darner draws it.
+#[cfg(test)]
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     dmenu::paint(&darner_view(v), w, h)
 }
@@ -2304,9 +2769,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 mod tests {
     use super::*;
 
-    /// Every key the layout names, with its `+`/`*` mark taken off.
+    /// Every key the layout names, with its `+`/`*`/`@` mark taken off.
     fn layout_keys() -> Vec<&'static str> {
-        LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter()).map(|k| k.trim_start_matches(['+', '*'])).collect()
+        LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter()).map(|k| k.trim_start_matches(['+', '*', '@'])).collect()
+    }
+
+    /// The keys a tab of the layout names, with their marks.
+    fn tab_keys(tab: &str) -> Vec<&'static str> {
+        LAYOUT.iter().filter(|(name, _)| *name == tab).flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter().copied()).collect()
     }
 
     /// Nothing falls into "Other": every tested setting of the title is in a
@@ -2332,11 +2802,31 @@ mod tests {
         assert!(matches!(rq.page, Page::Picture | Page::Untested));
     }
 
-    /// Every start row (Darner's rows and the base's) is shown in a tab.
+    /// Every row a greying rule names is a row of the layout, and its reason has an English text.
+    #[test]
+    fn every_greying_rule_names_a_row_and_a_text() {
+        let keys = layout_keys();
+        let en = include_str!("../../../../locales/en.json");
+        let notes = INERT.iter().map(|(_, note, _)| *note);
+        for note in notes.chain(["look.panel.needs_shown", "look.panel.needs_small", "look.panel.needs_medium"]) {
+            assert!(en.contains(&format!("\"{note}\"")), "{note} has no English text");
+        }
+        for row in INERT.iter().flat_map(|(rows, _, _)| rows.iter()) {
+            assert!(keys.contains(row), "{row} is in no tab");
+        }
+    }
+
+    /// Every start row (Darner's rows and the base's) is shown in a tab, but the two that Panel
+    /// shown stands for and keeps.
     #[test]
     fn every_start_row_has_a_place_in_the_layout() {
         let keys = layout_keys();
-        let missing: Vec<&str> = super::super::extra::STARTS.iter().map(|o| o.key).filter(|k| !keys.contains(k)).collect();
+        let kept_by_panel_shown = ["perf_overlay", "fps_line"];
+        let missing: Vec<&str> = super::super::extra::STARTS
+            .iter()
+            .map(|o| o.key)
+            .filter(|k| !keys.contains(k) && !kept_by_panel_shown.contains(k))
+            .collect();
         assert!(missing.is_empty(), "not in any tab: {missing:?}");
     }
 
@@ -2355,6 +2845,53 @@ mod tests {
         assert!(is_action(&Item::Restart("look.preload")));
         assert!(is_action(&Item::Export));
         assert!(!is_action(&Item::Start(0)));
+    }
+
+    /// After a key moved the selection, the mouse takes it back only once it really moves.
+    #[test]
+    fn hover_waits_for_a_real_move_after_a_key() {
+        assert!(moved_from(None, Some((10, 10))), "no key: any move counts");
+        assert!(!moved_from(Some((10, 10)), Some((10, 10))), "standing still");
+        assert!(!moved_from(Some((10, 10)), Some((12, 13))), "a nudge");
+        assert!(moved_from(Some((10, 10)), Some((30, 10))), "a real move");
+        assert!(moved_from(Some((10, 10)), None), "off our window");
+    }
+
+    /// Every cost estimate names a row there is (a layout key, or one of the title's options).
+    #[test]
+    fn every_cost_names_a_row() {
+        let keys: Vec<&str> = LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter().copied()).collect();
+        for (key, levels) in COST {
+            let known = keys.contains(key) || darner_game::settings::SETTINGS.iter().any(|o| o.key == *key);
+            assert!(known, "{key} is no row");
+            assert!(levels.iter().all(|&l| l <= 3), "{key}");
+        }
+    }
+
+    /// The buttons stand in their groups' order, each group together, and every button has a
+    /// short label of its own.
+    #[test]
+    fn buttons_are_grouped_and_labelled() {
+        let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.darner").expect("Darner tab");
+        let (_, keys) = sections.iter().find(|(title, _)| *title == ACTIONS).expect("actions");
+        let groups: Vec<usize> = keys
+            .iter()
+            .map(|&k| match k {
+                "*preload" => Item::Restart("look.preload"),
+                "*clear_shaders" => Item::Restart("look.clear_shaders"),
+                "*restart" => Item::Restart("look.save_restart"),
+                "*export" => Item::Export,
+                "*import" => Item::Import,
+                k => tools_item(k).expect(k),
+            })
+            .map(|item| {
+                assert!(!button_label(item, false).is_empty());
+                action_group(item).0
+            })
+            .collect();
+        assert!(groups.windows(2).all(|w| w[0] <= w[1]), "{groups:?}");
+        assert_eq!(groups.last(), Some(&(GROUPS.len() - 1)));
+        assert!(!keys.contains(&"*save_now"), "every change is saved as it is made");
     }
 
     #[test]
@@ -2401,15 +2938,17 @@ mod tests {
         }
     }
 
-    /// Darner's Advanced tab is the layout's last, after Tools, and every row
-    /// of it is a start option with its label and description.
+    /// Darner's Advanced tab is the layout's last, after Darner's own, and every row of it is a
+    /// start option with its label and description: Darner's tests, then the frame generation
+    /// mods.
     #[test]
     fn the_advanced_tab_is_last_and_its_rows_are_start_options() {
         let (name, sections) = LAYOUT.last().expect("tabs");
         assert_eq!(*name, "look.tab.advanced");
-        assert_eq!(LAYOUT[LAYOUT.len() - 2].0, "look.tab.tools");
+        assert_eq!(LAYOUT[LAYOUT.len() - 2].0, "look.tab.darner");
+        let tests: usize = sections.iter().filter(|(title, _)| *title != "look.section.compat").map(|(_, keys)| keys.len()).sum();
+        assert_eq!(tests, super::super::advanced::WAITING.len() + super::super::advanced::WORKING.len());
         let keys: Vec<&str> = sections.iter().flat_map(|(_, keys)| keys.iter().copied()).collect();
-        assert_eq!(keys.len(), super::super::advanced::WAITING.len() + super::super::advanced::WORKING.len());
         for k in keys {
             let key = k.strip_prefix('+').expect("a start option");
             assert!(super::super::extra::start(key).is_some(), "{key}");
@@ -2434,10 +2973,11 @@ mod tests {
         );
     }
 
+    /// Every Darner controls row is in the Controls tab or the Key bindings tab beside it.
     #[test]
     fn controls_tab_has_every_darner_controls_row() {
-        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
-        let keys: Vec<&str> = controls.1.iter().flat_map(|(_, items)| items.iter().copied()).collect();
+        let mut keys = tab_keys("look.tab.controls");
+        keys.extend(tab_keys("look.section.bindings"));
         for key in [
             "+controls",
             "*mnk",
@@ -2462,30 +3002,41 @@ mod tests {
             "+generic_pads",
             "+hid_pads",
         ] {
-            assert!(keys.contains(&key), "{key} not in the Controls tab");
+            assert!(keys.contains(&key), "{key} not in the Controls or Key bindings tab");
             if let Some(start) = key.strip_prefix('+') {
                 assert!(super::super::extra::start(start).is_some(), "{start} is no start option");
             }
         }
-        assert!(controls.1.iter().any(|(title, _)| *title == BINDINGS));
+        let bindings = tab_keys("look.section.bindings");
+        for key in ["*profile", "*reset_controls"] {
+            assert!(bindings.contains(&key), "{key} not in the Key bindings tab");
+        }
     }
 
+    /// The Key bindings groups name every control once, each a control there is; a control no
+    /// group names still gets a row (in BINDINGS).
     #[test]
     fn key_bindings_list_every_control_with_a_label_in_every_language() {
-        let mut tabs = vec![Tab { name: "look.tab.controls", sections: vec![Section { title: BINDINGS, items: Vec::new() }] }];
+        let named: Vec<&str> = tab_keys("look.section.bindings").into_iter().filter_map(|k| k.strip_prefix('@')).collect();
+        for key in &named {
+            assert!(mouse::CONTROLS.iter().any(|m| m.key == *key), "@{key} is no control");
+            assert_eq!(named.iter().filter(|k| *k == key).count(), 1, "@{key} named twice");
+        }
+        for control in mouse::CONTROLS {
+            assert!(named.contains(&control.key), "{} is in no group", control.key);
+        }
+        let mut tabs = vec![Tab { name: "look.section.bindings", sections: vec![Section { title: BINDINGS, items: Vec::new() }] }];
         fill_bindings(&mut tabs, mouse::Profile::Classic);
         let items = &tabs[0].sections[0].items;
-        assert_eq!(items.len(), mouse::CONTROLS.len() + 2);
-        assert_eq!(items[0], Item::Profile);
-        assert_eq!(items[items.len() - 1], Item::ResetControls);
-        assert!(items[1..items.len() - 1].iter().enumerate().all(|(i, item)| *item == Item::Bind(i)));
+        let bindable = mouse::CONTROLS.iter().filter(|m| mouse::supports_binding(mouse::Profile::Classic, m.key)).count();
+        assert_eq!(items.len(), bindable, "unplaced controls are listed");
         for control in mouse::CONTROLS {
             let key = format!("look.bind.{}", control.key);
             assert!(darner_core::i18n::lookup(&key).is_some(), "{key} has no text");
         }
     }
 
-    fn sample(ask_reset: bool) -> View {
+    fn sample() -> View {
         let row = |label: &str, control| Line::Row {
             label: label.into(),
             value: "b".into(),
@@ -2501,10 +3052,18 @@ mod tests {
             title: "DARNER SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
+            lines: vec![
+                Line::Heading("H".into()),
+                row("one", Control::Choice),
+                row("two", Control::Switch(true)),
+                Line::Action { text: "RESET ALL (F)".into(), group: 0, danger: true },
+            ],
+            marks: vec![(None, false), (Some(true), true), (Some(false), false)],
             picked: 1,
             help_title: "T".into(),
+            when: Some((true, "now".into())),
             help_text: "some help text that wraps".into(),
+            cost: Some([3, 2, 1, 0]),
             options: vec![("a".into(), true), ("b".into(), false)],
             choosing: None,
             notes: vec!["note\tplain".into()],
@@ -2512,15 +3071,24 @@ mod tests {
             pad: false,
             playstation: false,
             editing: false,
-            ask_reset,
+            ask_reset: false,
             see: 20,
             text: 1.0,
             words: Words {
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
+                groups: vec!["SETTINGS FILE".into()],
+                badges: ("LIVE".into(), "RESTART".into()),
                 reset_title: "RESET?".into(),
                 reset_text: "text".into(),
                 yes: "YES".into(),
                 no: "NO".into(),
+                cost: dmenu::Cost {
+                    title: "AFFECTS".into(),
+                    estimate: "ESTIMATE".into(),
+                    names: ["GPU", "CPU", "VIDEO MEMORY", "RAM"].map(String::from),
+                    words: ["none", "minor", "moderate", "major"].map(String::from),
+                    levels: [0; 4],
+                },
             },
             tags: Vec::new(),
             quick: 0,
@@ -2532,13 +3100,11 @@ mod tests {
 
     #[test]
     fn paints() {
-        for ask in [false, true] {
-            let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
-            assert_eq!(px.len(), (w * h) as usize);
-            assert!(px.iter().any(|p| p[3] == 255));
-        }
+        let (w, h, px) = paint(&sample(), 1280, 720).expect("painted");
+        assert_eq!(px.len(), (w * h) as usize);
+        assert!(px.iter().any(|p| p[3] == 255));
         // The ground is see-through (20 %), the text is not.
-        let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
+        let (_, _, px) = paint(&sample(), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204) && px.iter().any(|p| p[3] == 255));
     }
 
@@ -2547,7 +3113,7 @@ mod tests {
     #[ignore = "writes a picture; run with DARNER_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("DARNER_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        let (w, h, px) = paint(&sample(), 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);
