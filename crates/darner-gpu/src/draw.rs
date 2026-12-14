@@ -2084,14 +2084,47 @@ fn view_bias(
     })
 }
 
+/// Whether a root shader resource view is brought up to date by the engine's
+/// stored size (`DARNER_ROOT_SRV_EXACT`, on unless `0`). `0` makes every
+/// root SRV refresh all that is left of its buffer, as a view with no size
+/// does: the safe side for a shader that reads past the engine's size (a
+/// mesh stream whose tail stayed stale: exploded triangles).
+fn root_srv_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_ROOT_SRV_EXACT")
+            .and_then(|v| v.to_str().map(str::trim).map(|v| v != "0" && !v.eq_ignore_ascii_case("off")))
+            .unwrap_or(true);
+        tracing::info!(on, "root SRVs: the engine's size (DARNER_ROOT_SRV_EXACT)");
+        on
+    })
+}
+
+/// A root SRV with more than this many bytes left is refreshed all-left even
+/// on a draw: the engine's stored size is a shortcut for small views, and a
+/// large stream is where a size shorter than the shader's reads leaves a
+/// stale tail (the beach cliffs' exploded triangles were one).
+const ROOT_SRV_EXACT_MOST: u64 = 1 << 20;
+
+/// Whether a sized root SRV still has to refresh all that is left of its
+/// buffer instead of the engine's `size`: a mesh stream, a view larger than
+/// [`ROOT_SRV_EXACT_MOST`], or `DARNER_ROOT_SRV_EXACT=0`. Split out so the
+/// rule can be tested without a device.
+fn refresh_all_root_srv(left: u64, mesh: bool, exact: bool) -> bool {
+    !exact || mesh || left > ROOT_SRV_EXACT_MOST
+}
+
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
-/// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
+/// as root views always were. A mesh dispatch, and a view with more than
+/// [`ROOT_SRV_EXACT_MOST`] bytes left, refresh all that is left even when the
+/// engine stored a size: those are vertex streams, where a short size leaves
+/// the tail the shader walks stale. Counted either way (diagnostics).
+fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64, mesh: bool) {
     let left = shadow.left(address);
-    if size != 0 {
+    if size != 0 && !refresh_all_root_srv(left, mesh, root_srv_exact()) {
         let len = size.min(left);
         #[cfg(feature = "diagnostics")]
         {
@@ -2330,6 +2363,24 @@ mod names_the_same_tests {
         assert!(!sized_for(7, 8, 8));
         assert!(!sized_for(7, 7, 6));
         assert!(!sized_for(0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod root_srv_refresh_tests {
+    use super::{ROOT_SRV_EXACT_MOST, refresh_all_root_srv};
+
+    #[test]
+    fn mesh_and_large_views_ignore_the_engine_size() {
+        // A small draw keeps the engine's exact size.
+        assert!(!refresh_all_root_srv(64 * 1024, false, true));
+        // A mesh stream is a vertex stream: all of it, whatever the engine says.
+        assert!(refresh_all_root_srv(64 * 1024, true, true));
+        // A view past the threshold may be a vertex stream too.
+        assert!(refresh_all_root_srv(ROOT_SRV_EXACT_MOST + 1, false, true));
+        assert!(!refresh_all_root_srv(ROOT_SRV_EXACT_MOST, false, true));
+        // The switch makes every sized view all-left, for A/B tests.
+        assert!(refresh_all_root_srv(64 * 1024, false, false));
     }
 }
 
@@ -3312,7 +3363,7 @@ impl State {
         // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
         self.mirror_part(list, p);
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, p, false, mesh) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -3481,7 +3532,7 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, mesh: bool) -> bool {
         let _zone = darner_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3734,7 +3785,7 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let gpu = self.root_srv(list, address, size, plan.biased(slot), mesh);
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -3912,7 +3963,7 @@ impl State {
     /// streams of a cutscene frame reach further, and what lay past the
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
-    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool, mesh: bool) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -3936,7 +3987,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, &s, address, size, s.left(address), mesh);
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -4463,7 +4514,7 @@ impl State {
             self.clear_miss_image(list, p);
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, p, true, false) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -7586,7 +7637,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, p, true, false),
             _ => false,
         };
         if !ran {
