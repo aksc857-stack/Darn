@@ -687,12 +687,13 @@ fn apply_rr_patches(hash: &str, base: usize) {
 }
 
 /// Whether the title's own shadow denoiser has to stay in the frame under Ray
-/// Reconstruction because ray-traced shadows are on.
+/// Reconstruction because the two ray-traced shadow qualities are above low.
 ///
-/// The settings file's `default` is the title's own value, and those values
-/// are off in a default install, so `default` counts as off here. Only a
-/// value written out explicitly (`low`/`medium`/`high`/`ultra`/`on`) keeps
-/// the title's denoiser.
+/// The settings file's `default` is the title's own value, and the title's
+/// default for both is low, so `default` counts as low here. Only `medium`,
+/// `high` or `ultra` on **both** rows keeps the title's denoiser: one row at
+/// low (or default) leaves the RR-only path, as the shadow guide is not good
+/// enough there.
 ///
 /// `DARNER_RR_SHADOW_DENOISE=1` forces it, `=0` leaves the old RR-only path.
 fn rr_keeps_shadow_denoise() -> bool {
@@ -700,10 +701,17 @@ fn rr_keeps_shadow_denoise() -> bool {
         return value != "0";
     }
     let settings = darner_hle::runtime::title().settings_file();
-    ["rt_local_shadows", "rt_directional_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"]
-        .iter()
-        .filter_map(|key| darner_hle::settings::layer_value(&settings, key))
-        .any(|value| !matches!(value.as_str(), "off" | "0" | "false" | "default"))
+    rt_shadows_above_low(&|key| darner_hle::settings::layer_value(&settings, key))
+}
+
+/// The two ray-traced shadow rows that need the title's denoiser, both above
+/// low. `default` is the title's low, so it does not count.
+fn rt_shadows_above_low(value: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["rt_directional_shadows", "rt_local_shadows"].iter().all(|key| {
+        value(key).is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "medium" | "high" | "ultra" | "1" | "2" | "3")
+        })
+    })
 }
 
 /// What to say where neither the `fsr` nor the `dlss` folder is in
@@ -713,6 +721,30 @@ fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
     (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
         "neither an fsr nor a dlss folder is beside darner.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install); `darner get-dlss` and `darner get-fsr` fetch NVIDIA's and AMD's files from their own GitHub",
     )
+}
+
+#[cfg(test)]
+mod rt_shadow_tests {
+    use super::rt_shadows_above_low;
+
+    fn with(directional: &'static str, local: &'static str) -> bool {
+        rt_shadows_above_low(&move |key| match key {
+            "rt_directional_shadows" => Some(directional.to_owned()),
+            "rt_local_shadows" => Some(local.to_owned()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn both_rows_have_to_be_above_low() {
+        assert!(!with("default", "default"));
+        assert!(!with("low", "low"));
+        assert!(!with("low", "medium"));
+        assert!(!with("high", "default"));
+        assert!(with("medium", "medium"));
+        assert!(with("high", "ultra"));
+        assert!(with("1", "3"));
+    }
 }
 
 #[cfg(test)]
