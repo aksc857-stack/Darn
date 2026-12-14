@@ -689,6 +689,11 @@ fn apply_rr_patches(hash: &str, base: usize) {
 /// Whether the title's own shadow denoiser has to stay in the frame under Ray
 /// Reconstruction because ray-traced shadows are on.
 ///
+/// The settings file's `default` is the title's own value, and those values
+/// are off in a default install, so `default` counts as off here. Only a
+/// value written out explicitly (`low`/`medium`/`high`/`ultra`/`on`) keeps
+/// the title's denoiser.
+///
 /// `DARNER_RR_SHADOW_DENOISE=1` forces it, `=0` leaves the old RR-only path.
 fn rr_keeps_shadow_denoise() -> bool {
     if let Ok(value) = std::env::var("DARNER_RR_SHADOW_DENOISE") {
@@ -698,7 +703,7 @@ fn rr_keeps_shadow_denoise() -> bool {
     ["rt_local_shadows", "rt_directional_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"]
         .iter()
         .filter_map(|key| darner_hle::settings::layer_value(&settings, key))
-        .any(|value| !matches!(value.as_str(), "off" | "0" | "false"))
+        .any(|value| !matches!(value.as_str(), "off" | "0" | "false" | "default"))
 }
 
 /// What to say where neither the `fsr` nor the `dlss` folder is in
