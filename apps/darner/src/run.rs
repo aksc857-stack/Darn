@@ -642,8 +642,22 @@ fn apply_rr_patches(hash: &str, base: usize) {
     };
     let quality = darner_hle::settings::rr_reflection_quality();
     dlss::set_reflection_quality(quality);
+    // The title's shadow denoiser is what removes the ray noise from its traced
+    // shadow masks. Ray Reconstruction has no shadow guide and only denoises the
+    // final colour, so leaving the masks raw (the stock RR patch) turns every
+    // ray-traced shadow edge into grain. Keep the title's denoise stage whenever
+    // any ray-traced shadow setting is on; `DARNER_RR_SHADOW_DENOISE=0` restores
+    // the old all-RR behaviour for A/B tests.
+    let keep_shadow_denoise = rr_keeps_shadow_denoise();
+    let mut expected = 0usize;
     let mut applied = 0usize;
+    let mut kept = 0usize;
     for p in sites {
+        if keep_shadow_denoise && p.name.starts_with("shadows: denoise stage not called") {
+            kept += 1;
+            continue;
+        }
+        expected += 1;
         // SAFETY: the build hash matches `KNOWN_BUILDS`, `darner_loader::patch` verifies
         // the exact stock bytes before writing, and no title thread has started yet.
         match unsafe { darner_loader::patch(base + p.rva, p.expect, p.write) } {
@@ -653,7 +667,7 @@ fn apply_rr_patches(hash: &str, base: usize) {
             }
         }
     }
-    if applied == sites.len() {
+    if applied == expected {
         dlss::set_reflection_routes(true, true);
         let tier = match quality {
             0 => "low (full-grid, adaptive 1/16-1/4 spp)",
@@ -661,10 +675,30 @@ fn apply_rr_patches(hash: &str, base: usize) {
             2 => "high (full-grid, adaptive 1/4-1.00 spp)",
             _ => "ultra (full-grid, 1.00 spp)",
         };
-        println!("title patch    DARNER_RR=1: {applied} Ray Reconstruction patches applied; reflection_quality={tier}");
+        let shadows = if kept == 0 {
+            "shadow denoise=RR"
+        } else {
+            "shadow denoise=title"
+        };
+        println!("title patch    DARNER_RR=1: {applied} Ray Reconstruction patches applied; reflection_quality={tier}; {shadows}");
     } else {
-        println!("title patch    DARNER_RR=1: only {applied}/{} Ray Reconstruction patches applied; reflection routes kept stock", sites.len());
+        println!("title patch    DARNER_RR=1: only {applied}/{expected} Ray Reconstruction patches applied; reflection routes kept stock");
     }
+}
+
+/// Whether the title's own shadow denoiser has to stay in the frame under Ray
+/// Reconstruction because ray-traced shadows are on.
+///
+/// `DARNER_RR_SHADOW_DENOISE=1` forces it, `=0` leaves the old RR-only path.
+fn rr_keeps_shadow_denoise() -> bool {
+    if let Ok(value) = std::env::var("DARNER_RR_SHADOW_DENOISE") {
+        return value != "0";
+    }
+    let settings = darner_hle::runtime::title().settings_file();
+    ["rt_local_shadows", "rt_directional_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"]
+        .iter()
+        .filter_map(|key| darner_hle::settings::layer_value(&settings, key))
+        .any(|value| !matches!(value.as_str(), "off" | "0" | "false"))
 }
 
 /// What to say where neither the `fsr` nor the `dlss` folder is in
