@@ -19,6 +19,7 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
+mod offline_store;
 mod native_1440p;
 #[cfg(windows)]
 mod nvprofile;
@@ -82,7 +83,7 @@ static HEAP: darner_gpu::Counting<mimalloc::MiMalloc> = darner_gpu::Counting(mim
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
+    /// Display language (e.g. en, cs, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -283,6 +284,9 @@ fn training_snapshot() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+mod embedded_dlss;
+
 fn main() -> Result<()> {
     #[cfg(darner_profile_train)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--profile-self-test")) {
@@ -428,6 +432,11 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
             // NVIDIA's and AMD's files this start would use and lacks, offered once (Darner's
             // start), before the menu's choices prepare anything from their folders.
             if execute {
+
+                #[cfg(windows)]
+                if let Err(error) = embedded_dlss::install() {
+                    eprintln!("Embedded NVIDIA runtime setup failed: {error}");
+                }
                 sdk_offer::at_start(&exe);
             }
             // The start options chosen in the settings menu, where the
@@ -437,14 +446,19 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
             if execute {
                 update_check::start();
             }
+            // Load graphics hooks before the preloader can probe the adapter or choose
+            // a cache identity. Its separate coordinator and workers initialize them too.
+            if let Some(host) = host {
+                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                mods::load_graphics(host);
+            }
             // Darner's preloader, before the title (the menu's settings are in the environment
             // now, and the preload's process inherits them).
             if execute {
                 preload::start::before_run(&exe);
             }
-            if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
-                mods::load_all(host);
+            if execute {
+                mods::load_all(host_name::apply());
             }
             run::run(
                 &exe,

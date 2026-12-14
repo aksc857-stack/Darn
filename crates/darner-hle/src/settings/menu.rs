@@ -294,7 +294,7 @@ pub(super) fn rebinding(s: &State) -> Option<usize> {
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
-    super::menu_open()
+    super::menu_open() || crate::modules::offline_store::details_capturing()
 }
 
 fn nearest_sens_idx(sens: f32) -> usize {
@@ -361,7 +361,17 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    // Keep the settings menu's edge state current while Store details own the poll,
+    // including the closing press, without routing input into the title.
+    let details_blocked = crate::modules::offline_store::details_input(held, pad_buttons, raw_vks);
     let mut guard = state();
+    if details_blocked {
+        if let Some(s) = guard.as_mut() {
+            s.menu.held = held;
+        }
+        mouse::clear_menu_clicks();
+        return true;
+    }
     let Some(s) = guard.as_mut() else {
         return false;
     };
@@ -370,6 +380,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let last_vks = std::mem::replace(&mut s.menu.last_vks, raw_vks.to_vec());
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
+    // Each return below that gives the menu nothing also drops the clicks
+    // queued for it: kept, they would fire on their own once input is back.
     if let Some(result) = share::take_picked() {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
@@ -378,10 +390,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+        mouse::clear_menu_clicks();
         return true;
     }
     if share::picking() {
         s.menu.held = held;
+        mouse::clear_menu_clicks();
         return true;
     }
     if let Some((started, until)) = s.menu.dialog_release {
@@ -390,6 +404,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // The wait can end by the cap with a key still down: remember it as
         // held, so the next poll does not take it for a fresh press.
         s.menu.held = held;
+        mouse::clear_menu_clicks();
         return true;
     }
     // While listening for a keybind press, capture the next keyboard key.
@@ -404,6 +419,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 s.menu.rebind = Some(rb);
             }
             s.menu.held = held;
+            mouse::clear_menu_clicks();
             return true;
         }
         // Prefer a side/middle mouse button click or non-modifier keyboard key
@@ -464,6 +480,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             }
             show(s);
         }
+        mouse::clear_menu_clicks();
         return true;
     }
 
@@ -475,6 +492,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.held = held;
         } else {
             s.menu.held = held;
+            mouse::clear_menu_clicks();
             return true;
         }
     }
@@ -562,6 +580,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
     s.menu.look.editing = false;
+    // A bar menu left open would open again with the settings.
+    s.menu.look.open = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -1028,7 +1048,7 @@ fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, darner_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         darner_core::i18n::text("menu.page.picture"),
-        darner_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        darner_core::i18n::text("look.tab.controls"),
         darner_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
@@ -1548,6 +1568,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _state = super::super::STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1562,6 +1583,31 @@ mod dialog_cap_tests {
             assert_eq!(s.menu.held, action, "a held key was forgotten");
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
+        }
+    }
+
+    /// A click on F1 while it takes no input (the wait after a dialog, a
+    /// rebind waiting for its key's release, or waiting for the key) is
+    /// dropped: kept in the queue, it would fire on its own once input is
+    /// back, with no click from the player then.
+    #[test]
+    fn a_click_queued_while_the_menu_takes_no_input_is_dropped() {
+        let _state = super::super::STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut dialog = Menu::default();
+        dialog.dialog_release = Some((now, now + DIALOG_RELEASE));
+        let rebind = |wait_release| Rebind { control_idx: 0, wait_release };
+        let mut releasing = Menu { open: true, ..Menu::default() };
+        releasing.rebind = Some(rebind(true));
+        let mut listening = Menu { open: true, ..Menu::default() };
+        listening.rebind = Some(rebind(false));
+        for (case, menu) in [("dialog", dialog), ("rebind release", releasing), ("rebind key", listening)] {
+            install(menu);
+            mouse::clear_menu_clicks();
+            mouse::queue_menu_click_for_test(((260, 120), (1280, 720)));
+            input_with_state(0, 0, &[]);
+            take_state();
+            assert!(mouse::take_menu_clicks().is_empty(), "{case}: the click was kept");
         }
     }
 }

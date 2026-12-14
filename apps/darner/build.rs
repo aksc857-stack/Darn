@@ -75,6 +75,33 @@ mod dxc_path;
 use shader_sources::source_files;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=DARNER_EMBED_DLSS_DIR");
+    let mut models = String::from("const MODELS: &[(&str, &[u8])] = &[");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let provided = std::env::var_os("DARNER_EMBED_DLSS_DIR").map(std::path::PathBuf::from);
+    // Only the compatibility runtime travels with the executable. Standard
+    // upscaling continues to use the existing NVIDIA SDK installer.
+    if windows && (release || provided.is_some()) {
+        let asked = provided.is_some();
+        let dir = provided.unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/CompatInputs")
+        });
+        let input = dir.join("dlss5-compat/nvngx_dlssnr.dll");
+        println!("cargo:rerun-if-changed={}", input.display());
+        if asked || input.is_file() {
+            let path = input.canonicalize().unwrap_or_else(|error| {
+                panic!("DLSS 5 compatibility model {}: {error}", input.display())
+            });
+            let path = path.to_str().expect("runtime path must be UTF-8");
+            models.push_str(&format!("(\"nvngx_dlssnr.dll\", include_bytes!({path:?})),"));
+        } else {
+            println!("cargo:warning=DLSS 5 compatibility model missing at {}", input.display());
+        }
+    }
+    models.push_str("];");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("embedded_dlss.rs"), models).expect("write embedded DLSS manifest");
     println!("cargo:rustc-check-cfg=cfg(darner_profile_train)");
     println!("cargo:rerun-if-env-changed=DARNER_PROFILE_TRAIN");
     if std::env::var("DARNER_PROFILE_TRAIN").as_deref() == Ok("1") {

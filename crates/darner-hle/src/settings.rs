@@ -23,6 +23,7 @@ mod extra;
 mod file;
 mod lighting;
 mod look;
+mod neural;
 mod menu;
 mod picture;
 mod share;
@@ -41,8 +42,9 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
+pub(crate) use menu::Swallow;
 #[cfg(test)]
-pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use menu::SWALLOW_MAX;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -162,6 +164,10 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Held by each test that puts a `State` in [`STATE`], so two such tests run at once do not
+/// take or replace each other's.
+#[cfg(test)]
+pub(crate) static STATE_TESTS: Mutex<()> = Mutex::new(());
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -182,8 +188,8 @@ static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Ray Reconstruction reflection quality tier from `settings.ini` (`reflection_quality`):
-/// 0 = low (full-grid, 0.25 spp), 1 = medium (default: full-grid, 0.50 spp),
-/// 2 = high (full-grid, 0.75 spp), 3 = ultra (full-grid, 1.00 spp).
+/// 0 = low (full-grid, adaptive 1/16-1/4 spp), 1 = medium (default: full-grid, adaptive 1/8-1/2 spp),
+/// 2 = high (full-grid, adaptive 1/4-1.00 spp), 3 = ultra (full-grid, 1.00 spp).
 pub fn rr_reflection_quality() -> u32 {
     let guard = state();
     let Some(s) = guard.as_ref() else { return 1 };
@@ -394,8 +400,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => darner_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
+            const LANG_TAGS: [&str; 12] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it", "cs"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -462,7 +468,7 @@ fn ours_status(target: Target) -> String {
 
 pub use tools::{first_start_auto_detect, fit_resolution_to_monitor};
 pub use lighting::lighting_choices;
-pub use extra::{PRELOAD_WORKERS, restart_to_clear_shaders, restart_to_preload, set_by_menu, shader_heap_is};
+pub use extra::{PRELOAD_WORKERS, env_chooses, restart_to_clear_shaders, restart_to_preload, set_by_menu, shader_heap_is};
 /// F1 > Advanced: the variables its rows ask of the next start (`advanced`).
 pub use advanced::start_vars as advanced_start_vars;
 pub use extra::MAP_KEY_SPEEDS;
@@ -650,6 +656,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    neural::load(&path);
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1143,14 +1150,16 @@ pub unsafe fn applying(block: *mut u8) {
                 draw.and_then(|d| draw_distance_value(o.def.key, base, d))
             }));
         }
-        if o.def.key == "reflection_quality" {
-            let tier = o.written().map_or(1u32, |v| (v.round() as i32).clamp(0, 3) as u32);
-            update_rr_reflection_quality(tier);
-        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if o.def.key == "reflection_quality" {
+            // Ray Reconstruction's sampling follows the setting the title runs with: ours where
+            // F1 set one, else the title's own (its save or graphics preset), not a fixed medium.
+            let tier = (o.written().unwrap_or(was).round() as i32).clamp(0, 3) as u32;
+            update_rr_reflection_quality(tier);
+        }
         if o.def.key == "frame_rate" {
             // The title asks for no frame interval under 60's, whatever its cap: above 60 the
             // host's frame clock paces at the cap (`darner_gpu::frame::set_rate_cap`).
@@ -1412,6 +1421,7 @@ mod tests {
     /// sets [`super::STATE`].
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _state = super::STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
