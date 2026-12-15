@@ -2085,17 +2085,20 @@ fn view_bias(
 }
 
 /// Whether a root shader resource view is brought up to date by the engine's
-/// stored size (`DARNER_ROOT_SRV_EXACT`, on unless `0`). `0` makes every
-/// root SRV refresh all that is left of its buffer, as a view with no size
-/// does: the safe side for a shader that reads past the engine's size (a
-/// mesh stream whose tail stayed stale: exploded triangles).
+/// stored size. Off by default: every root SRV refreshes all that is left of
+/// its buffer, as a view with no size does: the safe side for a shader that
+/// reads past the engine's size (a mesh stream whose tail stayed stale:
+/// exploded triangles). `DARNER_ROOT_SRV_EXACT=1` (or `on`) restores the
+/// engine's size as an A/B and fallback; mesh dispatches and views larger
+/// than [`ROOT_SRV_EXACT_MOST`] still take the all-left side, because their
+/// root SRVs are vertex streams too.
 fn root_srv_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("DARNER_ROOT_SRV_EXACT")
-            .and_then(|v| v.to_str().map(str::trim).map(|v| v != "0" && !v.eq_ignore_ascii_case("off")))
-            .unwrap_or(true);
-        tracing::info!(on, "root SRVs: the engine's size (DARNER_ROOT_SRV_EXACT)");
+            .and_then(|v| v.to_str().map(str::trim).map(|v| v == "1" || v.eq_ignore_ascii_case("on")))
+            .unwrap_or(false);
+        tracing::info!(on, "root SRVs: the engine's size (DARNER_ROOT_SRV_EXACT, off by default)");
         on
     })
 }
@@ -2108,8 +2111,8 @@ const ROOT_SRV_EXACT_MOST: u64 = 1 << 20;
 
 /// Whether a sized root SRV still has to refresh all that is left of its
 /// buffer instead of the engine's `size`: a mesh stream, a view larger than
-/// [`ROOT_SRV_EXACT_MOST`], or `DARNER_ROOT_SRV_EXACT=0`. Split out so the
-/// rule can be tested without a device.
+/// [`ROOT_SRV_EXACT_MOST`], or the default (`DARNER_ROOT_SRV_EXACT` off).
+/// Split out so the rule can be tested without a device.
 fn refresh_all_root_srv(left: u64, mesh: bool, exact: bool) -> bool {
     !exact || mesh || left > ROOT_SRV_EXACT_MOST
 }
