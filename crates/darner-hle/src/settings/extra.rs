@@ -512,7 +512,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_SHARPENER"),
     },
     Start { key: "mip_bias", store: Store::Menu, values: MIP_BIASES, first: Some("DARNER_MIP_BIAS") },
-    // Darner's Screen effects rows (`darner_loader::title_patch`, `darner_loader::weather`,
+    // Darner's Screen effects rows (`darner_loader::title_patch`,
     // `darner_shader::emit` postfx).
     Start { key: "vignette", store: Store::Menu, values: EFFECT, first: Some("DARNER_NO_VIGNETTE") },
     Start { key: "aim_vignette", store: Store::Menu, values: EFFECT, first: Some("DARNER_NO_AIM_VIGNETTE") },
@@ -540,12 +540,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_RR_PRESET"),
     },
     Start {
-        key: "weather",
-        store: Store::Menu,
-        values: &[("game", "look.start.weather.game"), ("classic", "look.start.weather.varied")],
-        first: Some("DARNER_WEATHER"),
-    },
-    Start {
         key: "graphics_preset",
         store: Store::Menu,
         values: &[
@@ -558,6 +552,14 @@ pub(super) const STARTS: &[Start] = &[
     // which work in this build and which wait for their feature (dimmed).
     // The add-ons the player owns on their console (`xstore`): off by default.
     Start { key: "dlc_owned", store: Store::Menu, values: OFF_ON, first: Some("DARNER_DLC_OWNED") },
+// LARP weather fix (`crates/darner-hle/src/weather.rs`, build 1.0.2.1 only):
+    // stock by default; dynamic follows story seasons and releases stuck weather.
+    Start {
+        key: "weather",
+        store: Store::Menu,
+        values: &[("stock", "look.start.weather.stock"), ("dynamic", "look.start.weather.dynamic")],
+        first: Some("DARNER_WEATHER"),
+    },
     Start { key: "early_depth", store: Store::Menu, values: ON_OFF, first: Some("DARNER_EARLY_DEPTH") },
     Start { key: "relay", store: Store::Menu, values: STAGES, first: Some("DARNER_RELAY") },
     Start { key: "card_steps", store: Store::Menu, values: STAGES, first: Some("DARNER_CARD_STEPS") },

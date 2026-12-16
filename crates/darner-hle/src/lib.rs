@@ -49,6 +49,7 @@ pub mod scripthook;
 pub mod spatial_fallback;
 pub mod trainer;
 pub mod vehicle;
+pub mod weather;
 mod zip;
 
 pub use host::HostPolicy;

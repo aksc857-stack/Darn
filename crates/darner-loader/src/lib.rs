@@ -41,8 +41,6 @@ mod tls_watch;
 pub mod vehicle_notch;
 /// F1 > Screen effects: no aim and speed vignette, no lens flare (Darner's).
 pub mod title_patch;
-/// F1 > Screen effects > Weather (Darner's `DARNER_WEATHER=classic`).
-pub mod weather;
 mod windows;
 
 pub use crash::{

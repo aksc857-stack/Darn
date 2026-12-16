@@ -29,7 +29,6 @@ fn switch_of(key: &str, saved: Option<&str>) -> Option<(&'static str, String)> {
             let v = saved.filter(|v| !v.is_empty() && darner_gpu::mip_bias::parse(v) != darner_gpu::mip_bias::Mode::Off)?;
             Some(("DARNER_MIP_BIAS", v.to_owned()))
         }
-        "weather" => (saved == Some("classic")).then(|| ("DARNER_WEATHER", "classic".to_owned())),
         // Shown unless the row is off (`0`): the title's own heat haze by default.
         "heat_haze" => (saved == Some("0")).then(|| ("DARNER_NO_HEAT_HAZE", "1".to_owned())),
         // DLSS Ray Reconstruction, asked only when its row is on (`1`).
@@ -51,7 +50,7 @@ const EFFECTS: [(&str, &str); 6] = [
 ];
 
 /// The rows [`menu_choices`] reads.
-const ROWS: [&str; 15] = [
+const ROWS: [&str; 14] = [
     "aspect_ratio",
     "adapter",
     "sharpener",
@@ -64,7 +63,6 @@ const ROWS: [&str; 15] = [
     "lens_flare",
     "depth_of_field",
     "heat_haze",
-    "weather",
     "ray_reconstruction",
     "rr_preset",
 ];
@@ -113,7 +111,7 @@ pub fn native_profile(res: (u32, u32)) -> bool {
 }
 
 /// The screen effects that patch the title (`DARNER_NO_AIM_VIGNETTE=1`,
-/// `DARNER_NO_LENS_FLARE=1`, `DARNER_WEATHER=classic`), on the image of
+/// `DARNER_NO_LENS_FLARE=1`), on the image of
 /// `size` bytes at `base`. Its bytes are compared first: another build is
 /// left alone.
 ///
@@ -138,16 +136,6 @@ pub unsafe fn title_patches(base: usize, size: usize) {
             say(&format!("{name}=1"), what, unsafe { apply(base, size) });
         }
     }
-    match darner_loader::weather::asked() {
-        Ok(false) => {}
-        Err(other) => println!("title patch    DARNER_WEATHER={other} is not known (off, classic): weather left as the title has it"),
-        // SAFETY: the caller's.
-        Ok(true) => say(
-            "DARNER_WEATHER=classic",
-            "the weather walks every weather type, not the stuck cycle; seasons and story chapters not followed",
-            unsafe { darner_loader::weather::apply_classic(base, size) },
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -171,8 +159,9 @@ mod tests {
             assert_eq!(switch_of(key, Some("0")), Some((var, "1".to_owned())), "{key}");
             assert_eq!(switch_of(key, Some("1")), None, "{key}");
         }
-        assert_eq!(switch_of("weather", None), None);
-        assert_eq!(switch_of("weather", Some("classic")), Some(("DARNER_WEATHER", "classic".to_owned())));
+        // Weather is an Advanced start option now (advanced::start_vars), not a Picture row.
+        assert_eq!(switch_of("weather", Some("dynamic")), None);
+        assert!(!ROWS.contains(&"weather"));
     }
 
     /// Ray Reconstruction is asked only when its row is on.

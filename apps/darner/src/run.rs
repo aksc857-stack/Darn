@@ -227,6 +227,17 @@ pub fn run(
     darner_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     darner_hle::settings::load(darner_hle::runtime::title().settings_file());
+let weather = match darner_hle::weather::asked() {
+        Ok(on) => {
+            darner_hle::weather::set(Some(on));
+            on
+        }
+        Err(other) => {
+            darner_hle::weather::set(Some(false));
+            println!("weather        DARNER_WEATHER={other} is not known (stock, dynamic): weather left as the title has it");
+            false
+        }
+    };
     let series_s = matches!(console, Console::SeriesS);
     // F1 > Picture > Supersampling (`DARNER_SUPERSAMPLING`): the title's output above the
     // window's size, filtered down to it at the present (`darner_core::supersample`).
@@ -310,7 +321,7 @@ pub fn run(
     // `DARNER_RECORD_GUARD=0` (on by default; F1 > Advanced): the title's record
     // sets kept from passing their 16-bit capacity (`record_guard`).
     crate::record_guard::install(&hash, image.base());
-    // F1 > Screen effects: aim and speed vignette, lens flare, weather (`crate::picture`).
+    // F1 > Screen effects: aim and speed vignette and lens flare (`crate::picture`).
     // SAFETY: the mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe {
@@ -352,6 +363,12 @@ pub fn run(
     darner_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+// LARP weather fix (`DARNER_WEATHER=dynamic`, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the verified image is mapped and no title thread has started.
+    unsafe { darner_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    if weather && !darner_hle::weather::status().is_empty() {
+        println!("weather        {}", darner_hle::weather::status());
+    }
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
