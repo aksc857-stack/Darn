@@ -630,6 +630,25 @@ impl OwnedDlc {
     }
 }
 
+/// `DARNER_GTA_PLUS`: whether the local GTA+ membership hooks are installed at
+/// start (`apps/darner/src/gta_plus.rs`). The menu row `gta_plus` sets the
+/// variable before `darner run` starts; off by default. Only the title's two
+/// local membership queries change; no store account or network is involved.
+pub fn gta_plus_enabled() -> bool {
+    let environment = std::env::var("DARNER_GTA_PLUS").ok();
+    let menu = crate::settings::menu_value(&runtime::title().settings_file(), "gta_plus");
+    gta_plus_setting(environment.as_deref(), menu.as_deref())
+}
+
+/// The environment wins when it is non-empty; else the menu's kept value. Unset,
+/// `default`, off and unknown words are off.
+fn gta_plus_setting(environment: Option<&str>, menu: Option<&str>) -> bool {
+    let chosen = environment
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| menu.filter(|value| !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("default")));
+    matches!(chosen.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
 /// Each store id the title asks after, once in the log: the ids `DARNER_DLC_OWNED` takes.
 fn note_store_id(store_id: &str, owned: bool) {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -908,6 +927,30 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod gta_plus_setting_tests {
+    use super::gta_plus_setting;
+
+    #[test]
+    fn membership_override_is_off_unless_explicitly_enabled() {
+        for value in [None, Some(""), Some("default"), Some("off"), Some("0"), Some("maybe")] {
+            assert!(!gta_plus_setting(None, value), "{value:?}");
+        }
+        for value in ["1", "on", "TRUE", " yes "] {
+            assert!(gta_plus_setting(None, Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn environment_wins_over_the_menu_value() {
+        assert!(!gta_plus_setting(Some("0"), Some("1")));
+        assert!(gta_plus_setting(Some("1"), Some("0")));
+        assert!(gta_plus_setting(Some("  "), Some("1")));
+        assert!(gta_plus_setting(None, Some("true")));
+        assert!(!gta_plus_setting(Some("default"), Some("default")));
+    }
+}
 
 #[cfg(test)]
 mod tests {

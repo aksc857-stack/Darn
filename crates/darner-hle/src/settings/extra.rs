@@ -558,6 +558,8 @@ pub(super) const STARTS: &[Start] = &[
     // which work in this build and which wait for their feature (dimmed).
     // The add-ons the player owns on their console (`xstore`): off by default.
     Start { key: "dlc_owned", store: Store::Menu, values: OFF_ON, first: Some("DARNER_DLC_OWNED") },
+    // Local GTA+ membership queries (`apps/darner/src/gta_plus.rs`): off by default.
+    Start { key: "gta_plus", store: Store::Menu, values: OFF_ON, first: Some("DARNER_GTA_PLUS") },
     Start { key: "early_depth", store: Store::Menu, values: ON_OFF, first: Some("DARNER_EARLY_DEPTH") },
     Start { key: "relay", store: Store::Menu, values: STAGES, first: Some("DARNER_RELAY") },
     Start { key: "card_steps", store: Store::Menu, values: STAGES, first: Some("DARNER_CARD_STEPS") },

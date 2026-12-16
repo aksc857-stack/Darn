@@ -43,7 +43,7 @@ pub(super) const WAITING: &[&str] = &[
 
 /// The tab's rows that work, each handed to the next start as its variable.
 pub(super) const WORKING: &[&str] =
-    &["dlc_owned", "early_depth", "card_buffers_min_kb", "recording_threads", "rain_range", "record_guard", "skip_title_asserts"];
+    &["dlc_owned", "gta_plus", "early_depth", "card_buffers_min_kb", "recording_threads", "rain_range", "record_guard", "skip_title_asserts"];
 
 /// Whether the start option `i` is one of [`WAITING`]: shown dimmed, with
 /// the note `look.start.waiting`, and not changed.
@@ -78,6 +78,7 @@ mod tests {
     fn every_row_is_a_kept_start_option_with_its_variable() {
         let vars = [
             ("dlc_owned", "DARNER_DLC_OWNED"),
+            ("gta_plus", "DARNER_GTA_PLUS"),
             ("early_depth", "DARNER_EARLY_DEPTH"),
             ("relay", "DARNER_RELAY"),
             ("card_steps", "DARNER_CARD_STEPS"),
@@ -112,6 +113,7 @@ mod tests {
         let first = |key: &str| STARTS[start(key).unwrap()].values[0].0;
         for (key, default) in [
             ("dlc_owned", "0"),
+            ("gta_plus", "0"),
             ("early_depth", "1"),
             ("relay", "2"),
             ("card_steps", "2"),
@@ -144,6 +146,7 @@ mod tests {
         };
         assert!(start_vars(kept(&[])).is_empty());
         let vars = start_vars(kept(&[
+            ("gta_plus", "1"),
             ("early_depth", "0"),
             ("card_buffers_min_kb", "64"),
             ("recording_threads", "title"),
@@ -156,6 +159,7 @@ mod tests {
         assert_eq!(
             vars,
             [
+                ("DARNER_GTA_PLUS", "1"),
                 ("DARNER_EARLY_DEPTH", "0"),
                 ("DARNER_CARD_BUFFERS_MIN_KB", "64"),
                 ("DARNER_RECORDING_THREADS", "title"),

@@ -730,6 +730,8 @@
         "look.start.skip_title_asserts.about": "开：当游戏停在自身某个本可继续的检查上时，跳过该检查并记录到日志。试验功能。默认关闭。下次启动时生效。",
         "look.start.skip_title_asserts.label": "跳过游戏检查",
         "look.start.dlc_owned.about": "开启：告知游戏你拥有其追加内容（DLC），适用于在主机上拥有并迁移存档的玩家。默认关闭。下次启动时生效。",
+        "look.start.gta_plus.about": "实验性：告知游戏本地账户拥有 GTA+ 会员，在单机中启用 GTA+ 权益。仅修改本地会员查询，不联网、不改账户。默认关闭。下次启动时生效。",
+        "look.start.gta_plus.label": "GTA+ 会员",
         "look.start.ray_reconstruction.about": "开启：DLSS 光线重建可清理光线追踪的反射和光照。需 NVIDIA RTX 显卡，并开启 DLSS 超分辨率和光线追踪。默认关闭。下次启动时生效。",
         "look.start.ray_reconstruction.label": "光线重建 (DLSS)",
         "look.start.rr_preset.about": "光线重建使用的模型：自动（由 NVIDIA 选择），或 Transformer 预设 D、E。仅在开启光线重建时有效。下次启动时生效。",

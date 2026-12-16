@@ -377,7 +377,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.advanced",
         &[
-            ("look.section.ownership", &["+dlc_owned"]),
+            ("look.section.ownership", &["+dlc_owned", "+gta_plus"]),
             (
                 "look.section.renderer",
                 &[

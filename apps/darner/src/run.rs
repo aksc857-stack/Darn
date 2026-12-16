@@ -227,6 +227,15 @@ pub fn run(
     darner_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     darner_hle::settings::load(darner_hle::runtime::title().settings_file());
+    let gta_plus = darner_hle::modules::xstore::gta_plus_enabled();
+    println!(
+        "membership     GTA+: {}",
+        if gta_plus {
+            "local override enabled (gta_plus)"
+        } else {
+            "original title behavior (gta_plus is off)"
+        }
+    );
     let series_s = matches!(console, Console::SeriesS);
     // F1 > Picture > Supersampling (`DARNER_SUPERSAMPLING`): the title's output above the
     // window's size, filtered down to it at the present (`darner_core::supersample`).
@@ -352,6 +361,8 @@ pub fn run(
     darner_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // SAFETY: the verified image is mapped and no title thread has started.
+    unsafe { crate::gta_plus::install(&hash, image.base(), gta_plus)? };
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

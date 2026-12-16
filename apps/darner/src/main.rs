@@ -11,6 +11,7 @@ mod census;
 mod copyback;
 mod display_rows;
 mod header;
+mod gta_plus;
 mod heap_offer;
 mod heap_events;
 mod hooks;

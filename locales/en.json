@@ -760,6 +760,8 @@
         "look.start.skip_title_asserts.about": "On: when the game stops at one of its own checks where it could go on, the check is stepped over and logged. A trial. Default off. Takes effect at the next start.",
         "look.start.skip_title_asserts.label": "Step over game checks",
         "look.start.dlc_owned.about": "On: the game is told you own its add-ons (DLC), for players who own them on their console and bring their save over. Default off. Takes effect at the next start.",
+        "look.start.gta_plus.about": "Experimental: tells the title your local account has GTA+ membership and enables GTA+ benefits in single-player. Local membership queries only; no store account or network. Default off. Takes effect at the next start.",
+        "look.start.gta_plus.label": "GTA+ membership",
         "look.start.ray_reconstruction.about": "On: DLSS Ray Reconstruction cleans up ray-traced reflections and lighting. NVIDIA RTX cards with DLSS upscaling and ray tracing on. Default off. Takes effect at the next start.",
         "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
         "look.start.rr_preset.about": "The model Ray Reconstruction uses: auto (NVIDIA picks; recommended), or the transformer presets D or E. E can leave trails behind moving cars. Only with Ray Reconstruction on. Takes effect at the next start.",
