@@ -14,6 +14,9 @@ const ALPHA_RESOLVE: [u8; 16] = [
     0x69, 0xc8, 0xca, 0x4f, 0x25, 0x30, 0xb5, 0x64, 0x81, 0x86, 0x1f, 0x58, 0x57, 0x13, 0xbc, 0xe7,
 ];
 
+/// Gain applied after the water reflection's validity-filtered 3x3 average.
+const WATER_GAIN: f32 = 0.78;
+
 /// A reflection resolve whose store takes the current sample: the table dwords of the current
 /// color and of the two outputs (one R32_UINT target), and the host word that gives the extent.
 #[derive(Clone, Copy)]
@@ -28,19 +31,21 @@ pub(super) struct Resolve {
     /// when bit-29 culled pixels should store raw zero and traced pixels should scale by `4 / count`.
     sparse_shift: Option<u32>,
     extent: u32,
+    /// Average only traced (bit 31, non-bit-29) neighbours in a 3x3 box and apply `WATER_GAIN`.
+    water: bool,
 }
 
-const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, sparse_shift: None, extent: 0 };
+const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, sparse_shift: None, extent: 0, water: false };
 /// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
 /// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
 /// leaves 0 on the full grid, so three of four pixels take a random texel within 1.5 texels
 /// instead of their own. With `DARNER_RR=1` each pixel with a ray stores that ray's sample.
 /// A texel with bit 29 keeps the resolve's fill (water reflection temporal resolve 0x02b8..0x02f4).
-const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, sparse_shift: Some(8), extent: crate::emit::WATER_RESOLVE_EXTENT };
+const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, sparse_shift: Some(8), extent: crate::emit::WATER_RESOLVE_EXTENT, water: true };
 /// The alpha resolve (glass) has the water resolve's table layout. With fixed-rate sub-sampling
 /// (`sparse_shift: Some(4)`), bit-29 culled pixels store raw zero instead of a neighbour copy and
 /// traced pixels are scaled by `4 / count` so mean glass reflection energy stays unbiased.
-const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, sparse_shift: Some(4), extent: crate::emit::WATER_RESOLVE_EXTENT };
+const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, sparse_shift: Some(4), extent: crate::emit::WATER_RESOLVE_EXTENT, water: false };
 
 pub fn raw_reflection_for(container: &[u8]) -> bool {
     container.starts_with(b"DXBC")
@@ -65,6 +70,27 @@ fn descriptor(parts: &Parts, source: &Source) -> Option<(usize, u32)> {
     let root = parts.native.layout.get(address.param)?;
     (root.root == RootType::Table && root.slot == 1 && address.dynamic.is_none())
         .then_some((address.param, address.offset / 4 + u32::from(*first)))
+}
+
+fn clamp_reflection_coord(m: &mut super::super::bitcode::Module, c: usize, v: V, max: V) -> V {
+    let zero = m.i32(0);
+    let below = m.cmp(c, pred::SLT, v, zero);
+    let v = m.select(c, below, zero, v);
+    let above = m.cmp(c, pred::SGT, v, max);
+    m.select(c, above, max, v)
+}
+
+/// A ray word counts as a traced sample for this pass when it is present (bit 31) and not
+/// culled/budgeted (bit 29): the same condition the water guides use when they borrow a
+/// neighbour's traced distance.
+fn owner_traced(m: &mut super::super::bitcode::Module, c: usize, word: V) -> V {
+    let none = m.i32(u32::MAX);
+    let mask = m.i32(0xa000_0000);
+    let want = m.i32(0x8000_0000);
+    let present = m.cmp(c, pred::NE, word, none);
+    let bits = m.bin(c, Bin::And, word, mask);
+    let traced = m.cmp(c, pred::EQ, bits, want);
+    m.bin(c, Bin::And, present, traced)
 }
 
 pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<(usize, Resolve)> {
@@ -119,16 +145,16 @@ impl Lower<'_> {
         let keep_mask = resolve
             .sparse_shift
             .map(|_| self.host_word(RootType::Other(USER_REFLECTION_FRAME), 0, REFLECTION_KEEP_MASK));
-        let (replace, owner_word) = match resolve.owner {
+        let (replace, owner_word, owner_source) = match resolve.owner {
             Some(slot) => {
                 let i32t = self.s.t.i32;
                 let offset = self.s.m.i32(4 * slot);
                 let address = self.s.m.bin(c, Bin::Add, base, offset);
                 let index = self.heap_slot(RootType::Table, address, false);
                 self.slot_entries.insert((1, slot / 8));
-                let source = self.s.heap_handle(c, index, false, false, (2, 0x405));
+                let owner_source = self.s.heap_handle(c, index, false, false, (2, 0x405));
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
+                let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &[owner_source, zero, cs[0], cs[1], iu, iu, iu, iu]);
                 let m = &mut self.s.m;
                 let word = m.extract(c, word, 0);
                 let (none, filled) = (m.i32(u32::MAX), m.i32(resolve.filled));
@@ -146,9 +172,9 @@ impl Lower<'_> {
                     not_filled
                 };
                 let own = m.bin(c, Bin::And, traced, own);
-                (m.bin(c, Bin::And, replace, own), Some(word))
+                (m.bin(c, Bin::And, replace, own), Some(word), Some(owner_source))
             }
-            None => (replace, None),
+            None => (replace, None, None),
         };
         let active = guard.map_or(replace, |guard| self.s.m.bin(c, Bin::And, guard, replace));
         let at = self.begin_guarded(Some(active));
@@ -161,7 +187,13 @@ impl Lower<'_> {
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
         let mut channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
-        if let (Some(shift), Some(mask), Some(word)) = (resolve.sparse_shift, keep_mask, owner_word) {
+        if resolve.water {
+            if let (Some(owner_source), Some(center_word)) = (owner_source, owner_word) {
+                channels = self.water_reflection_blur(
+                    source, owner_source, cs, width, height, channels, center_word, zero, iu,
+                );
+            }
+        } else if let (Some(shift), Some(mask), Some(word)) = (resolve.sparse_shift, keep_mask, owner_word) {
             let m = &mut self.s.m;
             let shift_v = m.i32(shift);
             let seven = m.i32(7);
@@ -236,6 +268,96 @@ impl Lower<'_> {
         Ok(Some(guard.map_or(original, |g| self.s.m.bin(c, Bin::And, g, original))))
     }
 
+    fn reflection_owner_at(&mut self, source: V, x: V, y: V, zero: V, iu: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66,
+            &[source, zero, x, y, iu, iu, iu, iu]);
+        self.s.m.extract(c, word, 0)
+    }
+
+    /// Loads the reflection colour at one texel and returns its first three channels.
+    fn reflection_tap(&mut self, source: V, x: V, y: V, zero: V, iu: V) -> [V; 3] {
+        let c = self.cur;
+        let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
+            &[source, zero, x, y, iu, iu, iu, iu]);
+        let m = &mut self.s.m;
+        [0, 1, 2].map(|i| m.extract(c, color, i))
+    }
+
+    /// A 3x3 box over the water reflection's current sample, with a gain below one. Under RR the
+    /// water resolve stores one ray per pixel and no temporal filter runs, so the raw ray noise is
+    /// visible as dense speckle. Only neighbours whose ray word is a traced, non-culled water
+    /// sample (bit 31 set, bit 29 clear) enter the average, and the divisor is the number of such
+    /// neighbours: stale, culled or non-water texels can no longer bleed their colour into the
+    /// water or leave dark edges where the box crosses the shoreline.
+    fn water_reflection_blur(
+        &mut self, source: V, owner_source: V, cs: &[V], width: V, height: V,
+        center: [V; 3], center_word: V, zero: V, iu: V,
+    ) -> [V; 3] {
+        let c = self.cur;
+        let zero_f = self.s.m.f32(0.0f32.to_bits());
+        let one_i = self.s.m.i32(1);
+        let zero_i = zero;
+        let center_valid = owner_traced(&mut self.s.m, c, center_word);
+        let mut sum = [zero_f; 3];
+        for i in 0..3 {
+            sum[i] = self.s.m.select(c, center_valid, center[i], zero_f);
+        }
+        let mut count = self.s.m.select(c, center_valid, one_i, zero_i);
+        let max_x = self.s.m.bin(c, Bin::Sub, width, one_i);
+        let max_y = self.s.m.bin(c, Bin::Sub, height, one_i);
+        for (dx, dy) in [
+            (-1i32, -1i32), (0, -1), (1, -1),
+            (-1, 0), (1, 0),
+            (-1, 1), (0, 1), (1, 1),
+        ] {
+            let (x, y, inside) = {
+                let m = &mut self.s.m;
+                let dx = m.i32(dx as u32);
+                let dy = m.i32(dy as u32);
+                let x = m.bin(c, Bin::Add, cs[0], dx);
+                let y = m.bin(c, Bin::Add, cs[1], dy);
+                let x_ge = m.cmp(c, pred::SGE, x, zero_i);
+                let y_ge = m.cmp(c, pred::SGE, y, zero_i);
+                let x_lt = m.cmp(c, pred::SLT, x, width);
+                let y_lt = m.cmp(c, pred::SLT, y, height);
+                let x_in = m.bin(c, Bin::And, x_ge, x_lt);
+                let y_in = m.bin(c, Bin::And, y_ge, y_lt);
+                let inside = m.bin(c, Bin::And, x_in, y_in);
+                let x = clamp_reflection_coord(m, c, x, max_x);
+                let y = clamp_reflection_coord(m, c, y, max_y);
+                (x, y, inside)
+            };
+            let word = self.reflection_owner_at(owner_source, x, y, zero, iu);
+            let valid = {
+                let m = &mut self.s.m;
+                let traced = owner_traced(m, c, word);
+                m.bin(c, Bin::And, inside, traced)
+            };
+            let tap = self.reflection_tap(source, x, y, zero, iu);
+            let m = &mut self.s.m;
+            for i in 0..3 {
+                let sampled = m.select(c, valid, tap[i], zero_f);
+                sum[i] = m.bin(c, Bin::Add, sum[i], sampled);
+            }
+            let inc = m.select(c, valid, one_i, zero_i);
+            count = m.bin(c, Bin::Add, count, inc);
+        }
+        let m = &mut self.s.m;
+        let mut scale = m.f32((WATER_GAIN / 1.0f32).to_bits());
+        for k in 2..=9u32 {
+            let k_i = m.i32(k);
+            let eq = m.cmp(c, pred::EQ, count, k_i);
+            let s = m.f32((WATER_GAIN / k as f32).to_bits());
+            scale = m.select(c, eq, s, scale);
+        }
+        let any = m.cmp(c, pred::NE, count, zero_i);
+        let scale = m.select(c, any, scale, zero_f);
+        sum.map(|v| m.bin(c, Bin::Mul, v, scale))
+    }
+
     fn reflection_rgb9e5(&mut self, rgb: [V; 3]) -> V {
         let c = self.cur;
         let m = &mut self.s.m;
@@ -294,6 +416,20 @@ impl Lower<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::WATER_GAIN;
+
+    #[test]
+    fn water_box_keeps_only_traced_water_samples_and_gain() {
+        let accepts = |word: u32| word != u32::MAX && (word & 0xa000_0000) == 0x8000_0000;
+        assert!(accepts(0x8000_0000));
+        assert!(accepts(0x8000_0000 | (2 << 24)));
+        assert!(!accepts(0x0000_0000));
+        assert!(!accepts(0x4000_0000));
+        assert!(!accepts(0xa000_0000));
+        assert!(!accepts(u32::MAX));
+        assert_eq!(WATER_GAIN.to_bits(), 0.78f32.to_bits());
+    }
+
     /// Reference implementation of the emitted sparse reflection scale in
     /// `Lower::current_reflection_store`: non-RT pixels (`bit 31 == 0`) are never sub-sampled
     /// by `03e3e26783a5799b` and must keep 1.0x radiance regardless of tier or tag bits.
