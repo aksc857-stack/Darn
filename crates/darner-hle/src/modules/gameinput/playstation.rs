@@ -19,6 +19,7 @@
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
 
 use super::hotkeys::{CREATE, TOUCHPAD};
+use super::speaker::{self, Audio};
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -994,8 +995,25 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    rumble_report_with_audio(pad, bluetooth, length, low, high, triggers, lightbar, Audio::Untouched)
+}
+
+/// [`rumble_report_with_lightbar`] plus the DualSense speaker's audio
+/// fields (`DARNER_DS_SPEAKER`): while the PS5 `Pad` group plays on the USB
+/// endpoint, the report sets the speaker volume and routes the pad's output
+/// to its speaker; once stopped it restores the output path.
+pub(super) fn rumble_report_with_audio(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    audio: Audio,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
+    let min_usb = if pad == Sony::DualSense && (lightbar.is_some() || audio != Audio::Untouched) {
         48
     } else {
         32
@@ -1056,6 +1074,9 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common + 45] = green;
                 r[common + 46] = blue;
             }
+            if audio != Audio::Untouched {
+                speaker::set_report(&mut r[common..], audio);
+            }
         }
         Sony::DualShock4 => {
             if let Some([red, green, blue]) = lightbar
@@ -1081,13 +1102,24 @@ pub(super) fn rumble_report_with_lightbar(
 /// Builds the shutdown output report sent when the game exits: stops both
 /// rumble motors, explicitly releases both DualSense adaptive triggers (`0x05`),
 /// and optionally restores the default light bar colour if the title changed it.
+#[cfg(test)]
 pub(super) fn release_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    release_report_with_audio(pad, bluetooth, length, reset_lightbar, Audio::Untouched)
+}
+
+pub(super) fn release_report_with_audio(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    reset_lightbar: bool,
+    audio: Audio,
+) -> Vec<u8> {
+    rumble_report_with_audio(
         pad,
         bluetooth,
         length,
@@ -1098,6 +1130,7 @@ pub(super) fn release_report(
             right: effect_off(),
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+        audio,
     )
 }
 
@@ -1244,9 +1277,10 @@ mod host {
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        release_report_with_audio, resolve_trigger_transition, rumble_report_with_audio,
+        rumble_report_with_lightbar, serial_mac, sync_active_hooks, triggers,
     };
+    use super::super::speaker::{self, Audio};
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -1833,6 +1867,7 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_audio = Audio::Untouched;
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1847,7 +1882,9 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let wanted_audio = speaker::audio(sent_audio, false);
+            let need_audio = wanted_audio != sent_audio;
+            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar || need_audio)
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1855,7 +1892,8 @@ mod host {
                 sent = wanted;
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                sent_audio = wanted_audio;
+                let report = rumble_report_with_audio(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1863,6 +1901,7 @@ mod host {
                     wanted.1,
                     outgoing_triggers,
                     lightbar,
+                    wanted_audio,
                 );
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
@@ -1995,8 +2034,14 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                let audio = speaker::audio(sent_audio, true);
+                let report = release_report_with_audio(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    sent_lightbar.is_some(),
+                    audio,
+                );
                 let _ = write(handle, wrote, &report);
             }
         }

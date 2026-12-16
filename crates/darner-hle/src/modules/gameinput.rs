@@ -26,6 +26,8 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+// DualSense's speaker: PS5 `Pad` mix group and its USB audio channel (`speaker`).
+mod speaker;
 // Controller hotkeys (`DARNER_PAD_HOTKEYS`): Create + touchpad for first person.
 mod hotkeys;
 // Controller bindings (F1 > Controls, `[controller]` in settings.ini): a button

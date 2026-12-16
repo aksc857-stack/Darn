@@ -44,21 +44,21 @@ const OUTPUT_PROLOGUE: [u8; 17] = [
 ];
 /// The mix group manager (a pointer, title offset) and the `PadHaptics`
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
-const MANAGER: usize = 0xa92_4088;
+pub(super) const MANAGER: usize = 0xa92_4088;
 const PAD_HAPTICS_ID: usize = 0xaa3_6944;
 /// In the manager: group count (u32) and the groups (pointer).
-const GROUP_COUNT: usize = 0x14;
-const GROUPS: usize = 0x18;
-const GROUP_SIZE: usize = 0x820;
+pub(super) const GROUP_COUNT: usize = 0x14;
+pub(super) const GROUPS: usize = 0x18;
+pub(super) const GROUP_SIZE: usize = 0x820;
 /// In a group: channel buffer pointers, channel count, output object,
 /// output (send) count.
-const GROUP_BUFFERS: usize = 0x670;
-const GROUP_CHANNELS: usize = 0x7d0;
+pub(super) const GROUP_BUFFERS: usize = 0x670;
+pub(super) const GROUP_CHANNELS: usize = 0x7d0;
 const GROUP_OUTPUT: usize = 0x7b0;
 const GROUP_SENDS: usize = 0x7cc;
 
 /// Samples per channel in a mixer frame.
-const FRAME: usize = 256;
+pub(super) const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
 const RATE: u32 = 48_000;
 /// Ring capacity in stereo frames (~85 ms); older audio is dropped beyond it.
@@ -185,12 +185,34 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
 /// `channels` channels, on channels 3 and 4; every other channel is zero.
+#[cfg(test)]
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
+        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+    }
+}
+
+/// Writes `frames` (haptics before gain) on channels 3 and 4 and `speaker`
+/// (mono, PS5 `Pad` group) on channel 2, the pad's speaker; channel 1 and any
+/// channel past 4 stay zero.
+fn interleave_with_speaker(
+    frames: &[[f32; 2]],
+    speaker: &[f32],
+    gain: f32,
+    channels: usize,
+    out: &mut [f32],
+) {
+    out.fill(0.0);
+    if channels < 4 {
+        return;
+    }
+    for (i, (frame, o)) in frames.iter().zip(out.chunks_exact_mut(channels)).enumerate() {
+        o[1] = speaker.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
@@ -221,6 +243,12 @@ fn gain_from_env() -> f32 {
     gain_from_text(std::env::var("DARNER_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
+/// Whether `DARNER_HAPTICS_LOG=1` asked for the periodic levels line (the
+/// DualSense speaker's per-frame counters use the same switch).
+pub(super) fn logging() -> bool {
+    LOG.load(Ordering::Relaxed)
+}
+
 /// The `PadHaptics` group, once the title has made it.
 ///
 /// # Safety
@@ -249,6 +277,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 take(group);
+            } else if super::speaker::is_pad(group) {
+                super::speaker::take(group);
             }
         }
     }
@@ -537,6 +567,13 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    // SAFETY: the verified image is mapped and title code has not started;
+    // the speaker installer checks all six of its sites before writing any.
+    match unsafe { super::speaker::install(base) } {
+        Ok(()) => {}
+        Err(e) if e.starts_with("off (") => tracing::info!("DualSense speaker: {e}"),
+        Err(e) => tracing::warn!("DualSense speaker: not placed: {e}"),
+    }
     if setting == HapticsSetting::Off {
         tracing::info!("haptics: mixer hook in, switched off in F1 (the row turns it on at once)");
     } else if setting == HapticsSetting::ForceOn || super::playstation::present() {
@@ -551,7 +588,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave_with_speaker, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -596,7 +633,9 @@ mod player {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
+                    let result = unsafe { play(&device, &name) };
+                    super::super::speaker::route(false);
+                    if let Err(e) = result {
                         if !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
@@ -752,42 +791,57 @@ mod player {
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
+            let mut spoken = vec![0f32; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
-            let (mut played, mut starved) = (0u64, 0u64);
+            let (mut played, mut starved, mut speaker_played) = (0u64, 0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
                 }
+                // The PS5 `Pad` group may be made after the endpoint opens;
+                // `route` only takes effect once the group exists and the
+                // speaker hooks are in.
+                super::super::speaker::route(true);
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
+                let (got, said, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
                     };
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
+                    let said = super::super::speaker::drain_into(&mut spoken[..want]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
                     if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                         ring.frames = 0;
                         ring.dropped = 0;
                         ring.peak = 0.0;
                     }
-                    (got, stats)
+                    (got, said, stats)
                 };
+                if got < want {
+                    frames[got..want].fill([0.0; 2]);
+                }
+                if said < want {
+                    spoken[said..want].fill(0.0);
+                }
+                // Play whichever ring has audio this period; the other stays
+                // silent (all zeros) on its channels.
+                let n = got.max(said);
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if got > 0 {
-                    let data = render.GetBuffer(got as u32)?;
+                if n > 0 {
+                    let data = render.GetBuffer(n as u32)?;
                     // VIBRATION (F1): the grips' strength, none with Game rumble off.
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed)) * crate::modules::gameinput::vibration::haptics_scale();
-                    let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    let out = &mut mixed[..n * channels];
+                    interleave_with_speaker(&frames[..n], &spoken[..n], gain, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -796,8 +850,9 @@ mod player {
                             *d = (s * 32767.0) as i16;
                         }
                     }
-                    render.ReleaseBuffer(got as u32, 0)?;
-                    played += got as u64;
+                    render.ReleaseBuffer(n as u32, 0)?;
+                    played += n as u64;
+                    speaker_played += said as u64;
                 } else if padding == 0 {
                     starved += 1;
                 }
@@ -808,11 +863,13 @@ mod player {
                         dropped = stats.1,
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
+                        speaker_played_per_s = speaker_played as f32 / secs,
                         starved,
                         "haptics: levels"
                     );
                     logged = Instant::now();
                     played = 0;
+                    speaker_played = 0;
                     starved = 0;
                 }
             }
@@ -966,6 +1023,13 @@ mod tests {
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn speaker_is_mono_on_channel_2_beside_haptics() {
+        let mut out = [9.0f32; 8];
+        interleave_with_speaker(&[[0.1, -0.2], [0.5, 0.9]], &[0.4, -1.5], 2.0, 4, &mut out);
+        assert_eq!(out, [0.0, 0.4, 0.2, -0.4, 0.0, -1.0, 1.0, 1.0]);
     }
 
     #[cfg(windows)]
