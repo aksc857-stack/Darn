@@ -169,6 +169,7 @@ pub const ACTIONS: &[Def] = &[
     t("lock_suspect_stars", C),
     a("time_forward", W),
     a("time_back", W),
+    t("sync_clock", W),
     t("freeze_time", W),
     a("weather_next", W),
     a("weather_prev", W),
@@ -611,6 +612,14 @@ fn step_weather(from: usize, back: bool) -> usize {
     if back { (from + WEATHER_STEPS - 1) % WEATHER_STEPS } else { (from + 1) % WEATHER_STEPS }
 }
 
+/// The PC's local time: hour, minute, second.
+fn pc_clock() -> (u64, u64, u64) {
+    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: fills the struct it is given.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    (u64::from(now.wHour), u64::from(now.wMinute), u64::from(now.wSecond))
+}
+
 /// The hour after (or before) `hour`.
 fn step_hour(hour: i32, back: bool) -> i32 {
     (hour + if back { 23 } else { 1 }).rem_euclid(24)
@@ -968,6 +977,11 @@ fn apply(key: &str, c: &Ctx, first: bool, slow: bool, on: u128) {
             }
         }
         "freeze_time" if first => drop(call(N::PauseClock, &[1, 0])),
+        // Every update: the title's clock runs far faster than the PC's.
+        "sync_clock" => {
+            let (h, m, s) = pc_clock();
+            call(N::SetClockTime, &[h, m, s, 0]);
+        }
         "no_rain" if first => clear_sky(),
         "no_rain" if slow && call(N::GetRainLevel, &[]).is_some_and(|r| f32::from_bits(r[0] as u32) > 0.01) => clear_sky(),
         "slow_motion" => drop(call(N::SetTimeScale, &[f(SLOWMO_SCALE)])),
@@ -1779,6 +1793,14 @@ mod tests {
         assert_eq!(parse_combo("Hyper+H", parse), None);
         assert_eq!(combo_name(0x48 | CTRL | ALT, name), "Ctrl+Alt+H");
         assert_eq!(parse_combo(&combo_name(0x48 | SHIFT, name), parse), Some(0x48 | SHIFT));
+    }
+
+    #[test]
+    fn sync_time_with_pc_is_a_switch_on_the_pcs_clock() {
+        let sync = ACTIONS.iter().find(|d| d.key == "sync_clock").expect("Sync time with PC");
+        assert!(sync.toggle);
+        let (h, m, s) = pc_clock();
+        assert!(h < 24 && m < 60 && s < 61);
     }
 
     #[test]

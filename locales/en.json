@@ -1419,6 +1419,8 @@
         "trainer.time_forward.about": "The clock one hour on.",
         "trainer.time_back.label": "Time -1 hour",
         "trainer.time_back.about": "The clock one hour back.",
+        "trainer.sync_clock.label": "Sync time with PC",
+        "trainer.sync_clock.about": "While on, the game's clock follows the PC's clock, to the second.",
         "trainer.freeze_time.label": "Freeze time of day",
         "trainer.freeze_time.about": "The clock stops.",
         "trainer.weather_next.label": "Next weather",
