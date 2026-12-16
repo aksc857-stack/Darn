@@ -79,6 +79,9 @@ pub enum Target {
     /// [`DRAW_DISTANCE_KEYS`] name from the title's values
     /// ([`draw_distance_value`]), in the settings block like a field.
     DrawDistance,
+    /// SDR HUD / menu paper white on an HDR10 output, in nits
+    /// (`darner_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
 }
 
 impl Target {
@@ -104,6 +107,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity | Target::DrawDistance => Some("100%"),
+            Target::HdrPaperWhite => Some("150 nits"),
         }
     }
 
@@ -128,7 +132,8 @@ impl Target {
             | Target::FirstPerson
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::HdrPaperWhite => false,
         }
     }
 }
@@ -243,6 +248,28 @@ const DRAW_DISTANCE: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
+];
+
+/// HDR peak brightness offered, in nits (400 to 4000; the title's default is 1000).
+const HDR_PEAKS: &[Choice] = &[
+    c("400", 400.0), c("500", 500.0), c("600", 600.0), c("700", 700.0), c("800", 800.0),
+    c("900", 900.0), c("1000", 1000.0), c("1100", 1100.0), c("1200", 1200.0), c("1300", 1300.0),
+    c("1400", 1400.0), c("1500", 1500.0), c("1600", 1600.0), c("1700", 1700.0), c("1800", 1800.0),
+    c("1900", 1900.0), c("2000", 2000.0), c("2500", 2500.0), c("3000", 3000.0), c("4000", 4000.0),
+];
+
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = &[
+    c("0", 0.0), c("5", 5.0), c("10", 10.0), c("15", 15.0), c("20", 20.0), c("25", 25.0),
+    c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0), c("50", 50.0), c("55", 55.0),
+    c("60", 60.0), c("65", 65.0), c("70", 70.0), c("75", 75.0), c("80", 80.0), c("85", 85.0),
+    c("90", 90.0), c("95", 95.0), c("100", 100.0),
+];
+
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = &[
+    c("80", 80.0), c("100", 100.0), c("120", 120.0), c("150", 150.0), c("180", 180.0),
+    c("203", 203.0), c("250", 250.0), c("300", 300.0), c("400", 400.0), c("500", 500.0),
 ];
 
 /// The options the draw distance scales together: how far objects and grass
@@ -380,6 +407,62 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("DARNER_RESOLUTION"),
+    },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply (ported from VODKA
+    // v0.7.6, measured there on HDR10 captures).
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.",
+        // graphics.hdrPeakBrightness (the title's default,
+        // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
+        // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
+        // the 99th percentile to 240, 370 and 480, while the median
+        // stayed near 50.
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
+        // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        // graphics.hdrIntensity: the median went to about 9, 55 and 91
+        // nits at 0, 50 and 100; the brightest pixel stayed under the
+        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("DARNER_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "frame_rate",

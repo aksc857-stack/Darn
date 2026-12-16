@@ -1,53 +1,56 @@
-//! HDR10 presentation (`DARNER_HDR=1`): queries the host display's HDR luminance
-//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
-//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+//! HDR10 presentation (`DARNER_HDR=1` or `hdr = on` in `settings.ini`): queries
+//! the host display's HDR luminance via `IDXGIOutput6::GetDesc1` for
+//! `XDisplayTryEnableHdrMode` and configures the swap chain color space
+//! (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
-//! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
+//! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later); HDR calibration,
+//! live paper white, display selection and HDR10 metadata follow VODKA v0.7.6.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
+static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
-/// Whether HDR10 output was opted in via `DARNER_HDR=1`.
+/// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
+pub fn ask_hdr(on: bool) {
+    HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether HDR10 output was opted in via `DARNER_HDR=1` or `hdr = on` (`settings.ini`).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        if let Ok(v) = std::env::var("DARNER_HDR") {
+            return asked_on(&v);
+        }
+        if let Ok(v) = std::env::var("LARP_HDR") {
+            return asked_on(&v);
+        }
+        HDR_ASKED.load(Ordering::Acquire) == 2
     })
 }
 
-/// Whether a `DARNER_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set DARNER_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `DARNER_HDR_PAPER_WHITE` is read.
+/// Whether a `DARNER_HDR` value asks for HDR10: `1`/`on`/`true`/`yes`, with
+/// spaces around it left out (a cmd line's `set DARNER_HDR=1 && ...` leaves
+/// `1 `, which kept HDR off with nothing said), as `DARNER_HDR_PAPER_WHITE`
+/// is read.
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::asked_on;
-
-    #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set DARNER_HDR=1 && darner.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
-            assert!(asked_on(v), "{v:?} asks for HDR");
-        }
-        for v in ["", "0", " 0 ", "10", "on"] {
-            assert!(!asked_on(v), "{v:?} does not");
-        }
-    }
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -55,25 +58,69 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`DARNER_HDR_PAPER_WHITE`, 80..=500, default 150).
-/// RenoDX can override this live; zero means "use the environment/default".
+/// Status string for the in-game settings menu.
+pub fn status() -> String {
+    if hdr_active() {
+        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+    } else if hdr_enabled() {
+        "Requested, but Windows HDR is off on this display (running SDR).".into()
+    } else {
+        String::new()
+    }
+}
+
+/// SDR UI paper white brightness in nits on an HDR10 output, 80..=500:
+/// `DARNER_HDR_PAPER_WHITE` (or `LARP_HDR_PAPER_WHITE`), else the
+/// `hdr_paper_white` setting, else 150. Read at every use, so a change from
+/// the F1 menu shows from the next frame. RenoDX's override still wins while
+/// active; zero means "not overridden".
 static PAPER_WHITE_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+/// The paper white asked for by `settings.ini` or the F1 menu, as `f32`
+/// bits (`0`: none).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
 
 pub fn paper_white() -> f32 {
     let custom = PAPER_WHITE_OVERRIDE.load(Ordering::Relaxed);
     if custom != 0 {
         return f32::from_bits(custom);
     }
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("DARNER_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+    let (darner, larp) = paper_white_env();
+    let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    darner.or(larp).or(asked).unwrap_or(150.0)
+}
+
+fn paper_white_env() -> (Option<f32>, Option<f32>) {
+    static ENV: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let var = |name| std::env::var(name).ok().as_deref().and_then(parse_paper_white);
+        (var("DARNER_HDR_PAPER_WHITE"), var("LARP_HDR_PAPER_WHITE"))
     })
+}
+
+/// Preserve the model's pre-slider exposure for the whole run. A live HUD
+/// adjustment must not change the neural renderer's input or its history.
+pub(crate) fn scene_paper_white() -> f32 {
+    let (darner, larp) = paper_white_env();
+    darner.or(larp).unwrap_or(150.0)
+}
+
+/// Sets the paper white from `settings.ini` or the F1 menu (`None`: the
+/// default). `DARNER_HDR_PAPER_WHITE` wins over it.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits.and_then(held_paper_white).map_or(0, f32::to_bits);
+    PAPER_WHITE_ASKED.store(bits, Ordering::Relaxed);
+}
+
+/// A paper white given as text: a finite number of nits, held to 80..=500.
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().and_then(held_paper_white)
+}
+
+fn held_paper_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
 }
 
 /// Override the HDR paper white in nits (80..=500); see [`reset_paper_white`].
@@ -94,13 +141,40 @@ pub fn max_nits() -> f32 {
     display_info().map_or(1000.0, |i| i[1])
 }
 
+/// The display to go by: the first output (of any card) in HDR, else the first.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    let mut all = Vec::new();
+    // SAFETY: DXGI calls on interfaces we own.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                all.extend(output.cast::<IDXGIOutput6>().ok().and_then(|o6| o6.GetDesc1().ok()));
+            }
+        }
+    }
+    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    Some(all[picked])
+}
+
+fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+}
+
+fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
+    let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(0.708, 0.292),
+        GreenPrimary: xy(0.170, 0.797),
+        BluePrimary: xy(0.131, 0.046),
+        WhitePoint: xy(0.3127, 0.3290),
+        MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
+        MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
+        MaxContentLightLevel: nits(max),
+        MaxFrameAverageLightLevel: nits(max_full),
     }
 }
 
@@ -131,7 +205,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         }
         let override_max = std::env::var("DARNER_HDR_MAX_NITS")
-            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
+            .or_else(|_| std::env::var("LARP_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .map(|n| n.clamp(200.0, 10_000.0));
@@ -171,9 +245,59 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+                let m = metadata(info);
+                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+                let set = unsafe {
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&m).cast::<u8>(),
+                        std::mem::size_of_val(&m),
+                    );
+                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+                };
+                if let Err(e) = set {
+                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+                }
+            }
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+            );
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{asked_on, parse_paper_white, pick_output};
+
+    #[test]
+    fn hdr_is_asked_for_by_1_or_on_with_spaces_around_it() {
+        // `set DARNER_HDR=1 && darner.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n", "on", "ON", "true", "yes"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "off", "false", "no"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn an_hdr_display_is_picked_before_the_first() {
+        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
+        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
+        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    }
+
+    #[test]
+    fn paper_white_text_is_held_in_range() {
+        for (text, nits) in [("203", Some(203.0)), (" 40 ", Some(80.0)), ("1000", Some(500.0))] {
+            assert_eq!(parse_paper_white(text), nits, "{text:?}");
+        }
+        for text in ["", "bright", "NaN", "inf"] {
+            assert_eq!(parse_paper_white(text), None, "{text:?}");
         }
     }
 }

@@ -281,7 +281,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "+hdr_tonemap", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.output", &["+display_mode", "+hdr", "+hdr_tonemap", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle"]),
             ("look.section.sound", &["+dsp_gain"]),
@@ -3066,7 +3066,7 @@ fn view(s: &State) -> View {
                     let running = if opt.wanted != opt.running && !soon {
                         darner_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
-                        super::ours_status(opt.def.target)
+                        super::ours_status(opt.def)
                     };
                     // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
