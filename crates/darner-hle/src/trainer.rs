@@ -176,7 +176,7 @@ pub const ACTIONS: &[Def] = &[
     t("no_rain", W),
     a("lightning", W),
     a("waves_next", W),
-    a("flood_next", W),
+    a("sea_level", W),
     t("slow_motion", W),
     t("blackout", W),
     t("keep_area_clear", W),
@@ -442,6 +442,8 @@ pub fn last() -> String {
 pub fn last_text(last: &str, weather: usize) -> String {
     if last == "trainer.done.weather" {
         darner_core::i18n::format(last, &[&WEATHER_NAMES[weather % WEATHER_STEPS]])
+    } else if last == "trainer.done.sea" {
+        darner_core::i18n::format(last, &[&sea_name(SEA_PICK.load(Ordering::Relaxed))])
     } else if last == "trainer.done.rain" {
         darner_core::i18n::format(last, &[&rain_name(RAIN_STRENGTH.load(Ordering::Relaxed))])
     } else {
@@ -644,9 +646,49 @@ pub fn weather() -> usize {
     WEATHER.load(Ordering::Relaxed)
 }
 
-/// Whether option `i` is a weather row: Fair weather, Rain, fog and storms, Rain strength.
+/// Whether option `i` is a row stepped with left and right: Fair weather, Rain, fog and
+/// storms, Rain strength, Sea level.
 pub fn is_weather(i: usize) -> bool {
-    matches!(ACTIONS.get(i).map(|d| d.key), Some("weather_fair" | "weather_wet" | "weather_rain"))
+    matches!(ACTIONS.get(i).map(|d| d.key), Some("weather_fair" | "weather_wet" | "weather_rain" | "sea_level"))
+}
+
+/// The sea levels the Sea level row steps through, in metres from the title's own: below it
+/// drains the sea, above it floods the land.
+///
+/// Drained in 5 m steps down to 100 m; flooded in half-metre steps up to 2 m, the most the title
+/// still draws the sea's surface at (from 3 m it floats boats and swims on water it no longer
+/// draws).
+const SEA_LEVELS: [f32; 25] = {
+    let mut levels = [0.0; 25];
+    let mut i = 0;
+    while i < levels.len() {
+        levels[i] = if i <= SEA_NORMAL { -100.0 + 5.0 * i as f32 } else { 0.5 * (i - SEA_NORMAL) as f32 };
+        i += 1;
+    }
+    levels
+};
+/// The title's own sea level among [`SEA_LEVELS`].
+const SEA_NORMAL: usize = 20;
+/// The sea level picked, and the one the script thread last set (an index into [`SEA_LEVELS`]).
+static SEA_PICK: AtomicUsize = AtomicUsize::new(SEA_NORMAL);
+static SEA_SET: AtomicUsize = AtomicUsize::new(SEA_NORMAL);
+
+/// What the Sea level row calls level `i`.
+fn sea_name(i: usize) -> String {
+    // A slider: drained on the left, flooded on the right, `|` the title's own level.
+    let bar = (0..SEA_LEVELS.len())
+        .map(|at| if at == i { 'O' } else if at == SEA_NORMAL { '|' } else { '-' })
+        .collect::<String>();
+    format!("[{bar}]")
+}
+
+/// Sets the sea level picked when it changed, on the script thread: also when nothing else
+/// of the trainer's is on.
+fn hold_sea() {
+    let pick = SEA_PICK.load(Ordering::Relaxed) % SEA_LEVELS.len();
+    if SEA_SET.swap(pick, Ordering::Relaxed) != pick {
+        call(N::SetGlobalWaterHeightOffset, &[f(SEA_LEVELS[pick])]);
+    }
 }
 
 
@@ -695,6 +737,9 @@ pub fn weather_group(i: usize) -> Option<usize> {
 /// Weather row `i`'s names, and the one picked (its list's first, the title's own, when
 /// the weather picked is on the other list).
 pub fn weather_names(i: usize) -> (Vec<String>, usize) {
+    if ACTIONS.get(i).map(|d| d.key) == Some("sea_level") {
+        return ((0..SEA_LEVELS.len()).map(sea_name).collect(), SEA_PICK.load(Ordering::Relaxed) % SEA_LEVELS.len());
+    }
     if ACTIONS.get(i).map(|d| d.key) == Some("weather_rain") {
         return ((0..RAIN_STEPS).map(rain_name).collect(), RAIN_STRENGTH.load(Ordering::Relaxed) % RAIN_STEPS);
     }
@@ -716,6 +761,12 @@ fn step_group(g: usize, from: usize, back: bool) -> usize {
 
 /// Weather row `i` steps (back when `back`): the weather goes to the script thread.
 pub fn step_weather_row(i: usize, back: bool) {
+    if ACTIONS.get(i).map(|d| d.key) == Some("sea_level") {
+        // Stops at either end rather than wrapping from drained to flooded.
+        let s = SEA_PICK.load(Ordering::Relaxed) % SEA_LEVELS.len();
+        SEA_PICK.store(if back { s.saturating_sub(1) } else { (s + 1).min(SEA_LEVELS.len() - 1) }, Ordering::Relaxed);
+        return;
+    }
     if ACTIONS.get(i).map(|d| d.key) == Some("weather_rain") {
         let s = RAIN_STRENGTH.load(Ordering::Relaxed) % RAIN_STEPS;
         RAIN_STRENGTH.store(if back { (s + RAIN_STEPS - 1) % RAIN_STEPS } else { (s + 1) % RAIN_STEPS }, Ordering::Relaxed);
@@ -955,6 +1006,7 @@ pub(crate) fn tick() {
     let spawn = SPAWN.swap(0, Ordering::Relaxed);
     let pick = WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed);
     hold_rain();
+    hold_sea();
     let t = guard.get_or_insert_with(Thread::default);
     (|mut t: &mut Thread| {
         if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && pick == usize::MAX {
@@ -1231,6 +1283,12 @@ fn run(t: &mut Thread, c: &Ctx, key: &str) -> &'static str {
         "weather_rain" => {
             step_weather_row(idx("weather_rain"), false);
             "trainer.done.rain"
+        }
+        "sea_level" => {
+            // Enter steps up, back to normal from the top.
+            let s = SEA_PICK.load(Ordering::Relaxed) % SEA_LEVELS.len();
+            SEA_PICK.store(if s + 1 < SEA_LEVELS.len() { s + 1 } else { SEA_NORMAL }, Ordering::Relaxed);
+            "trainer.done.sea"
         }
         "waypoint" => {
 
@@ -1967,6 +2025,29 @@ mod tests {
         step_weather_row(idx("weather_wet"), false);
         assert_eq!(WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed), rain);
         WEATHER.store(before, Ordering::Relaxed);
+    }
+
+    /// Sea level: normal in the middle, drained to the left, flooded to the right; left and
+    /// right stop at the ends.
+    #[test]
+    fn sea_level_drains_left_and_floods_right() {
+        let (names, _) = weather_names(idx("sea_level"));
+        assert_eq!(names[SEA_NORMAL], format!("[{}O{}]", "-".repeat(20), "-".repeat(4)));
+        assert_eq!(names[0], format!("[O{}|{}]", "-".repeat(19), "-".repeat(4)));
+        assert_eq!(names[SEA_LEVELS.len() - 1], format!("[{}|{}O]", "-".repeat(20), "-".repeat(3)));
+        assert_eq!((SEA_LEVELS[0], SEA_LEVELS[SEA_NORMAL - 1], SEA_LEVELS[SEA_NORMAL]), (-100.0, -5.0, 0.0));
+        assert_eq!((SEA_LEVELS[SEA_NORMAL + 1], SEA_LEVELS[SEA_LEVELS.len() - 1]), (0.5, 2.0));
+        assert!(SEA_LEVELS.windows(2).all(|w| w[0] < w[1]));
+        assert!(is_weather(idx("sea_level")));
+        assert!(!ACTIONS.iter().any(|d| d.key == "flood_next"));
+        let before = SEA_PICK.load(Ordering::Relaxed);
+        SEA_PICK.store(0, Ordering::Relaxed);
+        step_weather_row(idx("sea_level"), true);
+        assert_eq!(SEA_PICK.load(Ordering::Relaxed), 0);
+        SEA_PICK.store(SEA_LEVELS.len() - 1, Ordering::Relaxed);
+        step_weather_row(idx("sea_level"), false);
+        assert_eq!(SEA_PICK.load(Ordering::Relaxed), SEA_LEVELS.len() - 1);
+        SEA_PICK.store(before, Ordering::Relaxed);
     }
 
     /// Rain strength: the weather's own first (only rain rows rain then), then tenths of full
