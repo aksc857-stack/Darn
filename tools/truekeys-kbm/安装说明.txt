@@ -1,0 +1,142 @@
+TrueKeys 0.5.2 原生键鼠 —— 安装与改键说明
+==================================================
+
+原作者：FiveNine（TrueKeys，https://github.com/FiveNine/truekeys，GPL-3.0）
+本目录中的中文改键工具由本项目自行制作，不是 TrueKeys 原作者提供的组件；TrueKeys 本体仍为原作者作品。
+
+一、这个文件夹里有什么
+--------------------------------------------------
+- truekeys-installer.exe      官方安装器 / 卸载器 / 状态检查（需要和 truekeys.dll 放在一起）
+- truekeys.dll               官方组件
+- TrueKeys-改键工具.exe      本项目自制的中文改键界面（可视化编辑 truekeys.ini）
+- 一键安装.cmd               提示后手动粘贴游戏目录路径，一键安装（支持直接回车读取剪贴板）
+- 一键卸载.cmd               提示后手动粘贴游戏目录路径，一键卸载并还原原始 FidelityFX loader
+- LICENSE.txt、THIRD-PARTY.txt  官方许可与第三方声明
+
+注意：TrueKeys 本体是装在「游戏目录」里的，不是装在 Darner 启动器目录里。
+这个文件夹是安装包 + 改键工具，发给别人时把整个文件夹一起发过去就行。
+
+
+二、安装方法
+--------------------------------------------------
+方法 1（推荐）：双击「一键安装.cmd」
+  它会提示你输入游戏目录。先去资源管理器复制包含 game_scarlett_master.exe 的文件夹路径
+  （例如 E:\GTA6.Xbox.v1.0.2.1-CYBERLEEK），然后任选一种方式：
+  · 在 cmd 窗口里右键粘贴 / Ctrl+V，再按回车；
+  · 如果路径已经在剪贴板里，直接按回车自动读取剪贴板（剪贴板内容无效时会提示手动粘贴）；
+  · 关掉窗口，把游戏文件夹直接拖到「一键安装.cmd」上。
+  脚本会先检查目录里有没有 game_scarlett_master.exe，确认无误后再调用官方安装器。
+  不需要装 Darner，也不依赖 game-dir.txt。
+
+方法 2（手动）：双击 truekeys-installer.exe
+  点 Browse，选择包含 game_scarlett_master.exe 的游戏目录，点 Install。
+  安装完成后游戏目录里会有：
+  - truekeys.ini
+  - input_icons_truekeys.gfx
+  - amd_fidelityfx_loader_xbox.dll（替换为 TrueKeys 的 loader）
+  - amd_fidelityfx_loader_xbox_original.dll（原 loader 备份）
+
+兼容性：当前游戏 1.0.2.1（game_scarlett_master.exe，SHA-256 e95020b2...a08993）
+和 TrueKeys 0.5.2 完全匹配。如果以后游戏本体更新，先看 TrueKeys 有没有新版。
+
+
+三、Darner 设置要求（必须保持）
+--------------------------------------------------
+1. 启动器根目录的 controls.ini 保持：
+   enabled = 0
+   （不要开 Darner 自带的 Mouse & Keyboard，否则会和 TrueKeys 抢输入）
+
+2. 启动器根目录的 data\7952987A\menu_style.ini 保持：
+   prompts = xbox
+   （键帽提示由 TrueKeys 接管，Darner 这边保持 Xbox 提示）
+   顶部帧率显示 fps_line 已经解锁，不再被启动脚本锁定，可在 F1 自由开关。
+
+3. 用「启动Darner.cmd」正常启动游戏即可，不需要额外启动器。
+
+
+四、改键工具怎么用
+--------------------------------------------------
+双击「TrueKeys-改键工具.exe」。
+
+- 自动查找配置：
+  工具会优先根据启动器根目录的 game-dir.txt 打开游戏目录里的 truekeys.ini。
+  如果没找到（例如对方不用 Darner），点右上角「选择配置」手动选择游戏目录里的 truekeys.ini，
+  或者直接把 truekeys.ini 拖进工具窗口。
+
+- 常用改键页：
+  列出常用动作（跳跃、冲刺、蹲下、掩体、换弹、武器轮盘、开火、瞄准、投掷、手机、地图、载具手刹、下车等）。
+  选中一行 → 点「修改选中按键…」或双击这一行 → 按下新的键盘按键或鼠标按钮 → 确定应用。
+  鼠标左键 / 右键 / 中键 / 侧键 4、5 和滚轮都可以直接绑定；也可以在「手动输入键名」里输入。
+
+- 全部绑定（高级）页：
+  按分区列出 truekeys.ini 里的全部 254 条可编辑绑定，支持搜索。
+  点开改键时可以选修改范围：
+  · 只改当前这一条
+  · 改本分区里所有使用旧键的绑定
+  · 改整个文件里所有使用旧键的绑定（慎用）
+  底部会显示对应配置文件的原始行，方便核对。
+
+- 保存与备份：
+  改完后必须点右下角「保存修改」。
+  每次保存前会自动在同目录生成备份：truekeys.ini.bak-年月日-时分秒。
+  「撤销修改」会重新从磁盘载入，放弃未保存改动。
+
+- 生效时间：
+  [native] 段改了：必须完全退出游戏再重新启动才生效。
+  其他段（[foot]、[aim]、[vehicle]、[menu]、[map] 等）：保存后约 1 秒自动热生效。
+
+- 其他按钮：
+  「打开 INI 文本」可以用记事本直接编辑原始 truekeys.ini（改完记得回来点「重新载入」）。
+  「打开目录」会在资源管理器里定位 truekeys.ini。
+  「重新载入」从磁盘重新读取配置。
+
+- 注意：
+  TrueKeys 本身没有游戏内改键菜单，改键就是改游戏目录下的 truekeys.ini。
+  本工具只修改按键绑定的左侧按键（[options] 的 aim_key 会同步修改其值），
+  注释、层级、别名和其他内容都会原样保留。
+  修改「瞄准（右键）」时会同时改 [options] aim_key 和 [native] 的 AIM，
+  不会出现瞄准层和瞄准动作不同步的问题。
+
+
+五、卸载方法
+--------------------------------------------------
+双击「一键卸载.cmd」，同样复制并粘贴游戏目录路径（或者直接回车读剪贴板 / 把游戏文件夹拖到 cmd 上），
+确认目录后会自动卸载并还原原始 FidelityFX loader。
+也可以直接运行 truekeys-installer.exe 点 Uninstall。
+卸载完成后，如果你想让 Darner 自带键鼠重新工作，把启动器根目录 controls.ini 改回：
+enabled = 1
+
+
+六、发给别人的包要注意
+--------------------------------------------------
+- TrueKeys 装在游戏目录，不在 Darner 启动器目录。对方不用 Darner 也没关系：
+  让他复制自己的游戏目录路径，粘贴到「一键安装.cmd」里即可（或者用安装器界面 Browse）。
+- 对方的 Darner 包要保留 controls.ini 的 enabled = 0 和 menu_style.ini 的 prompts = xbox。
+- 改键工具读取的是对方自己游戏目录里的 truekeys.ini，不会把你这边的按键配置带过去；
+  想分享按键配置，直接发 truekeys.ini 让对方覆盖（覆盖前先备份）。
+
+
+七、常见问题
+--------------------------------------------------
+Q：怎么呼出鼠标？有专门的呼出鼠标键吗？
+A：没有做单独的「呼出鼠标」功能/快捷键。游戏中鼠标用于转动镜头，指针默认锁定；
+   需要鼠标指针时，请在游戏中按 Esc 打开暂停菜单（或按 M 地图、N 手机等进入菜单界面），
+   进入菜单后鼠标指针会自动出现，关闭菜单后自动回到视角锁定。
+   Alt+Tab 可以把鼠标指针放出去到桌面；TrueKeys 的 confine_cursor 默认把它限制在游戏窗口内。
+
+Q：进游戏鼠标不能转视角 / 键帽没变化？
+A：确认 TrueKeys 已安装成功（运行 truekeys-installer.exe --status "游戏目录"），
+   并确认 controls.ini 的 enabled = 0；重启游戏。
+
+Q：改了键没反应？
+A：如果改的是 [native]（常用页的跳跃/冲刺/开火等多数属于 [native]），必须关掉游戏重启。
+   其他段保存后等 1 秒；还不生效就点「重新载入」或重启游戏。
+
+Q：安装器提示不支持的版本？
+A：游戏 exe 更新了，需要等 TrueKeys 更新；或者用安装器卸载还原。
+
+Q：改坏了怎么办？
+A：优先用游戏目录里的 truekeys.ini.bak-... 备份改名覆盖回 truekeys.ini。
+   也可以重新运行 truekeys-installer.exe 修复安装文件（操作前先备份你的 truekeys.ini）。
+
+官方仓库：https://github.com/FiveNine/truekeys
