@@ -115,7 +115,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -327,6 +327,20 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
+}
+
+/// Enhanced texture UAV barrier covering all subresources of `texture` in
+/// `LAYOUT_UNORDERED_ACCESS` (RenoDX's compute LUT write).
+pub(crate) fn uav_texture_barrier(texture: &ID3D12Resource) -> Texture {
+    use windows::core::Interface;
+    Texture {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+        resource: texture.as_raw(),
+        sub: [u32::MAX, 0, 0, 0, 0, 0],
+        flags: 0,
+    }
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from

@@ -2892,6 +2892,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lighting: Default::default(),
+            renodx: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2923,6 +2924,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lighting: Default::default(),
+            renodx: None,
         })
     }
 

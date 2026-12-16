@@ -314,6 +314,8 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_DLSS_PRESET"),
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("DARNER_HDR") },
+    // HDR tone mapping (`DARNER_RENODX=1`, HDR10 only): RenoDX LUT replacement, vanilla default.
+    Start { key: "hdr_tonemap", store: Store::Menu, values: &[("0", "look.start.hdr_tonemap.vanilla"), ("1", "look.start.hdr_tonemap.renodx")], first: Some("DARNER_RENODX") },
     // ReBAR: card memory the CPU writes straight into (`GPU_UPLOAD` heaps or
     // NVAPI CPU-visible memory). Off by default, as Darner ships it.
     Start { key: "rebar", store: Store::Menu, values: OFF_ON, first: Some("DARNER_GPU_UPLOAD") },

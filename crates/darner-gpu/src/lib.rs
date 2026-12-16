@@ -100,6 +100,8 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+/// F1 > Picture > HDR tone mapping (`DARNER_RENODX=1`): RenoDX LUT replacement, HDR10 only.
+pub mod renodx;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;

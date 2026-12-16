@@ -227,6 +227,9 @@ pub fn run(
     darner_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     darner_hle::settings::load(darner_hle::runtime::title().settings_file());
+    if darner_gpu::renodx::enabled() {
+        println!("hdr tonemap    {}", darner_gpu::renodx::status());
+    }
     let series_s = matches!(console, Console::SeriesS);
     // F1 > Picture > Supersampling (`DARNER_SUPERSAMPLING`): the title's output above the
     // window's size, filtered down to it at the present (`darner_core::supersample`).
@@ -1318,7 +1321,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Some(settings) = settings_file(exe) else { return (stream, card) };
     let value = |key: &str| darner_hle::settings::menu_value(&settings, key);
     preload_menu_choices(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 25] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 26] = [
         ("controls", "DARNER_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1390,6 +1393,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("hdr", "DARNER_HDR", |v| (v == "1").then_some("1")),
+        ("hdr_tonemap", "DARNER_RENODX", |v| (v == "1").then_some("1")),
         ("map_drag_invert", "DARNER_MAP_DRAG_INVERT", |v| (v == "1").then_some("1")),
         ("skip_intro", "DARNER_SKIP_BINK", |v| match v {
             "1" => Some("1"),

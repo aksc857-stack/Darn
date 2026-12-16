@@ -5,7 +5,7 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -56,7 +56,14 @@ pub fn hdr_active() -> bool {
 }
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`DARNER_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// RenoDX can override this live; zero means "use the environment/default".
+static PAPER_WHITE_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
 pub fn paper_white() -> f32 {
+    let custom = PAPER_WHITE_OVERRIDE.load(Ordering::Relaxed);
+    if custom != 0 {
+        return f32::from_bits(custom);
+    }
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
         std::env::var("DARNER_HDR_PAPER_WHITE")
@@ -67,6 +74,24 @@ pub fn paper_white() -> f32 {
             .unwrap_or(150.0)
             .clamp(80.0, 500.0)
     })
+}
+
+/// Override the HDR paper white in nits (80..=500); see [`reset_paper_white`].
+pub fn set_paper_white(nits: f32) {
+    if nits.is_finite() {
+        PAPER_WHITE_OVERRIDE.store(nits.clamp(80.0, 500.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Restore the environment/default paper white (`DARNER_HDR_PAPER_WHITE`, else 150).
+pub fn reset_paper_white() {
+    PAPER_WHITE_OVERRIDE.store(0, Ordering::Relaxed);
+}
+
+/// HDR peak luminance in nits shown by the display (or `DARNER_HDR_MAX_NITS`),
+/// 1000 when HDR is not active and no display query is available.
+pub fn max_nits() -> f32 {
+    display_info().map_or(1000.0, |i| i[1])
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {

@@ -4531,6 +4531,15 @@ impl State {
         {
             self.after_lighting(list, p, role);
         }
+        // RenoDX: after the title's ACES LUT bake, back up the vanilla LUT and
+        // overwrite it with the RenoDX-baked one while HDR10 is active.
+        if crate::renodx::is_active()
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.renodx)
+            && ![x, y, z].contains(&0)
+            && self.renodx_dispatch(list, p, [x, y, z], role)
+        {
+            self.after_foreign(list);
+        }
     }
 
     /// The extent of the output of the water or alpha reflection resolve when its
@@ -5665,6 +5674,127 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_object(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC)> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let host_res = crate::resource::host_resource(resource as This)?;
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { host_res.GetDesc() };
+        Some((resource, host_res.clone(), desc))
+    }
+
+    fn renodx_dispatch(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        dispatch: [u32; 3],
+        role: crate::renodx::Role,
+    ) -> bool {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let find_3d_uav = || {
+            self.resolve_table_object(true, 1, 8)
+                .filter(|(_, _, d)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                .or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .filter_map(|u| {
+                            self.resolve_table_object(true, u.slot, u.table_offset_dwords)
+                        })
+                        .find(|(_, _, d)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                })
+        };
+        match role {
+            crate::renodx::Role::BakeAcesLut => {
+                let Some((title_res, host_res, _)) = find_3d_uav() else {
+                    return false;
+                };
+                let cbv0: Vec<f32> = self
+                    .probe_view_words(true, 1, 0, 0, 8)
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect();
+                let cbv1: Vec<f32> = self
+                    .probe_view_words(true, 1, 16, 0, 8)
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect();
+                let s28_probe = self
+                    .probe_view_words(true, 1, 0, 0x114, 1)
+                    .first()
+                    .copied()
+                    .map(f32::from_bits);
+                let probe = crate::renodx::BakeProbe {
+                    dispatch,
+                    cbv0_floats: &cbv0,
+                    cbv1_floats: &cbv1,
+                    s28_probe,
+                };
+                crate::renodx::after_bake_lut(list, title_res as This, &host_res, &probe)
+            }
+            crate::renodx::Role::BlitHdrAces => false,
         }
     }
 
@@ -7046,6 +7176,15 @@ impl State {
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
+            }
+            // RenoDX: before the HDR ACES blit, rebake the LUT on a config
+            // change or restore the title's original ACES LUT when off / SDR.
+            if crate::renodx::needs_lut_sync()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && p.stages.iter().any(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))
+                && crate::renodx::sync_lut(list)
+            {
+                self.after_foreign(list);
             }
             // SAFETY: an open list with everything set.
             unsafe {
