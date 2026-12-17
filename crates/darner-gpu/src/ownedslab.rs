@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows::Win32::Graphics::Direct3D12::{
@@ -73,7 +73,19 @@ impl Drop for Book {
 /// placed in one of these heaps. The range itself is returned by the
 /// buffer's private COM tag once every reference to the buffer has gone
 /// and no submission that might use it is still running.
-pub(crate) struct Placed;
+pub(crate) struct Placed {
+    /// A reused range has stale bytes in it and must be cleared once,
+    /// before its first use: ahead of the upload when its bytes go up, or
+    /// ahead of the submission's lists for memory the GPU owns and writes
+    /// itself. Both paths share this flag so the range is cleared once.
+    needs_zero: Arc<AtomicBool>,
+}
+
+impl Placed {
+    pub(crate) fn take_zero(&self) -> bool {
+        self.needs_zero.swap(false, AcqRel)
+    }
+}
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `reserved` bytes of heaps reserved.
@@ -435,7 +447,7 @@ impl SlotTag {
 }
 
 static ZERO_SOURCE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 static ZEROS_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// A buffer of [`LARGEST`] zero bytes, the source of the clears that zero
@@ -450,10 +462,12 @@ pub(crate) fn zeros_waiting() -> bool {
     ZEROS_WAITING.load(Acquire)
 }
 
-/// Takes the buffers whose reused slots still need zeroing. The caller
-/// sends clears from [`zero_source`] ahead of its lists and retires the
-/// buffers behind the submission that reads the clears.
-pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64)> {
+/// Takes the buffers whose reused slots still need zeroing, and each slot's
+/// shared flag. A slot whose first use is an upload has already had its
+/// clear sent ahead of that upload and its flag cleared, so the caller
+/// skips it here; the rest are memory the GPU owns and writes itself, and
+/// are cleared ahead of the submission's lists.
+pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64, Arc<AtomicBool>)> {
     let mut queue = PENDING_ZEROS.lock().unwrap_or_else(|e| e.into_inner());
     ZEROS_WAITING.store(false, Release);
     std::mem::take(&mut *queue)
@@ -462,9 +476,12 @@ pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64)> {
 /// A buffer of `size` bytes for memory the GPU owns, placed in a shared
 /// slab when one fits, or `None` for the caller to make it on its own.
 ///
-/// A reused range is queued to be zeroed on the copy queue ahead of the
-/// next submission (`take_pending_zeros`); a fresh range of a new heap is
-/// already zeroed.
+/// A reused range comes back marked in its [`Placed`] (`needs_zero`). An
+/// upload clears it ahead of the first copy into the buffer; a copy the
+/// title's GPU writes itself has its clear sent ahead of the submission's
+/// lists (`take_pending_zeros`). Both share the flag, so the clear is sent
+/// once and never after the bytes meant for the range. A fresh range of a
+/// new heap is already zeroed.
 pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
     if size == 0 || size > LARGEST {
         return None;
@@ -490,11 +507,20 @@ pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
         return None;
     }
     if needs_zero {
+        // Retire the range if the zero source cannot be made: a reused range
+        // is never handed out without its clear.
+        let zero = crate::ownedslab::zero_source().is_some();
+        if !zero {
+            return None;
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(needs_zero));
+    if needs_zero {
         let mut queue = PENDING_ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push((buffer.clone(), size));
+        queue.push((buffer.clone(), size, flag.clone()));
         ZEROS_WAITING.store(true, Release);
     }
-    Some((buffer, Placed))
+    Some((buffer, Placed { needs_zero: flag }))
 }
 
 /// Called once a second by the host sweep: lets go of empty slabs that
@@ -597,6 +623,13 @@ mod tests {
         assert_eq!(c.reserved.load(Relaxed), 0);
         assert!(slabs.allocate(ALIGN, capacity, true, |_| true, |_| None).is_none());
         assert_eq!(c.reserved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn reused_slot_zero_flag_is_taken_once() {
+        let placed = Placed { needs_zero: Arc::new(AtomicBool::new(true)) };
+        assert!(placed.take_zero());
+        assert!(!placed.take_zero());
     }
 
     #[test]

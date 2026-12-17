@@ -2005,6 +2005,14 @@ impl Shadow {
         (self.start + width).saturating_sub(address)
     }
 
+    /// A reused slab slot's one clear still owed before its first upload,
+    /// with the bytes to clear; `None` for a fresh slot or after the first
+    /// upload took it.
+    pub(crate) fn take_slab_zero(&self) -> Option<u64> {
+        let slab = self.slab.as_ref()?;
+        slab.take_zero().then(|| self.len.next_multiple_of(1 << 16))
+    }
+
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {

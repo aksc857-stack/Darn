@@ -8321,6 +8321,9 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
+        // Clear reused slots on the copy queue before the copies that fill
+        // them go on that queue.
+        self.clear_reused_slots_on_copy(number, up.iter().map(|send| &send.copy));
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -8406,6 +8409,12 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
+        let zero_lens: Vec<Option<u64>> = owned.iter().map(|send| send.copy.take_slab_zero()).collect();
+        let zero_source = if zero_lens.iter().any(Option::is_some) {
+            Some(crate::ownedslab::zero_source().unwrap_or_else(|| fail(format_args!("reused copy slots need a zero source"))))
+        } else {
+            None
+        };
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
@@ -8415,7 +8424,11 @@ impl Host {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
-                for send in &owned {
+                for (send, zero_len) in owned.iter().zip(zero_lens) {
+                    if let Some(len) = zero_len {
+                        let source = zero_source.expect("reused slot clear has its zero source");
+                        list.CopyBufferRegion(&send.copy.buffer, 0, source, 0, len);
+                    }
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
@@ -8447,11 +8460,56 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// Clears the ranges of reused copy-slab slots ahead of this
-    /// submission's lists, as a fresh heap or committed buffer is zeroed.
-    /// The buffers stay alive until this submission has finished.
+    /// Clears the reused copy-slab slots of `copies` on the copy queue.
+    /// Called before the upload copies of the same sends, so the clear runs
+    /// ahead of the bytes copied into each slot on that queue.
+    fn clear_reused_slots_on_copy<'a>(
+        &self,
+        number: u64,
+        copies: impl IntoIterator<Item = &'a std::sync::Arc<crate::shadow::Shadow>>,
+    ) {
+        let mut zeros: Vec<(&ID3D12Resource, u64)> = Vec::new();
+        for copy in copies {
+            if let Some(len) = copy.take_slab_zero() {
+                zeros.push((&copy.buffer, len));
+            }
+        }
+        if zeros.is_empty() {
+            return;
+        }
+        let Some(source) = crate::ownedslab::zero_source() else {
+            fail(format_args!("reused copy slots need a zero source"));
+        };
+        let refs: Vec<CopyRef<'_>> = zeros
+            .iter()
+            .map(|&(to, len)| CopyRef {
+                class: CopyClass::Taken,
+                to,
+                from: source,
+                offset: 0,
+                at: 0,
+                len,
+            })
+            .collect();
+        self.copy_send_refs(number, &refs);
+    }
+
+    /// Clears reused copy-slab slots whose first use is not an upload (the
+    /// title's GPU writes memory it owns itself) ahead of this submission's
+    /// lists. Slots whose first use was an upload already had their clear
+    /// sent ahead of that upload and share the same flag, so they are
+    /// skipped here and never cleared after the upload's bytes.
     fn zero_reused_slots(&self, number: u64) {
-        let zeros = crate::ownedslab::take_pending_zeros();
+        let pending = crate::ownedslab::take_pending_zeros();
+        if pending.is_empty() {
+            return;
+        }
+        let zeros: Vec<(ID3D12Resource, u64)> = pending
+            .into_iter()
+            .filter_map(|(buffer, len, flag)| {
+                flag.swap(false, std::sync::atomic::Ordering::AcqRel).then_some((buffer, len))
+            })
+            .collect();
         if zeros.is_empty() {
             return;
         }
@@ -8482,6 +8540,7 @@ impl Host {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        self.clear_reused_slots_on_copy(number, up.iter().map(|send| &send.copy));
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
@@ -8513,6 +8572,12 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
+        let zero_lens: Vec<Option<u64>> = owned.iter().map(|send| send.copy.take_slab_zero()).collect();
+        let zero_source = if zero_lens.iter().any(Option::is_some) {
+            Some(crate::ownedslab::zero_source().unwrap_or_else(|| fail(format_args!("reused copy slots need a zero source"))))
+        } else {
+            None
+        };
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
@@ -8521,7 +8586,11 @@ impl Host {
                 // What shaders of submissions before wrote, first.
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
-                for send in &owned {
+                for (send, zero_len) in owned.iter().zip(zero_lens) {
+                    if let Some(len) = zero_len {
+                        let source = zero_source.expect("reused slot clear has its zero source");
+                        list.CopyBufferRegion(&send.copy.buffer, 0, source, 0, len);
+                    }
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
@@ -11615,6 +11684,11 @@ impl Host {
             None
         };
         if late {
+            // Slots first used by lists prepared during this submission's
+            // card_before still get their clear ahead of those lists.
+            if crate::ownedslab::zeros_waiting() {
+                self.zero_reused_slots(this_submission);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -11706,6 +11780,9 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
+        if crate::ownedslab::zeros_waiting() {
+            self.zero_reused_slots(this_submission);
+        }
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
