@@ -171,6 +171,15 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Depth-tested geometry: the depth test is on, there is a depth format
+    /// and there are render targets. VODKA's startup preload
+    /// (`DARNER_PRELOAD_NO_DEPTH`) leaves these to be made at their draws
+    /// unless an earlier run drew them; the other graphics pipelines (no
+    /// depth test, or no render target) are the ones it keeps resident.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN && self.targets.NumRenderTargets > 0
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

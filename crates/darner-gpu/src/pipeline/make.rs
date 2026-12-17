@@ -13,6 +13,13 @@
 //! (one run: 1,050 first uses in 19 minutes of driving, 809 made by
 //! title threads).
 //!
+//! `DARNER_PRELOAD_NO_DEPTH` (default `everything` in this build, ported from VODKA 0.7.5's
+//! `LARP_PRELOAD_NO_DEPTH`; `everything` adds depth-tested geometry to `all`) also
+//! queues the list at the title's first creation
+//! and keeps the tiers it covers resident from startup
+//! ([`preload_tier_of`], [`Pending::should_preload_keep`]); `off` keeps the
+//! preloader-only flow above.
+//!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
@@ -42,10 +49,238 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+// ---------------------------------------------------------------------------
+// Startup preload tiers (ported from VODKA 0.7.5 `larp-gpu/src/pipeline/make.rs`,
+// `LARP_PRELOAD_NO_DEPTH`): graphics pipelines that are not depth-tested
+// geometry (bake, depth-only shadows, lighting, post-FX, UI, decals) are kept
+// resident in RAM from startup, so their first draw in play does not create
+// the PSO from its blob on the title's thread (0.25-0.65 s each in the logs).
+// `DARNER_PRELOAD_NO_DEPTH` picks the policy: `everything` (default in this
+// build, baked in: `all` plus depth-tested geometry from the earlier-runs
+// list, every graphics pipeline listed kept resident), `all` (drawn/bake plus
+// every non-depth-tested pipeline, ~73k PSOs, ~2 min), `auto` (drawn/bake
+// plus depth-only shadows only, ~18k PSOs, ~15 s, ~600 MB), `force`, `drawn`,
+// `off`.
+// ---------------------------------------------------------------------------
+
+/// Startup preload tiers for graphics pipelines kept resident in RAM.
+const TIER_NONE: u8 = 0;
+/// Previously drawn in an earlier session (kept by `keep_drawn_pipeline`),
+/// or bake.
+const TIER_DRAWN: u8 = 1;
+/// Depth-only shadow casters (`graphics_no_depth` with `NumRenderTargets == 0`).
+const TIER_NO_DEPTH_SHADOW: u8 = 2;
+/// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
+const TIER_NO_DEPTH_OTHER: u8 = 3;
+/// Depth-tested geometry (`is_depth_tested_geometry`), VODKA leaves these
+/// out of its tiers; `Everything` keeps the ones the earlier-runs list names
+/// resident too (their first draw in play otherwise builds the PSO on the
+/// title's thread: 286-510 ms waits seen in the 2026-12-16 v7 logs).
+const TIER_DEPTH_GEOMETRY: u8 = 4;
+
+/// `DARNER_PRELOAD_NO_DEPTH` policy for keeping non-depth-tested graphics
+/// pipelines resident in RAM during startup so their first draw in play does
+/// not build the PSO on the title's thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreloadNoDepthMode {
+    /// Preload previously drawn/bake pipelines plus all
+    /// `NumRenderTargets == 0` depth-only shadow casters (~18k PSOs, ~15 s
+    /// startup, ~600 MB RAM), stopping unseen preloads below the memory floor.
+    Auto,
+    /// `All` + depth-tested geometry pipelines from the earlier-runs list:
+    /// every listed graphics pipeline is made at startup and kept resident.
+    /// Default in this build (baked in); guarded by the same 4 GiB floors.
+    Everything,
+    /// `All` but without depth-tested geometry, as VODKA 0.7.5: `drawn` +
+    /// every non-depth-tested graphics pipeline (~73k PSOs, ~2 min), guarded
+    /// by the 4 GiB RAM floor (`force` lowers the floor to 1.5 GiB).
+    All,
+    /// As `Everything` down to an emergency 1.5 GiB floor.
+    Force,
+    /// Only drawn and bake pipelines (default under Wine).
+    Drawn,
+    /// Legacy behavior: startup queues nothing; only drawn, quad mask and
+    /// compute pipelines (and the opt-in switches) stay resident.
+    Off,
+}
+
+fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
+    let default = if on_wine { PreloadNoDepthMode::Drawn } else { PreloadNoDepthMode::Everything };
+    let Some(raw) = val else { return default };
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return default;
+    }
+    match s.as_str() {
+        "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => PreloadNoDepthMode::Auto,
+        "all" => PreloadNoDepthMode::All,
+        "everything" | "full" | "depth" | "all_depth" => PreloadNoDepthMode::Everything,
+        "force" => PreloadNoDepthMode::Force,
+        "drawn" | "used" => PreloadNoDepthMode::Drawn,
+        "0" | "off" | "false" | "no" => PreloadNoDepthMode::Off,
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "DARNER_PRELOAD_NO_DEPTH: unrecognized value (expected everything, all, auto, force, drawn or off); using default"
+            );
+            default
+        }
+    }
+}
+
+fn preload_no_depth_mode() -> PreloadNoDepthMode {
+    static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let env = std::env::var("DARNER_PRELOAD_NO_DEPTH").ok();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode (DARNER_PRELOAD_NO_DEPTH)");
+        mode
+    })
+}
+
+/// Minimum free physical RAM and Windows commit headroom required to keep
+/// unseen `graphics_no_depth` PSOs resident (4 GiB in `Auto`/`All`).
+/// Drawn/bake use 2 GiB. Only `Force` uses 1.5 GiB for everything.
+const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
+const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
+const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
+const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
+
+fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+    match (mode, tier) {
+        (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
+        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Drawn, _) => None,
+        (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, _) => None,
+        (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Everything, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Everything, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER | TIER_DEPTH_GEOMETRY) => {
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        }
+        (PreloadNoDepthMode::Force, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER | TIER_DEPTH_GEOMETRY) => {
+            Some(PRELOAD_ALL_FLOOR_BYTES)
+        }
+        _ => None,
+    }
+}
+
+fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
+    match headroom {
+        Some((commit, phys)) => commit >= floor && phys >= floor,
+        None => true,
+    }
+}
+
+fn avail_memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        Some((mem.ullAvailPageFile, mem.ullAvailPhys))
+    } else {
+        None
+    }
+}
+
+/// Drawn/bake and unseen pipelines have different memory floors, each group
+/// with its own sampling interval (ported from VODKA).
+struct PreloadChecks {
+    drawn: AtomicU64,
+    unseen: AtomicU64,
+}
+
+impl PreloadChecks {
+    const SAMPLE_STRIDE: u64 = 32;
+    const PAUSED: u64 = 1 << 63;
+
+    const fn new() -> Self {
+        Self { drawn: AtomicU64::new(0), unseen: AtomicU64::new(0) }
+    }
+
+    fn allows(&self, tier: u8, floor: u64, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
+        let paused_bit = Self::PAUSED;
+        let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
+        let mut state = group.load(Ordering::Relaxed);
+        loop {
+            let paused = state & paused_bit != 0;
+            let mut next = (state & paused_bit) | (state.wrapping_add(1) & !paused_bit);
+            let mut headroom = None;
+            if state.is_multiple_of(Self::SAMPLE_STRIDE) {
+                headroom = sample();
+                if paused {
+                    let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
+                    if headroom.is_some_and(|(commit, ram)| commit.min(ram) >= resume) {
+                        next &= !paused_bit;
+                    }
+                } else if !headroom_allows_preload(headroom, floor) {
+                    next |= paused_bit;
+                }
+            }
+            match group.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    let now_paused = next & paused_bit != 0;
+                    if paused != now_paused {
+                        tracing::info!(
+                            tier,
+                            paused = now_paused,
+                            floor_mb = floor >> 20,
+                            headroom_mb = ?headroom.map(|(c, p)| (c >> 20, p >> 20)),
+                            "pipelines: graphics preload admission changed"
+                        );
+                    }
+                    return !now_paused;
+                }
+                Err(current) => state = current,
+            }
+        }
+    }
+}
+
+static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_CHECKS: PreloadChecks = PreloadChecks::new();
+
+fn preload_allowed_for(tier: u8) -> bool {
+    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+        return false;
+    };
+    let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
+    if !allowed {
+        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    allowed
+}
+
+/// The startup preload tier of a pipeline: bake shaders are `TIER_DRAWN`;
+/// depth-tested geometry is `TIER_DEPTH_GEOMETRY` (kept only by
+/// `Everything`/`Force`); the rest are split into depth-only shadows and
+/// other non-depth pipelines.
+fn preload_tier_of(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> u8 {
+    let compute = matches!(shaders, [only] if only.stage == "compute");
+    if compute {
+        TIER_NONE
+    } else if shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())) {
+        TIER_DRAWN
+    } else if graphics.is_some_and(GraphicsState::is_depth_tested_geometry) {
+        TIER_DEPTH_GEOMETRY
+    } else if graphics.is_some_and(|g| g.targets.NumRenderTargets == 0) {
+        TIER_NO_DEPTH_SHADOW
+    } else {
+        TIER_NO_DEPTH_OTHER
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_DEPTH_GEOMETRY`]).
+    preload_tier: AtomicU8,
     queue_state: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
@@ -99,9 +334,11 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let preload_tier = preload_tier_of(&shaders, graphics.as_deref());
         Pending {
             shaders,
             graphics,
+            preload_tier: AtomicU8::new(preload_tier),
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
@@ -124,6 +361,7 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
+            preload_tier: AtomicU8::new(TIER_NONE),
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
@@ -142,6 +380,22 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    fn preload_tier(&self) -> u8 {
+        self.preload_tier.load(Ordering::Relaxed)
+    }
+
+    /// Whether this pipeline is kept resident by the startup preload
+    /// (`DARNER_PRELOAD_NO_DEPTH`): its tier qualifies under
+    /// [`preload_no_depth_mode`] and the PC's memory headroom allows it
+    /// ([`preload_allowed_for`]).
+    fn should_preload_keep(&self) -> bool {
+        if self.computes() {
+            return false;
+        }
+        let tier = self.preload_tier();
+        tier != TIER_NONE && preload_allowed_for(tier)
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -187,6 +441,11 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
+        // A non-depth-tested graphics pipeline the startup preload covers
+        // (`DARNER_PRELOAD_NO_DEPTH`: bake, depth-only shadows, and with
+        // `all` the rest) is loaded live from its blob and kept, so its first
+        // draw in play does not build it on the title's thread.
+        let keep_preload = self.should_preload_keep();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
@@ -200,7 +459,8 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let keep_resident =
+            compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world || keep_preload;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -1514,7 +1774,12 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `DARNER_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    if !ported_hold() {
+    let hold = ported_hold();
+    // `DARNER_PRELOAD_NO_DEPTH` (not `off`): the listed pipelines are queued
+    // here too, as VODKA's startup does (`LARP_PRELOAD_NO_DEPTH`), so the
+    // tiers it keeps resident are made from their blobs before the world;
+    // the title's render-phase wait drains the queue without holding input.
+    if !hold && preload_no_depth_mode() == PreloadNoDepthMode::Off {
         // Darner's preloader (`darner preload`, before the game) made the
         // listed pipelines' blobs: nothing is queued ahead of the title, and
         // the title is not held at its menu. The manifest is still read, so
@@ -1529,7 +1794,9 @@ fn listed() {
         progress();
         return;
     }
-    HOLD.store(true, Ordering::Relaxed);
+    if hold {
+        HOLD.store(true, Ordering::Relaxed);
+    }
     let spawned = std::thread::Builder::new().name("darner-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -1702,7 +1969,6 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1716,6 +1982,7 @@ pub fn wait_until_all_made() {
             "pipelines (DARNER_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+    AT_PHASES.store(false, Ordering::Relaxed);
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -3681,7 +3948,7 @@ mod put_off_tests {
         assert!(ready(&p).is_none(), "its draw is dropped");
         assert!(began.elapsed() < Duration::from_millis(400), "no budget spent waiting for a paused pipeline");
         // The pause is over: an ask queues it again.
-        p.retry_at.store(1, Ordering::Relaxed);
+        p.retry_at.store(crate::host::now_ms().saturating_sub(1), Ordering::Relaxed);
         assert!(!p.retry_waits());
     }
 }
