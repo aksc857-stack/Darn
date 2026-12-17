@@ -1295,6 +1295,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::ownedslab::sweep();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -8446,6 +8447,34 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
+    /// Clears the ranges of reused copy-slab slots ahead of this
+    /// submission's lists, as a fresh heap or committed buffer is zeroed.
+    /// The buffers stay alive until this submission has finished.
+    fn zero_reused_slots(&self, number: u64) {
+        let zeros = crate::ownedslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        let Some(source) = crate::ownedslab::zero_source() else {
+            fail(format_args!("reused copy slots need a zero source"));
+        };
+        let copies: Vec<CopyRef<'_>> = zeros
+            .iter()
+            .map(|(buffer, len)| CopyRef {
+                class: CopyClass::Taken,
+                to: buffer,
+                from: source,
+                offset: 0,
+                at: 0,
+                len: *len,
+            })
+            .collect();
+        self.copy_send_refs(number, &copies);
+        drop(copies);
+        let bytes: usize = zeros.iter().map(|(_, len)| *len as usize).fold(0usize, usize::saturating_add);
+        retire_release(bytes, zeros);
+    }
+
     fn small_send(&self, number: u64) {
         let _zone = darner_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
@@ -11521,6 +11550,9 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+        }
+        if crate::ownedslab::zeros_waiting() {
+            self.zero_reused_slots(this_submission);
         }
         // `DARNER_HEAP_DIRECT`: past the last take of the fed heap's copies, the
         // cut its writes in place are numbered by (nothing with it off).
