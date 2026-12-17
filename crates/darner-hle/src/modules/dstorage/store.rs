@@ -63,7 +63,14 @@ const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
-const WRITE_MERGE_MAX: usize = 16 << 10;
+const WRITE_MERGE_MAX: usize = 64 << 10;
+/// Most queued entries drained by the writer in one batch.
+const WRITE_BATCH_MAX: usize = 32;
+/// Decoded-byte budget for one batch; a single larger entry is still drained alone.
+const WRITE_BATCH_BYTES: usize = 16 << 20;
+/// A growing index map only stalls readers of the same shard.
+const SHARD_BITS: u32 = 4;
+const INDEX_SHARDS: usize = 1 << SHARD_BITS;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
 const INDEX_CHUNK_RECORDS: usize = 910;
 
@@ -131,7 +138,8 @@ struct Store {
     data: PathBuf,
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
-    index: RwLock<IndexMap>,
+    /// Sharded so a growing map only stalls readers of the same shard.
+    index: [RwLock<IndexMap>; INDEX_SHARDS],
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -141,9 +149,30 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
-            index: RwLock::new(IndexMap::default()),
+            index: std::array::from_fn(|_| RwLock::new(IndexMap::default())),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
+        }
+    }
+
+    fn shard(&self, key: &Key) -> &RwLock<IndexMap> {
+        &self.index[key.shard()]
+    }
+
+    fn lookup(&self, key: &Key) -> Option<Loc> {
+        self.shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn evict(&self, key: &Key, bad: Loc) {
+        let mut index = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
+        // A delayed failure must not remove a newer replacement.
+        if index.get(key) == Some(&bad) {
+            index.remove(key);
+            ENTRIES.fetch_sub(1, Relaxed);
         }
     }
 }
@@ -332,7 +361,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut maps: [IndexMap; INDEX_SHARDS] = std::array::from_fn(|_| {
+        IndexMap::with_capacity_and_hasher(whole / INDEX_SHARDS, Default::default())
+    });
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
@@ -359,7 +390,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
             // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
+            maps[key.shard()].insert(key, loc);
             data_end = data_end.max(loc.offset + loc.record_len());
         }
         remaining -= take;
@@ -372,11 +403,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if data_len > data_end {
         data.set_len(data_end)?;
     }
-    ENTRIES.store(map.len() as u64, Relaxed);
+    let entries: usize = maps.iter().map(IndexMap::len).sum();
+    ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
         dir = %dir.display(),
-        entries = map.len(),
+        entries,
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
         bad_records = bad,
@@ -384,7 +416,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+    // open() publishes READY only after all shards are populated.
+    for (shard, map) in store.index.iter().zip(maps) {
+        *shard.write().unwrap_or_else(|e| e.into_inner()) = map;
+    }
     Ok(Files {
         data,
         index,
@@ -393,123 +428,196 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     })
 }
 
+#[cfg(test)]
 enum WriteOutcome {
     Stored,
     Duplicate,
-    OverCap,
-    Oversized,
 }
 
-/// Appends one entry to `files` and publishes it into `store.index`, reusing
-/// `write_buf` across calls to avoid per-entry heap allocations and extra
-/// `seek_write` syscalls.
+/// Use the production batch writer for single-record test fixtures too.
+#[cfg(test)]
 fn append_entry(
     store: &Store,
     files: &mut Files,
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
-        return Ok(WriteOutcome::Duplicate);
-    }
-    let bytes = &entry.bytes.0;
-    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
-        return Ok(WriteOutcome::Oversized);
-    };
-    let loc = Loc {
-        offset: files.data_end,
-        path_len,
-        len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
-    };
-    if files.data_end.saturating_add(loc.record_len()) > store.cap {
-        return Ok(WriteOutcome::OverCap);
-    }
-    let head_len = RECORD_HEAD + entry.path.len();
-    let merge = bytes.len() <= WRITE_MERGE_MAX;
-    write_buf.clear();
-    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
-    write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
-    write_buf.extend_from_slice(&entry.key.0);
-    write_buf.extend_from_slice(entry.path.as_bytes());
-    if merge {
-        write_buf.extend_from_slice(bytes);
-    }
-    let mut record = [0u8; INDEX_RECORD];
-    record[..KEY].copy_from_slice(&entry.key.0);
-    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
-    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
-    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
-    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
-    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
-
-    if merge {
-        write_all_at(&files.data, write_buf, loc.offset)?;
+    let before = files.index_end;
+    append_batch(store, files, std::slice::from_ref(entry), write_buf, &mut Vec::new())?;
+    Ok(if files.index_end == before {
+        WriteOutcome::Duplicate
     } else {
-        write_all_at(&files.data, write_buf, loc.offset)?;
-        write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+        WriteOutcome::Stored
+    })
+}
+
+/// Appends a batch of entries to `files` and publishes them into the sharded
+/// index with one `index.bin` write and one write lock per affected shard.
+/// Data records always land before their index records for crash recovery.
+fn append_batch(
+    store: &Store,
+    files: &mut Files,
+    batch: &[Entry],
+    write_buf: &mut Vec<u8>,
+    index_buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut duplicates = 0u64;
+    let mut over_cap = 0u64;
+    let mut oversized = 0u64;
+    let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
+    for entry in batch {
+        if store.lookup(&entry.key).is_some()
+            || pending.iter().any(|earlier| earlier.key == entry.key)
+        {
+            duplicates += 1;
+        } else {
+            pending.push(entry);
+        }
     }
-    write_all_at(&files.index, &record, files.index_end)?;
+    if duplicates > 0 {
+        DUPLICATES.fetch_add(duplicates, Relaxed);
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    index_buf.clear();
+    index_buf.reserve(pending.len() * INDEX_RECORD);
+    let mut committed: Vec<(Key, Loc)> = Vec::with_capacity(pending.len());
+    let mut next_data_end = files.data_end;
+    let mut stored_bytes = 0u64;
+
+    for entry in pending {
+        let bytes = &entry.bytes.0;
+        let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+            oversized += 1;
+            continue;
+        };
+        let head_len = RECORD_HEAD + entry.path.len();
+        // Reject before scanning the payload, but keep trying smaller records.
+        if next_data_end.saturating_add(head_len as u64 + u64::from(len)) > store.cap {
+            over_cap += 1;
+            continue;
+        }
+        let loc = Loc {
+            offset: next_data_end,
+            path_len,
+            len,
+            crc: zlib_rs::crc32::crc32(0, bytes),
+        };
+        let merge = bytes.len() <= WRITE_MERGE_MAX;
+        write_buf.clear();
+        write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+        write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+        write_buf.extend_from_slice(&entry.key.0);
+        write_buf.extend_from_slice(entry.path.as_bytes());
+        if merge {
+            write_buf.extend_from_slice(bytes);
+            write_all_at(&files.data, write_buf, loc.offset)?;
+        } else {
+            write_all_at(&files.data, write_buf, loc.offset)?;
+            write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+        }
+        let mut record = [0u8; INDEX_RECORD];
+        record[..KEY].copy_from_slice(&entry.key.0);
+        record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
+        record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
+        record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
+        record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
+        let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+        record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+        index_buf.extend_from_slice(&record);
+        next_data_end += loc.record_len();
+        stored_bytes += u64::from(loc.len);
+        committed.push((entry.key, loc));
+    }
+
     if write_buf.capacity() > SCRATCH_RETAIN_CAP {
         *write_buf = Vec::new();
     }
-    files.data_end += loc.record_len();
-    files.index_end += INDEX_RECORD as u64;
-    let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        index.insert(entry.key, loc);
-        index.len()
-    };
-    STORED.fetch_add(1, Relaxed);
-    STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
-    ENTRIES.store(entries as u64, Relaxed);
+    if over_cap > 0 {
+        if !FULL.swap(true, Relaxed) {
+            tracing::debug!(
+                cap_gb = store.cap >> 30,
+                "dstorage store: full (DARNER_DSTORAGE_CACHE_GB); nothing more is stored"
+            );
+        }
+        OVER_CAP.fetch_add(over_cap, Relaxed);
+    }
+    if oversized > 0 {
+        DROPPED.fetch_add(oversized, Relaxed);
+    }
+    if committed.is_empty() {
+        return Ok(());
+    }
+
+    write_all_at(&files.index, index_buf, files.index_end)?;
+    files.data_end = next_data_end;
+    files.index_end += index_buf.len() as u64;
+    let stored_count = committed.len() as u64;
+    // Publish only after both writes succeed. Never hold two shard locks,
+    // including while a shard map resizes.
+    committed.sort_unstable_by_key(|(key, _)| key.shard());
+    for group in committed.chunk_by(|a, b| a.0.shard() == b.0.shard()) {
+        let mut index = store
+            .shard(&group[0].0)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = index.len();
+        index.extend(group.iter().copied());
+        ENTRIES.fetch_add((index.len() - before) as u64, Relaxed);
+    }
+    STORED.fetch_add(stored_count, Relaxed);
+    STORED_BYTES.fetch_add(stored_bytes, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
-    Ok(WriteOutcome::Stored)
+    Ok(())
 }
 
-/// The writer: appends each queued entry not already stored, data record
-/// first, then its index record, then makes it visible. Stops cleanly after
-/// any write error so late-enqueued entries do not overwrite or spam logs.
+/// Drain a FIFO prefix. A single large decode must still make progress, but
+/// never take the following entry if it would put the batch over budget.
+fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
+    let mut bytes = 0;
+    let mut count = 0;
+    for entry in queue.iter().take(WRITE_BATCH_MAX) {
+        let next = bytes + entry.bytes.0.len();
+        if count != 0 && next > WRITE_BATCH_BYTES {
+            break;
+        }
+        bytes = next;
+        count += 1;
+    }
+    batch.extend(queue.drain(..count));
+}
+
+/// The writer: drains queued entries in batches, writes `data.bin` records
+/// first, flushes all `index.bin` records in one write, then publishes them
+/// one shard at a time. Stops cleanly after any write error so late-enqueued
+/// entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut index_buf = Vec::new();
+    let mut batch = Vec::with_capacity(WRITE_BATCH_MAX);
     loop {
-        let entry = {
+        batch.clear();
+        {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if !WRITING.load(Acquire) {
                     queue.clear();
                     return;
                 }
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                if !queue.is_empty() {
+                    take_batch(&mut queue, &mut batch);
+                    break;
                 }
+                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
-        };
-        match append_entry(store, &mut files, &entry, &mut write_buf) {
-            Ok(WriteOutcome::Stored) => {}
-            Ok(WriteOutcome::Duplicate) => {
-                DUPLICATES.fetch_add(1, Relaxed);
-            }
-            Ok(WriteOutcome::OverCap) => {
-                if !FULL.swap(true, Relaxed) {
-                    tracing::debug!(
-                        cap_gb = store.cap >> 30,
-                        "dstorage store: full (DARNER_DSTORAGE_CACHE_GB); nothing more is stored"
-                    );
-                }
-                OVER_CAP.fetch_add(1, Relaxed);
-            }
-            Ok(WriteOutcome::Oversized) => {
-                DROPPED.fetch_add(1, Relaxed);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                stop_writing_with(store, &WRITING);
-                return;
-            }
+        }
+        if let Err(error) = append_batch(store, &mut files, &batch, &mut write_buf, &mut index_buf) {
+            tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
+            stop_writing_with(store, &WRITING);
+            return;
         }
     }
 }
@@ -554,6 +662,13 @@ impl Hash for Key {
 }
 
 impl Key {
+    fn shard(&self) -> usize {
+        // Mix path and aligned offset; the full key still decides equality.
+        let path = u64::from_le_bytes(self.0[..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(self.0[24..32].try_into().unwrap());
+        ((path ^ offset).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARD_BITS)) as usize
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -738,7 +853,7 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+        let Some(loc) = store.lookup(&self.key) else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
@@ -754,10 +869,7 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-                if index.get(&self.key) == Some(&loc) {
-                    index.remove(&self.key);
-                }
+                store.evict(&self.key, loc);
                 None
             }
         }
@@ -1128,14 +1240,14 @@ mod tests {
         append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
 
         // Flip one byte inside `a`'s payload.
-        let loc_a = store.index.read().unwrap()[&e_a.key];
+        let loc_a = store.lookup(&e_a.key).unwrap();
         let payload_at = loc_a.offset + (RECORD_HEAD + loc_a.path_len as usize) as u64;
         write_all_at(&files.data, &[0xFF], payload_at).expect("corrupt a");
 
         let w_a = Wanted { key: e_a.key, file: &file };
         let w_b = Wanted { key: e_b.key, file: &file };
         assert!(w_a.get_from(&store).is_none());
-        assert!(!store.index.read().unwrap().contains_key(&e_a.key));
+        assert!(store.lookup(&e_a.key).is_none());
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
     }
 
@@ -1159,7 +1271,8 @@ mod tests {
 
         let reloaded = Store::new(&dir.0, 64 << 20);
         let _files = load(&reloaded, &dir.0).expect("reload store");
-        assert_eq!(reloaded.index.read().unwrap().len(), count);
+        let total: usize = reloaded.index.iter().map(|shard| shard.read().unwrap().len()).sum();
+        assert_eq!(total, count);
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
             let w = Wanted { key: keys[idx], file: &file };
             let got = w.get_from(&reloaded).expect("entry present");
@@ -1183,7 +1296,7 @@ mod tests {
         let entry = make_entry(&file, 0x1000, payload);
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
-        let loc = store.index.read().unwrap()[&entry.key];
+        let loc = store.lookup(&entry.key).unwrap();
         let wanted = Wanted { key: entry.key, file: &file };
         let iters = 1000usize;
 
@@ -1392,5 +1505,118 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn batches_stop_before_crossing_16_mib_and_drain_an_oversized_entry_alone() {
+        let file = fake_file("batch.rpf");
+        let mib = 1 << 20;
+        let payload = vec![0; 16 * mib + 1];
+        let mut queue: VecDeque<_> = [15 * mib, mib + 1, 15 * mib - 1, 16 * mib + 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| make_entry(&file, i as u64, payload[..len].to_vec()))
+            .collect();
+        let mut batch = Vec::new();
+        for expected in [&[15 * mib][..], &[mib + 1, 15 * mib - 1], &[16 * mib + 1], &[1]] {
+            batch.clear();
+            take_batch(&mut queue, &mut batch);
+            assert_eq!(
+                batch.iter().map(|entry| entry.bytes.0.len()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert!(queue.is_empty());
+
+        let mut many: VecDeque<_> =
+            (0..WRITE_BATCH_MAX + 8).map(|i| make_entry(&file, i as u64, vec![1])).collect();
+        let mut batch = Vec::new();
+        take_batch(&mut many, &mut batch);
+        assert_eq!(batch.len(), WRITE_BATCH_MAX);
+        batch.clear();
+        take_batch(&mut many, &mut batch);
+        assert_eq!(batch.len(), 8);
+        assert!(many.is_empty());
+    }
+
+    #[test]
+    fn batched_write_deduplicates_and_reloads_cleanly() {
+        let dir = TempDir::new("batch");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\batch.rpf");
+
+        let a: Vec<u8> = (0..8192u32).map(|i| (i * 13 & 0xff) as u8).collect();
+        let b: Vec<u8> = (0..(WRITE_MERGE_MAX + 4096)).map(|i| (i * 29 & 0xff) as u8).collect();
+        let batch = vec![
+            make_entry(&file, 0x100, a.clone()),
+            make_entry(&file, 0x100, a.clone()), // intra-batch duplicate
+            make_entry(&file, 0x200, b.clone()),
+        ];
+        let mut write_buf = Vec::new();
+        let mut index_buf = Vec::new();
+        append_batch(&store, &mut files, &batch, &mut write_buf, &mut index_buf).expect("append batch");
+        assert_eq!(files.index_end, HEADER + 2 * INDEX_RECORD as u64);
+
+        let w_a = Wanted { key: batch[0].key, file: &file };
+        let w_b = Wanted { key: batch[2].key, file: &file };
+        assert_eq!(w_a.get_from(&store).expect("hit a").bytes(), a.as_slice());
+        assert_eq!(w_b.get_from(&store).expect("hit b").bytes(), b.as_slice());
+
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let reloaded_files = load(&reloaded, &dir.0).expect("reload batched store");
+        assert_eq!(reloaded_files.index_end, HEADER + 2 * INDEX_RECORD as u64);
+        assert_eq!(w_a.get_from(&reloaded).expect("reloaded a").bytes(), a.as_slice());
+        assert_eq!(w_b.get_from(&reloaded).expect("reloaded b").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn shard_writes_allow_unrelated_hits_and_stale_evictions_cannot_remove_replacements() {
+        let dir = TempDir::new("shards");
+        let file = fake_file("aligned.rpf");
+        let store = Store::new(&dir.0, 1 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        assert_eq!(store.index.len(), INDEX_SHARDS);
+        let batch: Vec<_> = (0..INDEX_SHARDS)
+            .map(|shard| {
+                let offset = (0..1024)
+                    .map(|i| i * 65536)
+                    .find(|&off| fake_key(&file, off, 64).shard() == shard)
+                    .unwrap();
+                make_entry(&file, offset, vec![shard as u8; 64])
+            })
+            .collect();
+        let mut write = Vec::new();
+        let mut index = Vec::new();
+        append_batch(&store, &mut files, &batch, &mut write, &mut index).unwrap();
+        let key = batch[1].key;
+        assert_ne!(key.shard(), 0);
+        let offset = u64::from_le_bytes(key.0[24..32].try_into().unwrap());
+        let replacement = make_entry(&file, offset, vec![9; 64]);
+        let old = store.lookup(&key).unwrap();
+        std::thread::scope(|scope| {
+            let busy = store.index[0].write().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let store = &store;
+            let file = &file;
+            let files = &mut files;
+            scope.spawn(move || {
+                let wanted = Wanted { key, file };
+                assert_eq!(wanted.get_from(store).unwrap().bytes(), &[1; 64]);
+                store.evict(&key, old);
+                assert!(store.lookup(&key).is_none());
+                append_batch(store, files, &[replacement], &mut write, &mut index).unwrap();
+                tx.send(()).unwrap();
+            });
+            let progress = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(busy);
+            progress.expect("unrelated shard blocked");
+            store.evict(&key, old);
+        });
+        assert!(store.lookup(&key).is_some());
+        let wanted = Wanted { key, file: &file };
+        assert_eq!(wanted.get_from(&store).unwrap().bytes(), &[9; 64]);
     }
 }
