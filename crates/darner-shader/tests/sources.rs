@@ -185,6 +185,8 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        ("emit/bitcode.rs", "if let Some(code) = self.dx_code(id) {"),
+        ("emit/bitcode.rs", "|| self.dx_code(id).is_some_and(|code| {"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),

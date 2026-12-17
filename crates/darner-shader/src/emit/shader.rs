@@ -20,6 +20,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used by the
+/// optimizer's promoted root SRV accounting.
+pub const PROMOTED_SRV_BASE: u8 = 128;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -394,6 +398,9 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        if pixel {
+            m.set_pixel_stage();
+        }
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -831,28 +838,33 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // `DARNER_FAST_FP` (`super::fast_fp`): `fast` where the writer may, the
-        // position, depth, clip and cull outputs' cones kept strict (`bitcode::fastfp`).
-        if super::fast_fp() {
-            self.m.set_fast_fp(true);
-            let strict = self
-                .outputs
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| super::bitcode::strict_kind(u32::from(o.kind)))
-                .map(|(id, _)| id as u32);
-            self.m.set_strict_outputs(strict.collect());
-        }
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
+        // `DARNER_FAST_FP` (`super::fast_fp`) and the clean-up pass bit both gate
+        // fast-float flags. The clean-up runs before anything is declared about
+        // the code: a feature whose last use it removed must not be declared.
+        let fast_fp = super::fast_fp();
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| super::bitcode::strict_kind(u32::from(el.kind)))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            // (`SCAN` asks for a compute program that requires waves of 32.)
-            let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
-            self.m.optimise_in(passes, wave32);
+            self.m.optimise(passes);
+            if (self.threads.is_some() || self.pixel)
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && passes & super::bitcode::opt::GUARDS != 0
+            {
+                self.m.guard_material_work();
+            }
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -863,6 +875,12 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         let mut resources = None;
@@ -1257,6 +1275,16 @@ impl Shader {
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
+    /// A pixel shader that neither discards, writes through UAV/ROV, nor exports
+    /// depth/stencil/coverage can safely force early depth-stencil testing.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
@@ -1419,4 +1447,11 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+/// Whether pixel shaders without discard/UAV/ROV/depth exports recover
+/// `ForceEarlyDepthStencil` (`DARNER_EARLY_DEPTH_RECOVER`, on by default).
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::early_depth_on() && super::lower::env_switch_on("DARNER_EARLY_DEPTH_RECOVER"))
 }

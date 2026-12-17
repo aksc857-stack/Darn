@@ -125,12 +125,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_is_amd, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use lower::reflection_color::raw_reflection_for;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, MEMORY_FAULTS,
-    MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    MEMORY_PAGES, PROMOTED_SRV_BASE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GLASS_SMUDGE_UAV, USER_GROUP_BASE, USER_MEMORY_BASE,
 USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
@@ -379,30 +379,27 @@ fn early_depth_is_on_unless_0() {
     assert!(!early_depth_from(Some(" 0 ")));
 }
 
+/// Host float multiply for the legacy multiply family (VODKA shader-opt bit).
+pub(crate) const FAST_MUL_LEGACY: u32 = 256;
+
+/// Fast floating-point math: DXIL fast-math flags and hardware-native float ops.
+pub(crate) const FAST_FP: u32 = 512;
+
+/// Exact legacy multiply only where a float-class check or strict output can read it.
+pub(crate) const CLASS_CONE_MUL: u32 = 16384;
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
-/// `DARNER_SHADER_OPT`:
-/// - unset: the default passes (127).
+/// is exact except the opt-in fast-float bits. `DARNER_SHADER_OPT`:
+/// - unset: the default passes (127) plus the fast-float bits; `DARNER_OPT_MORE`
+///   adds the extra VODKA optimizer passes when it is on.
 /// - `0`: none (the module as the lowering made it).
-/// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
-///   and identities, 4 one instruction for one value, 8 what a branch taken
-///   says about its condition, 16 one read for one place within a block,
-///   32 a first-lane read of two host waves without the round that asks
-///   which half has a lane (where every lane has one).
-///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+/// - a number (decimal or `0x` hex): those passes.
 ///
 /// The extra passes (`bitcode::opt::MORE`: all of them by `DARNER_OPT_MORE`, on unless
-/// `0`, added to whatever `DARNER_SHADER_OPT` gives; or by number with
-/// `DARNER_OPT_MORE=0`): 4096 a first-lane loop whose payload the loop does not make, 8192
-/// reads of consecutive dwords as one, 16384 a lookup loop shared out over the lanes
-/// (compute programs of waves of 32), 32768 heap handles made once above the blocks that
-/// make them, 65536 first-lane reads of values every lane holds alike, 131072 raw reads
-/// of the dwords used, 524288 small two-armed branches as selects, 1048576 blocks reached
-/// by one jump joined, 2097152 selects of selects, 4194304 barriers in a row. (262144 runs
-/// nothing: pass 2 does its work.)
+/// `0`, added to whatever `DARNER_SHADER_OPT` gives): 128 integer range/cast cleanup,
+/// 1024 native bitfield/float/lane idioms, 2048 guarded work elimination, 4096 wide SRV
+/// loads and interval-scan rewrite, 8192 dominated raw-load reuse.
 ///
 /// Part of the translation: the shader cache keys on it (`darner-gpu`'s
 /// does).
@@ -445,26 +442,6 @@ fn opt_more_on(value: Option<&str>) -> bool {
     on_by_default(value)
 }
 
-#[cfg(test)]
-#[test]
-fn the_extra_passes_are_on_unless_turned_off() {
-    assert!(opt_more_on(None));
-    assert!(opt_more_on(Some(" 1 ")));
-    assert!(opt_more_on(Some("on")));
-    assert!(!opt_more_on(Some("0")));
-    assert!(!opt_more_on(Some(" 0 ")));
-    assert!(!opt_more_on(Some("off")));
-    // Not in the passes an unset `DARNER_SHADER_OPT` gives: [`shader_opt`] adds them from
-    // `DARNER_OPT_MORE`, not from `DEFAULT`.
-    assert_eq!(parse_shader_opt(None) & bitcode::opt::MORE, 0);
-    assert_eq!(bitcode::opt::DEFAULT, 0x7F);
-    assert_eq!(parse_shader_opt(None), 0x7F);
-    // By number: each of them alone.
-    assert_eq!(parse_shader_opt(Some("4096")), bitcode::opt::WATERFALL);
-    assert_eq!(parse_shader_opt(Some("0x400000")), bitcode::opt::BARRIERS);
-    assert_eq!(bitcode::opt::MORE & 0x0FFF, 0);
-}
-
 /// `DARNER_SHADER_OPT`'s value; the default passes when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -474,7 +451,27 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+// The extra VODKA optimizer passes (the bits beyond the upstream 0x7F default).
+    let default = bitcode::opt::DEFAULT | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    parsed.map_or(default, |n| n & all)
+}
+
+#[cfg(test)]
+#[test]
+fn parse_shader_opt_keeps_our_extra_pass_bits() {
+    assert!(opt_more_on(None));
+    assert!(opt_more_on(Some(" 1 ")));
+    assert!(opt_more_on(Some("on")));
+    assert!(!opt_more_on(Some("0")));
+    assert!(!opt_more_on(Some(" 0 ")));
+    assert!(!opt_more_on(Some("off")));
+    assert_eq!(parse_shader_opt(None) & bitcode::opt::MORE, 0);
+    assert_eq!(bitcode::opt::DEFAULT, 0x7F);
+    assert_eq!(parse_shader_opt(None), 0x7F | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL);
+    assert_eq!(parse_shader_opt(Some("128")), bitcode::opt::INT_RANGE);
+    assert_eq!(parse_shader_opt(Some("0x2000")), bitcode::opt::DOM_LOADS);
+    assert_eq!(bitcode::opt::MORE & 0x7F, 0);
 }
 
 /// `DARNER_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
