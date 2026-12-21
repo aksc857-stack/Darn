@@ -536,7 +536,7 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER && !crate::rt_mode::off())),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_at(f.budget, crate::rt_mode::off()))),
     })
 }
 
@@ -544,7 +544,29 @@ pub(crate) fn share_pool() -> bool {
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+///
+/// 12 GiB, so that a card of 12 GB shares too: an RTX 5070 reports 11,175 MB
+/// at the start. A card of 16 GB reports about 15 GB and keeps a copy each.
+const SHARE_UNDER: u64 = 12 << 30;
+
+/// Whether a card of `budget` bytes shares the pool ([`share_pool`]'s rule
+/// with no switch set); `rt_off`: ray tracing is off.
+fn shares_at(budget: u64, rt_off: bool) -> bool {
+    budget < SHARE_UNDER && !rt_off
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_near_eleven_gb_shares_and_a_large_one_does_not() {
+        assert!(shares_at(7 << 30, false), "a Series S sized card");
+        assert!(shares_at(11 << 30, false), "a 12 GB card reports about 11 GiB");
+        assert!(!shares_at(15 << 30, false), "a 16 GB card keeps a copy each");
+        assert!(!shares_at(11 << 30, true), "ray tracing off never shares");
+    }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
