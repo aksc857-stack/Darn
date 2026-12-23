@@ -152,8 +152,41 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The queue the recording threads take their tasks from, a ring of task
+/// addresses (0 ends a batch), and the long phases that are taken ahead of
+/// their place in it. The render thread submits by the list, not by the
+/// ring, so only the recording moves.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskQueue {
+    /// In `frame_subrender_worker_main`, under the queue's lock: `mov r14,
+    /// [rbp + rax*8]`, the task at the ring's read index (rax), the ring in
+    /// rbp and the lock in rcx, which stays; rdx and r8 to r11 are free.
+    pub take: Site,
+    /// The entries in the ring, and the count of those waiting (32 bits),
+    /// the one being taken among them.
+    pub len: usize,
+    pub waiting: usize,
+    /// The frame's tasks, in the order of the list, and a task's size.
+    pub tasks: usize,
+    pub stride: usize,
+    /// In a task, its phase's number (32 bits) and the byte set once it is
+    /// recorded.
+    pub phase_at: usize,
+    pub done_at: usize,
+    /// The phases taken ahead. Fewer than the build's recording threads: a
+    /// task may wait for the render thread to reach it, which takes a
+    /// thread left for the tasks before it.
+    pub ahead: &'static [u32],
+    /// The phases of the list before such a one that are recorded first:
+    /// those whose recording leaves the processor something the long ones
+    /// may read (36 counts the entries of a buffer the water scene draws),
+    /// or that share code with them that keeps state.
+    pub after: &'static [u32],
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
+    pub queue: TaskQueue,
     pub tables: &'static [Table],
     /// The table of wait semaphores among `tables`, and
     /// `frame_sema_create(initial) -> handle`.
@@ -230,6 +263,20 @@ use crate::mips::CallSite;
 include!("subrender_table.rs");
 
 pub(crate) const SUBRENDER: Subrender = Subrender {
+    queue: TaskQueue {
+        take: Site { rva: 0x43C_42D1, old: &[0x4C, 0x8B, 0x74, 0xC5, 0x00] },
+        len: 128,
+        waiting: 0x9C3_BE50,
+        tasks: 0x9C3_BE60,
+        stride: 0x30,
+        phase_at: 8,
+        done_at: 0x20,
+        // Lighting; scene, water: 16 and 13 ms on one thread, last in line.
+        ahead: &[1, 11],
+        // Water surface, reflection map, 36, trail map, meshlet flush, 58,
+        // and the g-buffer's first.
+        after: &[17, 18, 36, 44, 45, 58, 66],
+    },
     tables: TABLES,
     wait_semaphores: SEMAPHORE_TABLE,
     semaphore_create: 0x166_2430,

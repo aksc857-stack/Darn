@@ -42,6 +42,10 @@
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
 //!
+//! With more threads than the build has, two long phases near the end of
+//! the list are also taken ahead of their place in the threads' queue
+//! ([`take_task`]): the frame's recording ended with one thread on them.
+//!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
@@ -621,6 +625,141 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Which of the waiting tasks a recording thread takes: the first of a
+/// phase in `ahead` (the earlier in `ahead` first) once every task before
+/// it in the list whose phase is in `after` is recorded, else the one at
+/// the head. `waiting` is what the queue holds, in order, up to the end of
+/// the batch, each as its place in `list`: the frame's tasks as (phase,
+/// recorded).
+fn next_task(waiting: impl Iterator<Item = usize> + Clone, list: impl Fn(usize) -> (u32, bool), ahead: &[u32], after: &[u32]) -> usize {
+    let ready = |task: usize| (0..task).map(&list).all(|(phase, recorded)| recorded || !after.contains(&phase));
+    ahead.iter().find_map(|&phase| waiting.clone().position(|task| list(task).0 == phase && ready(task))).unwrap_or(0)
+}
+
+/// Takes entry `k` of the `ring` counted from `head` out, and moves those
+/// before it one up, so they keep their order and `head` is free.
+fn take_from(ring: &mut [usize], head: usize, k: usize) -> usize {
+    let len = ring.len();
+    let taken = ring[(head + k) % len];
+    for j in (0..k).rev() {
+        ring[(head + j + 1) % len] = ring[(head + j) % len];
+    }
+    taken
+}
+
+/// In place of a recording thread's load of its next task: `head` is the
+/// index it is about to read in the `ring`. The caller holds the queue's
+/// lock, which every writer of the ring takes. A batch's tasks are filled
+/// in before they are queued, and none is reused before all are recorded.
+extern "C" fn take_task(head: usize, ring: *mut usize) -> usize {
+    let Some(live) = LIVE.get() else {
+        // SAFETY: the title's own load.
+        return unsafe { *ring.add(head) };
+    };
+    let q = &live.table.queue;
+    let tasks = live.base + q.tasks;
+    // SAFETY: the title's ring, `len` long, and the count beside it, under
+    // the lock.
+    let (ring, waiting) = unsafe { (std::slice::from_raw_parts_mut(ring, q.len), ((live.base + q.waiting) as *const u32).read_volatile() as usize) };
+    let list = |i: usize| {
+        let task = tasks + i * q.stride;
+        // SAFETY: a task of this batch, filled in before it was queued;
+        // the byte is set by the thread that recorded it.
+        unsafe { (((task + q.phase_at) as *const u32).read_volatile(), (*((task + q.done_at) as *const std::sync::atomic::AtomicU8)).load(Ordering::Acquire) != 0) }
+    };
+    let queued = (0..waiting.min(q.len)).map(|j| ring[(head + j) % q.len]).take_while(|&task| task >= tasks).map(|task| (task - tasks) / q.stride);
+    let k = next_task(queued, list, q.ahead, q.after);
+    take_from(ring, head, k)
+}
+
+/// The load of the next task as a call of [`take_task`]: the lock's
+/// address in rcx is kept, and the stack is 16-aligned at the title's
+/// instruction, so with the return address and rcx on it again.
+fn take_stub() -> Vec<u8> {
+    let mut stub = vec![0x51]; // push rcx
+    stub.extend([0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+    stub.extend([0x48, 0x89, 0xC1]); // mov rcx, rax
+    stub.extend([0x48, 0x89, 0xEA]); // mov rdx, rbp
+    stub.extend([0x48, 0xB8]); // mov rax, take_task
+    stub.extend((take_task as *const () as usize as u64).to_le_bytes());
+    stub.extend([0xFF, 0xD0]); // call rax
+    stub.extend([0x49, 0x89, 0xC6]); // mov r14, rax
+    stub.extend([0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
+    stub.extend([0x59, 0xC3]); // pop rcx; ret
+    stub
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::{next_task, take_from};
+
+    /// Takes every task of `phases` (in the list's order, all queued),
+    /// each recorded `lag` takes after it was taken, and gives the order.
+    fn order(phases: &[u32], lag: usize) -> Vec<usize> {
+        const LEN: usize = 8;
+        let (mut ring, mut head) = ([usize::MAX; LEN], 5);
+        for i in 0..phases.len() {
+            ring[(head + i) % LEN] = i;
+        }
+        let mut taken: Vec<usize> = Vec::new();
+        for left in (1..=phases.len()).rev() {
+            let recorded = taken[..taken.len().saturating_sub(lag)].to_vec();
+            let queued: Vec<usize> = (0..left).map(|j| ring[(head + j) % LEN]).collect();
+            let k = next_task(queued.into_iter(), |i| (phases[i], recorded.contains(&i)), &[1, 11], &[36, 17]);
+            taken.push(take_from(&mut ring, head, k));
+            head = (head + 1) % LEN;
+        }
+        taken
+    }
+
+    /// The stub does what the title's load did where nothing is to be
+    /// taken ahead, and keeps rcx and the stack.
+    #[cfg(windows)]
+    #[test]
+    fn the_stub_loads_the_task_and_keeps_the_lock() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // f(head, ring, lock, &lock_after) -> task, with the registers as
+        // the title has them at the load.
+        let mut code = vec![0x55, 0x41, 0x56, 0x53]; // push rbp; push r14; push rbx
+        code.extend([0x4C, 0x89, 0xCB]); // mov rbx, r9
+        code.extend([0x48, 0x89, 0xC8]); // mov rax, rcx
+        code.extend([0x48, 0x89, 0xD5]); // mov rbp, rdx
+        code.extend([0x4C, 0x89, 0xC1]); // mov rcx, r8
+        code.extend([0xE8, 11, 0, 0, 0]); // call the stub
+        code.extend([0x48, 0x89, 0x0B]); // mov [rbx], rcx
+        code.extend([0x4C, 0x89, 0xF0]); // mov rax, r14
+        code.extend([0x5B, 0x41, 0x5E, 0x5D, 0xC3]); // pop rbx; pop r14; pop rbp; ret
+        code.extend(super::take_stub());
+        let ring: Vec<usize> = (100..228).collect();
+        let mut lock = 0usize;
+        // SAFETY: a page of our own, large enough, holding the code above.
+        let task = unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+            let f: extern "C" fn(usize, *const usize, usize, *mut usize) -> usize = std::mem::transmute(page);
+            f(7, ring.as_ptr(), 0x1234, &mut lock)
+        };
+        assert_eq!((task, lock), (107, 0x1234));
+    }
+
+    #[test]
+    fn long_phases_go_ahead_once_what_they_read_is_recorded() {
+        // 36 and 17 first, then lighting (1) and the water scene (11); the
+        // others keep their order, and each is taken once.
+        assert_eq!(order(&[65, 36, 17, 70, 71, 1, 11, 30], 0), [0, 1, 2, 5, 6, 3, 4, 7]);
+        // 17 still records for two more takes: the list's order till then.
+        assert_eq!(order(&[65, 36, 17, 70, 71, 72, 1, 11], 2), [0, 1, 2, 3, 4, 6, 7, 5]);
+        // One that is never recorded in time holds them back to the end.
+        assert_eq!(order(&[65, 36, 17, 70, 1, 11], 9), [0, 1, 2, 3, 4, 5]);
+        // One that comes after them in the list does not.
+        assert_eq!(order(&[65, 1, 36, 11], 0), [1, 0, 2, 3]);
+        assert_eq!(order(&[65, 66, 30], 0), [0, 1, 2]);
+        // Lighting before the water scene, wherever they are in the list.
+        assert_eq!(order(&[65, 11, 1], 0), [2, 1, 0]);
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
 /// `DARNER_RECORDING_THREADS` asks for (Darner's switch, F1 > Advanced >
 /// Recording threads: `title` or 5 the title's own, 6 to `most`), else what
@@ -839,6 +978,8 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    unsafe { darner_loader::call_stub(base + s.queue.take.rva, s.queue.take.old, &take_stub()) }
+        .map_err(|e| format!("the load of a task at title+{:#x} not patched: {e}", s.queue.take.rva))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
