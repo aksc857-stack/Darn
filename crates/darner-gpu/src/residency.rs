@@ -13,7 +13,8 @@
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
 //!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   generation and sharpening surfaces, card-local buffer heaps (`heaps::Kind::Card`),
+//!   and the copy of the title's graphics heap ([`TITLE_HEAP_COPY`]).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
@@ -55,6 +56,14 @@ pub(crate) enum Priority {
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
 }
+
+/// The tier of the copy of the title's graphics heap (174 MB that every frame's
+/// shaders read: `Host::uav_buffer_in_heap`, `Host::uav_buffer_in_mapped_heap`).
+///
+/// `VidMm` counts a value between two of the named classes as the lower one, so
+/// `Elevated` is `NORMAL` to it. There, a card near its budget moved this heap to
+/// the PC's memory for minutes to make room for a new 128 MB heap at `HIGH`.
+pub(crate) const TITLE_HEAP_COPY: Priority = Priority::Critical;
 
 impl Priority {
     #[inline]
@@ -206,7 +215,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, TITLE_HEAP_COPY, counts, flag_on, for_texture_flags, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -236,6 +245,12 @@ mod tests {
         assert!(normal < elevated);
         assert!(elevated < critical);
         assert!(critical < max);
+    }
+
+    #[test]
+    fn the_copy_of_the_titles_graphics_heap_is_not_below_high() {
+        // Anything under `HIGH` is `NORMAL` to VidMm, and gives way to every new heap at `HIGH`.
+        assert!(TITLE_HEAP_COPY.raw().0 as u32 >= D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
     }
 
     #[test]
