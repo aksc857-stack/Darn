@@ -27,6 +27,7 @@ struct Noted {
     target: usize,
     depth: usize,
     hit: usize,
+    radiance: usize,
     rough_bias: f32,
     frame_gpu: Option<super::BufferSlice>,
 }
@@ -35,14 +36,59 @@ static LATEST: Mutex<Option<Noted>> = Mutex::new(None);
 static LATEST_OWNER: Mutex<Option<(u64, usize)>> = Mutex::new(None);
 
 pub(crate) fn requested() -> bool {
-    super::asked()
+    super::asked() || crate::rtxpt_v2::is_armed()
 }
 
-/// At a water prepass dispatch: its water target, depth and ray distance, and the frame constant
-/// 0x264 it adds to the roughness.
-pub(crate) fn note(target: usize, depth: usize, hit: usize, rough_bias: f32, frame_gpu: Option<super::BufferSlice>) {
+/// Returns the latest live GTA VI water surface normal/roughness texture, water depth texture, and
+/// roughness bias if a water prepass ran within `fresh` frames (used by RTXPT v2 sky/water handoff).
+pub(crate) fn latest_surface(fresh: u64) -> Option<(ID3D12Resource, ID3D12Resource, f32)> {
+    let now = crate::queue::presented() + 1;
+    let noted = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if !(now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&noted.frame) {
+        return None;
+    }
+    let target = crate::resource::host_copy(noted.target as crate::object::This)?.texture.clone();
+    let depth = crate::resource::host_copy(noted.depth as crate::object::This)?.texture.clone();
+    // SAFETY: live textures.
+    let (of_target, of_depth) = unsafe { (target.GetDesc(), depth.GetDesc()) };
+    let ok_t = matches!(of_target.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS);
+    let ok_d = matches!(of_depth.Format, DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT);
+    if !ok_t || !ok_d {
+        return None;
+    }
+    Some((target, depth, noted.rough_bias))
+}
+
+/// Returns GTA VI's previous-frame lit HDR radiance (`ExSurfaceLight`, bound at `water + 16*4` on
+/// `11276d0c8bbe180a` / `049459e0c78e0d50`) for far-world (`> 256 m`) water reflection misses.
+pub(crate) fn latest_radiance(fresh: u64) -> Option<ID3D12Resource> {
+    let now = crate::queue::presented() + 1;
+    let noted = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if noted.radiance == 0 || !(now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&noted.frame) {
+        return None;
+    }
+    let rad = crate::resource::host_copy(noted.radiance as crate::object::This)?.texture.clone();
+    // SAFETY: live D3D12 texture.
+    let desc = unsafe { rad.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width < 64 || desc.Height < 64 {
+        return None;
+    }
+    Some(rad)
+}
+
+/// At a water prepass dispatch: its water target, depth, ray distance, previous-frame HDR radiance
+/// (`water + 16*4`), and the frame constant 0x264 it adds to the roughness.
+pub(crate) fn note(
+    target: usize,
+    depth: usize,
+    hit: usize,
+    radiance: usize,
+    rough_bias: f32,
+    frame_gpu: Option<super::BufferSlice>,
+) {
     let frame = crate::queue::presented() + 1;
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted { frame, target, depth, hit, rough_bias, frame_gpu });
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Noted { frame, target, depth, hit, radiance, rough_bias, frame_gpu });
 }
 
 /// At the water reflection resolve (`441c0b3940ddfa2d`): the ray word texture (`R32_UINT`).

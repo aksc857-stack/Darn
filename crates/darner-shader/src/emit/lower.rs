@@ -15874,6 +15874,14 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let is_dual_source_mrt1 = self.glass_smudge.is_some()
+            && !mesh
+            && !primitive
+            && matches!(e.target, Target::Color(1))
+            && self.s.outputs.iter().any(|o| o.kind == 16 && o.row == Some(0))
+            && self.s.outputs.iter().any(|o| o.kind == 16 && o.row == Some(1))
+            && !self.s.outputs.iter().any(|o| o.kind == 16 && o.row.is_some_and(|r| r >= 2));
+        let mut mrt1_rgb: [Option<V>; 3] = [None; 3];
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -15891,6 +15899,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let is_f32 = el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -15902,6 +15911,9 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            if is_dual_source_mrt1 && is_f32 && (col as usize) < 3 {
+                mrt1_rgb[col as usize] = Some(x);
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -15923,6 +15935,9 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(at, &[]);
         self.emit_glass_smudge_store(b, i, guard)?;
+        if let [Some(r), Some(g), Some(b_ch)] = mrt1_rgb {
+            self.emit_glass_trans_store([r, g, b_ch], guard)?;
+        }
         Ok(())
     }
 

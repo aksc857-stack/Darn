@@ -90,6 +90,10 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
+    /// The graphics queue's fence value signalled behind the last submission
+    /// that executed RTXPT v2 on `GRAPHICS`, so frame N+1 `COMPUTE` TLAS/routing
+    /// updates never race frame N RTXPT tracing.
+    rtxpt_graphics_fence: std::sync::atomic::AtomicU64,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -3399,6 +3403,7 @@ fn create() -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
+            rtxpt_graphics_fence: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -5168,6 +5173,12 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Per-list RTXPT v2 bindings published strictly in GPU submission order.
+    rtxpt_v2_bindings: Option<Box<crate::rtxpt_v2::frame_inputs::RtxptV2ListBindings>>,
+    /// Per-list RTXPT v2 submit-time descriptor patches applied right before `run_deferred`.
+    rtxpt_v2_submit_patches: Vec<crate::rtxpt_v2::frame_inputs::RtxptV2SubmitPatch>,
+    /// Whether this graphics list executed RTXPT v2 (true for both live and frozen frames).
+    rtxpt_v2_graphics_submit: bool,
 }
 
 impl Deferred {
@@ -5211,6 +5222,9 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            rtxpt_v2_bindings,
+            rtxpt_v2_submit_patches,
+            rtxpt_v2_graphics_submit,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -5238,6 +5252,9 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *rtxpt_v2_bindings = None;
+        rtxpt_v2_submit_patches.clear();
+        *rtxpt_v2_graphics_submit = false;
     }
 }
 
@@ -10922,6 +10939,8 @@ impl Host {
         };
         if setup {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+        } else if crate::rtxpt_v2::is_enabled() {
+            raise(self.rtxpt_graphics_fence.load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
@@ -10951,6 +10970,8 @@ impl Host {
         };
         if setup {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+        } else if crate::rtxpt_v2::is_enabled() {
+            raise(self.rtxpt_graphics_fence.load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         self.order(COMPUTE, need.0, need.1);
@@ -11377,14 +11398,21 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
+        // RTXPT v2 synchronizes specifically on `rtxpt_graphics_submit` (graphics waits for
+        // prior compute TLAS/routing work) and `rtxpt_graphics_fence` (compute waits for the
+        // previous RTXPT v2 graphics submission before overwriting TLAS/routing), rather than
+        // serializing every graphics and compute submission in lockstep.
         let setup = runs.iter().any(|r| r.repeat().syncs);
+        let rtxpt_graphics_submit = queue == crate::queues::GRAPHICS
+            && crate::rtxpt_v2::is_enabled()
+            && runs.iter().any(|r| r.has_rtxpt_v2_graphics_submit());
         for r in runs {
             let repeat = r.repeat();
             if repeat.again {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
         }
-        if setup && queue == crate::queues::GRAPHICS {
+        if (setup || rtxpt_graphics_submit) && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
         // Uploads into title texture objects at the title's events
@@ -11527,6 +11555,12 @@ impl Host {
                         settled += waited;
                     }
                 }
+            }
+            if let Some(bindings) = list.take_rtxpt_v2_bindings() {
+                crate::rtxpt_v2::frame_inputs::submitted_bindings(*bindings);
+            }
+            for patch in list.take_rtxpt_v2_submit_patches() {
+                crate::rtxpt_v2::frame_inputs::apply_submit_patch(list, patch);
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
@@ -11761,6 +11795,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if rtxpt_graphics_submit {
+                self.rtxpt_graphics_fence.store(fence, Ordering::Release);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -13081,6 +13118,43 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// Attaches per-list RTXPT v2 bindings to be published in GPU submission order.
+    pub(crate) fn note_rtxpt_v2_bindings(
+        &self,
+        f: impl FnOnce(&mut crate::rtxpt_v2::frame_inputs::RtxptV2ListBindings),
+    ) {
+        let mut deferred = self.deferred();
+        let b = deferred
+            .rtxpt_v2_bindings
+            .get_or_insert_with(|| Box::new(crate::rtxpt_v2::frame_inputs::RtxptV2ListBindings::default()));
+        f(b);
+    }
+
+    /// Attaches an RTXPT v2 submit-time descriptor patch for this list.
+    pub(crate) fn set_rtxpt_v2_submit_patch(&self, patch: crate::rtxpt_v2::frame_inputs::RtxptV2SubmitPatch) {
+        let mut d = self.deferred();
+        d.rtxpt_v2_submit_patches.push(patch);
+        d.rtxpt_v2_graphics_submit = true;
+    }
+
+    /// Marks this graphics list as executing RTXPT v2 (used on frozen frames where no submit patch is needed).
+    pub(crate) fn mark_rtxpt_v2_graphics_submit(&self) {
+        self.deferred().rtxpt_v2_graphics_submit = true;
+    }
+
+    fn take_rtxpt_v2_bindings(&self) -> Option<Box<crate::rtxpt_v2::frame_inputs::RtxptV2ListBindings>> {
+        self.deferred().rtxpt_v2_bindings.take()
+    }
+
+    fn has_rtxpt_v2_graphics_submit(&self) -> bool {
+        let d = self.deferred();
+        d.rtxpt_v2_graphics_submit || !d.rtxpt_v2_submit_patches.is_empty()
+    }
+
+    fn take_rtxpt_v2_submit_patches(&self) -> Vec<crate::rtxpt_v2::frame_inputs::RtxptV2SubmitPatch> {
+        std::mem::take(&mut self.deferred().rtxpt_v2_submit_patches)
     }
 
     /// Whether nothing recorded since the list was opened does any work:

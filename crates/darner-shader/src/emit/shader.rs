@@ -231,6 +231,10 @@ pub const USER_REFLECTION_RESOLVE: u32 = 0x10c;
 /// extracted HDR smudges (`0` disables the split); bit 31 (`GLASS_SMUDGE_FULL_BIT`) enables full
 /// opacity mode (moving `1 - smudge_alpha` transmittance darkening into UAV alpha as well).
 pub const USER_GLASS_SMUDGE_UAV: u32 = 0x10d;
+/// `RootType::Other` code of a user-data dword for dual-source forward RT glass pixel shaders:
+/// low 24 bits (`GLASS_SMUDGE_SLOT_MASK`) hold the bindless `RWTexture2D<float4>` UAV slot for
+/// exact Beer-Lambert spectral transmittance (`mrt1.rgb`) (`0` disables capture).
+pub const USER_GLASS_TRANS_UAV: u32 = 0x10e;
 /// `RootType::Other` code of a user-data dword the host sets for the
 /// hand-written final composite replacement (`7c649c422f6208e4`): the F1 >
 /// Screen effects it leaves out (`postfx_strip_flags`), bit 0 the screen

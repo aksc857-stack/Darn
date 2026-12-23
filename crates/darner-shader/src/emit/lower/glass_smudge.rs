@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::emit::{GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, USER_GLASS_SMUDGE_UAV};
+use crate::emit::{GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, USER_GLASS_SMUDGE_UAV, USER_GLASS_TRANS_UAV};
 use crate::gfx10::{Fields, Operand};
 use crate::io::Target;
 use crate::ir::{Exit, Inst, Program, Reg, Value};
@@ -910,6 +910,72 @@ impl Lower<'_> {
             void,
             67,
             &[h, coord[0], coord[1], iu, blended[0], blended[1], blended[2], blended[3], mask],
+        );
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Captures exact per-pixel dual-source `mrt1` RGB spectral transmittance into the host's
+    /// bindless `RWTexture2D<float4>` UAV (`USER_GLASS_TRANS_UAV`) right after `exp mrt1`,
+    /// compositing multi-layer glass multiplicatively (`base * saturate(mrt1.rgb)`) with zero
+    /// writes to the HDR colour target.
+    pub(super) fn emit_glass_trans_store(&mut self, mrt1_rgb: [V; 3], export_guard: Option<V>) -> Result<(), Why> {
+        let Some(pos_input) = self.s.inputs.iter().position(|e| e.kind == 3) else {
+            return Ok(());
+        };
+        let c = self.cur;
+        let word = self.host_word(RootType::Other(USER_GLASS_TRANS_UAV), 0, 0);
+        let mask_slot = self.s.m.i32(GLASS_SMUDGE_SLOT_MASK);
+        let slot = self.s.m.bin(c, Bin::And, word, mask_slot);
+        let zero_i = self.s.m.i32(0);
+        let mut guard = self.s.m.cmp(c, pred::NE, slot, zero_i);
+        if let Some(eg) = export_guard {
+            guard = self.s.m.bin(c, Bin::And, guard, eg);
+        }
+
+        let at = self.begin_guarded(Some(guard));
+        let cur = self.cur;
+        self.s.inputs[pos_input].usage |= 0b11;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let pos_id = self.s.m.i32(pos_input as u32);
+        let mut coord = [zero_i; 2];
+        for col in 0..2u8 {
+            let col_i8 = self.s.m.i8(col);
+            let f = self.s.op(cur, "loadInput.f32", Attr::ReadNone, self.s.t.f32, 4, &[pos_id, zero_i, col_i8, iu]);
+            coord[usize::from(col)] = self.s.m.cast(cur, Cast::FpToUi, f, self.s.t.i32);
+        }
+
+        let h = self.s.heap_handle(cur, slot, false, false, (2 | 0x1000, 0x409));
+        self.s.flags |= flags::TYPED_UAV_LOADS;
+        let prev = self.s.op(
+            cur,
+            "textureLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            66,
+            &[h, iu, coord[0], coord[1], iu, iu, iu, iu],
+        );
+        let zero_f = self.s.m.f32(0.0f32.to_bits());
+        let one_f = self.s.m.f32(1.0f32.to_bits());
+        let prev_a = self.s.m.extract(cur, prev, 3);
+        let inv_a = self.s.m.bin(cur, Bin::Sub, one_f, prev_a);
+        let mut out = [one_f; 4];
+        for ch in 0..3 {
+            let p_ch = self.s.m.extract(cur, prev, ch as u32);
+            let base = self.s.m.bin(cur, Bin::Add, p_ch, inv_a);
+            let t_lo = self.max_min(true, mrt1_rgb[ch], zero_f);
+            let t_clamped = self.max_min(false, t_lo, one_f);
+            out[ch] = self.s.m.bin(cur, Bin::Mul, base, t_clamped);
+        }
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(0xF);
+        self.s.op(
+            cur,
+            "textureStore.f32",
+            Attr::NoUnwind,
+            void,
+            67,
+            &[h, coord[0], coord[1], iu, out[0], out[1], out[2], out[3], mask],
         );
         self.end_guarded(at, &[]);
         Ok(())

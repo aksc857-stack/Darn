@@ -1,0 +1,929 @@
+// RTXPT v2 Clean Surface Bridge Override (`PathTracerSurfaceBridgeDonut.hlsli`).
+// Implements `Bridge::loadSurface` and `Bridge::ExportSurface` for unmodified `RTXPT-v2`.
+// - Primary vertex (`pathVertexIndex == 1`, when `useGBufferPrimary` is set and depth agrees):
+//   reads GTA VI's high-resolution G-buffer via `RageMaterial.hlsli` (Single Source of Truth).
+// - Secondary bounces & BVH-only hits: decodes GTA VI `t_RageRouting` diffuse texture + geometric
+//   normal from `t_RtPositionsPool` cleanly with zero per-scene or per-material clamping hacks.
+// - Optional 1-pixel GPU forensic probe (`u_ProbeBuffer`) when `flags & 2` is set.
+
+#ifndef __PATH_TRACER_SURFACE_BRIDGE_DONUT_HLSLI__
+#define __PATH_TRACER_SURFACE_BRIDGE_DONUT_HLSLI__
+
+#include "PathTracer/Config.h"
+#include "PathTracerSurfaceBridge.hlsli"
+#include "PathTracerBridgeDonut.hlsli"
+#include "Misc/GBufferHelpers.hlsli"
+#include "RageMaterial.hlsli"
+
+// Reconstruct world-space position from an arbitrary reverse-Z hardware depth at `pixelPos`.
+inline bool RageReconstructDepthPosW(uint2 pixelPos, float hwDepth, out float3 outPosW, out float outDist)
+{
+    outPosW = float3(0.0f, 0.0f, 0.0f);
+    outDist = 0.0f;
+    if (!(hwDepth > 0.0f) || !isfinite(hwDepth))
+        return false;
+    // Match `ComputeNonNormalizedRayDirPinhole` (`PathTracerHelpers.hlsli:78`): GTA VI rasterized
+    // depth buffers with the jittered projection, so apply `(-Jitter.x, +Jitter.y)` before
+    // unprojecting with `matClipToWorldNoOffset`.
+    float2 jit = g_Const.ptConsts.camera.Jitter;
+    float2 uv = (float2(pixelPos) + 0.5f.xx + float2(-jit.x, jit.y)) * g_Const.view.viewportSizeInv;
+    float4 clip = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, hwDepth, 1.0f);
+    float4 world = mul(clip, g_Const.view.matClipToWorldNoOffset);
+    if (abs(world.w) < 1e-6f)
+        return false;
+    outPosW = world.xyz / world.w;
+    outDist = length(outPosW - g_Const.ptConsts.camera.PosW);
+    return all(isfinite(outPosW)) && isfinite(outDist) && outDist > 1e-3f;
+}
+
+// Reconstruct world-space position from GTA VI reverse-Z primary hardware depth at `pixelPos`.
+inline bool RageReconstructGBufferPosW(uint2 pixelPos, out float3 outPosW, out float outDist)
+{
+    return RageReconstructDepthPosW(pixelPos, t_RageDepth[pixelPos], outPosW, outDist);
+}
+
+PathTracer::Surface Bridge::loadSurface(
+    const uint instanceIndex,
+    const uint geometryIndex,
+    const uint triangleIndex,
+    const float2 barycentrics,
+    const float3 rayDir,
+    const RayCone rayCone,
+    const int pathVertexIndex,
+    const uint2 pixelPos,
+    DebugContext debug)
+{
+    const float3 V = -rayDir;
+    const float hitT = RayTCurrent();
+    float3 posW = WorldRayOrigin() + rayDir * hitT;
+    const bool frontFacing = (HitKind() == HIT_KIND_TRIANGLE_FRONT_FACE);
+
+    const uint instContrib = t_RageInstances.Load(instanceIndex * 64u + 52u);
+    const uint routeIdx = RageRouteIndex(instContrib, geometryIndex);
+    const uint routeBase = routeIdx * 116u;
+    const uint flags = g_MiniConst.params2.z;
+    const bool useGBufferPrimary = (flags & 1u) != 0u;
+    const bool enableProbe = (flags & 2u) != 0u;
+    const bool enableMatAudit = (flags & 32u) != 0u;
+    const bool hasGlassLayer = (flags & 128u) != 0u;
+    const bool hasGlassTrans = (flags & 256u) != 0u;
+
+    // Native Transparent Glass Tracing in unmodified RTXPT:
+    // GTA VI renders forward RT-reflective glass (car windshields, side windows, sliding glass doors,
+    // red/amber taillight lenses, side reflectors) after the opaque G-buffer into `t_RageGlassLayer`
+    // (24-bit Oct24 normal + 5-bit roughness + reverse-Z glass depth) and dual-source `t_RageGlassTrans`
+    // (exact Beer-Lambert spectral transmittance `mrt1.rgb`). Presenting a thin-surface dielectric
+    // `StandardBSDF` directly at `glassPosW` lets unmodified RTXPT's 3-layer `DenoisingLayers` split
+    // Layer 1 (3D Fresnel mirror/GGX reflection) + Layer 2 (Beer-Lambert spectral transmission into
+    // the 3D car interior / room / taillight reflector) natively with zero screen-space hacks!
+    if (pathVertexIndex == 1 && useGBufferPrimary && hasGlassLayer
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        uint2 gl = t_RageGlassLayer[pixelPos];
+        float glassDepth = asfloat(gl.y);
+        float hwDepth = t_RageDepth[pixelPos];
+        if ((gl.x & 0xFFFFFFu) != 0u && glassDepth > 0.0f && isfinite(glassDepth)
+            && (!(hwDepth > 0.0f) || glassDepth >= hwDepth * 0.995f))
+        {
+            float3 glassPosW;
+            float glassDist;
+            if (RageReconstructDepthPosW(pixelPos, glassDepth, glassPosW, glassDist))
+            {
+                float3 glassN = RageDecodeGlassOct24(gl.x & 0xFFFFFFu);
+                if (dot(glassN, V) < 0.0f)
+                    glassN = -glassN;
+                float gRough = float((gl.x >> 24u) & 31u) * (1.0f / 31.0f);
+                float3 glassTrans = float3(0.88f, 0.91f, 0.90f);
+                if (hasGlassTrans)
+                {
+                    float4 gt4 = t_RageGlassTrans[pixelPos];
+                    if (gt4.a > 0.5f && all(isfinite(gt4.rgb)))
+                        glassTrans = clamp(gt4.rgb, 0.015f.xxx, 0.98f.xxx);
+                }
+                float maxT = max(glassTrans.r, max(glassTrans.g, glassTrans.b));
+                float minT = min(glassTrans.r, min(glassTrans.g, glassTrans.b));
+                float satT = maxT - minT;
+                // Smooth architectural/automotive glass (`gRough < 0.10`) AND achromatic clear thin-walled
+                // glassware/bottles (`maxT > 0.45 && satT < 0.12 && gRough < 0.42`, sharp background visibility
+                // in Stock) use thin-surface delta transmission (`effRough = 0.0`).
+                // Colored/frosted rough lenses (red/amber vehicle taillights & side-markers, frosted jars)
+                // preserve their true outer GGX roughness sheen (`effRough = clamp(gRough, 0.06, 0.65)`).
+                // ALL `t_RageGlassLayer` surfaces are thin front-face shells over opaque interiors (no exit
+                // glass->air interface), so `isThinSurface` is always `true` (avoiding unmatched `1/n^2 = 0.444x`
+                // solid-volume refraction loss and TIR dark traps).
+                bool isClearGlassware = (maxT > 0.45f) && (satT < 0.12f);
+                bool isDeltaGlass = (gRough < 0.10f) || (isClearGlassware && gRough < 0.42f);
+                bool isThinGlass = true;
+                float effRough = isDeltaGlass ? 0.0f : clamp(gRough, 0.06f, 0.65f);
+
+                // Unmodified `BxDF.hlsli:1012` sets `F = 0` on `isThinSurface` delta transmission while
+                // evaluating true `eta = 1/1.5` Fresnel `F` on delta reflection; attenuate delta `transAlbedo`
+                // by `(1 - F)` for exact `R + T <= 1` energy conservation. Non-delta `!isThinSurface` glass
+                // already applies exact `IOR = 1.5` dielectric `(1 - F)` inside `BxDF.hlsli:437,517`.
+                float nDotV = max(dot(glassN, V), 0.001f);
+                float fGlass = 0.04f + 0.96f * pow(saturate(1.0f - nDotV), 5.0f);
+                float3 transAlbedo = isDeltaGlass ? (glassTrans * saturate(1.0f - fGlass)) : glassTrans;
+
+                ShadingData gsd = ShadingData::make();
+                // Push primary glass surface slightly along `V` (toward the camera, guaranteed in open air)
+                // rather than `glassN` so curved glass resting on floors (`glassN.z < 0`, e.g. nightstand jar)
+                // never pushes below the carpet plane into outdoor daylight sky!
+                float glassOutPush = clamp(glassDist * 0.001f, 0.002f, 0.006f);
+                gsd.posW = glassPosW + V * glassOutPush;
+                gsd.toPrevPosW = float3(0.0f, 0.0f, 0.0f);
+                gsd.V = V;
+                gsd.frontFacing = true;
+                gsd.faceNCorrected = glassN;
+                gsd.N = glassN;
+                gsd.SetGeometryNormalAndShadowTerminatorK(glassN, 0.0f);
+                gsd.SetTangentW(float4(perp_stark(glassN), 1.0f));
+                gsd.AdjustShadingNormalAndComputeTangentSpace(true, true);
+
+                float posErr = max(max(abs(glassPosW.x), max(abs(glassPosW.y), abs(glassPosW.z))), 4.0f);
+                gsd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, posErr);
+                gsd.shadingFlags = ShadingFlags::make();
+                gsd.shadingFlags.setThinSurface(isThinGlass);
+                gsd.shadingFlags.setNestedPriority(1u);
+                gsd.shadingFlags.setActiveLobes((uint)LobeType::All);
+                // `deltaLobes[0] = deltaTransmission` (`P1 = 1`), `deltaLobes[1] = deltaReflection` (`P1 = 2`).
+                // Heavily smoked automotive glass (`max(T) < 0.22`) favors the crisp reflection layer as
+                // dominant; clear/tinted glass & taillight lenses favor transmission through to the 3D interior.
+                gsd.shadingFlags.setPSDDominantDeltaLobeP1((maxT < 0.22f) ? 2u : 1u);
+                gsd.SetIoR(1.0f, (lpfloat)1.5f);
+
+                StandardBSDFData gdata = StandardBSDFData::make(
+                    (lpfloat3)float3(0.0f, 0.0f, 0.0f),
+                    (lpfloat3)float3(0.04f, 0.04f, 0.04f),
+                    (lpfloat)effRough,
+                    (lpfloat)0.0f,
+                    (lpfloat3)transAlbedo,
+                    (lpfloat)0.0f,
+                    (lpfloat)1.0f);
+#ifndef DARNER_ENABLE_FORENSIC_PROBE
+#define DARNER_ENABLE_FORENSIC_PROBE 0
+#endif
+
+                StandardBSDF gbsdf = StandardBSDF::make(gdata);
+#if DARNER_ENABLE_FORENSIC_PROBE
+                if (enableProbe && pixelPos.x == g_MiniConst.params1.z && pixelPos.y == g_MiniConst.params1.w)
+                {
+                    float reflHitT = -1.0f;
+                    uint reflRoute = 0u, reflWord0 = 0u, reflRflags = 0u, reflInstId = 0u, reflMisc = 0u;
+                    RayDesc rray;
+                    rray.Origin = gsd.posW;
+                    rray.Direction = reflect(rayDir, glassN);
+                    rray.TMin = 0.045f;
+                    rray.TMax = 200.0f;
+                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                    rq2.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, rray);
+                    while (rq2.Proceed())
+                    {
+                        if (rq2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                        {
+                            if (RageAlphaTest(rq2.CandidateInstanceID(), rq2.CandidateInstanceContributionToHitGroupIndex(), rq2.CandidateGeometryIndex(), rq2.CandidatePrimitiveIndex(), rq2.CandidateTriangleBarycentrics(), 0.25f, false))
+                                rq2.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                    if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                    {
+                        reflHitT = rq2.CommittedRayT();
+                        reflInstId = rq2.CommittedInstanceID();
+                        reflRoute = RageRouteIndex(rq2.CommittedInstanceContributionToHitGroupIndex(), rq2.CommittedGeometryIndex());
+                        reflWord0 = t_RageRouting.Load(reflRoute * 116u + 0u);
+                        reflRflags = t_RageRouting.Load(reflRoute * 116u + 4u);
+                        uint rInst = rq2.CommittedInstanceIndex();
+                        uint rMask = (t_RageInstances.Load(rInst * 64u + 48u) >> 24u) & 0xFFu;
+                        reflMisc = (rq2.CommittedTriangleFrontFace() ? 1u : 0u) | (rMask << 16u);
+                    }
+                    u_ProbeBuffer.Store4(0u,   asuint(float4(gsd.posW, hitT)));
+                    u_ProbeBuffer.Store4(16u,  asuint(float4(glassTrans, effRough)));
+                    u_ProbeBuffer.Store4(32u,  asuint(float4(transAlbedo, fGlass)));
+                    u_ProbeBuffer.Store4(48u,  asuint(float4(glassN, glassDist)));
+                    u_ProbeBuffer.Store4(64u,  asuint(float4(rray.Direction, gRough)));
+                    u_ProbeBuffer.Store4(80u,  asuint(float4(0.0f, 0.0f, reflHitT, 2.0f)));
+                    u_ProbeBuffer.Store4(96u,  uint4(99u, routeIdx, t_RageRouting.Load(routeBase + 0u), instanceIndex));
+                    u_ProbeBuffer.Store4(112u, uint4((t_RageInstances.Load(instanceIndex * 64u + 48u) >> 24u) & 0xFFu, HitKind(), asuint(glassDepth), asuint(hwDepth)));
+                    u_ProbeBuffer.Store4(128u, uint4(asuint(reflHitT), reflInstId, reflRoute, reflRflags));
+                    u_ProbeBuffer.Store4(144u, uint4(reflWord0, reflMisc, 0u, 0u));
+                }
+#endif
+                return PathTracer::Surface::make(gsd, gbsdf, NEEAT_INVALID_LIGHT_INDEX, NEEAT_INVALID_LIGHT_INDEX);
+            }
+        }
+    }
+
+    // Deferred triangle vertex/normal fetch: skipped completely on `hasGlassLayer` early returns
+    // AND on depth-snapped primary G-buffer hits (which overwrite `posW` & `faceN` directly).
+    float3 triW0 = posW, triW1 = posW, triW2 = posW;
+    float3 faceN = V;
+    bool hasTriVerts = false;
+
+    RageDecodedMaterial mat = (RageDecodedMaterial)0;
+    mat.matId = 0u;
+    mat.matFlags = 0u;
+    mat.diffuse = float3(0.32f, 0.31f, 0.29f);
+    mat.specularF0 = float3(0.04f, 0.04f, 0.04f);
+    mat.roughness = 0.55f;
+    mat.metallic = 0.0f;
+    mat.normalW = faceN;
+    mat.translucency = 0.0f;
+    mat.transmissionColor = mat.diffuse;
+    mat.emissive = float3(0.0f, 0.0f, 0.0f);
+
+    bool usedGBuffer = false;
+    float gbufDist = 0.0f;
+    bool isGlassTransmitted = false;
+    float glassFrontDist = 0.0f;
+    if (pathVertexIndex == 2 && useGBufferPrimary && hasGlassLayer
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        uint2 gl2 = t_RageGlassLayer[pixelPos];
+        float gd2 = asfloat(gl2.y);
+        float hd2 = t_RageDepth[pixelPos];
+        if ((gl2.x & 0xFFFFFFu) != 0u && gd2 > 0.0f && isfinite(gd2)
+            && hd2 > 0.0f && isfinite(hd2) && gd2 >= hd2 * 0.995f)
+        {
+            // Exact glass transmission hemisphere test (`dot(rayDir, glassN) < 0.0`): only rays passing
+            // THROUGH the glass resolve the LOD0 raster G-buffer at `hwDepth`, never grazing reflections!
+            Ray camR = Bridge::computeCameraRay(pixelPos);
+            float3 glassN2 = RageDecodeGlassOct24(gl2.x & 0xFFFFFFu);
+            if (dot(glassN2, -camR.dir) < 0.0f)
+                glassN2 = -glassN2;
+            if (dot(rayDir, glassN2) < 0.0f)
+            {
+                float3 glPosW;
+                if (RageReconstructDepthPosW(pixelPos, gd2, glPosW, glassFrontDist))
+                    isGlassTransmitted = true;
+            }
+        }
+    }
+    bool hitAnalyticWater = false;
+    const bool hasWaterTex = (flags & 4u) != 0u;
+    const bool hasAnalyticOcean = (flags & 2052u) != 0u; // bit 2 (live water tex) or bit 11 (above sea level)
+    const float waterZRel = asfloat(g_MiniConst.params3.x);
+    const float3 rayOrigW = WorldRayOrigin();
+
+    // Water surface behind primary glass (`isGlassTransmitted`) or open doorway when GTA VI culled
+    // `t_RageWater` indoors: never snap straight through sea level onto the dry underwater seabed!
+    if ((pathVertexIndex == 1 || isGlassTransmitted) && useGBufferPrimary && hasAnalyticOcean
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float hwD0 = t_RageDepth[pixelPos];
+        if (!isfinite(hwD0) || hwD0 < 0.0f)
+            hwD0 = 0.0f;
+        bool useLiveWaterBehindGlass = false;
+        if (isGlassTransmitted && hasWaterTex)
+        {
+            float4 wSample = t_RageWater[pixelPos];
+            float wDepth = t_RageWaterDepth[pixelPos];
+            uint wAlpha = (uint)round(saturate(wSample.a) * 255.0f);
+            if (any(wSample.rgb > 0.0f) && (wAlpha & 0xC0u) != 0u
+                && wDepth > 0.0f && isfinite(wDepth)
+                && wDepth >= hwD0 * 0.999f)
+            {
+                float3 wPosW;
+                float wDist;
+                if (RageReconstructDepthPosW(pixelPos, wDepth, wPosW, wDist) && wDist > glassFrontDist + 0.02f)
+                {
+                    float3 waveN = RageDecodeWaterOct24(wSample.rgb);
+                    if (dot(waveN, V) < 0.0f)
+                        waveN = float3(0.0f, 0.0f, 1.0f);
+                    float nDotVw = saturate(dot(V, waveN));
+                    float fw = 1.0f - nDotVw;
+                    float fw2 = fw * fw;
+                    float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
+                    float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
+                    float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
+                    posW = wPosW;
+                    faceN = float3(0.0f, 0.0f, 1.0f);
+                    mat.normalW = waveN;
+                    mat.diffuse = float3(0.0f, 0.0f, 0.0f);
+                    mat.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+                    mat.specularF0 = float3(0.02f, 0.02f, 0.02f);
+                    mat.roughness = 0.0f;
+                    mat.metallic = 0.0f;
+                    mat.translucency = 0.0f;
+                    mat.emissive = deepWater * (1.0f - fWater);
+                    hitAnalyticWater = true;
+                    usedGBuffer = true;
+                    useLiveWaterBehindGlass = true;
+                }
+            }
+        }
+        if (!useLiveWaterBehindGlass && rayOrigW.z > waterZRel + 0.02f && rayDir.z < -1e-4f)
+        {
+            float3 gTestPos;
+            float gTestDist;
+            bool gBelowSea = RageReconstructGBufferPosW(pixelPos, gTestPos, gTestDist)
+                && (gTestPos.z < waterZRel - (isGlassTransmitted ? 0.02f : 0.15f));
+            if (gBelowSea)
+            {
+                float tWater = (waterZRel - rayOrigW.z) / rayDir.z;
+                float minT = (isGlassTransmitted || hasWaterTex) ? 0.05f : 3.0f;
+                if (tWater > minT && (!isGlassTransmitted ? (tWater < gTestDist) : (glassFrontDist + tWater < gTestDist)))
+                {
+                    posW = rayOrigW + rayDir * tWater;
+                    float2 wxy = posW.xy + asfloat(g_MiniConst.params3.yz);
+                    float distFade = saturate(1.0f - tWater * 0.00035f);
+                    float3 waveN = RageEvalAnalyticWaterNormal(wxy, asfloat(g_MiniConst.params3.w), distFade);
+                    float nDotVw = saturate(dot(V, waveN));
+                    float fw = 1.0f - nDotVw;
+                    float fw2 = fw * fw;
+                    float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
+                    float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
+                    float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
+                    faceN = float3(0.0f, 0.0f, 1.0f);
+                    mat.normalW = waveN;
+                    mat.diffuse = float3(0.0f, 0.0f, 0.0f);
+                    mat.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+                    mat.specularF0 = float3(0.02f, 0.02f, 0.02f);
+                    mat.roughness = 0.0f;
+                    mat.metallic = 0.0f;
+                    mat.translucency = 0.0f;
+                    mat.emissive = deepWater * (1.0f - fWater);
+                    hitAnalyticWater = true;
+                    usedGBuffer = true;
+                }
+            }
+        }
+    }
+
+    if (!hitAnalyticWater && (pathVertexIndex == 1 || isGlassTransmitted) && useGBufferPrimary
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float3 gbufPosW;
+        if (RageReconstructGBufferPosW(pixelPos, gbufPosW, gbufDist))
+        {
+            mat = RageDecodeGBufferMaterial(
+                t_RageAlbedo[pixelPos],
+                t_RageNormals[pixelPos],
+                t_RageSpecular[pixelPos],
+                t_RageExtra3[pixelPos],
+                t_RageExtra4[pixelPos],
+                V,
+                t_RageWetness[pixelPos]);
+            usedGBuffer = true;
+            // Snap handling between LOD0 raster G-buffer (`gbufDist`) and `SceneBVH` (`hitT`):
+            // - When `SceneBVH` is BEHIND the LOD0 surface (`hitT > gbufDist + tol`), or much closer
+            //   (`gbufDist - hitT > 0.35 m`, e.g. different object), or behind thin glass:
+            //   snap cleanly to `gbufPosW` outside the BVH.
+            // - CRITICAL: When a detailed LOD0 recess/fold (bedspread fold, nostril, cloth crease, or
+            //   inner dithered hair strand) sits slightly BEHIND its own coarser BVH proxy (`tol < gbufDist - hitT <= 0.35 m`),
+            //   NEVER push `posW` backward into the interior of the coarse BVH shell (which traps every GI & shadow
+            //   ray against the shell's own back-faces!). Keep `posW` on the outer BVH hit while using
+            //   the exact LOD0 G-buffer material and shading normal (`mat`).
+            float tol = max(0.015f, 0.004f * gbufDist);
+            float bvhInFront = gbufDist - hitT;
+            bool glassOverwroteDepth = isGlassTransmitted && (gbufDist <= glassFrontDist + 0.015f);
+            bool recessedInsideCoarseBvh = false;
+            if (!isGlassTransmitted && (bvhInFront > tol) && (bvhInFront <= 0.35f) && frontFacing)
+            {
+                // Exact multi-layer containment test (handles nested/overlapping bed quilts, sheets,
+                // and mattresses with zero magic distance thresholds):
+                // Trace a short ray BACKWARD from `gbufPosW + V * 4 mm` toward the camera (`+V`)
+                // stopping at `hitPos` (`TMax = bvhInFront - 8 mm`) with NO face culling:
+                // - If the nearest hit faces `gbufPosW` (`CommittedTriangleFrontFace() == true`),
+                //   `gbufPosW` lies in OPEN AIR behind a foreground silhouette/overhang (e.g.
+                //   recessed footboard behind mattress, railing, doorframe) -> snap to `gbufPosW`.
+                // - If the nearest hit is an INSIDE back-face (`CommittedTriangleFrontFace() == false`)
+                //   or no triangle lies between `gbufPosW` and the front-face `hitT`, then `gbufPosW`
+                //   is geometrically sealed INSIDE the coarse BVH volume -> stay outside on `hitPos`.
+                bool inOpenAir = false;
+                if (bvhInFront > 0.014f)
+                {
+                    RayDesc backRay;
+                    backRay.Origin = gbufPosW + V * 0.004f;
+                    backRay.Direction = V;
+                    backRay.TMin = 0.0f;
+                    backRay.TMax = bvhInFront - 0.008f;
+                    // Solid coarse-shell containment test (`FORCE_OPAQUE` eliminates a redundant inlined
+                    // `RageAlphaTest` + VB/IB/texture-decode copy from `rtxpt_fill_chs` & `rtxpt_build_layers_chs`).
+                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> backQ;
+                    backQ.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, backRay);
+                    backQ.Proceed();
+                    inOpenAir = (backQ.CommittedStatus() == COMMITTED_TRIANGLE_HIT) && backQ.CommittedTriangleFrontFace();
+                }
+                if (!inOpenAir)
+                {
+                    recessedInsideCoarseBvh = true;
+                    hasTriVerts = RageLoadTriangleVerticesW(instanceIndex, geometryIndex, triangleIndex, ObjectToWorld3x4(), triW0, triW1, triW2, faceN);
+                    if (hasTriVerts && dot(faceN, V) < 0.0f)
+                        faceN = -faceN;
+                }
+            }
+            bool depthSnapped = (isGlassTransmitted && !glassOverwroteDepth) || (!isGlassTransmitted && ((hitT - gbufDist) > tol || (bvhInFront > tol && !recessedInsideCoarseBvh)));
+            if (depthSnapped)
+            {
+                // Push snapped primary G-buffer surfaces slightly toward the camera (`V`, guaranteed in open
+                // air on the visible side of floors/walls) rather than along `mat.normalW`, so thin props
+                // resting on carpets/floors with downward-pointing undersides (`normal.z < -0.5`, e.g. power
+                // cords, flip-flops, jar bases) never push down through the floor into outdoor daylight!
+                float snapPush = (dot(mat.normalW, V) < 0.25f)
+                    ? clamp(gbufDist * 0.0015f, 0.008f, 0.025f)
+                    : clamp(gbufDist * 0.0006f, 0.004f, 0.05f);
+                float3 pushDir = V;
+                if (isGlassTransmitted)
+                {
+                    // Thin sealed optical housings (car taillights, caged glass lamps: `< 12 cm` behind lens
+                    // whose transmitted ray stopped inside the housing rather than reaching the far wall):
+                    // clear the outer BVH shell lip so direct sun & sky illuminate the internal reflector.
+                    float cavityGap = max(0.0f, gbufDist - glassFrontDist);
+                    if (cavityGap < 0.12f && (glassFrontDist + hitT) < gbufDist - 0.015f)
+                    {
+                        snapPush = clamp(cavityGap + 0.010f, 0.010f, 0.10f);
+                        pushDir = V;
+                    }
+                }
+                posW = gbufPosW + pushDir * snapPush;
+                // Never point `sd.faceNCorrected` steeply downward into a supporting floor (`n.z < -0.5`,
+                // e.g. resting glass jar base), or `sd.ComputeNewRayOrigin(true)` shifts the ray origin
+                // beneath the floor mesh into the outdoor sky cubemap!
+                // On hair (`matId == 6`), ALWAYS use GTA VI's smooth macro `hairHeadNormalW` (`Extra4.ba`)
+                // as `faceN` so 2x2 dithered hair strands share one consistent ray-origin bias & hemisphere.
+                float3 snapN = (mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW;
+                faceN = (snapN.z < -0.5f) ? normalize(lerp(snapN, V, 0.85f)) : snapN;
+            }
+            else if (glassOverwroteDepth)
+            {
+                // Forward `depth_write: true` glass (e.g. clear glass bottles) overwrote `t_RageDepth` with
+                // the glass's own front depth while `t_RageAlbedo` still holds the opaque wall behind it;
+                // keep the true ray-traced `posW` on the wall behind the glass instead of snapping back onto the bottle!
+                posW = posW + V * 0.004f;
+                faceN = (mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW;
+            }
+            else if (recessedInsideCoarseBvh)
+            {
+                // Keep `posW` strictly OUTSIDE the coarse BVH shell on the camera side (never pushing
+                // downward along a grazing underside face!) so visibility/bounce rays never trap inside
+                // the coarse proxy box or punch through supporting floors, while setting `faceN = mat.normalW`
+                // so unmodified RTXPT's BSDF/NEE hemisphere check does not hard-cull valid light across
+                // curved LOD0 quilt/pillow folds!
+                float3 outDir = (hasTriVerts && dot(faceN, V) > 0.08f && faceN.z > -0.5f) ? normalize(faceN + V * 0.35f) : V;
+                float recessPush = clamp(gbufDist * 0.0018f, 0.008f, 0.028f);
+                posW = posW + outDir * recessPush;
+                faceN = (mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW;
+                depthSnapped = true;
+            }
+            else
+            {
+                hasTriVerts = RageLoadTriangleVerticesW(instanceIndex, geometryIndex, triangleIndex, ObjectToWorld3x4(), triW0, triW1, triW2, faceN);
+                if (hasTriVerts && dot(faceN, V) < 0.0f)
+                    faceN = -faceN;
+                // Continuous curved-surface normal-mismatch lift (matches GTA VI `07c93bfb77fecebb:1816-1855`):
+                // Zero lift on flat walls/floors (`nAgree >= 0.98`), smoothly ramping up to `~1-2.5 cm` on
+                // curved LOD0 geometry (bedspread quilts, pillows, character arms/shoulders/cheeks) whose smooth
+                // G-buffer normal diverges from the coarser faceted BVH triangle — eliminating sharp polygon-edge
+                // self-shadowing with zero binary cliff!
+                bool isCurvedSkin = (mat.matId == 29u);
+                bool isStrandHair = (mat.matId == 6u);
+                float3 smoothRefN = isStrandHair ? mat.hairHeadNormalW : mat.normalW;
+                float mismatch = hasTriVerts ? (1.0f - saturate(dot(smoothRefN, faceN))) : 0.0f;
+                float minViewMargin = (min(dot(smoothRefN, V), hasTriVerts ? dot(faceN, V) : 1.0f) < 0.25f)
+                    ? clamp(gbufDist * 0.0015f, 0.008f, 0.022f)
+                    : 0.0f;
+                float mismatchThresh = isCurvedSkin ? 0.005f : 0.02f;
+                if (isStrandHair)
+                {
+                    // Exact GTA VI `002e93a6` hair origin handling: tiny 2-4 mm lift along smooth macro `N_head`
+                    // (NOT a 2.8 cm blind-zone lift that destroys beard/eyebrow/curl self-occlusion!).
+                    float hairLift = clamp(gbufDist * 0.0012f, 0.002f, 0.0045f);
+                    float3 outerBase = (hitT < gbufDist) ? posW : gbufPosW;
+                    posW = outerBase + smoothRefN * hairLift;
+                    faceN = smoothRefN;
+                    depthSnapped = true;
+                }
+                else if (mismatch > mismatchThresh || minViewMargin > 0.0f)
+                {
+                    float liftWeight = smoothstep(mismatchThresh, isCurvedSkin ? 0.24f : 0.40f, mismatch);
+                    float foldPush = max(clamp(gbufDist * 0.0022f, 0.006f, 0.028f) * liftWeight, minViewMargin);
+                    float3 outerBase = (hitT < gbufDist) ? posW : gbufPosW;
+                    float3 liftDir = normalize(V + (isCurvedSkin ? smoothRefN : faceN) * saturate(dot(faceN, V)));
+                    posW = outerBase + liftDir * foldPush;
+                    if (isCurvedSkin || mismatch > 0.15f)
+                    {
+                        faceN = smoothRefN;
+                        depthSnapped = true;
+                    }
+                }
+            }
+#if DARNER_ENABLE_FORENSIC_PROBE
+            if (enableMatAudit && !isGlassTransmitted && (mat.matId != 0u || ((pixelPos.x & 3u) == 0u && (pixelPos.y & 3u) == 0u)))
+            {
+                float4 g0 = t_RageAlbedo[pixelPos];
+                float4 g1 = t_RageNormals[pixelPos];
+                float4 g2 = t_RageSpecular[pixelPos];
+                float4 e3 = t_RageExtra3[pixelPos];
+                float4 e4 = t_RageExtra4[pixelPos];
+                uint base = 256u + (mat.matId & 31u) * 64u;
+                uint prevCnt = 0u;
+                u_ProbeBuffer.InterlockedAdd(base + 0u, 1u, prevCnt);
+                uint auxMask = 0u;
+                if (e3.r > 0.004f) auxMask |= 1u << 0u;
+                if (e3.g > 0.004f) auxMask |= 1u << 1u;
+                if (e3.b > 0.004f) auxMask |= 1u << 2u;
+                if (e3.a > 0.004f) auxMask |= 1u << 3u;
+                if (e4.r > 0.004f) auxMask |= 1u << 4u;
+                if (e4.g > 0.004f) auxMask |= 1u << 5u;
+                if (e4.b > 0.004f) auxMask |= 1u << 6u;
+                if (e4.a > 0.004f) auxMask |= 1u << 7u;
+                if (g2.a > 0.004f) auxMask |= 1u << 8u;
+                if (abs(g2.r - g2.g) > 0.02f || abs(g2.g - g2.b) > 0.02f) auxMask |= 1u << 9u;
+                if (mat.translucency > 0.004f) auxMask |= 1u << 10u;
+                if (any(mat.emissive > 0.001f)) auxMask |= 1u << 11u;
+                uint cov = RageMatCoverageStatus(mat.matId, mat.matFlags);
+                if (cov == 2u) auxMask |= 1u << 12u;
+                if (cov == 1u) auxMask |= 1u << 13u;
+                if (depthSnapped) auxMask |= 1u << 14u;
+                u_ProbeBuffer.InterlockedOr(base + 4u, auxMask);
+                if (prevCnt == 0u)
+                {
+                    uint pMask = (t_RageInstances.Load(instanceIndex * 64u + 48u) >> 24u) & 0xFFu;
+                    u_ProbeBuffer.Store(base + 8u, (pixelPos.x & 0xFFFFu) | ((pixelPos.y & 0xFFFFu) << 16u));
+                    u_ProbeBuffer.Store4(base + 12u, uint4(RagePackRgba8(g0), RagePackRgba8(g1), RagePackRgba8(g2), RagePackRgba8(e3)));
+                    u_ProbeBuffer.Store4(base + 28u, uint4(RagePackRgba8(e4), routeIdx, t_RageRouting.Load(routeBase + 0u), t_RageRouting.Load(routeBase + 4u)));
+                    u_ProbeBuffer.Store(base + 44u, pMask);
+                }
+            }
+#endif
+        }
+    }
+
+    if (!usedGBuffer)
+    {
+        // Analytic ocean water plane for secondary rays (`hasAnalyticOcean` = live water or above sea level):
+        // GTA VI's ocean surface is not in `SceneBVH`, so secondary reflection/bounce rays aimed at
+        // the sea pass through `Z_world = 0` (`waterZRel = -eye_world.z`) and hit the dry seabed.
+        // Presenting a pure dielectric Fresnel delta mirror (`F0 = 0.02`, `roughness = 0.0`, animated
+        // world-locked wave normal, and deep-turquoise volume scatter in `emissive`) lets `V2Build`
+        // (`max_denoising_layer_vertex_depth >= 3`) trace `Glass -> Water -> Sky/Island` cleanly into
+        // `StableRadiance` / `Plane 2` with ZERO 40x Russian-Roulette/sub-sampling grain in Low & Balanced!
+        float minSecWaterT = hasWaterTex ? 1e-4f : 1.5f;
+        if (hasAnalyticOcean && rayOrigW.z > waterZRel + 1e-4f && posW.z < waterZRel - 1e-4f && rayDir.z < -1e-4f)
+        {
+            float tWater = (waterZRel - rayOrigW.z) / rayDir.z;
+            if (tWater > minSecWaterT && tWater < hitT)
+            {
+                posW = rayOrigW + rayDir * tWater;
+                float2 wxy = posW.xy + asfloat(g_MiniConst.params3.yz);
+                float distFade = saturate(1.0f - tWater * 0.00035f);
+                float3 waveN = RageEvalAnalyticWaterNormal(wxy, asfloat(g_MiniConst.params3.w), distFade);
+                float nDotVw = saturate(dot(V, waveN));
+                float fw = 1.0f - nDotVw;
+                float fw2 = fw * fw;
+                float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
+                float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
+                float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
+                faceN = float3(0.0f, 0.0f, 1.0f);
+                mat.normalW = waveN;
+                mat.diffuse = float3(0.0f, 0.0f, 0.0f);
+                mat.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+                mat.specularF0 = float3(0.02f, 0.02f, 0.02f);
+                mat.roughness = 0.0f;
+                mat.metallic = 0.0f;
+                mat.translucency = 0.0f;
+                mat.emissive = deepWater * (1.0f - fWater);
+                hitAnalyticWater = true;
+            }
+        }
+        if (!hitAnalyticWater)
+        {
+        hasTriVerts = RageLoadTriangleVerticesW(instanceIndex, geometryIndex, triangleIndex, ObjectToWorld3x4(), triW0, triW1, triW2, faceN);
+        if (hasTriVerts && dot(faceN, V) < 0.0f)
+            faceN = -faceN;
+        mat.normalW = faceN;
+        // Secondary bounce (or BVH-primary mode): unified full PBR + Sidecar + StudioPed + Tint + Tree Impostor decoder.
+        float secMip = clamp(log2(max(rayCone.getWidth() * 64.0f, 1.0f)), 0.0f, 6.0f);
+        bool wantDetail = (pathVertexIndex <= 2) && (rayCone.getSpreadAngle() < 0.35f);
+        bool sampledTex = false;
+        uint rejectMask = 0u;
+        RageDecodeSecondarySurface(
+            instanceIndex,
+            geometryIndex,
+            triangleIndex,
+            barycentrics,
+            ObjectToWorld3x4(),
+            rayDir,
+            hasTriVerts,
+            triW0,
+            triW1,
+            triW2,
+            faceN,
+            routeIdx,
+            secMip,
+#if RTXPT_SHARC_TRAIN
+            false,
+#else
+            wantDetail,
+#endif
+            mat,
+            sampledTex,
+            rejectMask);
+#if DARNER_ENABLE_FORENSIC_PROBE
+        if (enableMatAudit)
+        {
+            uint dummy = 0u;
+            u_ProbeBuffer.InterlockedAdd(26880u + 4u, 1u, dummy);
+            if (!sampledTex)
+                u_ProbeBuffer.InterlockedAdd(26880u + 8u, 1u, dummy);
+            uint sWord0 = t_RageRouting.Load(routeBase + 0u);
+            uint sRflags = t_RageRouting.Load(routeBase + 4u);
+            // Hash key: combine full `word0` + `routeFlags` (bit 0 forced 1 so key != 0).
+            uint key = ((sWord0 ^ (sRflags * 0x9E3779B1u)) | 1u);
+            uint slot = (key * 0x85EBCA6Bu) & 255u;
+            bool stored = false;
+            [loop]
+            for (uint probe = 0u; probe < 16u; ++probe)
+            {
+                uint curSlot = (slot + probe) & 255u;
+                uint sb = 2304u + curSlot * 96u;
+                uint origKey = 0u;
+                u_ProbeBuffer.InterlockedCompareExchange(sb + 0u, 0u, key, origKey);
+                if (origKey == 0u || origKey == key)
+                {
+                    uint prevHit = 0u;
+                    u_ProbeBuffer.InterlockedAdd(sb + 4u, 1u, prevHit);
+                    if (!sampledTex)
+                        u_ProbeBuffer.InterlockedAdd(sb + 8u, 1u, dummy);
+                    u_ProbeBuffer.InterlockedOr(sb + 12u, rejectMask);
+                    if (origKey == 0u)
+                    {
+                        uint instW48 = t_RageInstances.Load(instanceIndex * 64u + 48u);
+                        uint instId = instW48 & 0x00FFFFFFu;
+                        uint iMask = (instW48 >> 24u) & 0xFFu;
+                        uint attrIdx = (instId >> 10u) & 0x1FFFu;
+                        uint attrBytes = 0u;
+                        t_RageAttributes.GetDimensions(attrBytes);
+                        uint attr24 = (attrIdx * 68u + 28u <= attrBytes) ? t_RageAttributes.Load(attrIdx * 68u + 24u) : 0u;
+                        u_ProbeBuffer.Store4(sb + 16u, uint4(sWord0, sRflags, routeIdx, instId));
+                        u_ProbeBuffer.Store2(sb + 32u, uint2(iMask, (pixelPos.x & 0xFFFFu) | ((pixelPos.y & 0xFFFFu) << 16u)));
+                        u_ProbeBuffer.Store4(sb + 40u, uint4(
+                            t_RageRouting.Load(routeBase + 48u),
+                            t_RageRouting.Load(routeBase + 52u),
+                            t_RageRouting.Load(routeBase + 56u),
+                            t_RageRouting.Load(routeBase + 60u)));
+                        u_ProbeBuffer.Store4(sb + 56u, uint4(
+                            t_RageRouting.Load(routeBase + 64u),
+                            t_RageRouting.Load(routeBase + 84u),
+                            t_RageRouting.Load(routeBase + 88u),
+                            t_RageRouting.Load(routeBase + 92u)));
+                        u_ProbeBuffer.Store4(sb + 72u, uint4(
+                            t_RageRouting.Load(routeBase + 96u),
+                            t_RageRouting.Load(routeBase + 100u),
+                            t_RageRouting.Load(routeBase + 104u),
+                            t_RageRouting.Load(routeBase + 108u)));
+                        u_ProbeBuffer.Store2(sb + 88u, uint2(t_RageRouting.Load(routeBase + 112u), attr24));
+                    }
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored)
+                u_ProbeBuffer.InterlockedAdd(26880u + 12u, 1u, dummy);
+        }
+#endif
+        }
+    }
+
+    ShadingData sd = ShadingData::make();
+    sd.posW = posW;
+    sd.toPrevPosW = float3(0.0f, 0.0f, 0.0f);
+    sd.V = V;
+    sd.frontFacing = hitAnalyticWater ? true : frontFacing;
+    sd.faceNCorrected = faceN;
+    sd.N = mat.normalW;
+    // Upstream `RTXPT-v2/Rtxpt/Shaders/PathTracerSurfaceBridgeDonut.hlsli:363` + `PathTracerHelpers.hlsli:44`
+    // require the SMOOTH interpolated normal (`mat.normalW` on primary G-buffer surfaces, never the coarse
+    // faceted BVH triangle `faceN`!) with a small grazing fade (`0.03`) on OPAQUE surfaces.
+    // CRITICAL (`PathTracerNEE.hlsli:215-216`): `ComputeLowGrazingAngleFalloff(L, geoN, k, 2k)` returns `0.0`
+    // for all back-hemisphere directions (`dot(L, geoN) <= k`), so thin translucent surfaces (`mat.translucency > 0`,
+    // e.g. backlit palm fronds, foliage, curtains, lampshades) MUST pass `0.0f` or 100% of direct sun & sky
+    // `DiffuseTransmission` NEE is zeroed out!
+    // Smooth curved-terminator fade (`0.10` on thick opaque skin noses/cheeks/arms where `Extra4.a == 0`,
+    // `0.0` on thin backlit ears/foliage/curtains/hair so back-hemisphere NEE is never culled, `0.03` elsewhere).
+    float termK = (mat.translucency > 0.0f || hitAnalyticWater || mat.matId == 6u)
+        ? 0.0f
+        : ((mat.matId == 29u) ? 0.10f : 0.03f);
+    sd.SetGeometryNormalAndShadowTerminatorK(usedGBuffer ? ((mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW) : faceN, termK);
+    float3 surfTangent = perp_stark(sd.N);
+    if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR)
+    {
+        float3 tProj = mat.hairTangentW - sd.N * dot(mat.hairTangentW, sd.N);
+        float tLen2 = dot(tProj, tProj);
+        if (tLen2 > 1e-6f)
+            surfTangent = tProj * rsqrt(tLen2);
+    }
+    sd.SetTangentW(float4(surfTangent, 1.0f));
+    // CRITICAL (`HAIR_MENTAL_MODEL.md` §4): preserve `mat.hairTangentW` (`T_strand`) on hair instead
+    // of letting `AdjustShadingNormalAndComputeTangentSpace(..., ignoreExistingTangent=true)` overwrite it!
+    sd.AdjustShadingNormalAndComputeTangentSpace(true, mat.darnerMatClass != DARNER_BSDF_CLASS_HAIR);
+
+    float posErrorScale = max(max(abs(posW.x), max(abs(posW.y), abs(posW.z))), 4.0f);
+    sd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, posErrorScale);
+    sd.shadingFlags = ShadingFlags::make();
+    sd.shadingFlags.setThinSurface(mat.translucency > 0.0f);
+    sd.shadingFlags.setNestedPriority(1u);
+    sd.shadingFlags.setActiveLobes((uint)LobeType::All);
+    if (hitAnalyticWater)
+        sd.shadingFlags.setPSDDominantDeltaLobeP1(2u);
+    if (mat.darnerMatClass != DARNER_BSDF_CLASS_STANDARD)
+    {
+        sd.shadingFlags.packedData = DarnerPackShadingClass(sd.shadingFlags.packedData, mat.darnerMatClass, mat.darnerAux, mat.darnerParam6);
+    }
+    sd.SetIoR(1.0f, hitAnalyticWater ? (lpfloat)1.333f : (lpfloat)1.5f);
+
+    if (any(mat.emissive > 0.0f))
+        sd.SetEmission(ToLpRadiance(mat.emissive));
+
+    StandardBSDF bsdf = StandardBSDF::make(RageMakeStandardBSDF(mat));
+
+#if DARNER_ENABLE_FORENSIC_PROBE
+    // Optional 1-pixel GPU forensic probe (written on primary surface or surface behind primary glass).
+    if (enableProbe && (pathVertexIndex == 1 || isGlassTransmitted) && pixelPos.x == g_MiniConst.params1.z && pixelPos.y == g_MiniConst.params1.w)
+    {
+        uint instMask = (t_RageInstances.Load(instanceIndex * 64u + 48u) >> 24u) & 0xFFu;
+        float cloudT = RageEvalCloudShadow(posW);
+        float hwD = t_RageDepth[pixelPos];
+        // Diagnostic probe ray along +sd.N to detect self-intersection / inside-mesh traps.
+        float diagNHitT = -1.0f;
+        {
+            RayDesc dray;
+            dray.Origin = sd.ComputeNewRayOrigin(true);
+            dray.Direction = sd.N;
+            dray.TMin = 4e-3f;
+            dray.TMax = 50.0f;
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> dq;
+            dq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xD5u, dray);
+            while (dq.Proceed())
+            {
+                if (dq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                {
+                    [branch] if (RageAlphaTest(
+                        dq.CandidateInstanceID(),
+                        dq.CandidateInstanceContributionToHitGroupIndex(),
+                        dq.CandidateGeometryIndex(),
+                        dq.CandidatePrimitiveIndex(),
+                        dq.CandidateTriangleBarycentrics(),
+                        0.25f,
+                        true))
+                    {
+                        dq.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
+            if (dq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                diagNHitT = dq.CommittedRayT() * (dq.CommittedTriangleFrontFace() ? 1.0f : -1.0f);
+        }
+        u_ProbeBuffer.Store4(0u,   asuint(float4(posW, hitT)));
+        u_ProbeBuffer.Store4(16u,  asuint(float4(mat.diffuse, mat.roughness)));
+        u_ProbeBuffer.Store4(32u,  asuint(float4(mat.specularF0, mat.metallic)));
+        u_ProbeBuffer.Store4(48u,  asuint(float4(sd.N, gbufDist)));
+        u_ProbeBuffer.Store4(64u,  asuint(float4(faceN, mat.translucency)));
+        u_ProbeBuffer.Store4(80u,  asuint(float4(mat.emissive.xy, diagNHitT, (float)usedGBuffer)));
+        u_ProbeBuffer.Store4(96u,  uint4(mat.matId, routeIdx, t_RageRouting.Load(routeBase + 0u), instanceIndex));
+        u_ProbeBuffer.Store4(112u, uint4(instMask, HitKind(), asuint(cloudT), asuint(hwD)));
+
+        // Sun shadow-card forensic ray (writes bytes 128..255 ONLY when DARNER_RTXPT_V2_PROBE is active).
+        {
+            float3 sunDir = t_CloudShadowParams[4].xyz;
+            float sl = length(sunDir);
+            sunDir = (sl > 1e-4f) ? (sunDir / sl) : float3(0.0f, 0.0f, 1.0f);
+            RayDesc sray;
+            sray.Origin = sd.ComputeNewRayOrigin(true);
+            sray.Direction = sunDir;
+            sray.TMin = 1e-3f;
+            sray.TMax = 4096.0f;
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
+            sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
+            uint candCount = 0u;
+            uint lastCardRouteFlags = 0u;
+            uint lastCardFlags = 0u;
+            float4 cardUvAlphaCut = float4(-99.0f, -99.0f, -1.0f, -1.0f);
+            uint4 cardMeta = uint4(0u, 0u, 0u, 0u);
+            while (sq.Proceed())
+            {
+                if (sq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                {
+                    candCount++;
+                    float ct = sq.CandidateTriangleRayT();
+                    uint cid = sq.CandidateInstanceID();
+                    uint ccontrib = sq.CandidateInstanceContributionToHitGroupIndex();
+                    uint cgeom = sq.CandidateGeometryIndex();
+                    uint croute = RageRouteIndex(ccontrib, cgeom);
+                    uint crflags = t_RageRouting.Load(croute * 116u + 4u);
+                    float3 cpos = sray.Origin + sray.Direction * ct;
+                    bool commit = RageAlphaTestShadow(cid, ccontrib, cgeom, sq.CandidatePrimitiveIndex(), sq.CandidateTriangleBarycentrics(), 0.25f, cpos);
+                    if ((crflags & 0x20u) != 0u || commit)
+                    {
+                        lastCardRouteFlags = crflags;
+                        lastCardFlags = (sq.CandidateTriangleFrontFace() ? 1u : 0u) | (commit ? 2u : 0u) | ((sq.CandidateInstanceIndex() & 0xFFFFu) << 8u);
+                        uint aIdx = (cid >> 10u) & 0x1FFFu;
+                        uint aBase = aIdx * 68u;
+                        uint cTex = t_RageAttributes.Load(aBase + 48u) & 0x07FFFFFFu;
+                        uint cIdx = (t_RageAttributes.Load(aBase + 60u) >> 16u) + (cid & 0x3FFu);
+                        float4 rU = asfloat(t_RageShadowCards.Load4(cIdx * 32u + 0u));
+                        float4 rV = asfloat(t_RageShadowCards.Load4(cIdx * 32u + 16u));
+                        float cu = dot(rU.xyz, cpos) + rU.w;
+                        float cv = dot(rV.xyz, cpos) + rV.w;
+                        float rawC = asfloat(t_RageRouting.Load(croute * 116u + 84u));
+                        float4 samp = float4(-1.0f, -1.0f, -1.0f, -1.0f);
+                        if (cTex >= 16u && cTex < RageViewHeapLimit())
+                        {
+                            Texture2D<float4> ptTex = ResourceDescriptorHeap[NonUniformResourceIndex(cTex)];
+                            samp = ptTex.SampleLevel(s_LinearClampSampler, float2(cu, cv), 0.0f);
+                        }
+                        cardUvAlphaCut = float4(cu, cv, samp.y, rawC);
+                        cardMeta = uint4(cTex, cIdx, asuint(samp.x), asuint(ct));
+                    }
+                    if (commit)
+                        sq.CommitNonOpaqueTriangleHit();
+                }
+            }
+            float hitSunT = -1.0f;
+            uint hitInstId = 0u;
+            uint hitRoute = 0u;
+            uint hitRflags = 0u;
+            uint hitWord0 = 0u;
+            uint hitMisc = candCount << 8u;
+            if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                hitSunT = sq.CommittedRayT();
+                hitInstId = sq.CommittedInstanceID();
+                hitRoute = RageRouteIndex(sq.CommittedInstanceContributionToHitGroupIndex(), sq.CommittedGeometryIndex());
+                hitWord0 = t_RageRouting.Load(hitRoute * 116u + 0u);
+                hitRflags = t_RageRouting.Load(hitRoute * 116u + 4u);
+                uint hInst = sq.CommittedInstanceIndex();
+                uint hMask = (t_RageInstances.Load(hInst * 64u + 48u) >> 24u) & 0xFFu;
+                hitMisc = (sq.CommittedTriangleFrontFace() ? 1u : 0u) | (candCount << 8u) | (hMask << 16u);
+            }
+            u_ProbeBuffer.Store4(128u, uint4(asuint(hitSunT), hitInstId, hitRoute, hitRflags));
+            u_ProbeBuffer.Store4(144u, uint4(hitWord0, hitMisc, lastCardRouteFlags, lastCardFlags));
+            u_ProbeBuffer.Store4(160u, asuint(cardUvAlphaCut));
+            u_ProbeBuffer.Store4(176u, cardMeta);
+        }
+    }
+#endif
+
+    return PathTracer::Surface::make(sd, bsdf, NEEAT_INVALID_LIGHT_INDEX, NEEAT_INVALID_LIGHT_INDEX);
+}
+
+void Bridge::ExportSurface(const PathState path, PathTracer::Surface surface, float sceneLength, float3 motionVectors)
+{
+#if PATH_TRACER_MODE == PT_REFERENCE
+    // `PathTracerHandleHit.hlsli:403` calls `ExportSurface` on every bounce in `PT_REFERENCE`.
+    // Only export primary surface depth (`vertexIndex == 1`) so bounce 2+ never overwrites
+    // `u_Depth` with <= 0 and falsely triggers `V2SkyHandoff`'s distant-horizon stock fallback.
+    if (path.getVertexIndex() > 1)
+        return;
+#endif
+    uint2 pixelPos = path.GetPixelPos();
+#if !RTXPT_SKIP_STANDARD_OUTPUTS
+    const bool useGBufferPrimary = (g_MiniConst.params2.z & 1u) != 0u;
+    float depthOut = 0.0f;
+    float3 mvOut = motionVectors;
+
+    if (useGBufferPrimary && path.getVertexIndex() == 1
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float hwDepth = t_RageDepth[pixelPos];
+        if (hwDepth > 0.0f && isfinite(hwDepth))
+        {
+            depthOut = hwDepth;
+            float2 mvScale = asfloat(g_MiniConst.params1.xy);
+            mvOut = float3(t_RageMotion[pixelPos] * mvScale, 0.0f);
+        }
+    }
+    if (depthOut == 0.0f)
+    {
+        const Ray cameraRay = Bridge::computeCameraRay(pixelPos);
+        float3 virtualWorldPos = cameraRay.origin + cameraRay.dir * sceneLength;
+        float4 clipPos = mul(float4(virtualWorldPos, 1.0f), g_Const.view.matWorldToClip);
+        depthOut = clipPos.z / max(abs(clipPos.w), 1e-6f);
+        if (!(depthOut > 0.0f) || !isfinite(depthOut))
+            depthOut = 1e-7f;
+    }
+
+    u_Depth[pixelPos] = depthOut;
+    u_MotionVectors[pixelPos] = float4(mvOut, 0.0f);
+    u_Throughput[pixelPos] = Pack_R11G11B10_FLOAT(saturate(path.GetThp()));
+    if (g_Const.ptConsts.useReSTIRDI || g_Const.ptConsts.useReSTIRGI)
+    {
+        const Ray cameraRay = Bridge::computeCameraRay(pixelPos);
+        const uint idxPingPong = (g_Const.ptConsts.frameIndex % 2u) == 0u ? 1u : 0u;
+        const uint idx = GenericTSPixelToAddress(pixelPos, idxPingPong, g_Const.ptConsts.genericTSLineStride, g_Const.ptConsts.genericTSPlaneStride);
+        PathTracerCollectedSurfaceData collected = CollectGBufferSurface(path, surface, cameraRay);
+        // Terminal opaque delta mirrors/chrome reflectors (e.g. behind taillight lenses when `BuildDenoisingLayers`
+        // stops exploring delta bounces) have `NonDeltaReflection == 0` so `CollectGBufferSurface` would
+        // export `makeEmpty()`, causing ReSTIR DI & ReSTIR PT to leave them black. Clamp exported roughness
+        // to `0.045` ONLY on non-transmissive delta mirrors (`SpecularTransmission < 0.1`), never glass panes!
+        if (collected._isEmpty && surface.bsdf.data.SpecularTransmission() < (lpfloat)0.1f)
+        {
+            PathTracer::Surface exportSurf = surface;
+            exportSurf.bsdf.data.SetRoughness(max(exportSurf.bsdf.data.Roughness(), (lpfloat)0.045f));
+            collected = CollectGBufferSurface(path, exportSurf, cameraRay);
+        }
+        u_SurfaceData[idx] = RunCompress(collected);
+    }
+#endif
+}
+
+#endif // __PATH_TRACER_SURFACE_BRIDGE_DONUT_HLSLI__

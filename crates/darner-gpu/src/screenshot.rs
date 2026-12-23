@@ -28,6 +28,11 @@ pub fn pending(path: &std::path::Path) -> bool {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
 }
 
+/// Whether any screenshot request is currently queued for a forthcoming present.
+pub(crate) fn any_pending() -> bool {
+    !PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// Where the frame being presented now is to be saved, if a screenshot is
 /// asked for (one per frame).
 pub(crate) fn take() -> Option<PathBuf> {

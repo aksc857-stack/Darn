@@ -1487,6 +1487,10 @@ pub struct Hooks {
     /// The record pool's room and full-pool allocator fallback (`apps/darner`
     /// `record_room.rs`).
     pub record_room: Option<RecordRoom>,
+    /// Live RT material sidecar capture hooks (`0x4EE0570` / `0x006A87C0`) for RTXPT v2.
+    pub material_sidecar: Option<MaterialSidecarHooks>,
+    /// Native GTA VI ray-tracing BVH quality & LOD0 hooks for RTXPT v2.
+    pub bvh_quality: Option<BvhQuality>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2309,7 +2313,125 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    material_sidecar: Some(MaterialSidecarHooks {
+        // push r15..rbx; sub rsp, 68h (16-byte RIP-free prologue).
+        build_hit_record: Function {
+            rva: 0x4EE_0570,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68,
+            ],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx; sub rsp, 28h (9-byte RIP-free prologue).
+        ped_patch_hit_record: Function {
+            rva: 0x006A_87C0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        resolve_tex_rva: 0x4EE_12A0,
+        ped_handle_is_null_rva: 0x516_0E90,
+        ped_handle_resolve_rva: 0x4DA_14A0,
+        shader_table_global: 0x842_0A48,
+        tex_heap_base_global: 0xA94_3AA8,
+        route_idx_global: 0x840_D918,
+        hit_records_global: 0x840_63D8,
+        get_veh_shader_effect_rva: 0x4F5_6F90,
+        get_veh_mod_by_cat_rva: 0x124_4DC0,
+        veh_get_paint_item_rgb_rva: 0x4AA_DA80,
+    }),
+    bvh_quality: Some(BvhQuality {
+        // sub rsp, 28h; cmp ecx, 3.
+        budget_init: Function {
+            rva: 0x325_E740,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x83, 0xF9, 0x03],
+            rip_relative: &[],
+        },
+        // push rsi; push rdi; sub rsp, 38h.
+        scene_apply: Function {
+            rva: 0x5C1_37B0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h (16-byte RIP-free prologue).
+        scene_add_entity: Function {
+            rva: 0x22_C3E0,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 6F8h (19-byte RIP-free prologue).
+        scene_collect: Function {
+            rva: 0x326_1FD0,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x06, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push rbp, r15..rbx; sub rsp, 4F8h (19-byte RIP-free prologue).
+        vehicle_collect: Function {
+            rva: 0x006A_8870,
+            entry: &[
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x04, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // ja -3Ah (near 3D tree batch outer-radius hard-cull) becomes nops.
+        near_tree_outer_cull: Load { rva: 0x0326_4C25, old: &[0x77, 0xC6], new: &[0x90, 0x90] },
+        // cmova ecx, edx inside rt_ped_collect (0x03266DC3: max(entry_lod, pedDraw+0xCC)) becomes
+        // nops so HD LOD0 peds promoted at 0x22C3E0 are never demoted back to coarse SD/LD BVH meshes.
+        ped_rt_lod_override: Load { rva: 0x0326_6DC3, old: &[0x0F, 0x47, 0xCA], new: &[0x90, 0x90, 0x90] },
+        main_scene_ptr: 0x852_7DC8,
+        config_at: 0x140,
+        prebuilt_enable: 0x840_D8E1,
+        arena_bytes_global: 0x842_07E0,
+        dyn_vb_bytes_global: 0x842_07DC,
+        static_build_scale_global: 0x840_D8E0,
+        map_lod_cap_global: 0x6AD_E5B8,
+    }),
 }];
+
+/// Retail RVAs for capturing GTA VI's full secondary-hit PBR material sidecar
+/// (`BumpTex`, `SpecularTex`, `EmissiveTex`, `TintPaletteTex`, `StudioPed`, hair/vehicle CBV tints).
+#[derive(Debug, Clone, Copy)]
+pub struct MaterialSidecarHooks {
+    pub build_hit_record: Function,
+    pub ped_patch_hit_record: Function,
+    pub resolve_tex_rva: usize,
+    pub ped_handle_is_null_rva: usize,
+    pub ped_handle_resolve_rva: usize,
+    pub shader_table_global: usize,
+    pub tex_heap_base_global: usize,
+    pub route_idx_global: usize,
+    pub hit_records_global: usize,
+    pub get_veh_shader_effect_rva: usize,
+    pub get_veh_mod_by_cat_rva: usize,
+    pub veh_get_paint_item_rgb_rva: usize,
+}
+
+/// Retail RVAs for promoting GTA VI's native `SceneBVH` to PC-Max Tier 4 / HD LOD0
+/// (1536 MiB arena, 24 MiB dyn VB, prebuilt BVH4 off, grid dropping off, vehicle/ped/world LOD0, 3D near trees).
+#[derive(Debug, Clone, Copy)]
+pub struct BvhQuality {
+    pub budget_init: Function,
+    pub scene_apply: Function,
+    pub scene_add_entity: Function,
+    pub scene_collect: Function,
+    pub vehicle_collect: Function,
+    pub near_tree_outer_cull: Load,
+    pub ped_rt_lod_override: Load,
+    pub main_scene_ptr: usize,
+    pub config_at: usize,
+    pub prebuilt_enable: usize,
+    pub arena_bytes_global: usize,
+    pub dyn_vb_bytes_global: usize,
+    pub static_build_scale_global: usize,
+    pub map_lod_cap_global: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`darner_hle::firstperson`). Seen working in this build on foot and in a
@@ -2481,5 +2603,20 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn bvh_quality_detours_and_tree_patch_meet_invariants() {
+        let b = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.bvh_quality)
+            .expect("1.0.2.1 bvh_quality entry");
+        for f in [b.budget_init, b.scene_apply, b.scene_add_entity, b.scene_collect, b.vehicle_collect] {
+            assert!((5..=19).contains(&f.entry.len()));
+            assert!(f.rip_relative.is_empty());
+        }
+        assert_eq!(b.near_tree_outer_cull.old.len(), b.near_tree_outer_cull.new.len());
+        assert!(b.near_tree_outer_cull.new.iter().all(|&byte| byte == 0x90));
+        assert_eq!(b.ped_rt_lod_override.old.len(), b.ped_rt_lod_override.new.len());
+        assert!(b.ped_rt_lod_override.new.iter().all(|&byte| byte == 0x90));
     }
 }

@@ -11,6 +11,20 @@
 
 use std::path::Path;
 
+/// RTXPT v2 live path tracing mode (`DARNER_RTXPT_V2_PROFILE`): switches live without restart.
+pub(super) const RTXPT_V2_MODE: &[(&str, &str)] = &[
+    ("stock", "Stock (Off)"),
+    ("neeat", "NEE-AT + SHaRC (1 spp)"),
+    ("balanced", "Balanced (3/4 Sobol)"),
+    ("performance", "Performance (1/2 Sobol)"),
+    ("quality", "Quality (3/4 Sobol)"),
+    ("restir-di", "ReSTIR DI"),
+    ("restir-gi", "ReSTIR GI"),
+    ("restir-both", "ReSTIR DI + GI"),
+    ("restir-pt", "ReSTIR PT Enhanced"),
+    ("reference", "Reference (Accum)"),
+];
+
 /// Light estimate (`DARNER_AMBIENT`): Darner's play default 0.8 first.
 pub(super) const LIGHT_ESTIMATE: &[(&str, &str)] = &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("0", "menu.choice.off")];
 
@@ -102,8 +116,16 @@ pub(super) fn rays_note(s: &super::State, key: &str) -> Option<&'static str> {
 /// Rows that apply at once: the gray shadow lift (`planes`), and the rows whose
 /// readers in `darner-gpu` read their variable again when F1 sets it
 /// (`darner_core::live`: root constants and per-draw levels, no pipeline).
-const LIVE: &[&str] =
-    &["shadow_lift", "light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+const LIVE: &[&str] = &[
+    "rtxpt_v2_mode",
+    "shadow_lift",
+    "light_estimate",
+    "neutral_probe",
+    "reflection_estimate",
+    "fog_cap",
+    "chroma_scrub",
+    "mirror_light",
+];
 
 /// Whether the row's value cannot be changed here ([`BASE_WAY`], [`NOT_HERE`]).
 pub(super) fn locked(key: &str) -> bool {
@@ -129,6 +151,7 @@ pub(super) fn live(key: &str) -> bool {
 /// A live row set to `value`: applied now. False for any other row.
 pub(super) fn set_live(key: &str, value: &str) -> bool {
     match key {
+        "rtxpt_v2_mode" => darner_gpu::rtxpt_v2::apply_profile(value),
         "shadow_lift" => {
             darner_gpu::planes::set_shadow_lift(value);
             true
@@ -148,6 +171,7 @@ pub(super) fn set_live(key: &str, value: &str) -> bool {
 
 /// The rows `darner run` hands to the layer as variables: (row, variable).
 const VARIABLES: &[(&str, &str)] = &[
+    ("rtxpt_v2_mode", "DARNER_RTXPT_V2_PROFILE"),
     ("light_estimate", "DARNER_AMBIENT"),
     ("shadow_lift", "DARNER_SHADOW_LIFT"),
     ("neutral_probe", "DARNER_PROBE_NEUTRAL"),

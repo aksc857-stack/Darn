@@ -218,6 +218,67 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Ensures the shader-visible descriptor at `handle` is mirrored into `ResourceDescriptorHeap`
+/// (materializing deferred/placed textures such as ped 2D `TintPaletteTex` SRVs).
+pub fn ensure_shader_view_mirrored(handle: u64, force_remake: bool) -> Option<String> {
+    let (heap, index) = shader_slot(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    if force_remake {
+        host.remake(index, handle, host::By::Draw);
+    }
+    let view = host.mirror(index, handle, true)?;
+    let summary = match &view {
+        View::Shader(r, desc) => format!(
+            "Shader(obj={r:#x}, shape={}, dim={:?})",
+            crate::resource::shape(*r as crate::object::This),
+            desc.map(|d| d[1])
+        ),
+        View::Placed(buf, res, desc) => {
+            format!("Placed(buf={buf}, dim={}, {}x{}, fmt={}, vdim={})", res[0], res[4], res[6], res[8], desc[1])
+        }
+        other => format!("{other:?}"),
+    };
+    Some(summary)
+}
+
+/// Returns the PC DXGI format enum value of a texture SRV descriptor at `handle`, if known.
+pub fn shader_view_dxgi_format(handle: u64) -> Option<u32> {
+    match view(handle)? {
+        View::Shader(r, desc) => {
+            if let Some(d) = desc
+                && d[0] != 0
+            {
+                return Some(crate::resource::pc_format(d[0]));
+            }
+            if r != 0 {
+                return crate::resource::texture_format(r as crate::object::This);
+            }
+            None
+        }
+        View::Placed(false, res, desc) if res[0] != 1 => {
+            let fmt = if desc[0] != 0 { desc[0] } else { res[8] };
+            (fmt != 0).then(|| crate::resource::pc_format(fmt))
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether a DXGI format is an sRGB color format (albedo/color textures in RAGE are sRGB,
+/// whereas normal maps, PRM masks, and data maps are linear UNORM/BC5/BC4/BC1/BC7).
+pub fn is_srgb_dxgi_format(fmt: u32) -> bool {
+    matches!(fmt, 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
+/// Returns whether a DXGI format carries a dedicated multi-bit alpha channel (BC2, BC3, BC7, RGBA8,
+/// BGRA8, RGBA16, etc. — excluding opaque/1-bit BC1 and single/dual-channel BC4/BC5/R8/RG8).
+pub fn has_multi_bit_alpha_dxgi_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        2 | 3 | 10 | 11 | 12 | 13 | 24 | 27 | 28 | 29 | 30 | 31 | 32
+            | 73 | 74 | 75 | 76 | 77 | 78 | 87 | 90 | 91 | 97 | 98 | 99
+    )
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`

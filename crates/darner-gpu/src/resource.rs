@@ -641,6 +641,15 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own && format != target_format(own)).then_some(own)
 }
 
+/// The PC DXGI format of a live texture resource (`None` for null or buffer resources).
+pub(crate) fn texture_format(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    (desc.dimension != 1 && desc.format != 0).then(|| pc_format(desc.format))
+}
+
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.

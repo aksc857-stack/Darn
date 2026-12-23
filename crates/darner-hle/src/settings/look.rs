@@ -278,6 +278,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[(
             "look.section.image",
             &[
+                "+rtxpt_v2_mode",
                 "+light_estimate",
                 "+shadow_lift",
                 "exposure",
@@ -1163,7 +1164,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         "upscaler_sharpening"|"texture_detail"|"motion_blur"|"exposure"|"gamma"|"reflection_quality"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"rtxpt_v2_mode"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_layout"|"menu_graphs"),

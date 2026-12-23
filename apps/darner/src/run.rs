@@ -332,6 +332,8 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    crate::hooks::material_sidecar(&hash, image.base());
+    crate::hooks::bvh_quality(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // More room in the title's 48-byte record pool and a checked allocator
     // return when it is full (`record_room`), before the title runs.

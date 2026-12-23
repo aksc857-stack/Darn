@@ -2265,6 +2265,21 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// Returns the live byte stride (`StructureByteStride`, or element size) decoded directly from a
+/// title buffer SRV descriptor (`view`), or `0` if `view` is not a buffer SRV.
+pub(crate) fn buffer_stride(view: &View) -> u32 {
+    let words: &[u32; 10] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => match desc[..10].try_into() {
+            Ok(w) => w,
+            Err(_) => return 0,
+        },
+        _ => return 0,
+    };
+    let desc = srv_desc(words);
+    element_size(&desc).min(u64::from(u32::MAX)) as u32
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the

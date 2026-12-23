@@ -1287,7 +1287,16 @@ pub unsafe fn applying(block: *mut u8) {
             // host's frame clock paces at the cap (`darner_gpu::frame::set_rate_cap`).
             darner_gpu::frame::set_rate_cap(o.written().unwrap_or(was));
         }
-        match o.written() {
+        let mut written = o.written();
+        if o.def.key == "rt_lod_light_shadows"
+            && written.is_none()
+            && darner_gpu::rtxpt_v2::is_armed()
+        {
+            // Keep GTA VI's 92-byte distant LOD light buffer live at `b0f711280e298008`
+            // (which RTXPT v2 retires right after copying its light list -> 0 ms GPU cost).
+            written = Some(1.0);
+        }
+        match written {
             // A field the draw distance scales holds our value after the first apply, not the
             // title's: its title value stays the one read before.
             None if first || o.title.is_none() || draw.is_none() || !by_draw_distance(o.def.key) => {

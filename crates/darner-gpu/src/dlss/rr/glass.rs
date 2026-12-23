@@ -62,6 +62,16 @@ pub(super) fn latest_layer_resource(fresh: u64) -> Option<usize> {
         .then_some(noted.layer)
 }
 
+/// Returns the latest live host `Texture2D<uint2>` (`R32G32_UINT`) glass layer (normal + roughness
+/// + reverse-Z glass depth) if recorded within `fresh` frames and sized >= `render`.
+pub(crate) fn latest_layer(fresh: u64, render: [u32; 2]) -> Option<ID3D12Resource> {
+    let res = latest_layer_resource(fresh)?;
+    let tex = crate::resource::host_copy(res as crate::object::This)?.texture.clone();
+    // SAFETY: live host texture resource.
+    let d = unsafe { tex.GetDesc() };
+    (d.Format == DXGI_FORMAT_R32G32_UINT && d.Width >= u64::from(render[0]) && d.Height >= render[1]).then_some(tex)
+}
+
 /// At an alpha resolve dispatch: its glass layer, the glass ray's distance, and the ray word.
 pub(crate) fn note(layer: usize, distance: usize, owner: Option<usize>) {
     let frame = crate::queue::presented() + 1;

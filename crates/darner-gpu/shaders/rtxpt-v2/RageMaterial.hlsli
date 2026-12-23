@@ -1,0 +1,1506 @@
+// RTXPT v2 Single-Source-of-Truth GTA VI G-Buffer -> StandardBSDF Decoder.
+// Matches `rage_decode.rs::decode_rage_gbuffer_pixel` and GTA VI's `d45b2b89` / `002e93a6` 1:1.
+// Zero per-scene (`isIndoorRoom`) or per-material clamping/override hacks.
+
+#ifndef __RAGE_MATERIAL_V2_HLSLI__
+#define __RAGE_MATERIAL_V2_HLSLI__
+
+#include "PathTracer/BSDFs/StandardBSDF.hlsli"
+
+static const uint RAGE_MAT_CLEARCOAT   = 1u << 0u;
+static const uint RAGE_MAT_ANISO_BASE  = 1u << 1u;
+static const uint RAGE_MAT_SHEEN_FOL   = 1u << 2u;
+static const uint RAGE_MAT_CLOTH       = 1u << 3u;
+static const uint RAGE_MAT_TRANSLUCENT = 1u << 4u;
+static const uint RAGE_MAT_SSS         = 1u << 5u;
+static const uint RAGE_MAT_EMISSIVE    = 1u << 6u;
+static const uint RAGE_MAT_HAIR        = 1u << 7u;
+static const uint RAGE_MAT_SPECIAL9    = 1u << 9u;
+static const uint RAGE_MAT_EYE_CORNEA  = 1u << 10u;
+static const uint RAGE_MAT_DUAL_LAYER  = 1u << 12u;
+static const uint RAGE_MAT_SKIN        = 1u << 13u;
+static const uint RAGE_MAT_WET_COAT    = 1u << 15u;
+static const uint RAGE_MAT_WET_PUDDLE  = 1u << 16u;
+static const uint RAGE_MAT_PACKED_A4   = 1u << 17u;
+
+inline uint RageDecodeMatFlags(uint matId)
+{
+    static const uint kRageMatFlags[32] = {
+        0u, 1u, 4u, 2u, 64u, 16u, 128u, 8u,
+        4096u, 512u, 16384u, 32768u, 98304u, 5u, 32769u, 98305u,
+        3u, 4097u, 12u, 44u, 10u, 1058u, 1570u, 576u,
+        32832u, 33280u, 135168u, 135184u, 262144u, 8224u, 0u, 0u
+    };
+    return kRageMatFlags[matId & 31u];
+}
+
+// Decode GTA VI 24-bit octahedral world normal from G-buffer (`GBuffer1.gba` / `Extra4.gba`).
+// Verified against `dlss/rr/convert.rs` and `DarnerAuditBlasDiff.hlsl`: X is lower 12 bits, Y is upper 12 bits!
+inline float3 RageDecodeOct24(float3 gba)
+{
+    uint3 b = (uint3)round(saturate(gba) * 255.0f);
+    uint p = b.x | (b.y << 8u) | (b.z << 16u);
+    float2 e = float2((float)(p & 0xFFFu), (float)((p >> 12u) & 0xFFFu)) / 2047.5f - 1.0f;
+    float3 n = float3(e, 1.0f - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= (n.x >= 0.0f) ? t : -t;
+    n.y -= (n.y >= 0.0f) ? t : -t;
+    float len2 = dot(n, n);
+    return (len2 > 1e-12f) ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// Decode GTA VI 16-bit octahedral world normal (`Extra4.ba` on `matId == 6` hair,
+// `002e93a6cc2aa355.compute.hlsl:1678-1701`, `1846-1860`).
+inline float3 RageDecodeOct16(float2 ba)
+{
+    float2 e = saturate(ba) * 2.0f - 1.0f;
+    float3 n = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= (n.x >= 0.0f) ? t : -t;
+    n.y -= (n.y >= 0.0f) ? t : -t;
+    float len2 = dot(n, n);
+    return (len2 > 1e-12f) ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// Decode GTA VI water surface 24-bit octahedral normal (`t_RageWater.rgb`, `dlss/rr/water.rs`):
+// unlike `GBuffer1.gba`, water packs X in the upper 12 bits and Y in the lower 12 bits.
+inline float3 RageDecodeWaterOct24(float3 rgb)
+{
+    uint3 b = (uint3)round(saturate(rgb) * 255.0f);
+    uint p = b.x | (b.y << 8u) | (b.z << 16u);
+    float2 e = float2((float)((p >> 12u) & 0xFFFu), (float)(p & 0xFFFu)) / 2047.5f - 1.0f;
+    float3 n = float3(e, 1.0f - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= (n.x >= 0.0f) ? t : -t;
+    n.y -= (n.y >= 0.0f) ? t : -t;
+    float len2 = dot(n, n);
+    return (len2 > 1e-12f) ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// Exact IEC 61966-2-1 sRGB -> linear curve (`e719b4c6e4da60b5.pixel.asm:754-916`).
+inline float3 RageIecSrgbToLinear(float3 c)
+{
+    float3 s = saturate(c);
+    float3 lo = s * (1.0f / 12.92f);
+    float3 hi = pow(max((s + 0.055f) * (1.0f / 1.055f), 0.0f.xxx), 2.4f.xxx);
+    return float3(
+        s.r <= 0.04045f ? lo.r : hi.r,
+        s.g <= 0.04045f ? lo.g : hi.g,
+        s.b <= 0.04045f ? lo.b : hi.b);
+}
+
+// Decode GTA VI RGB9E5 pre-exposed HDR self-emissive (`Extra4`, `1b14318ca02eeada`).
+// Rejects zero and sentinel non-emissive clear alpha (`a == 0xFF` / `exp >= 30`).
+inline float3 RageDecodeRgb9e5(float4 extra4)
+{
+    uint4 b = (uint4)round(saturate(extra4) * 255.0f);
+    uint raw = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+    if (raw == 0u || b.w == 255u || (raw >> 27u) >= 30u)
+        return float3(0.0f, 0.0f, 0.0f);
+    int exp = (int)((raw >> 27u) & 0x1Fu) - 24;
+    float scale = ldexp(1.0f, exp);
+    float3 em = float3((float)(raw & 0x1FEu), (float)((raw >> 9u) & 0x1FEu), (float)((raw >> 18u) & 0x1FEu)) * scale;
+    return all(isfinite(em)) ? max(em, 0.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
+}
+
+struct RageDecodedMaterial
+{
+    uint   matId;
+    uint   matFlags;
+    float3 diffuse;
+    float3 specularF0;
+    float  roughness;
+    float  metallic;
+    float3 normalW;
+    float  translucency;
+    float3 transmissionColor;
+    float3 emissive;
+    float3 hairHeadNormalW;
+    float3 hairTangentW;
+    float  darnerAux;
+    float  darnerParam6;
+    uint   darnerMatClass;
+};
+
+// Pure GTA VI G-buffer decode -> physical PBR parameters in pre-exposed working space.
+// Handles every verified `kRageMatFlags[32]` class (`d45b2b89640bf050`, `002e93a6cc2aa355`,
+// `1b14318ca02eeada`, `a944b2f732760372`, and `05a8a301c0003780` GBuffer5 wetness/puddles).
+inline RageDecodedMaterial RageDecodeGBufferMaterial(
+    float4 gbuf0,
+    float4 gbuf1,
+    float4 gbuf2,
+    float4 extra3,
+    float4 extra4,
+    float3 V,
+    float4 gbuf5 = float4(0.0f, 0.0f, 0.0f, 1.0f))
+{
+    RageDecodedMaterial m = (RageDecodedMaterial)0;
+    m.matId = ((uint)round(saturate(gbuf0.a) * 255.0f)) & 31u;
+    m.matFlags = RageDecodeMatFlags(m.matId);
+
+    bool isSkin      = (m.matFlags & RAGE_MAT_SKIN) != 0u;
+    bool isEye       = (m.matFlags & RAGE_MAT_EYE_CORNEA) != 0u;
+    bool isHair      = (m.matFlags & RAGE_MAT_HAIR) != 0u;
+    bool isCloth     = (m.matFlags & RAGE_MAT_CLOTH) != 0u;
+    bool isClothSheen = (m.matFlags & (RAGE_MAT_CLOTH | RAGE_MAT_SHEEN_FOL)) == (RAGE_MAT_CLOTH | RAGE_MAT_SHEEN_FOL);
+    bool isClothSss  = isClothSheen && ((m.matFlags & RAGE_MAT_SSS) != 0u);
+    bool isClearcoat = (m.matFlags & RAGE_MAT_CLEARCOAT) != 0u;
+    bool isEmissive  = ((m.matFlags & RAGE_MAT_EMISSIVE) != 0u) && !isClearcoat;
+    bool isVeg       = (m.matId == 2u || m.matId == 27u);
+
+    float3 n;
+    float3 nHeadOut = float3(0.0f, 0.0f, 1.0f);
+    float3 tStrand = float3(0.0f, 0.0f, 1.0f);
+    float hairAO = 1.0f;
+    if (isHair)
+    {
+        // Exact GTA VI `matId == 6` (`RAGE_MAT_HAIR`) G-buffer layout (`a944b2f732760372.pixel.asm:335-414, 702-837`):
+        // - `GBuffer1.gba` (Oct24) = per-strand shading normal `N_strand`
+        // - `Extra4.ba`    (Oct16) = smooth macro head/limb normal `N_head`
+        // - `Extra4.r` + `Extra4.g[4..6]` = 8-octant Duff-2017 ONB angle -> unit strand tangent `T_strand` perp `N_strand`
+        // - `Extra4.g[0..3]` = 4-bit hair self-occlusion `hairAO` (`0..15`)
+        float3 nStrand = RageDecodeOct24(gbuf1.gba);
+        float3 nHead = any(extra4.ba > 1e-4f) ? RageDecodeOct16(extra4.ba) : nStrand;
+        if (dot(nHead, V) < 0.04f)
+            nHead = normalize(nHead - V * (dot(nHead, V) - 0.04f));
+        nHeadOut = nHead;
+
+        uint g8 = (uint)round(saturate(extra4.g) * 255.0f);
+        hairAO = (float)(g8 & 15u) * (1.0f / 15.0f);
+
+        float s = 0.70710678f * saturate(extra4.r);
+        float c = sqrt(saturate(1.0f - s * s));
+        bool swapUV = ((g8 >> 4u) & 1u) != 0u;
+        float u = swapUV ? c : s;
+        float v = swapUV ? s : c;
+        if (((g8 >> 5u) & 1u) != 0u) u = -u;
+        if (((g8 >> 6u) & 1u) != 0u) v = -v;
+
+        float sgn = (nStrand.z >= 0.0f) ? 1.0f : -1.0f;
+        float invZ = rcp(sgn + nStrand.z);
+        float b = nStrand.x * nStrand.y * invZ;
+        float3 e1 = float3(sgn * nStrand.x * nStrand.x * invZ - 1.0f, sgn * b, sgn * nStrand.x);
+        float3 e2 = float3(b, nStrand.y * nStrand.y * invZ - sgn, nStrand.y);
+        tStrand = normalize(u * e1 + v * e2);
+
+        // Preserve GTA VI's crisp per-strand `nStrand` wave normals (`GBuffer1.gba`) so every curl and
+        // combed lock keeps razor-sharp 4K specular ribbons in `u_RRNormalsAndRoughness` & `evalHair`,
+        // while `PathTracerSurfaceBridgeDonut.hlsli` uses smooth macro `nHead` (`Extra4.ba`) for `faceN`
+        // (eliminating the 2x2 dither grid without blurring strands!). Only nudge toward `nHead` when
+        // a back-facing strand would dip below the camera horizon.
+        float nsDotV = dot(nStrand, V);
+        n = (nsDotV < 0.0f && dot(nHead, V) > nsDotV)
+            ? normalize(lerp(nStrand, nHead, smoothstep(0.0f, -0.35f, nsDotV)))
+            : nStrand;
+    }
+    else
+    {
+        n = RageDecodeOct24(gbuf1.gba);
+        nHeadOut = n;
+    }
+    float nDotV = dot(n, V);
+    if (nDotV < -0.5f)
+    {
+        n = -n;
+        nDotV = -nDotV;
+    }
+    if (nDotV < 0.04f)
+        n = normalize(n - V * (nDotV - 0.04f));
+
+    float rawRough = 1.0f - saturate(gbuf1.r);
+
+    // Exact GTA VI F0 curve (`d45b2b89`, `5a53c4e2`, `TL_PS_PBR_MATERIAL_SKIN @020C..@02CC`):
+    // `x2 = spec^2`, `f0 = x2 * (2 - x2)`. Skin uses full RGB `gbuf2.rgb`; eyes & `matId == 19` use `gbuf2.r`.
+    float3 specIn = (isEye || isClothSss) ? gbuf2.rrr : gbuf2.rgb;
+    float3 x2 = saturate(specIn) * saturate(specIn);
+    float3 f0 = saturate(x2 * (2.0f - x2));
+    float f0Max = max(f0.r, max(f0.g, f0.b));
+    float rawMetal = saturate((f0Max - 0.16f) / 0.64f);
+    float metal = (isSkin || isEye || isHair || isCloth || isVeg) ? 0.0f : rawMetal;
+
+    float3 baseAlb = saturate(gbuf0.rgb);
+
+    // Exact GTA VI translucency & packed 4/4-bit / 8-bit wetness decoding (`002e93a6cc2aa355:807-956`).
+    float trans = 0.0f;
+    float packedWet = 0.0f;
+    if ((m.matFlags & RAGE_MAT_PACKED_A4) != 0u)
+    {
+        uint a8 = (uint)round(saturate(gbuf2.a) * 255.0f);
+        if ((m.matFlags & RAGE_MAT_TRANSLUCENT) != 0u)
+            trans = (float)((a8 >> 4u) & 15u) * (1.0f / 15.0f);
+        packedWet = (float)(a8 & 15u) * (1.0f / 15.0f);
+    }
+    else if ((m.matFlags & RAGE_MAT_TRANSLUCENT) != 0u)
+    {
+        // Gate `matId == 5` translucency away from downward floor-contact undersides (`n.z <= -0.65`,
+        // matching the cloth gate below) so resting floor props never transmit light through solid floors.
+        if (m.matId != 5u || n.z > -0.65f)
+            trans = saturate(gbuf2.a);
+    }
+    else if ((m.matFlags & RAGE_MAT_WET_COAT) != 0u && !isClearcoat)
+    {
+        packedWet = saturate(gbuf2.a);
+    }
+    else if (m.matId != 0u && (m.matFlags & 0x7681u) == 0u && gbuf2.a > 0.004f)
+    {
+        // Gate cloth translucency away from horizontal floors/rugs/beds (`abs(n.z) >= 0.65`)
+        // while keeping vertical curtains, lampshades, and foliage fully transmissive.
+        if (!isCloth || abs(n.z) < 0.65f)
+            trans = saturate(gbuf2.a);
+    }
+
+    // Exact GTA VI GBuffer5 wetness & standing rainwater puddles (`+0x0DA0`, `05a8a301c0003780.pixel.asm`):
+    // - `gbuf5.rgb` (Oct24) = wet/puddle surface normal `N_wet` (flat `(0,0,1)` on standing rainwater puddles)
+    // - `gbuf5.a` = `1.0` on dry surfaces, `< 1.0` on wet coats & standing puddles
+    //   (`wetCoat = saturate((1 - gbuf5.a) / (128.5/255.0))`, `puddleMask = smoothstep(0.99, 1.0, N_wet.z^10 * wetCoat)`).
+    // - CRITICAL (`05a8a301` L10616): `05a8a301` NEVER darkens `gbuf0.rgb` (porosity darkening is already baked
+    //   into `gbuf0.rgb` during the G-buffer pass!) and keeps TWO separate lobes: rough wet substrate attenuated
+    //   by `(1 - F_water * wetCoat)` + smooth dielectric `F0 = 0.02` water coat (`DARNER_BSDF_CLASS_WETCOAT`).
+    float wetCoat = 0.0f;
+    float puddleFactor = 0.0f;
+    float3 nWet = n;
+    if (!isEye && !isHair && any(gbuf5.rgb > 1e-4f) && gbuf5.a < 0.996f)
+    {
+        wetCoat = saturate((1.0f - saturate(gbuf5.a)) * (255.0f / 128.5f));
+        nWet = RageDecodeOct24(gbuf5.rgb);
+        float nwDotV = dot(nWet, V);
+        if (nwDotV < -0.5f) { nWet = -nWet; nwDotV = -nwDotV; }
+        if (nwDotV < 0.04f) nWet = normalize(nWet - V * (nwDotV - 0.04f));
+        float nz2 = saturate(nWet.z) * saturate(nWet.z);
+        float nz4 = nz2 * nz2;
+        float nz10 = nz4 * nz4 * nz2;
+        puddleFactor = smoothstep(0.99f, 1.00f, nz10 * wetCoat);
+    }
+    if (wetCoat > 0.004f && !isEye && !isSkin && !isHair)
+    {
+        n = normalize(lerp(n, nWet, max(puddleFactor, wetCoat * 0.65f)));
+    }
+
+    float effRough = rawRough;
+    float3 effF0 = f0;
+
+    // Exact GTA VI Clearcoat (`d45b2b89640bf050.pixel.asm`):
+    // - `gbuf2.a` bit 7 = high-IOR coat (0.08 vs 0.04), bits 0..6 = rawCoat / 127
+    // - `extra3.y` = dust/dirt attenuation -> `coatW = rawCoat * (1 - extra3.y)`
+    // - `extra4.r` = coat roughness directly, `extra4.gba` = 24-bit Oct24 coat normal `N_coat`.
+    if (isClearcoat)
+    {
+        uint g2a = (uint)round(saturate(gbuf2.a) * 255.0f);
+        float coatF0 = ((g2a & 0x80u) != 0u) ? 0.08f : 0.04f;
+        float rawCoat = (float)(g2a & 0x7Fu) * (1.0f / 127.0f);
+        float coatW = saturate(rawCoat * (1.0f - saturate(extra3.y)));
+        float coatRough = clamp(saturate(extra4.r), 0.050f, 0.90f);
+        if (coatW > 0.02f)
+        {
+            if (any(extra4.gba > 1e-4f))
+            {
+                float3 cn = RageDecodeOct24(extra4.gba);
+                float cnDotV = dot(cn, V);
+                if (cnDotV < -0.5f)
+                {
+                    cn = -cn;
+                    cnDotV = -cnDotV;
+                }
+                if (cnDotV < 0.04f)
+                    cn = normalize(cn - V * (cnDotV - 0.04f));
+                if (all(isfinite(cn)) && dot(cn, n) > 0.25f)
+                    n = normalize(lerp(n, cn, coatW * 0.75f));
+            }
+            // Two-interface Fresnel reduction on under-coat F0 (`d45b2b89`), then blend dielectric coat lobe.
+            float sqrtCoatF0 = sqrt(coatF0);
+            float nCoat = (1.0f + sqrtCoatF0) / max(1.0f - sqrtCoatF0, 1e-4f);
+            float3 rBase = sqrt(effF0);
+            float3 rUnder = saturate((rBase * (1.0f + nCoat) + (1.0f - nCoat)) / max(rBase * (1.0f - nCoat) + (1.0f + nCoat), 1e-4f));
+            float3 f0Under = lerp(effF0, rUnder * rUnder, coatW);
+            effRough = lerp(effRough, min(effRough, coatRough), coatW * (1.0f - metal));
+            effF0 = max(f0Under, (coatF0 * coatW).xxx);
+        }
+    }
+
+    if (isEye)
+    {
+        // Exact GTA VI `TL_PS_PBR_MATERIAL_EYE_42ad1e50_Wrapped` (`matId == 21/22`):
+        // - `Extra3.r` bit 7 = baked eyelid/socket cavity AO valid; bits `[0..5] / 63.0` = `eyeAO` (`0.32..0.56` under eyelids!)
+        // - `Extra4.b` = exact `irisMask` (`0` = sclera, `1` = iris/pupil; forced `0` if `Extra4.g & 8 != 0`)
+        // - `GBuffer2.a` = `1 - corneaCoatW` (`0x00` -> `corneaCoatW = 1.0`)
+        // - Pupil crush (`saturate((luma - 0.002) * 333.33)`) + iris metallic/caustic diffuse attenuation
+        // - Dual-lobe wet cornea coat (`DARNER_BSDF_CLASS_WETCOAT`) over matte sclera (`fUnder = 0`) / deep iris!
+        uint e3r = (uint)round(saturate(extra3.r) * 255.0f);
+        float eyeAO = ((e3r & 0x80u) != 0u) ? ((float)(e3r & 63u) * (1.0f / 63.0f)) : 1.0f;
+        uint e4g = (uint)round(saturate(extra4.g) * 255.0f);
+        float irisMask = ((e4g & 8u) == 0u) ? saturate(extra4.b) : 0.0f;
+        float corneaCoatW = 1.0f - saturate(gbuf2.a);
+
+        float eyeLuma = dot(baseAlb, float3(0.2125f, 0.7154f, 0.0721f));
+        float pupilRamp = saturate((eyeLuma - 0.002f) * 333.33334f);
+        // Stock `TL_PS_PBR_MATERIAL_EYE` + multiplicative `ped_standard_eye_cap_decal` + 3D iris caustic:
+        // preserve full depth of `eyeAO` (no bright +0.22 washout!), apply soft physical upper-eyelid
+        // shadow gradient across the top hemisphere of the eyeball (`n.z > 0`, replacing the skipped
+        // forward `ped_standard_eye_cap_decal`), and recess concave iris albedo under the wet cornea.
+        float upperLidShadow = lerp(1.0f, 0.50f, smoothstep(-0.08f, 0.42f, n.z));
+        float eyeDiffAO = saturate(eyeAO * 0.88f + 0.06f) * upperLidShadow;
+        float eyeSpecAO = saturate(pow(max(eyeAO, 0.001f), 1.5f) * 0.85f + 0.15f) * lerp(1.0f, 0.65f, smoothstep(0.05f, 0.45f, n.z));
+        float irisDiffuseScale = lerp(0.72f, pupilRamp * 0.56f, irisMask);
+        baseAlb = saturate(baseAlb * eyeDiffAO * irisDiffuseScale);
+
+        // Under-coat interface (`@1254..@1382`): sclera has `fUnder = 0` (matte under smooth wet cornea);
+        // iris has subtle pigmented under-coat specular (`F0_base * pupilRamp`).
+        effF0 = lerp(float3(0.002f, 0.002f, 0.002f), baseAlb * 0.08f * pupilRamp, irisMask) * eyeSpecAO;
+        effRough = lerp(0.55f, 0.35f, irisMask);
+
+        float corneaW = saturate(corneaCoatW * eyeSpecAO);
+        if (corneaW > 0.01f)
+        {
+            m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
+            m.darnerAux = corneaW;
+            m.darnerParam6 = clamp(rawRough * 0.24f, 0.045f, 0.10f);
+        }
+    }
+    else if (isHair)
+    {
+        // Exact GTA VI `a944b2f732760372.pixel.asm` Hair G-buffer decode:
+        // - Keep untouched linear `baseAlb` (`gbuf0.rgb`) so Chiang Eq. 6 `log2(baseAlb)` stays exact.
+        // - Keep `effRough >= 0.28` for DLSS-RR real skinned motion vectors (raw `rawRough` passed in `darnerParam6`).
+        // - Keep `trans = 0.08f` (modest backlit rim) so flush beard/eyebrow cards never punch rays through cheeks!
+        float specCavity = max(0.5f, saturate(21.5234489f * f0.r));
+        float f0Hair = specCavity * 0.0464609563f;
+
+        m.darnerMatClass = DARNER_BSDF_CLASS_HAIR;
+        m.darnerAux = hairAO;
+        m.darnerParam6 = rawRough;
+        effRough = clamp(rawRough, 0.28f, 0.72f);
+        effF0 = f0Hair.xxx;
+        trans = 0.08f;
+        m.transmissionColor = baseAlb;
+    }
+    else if (isClothSheen)
+    {
+        // Exact GTA VI `matId = 18` (`e719b4c6e4da60b5.pixel.asm`) & `matId = 19` (`5a53c4e2b9144bea.pixel.asm`):
+        // - `1 - gbuf1.r` (`rawRough`) is Charlie sheen roughness (smooth ~0.17 on satin quilts, ~0.80 on matte cotton).
+        // - `dryness = 1 - extra3.g` scales sheen strength; when strong satin sheen (`sheenMax > 0.02`) drives
+        //   `effF0`, preserve its Charlie sheen lobe roughness (`rawRough * 1.25 + 0.04`) instead of smearing
+        //   it to `0.88`, while zero-sheen dry cloth keeps `baseRoughDry`.
+        // - `extra4.ba` packs RGB555 IEC sRGB->linear `sheenColor * dryness`; bit 15 desaturates `matId 18`.
+        // - `F0_eff = lerp(f0, saturate(25 * f0 * sheenColor), w)` with exact `albedo_eff` energy conservation.
+        float dryness = 1.0f - saturate(extra3.g);
+        uint eb = (uint)round(saturate(extra4.b) * 255.0f);
+        uint ea = (uint)round(saturate(extra4.a) * 255.0f);
+        uint u16 = (ea << 8u) | eb;
+        float3 sheenSrgb = float3((float)(u16 & 31u), (float)((u16 >> 5u) & 31u), (float)((u16 >> 10u) & 31u)) * (1.0f / 31.0f);
+        float3 sheenColor = RageIecSrgbToLinear(sheenSrgb) * dryness;
+        float sheenMax = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+
+        float baseRoughDry = isClothSss ? saturate(gbuf2.g) : 0.88f;
+        // GTA VI `matId == 18` uses a broad, soft Charlie microfiber sheen lobe (no sharp Schlick mirror
+        // spike); keep GGX proxy roughness in soft woven-fabric range (`0.50..0.92`) and dielectric fabric
+        // sheen F0 `<= 0.14` so satin quilts never mirror windows like wet plastic (`ch2-sarc0001`).
+        float sheenLobeRough = clamp(rawRough * 1.10f + 0.36f, 0.50f, 0.92f);
+        float dryRough = isClothSss
+            ? baseRoughDry
+            : lerp(baseRoughDry, sheenLobeRough, smoothstep(0.02f, 0.18f, sheenMax));
+        effRough = clamp(lerp(rawRough, dryRough, dryness), 0.045f, 1.0f);
+
+        float3 sheenSpecF0 = min(saturate(25.0f * f0 * sheenColor), float3(0.14f, 0.14f, 0.14f));
+        if (!isClothSss && ((u16 & 0x8000u) != 0u))
+        {
+            float luma = dot(sheenSpecF0, float3(0.2125f, 0.7154f, 0.0721f));
+            sheenSpecF0 = lerp(sheenSpecF0, luma.xxx, 0.5f);
+        }
+        float wSheen = isClothSss ? (smoothstep(0.0f, 1.0f, saturate(33.333f * sheenMax)) * dryness) : dryness;
+        effF0 = lerp(f0, sheenSpecF0, wSheen);
+
+        float f0BaseMax = max(f0.r, max(f0.g, f0.b));
+        float f0EffMax = max(effF0.r, max(effF0.g, effF0.b));
+        baseAlb = saturate((baseAlb / max(1e-4f, 1.0f - f0BaseMax)) * saturate(1.0f - f0EffMax));
+
+        trans *= dryness;
+        if (trans > 0.004f)
+            baseAlb *= (1.0f - 0.6f * saturate(2.0f * trans));
+    }
+    else if (isSkin)
+    {
+        // Exact GTA VI `TL_PS_PBR_MATERIAL_SKIN_42ad1e50` (`01999631eaafe981`) Human Skin (`matId == 29`):
+        // - Lobe 1: `rough1 = 1 - gbuf1.r`, Lobe 2: `rough2 = extra4.g`, masked by `1 - gbuf2.a`, full RGB `F0`
+        // - Baked 6-bit cavity/socket/nostril/lip-seam AO (`PS_DeferredPedTexturedNC_e02782fe @826C`,
+        //   `TL_PS_PBR_MATERIAL_SKIN @0690/@5D68`): when `(Extra4.r & 0x80) != 0` and `(Extra3.r & 0x80) != 0`,
+        //   `bakedAO = (Extra3.r & 63) / 63.0` (`diffuse *= bakedAO`, `spec *= pow(bakedAO, 0.25)`).
+        // - Backlit SSS (`@0F60..@102C`): `Extra4.a` is thinness (`0` on thick cheeks/nose, `>0` on thin ears/nostril rim).
+        //   Front-hemisphere diffuse is NEVER reduced by `diffTrans` (handled in `StandardBSDF.hlsli`!).
+        // - Wet/sweat normal blend from `gbuf5` (`002e93a6` L1533-1565)
+        uint e4r = (uint)round(saturate(extra4.r) * 255.0f);
+        uint e3r = (uint)round(saturate(extra3.r) * 255.0f);
+        float skinAO = (((e4r & 0x80u) != 0u) && ((e3r & 0x80u) != 0u))
+            ? ((float)(e3r & 63u) * (1.0f / 63.0f))
+            : 1.0f;
+
+        baseAlb *= lerp(0.15f, 1.0f, skinAO);
+        effF0 = f0 * pow(max(skinAO, 0.04f), 0.25f);
+
+        m.darnerMatClass = DARNER_BSDF_CLASS_SKIN;
+        m.darnerAux = 1.0f - saturate(gbuf2.a);
+        m.darnerParam6 = saturate(extra4.g);
+        effRough = clamp(rawRough, 0.045f, 1.0f);
+        if (wetCoat > 0.004f)
+            n = normalize(lerp(n, nWet, wetCoat));
+
+        float sssBack = saturate(extra4.a);
+        if (sssBack > 0.004f)
+        {
+            // Exact retail `01999631` backlit Burley transmission driven by live `t_RageSssProfiles[profId]`
+            // (millimeter `invD_mm` at `+0`, `backOffsetGamma` at `+36`, `min/maxBackOffset` (m) at `+40/+44`).
+            // Zero `* 5.0` amplification and zero 6x-inflated fallback `d_rgb` -> deep crimson-red ear rim
+            // instead of clipped orange-yellow!
+            float3 invD_mm = float3(0.556f, 2.880f, 4.561f); // Jason profile 6 fallback (1/mm)
+            float backGamma = 1.30f;
+            float minD_mm = 0.5f;
+            float maxD_mm = 40.0f;
+            uint profId = ((uint)round(saturate(extra4.r) * 255.0f)) & 127u;
+            uint profBytes = 0u;
+            t_RageSssProfiles.GetDimensions(profBytes);
+            uint profOff = profId * 48u;
+            if (profId > 0u && profOff + 48u <= profBytes)
+            {
+                float4 pw0 = asfloat(t_RageSssProfiles.Load4(profOff + 0u));
+                float4 pw2 = asfloat(t_RageSssProfiles.Load4(profOff + 32u));
+                if (all(isfinite(pw0.xyz)) && all(pw0.xyz > 1e-4f) && all(pw0.xyz < 1000.0f))
+                    invD_mm = pw0.xyz;
+                if (isfinite(pw2.y) && pw2.y > 0.05f && pw2.y < 10.0f)
+                    backGamma = pw2.y;
+                if (isfinite(pw2.z) && isfinite(pw2.w) && pw2.w > pw2.z && pw2.w <= 0.25f)
+                {
+                    minD_mm = max(pw2.z * 1000.0f, 0.5f);
+                    maxD_mm = max(pw2.w * 1000.0f, minD_mm + 1.0f);
+                }
+            }
+            float d_mm = lerp(minD_mm, maxD_mm, pow(max(0.0f, 1.0f - sssBack), backGamma));
+            float3 uBurley = exp2(-0.48089835f * d_mm * invD_mm);
+            float3 tBurley = 0.25f * uBurley * (uBurley * uBurley + 3.0f);
+            trans = saturate(sssBack);
+            m.transmissionColor = saturate(baseAlb * tBurley);
+        }
+    }
+    else if (wetCoat > 0.004f && !isClearcoat)
+    {
+        // Exact GTA VI `05a8a301c0003780.pixel.asm` Two-Lobe Water Coat / Standing Puddles:
+        // - Transform substrate `F0` from air->water interface (IOR 1.33, lines 1628-1668)
+        // - Keep substrate `effRough = rawRough` and untouched `baseAlb` (zero double-darkening!)
+        // - Pass `wetCoat` & `r_wet = lerp(rawRough, 0.14 * (1 - puddleFactor), wetCoat^2)` to
+        //   `DarnerFalcorBSDF` (`DARNER_BSDF_CLASS_WETCOAT`) for separate `F0 = 0.02` water coat +
+        //   `(1 - F_water * wetCoat)` transparent under-coat transmission!
+        float3 sqF0 = sqrt(max(effF0, 0.0f.xxx));
+        float3 rUnder = saturate((2.33f * sqF0 - 0.33f) / max(2.33f - 0.33f * sqF0, 1e-4f));
+        effF0 = lerp(effF0, rUnder * rUnder, wetCoat);
+        float rWet = lerp(rawRough, 0.14f * (1.0f - puddleFactor), wetCoat * wetCoat);
+        m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
+        m.darnerAux = wetCoat;
+        m.darnerParam6 = clamp(rWet, 0.045f, 1.0f);
+    }
+
+    // Physical thin-surface transmission color (chlorophyll foliage & translucent curtains/plastics).
+    // NOTE: `Extra3.ba` is 16-bit Entity ID (NEVER sky visibility!), so separate waxy outdoor palm
+    // fronds (`matId 5`, `rawRough < 0.85` + green chlorophyll chroma) from matte indoor green curtains
+    // (`rawRough >= 0.90`, `ch2-sarc0001`) using physical roughness + pigment directly.
+    float3 transCol = (isHair || isSkin) ? m.transmissionColor : baseAlb;
+    bool isVegTrans = isVeg
+        || (m.matId == 5u && trans > 0.004f && rawRough < 0.85f
+            && baseAlb.g > baseAlb.r * 1.10f && baseAlb.g > baseAlb.b * 1.35f);
+    if (isVegTrans)
+    {
+        if (trans > 0.004f)
+            trans = clamp(trans * 0.92f, 0.42f, 0.62f);
+        else
+            trans = 0.38f;
+        transCol = saturate(pow(max(baseAlb, 0.005f.xxx), 0.60f.xxx) * float3(1.22f, 1.25f, 0.62f));
+    }
+    else if (!isHair && !isSkin && trans > 0.004f)
+    {
+        trans = saturate(trans) * 0.45f;
+    }
+
+    // Upstream RTXPT v1.9.0 (`PathTracerHandleHit.hlsli:434-470` + `DenoisingGuidesBaker.hlsl:429,477`)
+    // splits surfaces with `fp16(roughness) < kMinRoughness (0.04f)` into Plane 1 (`DeltaReflection`).
+    // Keep `0.0f` delta roughness ONLY for pure metals (`metal > 0.80f`, zero diffuse); clamp opaque
+    // dielectrics to `0.045f` (`fp16(0.045) = 0.04498 > 0.040`).
+    float minRough = (metal > 0.80f) ? 0.0f : 0.045f;
+    m.normalW = n;
+    m.diffuse = baseAlb;
+    m.specularF0 = saturate(effF0);
+    m.roughness = clamp(effRough, minRough, 1.0f);
+    m.metallic = metal;
+    m.translucency = trans;
+    m.transmissionColor = transCol;
+    m.emissive = isEmissive ? min(RageDecodeRgb9e5(extra4), 50.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
+    m.hairHeadNormalW = nHeadOut;
+    m.hairTangentW = tStrand;
+    return m;
+}
+
+inline StandardBSDFData RageMakeStandardBSDF(RageDecodedMaterial m)
+{
+    lpfloat diffTrans = (lpfloat)saturate(m.translucency);
+    // CRITICAL (`StandardBSDF.hlsli:106` & `BxDF.hlsli:845`): unmodified RTXPT-v2 expects `data.Diffuse()`
+    // to already be energy-conserved by `(1 - metallic)`! Passing unweighted `m.diffuse` leaked bright
+    // diffuse albedo into DLSS-RR `u_RRDiffuseAlbedo` on pure chrome & washed out metallic reflections.
+    float invMetal = 1.0f - saturate(m.metallic);
+    float3 energyConservedDiffuse = m.diffuse * invMetal;
+    float3 energyConservedTrans = m.transmissionColor * invMetal;
+    return StandardBSDFData::make(
+        (lpfloat3)energyConservedDiffuse,
+        (lpfloat3)m.specularF0,
+        (lpfloat)m.roughness,
+        (lpfloat)m.metallic,
+        (lpfloat3)energyConservedTrans,
+        diffTrans,
+        (lpfloat)0.0f);
+}
+
+// Proactive Material Coverage Status (`mat_audit.rs` 1:1 mirror):
+//   0 = Handled (fully decoded), 1 = Approx (single-lobe multi-layer), 2 = Unhandled (unknown matFlags bits!).
+static const uint RAGE_MAT_FULLY_HANDLED_MASK =
+    RAGE_MAT_TRANSLUCENT | RAGE_MAT_PACKED_A4 | RAGE_MAT_EMISSIVE | RAGE_MAT_DUAL_LAYER
+    | RAGE_MAT_WET_COAT | RAGE_MAT_WET_PUDDLE | RAGE_MAT_ANISO_BASE | RAGE_MAT_SHEEN_FOL | RAGE_MAT_SPECIAL9;
+static const uint RAGE_MAT_APPROX_LAYER_MASK =
+    RAGE_MAT_CLEARCOAT | RAGE_MAT_CLOTH | RAGE_MAT_HAIR | RAGE_MAT_EYE_CORNEA | RAGE_MAT_SKIN | RAGE_MAT_SSS;
+static const uint RAGE_MAT_ACCOUNTED_MASK = RAGE_MAT_FULLY_HANDLED_MASK | RAGE_MAT_APPROX_LAYER_MASK;
+
+inline uint RageMatCoverageStatus(uint matId, uint matFlags)
+{
+    if ((matFlags & ~RAGE_MAT_ACCOUNTED_MASK) != 0u)
+        return 2u; // Unhandled flag bits
+    if ((matFlags & RAGE_MAT_APPROX_LAYER_MASK) != 0u)
+        return 1u; // Approximated multi-layer / specialized lobe
+    return 0u;     // Handled
+}
+
+inline uint RagePackRgba8(float4 v)
+{
+    uint4 b = (uint4)round(saturate(v) * 255.0f);
+    return (b.x & 0xFFu) | ((b.y & 0xFFu) << 8u) | ((b.z & 0xFFu) << 16u) | ((b.w & 0xFFu) << 24u);
+}
+
+// --- Unified Secondary BVH Material Decoder (shared by PathTracerSurfaceBridgeDonut, V2RestirPtBridge, V2WaterRefl) ---
+
+inline bool RageLookupMaterialSidecar(uint routeIdx, uint diffuseSrv, out RageMaterialSidecar outSidecar)
+{
+    outSidecar = t_RageMaterialSidecar[routeIdx & 0x3FFFu];
+    if (((outSidecar.pbrPacked0 & 1u) != 0u) && outSidecar.diffuseSrvCheck == diffuseSrv)
+        return true;
+    if (diffuseSrv >= 16u)
+    {
+        uint base = (diffuseSrv * 2654435761u) & 65535u;
+        [unroll]
+        for (uint p = 0u; p < 8u; ++p)
+        {
+            RageMaterialSidecar cand = t_RageMaterialSidecar[16384u + ((base + p) & 65535u)];
+            if (cand.diffuseSrvCheck == 0u)
+                break;
+            if (((cand.pbrPacked0 & 1u) != 0u) && cand.diffuseSrvCheck == diffuseSrv)
+            {
+                outSidecar = cand;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Decode RAGE routing record `+88` (`d[22]`) packed RGB9E5-like sign-magnitude flat color (`6d7fe7745ab9c6d8:11460`).
+inline bool RageDecodePackedRoutingColor(uint packed, out float3 color)
+{
+    color = float3(0.0f, 0.0f, 0.0f);
+    if (packed == 0u)
+        return false;
+    uint wB = packed;
+    uint wG = packed >> 9u;
+    uint wR = packed >> 18u;
+    float scale = exp2((float)((int)(packed >> 27u) - 24));
+    float r = (((wR & 1u) != 0u) ? -1.0f : 1.0f) * (float)(wR & 510u) * scale;
+    float g = (((wG & 1u) != 0u) ? -1.0f : 1.0f) * (float)(wG & 510u) * scale;
+    float b = (((wB & 1u) != 0u) ? -1.0f : 1.0f) * (float)(wB & 510u) * scale;
+    float3 c = float3(r, g, b);
+    if (!all(isfinite(c)) || !any(c > 1e-4f))
+        return false;
+    color = saturate(c);
+    return true;
+}
+
+// Exact GTA VI Ped 2D `TintPaletteTex` lookup (`97704fab33fefab6.pixel.asm` @ 0x01B8..0x055C).
+inline bool RageEvaluatePed2DPaletteTint(
+    float3 diffRgb,
+    uint tintSrv,
+    uint packedRows,
+    uint heapLim,
+    out float3 outRgb)
+{
+    outRgb = diffRgb;
+    if (tintSrv < 36u || tintSrv >= heapLim)
+        return false;
+    uint row0 = packedRows & 0xFFu;
+    uint row1 = (packedRows >> 8u) & 0xFFu;
+    uint row2 = (packedRows >> 16u) & 0xFFu;
+    if (row0 == 0xFFu)
+        return false;
+    Texture2D<float4> pal2D = ResourceDescriptorHeap[NonUniformResourceIndex(tintSrv)];
+    uint w = 0u, h = 0u, levels = 0u;
+    pal2D.GetDimensions(0u, w, h, levels);
+    if (w == 0u || h == 0u || row0 >= h)
+        return false;
+    float invH = 1.0f / (float)h;
+    float u = saturate(diffRgb.g);
+    float3 col = pal2D.SampleLevel(s_LinearClampSampler, float2(u, ((float)row0 + 0.5f) * invH), 0.0f).rgb;
+    if (row1 != 0xFFu && row1 != row0 && row1 < h)
+    {
+        float3 c1 = pal2D.SampleLevel(s_LinearClampSampler, float2(u, ((float)row1 + 0.5f) * invH), 0.0f).rgb;
+        col = lerp(col, c1, saturate(diffRgb.r));
+    }
+    if (row2 != 0xFFu && row2 < h)
+    {
+        float3 c2 = pal2D.SampleLevel(s_LinearClampSampler, float2(u, ((float)row2 + 0.5f) * invH), 0.0f).rgb;
+        col = lerp(col, c2, saturate(diffRgb.b));
+    }
+    if (!all(isfinite(col)))
+        return false;
+    outRgb = saturate(col);
+    return true;
+}
+
+inline float3 RageEvalStudioPedGrad3(uint off, float t, out float alphaOut)
+{
+    uint3 c = t_StudioPedMat.Load3(off);
+    float3 c0 = float3((float)(c.x & 0xFFu), (float)((c.x >> 8u) & 0xFFu), (float)((c.x >> 16u) & 0xFFu)) * (1.0f / 255.0f);
+    float3 c1 = float3((float)(c.y & 0xFFu), (float)((c.y >> 8u) & 0xFFu), (float)((c.y >> 16u) & 0xFFu)) * (1.0f / 255.0f);
+    float3 c2 = float3((float)(c.z & 0xFFu), (float)((c.z >> 8u) & 0xFFu), (float)((c.z >> 16u) & 0xFFu)) * (1.0f / 255.0f);
+    alphaOut = (float)((c.y >> 24u) & 0xFFu) * (1.0f / 255.0f);
+    float ct = saturate(t);
+    return (ct < 0.5f) ? lerp(c0, c1, ct * 2.0f) : lerp(c1, c2, (ct - 0.5f) * 2.0f);
+}
+
+// Exact GTA VI `PS_StudioPedTextured_Eight` (`1144bd85b1f78e34.pixel.asm`) 8-layer clothing/skin decoder.
+inline bool RageEvaluateStudioPedMaterial(
+    uint studioOff,
+    float2 uv0,
+    float mipLevel,
+    uint heapLim,
+    bool wantDetail,
+    out float3 outAlb,
+    out float outRough,
+    out float outMetal)
+{
+    outAlb = float3(0.5f, 0.5f, 0.5f);
+    outRough = 0.65f;
+    outMetal = 0.0f;
+    uint studioBytes = 0u;
+    t_StudioPedMat.GetDimensions(studioBytes);
+    if (studioBytes < 3840u || studioOff + 3840u > studioBytes || heapLim <= 1024u)
+        return false;
+
+    uint layerMaskSrv = t_StudioPedMat.Load(studioOff + 0u) & 0x07FFFFFFu;
+    uint layerIdx = 0u;
+    if (layerMaskSrv >= 36u && layerMaskSrv < heapLim)
+    {
+        Texture2D<float4> maskTex = ResourceDescriptorHeap[NonUniformResourceIndex(layerMaskSrv)];
+        float maskR = saturate(maskTex.SampleLevel(s_MaterialSampler, uv0, mipLevel).r);
+        layerIdx = min(7u, (uint)(maskR * 63.0f));
+    }
+    uint L = studioOff + (layerIdx << 4u);
+
+    float3 rowU = asfloat(t_StudioPedMat.Load3(L + 528u));
+    float3 rowV = asfloat(t_StudioPedMat.Load3(L + 656u));
+    float2 uvLayer = (all(isfinite(rowU)) && all(isfinite(rowV)) && (dot(rowU.xy, rowU.xy) > 1e-6f || dot(rowV.xy, rowV.xy) > 1e-6f))
+        ? float2(dot(rowU.xy, uv0) + rowU.z, dot(rowV.xy, uv0) + rowV.z)
+        : uv0;
+
+    uint layerTexSrv = t_StudioPedMat.Load(L + 1936u) & 0x07FFFFFFu;
+    float4 layerTex = float4(0.65f, 0.5f, 1.0f, 1.0f);
+    if (layerTexSrv >= 36u && layerTexSrv < heapLim)
+    {
+        Texture2D<float4> lTex = ResourceDescriptorHeap[NonUniformResourceIndex(layerTexSrv)];
+        float4 s = lTex.SampleLevel(s_MaterialSampler, uvLayer, mipLevel);
+        if (all(isfinite(s)))
+            layerTex = s;
+    }
+    float t = saturate(layerTex.g);
+
+    float gradA = 0.0f;
+    float3 gradRGB = RageEvalStudioPedGrad3(L + 2320u, t, gradA);
+    float albedoScale = asfloat(t_StudioPedMat.Load(L + 152u));
+    if (!isfinite(albedoScale) || albedoScale <= 0.0f || albedoScale > 8.0f)
+        albedoScale = 1.0f;
+    float3 albedo = albedoScale * lerp(t.xxx, gradRGB, gradA);
+
+    uint detailDisable = wantDetail ? (t_StudioPedMat.Load(studioOff + 0xE10u) & 1u) : 1u;
+    float detailMasks[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (detailDisable == 0u)
+    {
+        [unroll]
+        for (uint k = 0u; k < 4u; ++k)
+        {
+            uint dSrv = t_StudioPedMat.Load(L + 2064u + k * 4u) & 0x07FFFFFFu;
+            float strength = asfloat(t_StudioPedMat.Load(L + 924u + k * 256u));
+            if (dSrv >= 36u && dSrv < heapLim && isfinite(strength) && strength > 1e-4f)
+            {
+                Texture2D<float4> dTex = ResourceDescriptorHeap[NonUniformResourceIndex(dSrv)];
+                float m = saturate(dTex.SampleLevel(s_MaterialSampler, uv0, mipLevel).r);
+                uint invBit = (t_StudioPedMat.Load(L + 796u + k * 256u) >> 2u) & 1u;
+                m = (invBit != 0u) ? (1.0f - m) : m;
+                float wm = saturate(m * strength);
+                detailMasks[k] = wm;
+                float dGradA = 0.0f;
+                float3 dGradRGB = RageEvalStudioPedGrad3(L + 2576u + k * 128u, t, dGradA);
+                float multK = asfloat(t_StudioPedMat.Load(L + 1808u + k * 4u));
+                if (!isfinite(multK) || multK <= 0.0f || multK > 8.0f)
+                    multK = 1.0f;
+                albedo = lerp(albedo, multK * dGradRGB, wm * dGradA);
+            }
+        }
+    }
+
+    float wearStrength = wantDetail ? asfloat(t_StudioPedMat.Load(studioOff + 0xE20u)) : 0.0f;
+    uint wearGradMid = t_StudioPedMat.Load(L + 2452u);
+    if (isfinite(wearStrength) && wearStrength > 1e-4f && wearGradMid != 0u)
+    {
+        uint baseTexSrv = t_StudioPedMat.Load(studioOff + 8u) & 0x07FFFFFFu;
+        float wearMask = 1.0f;
+        if (baseTexSrv >= 36u && baseTexSrv < heapLim)
+        {
+            Texture2D<float4> bTex = ResourceDescriptorHeap[NonUniformResourceIndex(baseTexSrv)];
+            wearMask = saturate(bTex.SampleLevel(s_MaterialSampler, uv0, mipLevel).r);
+        }
+        float wGradA = 0.0f;
+        float3 wGradRGB = RageEvalStudioPedGrad3(L + 2448u, t, wGradA);
+        float3 wearAlb = albedoScale * lerp(t.xxx, wGradRGB, wGradA);
+        if (detailDisable == 0u)
+        {
+            [unroll]
+            for (uint k = 0u; k < 4u; ++k)
+            {
+                if (detailMasks[k] > 1e-4f)
+                {
+                    float wdA = 0.0f;
+                    float3 wdRGB = RageEvalStudioPedGrad3(L + 3088u + k * 128u, t, wdA);
+                    float multK = asfloat(t_StudioPedMat.Load(L + 1808u + k * 4u));
+                    if (!isfinite(multK) || multK <= 0.0f || multK > 8.0f)
+                        multK = 1.0f;
+                    wearAlb = lerp(wearAlb, multK * wdRGB, detailMasks[k] * wdA);
+                }
+            }
+        }
+        albedo = lerp(albedo, wearAlb, saturate(wearStrength * wearMask));
+    }
+
+    float rScale = asfloat(t_StudioPedMat.Load(L + 144u));
+    outRough = (isfinite(rScale) && rScale > 0.0f && rScale <= 4.0f) ? clamp(rScale * layerTex.r, 0.06f, 0.96f) : 0.65f;
+    uint layerFlags = t_StudioPedMat.Load(L + 16u);
+    if ((layerFlags & 2u) != 0u)
+    {
+        float mScale = asfloat(t_StudioPedMat.Load(L + 404u));
+        float mTex = 1.0f;
+        if ((layerFlags & (1u << 19u)) != 0u)
+        {
+            uint mSrv = t_StudioPedMat.Load(L + 1944u) & 0x07FFFFFFu;
+            if (mSrv >= 36u && mSrv < heapLim)
+            {
+                Texture2D<float4> mt = ResourceDescriptorHeap[NonUniformResourceIndex(mSrv)];
+                mTex = saturate(mt.SampleLevel(s_MaterialSampler, uvLayer, mipLevel).r);
+            }
+        }
+        outMetal = isfinite(mScale) ? saturate(mScale * mTex) : 0.0f;
+    }
+
+    if (!all(isfinite(albedo)))
+        return false;
+    outAlb = saturate(albedo);
+    return true;
+}
+
+inline float3 RageSrgbToLinearExact(float3 c)
+{
+    c = saturate(c);
+    float3 lo = c * (1.0f / 12.92f);
+    float3 hi = pow(max((c + 0.055f) * (1.0f / 1.055f), 0.0f.xxx), 2.4f.xxx);
+    return float3(
+        (c.r > 0.04045f) ? hi.r : lo.r,
+        (c.g > 0.04045f) ? hi.g : lo.g,
+        (c.b > 0.04045f) ? hi.b : lo.b);
+}
+
+inline float4 RageUnpackUnorm8x4(uint p)
+{
+    return float4(
+        (float)(p & 0xFFu),
+        (float)((p >> 8u) & 0xFFu),
+        (float)((p >> 16u) & 0xFFu),
+        (float)((p >> 24u) & 0xFFu)) * (1.0f / 255.0f);
+}
+
+// Retail GTA VI `standard_vehicle_2lyr*` live GPU procedural vehicle/boat paint decoder:
+// Reads `vcol0.a` (`paintId`) -> `t_RageAttributes[instIdx][+48]` (`paintLutSrv` bindless ByteAddressBuffer) ->
+// `paintSlot = baseIdx + localIdx` -> `t_VehPaintFlags[paintSlot]` (`t51`) & `t_VehPaintMat[paintSlot*3 + 0..2]` (`t50`),
+// with 2D_ARRAY finish LUT fallback via `t_RageMatHeap[R[+0x40] + 0x20]` (`t49`) and live metallic/roughness/clearcoat!
+inline bool RageEvaluateVehiclePaintGpu(
+    uint instanceIndex,
+    uint routeBase,
+    uint vcol0Word,
+    float3 N,
+    float3 V,
+    float2 uv,
+    float mipLevel,
+    uint heapLim,
+    uint fallbackSpecSrv,
+    bool wantDetail,
+    out float3 outAlb,
+    out float outMetal,
+    out float outRough)
+{
+    outAlb = float3(0.5f, 0.5f, 0.5f);
+    outMetal = 0.0f;
+    outRough = 0.25f;
+
+    uint vpmWord = g_MiniConst.params.y & 0xFFFFu;
+    uint vpfWord = (g_MiniConst.params.y >> 16u) & 0xFFFFu;
+    uint vpmStride = vpmWord & 0x3FFFu;
+    uint vpfStride = vpfWord & 0x3FFFu;
+    uint vpmShift = ((vpmWord >> 14u) & 3u) * 4u;
+    uint vpfShift = ((vpfWord >> 14u) & 3u) * 4u;
+    if (vpmStride < 76u || vpfStride < 92u || heapLim <= 1024u)
+        return false;
+
+    uint attrBytes = 0u, vpmBytes = 0u, vpfBytes = 0u;
+    t_RageAttributes.GetDimensions(attrBytes);
+    t_VehPaintMat.GetDimensions(vpmBytes);
+    t_VehPaintFlags.GetDimensions(vpfBytes);
+    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+    uint entitySlot = (instID >> 10u) & 0x1FFFu;
+    uint attrBase = entitySlot * 68u;
+    if (attrBase + 52u > attrBytes)
+        return false;
+
+    uint paintLutSrv = t_RageAttributes.Load(attrBase + 48u) & 0x07FFFFFFu;
+    if (paintLutSrv < 16u || paintLutSrv >= heapLim)
+        return false;
+    uint pShift = t_ViewShifts.Load(paintLutSrv * 4u);
+    if ((pShift & 0x80u) != 0u)
+        return false;
+
+    uint paintId = (vcol0Word >> 24u) & 0xFFu;
+    ByteAddressBuffer paintLut = ResourceDescriptorHeap[NonUniformResourceIndex(paintLutSrv)];
+    uint localIdx = paintLut.Load(paintId * 4u + pShift);
+    localIdx = (localIdx < 256u) ? localIdx : 0u;
+    uint baseIdx = paintLut.Load(256u * 4u + pShift);
+    uint paintSlot = baseIdx + (localIdx & 0xFFu);
+
+    uint vpfOff = vpfShift + paintSlot * vpfStride;
+    uint pBase = paintSlot * 3u;
+    uint pOff0 = vpmShift + pBase * vpmStride;
+    uint pOff1 = vpmShift + (pBase + 1u) * vpmStride;
+    uint pOff2 = vpmShift + (pBase + 2u) * vpmStride;
+    if (vpfOff + 52u > vpfBytes || pOff2 + 64u > vpmBytes)
+        return false;
+
+    uint paintFlags = t_VehPaintFlags.Load(vpfOff + 48u);
+    float gradT = ((paintFlags & (1u << 6u)) != 0u) ? saturate(dot(N, V)) : 0.5f;
+
+    float3 paintRgbSrgb = RageUnpackUnorm8x4(t_VehPaintMat.Load(pOff0 + 16u)).rgb;
+    float3 baseColor = float3(0.0f, 0.0f, 0.0f);
+    bool haveColor = false;
+    if (any(paintRgbSrgb > 1e-4f))
+    {
+        baseColor = RageSrgbToLinearExact(paintRgbSrgb);
+        haveColor = true;
+    }
+    else
+    {
+        uint matHeapBytes = 0u;
+        t_RageMatHeap.GetDimensions(matHeapBytes);
+        uint matTexOff = t_RageRouting.Load(routeBase + 64u);
+        if (matTexOff + 0x24u <= matHeapBytes)
+        {
+            uint lut2dArrSrv = t_RageMatHeap.Load(matTexOff + 0x20u) & 0x07FFFFFFu;
+            if (lut2dArrSrv >= 16u && lut2dArrSrv < heapLim)
+            {
+                uint lutPacked = t_VehPaintMat.Load(pOff0 + 20u);
+                float lutRow = ((float)(lutPacked & 0xFFu) + 0.5f) * (1.0f / 256.0f);
+                float lutSlice = (float)((lutPacked >> 8u) & 0xFFu);
+                Texture2DArray<float4> lutTex = ResourceDescriptorHeap[NonUniformResourceIndex(lut2dArrSrv)];
+                float3 lutRgb = lutTex.SampleLevel(s_LinearClampSampler, float3(gradT, lutRow, lutSlice), 0.0f).rgb;
+                if (all(isfinite(lutRgb)))
+                {
+                    baseColor = saturate(lutRgb);
+                    haveColor = true;
+                }
+            }
+        }
+    }
+
+    if ((paintFlags & (1u << 28u)) != 0u)
+    {
+        float w0 = saturate(1.0f - 2.0f * gradT);
+        float w1 = saturate(1.0f - abs(gradT - 0.5f) * 2.0f);
+        float w2 = saturate((gradT - 0.5f) * 2.0f);
+        float3 g0 = RageSrgbToLinearExact(RageUnpackUnorm8x4(t_VehPaintMat.Load(pOff0 + 4u)).rgb);
+        float3 g1 = RageSrgbToLinearExact(RageUnpackUnorm8x4(t_VehPaintMat.Load(pOff1 + 4u)).rgb);
+        float3 g2 = RageSrgbToLinearExact(RageUnpackUnorm8x4(t_VehPaintMat.Load(pOff2 + 4u)).rgb);
+        baseColor = saturate(g0 * w0 + g1 * w1 + g2 * w2);
+        haveColor = true;
+    }
+
+    if (!haveColor)
+        return false;
+
+    // Sample vehicle PRM texture (`R[+0x40] + 0x44` in `t_RageMatHeap`, or fallback `sidecar.specSrv`)
+    // on sharp/specular hits only (on diffuse GI bounces, average metallic/roughness is exact).
+    float2 specRg = float2(0.5f, 0.5f);
+    if (wantDetail)
+    {
+        uint specSrv = fallbackSpecSrv;
+        uint matHeapBytes = 0u;
+        t_RageMatHeap.GetDimensions(matHeapBytes);
+        uint matTexOff = t_RageRouting.Load(routeBase + 64u);
+        if (matTexOff + 0x48u <= matHeapBytes)
+        {
+            uint heapSpecSrv = t_RageMatHeap.Load(matTexOff + 0x44u) & 0x07FFFFFFu;
+            if (heapSpecSrv >= 16u && heapSpecSrv < heapLim)
+                specSrv = heapSpecSrv;
+        }
+        if (specSrv >= 16u && specSrv < heapLim)
+        {
+            Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(specSrv)];
+            float2 sr = specTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rg;
+            if (all(isfinite(sr)))
+                specRg = saturate(sr);
+        }
+    }
+
+    float4 mr = RageUnpackUnorm8x4(t_VehPaintMat.Load(pOff0 + 24u));
+    uint ccPacked = t_VehPaintMat.Load(pOff0 + 60u);
+    float rMin = mr.z;
+    float rMax = mr.w;
+    if (((ccPacked >> 24u) & 1u) != 0u)
+    {
+        float rOv = (float)((ccPacked >> 16u) & 0xFFu) * (1.0f / 255.0f);
+        rMin = rOv;
+        rMax = rOv;
+    }
+    float metallic = lerp(mr.x, mr.y, specRg.x);
+    float roughness = lerp(rMin, rMax, specRg.y);
+    float ccWeight = (float)(ccPacked & 0xFFu) * (1.0f / 255.0f);
+    float ccRough = (float)((ccPacked >> 8u) & 0xFFu) * (1.0f / 255.0f);
+    if (ccWeight > 0.0f)
+        roughness = lerp(roughness, max(0.015f, ccRough * ccRough), ccWeight);
+
+    outAlb = saturate(baseColor);
+    outMetal = saturate(metallic);
+    outRough = clamp(roughness, 0.045f, 0.96f);
+    return true;
+}
+
+// Unified pure-physical secondary BVH surface decoder (`t_RageRouting` 116B + `t_RageMaterialSidecar` +
+// `t_StudioPedMat` + `t_RageAttributes[+16]` tree impostors + smooth vertex normals + live Stage-2 GPU tables).
+// Shared 1:1 by `PathTracerSurfaceBridgeDonut.hlsli`, `V2RestirPtBridge.hlsli`, and `V2WaterRefl.hlsl`.
+inline void RageDecodeSecondarySurface(
+    uint instanceIndex,
+    uint geometryIndex,
+    uint triangleIndex,
+    float2 bary,
+    float3x4 objToWorld,
+    float3 rayDir,
+    bool hasTriVerts,
+    float3 w0,
+    float3 w1,
+    float3 w2,
+    float3 faceN,
+    uint routeIdx,
+    float mipLevel,
+    bool wantDetail,
+    out RageDecodedMaterial mat,
+    out bool outSampledTex,
+    out uint outRejectMask)
+{
+    const float3 V = -rayDir;
+    const uint routeBase = routeIdx * 116u;
+    const uint heapLim = RageViewHeapLimit();
+
+    mat.matId = 0u;
+    mat.matFlags = 0u;
+    mat.diffuse = float3(0.32f, 0.31f, 0.29f);
+    mat.specularF0 = float3(0.04f, 0.04f, 0.04f);
+    mat.roughness = 0.55f;
+    mat.metallic = 0.0f;
+    mat.normalW = faceN;
+    mat.translucency = 0.0f;
+    mat.transmissionColor = mat.diffuse;
+    mat.emissive = float3(0.0f, 0.0f, 0.0f);
+    outSampledTex = false;
+    outRejectMask = 0u;
+
+    uint word0 = t_RageRouting.Load(routeBase + 0u);
+    uint routeFlags = t_RageRouting.Load(routeBase + 4u);
+    uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
+    float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
+    bool hasCutoff = (rawCutoff > 0.0f && isfinite(rawCutoff));
+    if (hasCutoff)
+        outRejectMask |= 1u << 5u;
+
+    RageMaterialSidecar sidecar;
+    bool isStrandHair = (diffSlot == 0u) && ((routeFlags & 0x08u) != 0u);
+    bool hasSidecar = ((diffSlot >= 16u && diffSlot < heapLim) || isStrandHair)
+        && RageLookupMaterialSidecar(routeIdx, diffSlot, sidecar);
+    bool isPedEntity = hasSidecar && ((sidecar.pbrPacked0 & 64u) != 0u);
+    uint schemaKind = hasSidecar ? ((sidecar.shaderTypeFlags >> 16u) & 3u) : 0u;
+    uint typeId = hasSidecar ? (sidecar.shaderTypeFlags & 0xFFFFu) : 0u;
+    bool hasStudioPed = hasSidecar && ((sidecar.pbrPacked0 & 32u) != 0u);
+    bool hasPedTint = hasSidecar && !hasStudioPed && ((sidecar.pbrPacked0 & 16u) != 0u) && (sidecar.tintSrv >= 36u && sidecar.tintSrv < heapLim);
+    bool hasCbvTint = hasSidecar && ((sidecar.pbrPacked0 & 128u) != 0u);
+    bool isPedHair = isStrandHair || (isPedEntity && !hasStudioPed && !hasPedTint && (hasCbvTint || hasCutoff));
+    bool isVehShader = (schemaKind == 1u) || (typeId == 478u) || (diffSlot == 31u);
+    bool isVehDummyWhite = (typeId == 478u) || (diffSlot == 31u);
+    bool diffIsNonAlbedo = hasSidecar && ((sidecar.shaderTypeFlags & (1u << 19u)) != 0u);
+
+    float3 cbvTint = float3(1.0f, 1.0f, 1.0f);
+    if (hasCbvTint)
+    {
+        cbvTint = float3(
+            (float)(sidecar.spec2Srv & 1023u),
+            (float)((sidecar.spec2Srv >> 10u) & 1023u),
+            (float)((sidecar.spec2Srv >> 20u) & 1023u)) * (1.0f / 1023.0f);
+    }
+
+    float2 uv = float2(0.0f, 0.0f), uv0 = float2(0.0f, 0.0f), uv1 = float2(0.0f, 0.0f), uv2 = float2(0.0f, 0.0f);
+    bool hasUv = false;
+    bool hasVtxTint = false;
+    float3 vtxTint = float3(1.0f, 1.0f, 1.0f);
+    uint vcol0Word = 0u;
+    bool hasVcol0 = false;
+
+    bool wantSmoothN = wantDetail && hasTriVerts;
+    bool wantTex = (heapLim > 1024u && diffSlot >= 16u && diffSlot < heapLim) || hasStudioPed || isVehShader;
+
+    if (wantSmoothN || wantTex)
+    {
+        uint vbSlot, vbShift, v0, v1, v2;
+        if (RageDecodeTriIndices(routeBase, triangleIndex, vbSlot, vbShift, v0, v1, v2))
+        {
+            if (wantSmoothN)
+            {
+                float3 smoothN;
+                if (RageComputeSmoothNormalFromIndices(vbSlot, vbShift, v0, v1, v2, bary, objToWorld, smoothN))
+                {
+                    if (dot(smoothN, faceN) < 0.0f)
+                        smoothN = -smoothN;
+                    if (dot(smoothN, faceN) > 0.20f && dot(smoothN, V) > 0.02f)
+                        mat.normalW = smoothN;
+                }
+            }
+            if (isVehShader || schemaKind == 2u)
+                hasVcol0 = RageLoadVtxColor0Word(vbSlot, vbShift, v0, vcol0Word);
+            if (wantTex && RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv, uv0, uv1, uv2))
+            {
+                hasUv = true;
+                if (!hasStudioPed && !hasPedTint && !isPedHair)
+                {
+                    hasVtxTint = RageEvaluate1DVertexPaletteTintFromIndices(routeBase, vbSlot, vbShift, v0, v1, v2, bary, vtxTint);
+                }
+            }
+        }
+        else if (wantTex)
+        {
+            outRejectMask |= 1u << 3u;
+        }
+    }
+    else
+    {
+        outRejectMask |= 1u << 2u;
+    }
+
+    bool resolvedStudio = false;
+    bool resolvedVehGpu = false;
+    if (hasStudioPed && hasUv)
+    {
+        float3 stAlb;
+        float stR, stM;
+        if (RageEvaluateStudioPedMaterial(sidecar.tintSrv, uv, mipLevel, heapLim, wantDetail, stAlb, stR, stM))
+        {
+            mat.diffuse = stAlb;
+            mat.roughness = stR;
+            mat.metallic = stM;
+            outSampledTex = true;
+            resolvedStudio = true;
+        }
+    }
+
+    // Retail GPU-driven vehicle/boat paint (`standard_vehicle_2lyr*` via `t_VehPaintMat`/`t_VehPaintFlags` +
+    // `vcol0.a` paint channel ID -> `attr[+48]` `paintLutSrv`): handles primary, secondary, trim, matte,
+    // metallic, pearlescent, and clearcoat directly from live GPU memory with zero CPU-sidecar misses!
+    if (!resolvedStudio && isVehShader && hasVcol0)
+    {
+        float3 vehAlb;
+        float vehM, vehR;
+        if (RageEvaluateVehiclePaintGpu(
+                instanceIndex,
+                routeBase,
+                vcol0Word,
+                mat.normalW,
+                V,
+                uv,
+                mipLevel,
+                heapLim,
+                hasSidecar ? sidecar.specSrv : 0u,
+                wantDetail,
+                vehAlb,
+                vehM,
+                vehR))
+        {
+            mat.diffuse = vehAlb;
+            mat.metallic = vehM;
+            mat.roughness = vehR;
+            outSampledTex = true;
+            resolvedVehGpu = true;
+        }
+    }
+
+    if (!resolvedStudio && !resolvedVehGpu && hasUv && diffSlot >= 16u && diffSlot < heapLim && !isVehDummyWhite && !diffIsNonAlbedo)
+    {
+        Texture2D<float4> diffTex = ResourceDescriptorHeap[NonUniformResourceIndex(diffSlot)];
+        float4 tc4 = diffTex.SampleLevel(s_MaterialSampler, uv, mipLevel);
+        float3 tc = tc4.rgb;
+        if (all(isfinite(tc)) && any(tc > 1e-4f))
+        {
+            if (hasPedTint)
+            {
+                float3 palRgb;
+                if (RageEvaluatePed2DPaletteTint(saturate(tc), sidecar.tintSrv, sidecar.pbrPacked0 >> 8u, heapLim, palRgb))
+                {
+                    mat.diffuse = palRgb;
+                    outSampledTex = true;
+                }
+            }
+            else if (isPedEntity)
+            {
+                // Live GPU fallback for non-studio ped 2D palette tinting (`t_PedTint2D` `t55` + `R[+0x3C]` + `R[+0x5C]`).
+                uint p2dWord = (g_MiniConst.params.w >> 16u) & 0xFFFFu;
+                uint pedTintStride = p2dWord & 0x3FFFu;
+                uint p2dShift = ((p2dWord >> 14u) & 3u) * 4u;
+                uint palSrv = t_RageRouting.Load(routeBase + 60u) & 0x07FFFFFFu;
+                if (pedTintStride >= 12u && palSrv >= 36u && palSrv < heapLim)
+                {
+                    uint attrBytes = 0u, p2dBytes = 0u;
+                    t_RageAttributes.GetDimensions(attrBytes);
+                    t_PedTint2D.GetDimensions(p2dBytes);
+                    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+                    uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
+                    if (attrBase + 56u <= attrBytes)
+                    {
+                        uint compIdx = (t_RageRouting.Load(routeBase + 92u) >> 8u) & 0xFFu;
+                        uint rowEntry = ((t_RageAttributes.Load(attrBase + 52u) >> 13u) & 0x1FFFu) + compIdx;
+                        uint p2dOff = p2dShift + rowEntry * pedTintStride;
+                        if (p2dOff + 8u <= p2dBytes)
+                        {
+                            uint rows = t_PedTint2D.Load(p2dOff + 4u);
+                            float3 palRgb;
+                            if ((rows & 0xFFu) != 0xFFu
+                                && RageEvaluatePed2DPaletteTint(saturate(tc), palSrv, rows, heapLim, palRgb))
+                            {
+                                mat.diffuse = palRgb;
+                                outSampledTex = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!outSampledTex)
+            {
+                float maxRG = max(tc.r, tc.g);
+                bool isBlueNormal = (tc.b > 0.80f && abs(tc.r - 0.5f) < 0.16f && abs(tc.g - 0.5f) < 0.16f);
+                bool isBc5RgMask  = (tc.b <= 1e-6f && tc4.a >= 0.999f && maxRG > 0.05f);
+                if (isBlueNormal) outRejectMask |= 1u << 0u;
+                if (isBc5RgMask)  outRejectMask |= 1u << 1u;
+
+                if (isPedHair && hasCbvTint)
+                {
+                    float strandMod = clamp(dot(saturate(tc), float3(0.55f, 0.35f, 0.10f)), 0.35f, 1.05f);
+                    mat.diffuse = saturate(cbvTint * strandMod * 0.70f);
+                    outSampledTex = true;
+                }
+                else if (!isBlueNormal && !isBc5RgMask)
+                {
+                    mat.diffuse = saturate(tc);
+                    if (hasCbvTint)
+                    {
+                        if (!isVehShader)
+                        {
+                            mat.diffuse = saturate(mat.diffuse * cbvTint);
+                        }
+                        else
+                        {
+                            // Painted vehicle body panels (`schema_kind == 1`, e.g. `type_id 402`) often bind a
+                            // bright neutral grey/white paint grime/livery base texture that is multiplied by the
+                            // vehicle's live primary paint RGB, whereas dark tires/interior seats/colored badges
+                            // carry their own pigmented albedo.
+                            float tcMin = min(tc.r, min(tc.g, tc.b));
+                            float tcMax = max(tc.r, max(tc.g, tc.b));
+                            if (tcMin > 0.55f && (tcMax - tcMin) < 0.08f)
+                                mat.diffuse = saturate(mat.diffuse * cbvTint);
+                        }
+                    }
+                    outSampledTex = true;
+                }
+            }
+        }
+        else
+        {
+            outRejectMask |= 1u << 4u;
+        }
+    }
+
+    if (outSampledTex && hasVtxTint && !resolvedVehGpu)
+        mat.diffuse = saturate(mat.diffuse * vtxTint);
+
+    // 2-layer terrain blending (`schema_kind == 2`, `terrain_lod_2lyr` via `t_RageMatHeap[R[+0x40] + 4 / +28]` + `vcol0.g`).
+    if (outSampledTex && schemaKind == 2u && hasVcol0 && hasUv && heapLim > 1024u)
+    {
+        uint matHeapBytes = 0u;
+        t_RageMatHeap.GetDimensions(matHeapBytes);
+        uint matTexOff = t_RageRouting.Load(routeBase + 64u);
+        if (matTexOff + 0x20u <= matHeapBytes)
+        {
+            uint l0Diff = t_RageMatHeap.Load(matTexOff + 4u) & 0x07FFFFFFu;
+            uint l1Diff = t_RageMatHeap.Load(matTexOff + 28u) & 0x07FFFFFFu;
+            if (l0Diff == diffSlot && l1Diff >= 16u && l1Diff < heapLim && l1Diff != diffSlot)
+            {
+                float blendW = (float)((vcol0Word >> 8u) & 0xFFu) * (1.0f / 255.0f);
+                if (blendW > 0.004f)
+                {
+                    Texture2D<float4> l1Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l1Diff)];
+                    float3 l1Rgb = l1Tex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+                    if (all(isfinite(l1Rgb)))
+                        mat.diffuse = lerp(mat.diffuse, saturate(l1Rgb), blendW);
+                }
+            }
+        }
+    }
+
+    // Ped strand hair fallback using live CBV hair dye (or dark natural brunette fallback when untextured strand hair).
+    if (isPedHair)
+    {
+        if (!outSampledTex)
+        {
+            mat.diffuse = hasCbvTint ? saturate(cbvTint * 0.65f) : float3(0.06f, 0.045f, 0.03f);
+            outSampledTex = true;
+        }
+        mat.metallic = 0.0f;
+        mat.roughness = 0.42f;
+        mat.specularF0 = clamp(float3(0.030f, 0.030f, 0.030f) + mat.diffuse * 0.04f, 0.024f.xxx, 0.050f.xxx);
+    }
+
+    // Vehicle body paint / bare metallic chrome (`schema_kind == 1` / dummy white SRV 31 / non-sRGB data slot / BC5 mask).
+    bool usedVehPaint = false;
+    if (isVehShader && !outSampledTex && (hasCbvTint || diffIsNonAlbedo || ((outRejectMask & 3u) != 0u)))
+    {
+        mat.diffuse = hasCbvTint ? saturate(cbvTint) : float3(0.84f, 0.84f, 0.84f);
+        mat.roughness = 0.22f;
+        mat.metallic = 0.25f;
+        outSampledTex = true;
+        usedVehPaint = true;
+    }
+
+    // 3D crossed-card tree impostor albedo (`t_RageAttributes[+16]` + `[+48]`).
+    if (!outSampledTex && (routeFlags & 0x130u) != 0u)
+    {
+        float3 treeAlb;
+        if (RageSampleTreeImpostorAlbedo(instanceIndex, geometryIndex, triangleIndex, bary, rayDir, routeBase, min(mipLevel, 3.0f), wantDetail, treeAlb))
+        {
+            mat.diffuse = treeAlb;
+            mat.roughness = 0.65f;
+            mat.translucency = 0.25f;
+            float3 crownN = normalize(float3(-rayDir.x * 0.45f, -rayDir.y * 0.45f, 0.72f));
+            float3 blendedN = normalize(lerp(faceN, crownN, 0.75f));
+            if (all(isfinite(blendedN)) && dot(blendedN, V) > 0.05f)
+                mat.normalW = blendedN;
+            outSampledTex = true;
+        }
+    }
+
+    // Transparent / emissive glass (`word0 & 0x4000`, `sub_144EE0570` `entry_flags & 0x18000`):
+    // `R[+0x5C]` = fp16x2 `(R,G)` tint, `R[+0x60]` = fp16x2 `(B,A)` tint,
+    // `R[+0x40]` lo16 = fp16(`param[+0x2C] * 1.5f`) emissive intensity, `R[+0x6C]` = emissive/glass SRV.
+    // NOTE: `R[+0x58]` (`+88`) is RGB9E5 rigid-body velocity (`entity+0xF4`), NEVER flat albedo!
+    if ((word0 & 0x4000u) != 0u)
+    {
+        uint gLo = t_RageRouting.Load(routeBase + 92u);
+        uint gHi = t_RageRouting.Load(routeBase + 96u);
+        float4 glassTint = float4(
+            f16tof32(gLo & 0xFFFFu),
+            f16tof32(gLo >> 16u),
+            f16tof32(gHi & 0xFFFFu),
+            f16tof32(gHi >> 16u));
+        if (all(isfinite(glassTint.rgb)) && any(glassTint.rgb > 1e-4f))
+        {
+            float3 gt = saturate(glassTint.rgb);
+            if (outSampledTex)
+                mat.diffuse = saturate(mat.diffuse * gt);
+            else
+            {
+                mat.diffuse = gt;
+                outSampledTex = true;
+            }
+        }
+        float glassInt = f16tof32(t_RageRouting.Load(routeBase + 64u) & 0xFFFFu);
+        if (isfinite(glassInt) && glassInt > 0.01f)
+        {
+            uint glassEmSrv = t_RageRouting.Load(routeBase + 108u) & 0x07FFFFFFu;
+            float3 emRgb = all(isfinite(glassTint.rgb)) ? max(glassTint.rgb, 0.0f.xxx) : float3(1.0f, 1.0f, 1.0f);
+            if (hasUv && glassEmSrv >= 16u && glassEmSrv < heapLim)
+            {
+                Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(glassEmSrv)];
+                float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+                if (all(isfinite(emS)))
+                    emRgb *= max(emS, 0.0f.xxx);
+            }
+            mat.emissive = max(mat.emissive, emRgb * min(glassInt, 16.0f));
+        }
+    }
+
+    // Sidecar PBR detail (`BumpTex`, `SpecularTex` PRM, `EmissiveTex`) on sharp/reflection hits.
+    bool isFoliage = !isPedEntity && !isPedHair && !hasStudioPed && !hasPedTint && hasCutoff;
+    if (hasSidecar && hasUv)
+    {
+        if (wantDetail && hasTriVerts && sidecar.bumpSrv >= 16u && sidecar.bumpSrv < heapLim)
+        {
+            float3 e1 = w1 - w0;
+            float3 e2 = w2 - w0;
+            float2 d1 = uv1 - uv0;
+            float2 d2 = uv2 - uv0;
+            float det = d1.x * d2.y - d1.y * d2.x;
+            if (abs(det) > 1e-8f)
+            {
+                float invDet = rcp(det);
+                float3 T = (e1 * d2.y - e2 * d1.y) * invDet;
+                float3 B = (e2 * d1.x - e1 * d2.x) * invDet;
+                float3 baseN = mat.normalW;
+                T = T - baseN * dot(T, baseN);
+                B = B - baseN * dot(B, baseN);
+                float tLen2 = dot(T, T);
+                float bLen2 = dot(B, B);
+                if (tLen2 > 1e-10f && bLen2 > 1e-10f)
+                {
+                    T *= rsqrt(tLen2);
+                    B *= rsqrt(bLen2);
+                    Texture2D<float4> bumpTex = ResourceDescriptorHeap[NonUniformResourceIndex(sidecar.bumpSrv)];
+                    float2 nXY = bumpTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rg * 2.0f - 1.0f;
+                    if (all(isfinite(nXY)))
+                    {
+                        float nZ = sqrt(saturate(1.0f - dot(nXY, nXY)));
+                        float3 mappedN = normalize(T * nXY.x + B * nXY.y + baseN * nZ);
+                        if (all(isfinite(mappedN)) && dot(mappedN, faceN) > 0.15f && dot(mappedN, V) > 0.02f)
+                            mat.normalW = mappedN;
+                    }
+                }
+            }
+        }
+        if ((wantDetail || usedVehPaint) && !resolvedStudio && !resolvedVehGpu && sidecar.specSrv >= 16u && sidecar.specSrv < heapLim)
+        {
+            Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(sidecar.specSrv)];
+            float4 specS = specTex.SampleLevel(s_MaterialSampler, uv, mipLevel);
+            if (all(isfinite(specS.rgb)))
+            {
+                if (isPedHair)
+                {
+                    mat.metallic = 0.0f;
+                    mat.roughness = clamp(saturate(specS.g) * 0.75f, 0.24f, 0.48f);
+                }
+                else
+                {
+                    // Exact RAGE 9 SpecularTex PRM layout: `.r` = metallic, `.g` = roughness, `.b` = AO.
+                    mat.metallic = saturate(specS.r);
+                    mat.roughness = clamp(saturate(specS.g), 0.05f, 0.96f);
+                    if (usedVehPaint)
+                    {
+                        if (typeId == 402u)
+                        {
+                            // Bare alloy/chrome vehicle wheel rim (`type_id 402`, linear non-sRGB PRM/bump):
+                            // never tint with body primary paint; map PRM metallic cleanly from dark recessed
+                            // alloy pockets (`specS.r ~ 0`) to bright silver chrome spokes/barrel (`specS.r > 0.5`).
+                            mat.diffuse = lerp(float3(0.14f, 0.14f, 0.15f), float3(0.84f, 0.84f, 0.84f), smoothstep(0.15f, 0.55f, specS.r));
+                            mat.roughness = clamp(mat.roughness, 0.05f, 0.55f);
+                        }
+                        else if (typeId != 2u && typeId != 367u && typeId != 478u && specS.r > 0.75f)
+                        {
+                            // Bare metallic vehicle chrome (bumpers, fender trim, badges — NOT primary
+                            // metallic body paint shaders `type_id 2 / 367 / 478` which carry live `cbvTint`
+                            // paint color in `spec2Srv`): keep neutral silver chrome when `SpecularTex.r > 0.75`.
+                            mat.diffuse = float3(0.84f, 0.84f, 0.84f);
+                            mat.roughness = clamp(mat.roughness, 0.05f, 0.45f);
+                        }
+                        else
+                        {
+                            mat.metallic = min(mat.metallic, 0.35f);
+                            mat.roughness = clamp(mat.roughness, 0.12f, 0.40f);
+                        }
+                    }
+                }
+            }
+        }
+        // Live per-entity emissive evaluation (`t_EntityEmissive` `t54` via `t_RageAttributes[+20]` ->
+        // `t_EntityTintTable[+16] >> 16`): ONLY emits when the live per-instance multiplier `instMult > 0.01`
+        // (lit signs, neon, screens, headlights), keeping switched-off appliances (`instMult == 0`) cleanly dark!
+        if (schemaKind == 0u && sidecar.emissiveSrv >= 16u && sidecar.emissiveSrv < heapLim)
+        {
+            uint emWord = g_MiniConst.params.w & 0xFFFFu;
+            uint emStride = emWord & 0x3FFFu;
+            uint emShift = ((emWord >> 14u) & 3u) * 4u;
+            if (emStride >= 20u)
+            {
+                uint attrBytes = 0u, entTintBytes = 0u, emBytes = 0u;
+                t_RageAttributes.GetDimensions(attrBytes);
+                t_EntityTintTable.GetDimensions(entTintBytes);
+                t_EntityEmissive.GetDimensions(emBytes);
+                uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+                uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
+                if (attrBase + 24u <= attrBytes)
+                {
+                    uint entityTintIdx = t_RageAttributes.Load(attrBase + 20u);
+                    uint entOff = entityTintIdx * 48u;
+                    if (entOff + 20u <= entTintBytes)
+                    {
+                        uint emSlot = t_EntityTintTable.Load(entOff + 16u) >> 16u;
+                        uint emOff = emShift + emSlot * emStride;
+                        if (emSlot > 0u && emOff + 20u <= emBytes)
+                        {
+                            float instMult = (float)t_EntityEmissive.Load(emOff + 0u) * (1.0f / 255.0f);
+                            if (instMult > 0.01f && instMult < 64.0f)
+                            {
+                                float3 instCol = RageSrgbToLinearExact(RageUnpackUnorm8x4(t_EntityEmissive.Load(emOff + 4u)).rgb);
+                                uint ovSrv = t_EntityEmissive.Load(emOff + 16u) & 0x07FFFFFFu;
+                                uint useEmSrv = (ovSrv >= 16u && ovSrv < heapLim) ? ovSrv : sidecar.emissiveSrv;
+                                Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(useEmSrv)];
+                                float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+                                if (all(isfinite(emS)) && any(emS > 1e-4f))
+                                {
+                                    mat.emissive = max(mat.emissive, max(emS, 0.0f.xxx) * instCol * min(instMult * 3.0f, 16.0f));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (isFoliage)
+    {
+        mat.translucency = max(mat.translucency, 0.35f);
+        mat.roughness = max(mat.roughness, 0.55f);
+        mat.transmissionColor = saturate(pow(max(mat.diffuse, 0.005f.xxx), 0.72f.xxx) * float3(1.10f, 1.14f, 0.80f));
+    }
+    else
+    {
+        mat.transmissionColor = mat.diffuse;
+    }
+
+    if (!isPedHair)
+    {
+        mat.specularF0 = lerp(float3(0.04f, 0.04f, 0.04f), mat.diffuse, mat.metallic);
+    }
+}
+
+#endif // __RAGE_MATERIAL_V2_HLSLI__

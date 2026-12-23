@@ -105,7 +105,7 @@ static MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 /// Whether a pass of ours may use title texture `resource` in `list` now in a way the
 /// layouts `ok` hold: the list's record of its layout says so, or it has no record of it
 /// (a texture of several subresources; as Darner, the title's order is trusted).
-fn layout_holds(list: &HostList, resource: usize, ok: &[D3D12_BARRIER_LAYOUT]) -> bool {
+pub(super) fn layout_holds(list: &HostList, resource: usize, ok: &[D3D12_BARRIER_LAYOUT]) -> bool {
     let Some(copy) = crate::resource::host_copy(resource as This) else { return false };
     match list.layout_now(&copy) {
         Some(layout) => ok.iter().any(|l| l.0 as u32 == layout),

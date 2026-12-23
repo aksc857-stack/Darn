@@ -433,6 +433,9 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// True when the bound render targets are a depth-only `D16_UNORM`/`R16_TYPELESS` local
+    /// paraboloid shadow map (excluding GTA VI's `1024x4096` 4-cascade sun CSM), retired under RTXPT v2.
+    is_rtxpt_local_shadow_map: bool,
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
     targets_key: u64,
@@ -2545,6 +2548,7 @@ impl State {
             index,
             targets,
             depth,
+            is_rtxpt_local_shadow_map,
             targets_key,
             depth_state,
             targets_noted,
@@ -2606,6 +2610,7 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
+        *is_rtxpt_local_shadow_map = false;
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
@@ -2783,12 +2788,28 @@ impl State {
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind).
     fn masked_out(&mut self) -> bool {
-        if self.quad_mask.is_none() {
+        if self.is_rtxpt_local_shadow_map && crate::rtxpt_v2::should_skip_rage_local_shadow_draws() {
+            once!("RTXPT v2: retiring redundant RAGE local paraboloid D16 shadow map draws (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            return true;
+        }
+        let skip_v2_gfx = crate::rtxpt_v2::is_enabled() && crate::rtxpt_v2::skip_rage_rt_mode() != 0;
+        if !skip_v2_gfx && self.quad_mask.is_none() {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        if skip_v2_gfx
+            && p.stages
+                .iter()
+                .any(|s| crate::rtxpt_v2::should_skip_rage_graphics_draw(s.shader.lighting.rtxpt_v2_decomm))
+        {
+            once!("RTXPT v2: retiring redundant RAGE planar mirror view graphics/mesh draws (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            return true;
+        }
+        if self.quad_mask.is_none() {
+            return false;
+        }
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
@@ -2933,7 +2954,7 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        if crate::dlss::rr::asked() {
+        if crate::dlss::rr::asked() || crate::rtxpt_v2::is_armed() {
             crate::dlss::rr::gbuffer::bound(handles, depth);
         }
         self.target_handles.clear();
@@ -2992,10 +3013,24 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.is_rtxpt_local_shadow_map = false;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            if self.targets.is_empty() && crate::rtxpt_v2::is_armed() {
+                // SAFETY: plain D3D12 resource descriptor query on live texture.
+                let desc = unsafe { texture.GetDesc() };
+                // R16_TYPELESS (53) / D16_UNORM (55) depth-only local paraboloid & distant shadow atlases
+                // (keep `1024x4096` 4-cascade sun CSM active for distant >180m geometry & water volumetrics).
+                if matches!(desc.Format.0, 53 | 55)
+                    && desc.Width >= 256
+                    && desc.Height >= 256
+                    && !(desc.Width == 1024 && desc.Height == 4096)
+                {
+                    self.is_rtxpt_local_shadow_map = true;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
@@ -3226,9 +3261,9 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use darner_shader::emit::{
-            REFLECTION_KEEP_MASK, USER_GLASS_SMUDGE_UAV, USER_GROUP_BASE, USER_MEMORY_BASE, USER_POSTFX_STRIPS,
-            USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO, WATER_RESOLVE_EXTENT,
+            REFLECTION_KEEP_MASK, USER_GLASS_SMUDGE_UAV, USER_GLASS_TRANS_UAV, USER_GROUP_BASE, USER_MEMORY_BASE,
+            USER_POSTFX_STRIPS, USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO, WATER_RESOLVE_EXTENT,
         };
         if kind == USER_POSTFX_STRIPS {
             return darner_shader::emit::postfx_strip_flags();
@@ -3259,6 +3294,9 @@ impl State {
         }
         if kind == USER_GLASS_SMUDGE_UAV {
             return crate::dlss::rr::glass_smudge::uav_word(&self.targets, self.depth, self.heaps[0]);
+        }
+        if kind == USER_GLASS_TRANS_UAV {
+            return crate::dlss::rr::glass_trans::uav_word(&self.targets, self.depth, self.heaps[0]);
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -3367,6 +3405,104 @@ impl State {
         }
         // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
         self.mirror_part(list, p);
+        // Capture GTA VI's master 92-byte distant LOD light buffer (`roots[1] + 1*32`) from the
+        // deferred light-volume graphics draws (carries ALL distant LOD lights, shadowed & unshadowed).
+        if crate::rtxpt_v2::is_armed()
+            && p.stages.iter().any(|s| {
+                matches!(
+                    s.shader.hash.as_str(),
+                    "5d3a25d932263bb7"
+                        | "531722868851e35a"
+                        | "ea44aeafa5b7e1aa"
+                        | "39936c25c221af47"
+                )
+            })
+            && let Some(Root::Table(table)) = self.roots_ref(false).get(1)
+            && let Some(view) = table.checked_add(32).and_then(crate::descriptor::view)
+            && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+            && let Some(offset) = found.offset_in(address)
+        {
+            let avail = found.left(address).min(size);
+            if avail >= 92 && avail.is_multiple_of(92) && offset.is_multiple_of(4) {
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                let slice = crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                };
+                crate::rtxpt_v2::frame_inputs::capture_master_lod_lights(list, &slice);
+            }
+        }
+        // Under RTXPT v2, feed real path-traced SI luminance into GTA VI's 1x1 `t_AvgLuminance`
+        // (`roots[1] + 32`) right before GTA VI's native auto-exposure pass (`00fae01469d3945d`) binds it.
+        if crate::rtxpt_v2::is_armed()
+            && p.stages.iter().any(|s| {
+                matches!(
+                    s.shader.hash.as_str(),
+                    "00fae01469d3945d" | "8094629282b6e6ef" | "42ac930cbc57650f"
+                )
+            })
+            && let Some(Root::Table(table)) = self.roots_ref(false).get(1)
+        {
+            let avg_lum_h = match table.checked_add(32).and_then(crate::descriptor::view) {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                    Some(View::Shader(r, _)) => r,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            if avg_lum_h != 0 {
+                if crate::rtxpt_v2::is_enabled() {
+                    crate::rtxpt_v2::frame_inputs::inject_rtxpt_avg_lum(list, avg_lum_h);
+                } else {
+                    crate::rtxpt_v2::frame_inputs::probe_stock_avg_lum(list, avg_lum_h);
+                }
+            }
+        }
+        // Capture GTA VI's 4 static Hair Dual-Scattering LUTs AND live 48B Skin SSS Profile Table
+        // (`TL_PS_PBR_MATERIAL_SKIN_42ad1e50` `01999631eaafe981`: `*scene + 0x5A0` = `45*32`).
+        if crate::rtxpt_v2::is_armed()
+            && p.stages.iter().any(|s| {
+                matches!(
+                    s.shader.hash.as_str(),
+                    "a944b2f732760372" | "01999631eaafe981" | "05a8a301c0003780"
+                )
+            })
+            && let Some(Root::Table(scene)) = self.roots_ref(false).first()
+        {
+            let h = p.stages.iter().find_map(|s| {
+                matches!(
+                    s.shader.hash.as_str(),
+                    "a944b2f732760372" | "01999631eaafe981" | "05a8a301c0003780"
+                )
+                .then_some(s.shader.hash.as_str())
+            }).unwrap_or("pixel");
+            Self::capture_hair_luts_from_scene(h, *scene);
+            if let Some(view) = crate::descriptor::view(*scene + 0x5A0)
+                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                && let Some(offset) = found.offset_in(address)
+            {
+                let avail = found.left(address).min(size);
+                if avail >= 48 && offset.is_multiple_of(4) {
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    let sp = crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    };
+                    static ONCE_SSS_PROF_PS: std::sync::Once = std::sync::Once::new();
+                    ONCE_SSS_PROF_PS.call_once(|| {
+                        tracing::info!(
+                            hash = h,
+                            sss_profile_bytes = sp.size,
+                            "RTXPT v2 captured live 48B Skin SSS profile buffer (*scene + 0x5A0)"
+                        );
+                    });
+                    crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp);
+                }
+            }
+        }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -3375,6 +3511,15 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if crate::rtxpt_v2::mat_audit::is_recording_draws() {
+            crate::rtxpt_v2::mat_audit::record_draw(
+                p,
+                &self.targets,
+                self.depth,
+                self.depth_state == DEPTH_WRITE,
+                mesh,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3690,6 +3835,16 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
+                        if kind == darner_shader::emit::USER_GLASS_TRANS_UAV {
+                            let is_rt_glass = p.mesh
+                                && t.host.user_data.iter().any(|x| {
+                                    x.root == RootType::Other(darner_shader::emit::USER_GLASS_SMUDGE_UAV)
+                                });
+                            if !is_rt_glass {
+                                values[u.index as usize] = 0;
+                                continue;
+                            }
+                        }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -4524,6 +4679,21 @@ impl State {
             self.clear_miss_image(list, p);
             return;
         }
+        if p.stages
+            .first()
+            .is_some_and(|stage| {
+                crate::rtxpt_v2::should_skip_rage_compute_shader(
+                    stage.shader.hash.as_str(),
+                    stage.shader.lighting.rtxpt_v2_decomm,
+                )
+            })
+        {
+            once!("RTXPT v2: skipping redundant RAGE RT/GI/gather compute dispatches (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            if ![x, y, z].contains(&0) && crate::rtxpt_v2::is_armed() {
+                self.on_skip_rage_compute(list, p);
+            }
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4560,6 +4730,9 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        if ![x, y, z].contains(&0) && crate::rtxpt_v2::is_armed() {
+            self.capture_rtxpt_v2(list, p);
+        }
         if ![x, y, z].contains(&0) && crate::dlss::rr::asked() {
             if p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(), "7168dd781ca7efb9" | "fd8393c7f4e0e3da")) {
                 self.record_reflection_camera();
@@ -4580,7 +4753,9 @@ impl State {
             {
                 self.note_glass();
             }
-            self.reflection_energy_after(list, p);
+            if !crate::rtxpt_v2::is_enabled() {
+                self.reflection_energy_after(list, p);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4843,14 +5018,16 @@ impl State {
                         }
                     })
                 });
-                if frame_gpu.is_none() {
-                    let mut raw = [0; 4];
-                    if crate::host::read_into((address + 0x264) as *const u8, &mut raw) {
-                        bias = f32::from_le_bytes(raw);
-                    }
+                let mut raw = [0; 4];
+                if crate::host::read_into((address + 0x264) as *const u8, &mut raw) {
+                    bias = f32::from_le_bytes(raw);
                 }
             }
-            crate::dlss::rr::water::note(target, depth, hit, bias, frame_gpu);
+            let radiance = match crate::descriptor::view(water + 16 * 4) {
+                Some(View::Shader(r, _)) => r,
+                _ => 0,
+            };
+            crate::dlss::rr::water::note(target, depth, hit, radiance, bias, frame_gpu);
         }
     }
 
@@ -4861,6 +5038,1183 @@ impl State {
             && let Some(View::Shader(owner, _)) = crate::descriptor::view(layer + 40 * 4)
         {
             crate::dlss::rr::water::note_owner(owner);
+        }
+    }
+
+    /// Preserves live RTXPT v2 metadata captures and zeroes superseded water reflection outputs
+    /// when a redundant RAGE compute pass is skipped under RTXPT v2.
+    fn on_skip_rage_compute(&mut self, list: &HostList, p: &HostPipeline) {
+        self.capture_rtxpt_v2(list, p);
+        let Some(stage) = p.stages.first() else { return };
+        let hash = stage.shader.hash.as_str();
+        if matches!(hash, "7168dd781ca7efb9" | "fd8393c7f4e0e3da") {
+            self.record_reflection_camera();
+        }
+        if crate::dlss::rr::water::requested() && matches!(hash, "11276d0c8bbe180a" | "049459e0c78e0d50") {
+            self.note_water();
+        }
+        if crate::dlss::rr::glass::requested() && hash == "1069ceb574bc92ca" {
+            self.note_glass();
+        }
+        if hash == "441c0b3940ddfa2d" {
+            self.clear_water_resolve_outputs(list);
+        } else if hash == "cad2edef5ecea3ba" {
+            self.clear_water_transmission_output(list);
+        }
+    }
+
+    /// Zero-clears the skipped water transmission composite (`cad2edef5ecea3ba`) output UAV
+    /// (`roots[1] + 64*4`) so GTA VI's water composite pixel shader receives deterministic zero
+    /// transmission (never stale VRAM from prior frames) and `V2SkyHandoff.hlsl` composites
+    /// path-traced seabed + physical Beer-Lambert underwater volume scattering cleanly.
+    fn clear_water_transmission_output(&mut self, list: &HostList) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+        };
+        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
+            once!("RTXPT v2: cad2edef5ecea3ba skipped clear (roots[1] is not a table)");
+            return;
+        };
+        let Some(view) = crate::descriptor::view(*table + 64 * 4) else {
+            return;
+        };
+        let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+            return;
+        };
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        let ok_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+            None
+        } else {
+            let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
+                return;
+            };
+            let pair = crate::barriers::around(
+                host,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+        // SAFETY: live D3D12 host resource.
+        let desc = unsafe { host.GetDesc() };
+        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            match desc.Format {
+                DXGI_FORMAT_R11G11B10_FLOAT => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                }
+                DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R32G32B32A32_FLOAT)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if let Some(back) = bracket {
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+        }
+        if did {
+            once!("RTXPT v2: zero-cleared skipped water transmission output (cad2edef5ecea3ba)");
+            self.after_foreign(list);
+        }
+    }
+
+    /// Zero-clears RAGE's water reflection resolve (`441c0b3940ddfa2d`) output UAVs (`table + 80*4`
+    /// and `table + 88*4`) so GTA VI's water composite pixel shader outputs pure refracted water +
+    /// foam into `t_RageStockColor` without stale or double-counted RAGE reflections.
+    fn clear_water_resolve_outputs(&mut self, list: &HostList) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+        };
+        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
+            once!("RTXPT v2: 441c0b3940ddfa2d skipped clear (roots[1] is not a table)");
+            return;
+        };
+        let table = *table;
+        let ok_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let mut cleared_any = false;
+        let mut last_res: usize = 0;
+        for dword in [80u64, 88u64] {
+            let Some(view) = crate::descriptor::view(table + dword * 4) else { continue };
+            let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+                continue;
+            };
+            if resource == last_res {
+                continue;
+            }
+            let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+            let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+                None
+            } else {
+                let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
+                    continue;
+                };
+                let pair = crate::barriers::around(
+                    host,
+                    crate::barriers::WHOLE,
+                    cur_layout,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                );
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+                Some(pair[1])
+            };
+            // SAFETY: live D3D12 host resource.
+            let desc = unsafe { host.GetDesc() };
+            let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                match desc.Format {
+                    DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => {
+                        if crate::rtxpt_v2::execute::record_water_reflections(list, host) {
+                            once!("RTXPT v2: replaced RAGE water reflection resolve (441c0b3940ddfa2d) with native DXR 1.2 path-traced water reflections");
+                            true
+                        } else {
+                            crate::ambient::clear_to_zero_uint(list, host, DXGI_FORMAT_R32_UINT)
+                        }
+                    }
+                    DXGI_FORMAT_R11G11B10_FLOAT => {
+                        crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                    }
+                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                        crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if let Some(back) = bracket {
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+            }
+            if did {
+                cleared_any = true;
+                last_res = resource;
+            }
+        }
+        if cleared_any {
+            self.after_foreign(list);
+        }
+    }
+
+    fn capture_hair_luts_from_scene(hash: &str, scene: u64) {
+        // Static GTA VI Hair Dual-Scattering LUTs (`a944b2f732760372.pixel.asm`):
+        // +0x0960 (2400) = Texture2D Fresnel/L_path, +0x09C0 (2496) = Texture3D DualScale,
+        // +0x0D60 (3424) = Texture3D Longitudinal M_p, +0x0760 (1888) = Texture3D Azimuthal N_p.
+        static CAPTURED_HAIR_LUTS: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if CAPTURED_HAIR_LUTS.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let resolve_res = |off: u64| -> Option<ID3D12Resource> {
+            let view = scene.checked_add(off).and_then(crate::descriptor::view)?;
+            match &view {
+                View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => {
+                    crate::resource::host_resource(*r as This)
+                        .cloned()
+                        .or_else(|| crate::resource::host_copy(*r as This).map(|t| t.texture.clone()))
+                }
+                View::Placed(false, _, _) => {
+                    if let Ok((hosted, _)) = crate::texevents::lookup(&view)
+                        && hosted.ready()
+                        && let Some(tex) = hosted.made()
+                    {
+                        return Some(tex.clone());
+                    }
+                    if let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view)
+                        && r != 0
+                    {
+                        return crate::resource::host_resource(r as This)
+                            .cloned()
+                            .or_else(|| crate::resource::host_copy(r as This).map(|t| t.texture.clone()));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        let fetch_lut = |off: u64, want_3d: bool| -> Option<ID3D12Resource> {
+            let res = resolve_res(off)?;
+            // SAFETY: live host texture resource.
+            let d = unsafe { res.GetDesc() };
+            let ok_dim = if want_3d {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            } else {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            };
+            ok_dim.then_some(res)
+        };
+        let l1 = fetch_lut(0x0960, false);
+        let l3 = fetch_lut(0x09C0, true);
+        let l4 = fetch_lut(0x0D60, true);
+        let l5 = fetch_lut(0x0760, true);
+        if l1.is_some() && l3.is_some() && l4.is_some() && l5.is_some() {
+            CAPTURED_HAIR_LUTS.store(true, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: all 4 live D3D12 LUT textures verified non-None.
+            unsafe {
+                let d1 = l1.as_ref().unwrap().GetDesc();
+                let d3 = l3.as_ref().unwrap().GetDesc();
+                let d4 = l4.as_ref().unwrap().GetDesc();
+                let d5 = l5.as_ref().unwrap().GetDesc();
+                tracing::info!(
+                    hash,
+                    lut1 = ?(d1.Width, d1.Height, d1.Format.0),
+                    lut3 = ?(d3.Width, d3.Height, d3.DepthOrArraySize, d3.Format.0),
+                    lut4 = ?(d4.Width, d4.Height, d4.DepthOrArraySize, d4.Format.0),
+                    lut5 = ?(d5.Width, d5.Height, d5.DepthOrArraySize, d5.Format.0),
+                    "RTXPT v2 captured all 4 GTA VI Hair Dual-Scattering LUTs"
+                );
+            }
+            crate::rtxpt_v2::frame_inputs::note_hair_luts([l1, l3, l4, l5]);
+        } else {
+            static LOGGED_MISS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                let probe = |off: u64| {
+                    let res = resolve_res(off);
+                    let dim = res.map(|r| {
+                        // SAFETY: live host texture resource.
+                        let d = unsafe { r.GetDesc() };
+                        (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+                    });
+                    dim
+                };
+                tracing::info!(
+                    hash,
+                    l1_0960 = ?probe(0x0960),
+                    l3_09c0 = ?probe(0x09C0),
+                    l4_0d60 = ?probe(0x0D60),
+                    l5_0760 = ?probe(0x0760),
+                    "RTXPT v2 Hair LUT probe"
+                );
+            }
+        }
+    }
+
+    fn capture_rtxpt_v2(&mut self, list: &HostList, p: &HostPipeline) {
+        if self.heaps[0] != 0 {
+            crate::rtxpt_v2::frame_inputs::note_active_view_heap(self.heaps[0]);
+        }
+        let Some(stage) = p.stages.first() else { return };
+        if (stage.shader.lighting.rtxpt_v2_decomm & crate::rtxpt_v2::DECOMM_COMPUTE_CAPTURE) == 0 {
+            return;
+        }
+        let hash = stage.shader.hash.as_str();
+
+        // 1. Reflection prepass camera (`7168dd781ca7efb9` | `fd8393c7f4e0e3da`) when DARNER_RR is off.
+        if !crate::dlss::rr::asked() && matches!(hash, "7168dd781ca7efb9" | "fd8393c7f4e0e3da") {
+            self.record_reflection_camera();
+        }
+
+        // 1a. Deferred G-buffer readers (`002e93a6cc2aa355`, `07c93bfb77fecebb`, etc.): capture live `Extra3` & `Extra4`.
+        if matches!(
+            hash,
+            "002e93a6cc2aa355"
+                | "07c93bfb77fecebb"
+                | "0e64f14fae060d04"
+                | "dbdbf36298727135"
+                | "559d9f0184e15fe3"
+                | "96ccb14ef981fd85"
+                | "4e816e1ef600ddcf"
+        ) {
+            if let [Root::Table(scene), ..] = self.roots_ref(true).as_slice() {
+                let res_at = |off: u64| -> usize {
+                    match crate::descriptor::view(*scene + off) {
+                        Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                        Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                            Some(View::Shader(r, _)) => r,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    }
+                };
+                let e3 = res_at(0x0FA0);
+                let e4 = res_at(0x13C0);
+                let w5 = res_at(0x0DA0);
+                if e3 != 0 && e4 != 0 {
+                    static LOGGED_WET5: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if w5 != 0 && !LOGGED_WET5.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        && let Some(t) = crate::resource::host_copy(w5 as This)
+                    {
+                        // SAFETY: live host texture resource.
+                        let d = unsafe { t.texture.GetDesc() };
+                        tracing::info!(
+                            hash,
+                            width = d.Width,
+                            height = d.Height,
+                            fmt = d.Format.0,
+                            "RTXPT v2 captured GBuffer5 wetness/puddle target (+0x0DA0)"
+                        );
+                    }
+                    crate::rtxpt_v2::frame_inputs::note_gbuf_extras(e3, e4, w5);
+                }
+                Self::capture_hair_luts_from_scene(hash, *scene);
+            }
+            return;
+        }
+
+        // 1b. Live GPU inverse pre-exposure buffer (`93cbd0fbe56c13e3` / bloom passes, `roots[0]` slot 4).
+        if matches!(
+            hash,
+            "78f54f95839e3adf" | "93cbd0fbe56c13e3" | "84cab312955c0693" | "f6862e90ad2e032d"
+        ) {
+            if let [Root::Table(scene), ..] = self.roots_ref(true).as_slice()
+                && let Some(view) = crate::descriptor::view(*scene + 4 * 32)
+                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                && let Some(offset) = found.offset_in(address)
+            {
+                let avail = found.left(address).min(size);
+                if avail >= 4 && offset.is_multiple_of(4) {
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    let slice = crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    };
+                    crate::rtxpt_v2::frame_inputs::capture_inv_pre_exposure(list, &slice);
+                }
+            }
+            return;
+        }
+
+        // 2. Live sky cubemap (`b48d48f8304e5bd3`, `06bb6e728c7c99bf`, or `ambient::Role::Miss`).
+        let is_sky_miss = matches!(hash, "b48d48f8304e5bd3" | "06bb6e728c7c99bf")
+            || stage.shader.lighting.ambient == Some(crate::ambient::Role::Miss);
+        if is_sky_miss
+            && let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice()
+        {
+            static LOGGED_CUBES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static CACHED_SKY_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let do_log = hash == "06bb6e728c7c99bf"
+                && !LOGGED_CUBES.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let want_extra = crate::rtxpt_v2::dump_dir().is_some();
+
+            // O(1) fast path: check the cached `(table_idx, slot)` directly instead of scanning 224 slots.
+            if !do_log && !want_extra {
+                let cached = CACHED_SKY_SLOT.load(std::sync::atomic::Ordering::Relaxed);
+                if cached != u64::MAX {
+                    let base = if (cached >> 32) == 0 { *scene } else { *table };
+                    let slot = cached & 0xFFFF_FFFF;
+                    if let Some(View::Shader(res_ptr, _)) = crate::descriptor::view(base + slot * 32)
+                        && res_ptr != 0
+                        && let Some(host_res) = crate::resource::host_resource(res_ptr as This)
+                    {
+                        // SAFETY: live host texture.
+                        let d = unsafe { host_res.GetDesc() };
+                        let is_hdr_cube = matches!(d.Format.0 as u32, 26 | 10 | 2 | 67);
+                        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.DepthOrArraySize == 6
+                            && d.Width >= 32
+                            && d.Width == u64::from(d.Height)
+                            && is_hdr_cube
+                        {
+                            crate::rtxpt_v2::frame_inputs::note_sky_cube(host_res.clone());
+                            list.note_rtxpt_v2_bindings(|b| b.sky_cube = Some(host_res.clone()));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let mut picked: Option<(u64, u64, ID3D12Resource)> = None;
+            let mut extra_cubes: Vec<(u32, ID3D12Resource)> = Vec::new();
+            for (tidx, (tname, base, limit)) in [("scene", *scene, 160u64), ("table", *table, 64u64)].into_iter().enumerate() {
+                for slot in 0..limit {
+                    let Some(View::Shader(res_ptr, _)) = crate::descriptor::view(base + slot * 32) else {
+                        continue;
+                    };
+                    if res_ptr == 0 {
+                        continue;
+                    }
+                    if let Some(host_res) = crate::resource::host_resource(res_ptr as This) {
+                        // SAFETY: live host texture.
+                        let d = unsafe { host_res.GetDesc() };
+                        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.DepthOrArraySize == 6
+                            && d.Width >= 16
+                            && d.Width == u64::from(d.Height)
+                        {
+                            if do_log {
+                                tracing::info!(
+                                    hash,
+                                    table = tname,
+                                    slot,
+                                    byte_off = slot * 32,
+                                    width = d.Width,
+                                    height = d.Height,
+                                    mips = d.MipLevels,
+                                    fmt = d.Format.0,
+                                    "RTXPT v2 sky-miss TextureCube slot"
+                                );
+                            }
+                            if want_extra && tname == "scene" {
+                                extra_cubes.push((slot as u32, host_res.clone()));
+                            }
+                            let is_hdr_cube = matches!(d.Format.0 as u32, 26 | 10 | 2 | 67);
+                            if picked.is_none() && d.Width >= 32 && is_hdr_cube {
+                                picked = Some((tidx as u64, slot, host_res.clone()));
+                                if !do_log && !want_extra {
+                                    break;
+                                }
+                            }
+                        } else if do_log && tname == "scene" && slot == 54 {
+                            tracing::info!(
+                                hash,
+                                table = tname,
+                                slot,
+                                width = d.Width,
+                                height = d.Height,
+                                depth = d.DepthOrArraySize,
+                                mips = d.MipLevels,
+                                fmt = d.Format.0,
+                                "RTXPT v2 sky-miss slot 54 Texture2D"
+                            );
+                        }
+                    }
+                }
+                if picked.is_some() && !do_log && !want_extra {
+                    break;
+                }
+            }
+            if !extra_cubes.is_empty() {
+                crate::rtxpt_v2::frame_inputs::note_sky_cubes_extra(extra_cubes);
+            }
+            if let Some((tidx, slot, host_res)) = picked {
+                CACHED_SKY_SLOT.store((tidx << 32) | slot, std::sync::atomic::Ordering::Relaxed);
+                if do_log {
+                    tracing::info!(hash, picked_slot = slot, "RTXPT v2 selected sky_cube slot");
+                }
+                crate::rtxpt_v2::frame_inputs::note_sky_cube(host_res.clone());
+                list.note_rtxpt_v2_bindings(|b| b.sky_cube = Some(host_res));
+            }
+            return;
+        }
+
+        // 3a. Unified Stage-2 RT material resolve & reflection resolve (`230256e20bfd61ab` and
+        //     binned RT resolve passes): capture GTA VI's live GPU material heap (`*scene + 0x0A20`),
+        //     vehicle paint/livery/instance tables (`+0x0560/+0x0A00/+0x0900/+0x05A0`), entity
+        //     emissive table (`+0x0580`), ped 2D tint table (`+0x04C0`), and StudioPed buffer (`+0x02C0`)
+        //     strictly ONCE per frame (zero-copy raw SRVs).
+        if (stage.shader.lighting.rtxpt_v2_decomm & crate::rtxpt_v2::DECOMM_COMPUTE_STAGE2_MAT) != 0
+            && let [Root::Table(scene), ..] = self.roots_ref(true).as_slice()
+        {
+            let scene = *scene;
+            let buf_at = |byte_off: u64, allow_large_refresh: bool| -> Option<(crate::rtxpt_v2::frame_inputs::BufferSlice, u32, bool)> {
+                let view = crate::descriptor::view(scene + byte_off)?;
+                let stride = crate::descriptor::host::buffer_stride(&view);
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail < 16 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                let only_held = found.only_held();
+                if only_held || allow_large_refresh || avail <= 32 * 1024 * 1024 {
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                } else {
+                    // Giant non-owned heap (e.g. 174 MiB `mat_heap`): active GTA VI raster/compute
+                    // passes already refresh live pages; just hold the copy alive without forcing a
+                    // 174 MiB full-heap diff/upload every frame.
+                    list.keep(&found.buffer);
+                }
+                Some((
+                    crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    },
+                    stride,
+                    only_held,
+                ))
+            };
+            if hash == "230256e20bfd61ab"
+                && let Some((spm, _, _)) = buf_at(0x02C0, true)
+                && spm.size >= 3840
+                && spm.size.is_multiple_of(3840)
+            {
+                let avail = spm.size;
+                crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm);
+                static ONCE_STUDIO_PED: std::sync::Once = std::sync::Once::new();
+                ONCE_STUDIO_PED.call_once(|| {
+                    tracing::info!(
+                        studio_ped_bytes = avail,
+                        "RTXPT v2 captured live StudioPed 8-layer material buffer (230256e20bfd61ab)"
+                    );
+                });
+            }
+            static LAST_STAGE2_MAT_FRAME: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(u64::MAX);
+            let cur_frame = crate::queue::presented();
+            if LAST_STAGE2_MAT_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
+                // Verify unified Stage-2 `*scene` layout via global GPU material heap (`+0x0A20`)
+                // and routing buffer (`+0x0480`) before capturing all 7 live GPU material tables.
+                if let Some((mat_heap, _, mat_heap_only_held)) = buf_at(0x0A20, false)
+                    && buf_at(0x0480, false).is_some()
+                {
+                    let vpm = buf_at(0x0560, false);
+                    let vpf = buf_at(0x0A00, false);
+                    let vin = buf_at(0x0900, false);
+                    let vdc = buf_at(0x05A0, false);
+                    let eem = buf_at(0x0580, false);
+                    let p2d = buf_at(0x04C0, false);
+                    let strides = [
+                        vpm.as_ref().map_or(0, |(_, s, _)| *s),
+                        vpf.as_ref().map_or(0, |(_, s, _)| *s),
+                        vin.as_ref().map_or(0, |(_, s, _)| *s),
+                        vdc.as_ref().map_or(0, |(_, s, _)| *s),
+                        eem.as_ref().map_or(0, |(_, s, _)| *s),
+                        p2d.as_ref().map_or(0, |(_, s, _)| *s),
+                    ];
+                    let mat_heap_off = mat_heap.offset;
+                    let tables = crate::rtxpt_v2::frame_inputs::Stage2MatTables {
+                        mat_heap: Some(mat_heap),
+                        veh_paint_mat: vpm.map(|(b, _, _)| b),
+                        veh_paint_flags: vpf.map(|(b, _, _)| b),
+                        veh_inst: vin.map(|(b, _, _)| b),
+                        veh_decal: vdc.map(|(b, _, _)| b),
+                        entity_emissive: eem.map(|(b, _, _)| b),
+                        ped_tint_2d: p2d.map(|(b, _, _)| b),
+                        strides,
+                    };
+                    if tables.veh_paint_mat.is_some() && tables.veh_inst.is_some() {
+                        LAST_STAGE2_MAT_FRAME.store(cur_frame, std::sync::atomic::Ordering::Relaxed);
+                        static ONCE_STAGE2_MAT: std::sync::Once = std::sync::Once::new();
+                        ONCE_STAGE2_MAT.call_once(|| {
+                            tracing::info!(
+                                hash,
+                                mat_heap_bytes = tables.mat_heap.as_ref().map_or(0, |b| b.size),
+                                mat_heap_off = format_args!("{mat_heap_off:#x}"),
+                                mat_heap_only_held,
+                                veh_paint_mat_bytes = tables.veh_paint_mat.as_ref().map_or(0, |b| b.size),
+                                veh_paint_flags_bytes = tables.veh_paint_flags.as_ref().map_or(0, |b| b.size),
+                                veh_inst_bytes = tables.veh_inst.as_ref().map_or(0, |b| b.size),
+                                veh_decal_bytes = tables.veh_decal.as_ref().map_or(0, |b| b.size),
+                                entity_emissive_bytes = tables.entity_emissive.as_ref().map_or(0, |b| b.size),
+                                ped_tint_2d_bytes = tables.ped_tint_2d.as_ref().map_or(0, |b| b.size),
+                                strides = ?tables.strides,
+                                "RTXPT v2 captured live unified Stage-2 GPU material & vehicle paint tables"
+                            );
+                        });
+                        if let Some((spm, _, _)) = buf_at(0x02C0, true)
+                            && spm.size >= 3840
+                            && spm.size.is_multiple_of(3840)
+                        {
+                            crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm);
+                        }
+                        crate::rtxpt_v2::frame_inputs::note_stage2_mat_tables(list, tables);
+                    }
+                }
+            }
+            if hash == "230256e20bfd61ab" {
+                return;
+            }
+        }
+
+        // 3b. RTGI V-buffer gather passes (`3592426e3e9142d8`, `b58eb3ca6ee46427`, `aeb93e0888250bd3`,
+        //     `a74a0746279f960d`): bind GTA VI's live 2-level 1D vertex-color tint indirection tables
+        //     at `roots[0]` (`*scene + 36*32` = 48B `t_EntityTintTable`, `*scene + 29*32` = 8B `t_TintRowTable`).
+        if matches!(
+            hash,
+            "3592426e3e9142d8" | "b58eb3ca6ee46427" | "aeb93e0888250bd3" | "a74a0746279f960d"
+        ) {
+            if let [Root::Table(scene), ..] = self.roots_ref(true).as_slice() {
+                let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                    let view = crate::descriptor::view(handle)?;
+                    let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                    let offset = found.offset_in(address)?;
+                    let avail = found.left(address).min(size);
+                    if avail == 0 || !offset.is_multiple_of(4) {
+                        return None;
+                    }
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    })
+                };
+                let ent_tint = buf_at(*scene + 36 * 32).filter(|b| b.size >= 48);
+                let row_tbl = buf_at(*scene + 29 * 32).filter(|b| b.size >= 8);
+                if ent_tint.is_some() || row_tbl.is_some() {
+                    static ONCE_TINT_TBL: std::sync::Once = std::sync::Once::new();
+                    ONCE_TINT_TBL.call_once(|| {
+                        tracing::info!(
+                            hash,
+                            ent_tint_bytes = ent_tint.as_ref().map_or(0, |b| b.size),
+                            tint_row_bytes = row_tbl.as_ref().map_or(0, |b| b.size),
+                            "RTXPT v2 captured live 1D tint indirection tables (t_EntityTintTable / t_TintRowTable)"
+                        );
+                    });
+                    crate::rtxpt_v2::frame_inputs::note_tint_tables(list, ent_tint, row_tbl);
+                }
+            }
+            return;
+        }
+
+        // 3. Hero RT (`6d7fe7745ab9c6d8`): lock near TLAS, 116B routing table, G-buffer extras, exposure.
+        if hash == "6d7fe7745ab9c6d8" {
+            let _ = self.heap_buffers(list);
+            if let Some((slot, dword)) = stage.plan.structure_user.get(1).copied().flatten()
+                && let Some(title_tlas) = self.structure_view_address(true, slot, dword)
+            {
+                crate::rt::note_hero_tlas(title_tlas);
+                list.note_rtxpt_v2_bindings(|b| b.hero_tlas_dest = Some(title_tlas));
+            }
+            if let [Root::Table(scene), ..] = self.roots_ref(true).as_slice() {
+                if let Some(View::Shader(exp_ptr, _)) = crate::descriptor::view(*scene + 688 * 4)
+                    && let Some(tex) = crate::resource::host_copy(exp_ptr as This)
+                {
+                    crate::rtxpt_v2::frame_inputs::note_title_exposure(tex.texture.clone());
+                    list.note_rtxpt_v2_bindings(|b| b.title_exposure = Some(tex.texture.clone()));
+                    crate::rtxpt_v2::frame_inputs::capture_title_exposure(list, &tex.texture);
+                }
+                static ROUTING_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                let try_routing = |slot: u64| -> bool {
+                    if let Some(view) = crate::descriptor::view(*scene + slot * 32)
+                        && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                        && let Some(offset) = found.offset_in(address)
+                    {
+                        let avail = found.left(address).min(size);
+                        if avail >= 116 * 1024 && avail.is_multiple_of(116) && offset.is_multiple_of(4) {
+                            found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                            let slice = crate::rtxpt_v2::frame_inputs::BufferSlice {
+                                resource: found.buffer.clone(),
+                                offset,
+                                size: avail,
+                            };
+                            crate::rtxpt_v2::frame_inputs::snapshot_routing(list, &slice);
+                            return true;
+                        }
+                    }
+                    false
+                };
+                let cached = ROUTING_SLOT.load(Ordering::Relaxed);
+                if cached == u64::MAX || !try_routing(cached) {
+                    for slot in 0..96u64 {
+                        if try_routing(slot) {
+                            ROUTING_SLOT.store(slot, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                // StudioPed 8-layer material ByteAddressBuffer (`*scene + 22*32`, 3840B/entry = 4,915,200B).
+                if let Some(view) = crate::descriptor::view(*scene + 22 * 32)
+                    && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                    && let Some(offset) = found.offset_in(address)
+                {
+                    let avail = found.left(address).min(size);
+                    if avail >= 3840 && avail.is_multiple_of(3840) && offset.is_multiple_of(4) {
+                        found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                        let spm = crate::rtxpt_v2::frame_inputs::BufferSlice {
+                            resource: found.buffer.clone(),
+                            offset,
+                            size: avail,
+                        };
+                        crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm);
+                        static ONCE_STUDIO_PED: std::sync::Once = std::sync::Once::new();
+                        ONCE_STUDIO_PED.call_once(|| {
+                            tracing::info!(
+                                studio_ped_bytes = avail,
+                                "RTXPT v2 captured live StudioPed 8-layer material buffer (6d7fe7745ab9c6d8)"
+                            );
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3b. Distant LOD light shadow pass (`b0f711280e298008`): capture 92B distant LOD lights
+        //     (`roots[1] + 0`) + config CBV (`roots[0] + 70*32`: count at +0x3C, dist range at +0x80).
+        if hash == "b0f711280e298008"
+            && let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice()
+        {
+            let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                let view = crate::descriptor::view(handle)?;
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                })
+            };
+            let mut cfg = buf_at(*scene + 70 * 32).filter(|b| b.size >= 144);
+            let mut cfg_cpu: Option<[u8; 144]> = None;
+            if cfg.is_none()
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(*scene + 70 * 32)
+                && u64::from(size) >= 144
+            {
+                if let Some(found) = crate::shadow::find(address, 144)
+                    && let Some(offset) = found.offset_in(address)
+                    && offset.is_multiple_of(4)
+                    && found.left(address) >= 144
+                {
+                    let avail = found.left(address).min(u64::from(size));
+                    found.refresh(list, address, avail, Ask::sized(Who::TableCbv, avail));
+                    cfg = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    });
+                } else {
+                    let mut raw = [0u8; 144];
+                    if crate::host::read_into(address as *const u8, &mut raw) {
+                        cfg_cpu = Some(raw);
+                    }
+                }
+            }
+            let recs = buf_at(*table).filter(|b| b.size >= 92);
+            if recs.is_some() {
+                crate::rtxpt_v2::frame_inputs::capture_lod_light_buffers(
+                    list,
+                    cfg.as_ref(),
+                    cfg_cpu,
+                    recs.as_ref(),
+                );
+            }
+            return;
+        }
+
+        // 4. Surface RT bounce pass (`2561af9577c47289`): sun, 512B local lights, 16B colors, 136B shadow table, G-buffer extras.
+        static LAST_2561_FRAME: AtomicU64 = AtomicU64::new(0);
+        if hash == "2561af9577c47289"
+            && let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice()
+        {
+            LAST_2561_FRAME.store(crate::queue::presented().max(1), Ordering::Relaxed);
+            let res_at = |off: u64| -> usize {
+                match crate::descriptor::view(*scene + off) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                    Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                        Some(View::Shader(r, _)) => r,
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            };
+            let e3 = res_at(0x0FA0);
+            let e4 = res_at(0x13C0);
+            let w5 = res_at(0x0DA0);
+            if e3 != 0 && e4 != 0 {
+                crate::rtxpt_v2::frame_inputs::note_gbuf_extras(e3, e4, w5);
+            }
+            let sun_lut_ptr = res_at(212 * 32);
+            if sun_lut_ptr != 0
+                && let Some(tex) = crate::resource::host_copy_made(sun_lut_ptr as This)
+            {
+                crate::rtxpt_v2::frame_inputs::capture_sun_trans_lut(list, &tex.texture);
+            }
+            let cs_ptr = res_at(172 * 32);
+            if cs_ptr != 0
+                && let Some(tex) = crate::resource::host_copy_made(cs_ptr as This)
+            {
+                crate::rtxpt_v2::frame_inputs::note_cloud_shadow(tex.texture.clone());
+                list.note_rtxpt_v2_bindings(|b| b.cloud_shadow = Some(tex.texture.clone()));
+                crate::rtxpt_v2::frame_inputs::capture_cloud_shadow_probe(list, &tex.texture);
+            }
+            let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                let view = crate::descriptor::view(handle)?;
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                })
+            };
+            let s0 = buf_at(*table);
+            let s48 = buf_at(*scene + 48 * 32);
+            let s61 = buf_at(*scene + 61 * 32);
+            let mut s15 = buf_at(*table + 15 * 32);
+            let mut s15_cpu: Option<[u8; 48]> = None;
+            if s15.is_none()
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(*table + 15 * 32)
+                && u64::from(size) >= 576
+            {
+                if let Some(found) = crate::shadow::find(address, 576)
+                    && let Some(offset) = found.offset_in(address)
+                    && offset.is_multiple_of(4)
+                    && found.left(address) >= 576
+                {
+                    let avail = found.left(address).min(u64::from(size));
+                    found.refresh(list, address, avail, Ask::sized(Who::TableCbv, avail));
+                    s15 = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    });
+                } else {
+                    let mut rows_bytes = [0u8; 48];
+                    if crate::host::read_into((address + 528) as *const u8, &mut rows_bytes) {
+                        s15_cpu = Some(rows_bytes);
+                    }
+                }
+            }
+            let st = buf_at(*scene);
+            let recs = buf_at(*scene + 60 * 32).filter(|b| b.size >= 32 * 1024);
+            let cols = buf_at(*scene + 63 * 32).filter(|b| b.size >= 1024);
+            static ONCE_2561: std::sync::Once = std::sync::Once::new();
+            ONCE_2561.call_once(|| {
+                tracing::info!(
+                    presented = crate::queue::presented(),
+                    has_s0 = s0.is_some(),
+                    has_s48 = s48.is_some(),
+                    has_s61 = s61.is_some(),
+                    has_s15 = s15.is_some() || s15_cpu.is_some(),
+                    "RTXPT v2 first observed 2561af9577c47289 dispatch"
+                );
+            });
+            crate::rtxpt_v2::frame_inputs::capture_lighting_buffers(
+                list,
+                s0.as_ref(),
+                s48.as_ref(),
+                s61.as_ref(),
+                s15.as_ref(),
+                s15_cpu,
+                recs.as_ref(),
+                cols.as_ref(),
+                st.as_ref(),
+            );
+            return;
+        }
+
+        // 4a. Opaque RT sun shadow tracers (`17829ac71aab4e8d`, `a1b20bc47e3c9597`, `afeea48bbb9913ad`,
+        //     `e8c962358d862e3f`, etc.): bind GTA VI's 68B `t_RageAttributes` at `roots[0] + 1*32` and
+        //     32B 2D projected tree shadow-card matrices `t_RageShadowCards` at `roots[0] + 21*32`.
+        let is_opaque_shadow_card_tracer = matches!(
+            hash,
+            "17829ac71aab4e8d"
+                | "a1b20bc47e3c9597"
+                | "afeea48bbb9913ad"
+                | "e8c962358d862e3f"
+                | "881646f629ed5b13"
+                | "b1e1f8b58b12a8bb"
+                | "08e50a381bf0a55d"
+                | "8e5d070d8d4793ea"
+                | "41d9434155880e8a"
+        );
+        if is_opaque_shadow_card_tracer
+            && let [Root::Table(scene), ..] = self.roots_ref(true).as_slice()
+        {
+            let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                let view = crate::descriptor::view(handle)?;
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                })
+            };
+            let attrs = buf_at(*scene + 32);
+            let shadow_cards = buf_at(*scene + 21 * 32);
+            let studio_ped_mat = buf_at(*scene + 22 * 32)
+                .filter(|b| b.size >= 3840 && b.size.is_multiple_of(3840));
+            let sss_profiles = buf_at(*scene + 20 * 32).filter(|b| b.size >= 48);
+            if let Some(ref a) = attrs {
+                crate::rtxpt_v2::frame_inputs::snapshot_attributes(list, a);
+            }
+            if let Some(ref sc) = shadow_cards {
+                crate::rtxpt_v2::frame_inputs::snapshot_shadow_cards(list, sc);
+            }
+            if let Some(ref spm) = studio_ped_mat {
+                crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm.clone());
+            }
+            if let Some(ref sp) = sss_profiles {
+                crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp.clone());
+            }
+            // Capture GTA VI's live dual sun-cone CBV (`*scene + 70*32`: `cb[11]` world cone +
+            // `cb[12]` wider dedicated ped sun cone) — verified identical on `a1b20bc47e3c9597`
+            // & `17829ac71aab4e8d`, which run every frame even when `RTShadowTrace32` is absent!
+            let mut sun_cone = buf_at(*scene + 70 * 32);
+            let mut sun_cone_cpu: Option<[u8; 32]> = None;
+            if sun_cone.is_none()
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(*scene + 70 * 32)
+                && u64::from(size) >= 208
+            {
+                if let Some(found) = crate::shadow::find(address, 208)
+                    && let Some(offset) = found.offset_in(address)
+                    && offset.is_multiple_of(4)
+                    && found.left(address) >= 208
+                {
+                    let avail = found.left(address).min(u64::from(size));
+                    found.refresh(list, address, avail, Ask::sized(Who::TableCbv, avail));
+                    sun_cone = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    });
+                } else {
+                    let mut cone_bytes = [0u8; 32];
+                    if crate::host::read_into((address + 176) as *const u8, &mut cone_bytes) {
+                        sun_cone_cpu = Some(cone_bytes);
+                    }
+                }
+            }
+            crate::rtxpt_v2::frame_inputs::capture_sun_cone(
+                list,
+                sun_cone.as_ref(),
+                sun_cone_cpu,
+            );
+            static ONCE_SHADOW_CARDS: std::sync::Once = std::sync::Once::new();
+            ONCE_SHADOW_CARDS.call_once(|| {
+                tracing::info!(
+                    hash,
+                    presented = crate::queue::presented(),
+                    attrs_bytes = attrs.as_ref().map_or(0, |b| b.size),
+                    cards_bytes = shadow_cards.as_ref().map_or(0, |b| b.size),
+                    studio_ped_bytes = studio_ped_mat.as_ref().map_or(0, |b| b.size),
+                    has_sun_cone = sun_cone.is_some() || sun_cone_cpu.is_some(),
+                    "RTXPT v2 first observed opaque RT shadow-card, StudioPed & sun-cone capture"
+                );
+            });
+            return;
+        }
+
+        // 5. Primary RT sun shadows (`RTShadowTrace32` family, 18 variants): runs from world frame 1
+        //    (~2 s before `2561af9577c47289` starts) and binds the exact same live sun `s0` (`roots[1] + 0`),
+        //    `s48` (`roots[0] + 9*32`), `s15` (`roots[1] + 15*32`), and `cloud_shadow` (`roots[0] + 39*32`).
+        let is_rt_sun_shadow = matches!(
+            hash,
+            "1250dc0656b3c091" | "221925bf9ed4e06e" | "7ec122fc9eedf367" | "d50c03da6d935d87"
+            | "f656e96a62bb116b" | "693d1d787d4a22eb" | "22f3f0f74693bff9" | "9701445db7a7e2f9"
+            | "9ad3577822ed8af2" | "a41f0b553a07e79d" | "ffd9788ba9fec033" | "fb515ca95d694c18"
+            | "43ce3255529b200a" | "e9c39e7efe3c508d" | "c2d3fdeffa839418" | "534b3645dd344ab2"
+            | "813783478ebb80e6" | "a96bb7e19625fc8d"
+        );
+        if is_rt_sun_shadow
+            && let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice()
+        {
+            let res_at = |off: u64| -> usize {
+                match crate::descriptor::view(*scene + off) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                    Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                        Some(View::Shader(r, _)) => r,
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            };
+            let cs_ptr = res_at(39 * 32);
+            if cs_ptr != 0
+                && let Some(tex) = crate::resource::host_copy_made(cs_ptr as This)
+            {
+                crate::rtxpt_v2::frame_inputs::note_cloud_shadow(tex.texture.clone());
+                list.note_rtxpt_v2_bindings(|b| b.cloud_shadow = Some(tex.texture.clone()));
+                crate::rtxpt_v2::frame_inputs::capture_cloud_shadow_probe(list, &tex.texture);
+            }
+            let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                let view = crate::descriptor::view(handle)?;
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                })
+            };
+            let s0 = buf_at(*table);
+            let s48 = buf_at(*scene + 9 * 32);
+            // Exact `1250dc0656b3c091.compute.hlsl:229-266` (`site0_commits`) shadow-card buffers:
+            // `*scene + 1*32` = 68B `t_RageAttributes` (`+48` texSlot, `+60` hi16 base card idx),
+            // `*scene + 21*32` = 32B `t_RageShadowCards` (2 x float4 world-to-UV projection rows).
+            let attrs = buf_at(*scene + 32);
+            let shadow_cards = buf_at(*scene + 21 * 32);
+            let sss_profiles = buf_at(*scene + 20 * 32).filter(|b| b.size >= 48);
+            if let Some(ref a) = attrs {
+                crate::rtxpt_v2::frame_inputs::snapshot_attributes(list, a);
+            }
+            if let Some(ref sc) = shadow_cards {
+                crate::rtxpt_v2::frame_inputs::snapshot_shadow_cards(list, sc);
+            }
+            if let Some(ref sp) = sss_profiles {
+                static ONCE_SSS_PROF: std::sync::Once = std::sync::Once::new();
+                ONCE_SSS_PROF.call_once(|| {
+                    tracing::info!(
+                        hash,
+                        sss_profile_bytes = sp.size,
+                        "RTXPT v2 captured live 48B Skin SSS profile buffer (*scene + 20*32)"
+                    );
+                });
+                crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp.clone());
+            }
+            let mut s15 = buf_at(*table + 15 * 32);
+            let mut s15_cpu: Option<[u8; 48]> = None;
+            if s15.is_none()
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(*table + 15 * 32)
+                && u64::from(size) >= 576
+            {
+                if let Some(found) = crate::shadow::find(address, 576)
+                    && let Some(offset) = found.offset_in(address)
+                    && offset.is_multiple_of(4)
+                    && found.left(address) >= 576
+                {
+                    let avail = found.left(address).min(u64::from(size));
+                    found.refresh(list, address, avail, Ask::sized(Who::TableCbv, avail));
+                    s15 = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    });
+                } else {
+                    let mut rows_bytes = [0u8; 48];
+                    if crate::host::read_into((address + 528) as *const u8, &mut rows_bytes) {
+                        s15_cpu = Some(rows_bytes);
+                    }
+                }
+            }
+            static ONCE_1250: std::sync::Once = std::sync::Once::new();
+            ONCE_1250.call_once(|| {
+                tracing::info!(
+                    hash,
+                    presented = crate::queue::presented(),
+                    has_s0 = s0.is_some(),
+                    has_s48 = s48.is_some(),
+                    has_s15 = s15.is_some() || s15_cpu.is_some(),
+                    has_cs = cs_ptr != 0,
+                    attrs_bytes = attrs.as_ref().map_or(0, |b| b.size),
+                    cards_bytes = shadow_cards.as_ref().map_or(0, |b| b.size),
+                    "RTXPT v2 first observed RTShadowTrace32 dispatch (early sun/cloud/shadow-card capture)"
+                );
+            });
+            let mut sun_cone = buf_at(*scene + 70 * 32);
+            let mut sun_cone_cpu: Option<[u8; 32]> = None;
+            if sun_cone.is_none()
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(*scene + 70 * 32)
+                && u64::from(size) >= 208
+            {
+                if let Some(found) = crate::shadow::find(address, 208)
+                    && let Some(offset) = found.offset_in(address)
+                    && offset.is_multiple_of(4)
+                    && found.left(address) >= 208
+                {
+                    let avail = found.left(address).min(u64::from(size));
+                    found.refresh(list, address, avail, Ask::sized(Who::TableCbv, avail));
+                    sun_cone = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    });
+                } else {
+                    let mut cone_bytes = [0u8; 32];
+                    if crate::host::read_into((address + 176) as *const u8, &mut cone_bytes) {
+                        sun_cone_cpu = Some(cone_bytes);
+                    }
+                }
+            }
+            crate::rtxpt_v2::frame_inputs::capture_sun_cone(
+                list,
+                sun_cone.as_ref(),
+                sun_cone_cpu,
+            );
+            crate::rtxpt_v2::frame_inputs::capture_lighting_buffers(
+                list,
+                s0.as_ref(),
+                s48.as_ref(),
+                None,
+                s15.as_ref(),
+                s15_cpu,
+                None,
+                None,
+                None,
+            );
+            return;
+        }
+
+        // 6. Volumetric fog lighting (`6871d6e4b3ac9a10` | `a10179ab7eda0dc3`): runs from world frame 0
+        //    (~15 frames before `2561af9577c47289` starts) and binds the exact same live sun buffers
+        //    verified via DXIL (`roots[1]+0` = s0, `roots[0]+12*32` = s48, `roots[0]+17*32` = s61).
+        if matches!(hash, "6871d6e4b3ac9a10" | "a10179ab7eda0dc3")
+            && let [Root::Table(scene), Root::Table(table), ..] = self.roots_ref(true).as_slice()
+        {
+            let now = crate::queue::presented();
+            let last_2561 = LAST_2561_FRAME.load(Ordering::Relaxed);
+            if last_2561 == 0 || now.saturating_sub(last_2561) > 4 {
+                let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                    let view = crate::descriptor::view(handle)?;
+                    let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                    let offset = found.offset_in(address)?;
+                    let avail = found.left(address).min(size);
+                    if avail == 0 || !offset.is_multiple_of(4) {
+                        return None;
+                    }
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    })
+                };
+                let s0 = buf_at(*table);
+                let s48 = buf_at(*scene + 12 * 32);
+                let s61 = buf_at(*scene + 17 * 32);
+                static ONCE_VOL_SUN: std::sync::Once = std::sync::Once::new();
+                ONCE_VOL_SUN.call_once(|| {
+                    tracing::info!(
+                        hash,
+                        presented = now,
+                        has_s0 = s0.is_some(),
+                        has_s48 = s48.is_some(),
+                        has_s61 = s61.is_some(),
+                        "RTXPT v2 first observed volumetric-fog sun dispatch (frame-0 sun capture)"
+                    );
+                });
+                crate::rtxpt_v2::frame_inputs::capture_lighting_buffers(
+                    list,
+                    s0.as_ref(),
+                    s48.as_ref(),
+                    s61.as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
         }
     }
 
@@ -7218,7 +8572,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            if count == 3 && instances == 1 && crate::dlss::rr::asked() {
+            if count == 3 && instances == 1 && (crate::dlss::rr::asked() || crate::rtxpt_v2::is_armed()) {
                 self.record_velocity_camera();
                 if crate::dlss::rr::hit::requested()
                     && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -7634,6 +8988,34 @@ impl State {
             self.clear_miss_image(list, p);
             return false;
         }
+        if kind == DISPATCH
+            && p.stages
+                .first()
+                .is_some_and(|stage| {
+                    crate::rtxpt_v2::should_skip_rage_compute_shader(
+                        stage.shader.hash.as_str(),
+                        stage.shader.lighting.rtxpt_v2_decomm,
+                    )
+                })
+        {
+            once!("RTXPT v2: skipping redundant RAGE RT/GI/gather indirect compute dispatches (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            if max != 0 && crate::rtxpt_v2::is_armed() {
+                self.on_skip_rage_compute(list, p);
+            }
+            return true;
+        }
+        if kind != DISPATCH && self.is_rtxpt_local_shadow_map && crate::rtxpt_v2::should_skip_rage_local_shadow_draws() {
+            once!("RTXPT v2: retiring redundant RAGE local paraboloid D16 indirect shadow draws (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            return true;
+        }
+        if kind != DISPATCH
+            && p.stages
+                .iter()
+                .any(|s| crate::rtxpt_v2::should_skip_rage_graphics_draw(s.shader.lighting.rtxpt_v2_decomm))
+        {
+            once!("RTXPT v2: retiring redundant RAGE planar mirror / dead composite indirect draws (DARNER_RTXPT_V2_SKIP_RAGE_RT=0 disables)");
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7751,6 +9133,9 @@ impl State {
             why("prepare failed");
             return false;
         }
+        if kind == DISPATCH && crate::rtxpt_v2::is_armed() {
+            self.capture_rtxpt_v2(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7848,7 +9233,9 @@ impl State {
                         crate::dlss::rr::hit::note(list, hit, owners, depth, None, &bytes);
                     }
                 }
-                self.reflection_energy_after(list, p);
+                if !crate::rtxpt_v2::is_enabled() {
+                    self.reflection_energy_after(list, p);
+                }
             }
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             // The stand-in for reflections after the program that gives rays that found

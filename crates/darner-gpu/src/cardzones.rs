@@ -937,6 +937,21 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+/// Discards accumulated `DARNER_CARD_TIMES` sums so a subsequent steady-state
+/// window (such as a live mode switch in `rtxpt_v2::live_suite`) starts clean.
+pub(crate) fn discard_sums() {
+    if !times() {
+        return;
+    }
+    FRAMES.store(0, Ordering::Relaxed);
+    FULL.store(0, Ordering::Relaxed);
+    for queue in 0..2 {
+        SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.clear();
+        *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum { stretches: 0, ticks: 0, longest: 0 };
+    }
+}
+
 /// With `DARNER_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the

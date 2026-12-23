@@ -10,6 +10,7 @@ pub(crate) mod energy;
 pub(crate) mod gbuffer;
 pub(crate) mod glass;
 pub(crate) mod glass_smudge;
+pub(crate) mod glass_trans;
 pub(crate) mod hit;
 pub(crate) mod object_motion;
 pub(crate) mod responsivity;
@@ -673,12 +674,12 @@ impl View {
         })
     }
 
-    pub(super) fn eye_position(&self) -> [f32; 3] {
+    pub(crate) fn eye_position(&self) -> [f32; 3] {
         self.position.map(|offset| -offset)
     }
 
     /// Full row-major WorldToView matrix with camera eye translation in row 3.
-    pub(super) fn world_to_camera_view(&self) -> [[f32; 4]; 4] {
+    pub(crate) fn world_to_camera_view(&self) -> [[f32; 4]; 4] {
         let eye = self.eye_position();
         let mut matrix = self.world_to_view;
         for (axis, offset) in matrix[3][..3].iter_mut().enumerate() {
@@ -803,13 +804,14 @@ pub(crate) fn reflection_opaque_inv_rate() -> f32 {
 
 /// Records the camera constants observed in the velocity pass or reflection prepass.
 pub(crate) fn note_view(constants: &[u8; 480], viewport: Option<[f32; 2]>, depth: usize) {
-    if !asked() {
+    if !asked() && !crate::rtxpt_v2::is_armed() {
         return;
     }
     let Some(view) = View::of_constants(constants) else {
         return;
     };
     let frame = crate::queue::presented() + 1;
+    crate::rtxpt_v2::frame_inputs::note_frame_eye(frame, view.eye_position());
     let Some(depth) = crate::resource::host_copy_made(depth as crate::object::This) else {
         return;
     };
@@ -850,8 +852,32 @@ fn recent_surface_view(render: [u32; 2], now: u64, depth_serial: u64) -> Option<
     Some(views[idx].view)
 }
 
+/// Public camera lookup for RTXPT v2 (exact jitter match with surface fallback).
+pub(crate) fn lookup_view(render: [u32; 2], jitter: [f32; 2], depth_title: usize) -> Option<View> {
+    let depth_serial = crate::resource::host_copy_made(depth_title as crate::object::This)?.serial;
+    let now = crate::queue::presented() + 1;
+    associate_view(render, jitter, now, depth_serial)
+        .or_else(|| recent_surface_view(render, now, depth_serial))
+}
+
+/// Non-consuming freshest camera lookup for pre-upscale RTXPT v2 passes (e.g. native water reflections).
+pub(crate) fn latest_view(render: [u32; 2]) -> Option<View> {
+    let now = crate::queue::presented() + 1;
+    let [w, h] = [render[0] as f32, render[1] as f32];
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views
+        .iter()
+        .rev()
+        .find(|s| {
+            (s.viewport[0] - w).abs() < 2.0
+                && (s.viewport[1] - h).abs() < 2.0
+                && now.saturating_sub(s.frame) <= 4
+        })
+        .map(|s| s.view)
+}
+
 /// Prepared guide textures and camera state for one Ray Reconstruction dispatch.
-pub(super) struct Guides {
+pub(crate) struct Guides {
     pub diffuse_albedo: ID3D12Resource,
     pub specular_albedo: ID3D12Resource,
     pub normals: ID3D12Resource,
@@ -1165,6 +1191,7 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
             &guides.view,
             prior.as_ref(),
             mvec_scale,
+            [1.0, 1.0],
             &mut guides._held,
             FRESH_FRAMES,
         );

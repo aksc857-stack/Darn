@@ -828,6 +828,8 @@
         "look.start.repainted_textures.every": "every frame",
         "look.start.repainted_textures.every_4": "every 4 frames",
         "look.start.repainted_textures.label": "Repainted textures",
+        "look.start.rtxpt_v2_mode.about": "Switches NVIDIA RTXPT v2 path tracing live without restarting: Stock, NEE-AT + SHaRC, SobolBlock presets, ReSTIR DI/GI/PT Enhanced, or multi-frame Reference.",
+        "look.start.rtxpt_v2_mode.label": "RTXPT v2 Path Tracing",
         "look.start.screen_gradient.about": "Off: top, bottom and sides are not darkened. Shaders are translated again, once.",
         "look.start.screen_gradient.label": "Dark screen edges",
         "look.start.screen_overlay.about": "Off: no full-screen texture over the picture (against a dark band at the top). Shaders are translated again, once.",

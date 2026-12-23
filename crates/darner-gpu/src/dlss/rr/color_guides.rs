@@ -92,7 +92,8 @@ pub(crate) fn sss_guide_enabled() -> bool {
 /// Whether draw-time HDR colour-buffer hooks should run.
 #[inline]
 pub(crate) fn wanted() -> bool {
-    super::asked()
+    !crate::rtxpt_v2::is_enabled()
+        && super::asked()
         && COLOR_SERIAL.load(Relaxed) != 0
         && (transparency_cut() != TransparencyCut::Off || dof_guide_enabled() || sss_guide_enabled())
 }
@@ -102,7 +103,7 @@ static COLOR_SERIAL: AtomicU64 = AtomicU64::new(0);
 static PRIMARY_DEPTH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-pub(super) fn color_serial() -> u64 {
+pub(crate) fn color_serial() -> u64 {
     COLOR_SERIAL.load(Relaxed)
 }
 

@@ -50,7 +50,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ID3D12Resource,
+};
 use windows::core::Interface;
 
 use crate::object::This;
@@ -2124,13 +2128,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let (color, depth, vectors, out) = (
+        let (mut color, mut depth, mut vectors, out) = (
             color_res.as_raw(),
             depth_res.as_raw(),
             vectors_res.as_raw(),
             out_res.as_raw(),
         );
-        let exposure = input(list, exposure);
+        let exposure_res = input_resource(list, exposure);
+        let exposure = exposure_res.map(ID3D12Resource::as_raw);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2138,37 +2143,178 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let mut rr_used_list = false;
-        if rr::ready() {
-            let guides = rr::gather(
+        let mut rr_scale = scale;
+        let mut rtxpt_v2_restore: Vec<ID3D12Resource> = Vec::new();
+        let mut rtxpt_v2_guides: Option<rr::Guides> = None;
+        let mut rtxpt_v2_ref_accum: u32 = 0;
+
+        // Tick live mode-switching control file & 1-launch capture suite BEFORE selecting path.
+        crate::rtxpt_v2::live_suite::on_upscale_frame(render, upscale);
+        if crate::rtxpt_v2::mat_audit_enabled() {
+            static DRAW_CAPTURE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            crate::rtxpt_v2::mat_audit::note_hdr_color_target(title_color as usize);
+            match DRAW_CAPTURE_STATE.load(Relaxed) {
+                0 if crate::queue::presented() >= 300 => {
+                    crate::rtxpt_v2::mat_audit::reset_draws();
+                    crate::rtxpt_v2::mat_audit::set_recording_draws(true);
+                    DRAW_CAPTURE_STATE.store(1, Relaxed);
+                }
+                1 => {
+                    crate::rtxpt_v2::mat_audit::set_recording_draws(false);
+                    DRAW_CAPTURE_STATE.store(2, Relaxed);
+                }
+                _ => {}
+            }
+        }
+        let v2_just_froze = crate::rtxpt_v2::freeze::maybe_capture(
+            list,
+            render,
+            jitter,
+            title_depth as usize,
+            color_res,
+            depth_res,
+            vectors_res,
+            pre_exposure,
+        );
+        let v2_frozen_jitter = if !v2_just_froze {
+            crate::rtxpt_v2::freeze::current().map(|f| f.jitter)
+        } else {
+            None
+        };
+        if !v2_just_froze && crate::rtxpt_v2::freeze::is_frozen()
+            && let Some(exp_r) = exposure_res
+        {
+            crate::rtxpt_v2::freeze::pin_live_exposure(list, exp_r);
+        }
+        let v2_switched_reset = crate::rtxpt_v2::take_dlss_reset();
+
+        if crate::rtxpt_v2::is_enabled() {
+            if let Some(v2_out) = crate::rtxpt_v2::execute::run_frame(
                 list,
-                &rr::DispatchInfo {
-                    render,
-                    jitter,
-                    mvec_scale: scale,
-                    hdr: ctx.flags & FFX_HDR != 0,
-                    motion_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                    reset,
-                    color_title: title_color,
-                    primary_color: color_res,
-                    depth_title: title_depth as usize,
-                    primary_depth: depth_res,
-                    primary_motion: vectors_res,
-                    reactive_title: reactive,
-                    transparency_title: transparency,
-                },
-            );
+                render,
+                jitter,
+                scale,
+                title_depth as usize,
+                color_res,
+                depth_res,
+                vectors_res,
+                pre_exposure,
+            ) {
+                rr_used_list = true;
+                match v2_out {
+                    crate::rtxpt_v2::execute::FrameOutput::Reference { color: ref_col, accum_count } => {
+                        rtxpt_v2_ref_accum = accum_count;
+                        if render == upscale {
+                            // SAFETY: open host list; `ref_col` and `out_res` are valid same-size textures.
+                            unsafe {
+                                list.list.ResourceBarrier(&[
+                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    crate::host::transition(out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                                ]);
+                                list.list.CopyResource(out_res, &ref_col);
+                                list.list.ResourceBarrier(&[
+                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                    crate::host::transition(out_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                ]);
+                            }
+                            list.keep(&ref_col);
+                            state.after_foreign(list);
+                            code = FFX_OK;
+                            return;
+                        }
+                        // Render < display: feed accumulated Reference HDR into DLSS SR for clean spatial upscale.
+                        // SAFETY: open host list; `ref_col` transitions UAV -> SRV for DLSS SR.
+                        unsafe {
+                            list.list.ResourceBarrier(&[
+                                crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            ]);
+                        }
+                        color = ref_col.as_raw();
+                        rtxpt_v2_restore.push(ref_col);
+                    }
+                    crate::rtxpt_v2::execute::FrameOutput::DirectRr {
+                        color: v2_col,
+                        depth: v2_dep,
+                        motion_vectors: v2_mv,
+                        guides: v2_guides,
+                    } => {
+                        // Direct NVIDIA NGX DLSS-RR handoff: transition all 8 official RTXPT guide
+                        // textures UAV -> NON_PIXEL_SHADER_RESOURCE and bypass legacy `rr::gather()`!
+                        let mut to_srv = vec![
+                            v2_col.clone(),
+                            v2_dep.clone(),
+                            v2_mv.clone(),
+                            v2_guides.diffuse_albedo.clone(),
+                            v2_guides.specular_albedo.clone(),
+                            v2_guides.normals.clone(),
+                        ];
+                        if let Some(ref h) = v2_guides.specular_hit_distance {
+                            to_srv.push(h.clone());
+                        }
+                        if let Some(ref sm) = v2_guides.specular_motion {
+                            to_srv.push(sm.clone());
+                        }
+                        if let Some(ref sg) = v2_guides.sss_guide {
+                            to_srv.push(sg.clone());
+                        }
+                        let bars: Vec<_> = to_srv
+                            .iter()
+                            .map(|r| crate::host::transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                            .collect();
+                        // SAFETY: open host list; all textures just completed UAV passes.
+                        unsafe { list.list.ResourceBarrier(&bars) };
+                        color = v2_col.as_raw();
+                        depth = v2_dep.as_raw();
+                        vectors = v2_mv.as_raw();
+                        rr_scale = [1.0, 1.0];
+                        rtxpt_v2_restore = to_srv;
+                        rtxpt_v2_guides = Some(v2_guides);
+                    }
+                }
+            }
+        }
+
+        if rtxpt_v2_guides.is_some() || (!crate::rtxpt_v2::is_enabled() && rr::ready()) {
+            let guides = rtxpt_v2_guides.or_else(|| {
+                rr::gather(
+                    list,
+                    &rr::DispatchInfo {
+                        render,
+                        jitter,
+                        mvec_scale: scale,
+                        hdr: ctx.flags & FFX_HDR != 0,
+                        motion_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        reset,
+                        color_title: title_color,
+                        primary_color: color_res,
+                        depth_title: title_depth as usize,
+                        primary_depth: depth_res,
+                        primary_motion: vectors_res,
+                        reactive_title: reactive,
+                        transparency_title: transparency,
+                    },
+                )
+            });
             if let Some(guides) = guides {
                 rr_used_list = true;
+                // Match NVIDIA Streamline `sl.dlss_d`: when RTXPT v2 feeds live GPU `ExposureTexture`,
+                // disable `DLSS_AUTO_EXPOSURE` so NGX does not run noisy 1-spp per-frame auto-exposure
+                // on top of GTA VI's exposure texture (prevents multi-stop exposure flicker!).
+                let rr_auto_exposure = if crate::rtxpt_v2::is_enabled() && exposure.is_some() {
+                    false
+                } else {
+                    auto_exposure
+                };
                 let (rr_feature, old_rr) = {
                     let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
                     let fits = slot.as_ref().is_some_and(|f| {
                         f.output == upscale
                             && render[0] <= f.render[0]
                             && render[1] <= f.render[1]
-                            && (f.auto_exposure || !auto_exposure)
+                            && f.auto_exposure == rr_auto_exposure
                             && f.roughness_packed == guides.packed
                     });
-                    let asked = (wanted_render, upscale, auto_exposure, guides.packed);
+                    let asked = (wanted_render, upscale, rr_auto_exposure, guides.packed);
                     let mut refused = ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner());
                     if fits {
                         (slot.clone(), None)
@@ -2178,7 +2324,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         crate::cardzones::own(list, CARD_UPSCALING);
                         let made = {
                             let _held = lock();
-                            make_rr_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, guides.packed)
+                            make_rr_feature(ngx, ctx, raw, wanted_render, upscale, rr_auto_exposure, guides.packed)
                         };
                         *refused = made.is_none().then_some(asked);
                         let feature = made.map(Arc::new);
@@ -2195,16 +2341,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::cardzones::own(list, CARD_UPSCALING);
                     let (result, rr_reset) = {
                         let _held = lock();
-                        let rr_reset = rr_feature.history.needs_reset(dispatch, reset || rr::switching(true));
+                        let rr_reset = rr_feature.history.needs_reset(dispatch, reset || v2_switched_reset || rr::switching(true));
                         map.set_resource(c"Color", color);
                         map.set_resource(c"Output", out);
                         map.set_resource(c"Depth", depth);
                         map.set_resource(c"MotionVectors", vectors);
                         map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-                        map.set_f32(c"Jitter.Offset.X", jitter[0]);
-                        map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-                        map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-                        map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+                        let rr_jitter = if crate::rtxpt_v2::is_enabled() {
+                            v2_frozen_jitter.unwrap_or(jitter)
+                        } else {
+                            jitter
+                        };
+                        map.set_f32(c"Jitter.Offset.X", rr_jitter[0]);
+                        map.set_f32(c"Jitter.Offset.Y", rr_jitter[1]);
+                        map.set_f32(c"MV.Scale.X", if rr_scale[0] == 0.0 { 1.0 } else { rr_scale[0] });
+                        map.set_f32(c"MV.Scale.Y", if rr_scale[1] == 0.0 { 1.0 } else { rr_scale[1] });
                         map.set_i32(c"Reset", i32::from(rr_reset));
                         map.set_f32(c"Sharpness", 0.0);
                         map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -2281,6 +2432,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         (result, rr_reset)
                     };
                     state.after_foreign(list);
+                    if !rtxpt_v2_restore.is_empty() {
+                        let back: Vec<_> = rtxpt_v2_restore
+                            .iter()
+                            .map(|r| crate::host::transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                            .collect();
+                        // SAFETY: open host list; restore RTXPT v2 textures to UAV for next frame.
+                        unsafe { list.list.ResourceBarrier(&back) };
+                        list.hold(Box::new(std::mem::take(&mut rtxpt_v2_restore)));
+                    }
                     list.hold(Box::new((rr_feature, guides._held)));
                     if succeeded(result) {
                         rr::took(true);
@@ -2429,6 +2589,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             }
+            if !rtxpt_v2_restore.is_empty() {
+                let back: Vec<_> = rtxpt_v2_restore
+                    .iter()
+                    .map(|r| crate::host::transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .collect();
+                // SAFETY: open host list; restore RTXPT v2 textures to UAV for next frame.
+                unsafe { list.list.ResourceBarrier(&back) };
+                list.hold(Box::new(std::mem::take(&mut rtxpt_v2_restore)));
+            }
             if fell_back {
                 code = FFX_OK;
             }
@@ -2449,14 +2618,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset || (rr::asked() && rr::switching(false)));
+            let ref_spatial = rtxpt_v2_ref_accum > 1;
+            let sr_jitter = if ref_spatial { [0.0, 0.0] } else { jitter };
+            let reset = feature.history.needs_reset(
+                dispatch,
+                reset || v2_switched_reset || ref_spatial || (rr::asked() && rr::switching(false)),
+            );
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+            map.set_f32(c"Jitter.Offset.X", sr_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", sr_jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
             map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
             map.set_i32(c"Reset", i32::from(reset));
@@ -2473,6 +2647,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        if !rtxpt_v2_restore.is_empty() {
+            let back: Vec<_> = rtxpt_v2_restore
+                .iter()
+                .map(|r| crate::host::transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                .collect();
+            // SAFETY: open host list; restore RTXPT v2 textures to UAV for next frame.
+            unsafe { list.list.ResourceBarrier(&back) };
+            list.hold(Box::new(std::mem::take(&mut rtxpt_v2_restore)));
+        }
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {

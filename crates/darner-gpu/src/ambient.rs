@@ -130,14 +130,18 @@ pub(crate) struct Parts {
     pub(crate) mirror: Option<crate::mirror::Part>,
     /// Whether it is the compute program that stores the light at places (`crate::light_records`).
     pub(crate) records: bool,
+    /// Cached RTXPT v2 decommission classification bits (`crate::rtxpt_v2::DECOMM_*`).
+    pub(crate) rtxpt_v2_decomm: u32,
 }
 
 impl Parts {
-    pub(crate) fn of(stage: &str, container: &[u8]) -> Self {
+    pub(crate) fn of(stage: &str, hash: &str, container: &[u8]) -> Self {
+        let ambient = (stage == "compute").then(|| role(container)).flatten();
         Self {
-            ambient: (stage == "compute").then(|| role(container)).flatten(),
+            ambient,
             mirror: (stage == "pixel").then(|| crate::mirror::part(container)).flatten(),
             records: stage == "compute" && crate::light_records::is_program(container),
+            rtxpt_v2_decomm: crate::rtxpt_v2::classify_rage_shader(stage, hash, container, ambient),
         }
     }
 }
@@ -1356,6 +1360,39 @@ pub(crate) fn clear_to_zero(list: &HostList, image: &ID3D12Resource, format: win
         host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&view), hidden);
         l.SetDescriptorHeaps(&[Some(clearer.visible.clone())]);
         l.ClearUnorderedAccessViewFloat(gpu, hidden, image, &[0.0; 4], &[]);
+    }
+    uav_barrier(l);
+    true
+}
+
+/// Integer-format twin of [`clear_to_zero`] for `R32_UINT` (e.g. packed RGB9E5 reflection outputs).
+pub(crate) fn clear_to_zero_uint(list: &HostList, image: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    let Some(clearer) = clearer() else { return false };
+    let Some(host) = host() else { return false };
+    let slot = clearer.next.fetch_add(1, AtomicOrdering::Relaxed) % u64::from(CLEAR_SLOTS);
+    let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let at = |heap: &ID3D12DescriptorHeap| {
+        // SAFETY: a plain query of a live heap.
+        unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + slot as usize * clearer.step
+    };
+    let (visible, hidden) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at(&clearer.visible) }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at(&clearer.hidden) });
+    // SAFETY: a plain query of a live heap.
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: unsafe { clearer.visible.GetGPUDescriptorHandleForHeapStart() }.ptr + slot * clearer.step as u64,
+    };
+    let l = &list.list;
+    list.keep(image);
+    // SAFETY: an open list; a live resource, which the list keeps; our heaps, live for the
+    // process, and a slot of each.
+    unsafe {
+        host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&view), visible);
+        host.device.CreateUnorderedAccessView(image, None::<&ID3D12Resource>, Some(&view), hidden);
+        l.SetDescriptorHeaps(&[Some(clearer.visible.clone())]);
+        l.ClearUnorderedAccessViewUint(gpu, hidden, image, &[0u32; 4], &[]);
     }
     uav_barrier(l);
     true

@@ -1,4 +1,15 @@
-# AGENTS.md — Contributor & AI Agent Rules for `TrustNo1/Darner`
+# AGENTS.md — Contributor & AI Agent Rules for `TrustNo1/Darner` (`Darner-rtxpt-v2`)
+
+> **MANDATORY FIRST STEP (EVERY SESSION / AFTER EVERY CONTEXT COMPACTION):**
+> Immediately read BOTH of these files before grepping code or making any edits in `Darner-rtxpt-v2`:
+> 1. [`docs/RTXPT_V2_MENTAL_MODEL.md`](docs/RTXPT_V2_MENTAL_MODEL.md) — complete architectural & reverse-engineering reference (frame graph, exact `t0..t48` / `u0..u126` bindings, G-buffer & 116B `t_RageRouting` layout, decompiled GTA VI shader proofs, OMM/perf invariants, live DXIL hot-reload workflow).
+> 2. [`docs/RTXPT_V2_LEDGER.md`](docs/RTXPT_V2_LEDGER.md) — active structural root causes, hard working rules, and verified status.
+>
+> **Hard RTXPT v2 Rules:**
+> - **Always decompile via a `research` subagent first** into clean pseudocode whenever any shader/material diverges from Stock GTA VI. Never guess constants or patch symptoms.
+> - **Update `docs/RTXPT_V2_MENTAL_MODEL.md` and `docs/RTXPT_V2_LEDGER.md` immediately** whenever new GTA VI shader/buffer truths are discovered or a bridge layer changes.
+> - **Never re-enable skipped RAGE passes** (such as the 12 sun-CSM passes) in a path tracer, never mix perf + visual changes in one build/test, and never run multi-scene capture suites before verifying on 1 scene or via live DXIL hot-reload.
+> - **Interactive startup:** Always write defaults to saved `menu_style.ini` (`rtxpt_v2_mode = neeat`) & `settings.ini` — never lock options with env vars. Suite captures boot in NEE-AT Full and default to live (no pause/freeze).
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 

@@ -1,0 +1,1883 @@
+//! Official Upstream NVIDIA EnvMap Importance Sampling Baker + NEE-AT `LightsBaker`.
+//!
+//! Drives the unmodified upstream `RTXPT-v2` compute shaders:
+//! - `RTXPT-v2/Rtxpt/Lighting/Distant/EnvMapImportanceSamplingBaker.hlsl` (`BuildMIPDescentImportanceMapCS`)
+//!   + 10-level mip-pyramid downsample (`V2EnvMipDownsample.hlsl`) producing `EnvImportanceMap`
+//!   (`1024x1024 R32_FLOAT`, 11 mips) and `EnvRadianceMap` (`1024x1024 RGBA16F`, 11 mips).
+//! - All 20 runtime compute passes from unmodified `RTXPT-v2/Rtxpt/Shaders/Libraries/LightsBaker/LightsBaker.hlsl`
+//!   supporting all three official upstream NEE modes:
+//!   - `0` = `Uniform`
+//!   - `1` = `Power+`
+//!   - `2` = `NEE-AT` (adaptive spatiotemporal global + screen-space tile local light caches)
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::abi::{
+    EnvMapImportanceSamplingBakerConstants, LightsBakerConstants, LightsBakerEnvMapParams,
+    NeeatControlData, PolymorphicLightInfo, PolymorphicLightInfoEx,
+};
+use super::NeeMode;
+use crate::descriptor::host::HostHeap;
+use crate::host::HostList;
+
+// Exact upstream constants from `NEEATConfig.h` & `NEEATBaker.hlsli` (`NEEAT_QUALITY_PRESET = 0`).
+pub(crate) const ENV_IMP_DIM: u32 = 1024;
+pub(crate) const ENV_IMP_MIPS: u32 = 11; // log2(1024) + 1
+const ENV_IMP_SAMPLES_PER_PIXEL: u32 = 16; // 4x4
+
+pub(crate) const ENVMAP_QT_UNBOOSTED_NODES: u32 = 4 * 4 + 3 * 20; // 76
+pub(crate) const ENVMAP_QT_BOOST_MULT: u32 = 12 * 3 + 1; // 37
+pub(crate) const ENVMAP_QT_TOTAL_NODES: u32 = ENVMAP_QT_UNBOOSTED_NODES * ENVMAP_QT_BOOST_MULT; // 2812
+
+pub(crate) const MAX_BAKER_LIGHTS: u32 = 8192; // 2812 envmap quads + up to 5380 analytic lights
+const WEIGHTS_HALF: u32 = MAX_BAKER_LIGHTS + 1;
+pub(crate) const MAX_BAKER_PROXIES: u32 = 262_144; // > 8192 * 16 + rounding margin
+const SCRATCH_BUFFER_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB for envmap scratch + proxy build tasks
+
+const LOCAL_TILE_SIZE: u32 = 8; // NEEAT_QUALITY_PRESET == 0
+const LOCAL_PROXY_COUNT: u32 = 128;
+const EARLY_FEEDBACK_TILE_SIZE: u32 = 2;
+const PREPROCESS_PINGPONG_SLICES: u32 = 2;
+const PREPROCESS_BLOCK_INNER: u32 = 14; // 16 - 2
+const LLB_THREADS_1D: u32 = 128;
+const LLB_THREADS_2D: u32 = 8;
+const LLB_LOCAL_BLOCK_SIZE: u32 = 32;
+const LLB_MAX_PROXIES_PER_TASK: u32 = 32;
+const NEEAT_INVALID_LIGHT_INDEX: u32 = 0xFFFF_FFFF;
+const RING_SLOTS: usize = 3;
+
+// Private shader-visible descriptor heap layout (`HEAP_CAPACITY = 128` descriptors):
+//   0..20   : LightsBaker UAVs u0..u19
+//   20..25  : LightsBaker null SRVs t1..t5
+//   25..28  : LightsBaker SRVs t10..t12 (depth, motionVectors, envRadianceAndImportanceMap)
+//   28..30  : LightsBaker debug null UAVs u125..u126
+//   30      : EnvMapImp SRV t0 (live sky cubemap)
+//   31..33  : EnvMapImp UAVs u0..u1 (env_imp mip 0, env_rad mip 0)
+//   34..74  : EnvMipDownsample 10 mip levels x 4 descriptors (srcImp, srcRad, dstImp, dstRad)
+const SLOT_LB_UAVS: u32 = 0;
+const SLOT_LB_NULL_SRVS: u32 = 20;
+const SLOT_LB_SRVS: u32 = 25;
+const SLOT_LB_DBG_UAVS: u32 = 28;
+const SLOT_ENV_CUBE_SRV: u32 = 30;
+const SLOT_ENV_IMP_UAVS: u32 = 31;
+const SLOT_ENV_MIP_BASE: u32 = 34;
+const HEAP_CAPACITY: u32 = 128;
+
+const UPLOAD_CTRL_OFFSET: u64 = 0;
+const UPLOAD_LIGHTS_OFFSET: u64 = 1024;
+const UPLOAD_LIGHTS_EX_OFFSET: u64 = UPLOAD_LIGHTS_OFFSET + (MAX_BAKER_LIGHTS as u64) * 32;
+const UPLOAD_REMAP_C2P_OFFSET: u64 = UPLOAD_LIGHTS_EX_OFFSET + (MAX_BAKER_LIGHTS as u64) * 16;
+const UPLOAD_REMAP_P2C_OFFSET: u64 = UPLOAD_REMAP_C2P_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
+const UPLOAD_SLOT_BYTES: u64 = UPLOAD_REMAP_P2C_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
+
+fn create_buf(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    size: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+    name: &str,
+) -> Result<ID3D12Resource, String> {
+    let hp = D3D12_HEAP_PROPERTIES {
+        Type: heap,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(256),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: `device` is live and descriptors are valid.
+    unsafe {
+        device
+            .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+            .map_err(|e| format!("{name}: CreateCommittedResource({size}) failed: {e}"))?;
+    }
+    let res = res.ok_or_else(|| format!("{name}: CreateCommittedResource returned None"))?;
+    crate::host::name(&res, || name.into());
+    Ok(res)
+}
+
+fn create_tex2d(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    mips: u16,
+    fmt: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+    name: &str,
+) -> Result<ID3D12Resource, String> {
+    let hp = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width.max(1)),
+        Height: height.max(1),
+        DepthOrArraySize: 1,
+        MipLevels: mips.max(1),
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: `device` is live and texture desc is valid.
+    unsafe {
+        device
+            .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+            .map_err(|e| format!("{name}: CreateCommittedResource({width}x{height}x{mips}) failed: {e}"))?;
+    }
+    let res = res.ok_or_else(|| format!("{name}: CreateCommittedResource returned None"))?;
+    crate::host::name(&res, || name.into());
+    Ok(res)
+}
+
+fn uav_barrier(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: non-owning clone during barrier call.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+            }),
+        },
+    }
+}
+
+fn transition_sub(
+    res: &ID3D12Resource,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: non-owning clone during barrier call.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Subresource: subresource,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+fn transition(
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    transition_sub(res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)
+}
+
+fn create_rs(device: &ID3D12Device, desc: &D3D12_ROOT_SIGNATURE_DESC, label: &str) -> Result<ID3D12RootSignature, String> {
+    let mut blob = None;
+    let mut err = None;
+    // SAFETY: `desc` has valid pointers for the duration of serialization.
+    unsafe {
+        D3D12SerializeRootSignature(desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))
+            .map_err(|e| {
+                let msg = err
+                    .as_ref()
+                    .map(|b| {
+                        let ptr = b.GetBufferPointer().cast::<u8>();
+                        let len = b.GetBufferSize();
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                    })
+                    .unwrap_or_default();
+                format!("{label}: D3D12SerializeRootSignature failed: {e} {msg}")
+            })?;
+    }
+    let blob = blob.ok_or_else(|| format!("{label}: empty root signature blob"))?;
+    // SAFETY: `blob` is a valid serialized root signature.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+    // SAFETY: `device` is live and `bytes` is valid.
+    unsafe { device.CreateRootSignature(0, bytes) }
+        .map_err(|e| format!("{label}: CreateRootSignature failed: {e}"))
+}
+
+fn load_pso(
+    device: &ID3D12Device,
+    rs: &ID3D12RootSignature,
+    dir: &Path,
+    name: &str,
+) -> Result<ID3D12PipelineState, String> {
+    let path = dir.join(format!("{name}.dxil"));
+    let dxil = std::fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: non-owning root signature pointer valid during PSO creation.
+        pRootSignature: unsafe { std::mem::transmute_copy(rs) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: dxil.as_ptr().cast(),
+            BytecodeLength: dxil.len(),
+        },
+        NodeMask: 0,
+        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+    };
+    // SAFETY: `device` is live and `desc` references valid root signature and DXIL.
+    unsafe { device.CreateComputePipelineState(&desc) }
+        .map_err(|e| format!("{name}: CreateComputePipelineState failed: {e}"))
+}
+
+fn create_env_imp_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 12,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let samplers = [
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        },
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 1,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_rs(device, &desc, "rtxpt_v2.env_imp_rs")
+}
+
+fn create_env_mip_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_rs(device, &desc, "rtxpt_v2.env_mip_rs")
+}
+
+fn create_lb_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let uav_main = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 20, // u0..u19
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let srv_scene = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 5, // t1..t5 (null placeholders)
+        BaseShaderRegister: 1,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let srv_main = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 3, // t10..t12 (depth, motionVectors, envRadianceAndImportanceMap)
+        BaseShaderRegister: 10,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_dbg = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 2, // u125..u126 (ShaderDebug null placeholders)
+        BaseShaderRegister: 125,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_main.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_scene.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_main.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_dbg.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let samplers = [
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        },
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 1,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        },
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 2,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_rs(device, &desc, "rtxpt_v2.lights_baker_rs")
+}
+
+struct PerResResources {
+    size: [u32; 2],
+    tile_dims: [u32; 2],
+    blended_dims: [u32; 2],
+    feedback_total_weight: ID3D12Resource,
+    feedback_candidates: ID3D12Resource,
+    feedback_total_weight_scratch: ID3D12Resource,
+    feedback_candidates_scratch: ID3D12Resource,
+    feedback_total_weight_blended: ID3D12Resource,
+    feedback_candidates_blended: ID3D12Resource,
+    history_depth: ID3D12Resource,
+    local_sampling_buf: ID3D12Resource,
+    local_sampling_elems: u32,
+}
+
+impl PerResResources {
+    fn new(device: &ID3D12Device, size: [u32; 2]) -> Result<Self, String> {
+        let [w, h] = size;
+        let pp_h = h * PREPROCESS_PINGPONG_SLICES;
+        let bw = w.div_ceil(EARLY_FEEDBACK_TILE_SIZE).max(1);
+        let bh = h.div_ceil(EARLY_FEEDBACK_TILE_SIZE).max(1);
+        let tw = w.div_ceil(LOCAL_TILE_SIZE) + 1;
+        let th = h.div_ceil(LOCAL_TILE_SIZE) + 1;
+        let local_elems = tw * th * LOCAL_PROXY_COUNT;
+        Ok(Self {
+            size,
+            tile_dims: [tw, th],
+            blended_dims: [bw, bh],
+            feedback_total_weight: create_tex2d(
+                device, w, pp_h, 1, DXGI_FORMAT_R32_FLOAT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_weight",
+            )?,
+            feedback_candidates: create_tex2d(
+                device, w, pp_h, 1, DXGI_FORMAT_R32_UINT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_cands",
+            )?,
+            feedback_total_weight_scratch: create_tex2d(
+                device, w, h, 1, DXGI_FORMAT_R32_FLOAT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_weight_scratch",
+            )?,
+            feedback_candidates_scratch: create_tex2d(
+                device, w, h, 1, DXGI_FORMAT_R32_UINT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_cands_scratch",
+            )?,
+            feedback_total_weight_blended: create_tex2d(
+                device, bw, bh, 1, DXGI_FORMAT_R32_FLOAT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_weight_blended",
+            )?,
+            feedback_candidates_blended: create_tex2d(
+                device, bw, bh, 1, DXGI_FORMAT_R32_UINT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.fb_cands_blended",
+            )?,
+            history_depth: create_tex2d(
+                device, w, h, 1, DXGI_FORMAT_R32_FLOAT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.history_depth",
+            )?,
+            local_sampling_buf: create_buf(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(local_elems) * 4,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "rtxpt_v2.neeat.local_sampling",
+            )?,
+            local_sampling_elems: local_elems,
+        })
+    }
+}
+
+pub(crate) struct LightsBaker {
+    env_imp_rs: ID3D12RootSignature,
+    env_mip_rs: ID3D12RootSignature,
+    lb_rs: ID3D12RootSignature,
+    pso_env_imp: ID3D12PipelineState,
+    pso_env_mip: ID3D12PipelineState,
+    pso_reset_proxy_counters: ID3D12PipelineState,
+    pso_reset_past_to_current: ID3D12PipelineState,
+    pso_env_subdivide_base: ID3D12PipelineState,
+    pso_env_backup_past: ID3D12PipelineState,
+    pso_env_subdivide_boost: ID3D12PipelineState,
+    pso_env_fill_lookup: ID3D12PipelineState,
+    pso_env_map_past_to_current: ID3D12PipelineState,
+    pso_compute_weights: ID3D12PipelineState,
+    pso_prefilter_a: ID3D12PipelineState,
+    pso_prefilter_b: ID3D12PipelineState,
+    pso_feedback_p0: ID3D12PipelineState,
+    pso_compute_proxy_counts: ID3D12PipelineState,
+    pso_compute_proxy_offsets: ID3D12PipelineState,
+    pso_create_proxy_jobs: ID3D12PipelineState,
+    pso_execute_proxy_jobs: ID3D12PipelineState,
+    pso_feedback_p1a: ID3D12PipelineState,
+    pso_feedback_p1b: ID3D12PipelineState,
+    pso_feedback_p2: ID3D12PipelineState,
+    pso_feedback_p3: ID3D12PipelineState,
+    pso_clear_feedback: ID3D12PipelineState,
+
+    // Persistent 128-slot slice inside GTA VI's live shader-visible `HostHeap` (eliminates
+    // per-frame `SetDescriptorHeaps` WFI shader-core drains between `LightsBaker` and path tracer).
+    bound_heap_ptr: usize,
+    heap_base_slot: u32,
+    per_res_gen: u64,
+    last_depth_ptr: usize,
+    last_motion_ptr: usize,
+
+    // Persistent GPU resources (always kept in UNORDERED_ACCESS between UpdateBegin/UpdateEnd,
+    // transitioned to NON_PIXEL_SHADER_RESOURCE only while PathTracer samples them).
+    pub env_importance_map: ID3D12Resource,
+    pub env_radiance_map: ID3D12Resource,
+    pub env_lookup_map: ID3D12Resource,
+    pub control_buf: ID3D12Resource,
+    pub lights_buf: ID3D12Resource,
+    pub lights_ex_buf: ID3D12Resource,
+    scratch_buf: ID3D12Resource,
+    scratch_list: ID3D12Resource,
+    light_weights: ID3D12Resource,
+    pub light_weights_boost: ID3D12Resource,
+    remap_c2p: ID3D12Resource,
+    remap_p2c: ID3D12Resource,
+    pub proxy_counters: ID3D12Resource,
+    pub proxy_indices: ID3D12Resource,
+
+    // Ring upload buffer for CPU -> GPU per-frame uploads (ControlData, lights, remap tables).
+    upload_buf: ID3D12Resource,
+    upload_ptr: *mut u8,
+
+    per_res: Option<PerResResources>,
+
+    // Temporal state matching upstream `LightsBaker.cpp`.
+    ping: bool,
+    update_counter: u32,
+    local_jitter_f: [f32; 2],
+    local_jitter: [u32; 2],
+    prev_local_jitter: [u32; 2],
+    historic_total_light_count: u32,
+    feedback_filled: bool,
+    last_frame_temporal_avail: bool,
+    last_env_cube_ptr: usize,
+    last_env_bake_frame: u64,
+    env_baked_once: bool,
+    env_qt_baked_once: bool,
+    last_env_qt_scale: f32,
+    pt_srvs_in_srv_state: bool,
+    current_ctrl: NeeatControlData,
+    prev_analytic_hashes: HashMap<u64, u32>,
+    curr_analytic_hashes: HashMap<u64, u32>,
+    c2p_scratch: Vec<u32>,
+    p2c_scratch: Vec<u32>,
+}
+
+// SAFETY: `LightsBaker` is owned exclusively inside `execute.rs`'s `ENGINE` mutex; D3D12 objects are free-threaded.
+unsafe impl Send for LightsBaker {}
+
+impl LightsBaker {
+    pub(crate) fn new(device: &ID3D12Device, shader_dir: &Path) -> Result<Self, String> {
+        let env_imp_rs = create_env_imp_rs(device)?;
+        let env_mip_rs = create_env_mip_rs(device)?;
+        let lb_rs = create_lb_rs(device)?;
+
+        let pso_env_imp = load_pso(device, &env_imp_rs, shader_dir, "rtxpt_envmap_importance")?;
+        let pso_env_mip = load_pso(device, &env_mip_rs, shader_dir, "rtxpt_v2_env_mip_downsample")?;
+        let pso_reset_proxy_counters = load_pso(device, &lb_rs, shader_dir, "lb_reset_proxy_counters")?;
+        let pso_reset_past_to_current = load_pso(device, &lb_rs, shader_dir, "lb_reset_past_to_current")?;
+        let pso_env_subdivide_base = load_pso(device, &lb_rs, shader_dir, "lb_env_subdivide_base")?;
+        let pso_env_backup_past = load_pso(device, &lb_rs, shader_dir, "lb_env_backup_past")?;
+        let pso_env_subdivide_boost = load_pso(device, &lb_rs, shader_dir, "lb_env_subdivide_boost")?;
+        let pso_env_fill_lookup = load_pso(device, &lb_rs, shader_dir, "lb_env_fill_lookup")?;
+        let pso_env_map_past_to_current = load_pso(device, &lb_rs, shader_dir, "lb_env_map_past_to_current")?;
+        let pso_compute_weights = load_pso(device, &lb_rs, shader_dir, "lb_compute_weights")?;
+        let pso_prefilter_a = load_pso(device, &lb_rs, shader_dir, "lb_prefilter_a")?;
+        let pso_prefilter_b = load_pso(device, &lb_rs, shader_dir, "lb_prefilter_b")?;
+        let pso_feedback_p0 = load_pso(device, &lb_rs, shader_dir, "lb_feedback_p0")?;
+        let pso_compute_proxy_counts = load_pso(device, &lb_rs, shader_dir, "lb_compute_proxy_counts")?;
+        let pso_compute_proxy_offsets = load_pso(device, &lb_rs, shader_dir, "lb_compute_proxy_offsets")?;
+        let pso_create_proxy_jobs = load_pso(device, &lb_rs, shader_dir, "lb_create_proxy_jobs")?;
+        let pso_execute_proxy_jobs = load_pso(device, &lb_rs, shader_dir, "lb_execute_proxy_jobs")?;
+        let pso_feedback_p1a = load_pso(device, &lb_rs, shader_dir, "lb_feedback_p1a")?;
+        let pso_feedback_p1b = load_pso(device, &lb_rs, shader_dir, "lb_feedback_p1b")?;
+        let pso_feedback_p2 = load_pso(device, &lb_rs, shader_dir, "lb_feedback_p2")?;
+        let pso_feedback_p3 = load_pso(device, &lb_rs, shader_dir, "lb_feedback_p3")?;
+        let pso_clear_feedback = load_pso(device, &lb_rs, shader_dir, "lb_clear_feedback")?;
+
+        let env_importance_map = create_tex2d(
+            device, ENV_IMP_DIM, ENV_IMP_DIM, ENV_IMP_MIPS as u16, DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "rtxpt_v2.env_importance_map",
+        )?;
+        let env_radiance_map = create_tex2d(
+            device, ENV_IMP_DIM, ENV_IMP_DIM, ENV_IMP_MIPS as u16, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "rtxpt_v2.env_radiance_map",
+        )?;
+        let env_lookup_map = create_tex2d(
+            device, ENV_IMP_DIM, ENV_IMP_DIM, 1, DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.env_lookup_map",
+        )?;
+        let control_buf = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT,
+            std::mem::size_of::<NeeatControlData>() as u64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.control",
+        )?;
+        let lights_buf = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT,
+            u64::from(MAX_BAKER_LIGHTS) * std::mem::size_of::<PolymorphicLightInfo>() as u64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.lights",
+        )?;
+        let lights_ex_buf = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT,
+            u64::from(MAX_BAKER_LIGHTS) * std::mem::size_of::<PolymorphicLightInfoEx>() as u64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.lights_ex",
+        )?;
+        let scratch_buf = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, SCRATCH_BUFFER_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.scratch",
+        )?;
+        let scratch_list = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MAX_BAKER_LIGHTS + 1) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.scratch_list",
+        )?;
+        let light_weights = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(WEIGHTS_HALF) * 2 * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.weights",
+        )?;
+        let light_weights_boost = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(WEIGHTS_HALF) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.weights_boost",
+        )?;
+        let remap_c2p = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MAX_BAKER_LIGHTS + 1) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.remap_c2p",
+        )?;
+        let remap_p2c = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MAX_BAKER_LIGHTS + 1) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.remap_p2c",
+        )?;
+        let proxy_counters = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MAX_BAKER_LIGHTS + 1) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.proxy_counters",
+        )?;
+        let proxy_indices = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MAX_BAKER_PROXIES) * 4,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.proxy_indices",
+        )?;
+
+        let (upload_buf, upload_ptr) = super::resources::upload_buffer(
+            device,
+            UPLOAD_SLOT_BYTES * (RING_SLOTS as u64),
+            "rtxpt_v2.neeat.upload",
+        )?;
+
+        let baker = Self {
+            env_imp_rs,
+            env_mip_rs,
+            lb_rs,
+            pso_env_imp,
+            pso_env_mip,
+            pso_reset_proxy_counters,
+            pso_reset_past_to_current,
+            pso_env_subdivide_base,
+            pso_env_backup_past,
+            pso_env_subdivide_boost,
+            pso_env_fill_lookup,
+            pso_env_map_past_to_current,
+            pso_compute_weights,
+            pso_prefilter_a,
+            pso_prefilter_b,
+            pso_feedback_p0,
+            pso_compute_proxy_counts,
+            pso_compute_proxy_offsets,
+            pso_create_proxy_jobs,
+            pso_execute_proxy_jobs,
+            pso_feedback_p1a,
+            pso_feedback_p1b,
+            pso_feedback_p2,
+            pso_feedback_p3,
+            pso_clear_feedback,
+            bound_heap_ptr: 0,
+            heap_base_slot: 0,
+            per_res_gen: 0,
+            last_depth_ptr: 0,
+            last_motion_ptr: 0,
+            env_importance_map,
+            env_radiance_map,
+            env_lookup_map,
+            control_buf,
+            lights_buf,
+            lights_ex_buf,
+            scratch_buf,
+            scratch_list,
+            light_weights,
+            light_weights_boost,
+            remap_c2p,
+            remap_p2c,
+            proxy_counters,
+            proxy_indices,
+            upload_buf,
+            upload_ptr: upload_ptr.cast(),
+            per_res: None,
+            ping: false,
+            update_counter: 0,
+            local_jitter_f: [0.0, 0.0],
+            local_jitter: [0, 0],
+            prev_local_jitter: [0, 0],
+            historic_total_light_count: 0,
+            feedback_filled: false,
+            last_frame_temporal_avail: false,
+            last_env_cube_ptr: 0,
+            last_env_bake_frame: 0,
+            env_baked_once: false,
+            env_qt_baked_once: false,
+            last_env_qt_scale: 0.0,
+            pt_srvs_in_srv_state: false,
+            current_ctrl: NeeatControlData::default(),
+            prev_analytic_hashes: HashMap::new(),
+            curr_analytic_hashes: HashMap::new(),
+            c2p_scratch: Vec::with_capacity(MAX_BAKER_LIGHTS as usize),
+            p2c_scratch: Vec::with_capacity(MAX_BAKER_LIGHTS as usize),
+        };
+        Ok(baker)
+    }
+
+    pub(crate) fn per_res_gen(&self) -> u64 {
+        self.per_res_gen
+    }
+
+    /// Ensures `LightsBaker`'s 128 persistent descriptors are allocated & populated inside `view_heap`.
+    pub(crate) fn ensure_heap_slice(
+        &mut self,
+        device: &ID3D12Device,
+        view_heap: &HostHeap,
+        view_heap_ptr: usize,
+    ) -> bool {
+        if self.bound_heap_ptr == view_heap_ptr {
+            return true;
+        }
+        let Some(base) = view_heap.dynamic(HEAP_CAPACITY) else {
+            return false;
+        };
+        if self.bound_heap_ptr != 0
+            && let Some(old_h) = crate::descriptor::heap(self.bound_heap_ptr as crate::object::This).host()
+        {
+            old_h.release(self.heap_base_slot, HEAP_CAPACITY);
+        }
+        self.bound_heap_ptr = view_heap_ptr;
+        self.heap_base_slot = base;
+        self.last_depth_ptr = 0;
+        self.last_motion_ptr = 0;
+        self.write_static_descriptors(device, view_heap);
+        if self.per_res.is_some() {
+            self.write_per_res_descriptors(device, view_heap);
+        }
+        true
+    }
+
+    fn cpu_handle(&self, view_heap: &HostHeap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        view_heap.cpu(self.heap_base_slot + slot)
+    }
+
+    fn gpu_handle(&self, view_heap: &HostHeap, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        view_heap.gpu_handle(self.heap_base_slot + slot)
+    }
+
+    fn write_static_descriptors(&self, device: &ID3D12Device, view_heap: &HostHeap) {
+        let uav_struct = |slot: u32, res: &ID3D12Resource, count: u32, stride: u32| {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: count,
+                        StructureByteStride: stride,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live resource and valid heap slot.
+            unsafe { device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, slot)) };
+        };
+        let uav_typed = |slot: u32, res: &ID3D12Resource, count: u32, fmt: DXGI_FORMAT| {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: count,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live resource and valid heap slot.
+            unsafe { device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, slot)) };
+        };
+        let uav_tex = |slot: u32, res: &ID3D12Resource, fmt: DXGI_FORMAT, mip: u32| {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 },
+                },
+            };
+            // SAFETY: live texture and valid heap slot.
+            unsafe { device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, slot)) };
+        };
+
+        // LightsBaker static UAVs: u0..u10 and u19
+        uav_struct(SLOT_LB_UAVS + 0, &self.control_buf, 1, std::mem::size_of::<NeeatControlData>() as u32);
+        uav_struct(SLOT_LB_UAVS + 1, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
+        uav_struct(SLOT_LB_UAVS + 2, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
+        {
+            let raw_d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (SCRATCH_BUFFER_BYTES / 4) as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live scratch buffer and valid heap slot.
+            unsafe {
+                device.CreateUnorderedAccessView(&self.scratch_buf, None::<&ID3D12Resource>, Some(&raw_d), self.cpu_handle(view_heap, SLOT_LB_UAVS + 3));
+            }
+        }
+        uav_typed(SLOT_LB_UAVS + 4, &self.scratch_list, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+        uav_typed(SLOT_LB_UAVS + 5, &self.light_weights, WEIGHTS_HALF * 2, DXGI_FORMAT_R32_FLOAT);
+        uav_typed(SLOT_LB_UAVS + 6, &self.remap_c2p, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+        uav_typed(SLOT_LB_UAVS + 7, &self.remap_p2c, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+        uav_typed(SLOT_LB_UAVS + 8, &self.proxy_counters, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+        uav_typed(SLOT_LB_UAVS + 9, &self.proxy_indices, MAX_BAKER_PROXIES, DXGI_FORMAT_R32_UINT);
+        uav_tex(SLOT_LB_UAVS + 10, &self.env_lookup_map, DXGI_FORMAT_R32_UINT, 0);
+        uav_typed(SLOT_LB_UAVS + 19, &self.light_weights_boost, WEIGHTS_HALF, DXGI_FORMAT_R32_FLOAT);
+
+        // Null scene SRVs t1..t5
+        for i in 0..5 {
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: null SRV descriptor at valid slot.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, SLOT_LB_NULL_SRVS + i)) };
+        }
+
+        // t12: envRadianceAndImportanceMap (full 11-mip Texture2D<float4>)
+        {
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: ENV_IMP_MIPS,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live radiance map and valid slot.
+            unsafe { device.CreateShaderResourceView(&self.env_radiance_map, Some(&d), self.cpu_handle(view_heap, SLOT_LB_SRVS + 2)) };
+        }
+
+        // Debug null UAVs u125..u126
+        {
+            let d_buf = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            let d_tex = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            // SAFETY: null debug UAVs at valid slots.
+            unsafe {
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d_buf), self.cpu_handle(view_heap, SLOT_LB_DBG_UAVS + 0));
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d_tex), self.cpu_handle(view_heap, SLOT_LB_DBG_UAVS + 1));
+            }
+        }
+
+        // EnvMapImportanceSamplingBaker mip-0 UAVs
+        uav_tex(SLOT_ENV_IMP_UAVS + 0, &self.env_importance_map, DXGI_FORMAT_R32_FLOAT, 0);
+        uav_tex(SLOT_ENV_IMP_UAVS + 1, &self.env_radiance_map, DXGI_FORMAT_R16G16B16A16_FLOAT, 0);
+
+        // EnvMipDownsample per-mip SRVs & UAVs for mips 1..10 (10 levels x 4 descriptors)
+        for mip in 1..ENV_IMP_MIPS {
+            let base = SLOT_ENV_MIP_BASE + (mip - 1) * 4;
+            let src_imp = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: mip - 1, MipLevels: 1, ..Default::default() },
+                },
+            };
+            let src_rad = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: mip - 1, MipLevels: 1, ..Default::default() },
+                },
+            };
+            // SAFETY: live textures and valid slots.
+            unsafe {
+                device.CreateShaderResourceView(&self.env_importance_map, Some(&src_imp), self.cpu_handle(view_heap, base + 0));
+                device.CreateShaderResourceView(&self.env_radiance_map, Some(&src_rad), self.cpu_handle(view_heap, base + 1));
+            }
+            uav_tex(base + 2, &self.env_importance_map, DXGI_FORMAT_R32_FLOAT, mip);
+            uav_tex(base + 3, &self.env_radiance_map, DXGI_FORMAT_R16G16B16A16_FLOAT, mip);
+        }
+    }
+
+    fn write_per_res_descriptors(&self, device: &ID3D12Device, view_heap: &HostHeap) {
+        let Some(ref pr) = self.per_res else { return };
+        let uav_tex = |slot: u32, res: &ID3D12Resource, fmt: DXGI_FORMAT| {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            };
+            // SAFETY: live texture and valid slot.
+            unsafe { device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, slot)) };
+        };
+        uav_tex(SLOT_LB_UAVS + 11, &pr.feedback_total_weight, DXGI_FORMAT_R32_FLOAT);
+        uav_tex(SLOT_LB_UAVS + 12, &pr.feedback_candidates, DXGI_FORMAT_R32_UINT);
+        uav_tex(SLOT_LB_UAVS + 13, &pr.feedback_total_weight_scratch, DXGI_FORMAT_R32_FLOAT);
+        uav_tex(SLOT_LB_UAVS + 14, &pr.feedback_candidates_scratch, DXGI_FORMAT_R32_UINT);
+        uav_tex(SLOT_LB_UAVS + 15, &pr.feedback_total_weight_blended, DXGI_FORMAT_R32_FLOAT);
+        uav_tex(SLOT_LB_UAVS + 16, &pr.feedback_candidates_blended, DXGI_FORMAT_R32_UINT);
+        uav_tex(SLOT_LB_UAVS + 17, &pr.history_depth, DXGI_FORMAT_R32_FLOAT);
+        {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: pr.local_sampling_elems,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live buffer and valid slot.
+            unsafe { device.CreateUnorderedAccessView(&pr.local_sampling_buf, None::<&ID3D12Resource>, Some(&d), self.cpu_handle(view_heap, SLOT_LB_UAVS + 18)) };
+        }
+    }
+
+    fn ensure_per_res(&mut self, device: &ID3D12Device, view_heap: &HostHeap, size: [u32; 2]) -> Result<(), String> {
+        if self.per_res.as_ref().is_some_and(|p| p.size == size) {
+            return Ok(());
+        }
+        let pr = PerResResources::new(device, size)?;
+        self.per_res = Some(pr);
+        self.per_res_gen = self.per_res_gen.wrapping_add(1).max(1);
+        self.write_per_res_descriptors(device, view_heap);
+        self.feedback_filled = false;
+        self.last_frame_temporal_avail = false;
+        Ok(())
+    }
+
+    pub(crate) fn feedback_total_weight(&self) -> Option<&ID3D12Resource> {
+        self.per_res.as_ref().map(|p| &p.feedback_total_weight)
+    }
+    pub(crate) fn feedback_candidates(&self) -> Option<&ID3D12Resource> {
+        self.per_res.as_ref().map(|p| &p.feedback_candidates)
+    }
+    pub(crate) fn local_sampling_buf(&self) -> Option<(&ID3D12Resource, u32)> {
+        self.per_res.as_ref().map(|p| (&p.local_sampling_buf, p.local_sampling_elems))
+    }
+    pub(crate) fn analytic_light_offset(&self) -> u32 {
+        self.current_ctrl.envmap_quad_node_count
+    }
+    pub(crate) fn analytic_light_count(&self) -> u32 {
+        self.current_ctrl.analytic_light_count
+    }
+    pub(crate) fn total_light_count(&self) -> u32 {
+        self.current_ctrl.total_light_count
+    }
+
+    /// Rebuilds the 1024x1024 octahedral `EnvImportanceMap` + `EnvRadianceMap` 11-mip pyramids from
+    /// GTA VI's live sky cubemap (`t_EnvironmentMap`). Runs on first frame, whenever the cubemap
+    /// resource changes, and periodically every 4 frames to track dynamic clouds/time-of-day.
+    pub(crate) fn update_env_map(
+        &mut self,
+        list: &HostList,
+        device: &ID3D12Device,
+        view_heap: &HostHeap,
+        view_heap_ptr: usize,
+        sky_cube: &ID3D12Resource,
+        frame_index: u64,
+    ) -> bool {
+        use windows::core::Interface;
+        if !self.ensure_heap_slice(device, view_heap, view_heap_ptr) {
+            return false;
+        }
+        let cube_ptr = sky_cube.as_raw() as usize;
+        if self.env_baked_once && cube_ptr == self.last_env_cube_ptr && frame_index.saturating_sub(self.last_env_bake_frame) < 4 {
+            return false;
+        }
+        self.last_env_cube_ptr = cube_ptr;
+        self.last_env_bake_frame = frame_index;
+        self.env_baked_once = true;
+
+        // SAFETY: live cubemap texture.
+        let cdesc = unsafe { sky_cube.GetDesc() };
+        let srv_fmt = match cdesc.Format {
+            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+            f => f,
+        };
+        let cube_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: srv_fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: u32::from(cdesc.MipLevels.max(1)),
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        // SAFETY: live sky cubemap and valid slot in `view_heap`.
+        unsafe { device.CreateShaderResourceView(sky_cube, Some(&cube_srv), self.cpu_handle(view_heap, SLOT_ENV_CUBE_SRV)) };
+
+        let samples_x = 4u32;
+        let samples_y = ENV_IMP_SAMPLES_PER_PIXEL / samples_x;
+        let consts = EnvMapImportanceSamplingBakerConstants {
+            source_cube_dim: cdesc.Width as u32,
+            source_cube_mip_count: u32::from(cdesc.MipLevels.max(1)),
+            sample_index: frame_index as u32,
+            padding1: 0,
+            importance_map_dim: [ENV_IMP_DIM, ENV_IMP_DIM],
+            importance_map_dim_in_samples: [ENV_IMP_DIM * samples_x, ENV_IMP_DIM * samples_y],
+            importance_map_num_samples: [samples_x, samples_y],
+            importance_map_inv_samples: 1.0 / ((samples_x * samples_y) as f32),
+            importance_map_base_mip: ENV_IMP_MIPS - 1,
+        };
+
+        // SAFETY: open command list with `view_heap` already bound; resources kept alive for execution.
+        unsafe {
+            // Transition mip 0 to UAV for `BuildMIPDescentImportanceMapCS`.
+            list.list.ResourceBarrier(&[
+                transition_sub(&self.env_importance_map, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition_sub(&self.env_radiance_map, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            list.list.SetComputeRootSignature(&self.env_imp_rs);
+            list.list.SetPipelineState(&self.pso_env_imp);
+            list.list.SetComputeRoot32BitConstants(0, 12, (&raw const consts).cast(), 0);
+            list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, SLOT_ENV_CUBE_SRV));
+            list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_ENV_IMP_UAVS));
+            let g0 = ENV_IMP_DIM.div_ceil(16);
+            list.list.Dispatch(g0, g0, 1);
+
+            // Downsample mips 1..10: transition mip `m-1` UAV->SRV, mip `m` SRV->UAV, dispatch 2x2 box filter.
+            list.list.SetComputeRootSignature(&self.env_mip_rs);
+            list.list.SetPipelineState(&self.pso_env_mip);
+            for mip in 1..ENV_IMP_MIPS {
+                let dst_dim = (ENV_IMP_DIM >> mip).max(1);
+                let base = SLOT_ENV_MIP_BASE + (mip - 1) * 4;
+                list.list.ResourceBarrier(&[
+                    transition_sub(&self.env_importance_map, mip - 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition_sub(&self.env_radiance_map, mip - 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition_sub(&self.env_importance_map, mip, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition_sub(&self.env_radiance_map, mip, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                let c = [dst_dim, 0u32, 0u32, 0u32];
+                list.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, base + 0));
+                list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, base + 2));
+                let g = dst_dim.div_ceil(8);
+                list.list.Dispatch(g, g, 1);
+            }
+            // Transition final mip (`ENV_IMP_MIPS - 1`) UAV->SRV so all 11 mips are in NON_PIXEL_SHADER_RESOURCE.
+            let last_mip = ENV_IMP_MIPS - 1;
+            list.list.ResourceBarrier(&[
+                transition_sub(&self.env_importance_map, last_mip, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition_sub(&self.env_radiance_map, last_mip, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+        }
+        list.keep(sky_cube);
+        list.keep(&self.env_importance_map);
+        list.keep(&self.env_radiance_map);
+        true
+    }
+
+    /// Transitions path-tracer-sampled light buffers between UAV (baker writes) and SRV (path tracer reads).
+    pub(crate) fn transition_for_path_tracer(&mut self, list: &HostList) {
+        if self.pt_srvs_in_srv_state {
+            return;
+        }
+        let Some(ref pr) = self.per_res else { return };
+        // SAFETY: open command list; all resources are live and currently in UNORDERED_ACCESS.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&self.control_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.lights_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.proxy_counters, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.proxy_indices, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&pr.local_sampling_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.env_lookup_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.light_weights_boost, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+        }
+        self.pt_srvs_in_srv_state = true;
+    }
+
+    fn transition_for_baker(&mut self, list: &HostList) {
+        if !self.pt_srvs_in_srv_state {
+            return;
+        }
+        let Some(ref pr) = self.per_res else { return };
+        // SAFETY: open command list; all resources are live and currently in NON_PIXEL_SHADER_RESOURCE.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&self.control_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.lights_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.proxy_counters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.proxy_indices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&pr.local_sampling_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.env_lookup_map, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.light_weights_boost, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
+        self.pt_srvs_in_srv_state = false;
+    }
+
+    fn bind_lb(&self, list: &HostList, view_heap: &HostHeap) {
+        // SAFETY: open command list with `view_heap` already bound and live root signature.
+        unsafe {
+            list.list.SetComputeRootSignature(&self.lb_rs);
+            list.list.SetComputeRootDescriptorTable(0, self.gpu_handle(view_heap, SLOT_LB_UAVS));
+            list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, SLOT_LB_NULL_SRVS));
+            list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_LB_SRVS));
+            list.list.SetComputeRootDescriptorTable(3, self.gpu_handle(view_heap, SLOT_LB_DBG_UAVS));
+        }
+    }
+
+    /// Upstream `LightsBaker::UpdateBegin`:
+    /// Builds 2,812 adaptive envmap quads + GTA VI analytic sun/local lights with temporal remap,
+    /// computes weights, global proxy counts, and global proxy table.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_begin(
+        &mut self,
+        list: &HostList,
+        device: &ID3D12Device,
+        view_heap: &HostHeap,
+        view_heap_ptr: usize,
+        render_size: [u32; 2],
+        view_proj: &[[f32; 4]; 4],
+        env_params: LightsBakerEnvMapParams,
+        env_updated: bool,
+        nee_mode: NeeMode,
+        analytic_lights: &[PolymorphicLightInfo],
+        analytic_lights_ex: &[PolymorphicLightInfoEx],
+        analytic_hashes: &[u64],
+        frame_index: u64,
+    ) -> Result<(), String> {
+        if !self.ensure_heap_slice(device, view_heap, view_heap_ptr) {
+            return Err("LightsBaker: failed to allocate persistent view_heap slice".to_owned());
+        }
+        self.transition_for_baker(list);
+        self.ensure_per_res(device, view_heap, render_size)?;
+        let pr = self.per_res.as_ref().unwrap();
+
+        self.ping = !self.ping;
+        self.prev_local_jitter = self.local_jitter;
+        // Upstream R2 low-discrepancy jitter sequence (`LightsBaker::UpdateLocalJitter`).
+        if self.update_counter.is_multiple_of(1024) {
+            self.local_jitter_f = [0.0, 0.0];
+        }
+        const G: f32 = 1.324_718;
+        self.local_jitter_f[0] = (self.local_jitter_f[0] + 1.0 / G).fract();
+        self.local_jitter_f[1] = (self.local_jitter_f[1] + 1.0 / (G * G)).fract();
+        self.local_jitter = [
+            ((self.local_jitter_f[0] * LOCAL_TILE_SIZE as f32) as u32).min(LOCAL_TILE_SIZE - 1),
+            ((self.local_jitter_f[1] * LOCAL_TILE_SIZE as f32) as u32).min(LOCAL_TILE_SIZE - 1),
+        ];
+        self.update_counter = self.update_counter.wrapping_add(1);
+
+        let is_neeat = nee_mode == NeeMode::NeeAt;
+        let last_fb_avail = is_neeat && self.feedback_filled;
+        let last_local_avail = is_neeat && self.last_frame_temporal_avail && last_fb_avail;
+
+        let max_analytic = (MAX_BAKER_LIGHTS - ENVMAP_QT_TOTAL_NODES) as usize;
+        let analytic_count = analytic_lights.len().min(analytic_lights_ex.len()).min(max_analytic);
+        let total_lights = ENVMAP_QT_TOTAL_NODES + analytic_count as u32;
+
+        // Build exact upstream `NEEAT::ControlData`.
+        let mut ctrl = NeeatControlData {
+            total_light_count: total_lights,
+            envmap_quad_node_count: ENVMAP_QT_TOTAL_NODES,
+            analytic_light_count: analytic_count as u32,
+            triangle_light_count: 0,
+            sampling_proxy_count: 0,
+            historic_total_light_count: self.historic_total_light_count,
+            last_frame_temporal_feedback_available: u32::from(last_fb_avail),
+            last_frame_local_samples_available: u32::from(last_local_avail),
+            proxy_build_task_count: 0,
+            weights_sum_uint: 0,
+            importance_sampling_type: nee_mode as u32,
+            clustered_triangle_count: 0,
+            temporal_feedback_required: u32::from(is_neeat),
+            total_max_feedback_count: if last_fb_avail {
+                render_size[0].div_ceil(LLB_THREADS_2D)
+                    * render_size[1].div_ceil(LLB_THREADS_2D)
+                    * LLB_THREADS_2D
+                    * LLB_THREADS_2D
+            } else {
+                0
+            },
+            global_feedback_use_weight: if last_fb_avail { 0.75 } else { 0.0 },
+            local_to_global_sample_ratio: if last_fb_avail { 0.65 } else { 0.0 },
+            tile_buffer_height: pr.tile_dims[1],
+            screen_space_vs_world_space_threshold: 0.3,
+            local_sampling_resolution: pr.tile_dims,
+            local_sampling_tile_jitter: self.local_jitter,
+            local_sampling_tile_jitter_prev: self.prev_local_jitter,
+            valid_feedback_count: 0,
+            dbg_freeze_feedback: 0,
+            light_cluster_count: 0,
+            active_light_cluster_count: 0,
+            baker_constants: LightsBakerConstants {
+                // Balance sky environment quads against the `600 m` `kSphere` sun so sky quads are
+                // not starved to 1 global proxy (`selectionPdf = 1/45000`), avoiding WRS weight spikes
+                // and firefly-filter darkening on glossy clearcoat surfaces in `NEE-AT`.
+                distant_vs_local_relative_importance: if env_params.enabled > 0.5 { 0.25 } else { 0.0 },
+                env_map_importance_map_mip_count: if env_params.enabled > 0.5 { ENV_IMP_MIPS } else { 0 },
+                env_map_importance_map_resolution: if env_params.enabled > 0.5 { ENV_IMP_DIM } else { 0 },
+                triangle_light_task_count: 0,
+                feedback_resolution: render_size,
+                blended_feedback_resolution: pr.blended_dims,
+                mouse_cursor_pos: [0, 0],
+                prev_over_current_viewport_size: [1.0, 1.0],
+                debug_draw_type: 0,
+                debug_draw_tile_lights: 0,
+                update_counter: self.update_counter,
+                debug_draw_frustum: 0,
+                importance_boost_intensity_delta: 12.0,
+                importance_boost_frustum_mul: 8.0,
+                // Boost local indoor lights inside/near the camera frustum (`25 m`) so disoccluded
+                // indoor tiles converge on frame 1 instead of being starved by the 600 m outdoor sun.
+                importance_boost_frustum_fade_distance: 25.0,
+                light_cluster_brightness_exponent: 0.5,
+                scene_camera_pos: [0.0, 0.0, 0.0], // camera-relative world space
+                scene_average_contents_distance: 10.0,
+                depth_disocclusion_threshold: 1.5,
+                enable_motion_reprojection: u32::from(last_local_avail),
+                reservoir_history_dropoff: 0.005,
+                enable_light_clusters: 0,
+                current_weights_buffer_offset: if self.ping { 0 } else { WEIGHTS_HALF },
+                historic_weights_buffer_offset: if self.ping { WEIGHTS_HALF } else { 0 },
+                light_cluster_lod_exponent: 2.0,
+                light_cluster_lod_multiplier: 3000.0,
+                frustum_planes: extract_frustum_planes(view_proj),
+                frustum_corners: [[0.0; 4]; 8],
+                env_map_params: env_params,
+            },
+        };
+        let _ = &mut ctrl;
+        self.historic_total_light_count = total_lights;
+        self.last_frame_temporal_avail = last_fb_avail;
+        self.current_ctrl = ctrl;
+
+        // Only rebuild the 2,812-node envmap quadtree when `update_env_map` actually refreshed
+        // the sky pyramid, on first frame / after history reset, or when exposure jumped > 5%.
+        // On non-update frames (3/4 steady-state frames), `lights_buf[0..2812]` and `env_lookup_map`
+        // stay intact in VRAM and map 1:1 (`i -> i`) in temporal remap tables!
+        let env_scale = env_params.color_multiplier[0];
+        let env_scale_changed = self.last_env_qt_scale <= 0.0
+            || (env_scale - self.last_env_qt_scale).abs() > self.last_env_qt_scale * 0.05;
+        let rebuild_env_qt = env_updated || !self.env_qt_baked_once || env_scale_changed;
+        if rebuild_env_qt {
+            self.env_qt_baked_once = true;
+            self.last_env_qt_scale = env_scale;
+        }
+
+        // Build upload buffers: ONLY analytic lights `[2812..]` (never write/copy 2,812 dummy env
+        // lights from CPU!) + temporal history remap tables (reusing scratch Vecs).
+        let ring = (frame_index as usize) % RING_SLOTS;
+        let slot_base = (ring as u64) * UPLOAD_SLOT_BYTES;
+        let total_n = total_lights as usize;
+        let env_n = ENVMAP_QT_TOTAL_NODES as usize;
+
+        self.curr_analytic_hashes.clear();
+        self.c2p_scratch.clear();
+        self.c2p_scratch.resize(total_n, NEEAT_INVALID_LIGHT_INDEX);
+        let p2c_len = total_n.max(ctrl.historic_total_light_count as usize).min(MAX_BAKER_LIGHTS as usize).max(1);
+        self.p2c_scratch.clear();
+        self.p2c_scratch.resize(p2c_len, NEEAT_INVALID_LIGHT_INDEX);
+        if !rebuild_env_qt && last_fb_avail {
+            // Envmap quads were not rebuilt this frame -> exact 1:1 temporal identity `i -> i`.
+            for i in 0..env_n.min(p2c_len) {
+                self.c2p_scratch[i] = i as u32;
+                self.p2c_scratch[i] = i as u32;
+            }
+        }
+        for i in 0..analytic_count {
+            let cur_idx = ENVMAP_QT_TOTAL_NODES + i as u32;
+            let h = analytic_hashes.get(i).copied().unwrap_or(i as u64);
+            if let Some(&past_idx) = self.prev_analytic_hashes.get(&h)
+                && (past_idx as usize) < self.p2c_scratch.len()
+            {
+                self.c2p_scratch[cur_idx as usize] = past_idx;
+                self.p2c_scratch[past_idx as usize] = cur_idx;
+            }
+            self.curr_analytic_hashes.insert(h, cur_idx);
+        }
+        std::mem::swap(&mut self.prev_analytic_hashes, &mut self.curr_analytic_hashes);
+
+        // Write into persistent ring upload buffer (only analytic lights at `[env_n..]`!).
+        let ctrl_bytes = std::mem::size_of::<NeeatControlData>();
+        let analytic_lights_bytes = analytic_count * std::mem::size_of::<PolymorphicLightInfo>();
+        let analytic_lights_ex_bytes = analytic_count * std::mem::size_of::<PolymorphicLightInfoEx>();
+        let env_lights_byte_off = (env_n * std::mem::size_of::<PolymorphicLightInfo>()) as u64;
+        let env_lights_ex_byte_off = (env_n * std::mem::size_of::<PolymorphicLightInfoEx>()) as u64;
+        let c2p_bytes = total_n * 4;
+        let p2c_bytes = self.p2c_scratch.len() * 4;
+        // SAFETY: `upload_ptr` is mapped for `RING_SLOTS * UPLOAD_SLOT_BYTES`; all slices fit strictly inside their sub-ranges.
+        unsafe {
+            let base = self.upload_ptr.add(slot_base as usize);
+            std::ptr::copy_nonoverlapping((&raw const ctrl).cast::<u8>(), base.add(UPLOAD_CTRL_OFFSET as usize), ctrl_bytes);
+            if analytic_count > 0 {
+                let dst_l = base.add(UPLOAD_LIGHTS_OFFSET as usize).cast::<PolymorphicLightInfo>();
+                let dst_lx = base.add(UPLOAD_LIGHTS_EX_OFFSET as usize).cast::<PolymorphicLightInfoEx>();
+                std::ptr::copy_nonoverlapping(analytic_lights.as_ptr(), dst_l, analytic_count);
+                std::ptr::copy_nonoverlapping(analytic_lights_ex.as_ptr(), dst_lx, analytic_count);
+            }
+            std::ptr::copy_nonoverlapping(
+                self.c2p_scratch.as_ptr().cast::<u8>(),
+                base.add(UPLOAD_REMAP_C2P_OFFSET as usize),
+                c2p_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                self.p2c_scratch.as_ptr().cast::<u8>(),
+                base.add(UPLOAD_REMAP_P2C_OFFSET as usize),
+                p2c_bytes,
+            );
+        }
+
+        let prefilter_gx = render_size[0].div_ceil(PREPROCESS_BLOCK_INNER);
+        let prefilter_gy = render_size[1].div_ceil(PREPROCESS_BLOCK_INNER);
+
+        // SAFETY: open command list; all buffers are live and kept on `list`.
+        unsafe {
+            // 0. Upload `ControlData` first.
+            list.list.ResourceBarrier(&[transition(
+                &self.control_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&self.control_buf, 0, &self.upload_buf, slot_base + UPLOAD_CTRL_OFFSET, ctrl_bytes as u64);
+            list.list.ResourceBarrier(&[transition(
+                &self.control_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+
+            self.bind_lb(list, view_heap);
+
+            // Group 1: reads only previous frame's state.
+            if rebuild_env_qt {
+                list.list.SetPipelineState(&self.pso_env_subdivide_base);
+                list.list.Dispatch(1, 1, 1);
+            }
+
+            if last_fb_avail {
+                list.list.SetPipelineState(&self.pso_prefilter_a);
+                list.list.Dispatch(prefilter_gx, prefilter_gy, 1);
+            }
+
+            list.list.SetPipelineState(&self.pso_reset_proxy_counters);
+            list.list.Dispatch((total_lights + 1).div_ceil(LLB_THREADS_1D), 1, 1);
+
+            if rebuild_env_qt {
+                let hist_max = ctrl.historic_total_light_count.max(total_lights);
+                if hist_max > 0 {
+                    list.list.SetPipelineState(&self.pso_reset_past_to_current);
+                    list.list.Dispatch(hist_max.div_ceil(LLB_THREADS_1D), 1, 1);
+                }
+
+                list.list.SetPipelineState(&self.pso_env_backup_past);
+                list.list.Dispatch(ENVMAP_QT_TOTAL_NODES.div_ceil(LLB_THREADS_1D), 1, 1);
+            }
+
+            // Copy analytic lights `[2812..]` + remap buffers (acts as barrier after Group 1).
+            if analytic_count > 0 {
+                list.list.ResourceBarrier(&[
+                    transition(&self.lights_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyBufferRegion(
+                    &self.lights_buf,
+                    env_lights_byte_off,
+                    &self.upload_buf,
+                    slot_base + UPLOAD_LIGHTS_OFFSET,
+                    analytic_lights_bytes as u64,
+                );
+                list.list.CopyBufferRegion(
+                    &self.lights_ex_buf,
+                    env_lights_ex_byte_off,
+                    &self.upload_buf,
+                    slot_base + UPLOAD_LIGHTS_EX_OFFSET,
+                    analytic_lights_ex_bytes as u64,
+                );
+                list.list.CopyBufferRegion(&self.remap_c2p, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_C2P_OFFSET, c2p_bytes as u64);
+                list.list.CopyBufferRegion(&self.remap_p2c, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_P2C_OFFSET, p2c_bytes as u64);
+                list.list.ResourceBarrier(&[
+                    transition(&self.lights_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    uav_barrier(&self.scratch_buf),
+                    uav_barrier(&self.scratch_list),
+                    uav_barrier(&self.proxy_counters),
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+            } else {
+                list.list.ResourceBarrier(&[
+                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyBufferRegion(&self.remap_c2p, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_C2P_OFFSET, c2p_bytes as u64);
+                list.list.CopyBufferRegion(&self.remap_p2c, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_P2C_OFFSET, p2c_bytes as u64);
+                list.list.ResourceBarrier(&[
+                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    uav_barrier(&self.scratch_buf),
+                    uav_barrier(&self.scratch_list),
+                    uav_barrier(&self.proxy_counters),
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+            }
+
+            if rebuild_env_qt {
+                // Group 2: EnvLightsSubdivideBoost + PreFilterB
+                list.list.SetPipelineState(&self.pso_env_subdivide_boost);
+                list.list.Dispatch(ENVMAP_QT_UNBOOSTED_NODES, 1, 1);
+
+                if last_fb_avail {
+                    list.list.SetPipelineState(&self.pso_prefilter_b);
+                    list.list.Dispatch(prefilter_gx, prefilter_gy, 1);
+                }
+
+                // Group 3: ComputeWeights + EnvLightsFillLookupMap
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.lights_buf),
+                    uav_barrier(&self.lights_ex_buf),
+                    uav_barrier(&self.scratch_buf),
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+                list.list.SetPipelineState(&self.pso_compute_weights);
+                list.list.Dispatch(total_lights.div_ceil(LLB_LOCAL_BLOCK_SIZE * LLB_THREADS_1D), 1, 1);
+
+                list.list.SetPipelineState(&self.pso_env_fill_lookup);
+                list.list.Dispatch(ENVMAP_QT_TOTAL_NODES, 1, 1);
+
+                // Group 4: EnvLightsMapPastToCurrent
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.control_buf),
+                    uav_barrier(&self.light_weights),
+                    uav_barrier(&self.light_weights_boost),
+                    uav_barrier(&self.env_lookup_map),
+                ]);
+                list.list.SetPipelineState(&self.pso_env_map_past_to_current);
+                list.list.Dispatch(ENVMAP_QT_TOTAL_NODES.div_ceil(LLB_THREADS_1D), 1, 1);
+
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.remap_c2p),
+                    uav_barrier(&self.remap_p2c),
+                ]);
+            } else {
+                // Non-env-update frame: `lights_buf[0..2812]` and `env_lookup_map` are unchanged,
+                // so `PreFilterB` and `ComputeWeights` run in parallel in a single wave!
+                if last_fb_avail {
+                    list.list.SetPipelineState(&self.pso_prefilter_b);
+                    list.list.Dispatch(prefilter_gx, prefilter_gy, 1);
+                }
+                list.list.SetPipelineState(&self.pso_compute_weights);
+                list.list.Dispatch(total_lights.div_ceil(LLB_LOCAL_BLOCK_SIZE * LLB_THREADS_1D), 1, 1);
+
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.control_buf),
+                    uav_barrier(&self.light_weights),
+                    uav_barrier(&self.light_weights_boost),
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+            }
+
+            // Feedback P0 (aggregates last frame's feedback into per-light proxy counters).
+            if last_fb_avail {
+                list.list.SetPipelineState(&self.pso_feedback_p0);
+                list.list.Dispatch(render_size[0].div_ceil(LLB_THREADS_2D), render_size[1].div_ceil(LLB_THREADS_2D), 1);
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.control_buf),
+                    uav_barrier(&self.proxy_counters),
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+            }
+
+            // Global proxy counts -> prefix offsets -> job creation -> job execution.
+            list.list.SetPipelineState(&self.pso_compute_proxy_counts);
+            list.list.Dispatch(total_lights.div_ceil(LLB_THREADS_1D), 1, 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&self.control_buf),
+                uav_barrier(&self.proxy_counters),
+                uav_barrier(&self.scratch_list),
+            ]);
+
+            list.list.SetPipelineState(&self.pso_compute_proxy_offsets);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[uav_barrier(&self.proxy_indices)]);
+
+            list.list.SetPipelineState(&self.pso_create_proxy_jobs);
+            list.list.Dispatch(total_lights.div_ceil(LLB_THREADS_1D), 1, 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&self.control_buf),
+                uav_barrier(&self.scratch_buf),
+            ]);
+
+            let exec_items = total_lights + MAX_BAKER_PROXIES.div_ceil(LLB_MAX_PROXIES_PER_TASK);
+            list.list.SetPipelineState(&self.pso_execute_proxy_jobs);
+            list.list.Dispatch(exec_items.div_ceil(LLB_THREADS_1D), 1, 1);
+            list.list.ResourceBarrier(&[uav_barrier(&self.proxy_indices)]);
+        }
+
+        list.keep(&self.upload_buf);
+        list.keep(&self.control_buf);
+        list.keep(&self.lights_buf);
+        list.keep(&self.lights_ex_buf);
+        list.keep(&self.scratch_buf);
+        list.keep(&self.scratch_list);
+        list.keep(&self.light_weights);
+        list.keep(&self.light_weights_boost);
+        list.keep(&self.remap_c2p);
+        list.keep(&self.remap_p2c);
+        list.keep(&self.proxy_counters);
+        list.keep(&self.proxy_indices);
+        list.keep(&self.env_lookup_map);
+        Ok(())
+    }
+
+    /// Discards previous-frame NEE-AT temporal feedback flags on live mode/preset switches.
+    pub(crate) fn reset_history(&mut self) {
+        self.feedback_filled = false;
+        self.last_frame_temporal_avail = false;
+        self.env_qt_baked_once = false;
+        self.prev_analytic_hashes.clear();
+    }
+
+    /// Upstream `LightsBaker::UpdateEnd`:
+    /// Runs AFTER `BuildLayers` produces `depth_tex` and `motion_tex`, reprojecting last frame's
+    /// NEE-AT feedback into `local_sampling_buf` (8x8 tiles x 128 proxies) and clearing the feedback
+    /// reservoirs so `Fill` can record this frame's feedback cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_end(
+        &mut self,
+        list: &HostList,
+        device: &ID3D12Device,
+        view_heap: &HostHeap,
+        view_heap_ptr: usize,
+        depth_tex: &ID3D12Resource,
+        motion_tex: &ID3D12Resource,
+        nee_mode: NeeMode,
+        reset_history: bool,
+    ) {
+        use windows::core::Interface;
+        if nee_mode != NeeMode::NeeAt {
+            return;
+        }
+        if !self.ensure_heap_slice(device, view_heap, view_heap_ptr) {
+            return;
+        }
+        self.transition_for_baker(list);
+        let Some(ref pr) = self.per_res else { return };
+
+        // Bind live `t_depthBuffer` (`t10`) and `t_motionVectors` (`t11`) only when resource pointers change.
+        let depth_ptr = depth_tex.as_raw() as usize;
+        let motion_ptr = motion_tex.as_raw() as usize;
+        // SAFETY: live textures with valid SRV descriptors.
+        unsafe {
+            if depth_ptr != self.last_depth_ptr {
+                let depth_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(depth_tex, Some(&depth_srv), self.cpu_handle(view_heap, SLOT_LB_SRVS + 0));
+                self.last_depth_ptr = depth_ptr;
+            }
+            if motion_ptr != self.last_motion_ptr {
+                let mv_fmt = motion_tex.GetDesc().Format;
+                let mv_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: mv_fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(motion_tex, Some(&mv_srv), self.cpu_handle(view_heap, SLOT_LB_SRVS + 1));
+                self.last_motion_ptr = motion_ptr;
+            }
+
+            // Transition `depth_tex` & `motion_tex` UAV -> NON_PIXEL_SHADER_RESOURCE for P1a/P1b/Clear.
+            list.list.ResourceBarrier(&[
+                transition(depth_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(motion_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+
+            self.bind_lb(list, view_heap);
+
+            if reset_history {
+                // Wipe stale NEE-AT feedback before reprojection/tile-gather on live mode switches.
+                list.list.SetPipelineState(&self.pso_clear_feedback);
+                list.list.Dispatch(pr.size[0].div_ceil(LLB_THREADS_2D), pr.size[1].div_ceil(LLB_THREADS_2D), 1);
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&pr.feedback_total_weight),
+                    uav_barrier(&pr.feedback_candidates),
+                ]);
+            }
+
+            // P1a (early feedback low-res blend)
+            list.list.SetPipelineState(&self.pso_feedback_p1a);
+            list.list.Dispatch(pr.blended_dims[0].div_ceil(LLB_THREADS_2D), pr.blended_dims[1].div_ceil(LLB_THREADS_2D), 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&pr.feedback_total_weight_scratch),
+                uav_barrier(&pr.feedback_candidates_scratch),
+                uav_barrier(&pr.feedback_total_weight_blended),
+                uav_barrier(&pr.feedback_candidates_blended),
+            ]);
+
+            // P1b (motion-reprojected full-res feedback into scratch)
+            list.list.SetPipelineState(&self.pso_feedback_p1b);
+            list.list.Dispatch(pr.size[0].div_ceil(LLB_THREADS_2D), pr.size[1].div_ceil(LLB_THREADS_2D), 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&pr.feedback_total_weight_scratch),
+                uav_barrier(&pr.feedback_candidates_scratch),
+                uav_barrier(&pr.feedback_total_weight),
+                uav_barrier(&pr.feedback_candidates),
+                uav_barrier(&pr.history_depth),
+            ]);
+
+            // P2 (gather tile candidates) + ClearFeedbackHistory (reset main feedback reservoirs for Fill)
+            list.list.SetPipelineState(&self.pso_feedback_p2);
+            list.list.Dispatch(pr.tile_dims[0].div_ceil(LLB_THREADS_2D), pr.tile_dims[1].div_ceil(LLB_THREADS_2D), 1);
+
+            list.list.SetPipelineState(&self.pso_clear_feedback);
+            list.list.Dispatch(pr.size[0].div_ceil(LLB_THREADS_2D), pr.size[1].div_ceil(LLB_THREADS_2D), 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&pr.local_sampling_buf),
+                uav_barrier(&pr.feedback_total_weight),
+                uav_barrier(&pr.feedback_candidates),
+            ]);
+
+            // P3 (sort & coalesce each tile's 128 local proxies)
+            list.list.SetPipelineState(&self.pso_feedback_p3);
+            list.list.Dispatch(pr.tile_dims[0], pr.tile_dims[1], 1);
+            list.list.ResourceBarrier(&[
+                uav_barrier(&pr.local_sampling_buf),
+                transition(depth_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(motion_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
+
+        self.feedback_filled = true;
+        list.keep(&pr.feedback_total_weight);
+        list.keep(&pr.feedback_candidates);
+        list.keep(&pr.feedback_total_weight_scratch);
+        list.keep(&pr.feedback_candidates_scratch);
+        list.keep(&pr.feedback_total_weight_blended);
+        list.keep(&pr.feedback_candidates_blended);
+        list.keep(&pr.history_depth);
+        list.keep(&pr.local_sampling_buf);
+    }
+}
+
+/// Extracts the 6 normalized view-frustum planes from a row-vector `mat_world_to_clip` matrix
+/// (`clip = float4(pos, 1) * M`), matching `LightsBaker::UpdateFrustumConsts` (`LightsBaker.cpp:934-963`).
+pub(crate) fn extract_frustum_planes(vp: &[[f32; 4]; 4]) -> [[f32; 4]; 6] {
+    let norm = |p: [f32; 4]| -> [f32; 4] {
+        let len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+        let s = if len2 > 1e-12 { 1.0 / len2.sqrt() } else { 0.0 };
+        [p[0] * s, p[1] * s, p[2] * s, p[3] * s]
+    };
+    let mut planes = [
+        // Left: w + x >= 0
+        norm([vp[0][3] + vp[0][0], vp[1][3] + vp[1][0], vp[2][3] + vp[2][0], -(vp[3][3] + vp[3][0])]),
+        // Right: w - x >= 0
+        norm([vp[0][3] - vp[0][0], vp[1][3] - vp[1][0], vp[2][3] - vp[2][0], -(vp[3][3] - vp[3][0])]),
+        // Top: w - y >= 0
+        norm([vp[0][3] - vp[0][1], vp[1][3] - vp[1][1], vp[2][3] - vp[2][1], -(vp[3][3] - vp[3][1])]),
+        // Bottom: w + y >= 0
+        norm([vp[0][3] + vp[0][1], vp[1][3] + vp[1][1], vp[2][3] + vp[2][1], -(vp[3][3] + vp[3][1])]),
+        // Near (reversed-Z: w - z >= 0)
+        norm([vp[0][3] - vp[0][2], vp[1][3] - vp[1][2], vp[2][3] - vp[2][2], -(vp[3][3] - vp[3][2])]),
+        [0.0; 4],
+    ];
+    // Far plane = inverted near plane pushed out by `DISTANT_LIGHT_DISTANCE` (1e5 m).
+    planes[5] = [-planes[4][0], -planes[4][1], -planes[4][2], -planes[4][3] - 1.0e5];
+    planes
+}
+
+/// Computes a deterministic 64-bit identity hash for a GTA VI world-space local light so NEE-AT
+/// temporal feedback tracks lights stably across frames even as lights enter/leave the frustum.
+pub(crate) fn light_identity_hash(kind: u32, world_pos: [f32; 3], sub_index: u32) -> u64 {
+    // Quantize to 8 cm grid so tiny float jitter in re-anchored camera-relative light records
+    // never breaks frame-to-frame NEE-AT identity matching during camera rotation.
+    let qx = (world_pos[0] * 12.5).round() as i64 as u64;
+    let qy = (world_pos[1] * 12.5).round() as i64 as u64;
+    let qz = (world_pos[2] * 12.5).round() as i64 as u64;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in [u64::from(kind), qx, qy, qz, u64::from(sub_index)] {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envmap_qt_constants_match_neeat_config() {
+        assert_eq!(ENVMAP_QT_UNBOOSTED_NODES, 76);
+        assert_eq!(ENVMAP_QT_BOOST_MULT, 37);
+        assert_eq!(ENVMAP_QT_TOTAL_NODES, 2812);
+    }
+
+    #[test]
+    fn frustum_planes_enclose_forward_point_in_reversed_z() {
+        // Simple reversed-Z perspective looking down +Y (`clip.w = y`, `clip.z = near = 0.1`, `clip.x = x`, `clip.y = z`).
+        let vp = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.1, 0.0],
+        ];
+        let planes = extract_frustum_planes(&vp);
+        let p = [0.0f32, 10.0, 0.0];
+        for (i, pl) in planes.iter().enumerate() {
+            let d = pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] - pl[3];
+            assert!(d > 0.0, "plane {i} rejected point in front of camera: d={d}");
+        }
+    }
+}

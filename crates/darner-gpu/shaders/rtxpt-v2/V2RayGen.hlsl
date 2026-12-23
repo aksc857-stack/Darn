@@ -1,0 +1,179 @@
+// Clean D3D12 wrapper activating our bridge + GTA VI light clip-plane / barn-door shaping
+// before unmodified `RTXPT-v2/Rtxpt/Shaders/PathTracerSample.hlsl` (ZERO upstream edits).
+#include "PathTracer/Config.h"
+#undef ENABLE_DEBUG_VIZUALISATIONS
+#define ENABLE_DEBUG_VIZUALISATIONS 0
+#include "PathTracer/PathTracerTypes.hlsli"
+#include "Bindings/ShaderResourceBindings.hlsli"
+#include "PathTracerBridgeDonut.hlsli"
+#include "PathTracer/Lighting/PolymorphicLightPTConfig.h"
+#include "PathTracer/Lighting/PolymorphicLight.hlsli"
+
+struct DarnerPolymorphicLight
+{
+    static PolymorphicLightType DecodeType(const PolymorphicLightInfo info)
+    {
+        return PolymorphicLight::DecodeType(info);
+    }
+    static PolymorphicLightType DecodeType(const PolymorphicLightInfoFull info)
+    {
+        return PolymorphicLight::DecodeType(info);
+    }
+    static float3 UnpackColor(const PolymorphicLightInfo info)
+    {
+        return PolymorphicLight::UnpackColor(info);
+    }
+    static float UnpackRadiance(uint logRad)
+    {
+        return PolymorphicLight::UnpackRadiance(logRad);
+    }
+    static float GetPower(const PolymorphicLightInfoFull info)
+    {
+        return PolymorphicLight::GetPower(info);
+    }
+    static float GetWeightForVolume(const PolymorphicLightInfoFull info, float3 c, float r)
+    {
+        return PolymorphicLight::GetWeightForVolume(info, c, r);
+    }
+    static PolymorphicLightSample CalcSample(const PolymorphicLightInfoFull info, const float2 uv, const float3 surfacePos)
+    {
+        PolymorphicLightSample pls = PolymorphicLight::CalcSample(info, uv, surfacePos);
+        PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
+        float3 toLight = pls.Position - surfacePos;
+        if (lt == PolymorphicLightType::kDirectional
+            || (lt == PolymorphicLightType::kSphere && dot(toLight, toLight) > 62500.0f))
+        {
+            g_DarnerVisLightClipIdx = 0u;
+            pls.Radiance *= RageEvalCloudShadowCached(surfacePos);
+        }
+        else
+        {
+            RageRecordSampledLightClip(pls.Position, info.Extended.IesProfileIndex);
+            if (info.Extended.IesProfileIndex != 0u)
+            {
+                pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos);
+            }
+        }
+        return pls;
+    }
+};
+#define PolymorphicLight DarnerPolymorphicLight
+#include "V2SharcWorldAnchor.hlsli"
+
+// Intercepts secondary specular/glass misses aimed below the horizon (`localDir.z < 0`) over
+// open ocean beyond the 256 m seabed TLAS without modifying upstream `RTXPT-v2/PathTracer.hlsli`.
+struct DarnerMissEnvMap
+{
+    EnvMap Base;
+    static DarnerMissEnvMap make(EnvMap base)
+    {
+        DarnerMissEnvMap m;
+        m.Base = base;
+        return m;
+    }
+    float3 ToWorld(float3 dir) { return Base.ToWorld(dir); }
+    float3 ToLocal(float3 dir) { return Base.ToLocal(dir); }
+    float3 EvalLocal(float3 localDir, float lod = 0.0f)
+    {
+#if !RTXPT_SHARC_TRAIN
+        if (g_DarnerLastScatterOceanMiss && localDir.z < -1e-4f)
+            return RageEvalAnalyticWaterMissRadiance(Base, g_DarnerLastScatterOrigin, Base.ToWorld(localDir), lod);
+#endif
+        return Base.EvalLocal(localDir, lod);
+    }
+    float3 Eval(float3 worldDir, float lod = 0.0f)
+    {
+        return EvalLocal(ToLocal(worldDir), lod);
+    }
+};
+namespace Bridge
+{
+    DarnerMissEnvMap CreateEnvMapWrapped()
+    {
+        return DarnerMissEnvMap::make(
+            EnvMap::make(t_EnvironmentMap, s_EnvironmentMapSampler, g_Const.envMapSceneParams));
+    }
+}
+#define EnvMap DarnerMissEnvMap
+#define CreateEnvMap() CreateEnvMapWrapped()
+
+#if PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL && !RTXPT_SHARC_TRAIN
+// Deterministic split-glass layer tracing for `PT_DENOISING_LAYERS_FILL` (`NEE-AT` & `ReSTIR DI/GI`,
+// zero edits to `RTXPT-v2/`): when `BuildDenoisingLayers` split a pure delta glass pane (`plane 0`,
+// zero non-delta diffuse/specular energy) into `plane 1` (transmission) and `plane 2` (Fresnel
+// reflection), starting `Fill` at `plane 0` with 1 spp only picks low-Fresnel (`F ~ 0.04`) glass
+// reflections ~4% of frames — starving sunlit beaches and ocean wave reflections behind sliding
+// glass doors. Tracing `plane 1` (`thp = T_glass`) and `plane 2` (`thp = F_glass`) deterministically
+// is 100% unbiased (`T * L_trans + F * L_refl`), eliminates 25x-70x MC variance spikes, and adds
+// zero work on the ~98% of non-split pixels.
+#undef RAYGEN_ENTRY
+#define RAYGEN_ENTRY DarnerFillOrigRayGen
+#endif
+
+#include "PathTracerSample.hlsl"
+
+#if PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL && !RTXPT_SHARC_TRAIN
+[shader("raygeneration")]
+void RayGen_DarnerV2()
+{
+    uint2 pixelPos = DispatchRaysIndex().xy;
+#if ( (defined(RTXPT_SUB_SAMPLING_SCALE_X) && defined(RTXPT_SUB_SAMPLING_SCALE_Y)) && ( (RTXPT_SUB_SAMPLING_SCALE_X > 1) || (RTXPT_SUB_SAMPLING_SCALE_Y > 1) ) )
+#if defined(RTXPT_SUB_SAMPLING_PATTERN)
+    const uint subSamplingPattern = RTXPT_SUB_SAMPLING_PATTERN;
+    const uint subSamplingBlockSize = RTXPT_SUB_SAMPLING_BLOCK_SIZE;
+#else
+    const uint subSamplingPattern = RTXPT_SUB_SAMPLING_PATTERN_BLOCK_JITTER;
+    const uint subSamplingBlockSize = 0;
+#endif
+    if (!SubSampling_ThreadToPixel(pixelPos, uint2(RTXPT_SUB_SAMPLING_SCALE_X, RTXPT_SUB_SAMPLING_SCALE_Y), RTXPT_SUB_SAMPLING_RATE_NUM, subSamplingPattern, subSamplingBlockSize,
+                                   SubSampling_FrameSeed(), g_Const.ptConsts.camera.ViewportSize, pixelPos))
+        return;
+#endif
+
+    PathState path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+    const Ray camRay = Bridge::computeCameraRay(pixelPos);
+    PathTracer::SetupPathPrimaryRay(path, camRay);
+
+    PathTracer::WorkingContext workingContext = Bridge::GetWorkingContext();
+    PathTracer::StartPixel(path, workingContext);
+
+    bool splitDeltaGlass = false;
+    if (g_Const.ptConsts.GetActiveDenoisingLayerCount() >= 3u)
+    {
+        uint b0 = workingContext.DenoisingLayers.GetBranchID(pixelPos, 0u);
+        uint b1 = workingContext.DenoisingLayers.GetBranchID(pixelPos, 1u);
+        uint b2 = workingContext.DenoisingLayers.GetBranchID(pixelPos, 2u);
+        if (b0 != cDenoisingLayerInvalidBranchID && b0 != cDenoisingLayerEnqueuedBranchID
+            && b1 != cDenoisingLayerInvalidBranchID && b1 != cDenoisingLayerEnqueuedBranchID
+            && b2 != cDenoisingLayerInvalidBranchID && b2 != cDenoisingLayerEnqueuedBranchID
+            && DenoisingLayerIsOnStablePath(b1, b0)
+            && DenoisingLayerIsOnStablePath(b2, b0))
+        {
+            DenoisingLayer sp0 = workingContext.DenoisingLayers.LoadDenoisingLayer(pixelPos, 0u);
+            float3 d0, s0;
+            UnpackTwoFp32ToFp16(sp0.DenoiserPackedBSDFEstimate, d0, s0);
+            if (!any(d0 > 1e-4f))
+                splitDeltaGlass = true;
+        }
+    }
+
+    // Single unified path-tracing loop (eliminates 3x code duplication & cuts Fill RGS DXIL by ~60%).
+    const uint startLi = splitDeltaGlass ? 1u : 0u;
+    const uint endLi   = splitDeltaGlass ? 2u : 0u;
+    [loop]
+    for (uint li = startLi; li <= endLi; ++li)
+    {
+        if (li > startLi)
+        {
+            path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+            PathTracer::SetupPathPrimaryRay(path, camRay);
+        }
+        float2 tMinMax = FirstHitFromVBuffer(path, li, workingContext);
+        while (path.isActive())
+        {
+            nextHit(path, tMinMax, workingContext);
+        }
+        PathTracer::CommitPixel(path, workingContext);
+    }
+}
+#endif

@@ -115,11 +115,14 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// Latest presentation frame (`presented() + 1`) on which a forward RT glass smudge draw bound the
 /// UAV; lets [`record`] skip full-screen compute work on glass-free frames.
 static LAST_WRITE_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Lock-free steady-state cache for `(view_heap, encoded_uav_word)` once `raw_smudge` is cleared.
+static FAST_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAST_WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Returns the `USER_GLASS_SMUDGE_UAV` root word for a forward glass pixel shader draw,
 /// or `0` when disabled, not yet initialized, or targeting an off-screen surface.
 pub(crate) fn uav_word(targets: &[usize], depth: usize, view_heap: usize) -> u32 {
-    if !super::asked() || targets.len() != 1 || view_heap == 0 {
+    if (!super::asked() && !crate::rtxpt_v2::is_armed()) || targets.len() != 1 || view_heap == 0 {
         return 0;
     }
     let m = mode();
@@ -138,6 +141,13 @@ pub(crate) fn uav_word(targets: &[usize], depth: usize, view_heap: usize) -> u32
         let d_serial = crate::resource::host_copy_made(depth as This).map_or(0, |h| h.serial);
         if d_serial != 0 && d_serial != primary_depth {
             return 0;
+        }
+    }
+    if FAST_HEAP.load(std::sync::atomic::Ordering::Acquire) == view_heap {
+        let word = FAST_WORD.load(Relaxed);
+        if word != 0 {
+            LAST_WRITE_FRAME.store(crate::queue::presented() + 1, Relaxed);
+            return word;
         }
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,16 +200,19 @@ pub(crate) fn uav_word(targets: &[usize], depth: usize, view_heap: usize) -> u32
     };
     LAST_WRITE_FRAME.store(crate::queue::presented() + 1, Relaxed);
     let flags = if m == Mode::Full { GLASS_SMUDGE_FULL_BIT } else { 0 };
-    (slot & GLASS_SMUDGE_SLOT_MASK) | flags
+    let word = (slot & GLASS_SMUDGE_SLOT_MASK) | flags;
+    FAST_WORD.store(word, Relaxed);
+    FAST_HEAP.store(view_heap, std::sync::atomic::Ordering::Release);
+    word
 }
 
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     pub transparency_layer: Option<ID3D12Resource>,
     pub transparency_mvecs: Option<ID3D12Resource>,
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=28, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
+#define RS "RootConstants(num32BitConstants=30, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
 cbuffer Constants : register(b0) {
     uint2 size;
     float2 motion_scale;
@@ -212,6 +225,7 @@ cbuffer Constants : register(b0) {
     uint pass_mode;
     uint _pad;
     row_major float4x4 clip_to_previous;
+    float2 primary_mv_mul;
 };
 Texture2D<uint2> glass_layer_in : register(t0);
 Texture2D<float> primary_depth_in : register(t1);
@@ -241,7 +255,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // writes, glass_layer/primary_depth reads, and 4x4 reprojection math.
     if (all(smudge == 0.0)) {
         layer_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        mvecs_out[id.xy] = primary_motion_in[id.xy];
+        mvecs_out[id.xy] = primary_motion_in[id.xy] * primary_mv_mul;
         return;
     }
     raw_smudge[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -259,7 +273,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 clean = is_glass ? float4(max(smudge.rgb, 0.0), saturate(smudge.a)) : float4(0.0, 0.0, 0.0, 0.0);
     layer_out[id.xy] = clean;
 
-    float2 mv = primary_motion_in[id.xy];
+    float2 mv = primary_motion_in[id.xy] * primary_mv_mul;
     if (is_glass && has_reproj != 0u) {
         float2 ndc = ((float2(id.xy) + 0.5) / float2(size) - 0.5) / ndc_to_uv + jitter;
         float z = depth_scale / (glass_depth + depth_bias);
@@ -391,7 +405,7 @@ fn transition_barrier(
 /// Prepares `DLSS.TransparencyLayer` and `DLSS.TransparencyLayerMvecs`, and clears `raw_smudge`
 /// in-place for the next frame.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record(
+pub(crate) fn record(
     host: &HostList,
     render: [u32; 2],
     primary_depth: &ID3D12Resource,
@@ -399,6 +413,7 @@ pub(super) fn record(
     current: &View,
     previous: Option<&View>,
     mvec_scale: [f32; 2],
+    primary_mv_mul: [f32; 2],
     held: &mut Vec<crate::resource::Held>,
     fresh: u64,
 ) -> Prepared {
@@ -442,6 +457,8 @@ pub(super) fn record(
             st.mvecs_out = Some(mvecs);
             st.slots.clear();
             st.cleared = false;
+            FAST_HEAP.store(0, std::sync::atomic::Ordering::Release);
+            FAST_WORD.store(0, Relaxed);
             st.layer_dirty = true;
             st.logged_slot = false;
         }
@@ -473,7 +490,7 @@ pub(super) fn record(
         }
         host.keep(&layer_out);
         let with_mvecs = mvecs_enabled();
-        let mvecs = if with_mvecs {
+        let mvecs = if with_mvecs && primary_mv_mul == [1.0, 1.0] {
             host.keep(primary_motion);
             Some(primary_motion.clone())
         } else {
@@ -514,7 +531,7 @@ pub(super) fn record(
             && !mat.iter().flatten().any(|v| !v.is_finite())
     });
 
-    let mut constants = [0u32; 28];
+    let mut constants = [0u32; 30];
     constants[0] = render[0];
     constants[1] = render[1];
     constants[2] = mvec_scale[0].to_bits();
@@ -532,6 +549,8 @@ pub(super) fn record(
             *out = val.to_bits();
         }
     }
+    constants[28] = primary_mv_mul[0].to_bits();
+    constants[29] = primary_mv_mul[1].to_bits();
 
     let Ok(slice) = super::alloc_descriptors(device, 6) else {
         return Prepared { transparency_layer: None, transparency_mvecs: None };

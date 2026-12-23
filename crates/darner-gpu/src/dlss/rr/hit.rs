@@ -27,7 +27,7 @@ static ROUTES: Mutex<VecDeque<Route>> = Mutex::new(VecDeque::new());
 static CLOCK: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
 
 pub(crate) fn requested() -> bool {
-    super::asked()
+    !crate::rtxpt_v2::is_enabled() && super::asked()
 }
 
 pub(super) fn buffer(device: &ID3D12Device) -> Option<ID3D12Resource> {

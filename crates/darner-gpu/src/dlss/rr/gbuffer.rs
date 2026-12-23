@@ -3,13 +3,13 @@
 //! upscale's depth texture.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use super::Map;
 
 /// One slot of a binding: the title's texture (`This` as a number, 0 for a null view), the
 /// view's format, the texture's own format, and its size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Slot {
     pub(super) resource: usize,
     pub(super) serial: u64,
@@ -28,6 +28,8 @@ pub(crate) struct Bound {
     pub(super) slots: Vec<Slot>,
     /// The size of its targets (all the same: [`fits`]).
     pub size: [u32; 2],
+    /// The depth texture paired with this G-buffer pass.
+    pub depth: usize,
 }
 
 static LATEST: Mutex<BTreeMap<u64, Bound>> = Mutex::new(BTreeMap::new());
@@ -38,25 +40,56 @@ pub(crate) fn latest(depth: usize) -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).get(&serial).cloned()
 }
 
+/// Returns the title resource pointer bound at G-buffer slot `slot` (0 if unset).
+pub(crate) fn slot_resource(bound: &Bound, slot: usize) -> usize {
+    bound.slots.get(slot).map_or(0, |s| s.resource)
+}
+
+/// Returns the latest G-buffer depth texture matching `size` (within `fresh` frames).
+pub(crate) fn latest_depth_for(
+    size: [u32; 2],
+    fresh: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let now = crate::queue::presented() + 1;
+    let map = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let bound = map
+        .values()
+        .filter(|b| {
+            b.size == size
+                && b.depth != 0
+                && (now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&b.frame)
+        })
+        .max_by_key(|b| b.frame)?;
+    Some(crate::resource::host_copy(bound.depth as crate::object::This)?.texture.clone())
+}
+
 /// `pass:<f0>/<f1>/...`: a binding's key, as `DARNER_RR_GBUFFER` takes it.
 pub(crate) fn pass_key(formats: &[u32]) -> String {
     let formats: Vec<String> = formats.iter().map(|&f| if f == 0 { "_".to_owned() } else { f.to_string() }).collect();
     format!("pass:{}", formats.join("/"))
 }
 
-/// Whether Ray Reconstruction watches G-buffer bindings (read once).
+/// Whether Ray Reconstruction or RTXPT v2 watches G-buffer bindings (live-switchable).
 fn watching() -> bool {
-    static WATCHING: OnceLock<bool> = OnceLock::new();
-    *WATCHING.get_or_init(super::asked)
+    super::asked() || crate::rtxpt_v2::is_armed()
 }
 
 /// The title binds render targets `handles` (in slot order) and depth `depth`.
 pub(crate) fn bound(handles: &[u64], depth: u64) {
-    if !watching() {
+    if !watching() || depth == 0 {
         return;
     }
-    let slots: Vec<Slot> = handles.iter().map(|&h| slot_of(h)).collect();
-    if !matches(super::map(), &slots) {
+    let map = super::map();
+    let n = handles.len();
+    if n != map.pass.len() || n > 8 {
+        return;
+    }
+    let mut slots_buf = [Slot::default(); 8];
+    for (dst, &h) in slots_buf[..n].iter_mut().zip(handles.iter()) {
+        *dst = slot_of(h);
+    }
+    let slots_slice = &slots_buf[..n];
+    if !matches(map, slots_slice) {
         return;
     }
     let frame = crate::queue::presented() + 1;
@@ -64,12 +97,15 @@ pub(crate) fn bound(handles: &[u64], depth: u64) {
         return;
     };
     if let Ok(width) = u32::try_from(depth.width)
-        && fits(&slots, Some(depth), [width, depth.height])
+        && fits(slots_slice, Some(depth), [width, depth.height])
     {
         let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
         latest.retain(|_, binding| frame.saturating_sub(binding.frame) <= super::FRESH_FRAMES);
         if latest.get(&depth.serial).is_none_or(|binding| binding.frame <= frame) {
-            latest.insert(depth.serial, Bound { frame, slots, size: [width, depth.height] });
+            latest.insert(
+                depth.serial,
+                Bound { frame, slots: slots_slice.to_vec(), size: [width, depth.height], depth: depth.resource },
+            );
         }
     }
 }

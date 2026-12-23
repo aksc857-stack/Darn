@@ -953,6 +953,62 @@ fn hold_wind_vector(want: usize) {
     }
 }
 
+/// True engine time-freeze for RTXPT v2 comparisons (`DARNER_RTXPT_V2_FREEZE=time|1`):
+/// pauses GTA VI's simulation (`SET_TIME_SCALE(0.0)` + `clock_pause_flag |= 1`) on the script thread
+/// while GTA VI's 3D renderer, Halton sub-pixel jitter, and RTXPT RNG keep cycling every frame!
+fn hold_rtxpt_time_freeze() {
+    const RVA_SET_TIME_SCALE: usize = 0x3e9_57b0;
+    const RVA_TIME_SCALE_MAX_MODE: usize = 0xab7_78b0;
+    const RVA_FW_TIMER_TIME_SCALE: usize = 0x6df_5b80;
+    const RVA_CLOCK_PAUSE_FLAG: usize = 0x800_4560;
+    static WAS_FROZEN: AtomicBool = AtomicBool::new(false);
+
+    let want = darner_gpu::rtxpt_v2::freeze::is_time_freeze_active();
+    let base = direct::base();
+    if base == 0 {
+        return;
+    }
+    if want {
+        if direct::read::<u32>(base + RVA_TIME_SCALE_MAX_MODE).is_some() {
+            // SAFETY: verified GTA VI `time_scale_max_mode` global (`0` = min-combiner).
+            unsafe { ((base + RVA_TIME_SCALE_MAX_MODE) as *mut u32).write_volatile(0) };
+        }
+        // SAFETY: verified pure leaf `SET_TIME_SCALE(f32)` on the script thread.
+        let set_scale: extern "system" fn(f32) =
+            unsafe { std::mem::transmute::<usize, extern "system" fn(f32)>(base + RVA_SET_TIME_SCALE) };
+        set_scale(0.0);
+        if direct::read::<f32>(base + RVA_FW_TIMER_TIME_SCALE).is_some() {
+            // SAFETY: verified `fw_timer_time_scale` float global.
+            unsafe { ((base + RVA_FW_TIMER_TIME_SCALE) as *mut f32).write_volatile(0.0) };
+        }
+        if let Some(cur) = direct::read::<u8>(base + RVA_CLOCK_PAUSE_FLAG)
+            && (cur & 1) == 0
+        {
+            // SAFETY: verified `clock_pause_flag` byte global (bit 0 = clock paused).
+            unsafe { ((base + RVA_CLOCK_PAUSE_FLAG) as *mut u8).write_volatile(cur | 1) };
+        }
+        if !WAS_FROZEN.swap(true, Ordering::AcqRel) {
+            let live_scale = direct::read::<f32>(base + RVA_FW_TIMER_TIME_SCALE).unwrap_or(-1.0);
+            tracing::info!(
+                live_scale,
+                "RTXPT v2 engine time-freeze engaged (SET_TIME_SCALE=0.0, clock_pause=1; Halton jitter & RNG stay live)"
+            );
+        }
+    } else if WAS_FROZEN.swap(false, Ordering::AcqRel) {
+        // SAFETY: verified pure leaf `SET_TIME_SCALE(f32)` on the script thread.
+        let set_scale: extern "system" fn(f32) =
+            unsafe { std::mem::transmute::<usize, extern "system" fn(f32)>(base + RVA_SET_TIME_SCALE) };
+        set_scale(1.0);
+        if let Some(cur) = direct::read::<u8>(base + RVA_CLOCK_PAUSE_FLAG)
+            && (cur & 1) != 0
+        {
+            // SAFETY: verified `clock_pause_flag` byte global (clear bit 0).
+            unsafe { ((base + RVA_CLOCK_PAUSE_FLAG) as *mut u8).write_volatile(cur & !1) };
+        }
+        tracing::info!("RTXPT v2 engine time-freeze released (SET_TIME_SCALE=1.0, clock_pause=0)");
+    }
+}
+
 /// Holds the wind picked and runs the weather cycle, on the script thread each update.
 fn hold_wind() {
     let want = WIND_PICK.load(Ordering::Relaxed) % WINDS.len();
@@ -1406,6 +1462,7 @@ pub(crate) fn tick() {
     hold_rain();
     hold_wind();
     hold_time();
+    hold_rtxpt_time_freeze();
     hold_waves();
     hold_sea();
     let t = guard.get_or_insert_with(Thread::default);

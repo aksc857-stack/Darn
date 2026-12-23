@@ -65,6 +65,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+pub mod rtxpt_v2;
 pub mod dlss;
 pub mod dlssfg;
 /// The folders `darner get-dlss` and `darner get-fsr` fill, and their checks.
