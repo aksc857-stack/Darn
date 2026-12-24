@@ -1038,9 +1038,11 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
     {
         float4 pG0 = t_RageAlbedo[pixelPos];
         uint pMatId = (uint)round(saturate(pG0.a) * 255.0f) & 31u;
-        bool isPalm5 = (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f
-            && (1.0f - saturate(t_RageNormals[pixelPos].r)) < 0.85f
-            && pG0.g > pG0.r * 1.10f && pG0.g > pG0.b * 1.35f);
+        // Outdoor thin-leaf foliage (`matId == 5`, non-interior, specular-alpha transmissive leaf,
+        // including olive/yellow/autumn leaves — never `matId 2` brushed metal or indoor curtains!).
+        bool isFoliage5 = (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f
+            && (1.0f - saturate(t_RageNormals[pixelPos].r)) < 0.88f
+            && RageReadPrimaryInteriorWeight(pixelPos) < 0.5f);
         if (pMatId == 6u && pathVertexIndex == 1)
         {
             isHairReceiver = true;
@@ -1158,7 +1160,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 }
             }
         }
-        else if (pMatId == 2u || pMatId == 27u || isPalm5)
+        else if (isFoliage5)
         {
             isVegReceiver = true;
             if (ray.TMax > 250.0f)
@@ -1298,10 +1300,10 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         bool skipHit = false;
         if (isSun)
         {
-            // Keep `skipBit13` strictly at 4 cm self-intersection tolerance (never 40 cm, which
-            // punched 93k-lux outdoor sunlight straight through single-sided interior floors,
-            // baseboards, and counters under furniture legs & floor cables in `Reference` & `NEE-AT`).
-            bool skipBit13 = !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
+            // Keep `skipBit13` strictly on Vertex 1 (`pathVertexIndex == 1`) at 4 cm self-intersection
+            // tolerance: secondary BVH bounces (`pathVertexIndex >= 2`) originate directly on `SceneBVH`
+            // geometry and must NEVER punch through thin 3 mm sealed appliance walls (`inst=331`)!
+            bool skipBit13 = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
             bool skipThinLeaf = false;
@@ -1327,7 +1329,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
                 skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x62B8F3AEu ^ attempt) < glassT);
             }
-            bool skipBackSelf = !g_DarnerInsideSealedBox && isBack && !isGlassHit
+            bool skipBackSelf = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && !isGlassHit
                 && ((hitT < 0.04f) || (hitT < 0.06f && RageHasBackfaceSkipBit13(hitContrib, hitGeom)));
             // Uncut coarse horizontal countertop/tub BVH slab escape (works on BOTH `-Z` front-facing
             // slab underside `route=72` at 8 mm AND `+Z` back-face top!): triggers ONLY on primary

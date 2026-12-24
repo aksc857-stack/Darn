@@ -5822,21 +5822,16 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
             return;
         };
+        let table = *table;
         let resolve_uav = |slot_u32: u64| -> Option<usize> {
-            let view = crate::descriptor::view(*table + slot_u32 * 4)?;
+            let view = crate::descriptor::view(table + slot_u32 * 4)?;
             match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
                 View::Unordered(r, ..) if r != 0 => Some(r),
                 _ => None,
             }
         };
-        // Retail `1069ceb574bc92ca` / `068786c4b7e04851` writes either `roots[1]+80*4` (`u31`, float3)
-        // or `roots[1]+88*4` (`u36`, RGB9E5 `R32_UINT`) depending on `cb[+0x2a0]`.
-        let Some(resource) = resolve_uav(80).or_else(|| resolve_uav(88)) else {
-            return;
-        };
-        let Some(host) = crate::resource::host_resource(resource as This) else {
-            return;
-        };
+        // Retail `1069ceb574bc92ca` / `068786c4b7e04851` writes `roots[1]+80*4` (`u31`, float3)
+        // and/or `roots[1]+88*4` (`u36`, RGB9E5 `R32_UINT`); handle both with resource dedup.
         let ok_layouts = [
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
             D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
@@ -5846,62 +5841,79 @@ impl State {
             D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
             D3D12_BARRIER_LAYOUT_UNDEFINED,
         ];
-        let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
-            None
-        } else {
-            let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
-                return;
+        let mut last_res = 0usize;
+        let mut any_did = false;
+        for slot_u32 in [80u64, 88u64] {
+            let Some(resource) = resolve_uav(slot_u32) else {
+                continue;
             };
-            let pair = crate::barriers::around(
-                host,
-                crate::barriers::WHOLE,
-                cur_layout,
-                crate::barriers::ACCESS_UNORDERED_ACCESS,
-            );
-            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
-            Some(pair[1])
-        };
-        // SAFETY: live D3D12 host resource.
-        let desc = unsafe { host.GetDesc() };
-        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
-            match desc.Format {
-                DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => {
-                    if crate::rtxpt_v2::arch2a_enabled()
-                        && crate::rtxpt_v2::execute::record_glass_reflections(list, host)
-                    {
-                        once!("RTXPT v2 Arch 2A: replaced RAGE alpha reflection resolve (1069ceb574bc92ca) with native DXR 1.2 path-traced glass reflections");
-                        true
-                    } else {
-                        crate::ambient::clear_to_zero_uint(list, host, DXGI_FORMAT_R32_UINT)
-                    }
-                }
-                DXGI_FORMAT_R11G11B10_FLOAT => {
-                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
-                }
-                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
-                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
-                }
-                DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => {
-                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R32G32B32A32_FLOAT)
-                }
-                _ => false,
+            if resource == last_res {
+                continue;
             }
-        } else {
-            false
-        };
-        if let Some(back) = bracket {
-            crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
-        }
-        if did {
-            static LOGGED_ALPHA_CLEAR: std::sync::Once = std::sync::Once::new();
-            LOGGED_ALPHA_CLEAR.call_once(|| {
-                tracing::info!(
-                    width = desc.Width,
-                    height = desc.Height,
-                    fmt = desc.Format.0,
-                    "RTXPT v2 zero-cleared skipped alpha reflection resolve (1069ceb574bc92ca roots[1]+80*4)"
+            last_res = resource;
+            let Some(host) = crate::resource::host_resource(resource as This) else {
+                continue;
+            };
+            let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+                None
+            } else {
+                let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
+                    continue;
+                };
+                let pair = crate::barriers::around(
+                    host,
+                    crate::barriers::WHOLE,
+                    cur_layout,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
                 );
-            });
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+                Some(pair[1])
+            };
+            // SAFETY: live D3D12 host resource.
+            let desc = unsafe { host.GetDesc() };
+            let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                match desc.Format {
+                    DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => {
+                        if crate::rtxpt_v2::arch2a_enabled()
+                            && crate::rtxpt_v2::execute::record_glass_reflections(list, host)
+                        {
+                            once!("RTXPT v2 Arch 2A: replaced RAGE alpha reflection resolve (1069ceb574bc92ca) with native DXR 1.2 path-traced glass reflections");
+                            true
+                        } else {
+                            crate::ambient::clear_to_zero_uint(list, host, DXGI_FORMAT_R32_UINT)
+                        }
+                    }
+                    DXGI_FORMAT_R11G11B10_FLOAT => {
+                        crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                    }
+                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                        crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    }
+                    DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => {
+                        crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R32G32B32A32_FLOAT)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if let Some(back) = bracket {
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+            }
+            if did {
+                any_did = true;
+                static LOGGED_ALPHA_CLEAR: std::sync::Once = std::sync::Once::new();
+                LOGGED_ALPHA_CLEAR.call_once(|| {
+                    tracing::info!(
+                        width = desc.Width,
+                        height = desc.Height,
+                        fmt = desc.Format.0,
+                        "RTXPT v2 zero-cleared skipped alpha reflection resolve (1069ceb574bc92ca roots[1]+80/88*4)"
+                    );
+                });
+            }
+        }
+        if any_did {
             self.after_foreign(list);
         }
     }

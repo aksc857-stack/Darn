@@ -21,6 +21,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 ## Code
 
 - `apps/darner/`: the `darner` command and app. Topics: commands, start, preload, F1 rows, profiles, mods, translate, zip-logs, play log, update check, SDK downloads.
+- `crates/darner-archive/`: archive reading for game containers. Topics: archives, containers, packages.
 - `crates/darner-core/`: shared plumbing. Topics: config, user folders, cache folders, source-tree guard, logging, switches, switch registry, locales loading, supersampling, run info.
 - `crates/darner-coop/`: F1 > Online's multiplayer, Menyoo DX12's co-op engine. Topics: online, co-op, sessions, players, chat.
 - `crates/darner-formats/`: console data formats. Topics: texture layouts, tiling, compressed textures, audio codecs.
@@ -30,6 +31,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `crates/darner-loader/`: runs the title's x86-64 image in-process. Topics: loading, relocation, imports, thunks, TLS, threads, title patches, detours, crash handling.
 - `crates/darner-mp/`: the multiplayer wire protocol and sync engine. Topics: online, protocol, synchronisation.
 - `crates/darner-mp-relay/`: the room-code relay and hole-punching server. Topics: online, room codes, relay, NAT.
+- `crates/darner-pack/`: asset and shader packing utilities. Topics: packing, bundles, cache pack.
 - `crates/darner-pe/`: PE32+ image reading. Topics: PE layout, sections, imports, import libraries.
 - `crates/darner-pipeline/`: offline conversion of game data. Topics: asset conversion, conversion cache.
 - `crates/darner-shader/`: shader translation. Topics: DXBC, DXIL, translator, rules by hash, shader cache key, cache invalidation.
@@ -68,3 +70,8 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `docs/dstorage-submit-benchmark.md`: a DirectStorage benchmark. Topics: pending commands, capacity.
 - `docs/offline-store.md`: the Offline Store for players. Topics: Store, unlocks.
 - `docs/offline-store-api.md`: the Offline Store for developers. Topics: catalogue, commerce bindings, ownership.
+- `docs/rtxpt-v2-architecture.md`: RTXPT v2 path tracer architecture overview. Topics: path tracing, RTXPT, DXR, DLSS-RR.
+- `docs/RTXPT_V2_MENTAL_MODEL.md`: RTXPT v2 technical reference for the RAGE-to-RTXPT bridge. Topics: path tracing, bindings, G-buffer, routing, lighting, shaders.
+- `docs/RTXPT_V2_LEDGER.md`: RTXPT v2 engineering ledger, invariants, and verification history. Topics: path tracing, verification, ledger, known issues.
+- `docs/HAIR_MENTAL_MODEL.md`: decompiled hair BRDF and visibility reference for RTXPT v2. Topics: hair, LUT, Marschner, path tracing.
+- `docs/SKIN_SSS_PED_SHADOW_MENTAL_MODEL.md`: decompiled skin SSS and ped shadow reference for RTXPT v2. Topics: skin, SSS, Burley, ped shadows, path tracing.

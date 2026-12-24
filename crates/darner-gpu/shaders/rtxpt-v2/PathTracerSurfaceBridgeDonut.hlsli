@@ -439,7 +439,7 @@ PathTracer::Surface Bridge::loadSurface(
                 {
                     if (abs(pHitFaceN.z) > 0.5f)
                         g_DarnerUncutLidInstance = instanceIndex;
-                    else if (bvhInFront > 0.05f)
+                    else
                         g_DarnerInsideSealedBox = true;
                 }
             }

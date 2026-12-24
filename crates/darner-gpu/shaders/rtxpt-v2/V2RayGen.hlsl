@@ -191,8 +191,21 @@ void RayGen_DarnerV2()
     // `Bridge::loadSurface(vertex 1)`, so initialize `g_DarnerPathInteriorWeight` from the primary
     // G-buffer stencil/interior mask here for Vertex-1 NEE sky tint & `flags_r18` bits 20/21 gating!
     g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
-    g_DarnerPathOriginW = float3(0.0f, 0.0f, 0.0f);
     const Ray camRay = Bridge::computeCameraRay(pixelPos);
+    {
+        float pHwD = abs(t_RageDepth[pixelPos]);
+        float3 pW = float3(0.0f, 0.0f, 0.0f);
+        if (pHwD > 0.0f && isfinite(pHwD))
+        {
+            float2 jit = g_Const.ptConsts.camera.Jitter;
+            float2 uv = (float2(pixelPos) + 0.5f.xx + float2(-jit.x, jit.y)) * g_Const.view.viewportSizeInv;
+            float4 clip = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, pHwD, 1.0f);
+            float4 world = mul(clip, g_Const.view.matClipToWorldNoOffset);
+            if (abs(world.w) > 1e-6f && all(isfinite(world.xyz)))
+                pW = world.xyz / world.w;
+        }
+        g_DarnerPathOriginW = pW;
+    }
     PathTracer::SetupPathPrimaryRay(path, camRay);
 
     PathTracer::WorkingContext workingContext = Bridge::GetWorkingContext();

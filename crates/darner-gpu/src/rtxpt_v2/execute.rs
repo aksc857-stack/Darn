@@ -94,6 +94,7 @@ pub(crate) struct Stage3OpaqueInputs {
 
 /// Frame state handed from Stage 3 (`run_stage3_opaque`) to `dlss.rs` (`finalize_rr_guides`).
 struct Stage3CarryState {
+    #[allow(dead_code)]
     frame_num: u64,
     frame_idx: u32,
     ring: usize,
@@ -693,23 +694,19 @@ fn build_analytic_lights_into(
     scratch.owner_counts.clear();
     scratch.moving_lights_active = false;
     scratch.persisted_tick = scratch.persisted_tick.wrapping_add(1);
-    let cam_jump_d2 = (eye_world[0] - scratch.persisted_eye[0]).powi(2)
-        + (eye_world[1] - scratch.persisted_eye[1]).powi(2)
-        + (eye_world[2] - scratch.persisted_eye[2]).powi(2);
+    let prev_eye = scratch.persisted_eye;
+    let cam_jump_d2 = if scratch.persisted_tick > 1 {
+        (eye_world[0] - prev_eye[0]).powi(2)
+            + (eye_world[1] - prev_eye[1]).powi(2)
+            + (eye_world[2] - prev_eye[2]).powi(2)
+    } else {
+        0.0
+    };
     if !cam_jump_d2.is_finite() || cam_jump_d2 > 15.0 * 15.0 {
         scratch.persisted_local_lights.clear();
     }
+    let cam_is_moving = cam_jump_d2.is_finite() && cam_jump_d2 > 0.02 * 0.02;
     scratch.persisted_eye = eye_world;
-    for pl in &snap.local_lights {
-        let has_stable_owner =
-            pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
-        if has_stable_owner {
-            *scratch
-                .owner_counts
-                .entry((pl.owner_key52, pl.owner_key53, pl.kind))
-                .or_insert(0) += 1;
-        }
-    }
     let lights = &mut scratch.lights;
     let lights_ex = &mut scratch.lights_ex;
     let hashes = &mut scratch.hashes;
@@ -719,7 +716,7 @@ fn build_analytic_lights_into(
     let lod_cands = &mut scratch.lod_cands;
     let prev_owner_pos = &scratch.prev_owner_pos;
     let cur_owner_pos = &mut scratch.cur_owner_pos;
-    let owner_counts = &scratch.owner_counts;
+    let owner_counts = &mut scratch.owner_counts;
     let persisted_local_lights = &mut scratch.persisted_local_lights;
     let cur_tick = scratch.persisted_tick;
     let moving_lights_active = &mut scratch.moving_lights_active;
@@ -768,9 +765,13 @@ fn build_analytic_lights_into(
     });
     // Build combined local light list: live Frame-N-2 readback lights + continuous-distance
     // deduplicated stationary nearby/interior lights that were frustum-culled during steep
-    // pitch-down/up or 360-degree sweeps. Matching by continuous 3D Euclidean distance (0.45 m)
-    // and updating in place makes quantized-grid duplicate double-counting mathematically impossible!
-    let mut combined_locals: Vec<(super::rage_decode::RageLocalLight, bool)> =
+    // pitch-down/up, walking to the bed, or 360-degree sweeps.
+    // CRITICAL: While walking (`cam_is_moving`), 2-frame async `RING_LIGHT_RECS` + `copy_eye`
+    // cross-queue skew can shift raw readback positions by 10-60 cm! Never evict static MLO
+    // interior lamps (`is_interior`) on `moved_d2 >= 0.08^2` and never overwrite a settled
+    // stationary lamp's `wp` with skewed walking positions — freeze its settled `wp` while
+    // walking (and let `V2PatchLocalLightsCS` snap it to exact Frame-N GPU truth on-GPU!).
+    let mut combined_locals: Vec<(super::rage_decode::RageLocalLight, bool, Option<[f32; 3]>)> =
         Vec::with_capacity(snap.local_lights.len() + persisted_local_lights.len());
     let mut matched_persist = vec![false; persisted_local_lights.len()];
     for pl in &snap.local_lights {
@@ -791,48 +792,95 @@ fn build_analytic_lights_into(
             pl.pos_raw
         };
         let d2_tmp = pos_rel_tmp[0] * pos_rel_tmp[0] + pos_rel_tmp[1] * pos_rel_tmp[1] + pos_rel_tmp[2] * pos_rel_tmp[2];
+        let mut settled_wp: Option<[f32; 3]> = None;
         if d2_tmp.is_finite() && d2_tmp < 22.0 * 22.0 && d2_tmp > 1e-6 {
             let wp = [pos_rel_tmp[0] + eye_world[0], pos_rel_tmp[1] + eye_world[1], pos_rel_tmp[2] + eye_world[2]];
+            let is_interior = (pl.flags_r18 & (1 << 20)) != 0;
+            let has_owner = pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
             let mut best_idx: Option<usize> = None;
-            let mut best_d2 = 0.45f32 * 0.45f32;
-            for (idx, (prev_pl, prev_wp, _)) in persisted_local_lights.iter().enumerate() {
-                if matched_persist[idx] || prev_pl.kind != pl.kind {
+            let mut best_d2 = f32::MAX;
+            for (idx, (prev_pl, prev_wp, last_tick)) in persisted_local_lights.iter().enumerate() {
+                if matched_persist[idx] || *last_tick == 0 || prev_pl.kind != pl.kind {
                     continue;
                 }
+                let dir_ok = pl.kind == 0
+                    || (pl.dir[0] * prev_pl.dir[0] + pl.dir[1] * prev_pl.dir[1] + pl.dir[2] * prev_pl.dir[2]) > 0.85;
+                if !dir_ok {
+                    continue;
+                }
+                let same_owner = has_owner
+                    && prev_pl.owner_key52 == pl.owner_key52
+                    && prev_pl.owner_key53 == pl.owner_key53;
+                let max_r = if same_owner && (is_interior || cam_is_moving) {
+                    1.25f32
+                } else if cam_is_moving {
+                    0.90f32
+                } else {
+                    0.45f32
+                };
                 let dp = [wp[0] - prev_wp[0], wp[1] - prev_wp[1], wp[2] - prev_wp[2]];
                 let pd2 = dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
-                if pd2 < best_d2 {
-                    let dir_ok = pl.kind == 0
-                        || (pl.dir[0] * prev_pl.dir[0] + pl.dir[1] * prev_pl.dir[1] + pl.dir[2] * prev_pl.dir[2]) > 0.85;
-                    if dir_ok {
-                        best_d2 = pd2;
-                        best_idx = Some(idx);
-                    }
+                if pd2 < max_r * max_r && pd2 < best_d2 {
+                    best_d2 = pd2;
+                    best_idx = Some(idx);
                 }
             }
-            let is_interior = (pl.flags_r18 & (1 << 20)) != 0;
             if let Some(idx) = best_idx {
                 matched_persist[idx] = true;
                 let prev_wp = persisted_local_lights[idx].1;
                 let moved_d2 = (wp[0] - prev_wp[0]).powi(2) + (wp[1] - prev_wp[1]).powi(2) + (wp[2] - prev_wp[2]).powi(2);
-                if moved_d2 < 0.08 * 0.08 {
+                if is_interior {
+                    // Static MLO interior fixture: never evict as a moving vehicle, and only refine
+                    // settled `wp` when the camera is stationary (`!cam_is_moving`) so walking
+                    // `copy_eye` skew can never bake a kitchen lamp at the wrong physical spot!
+                    let keep_wp = if !cam_is_moving && moved_d2 < 0.08 * 0.08 { wp } else { prev_wp };
+                    persisted_local_lights[idx] = (*pl, keep_wp, cur_tick);
+                    settled_wp = Some(keep_wp);
+                } else if moved_d2 < 0.08 * 0.08 {
                     persisted_local_lights[idx] = (*pl, wp, cur_tick);
+                    settled_wp = Some(wp);
+                } else if cam_is_moving && moved_d2 < 0.45 * 0.45 {
+                    persisted_local_lights[idx] = (*pl, prev_wp, cur_tick);
+                    settled_wp = Some(prev_wp);
                 } else {
                     // Moving vehicle/dynamic light: mark stale so it is never persisted after culling.
                     persisted_local_lights[idx].2 = 0;
                 }
             } else if (is_interior || d2_tmp < 14.0 * 14.0) && persisted_local_lights.len() < 128 {
+                // If a non-interior dynamic/vehicle light with a stable owner moved > 45 cm in one
+                // frame, evict its stale prior persisted entry (same owner+kind within 4 m) so a
+                // moving car/motorcycle headlight NEVER leaves a ghost headlight glued to the road
+                // or falsely bumps `owner_counts` to 2!
+                if !is_interior && has_owner {
+                    for (idx, (prev_pl, prev_wp, last_tick)) in persisted_local_lights.iter_mut().enumerate() {
+                        if !matched_persist[idx]
+                            && *last_tick != 0
+                            && (prev_pl.flags_r18 & (1 << 20)) == 0
+                            && prev_pl.kind == pl.kind
+                            && prev_pl.owner_key52 == pl.owner_key52
+                            && prev_pl.owner_key53 == pl.owner_key53
+                        {
+                            let dp = [wp[0] - prev_wp[0], wp[1] - prev_wp[1], wp[2] - prev_wp[2]];
+                            if dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] < 4.0 * 4.0 {
+                                *last_tick = 0;
+                            }
+                        }
+                    }
+                }
                 persisted_local_lights.push((*pl, wp, cur_tick));
                 matched_persist.push(true);
+                settled_wp = Some(wp);
             }
         }
-        combined_locals.push((*pl, false));
+        combined_locals.push((*pl, false, settled_wp));
     }
     let mut keep_idx = 0usize;
     persisted_local_lights.retain(|(pl, wp, last_tick)| {
         let was_matched = matched_persist.get(keep_idx).copied().unwrap_or(false);
         keep_idx += 1;
-        if *last_tick == 0 || cur_tick.saturating_sub(*last_tick) > 600 {
+        let is_interior = (pl.flags_r18 & (1 << 20)) != 0;
+        let ttl = if is_interior { 120 } else { 60 };
+        if *last_tick == 0 || cur_tick.saturating_sub(*last_tick) > ttl {
             return false;
         }
         if was_matched {
@@ -840,19 +888,32 @@ fn build_analytic_lights_into(
         }
         let rel = [wp[0] - eye_world[0], wp[1] - eye_world[1], wp[2] - eye_world[2]];
         let d2 = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
-        if !d2.is_finite() || d2 > 24.0 * 24.0 || d2 < 1e-6 {
+        if !d2.is_finite() || d2 > 18.0 * 18.0 || d2 < 1e-6 {
             return false;
         }
         let mut p = *pl;
         p.pos_raw = rel;
-        combined_locals.push((p, true));
+        combined_locals.push((p, true, Some(*wp)));
         true
     });
-    for (pl_val, is_persisted) in &combined_locals {
+    // Count shared owners across the ENTIRE `combined_locals` (live + persisted) so frustum-culling
+    // a sibling MLO lamp during 360-degree rotation NEVER toggles `owner_shared` (`2 <-> 1`) and
+    // wipes NEE-AT `p2c` temporal feedback history!
+    for (pl, _, _) in &combined_locals {
+        let has_stable_owner =
+            pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
+        if has_stable_owner {
+            *owner_counts
+                .entry((pl.owner_key52, pl.owner_key53, pl.kind))
+                .or_insert(0) += 1;
+        }
+    }
+    for (pl_val, is_persisted, settled_wp) in &combined_locals {
         let pl = pl_val;
         if lights.len() + 4 >= MAX_V2_LIGHTS {
             break;
         }
+        let is_interior_light = (pl.flags_r18 & (1 << 20)) != 0;
         let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
         let is_world_pos = !*is_persisted && eye_len2 > 250_000.0 && {
             let d = [
@@ -864,6 +925,12 @@ fn build_analytic_lights_into(
         };
         let mut pos_rel = if *is_persisted {
             pl.pos_raw
+        } else if is_interior_light && cam_is_moving
+            && let Some(swp) = settled_wp
+        {
+            // Keep static interior MLO lamp anchored to its settled world coordinate while walking
+            // so 2-frame `copy_eye` skew cannot shift it onto the wrong wall/cabinet!
+            [swp[0] - eye_world[0], swp[1] - eye_world[1], swp[2] - eye_world[2]]
         } else if is_world_pos {
             [
                 pl.pos_raw[0] - eye_world[0],
@@ -899,6 +966,21 @@ fn build_analytic_lights_into(
             pos_rel[1] + eye_world[1],
             pos_rel[2] + eye_world[2],
         ];
+        // Use settled world position (when available) for cell quantization & identity hashing so
+        // walking `copy_eye` jitter can NEVER bounce a stationary lamp across a 50 cm grid cell!
+        let hash_world_pos = if let Some(swp) = settled_wp {
+            if pl.kind == 1 && pl.emitter_shift > 1e-4 {
+                [
+                    swp[0] + pl.dir[0] * pl.emitter_shift,
+                    swp[1] + pl.dir[1] * pl.emitter_shift,
+                    swp[2] + pl.dir[2] * pl.emitter_shift,
+                ]
+            } else {
+                *swp
+            }
+        } else {
+            world_pos
+        };
         let has_stable_owner =
             pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
         let owner_shared = has_stable_owner
@@ -909,9 +991,9 @@ fn build_analytic_lights_into(
                 > 1;
         let (cell_x, cell_y, cell_z) = if owner_shared {
             (
-                (world_pos[0] * 2.0).round() as i32,
-                (world_pos[1] * 2.0).round() as i32,
-                (world_pos[2] * 2.0).round() as i32,
+                (hash_world_pos[0] * 2.0).round() as i32,
+                (hash_world_pos[1] * 2.0).round() as i32,
+                (hash_world_pos[2] * 2.0).round() as i32,
             )
         } else {
             (0, 0, 0)
@@ -923,7 +1005,6 @@ fn build_analytic_lights_into(
         } else {
             0
         };
-        let is_interior_light = (pl.flags_r18 & (1 << 20)) != 0;
         let (delta_world, is_moving) = if has_stable_owner && !*is_persisted && !is_interior_light {
             let key = (pl.owner_key52, pl.owner_key53, pl.kind, cell_x, cell_y, cell_z);
             cur_owner_pos.insert(key, world_pos);
@@ -934,9 +1015,11 @@ fn build_analytic_lights_into(
                     world_pos[2] - prev[2],
                 ];
                 let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                // Realistic per-frame vehicle/dynamic light speed: 4 cm .. 2.0 m/frame.
-                // Never treat cross-room static MLO lamp slot swaps (> 2 m) as moving!
-                let moved = d2.is_finite() && d2 > 0.04 * 0.04 && d2 < 2.0 * 2.0;
+                // Require > 15 cm displacement while the camera itself is walking (`cam_is_moving`)
+                // so `copy_eye` jitter on outdoor streetlights never falsely oscillates SHaRC
+                // accumulation between 10 and 4 frames!
+                let min_move = if cam_is_moving { 0.15f32 } else { 0.04f32 };
+                let moved = d2.is_finite() && d2 > min_move * min_move && d2 < 2.0 * 2.0;
                 if moved && dist2 < 100.0 * 100.0 {
                     *moving_lights_active = true;
                 }
@@ -951,7 +1034,7 @@ fn build_analytic_lights_into(
             if has_stable_owner {
                 owner_light_identity_hash(pl.owner_key52, pl.owner_key53, u32::from(pl.kind), sub, cell_salt)
             } else {
-                light_identity_hash(u32::from(pl.kind), world_pos, sub)
+                light_identity_hash(u32::from(pl.kind), hash_world_pos, sub)
             }
         };
         let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
@@ -1023,18 +1106,17 @@ fn build_analytic_lights_into(
                     lights.push(l);
                     lights_ex.push(lx);
                     hashes.push(make_hash(sub as u32));
-                    if !*is_persisted {
-                        patch_meta.push(PatchLocalLightMeta {
-                            analytic_idx: a_idx,
-                            clip_idx: clip_idx_0,
-                            src_slot_and_meta: base_meta_bits | (((sub as u32) & 7) << 18) | (2u32 << 21),
-                            owner_key52: pl.owner_key52,
-                            owner_key53: pl.owner_key53,
-                            scale_bits: scale.to_bits(),
-                            aux0_bits: hw.to_bits(),
-                            aux1_bits: hh.to_bits(),
-                        });
-                    }
+                    let meta_src = if *is_persisted { (base_meta_bits & !0xFFFFu32) | 0xFFFFu32 } else { base_meta_bits };
+                    patch_meta.push(PatchLocalLightMeta {
+                        analytic_idx: a_idx,
+                        clip_idx: clip_idx_0,
+                        src_slot_and_meta: meta_src | (((sub as u32) & 7) << 18) | (2u32 << 21),
+                        owner_key52: pl.owner_key52,
+                        owner_key53: pl.owner_key53,
+                        scale_bits: scale.to_bits(),
+                        aux0_bits: hw.to_bits(),
+                        aux1_bits: hh.to_bits(),
+                    });
                 }
             }
             1 => {
@@ -1055,18 +1137,17 @@ fn build_analytic_lights_into(
                 lights.push(l);
                 lights_ex.push(lx);
                 hashes.push(make_hash(0));
-                if !*is_persisted {
-                    patch_meta.push(PatchLocalLightMeta {
-                        analytic_idx: a_idx,
-                        clip_idx: clip_idx_0,
-                        src_slot_and_meta: base_meta_bits | (1u32 << 21),
-                        owner_key52: pl.owner_key52,
-                        owner_key53: pl.owner_key53,
-                        scale_bits: scale.to_bits(),
-                        aux0_bits: pl.emitter_shift.to_bits(),
-                        aux1_bits: r_proxy.to_bits(),
-                    });
-                }
+                let meta_src = if *is_persisted { (base_meta_bits & !0xFFFFu32) | 0xFFFFu32 } else { base_meta_bits };
+                patch_meta.push(PatchLocalLightMeta {
+                    analytic_idx: a_idx,
+                    clip_idx: clip_idx_0,
+                    src_slot_and_meta: meta_src | (1u32 << 21),
+                    owner_key52: pl.owner_key52,
+                    owner_key53: pl.owner_key53,
+                    scale_bits: scale.to_bits(),
+                    aux0_bits: pl.emitter_shift.to_bits(),
+                    aux1_bits: r_proxy.to_bits(),
+                });
             }
             2 if has_rt_shadow && pl.shadow_hi > r_proxy * 1.5 && pl.shadow_hi > 0.05 => {
                 // RT-shadowed GTA VI capsule/tube light (`07c93bfb77fecebb.compute.hlsl:1926-2084`):
@@ -1093,18 +1174,17 @@ fn build_analytic_lights_into(
                     lights.push(l);
                     lights_ex.push(lx);
                     hashes.push(make_hash(k as u32));
-                    if !*is_persisted {
-                        patch_meta.push(PatchLocalLightMeta {
-                            analytic_idx: a_idx,
-                            clip_idx: clip_idx_0,
-                            src_slot_and_meta: base_meta_bits | (((k as u32) & 7) << 18) | (((segs as u32) & 7) << 21) | (1u32 << 25),
-                            owner_key52: pl.owner_key52,
-                            owner_key53: pl.owner_key53,
-                            scale_bits: scale.to_bits(),
-                            aux0_bits: t.to_bits(),
-                            aux1_bits: r_seg.to_bits(),
-                        });
-                    }
+                    let meta_src = if *is_persisted { (base_meta_bits & !0xFFFFu32) | 0xFFFFu32 } else { base_meta_bits };
+                    patch_meta.push(PatchLocalLightMeta {
+                        analytic_idx: a_idx,
+                        clip_idx: clip_idx_0,
+                        src_slot_and_meta: meta_src | (((k as u32) & 7) << 18) | (((segs as u32) & 7) << 21) | (1u32 << 25),
+                        owner_key52: pl.owner_key52,
+                        owner_key53: pl.owner_key53,
+                        scale_bits: scale.to_bits(),
+                        aux0_bits: t.to_bits(),
+                        aux1_bits: r_seg.to_bits(),
+                    });
                 }
             }
             0 | 2 | 3 => {
@@ -1116,18 +1196,17 @@ fn build_analytic_lights_into(
                 lights.push(l);
                 lights_ex.push(lx);
                 hashes.push(make_hash(0));
-                if !*is_persisted {
-                    patch_meta.push(PatchLocalLightMeta {
-                        analytic_idx: a_idx,
-                        clip_idx: clip_idx_0,
-                        src_slot_and_meta: base_meta_bits | (1u32 << 21),
-                        owner_key52: pl.owner_key52,
-                        owner_key53: pl.owner_key53,
-                        scale_bits: scale.to_bits(),
-                        aux0_bits: 0.0f32.to_bits(),
-                        aux1_bits: r_proxy.to_bits(),
-                    });
-                }
+                let meta_src = if *is_persisted { (base_meta_bits & !0xFFFFu32) | 0xFFFFu32 } else { base_meta_bits };
+                patch_meta.push(PatchLocalLightMeta {
+                    analytic_idx: a_idx,
+                    clip_idx: clip_idx_0,
+                    src_slot_and_meta: meta_src | (1u32 << 21),
+                    owner_key52: pl.owner_key52,
+                    owner_key53: pl.owner_key53,
+                    scale_bits: scale.to_bits(),
+                    aux0_bits: 0.0f32.to_bits(),
+                    aux1_bits: r_proxy.to_bits(),
+                });
             }
             _ => {}
         }
@@ -1891,6 +1970,36 @@ fn dispatch_rays(list4: &ID3D12GraphicsCommandList4, rt: &RtPipeline, w: u32, h:
 /// deferred opaque lighting draw of the frame. Writes path-traced opaque HDR + albedo-free
 /// luminance directly into `inputs.primary_color` (which the caller must bracket in
 /// `ACCESS_UNORDERED_ACCESS`) so GTA VI Stages 4-9 run 100% natively!
+/// Cached live DLSS `MV.Scale` observed at `dlss.rs` (typically `[-render_w, -render_h]`),
+/// stored as packed `(x_bits | (y_bits << 32))`, `u64::MAX` when not yet observed.
+static CACHED_TITLE_MVEC_SCALE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Records GTA VI's live UV-to-pixel motion vector scale from `dlss.rs` so Arch 2A Stage 3
+/// (`run_stage3_opaque`) writes exact pixel-space `u_MotionVectors` for `LightsBaker::UpdateEnd`
+/// and `V2GlassTransPrefilterMipCS` instead of clobbering them with `[1.0, 1.0]`!
+pub(crate) fn note_title_mvec_scale(scale: [f32; 2]) {
+    if scale[0].is_finite()
+        && scale[1].is_finite()
+        && scale[0].abs() >= 64.0
+        && scale[1].abs() >= 64.0
+    {
+        let packed = u64::from(scale[0].to_bits()) | (u64::from(scale[1].to_bits()) << 32);
+        CACHED_TITLE_MVEC_SCALE.store(packed, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn cached_title_mvec_scale() -> Option<[f32; 2]> {
+    let packed = CACHED_TITLE_MVEC_SCALE.load(Ordering::Relaxed);
+    if packed == u64::MAX {
+        return None;
+    }
+    let sx = f32::from_bits(packed as u32);
+    let sy = f32::from_bits((packed >> 32) as u32);
+    (sx.is_finite() && sy.is_finite() && sx.abs() >= 64.0 && sy.abs() >= 64.0).then_some([sx, sy])
+}
+
+/// Runs Arch 2A Stage-3 opaque path tracing mid-frame (before sky/water/glass/tonemapping).
+/// Returns `true` when Stage 3 executed and populated `primary_color` (`u_NativeHdrSync`).
 pub(crate) fn run_stage3_opaque(list: &HostList, inputs: Stage3OpaqueInputs) -> bool {
     if !super::arch2a_enabled()
         || !super::is_enabled()
@@ -1902,7 +2011,15 @@ pub(crate) fn run_stage3_opaque(list: &HostList, inputs: Stage3OpaqueInputs) -> 
     let depth_title = inputs.depth_title;
     let pcol = inputs.primary_color.clone();
     let pdep = inputs.primary_depth.clone();
-    let pmot = inputs.primary_motion.clone();
+    // Only pass `primary_motion` (setting bit 21 in `Bridge::ExportSurface`) once the real
+    // pixel-space `mvec_scale` (`[-render_w, -render_h]`) has been observed from `dlss.rs`; on
+    // Frame 0 before the first DLSS dispatch, pass `None` so `BuildLayers`'s exact analytic
+    // pixel-space `ComputeMotionVector` is preserved instead of overwritten by `t_RageMotion * 1.0`!
+    let (stage3_mvec_scale, stage3_pmot) = if let Some(s) = cached_title_mvec_scale() {
+        (s, inputs.primary_motion.clone())
+    } else {
+        ([-(render[0] as f32), -(render[1] as f32)], None)
+    };
     let jitter_px = [
         -0.5 * render[0] as f32 * inputs.view.jitter[0],
         0.5 * render[1] as f32 * inputs.view.jitter[1],
@@ -1911,11 +2028,11 @@ pub(crate) fn run_stage3_opaque(list: &HostList, inputs: Stage3OpaqueInputs) -> 
         list,
         render,
         jitter_px,
-        [1.0, 1.0],
+        stage3_mvec_scale,
         depth_title,
         &pcol,
         &pdep,
-        pmot.as_ref(),
+        stage3_pmot.as_ref(),
         0.0,
         Some(inputs),
     )
@@ -5795,28 +5912,65 @@ pub(crate) fn record_glass_reflections(
         [1.0, 1.0, 1.0]
     };
     gparams.extend_from_slice(&[0.0, glass_int_tint[0], glass_int_tint[1], glass_int_tint[2]]);
-    // Pack up to 64 nearby local lights so indoor mirrors/glass windows reflect interior lamps!
+    // Pack up to 64 nearby local lights (live + persisted nearby/interior lights so lamps behind
+    // the camera don't pop in/out of glass reflections!), fixing Leonida `cam_shift`, spot
+    // `emitter_shift`, and packing `noShadow` (`shadow_strength == 0 || shadow_idx == 511`) into
+    // `packed_gate` bit 2 (`+40.0`) so unshadowed under-cabinet bulbs never clip their cabinet lip!
     let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
     let cam_shift = snap.local_lights_copy_eye.and_then(|ce| {
         let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
         let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
         (s2.is_finite() && s2 < 2500.0).then_some(s)
     });
-    let mut packed_lights = 0u32;
+    let mut glass_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3])> =
+        Vec::with_capacity(snap.local_lights.len() + scratch.persisted_local_lights.len());
     for pl in &snap.local_lights {
-        if packed_lights >= 64 { break; }
         if (pl.flags_r18 & 0x0002_0000) != 0 {
-            continue; // skip character-only rig lights on glass reflections
+            continue;
         }
         let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
-        let pos_rel = if eye_len2 > 250_000.0 {
+        let is_world_pos = eye_len2 > 250_000.0 && {
             let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
-            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2 { d } else { pl.pos_raw }
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
+        };
+        let mut pos_rel = if is_world_pos {
+            [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
         } else if let Some(sh) = cam_shift {
             [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
         } else {
             pl.pos_raw
         };
+        if pl.kind == 1 && pl.emitter_shift > 1e-4 {
+            pos_rel[0] += pl.dir[0] * pl.emitter_shift;
+            pos_rel[1] += pl.dir[1] * pl.emitter_shift;
+            pos_rel[2] += pl.dir[2] * pl.emitter_shift;
+        }
+        glass_lights.push((*pl, pos_rel));
+    }
+    for (pl, wp, last_tick) in &scratch.persisted_local_lights {
+        if *last_tick == 0 || (pl.flags_r18 & 0x0002_0000) != 0 {
+            continue;
+        }
+        let mut pos_rel = [wp[0] - eye_world[0], wp[1] - eye_world[1], wp[2] - eye_world[2]];
+        if pl.kind == 1 && pl.emitter_shift > 1e-4 {
+            pos_rel[0] += pl.dir[0] * pl.emitter_shift;
+            pos_rel[1] += pl.dir[1] * pl.emitter_shift;
+            pos_rel[2] += pl.dir[2] * pl.emitter_shift;
+        }
+        let already = glass_lights.iter().any(|(gpl, gpos)| {
+            gpl.kind == pl.kind
+                && (gpos[0] - pos_rel[0]).powi(2)
+                    + (gpos[1] - pos_rel[1]).powi(2)
+                    + (gpos[2] - pos_rel[2]).powi(2)
+                    < 0.65 * 0.65
+        });
+        if !already {
+            glass_lights.push((*pl, pos_rel));
+        }
+    }
+    let mut packed_lights = 0u32;
+    for (pl, pos_rel) in &glass_lights {
+        if packed_lights >= 64 { break; }
         let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
         if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
         let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
@@ -5839,7 +5993,9 @@ pub(crate) fn record_glass_reflections(
         } else {
             ([0.0, 0.0, 0.0], -1.0, 0.0)
         };
-        let r18_gate = ((pl.flags_r18 >> 20) & 3) as f32; // bit 0 = INTERIOR_ONLY, bit 1 = EXTERIOR_ONLY
+        let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
+        let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
+        let r18_gate = (((pl.flags_r18 >> 20) & 3) | (u32::from(no_shadow) << 2)) as f32;
         gparams.extend_from_slice(&[
             pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
             col[0], col[1], col[2], cos_o + r18_gate * 10.0,
@@ -6782,5 +6938,113 @@ mod tests {
         assert_eq!(h0, h1, "moving vehicle headlight must keep stable owner-key NEE-AT identity");
         assert!(scratch.moving_lights_active, "moving headlight must trigger responsive SHaRC");
         assert_eq!(scratch.light_clips[0].motion_meta[3], 1.0);
+    }
+
+    #[test]
+    fn stage3_mvec_scale_caches_dlss_pixel_scale_and_rejects_unit_scale() {
+        CACHED_TITLE_MVEC_SCALE.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(cached_title_mvec_scale(), None);
+        note_title_mvec_scale([1.0, 1.0]);
+        assert_eq!(cached_title_mvec_scale(), None, "unit [1,1] UV scale must never be cached");
+        note_title_mvec_scale([-1920.0, -1088.0]);
+        assert_eq!(cached_title_mvec_scale(), Some([-1920.0, -1088.0]));
+    }
+
+    #[test]
+    fn interior_mlo_lamp_survives_bed_walk_copy_eye_skew_without_ghost_or_shift() {
+        let mut scratch = AnalyticLightScratch::default();
+        let kitchen_world = [100.0_f32, 200.0, 12.0];
+        let eye_kitchen = [100.2_f32, 200.3, 11.9];
+        let make_lamp = |pos_rel: [f32; 3]| RageLocalLight {
+            pos_raw: pos_rel,
+            dir: [0.0, 0.0, -1.0],
+            tangent_a: [1.0, 0.0, 0.0],
+            color_intensity: [500.0, 500.0, 520.0],
+            kind: 2,
+            flags_r18: 1 << 20, // INTERIOR_ONLY MLO lamp
+            radius: 0.04,
+            raw_radius: 0.04,
+            hs_lo: 0.005,
+            hs_hi: 0.56,
+            shadow_lo: 0.04,
+            w58: 1.0,
+            r_max: 2.5,
+            fade_bias: 1.0,
+            shadow_idx: 511,
+            owner_key52: 0xABCD_0001,
+            owner_key53: 0x0000_0010,
+            ..Default::default()
+        };
+
+        // Frame 1: stationary at kitchen -> settles exact `kitchen_world`.
+        let mut s0 = FrameSnapshot::default();
+        s0.local_lights.push(make_lamp([
+            kitchen_world[0] - eye_kitchen[0],
+            kitchen_world[1] - eye_kitchen[1],
+            kitchen_world[2] - eye_kitchen[2],
+        ]));
+        build_analytic_lights_into(&mut scratch, &s0, eye_kitchen, 0.03, 1.0);
+        assert_eq!(scratch.lights.len(), 1);
+        let h0 = scratch.hashes[0];
+
+        // Frame 2: player walks toward bed (`+0.30 m`) while 2-frame async `copy_eye` lags by `0.55 m`!
+        let eye_walk = [100.2, 200.6, 11.9];
+        let mut s1 = FrameSnapshot::default();
+        s1.local_lights.push(make_lamp([
+            (kitchen_world[0] + 0.55) - eye_walk[0],
+            kitchen_world[1] - eye_walk[1],
+            kitchen_world[2] - eye_walk[2],
+        ]));
+        build_analytic_lights_into(&mut scratch, &s1, eye_walk, 0.03, 1.0);
+        // Must NOT spawn a second ghost lamp AND must stay anchored at `kitchen_world` (not shifted +0.55 m)!
+        assert_eq!(scratch.lights.len(), 1, "copy_eye skew during bed walk must not duplicate kitchen lamp");
+        assert_eq!(scratch.hashes[0], h0, "kitchen lamp NEE-AT identity hash must remain invariant while walking");
+        assert!(
+            (scratch.lights[0].center[0] - (kitchen_world[0] - eye_walk[0])).abs() < 1e-4,
+            "settled interior MLO lamp must not shift onto wrong spot during walk: got {}, expected {}",
+            scratch.lights[0].center[0],
+            kitchen_world[0] - eye_walk[0]
+        );
+        assert!(!scratch.moving_lights_active, "interior MLO lamp must never trigger moving_lights_active");
+    }
+
+    #[test]
+    fn shared_owner_mlo_lamps_keep_neeat_hash_when_sibling_frustum_culls() {
+        let mut scratch = AnalyticLightScratch::default();
+        let eye = [50.0_f32, 60.0, 10.0];
+        let make_mlo_spot = |pos_rel: [f32; 3]| RageLocalLight {
+            pos_raw: pos_rel,
+            dir: [0.0, 0.0, -1.0],
+            tangent_a: [1.0, 0.0, 0.0],
+            color_intensity: [400.0, 350.0, 300.0],
+            kind: 1,
+            flags_r18: 1 << 20, // INTERIOR_ONLY
+            radius: 0.05,
+            raw_radius: 0.05,
+            w58: 1.0,
+            r_max: 4.0,
+            outer_cos: 0.5,
+            inner_cos: 0.85,
+            fade_bias: 1.0,
+            owner_key52: 0xDEAD_BEEF,
+            owner_key53: 0x0000_0077,
+            ..Default::default()
+        };
+
+        // Frame 1: both sibling MLO lamps visible (`owner_counts == 2`).
+        let mut s0 = FrameSnapshot::default();
+        s0.local_lights.push(make_mlo_spot([1.0, 0.0, 0.5]));
+        s0.local_lights.push(make_mlo_spot([-2.5, 0.0, 0.5]));
+        build_analytic_lights_into(&mut scratch, &s0, eye, 0.03, 1.0);
+        let hash_lamp_a_both = scratch.hashes[0];
+
+        // Frame 2: turning 360 frustum-culls sibling lamp B from `snap.local_lights`!
+        let mut s1 = FrameSnapshot::default();
+        s1.local_lights.push(make_mlo_spot([1.0, 0.0, 0.5]));
+        build_analytic_lights_into(&mut scratch, &s1, eye, 0.03, 1.0);
+        assert_eq!(
+            scratch.hashes[0], hash_lamp_a_both,
+            "frustum-culling a sibling MLO lamp must NOT toggle owner_shared and wipe NEE-AT p2c history"
+        );
     }
 }

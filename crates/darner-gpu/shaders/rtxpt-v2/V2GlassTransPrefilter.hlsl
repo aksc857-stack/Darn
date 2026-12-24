@@ -87,7 +87,10 @@ void V2GlassTransPrefilterMipCS(
     uint mip1W = max(g_W >> 1u, 1u);
     uint mip1H = max(g_H >> 1u, 1u);
 
-    // 1. Verbatim 2x2 copy into Mip 0 so crystal-clear glass stays 100% razor-sharp!
+    // 1. Copy into Mip 0 so crystal-clear glass stays razor-sharp, while applying a lightweight
+    //    3x3 depth-matched outlier firefly clamp ONLY on behind-glass pixels (`od < gd`) so raw
+    //    1-spp Stage-3 cavity fireflies never strobe through smooth microwave/terrarium panes!
+    int2 maxP0 = int2(max((int)g_W - 1, 0), max((int)g_H - 1, 0));
     [unroll]
     for (uint dy0 = 0u; dy0 < 2u; ++dy0)
     {
@@ -98,6 +101,41 @@ void V2GlassTransPrefilterMipCS(
             if (p0.x < g_W && p0.y < g_H && ((g_Aux & 1u) != 0u))
             {
                 float3 rgb0 = SanitizeRgb(t_SrcColor.Load(int3(p0, 0)).rgb);
+                float od0 = abs(t_OpaqueDepth.Load(int3(p0, 0)));
+                float gd0 = abs(t_GlassDepth.Load(int3(p0, 0)));
+                if (isfinite(od0) && isfinite(gd0) && gd0 > 0.0f && od0 > 0.0f && od0 < gd0)
+                {
+                    float lum0 = dot(rgb0, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (lum0 > 0.5f)
+                    {
+                        float nbSum = 0.0f;
+                        float nbCnt = 0.0f;
+                        [unroll]
+                        for (int ny = -1; ny <= 1; ++ny)
+                        {
+                            [unroll]
+                            for (int nx = -1; nx <= 1; ++nx)
+                            {
+                                if (nx == 0 && ny == 0) continue;
+                                int2 nq = clamp(int2(p0) + int2(nx, ny), int2(0, 0), maxP0);
+                                float odq = abs(t_OpaqueDepth.Load(int3(nq, 0)));
+                                if (isfinite(odq) && abs(odq - od0) <= od0 * 0.05f)
+                                {
+                                    float3 nrgb = SanitizeRgb(t_SrcColor.Load(int3(nq, 0)).rgb);
+                                    nbSum += dot(nrgb, float3(0.2126f, 0.7152f, 0.0722f));
+                                    nbCnt += 1.0f;
+                                }
+                            }
+                        }
+                        if (nbCnt >= 3.0f)
+                        {
+                            float nbMean = nbSum / nbCnt;
+                            float capLum = max(nbMean * 5.0f + 0.25f, 1.5f);
+                            if (lum0 > capLum)
+                                rgb0 *= capLum / lum0;
+                        }
+                    }
+                }
                 u_Mip0[p0] = float4(rgb0, 1.0f);
             }
         }
@@ -109,7 +147,6 @@ void V2GlassTransPrefilterMipCS(
     //    of unbiased warm radiance!
     float3 sum1 = float3(0.0f, 0.0f, 0.0f);
     float cnt1 = 0.0f;
-    int2 maxP0 = int2(max((int)g_W - 1, 0), max((int)g_H - 1, 0));
     [unroll]
     for (int dy = -1; dy <= 2; ++dy)
     {

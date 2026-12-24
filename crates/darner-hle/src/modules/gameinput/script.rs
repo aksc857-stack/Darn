@@ -253,12 +253,16 @@ impl Scripted {
         }
     }
 
-    /// The host pad with the script's state (and any closed-loop RTXPT v2 camera spin stick) on top.
+    /// The host pad with the script's state (and any closed-loop RTXPT v2 virtual sticks) on top.
     fn over(&self, pad: PadState) -> PadState {
-        let [(left_x, left_y), (mut right_x, mut right_y)] = [
+        let [(mut left_x, mut left_y), (mut right_x, mut right_y)] = [
             self.sticks[0].unwrap_or((pad.left_x, pad.left_y)),
             self.sticks[1].unwrap_or((pad.right_x, pad.right_y)),
         ];
+        if let Some((lx, ly)) = darner_gpu::rtxpt_v2::live_suite::virtual_left_stick() {
+            left_x = lx;
+            left_y = ly;
+        }
         if let Some((vx, vy)) = darner_gpu::rtxpt_v2::live_suite::virtual_right_stick() {
             right_x = vx;
             right_y = vy;
@@ -345,10 +349,18 @@ impl Source for VirtualStickOnly {
         if slot != 0 {
             return host;
         }
-        if let Some((vx, vy)) = darner_gpu::rtxpt_v2::live_suite::virtual_right_stick() {
+        let left = darner_gpu::rtxpt_v2::live_suite::virtual_left_stick();
+        let right = darner_gpu::rtxpt_v2::live_suite::virtual_right_stick();
+        if left.is_some() || right.is_some() {
             let mut pad = host.unwrap_or_default();
-            pad.right_x = vx;
-            pad.right_y = vy;
+            if let Some((lx, ly)) = left {
+                pad.left_x = lx;
+                pad.left_y = ly;
+            }
+            if let Some((vx, vy)) = right {
+                pad.right_x = vx;
+                pad.right_y = vy;
+            }
             return Some(pad);
         }
         host

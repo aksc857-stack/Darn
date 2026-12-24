@@ -61,10 +61,10 @@ struct DarnerLightsBakerPolymorphicLight
         else if ((lt == PolymorphicLightType::kSphere || lt == PolymorphicLightType::kTriangle)
                  && p > 0.0f && d2 < 400.0f)
         {
-            // Exposure-invariant inverse-square camera-proximity importance weight (`1 + 6/(d^2+1)`):
-            // ensures close-range dim indoor bulbs receive proportional global proxies without
-            // crushing exterior Sun `selectionPdf` (`100% unbiased`).
-            p *= 1.0f + 6.0f / (d2 + 1.0f);
+            // Gentle room-scale proximity weight (`1 + 2/(0.04*d^2+1)`): boosts nearby dim indoor
+            // bulbs without starving lamps 5 m away (e.g. kitchen lamps when standing at the bed:
+            // 1.5x shift instead of 5.2x starvation!).
+            p *= 1.0f + 2.0f / (d2 * 0.04f + 1.0f);
         }
         return p;
     }

@@ -98,7 +98,10 @@ inline float WaterEnvBRDFApprox2(float f0, float alpha, float nDotV)
 }
 
 // Fast short-range local sky-visibility occlusion ray for reflected porch/dock/interior hits.
-inline float WaterTraceSkyOcclusion(float3 origin, float3 dir)
+// When `requirePortal` is true (indoor MLO reflection hits), mirrors `Bridge::traceVisibilityRay`
+// by requiring a `0x1000` MLO interior portal quad before accepting open outdoor sky — preventing
+// behind-camera culled room walls from strobing +15,000 cd/m^2 blue daylight into indoor glass!
+inline float WaterTraceSkyOcclusion(float3 origin, float3 dir, bool requirePortal = false)
 {
     RayDesc oray;
     oray.Origin = origin;
@@ -106,15 +109,22 @@ inline float WaterTraceSkyOcclusion(float3 origin, float3 dir)
     oray.TMin = 0.04f;
     oray.TMax = 18.0f;
 #if DARNER_DXR12_OMM
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> oq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> oq;
 #else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> oq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> oq;
 #endif
-    oq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, oray);
+    bool crossedPortal = false;
+    oq.TraceRayInline(SceneBVH, requirePortal ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xDFu, oray);
     while (oq.Proceed())
     {
         if (oq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
+            if (requirePortal)
+            {
+                uint candRoute = RageRouteIndex(oq.CandidateInstanceContributionToHitGroupIndex(), oq.CandidateGeometryIndex());
+                if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
+                    crossedPortal = true;
+            }
             [branch] if (RageAlphaTest(
                 oq.CandidateInstanceID(),
                 oq.CandidateInstanceContributionToHitGroupIndex(),
@@ -128,7 +138,11 @@ inline float WaterTraceSkyOcclusion(float3 origin, float3 dir)
             }
         }
     }
-    return (oq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.24f : 1.0f;
+    if (oq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return 0.24f;
+    if (requirePortal && !crossedPortal)
+        return 0.0f;
+    return 1.0f;
 }
 
 // Fast local-light shadow ray (`0xDF` on glass incl. `0x08|0x02` GI-only MLO interior shells,
@@ -512,12 +526,15 @@ inline void TraceWaterRadianceSample(
             rejectMask);
         float3 albedo = secMat.diffuse;
         float3 shadeN = secMat.normalW;
-        // For Arch 2A forward ROUGH/FROSTED glass reflections (`!clampHorizon && rough > 0.20f`),
-        // query the live world-anchored Stage-3 SHaRC radiance cache (`bridge_flags` bit 19 = `524288u`).
-        // Never project raw 10-15 cm SHaRC hash voxels onto mirror-smooth glass (`rough <= 0.20f`,
-        // e.g. microwave doors & storefront panes) where un-denoised voxel squares become visible!
-        bool usedSharc = false;
-        if (!clampHorizon && rough > 0.20f && ((g_MiniConst.params2.z & 524288u) != 0u) && g_Const.ptConsts.sharc.EntriesNum > 0)
+        // Smooth SHaRC blend (`smoothstep(0.12, 0.28, rough)`) instead of a hard binary cliff at
+        // `rough > 0.20f`: mirror-smooth glass (`<= 0.12`) evaluates crisp direct lighting without
+        // 10-15 cm SHaRC hash voxels, rough/frosted glass (`>= 0.28`) uses full SHaRC multi-bounce GI,
+        // and intermediate smudges blend smoothly with zero sub-pixel strobe!
+        float sharcBlend = (!clampHorizon && ((g_MiniConst.params2.z & 524288u) != 0u) && g_Const.ptConsts.sharc.EntriesNum > 0)
+            ? smoothstep(0.12f, 0.28f, rough) : 0.0f;
+        float3 sharcCacheRad = float3(0.0f, 0.0f, 0.0f);
+        bool hasSharc = false;
+        if (sharcBlend > 1e-3f)
         {
             SharcParameters sp = GetSharcParameters(g_Const.ptConsts.sharc);
             float toCache = (isfinite(g_Const.ptConsts.sharc.CameraPosition.w) && g_Const.ptConsts.sharc.CameraPosition.w > 1e-4f)
@@ -532,30 +549,31 @@ inline void TraceWaterRadianceSample(
             shd.materialDemodulation = max(albedo, 0.05f.xxx) + max(secMat.specularF0, 0.02f.xxx) * specFAvgLum;
             shd.emissive = secMat.emissive * toCache;
             float3 sharcRad = float3(0.0f, 0.0f, 0.0f);
-            if (SharcGetCachedRadiance(sp, shd, sharcRad, false) && all(isfinite(sharcRad)))
+            if (SharcGetCachedRadiance(sp, shd, sharcRad, false) && all(isfinite(sharcRad)) && any(sharcRad > 1e-5f))
             {
-                reflRad = max(sharcRad * fromCache, 0.0f.xxx);
-                usedSharc = true;
+                sharcCacheRad = max(sharcRad * fromCache, 0.0f.xxx);
+                hasSharc = true;
             }
         }
+        bool usedSharc = hasSharc && (sharcBlend >= 0.999f);
+        if (usedSharc)
+            reflRad = sharcCacheRad;
 
         if (!usedSharc)
         {
         reflRad += secMat.emissive;
 
-        // Shade reflected geometry with sky-visibility-occluded hemisphere ambient (prevents covered
-        // porches, boat docks, and room interiors from glowing with unoccluded open-sky ambient!),
-        // shadowed direct sun, and active local + distant LOD lights.
+        // Shade reflected geometry with portal-aware sky-visibility-occluded hemisphere ambient,
+        // shadowed direct sun, and active persisted local + distant LOD lights.
         float hitIntW = !clampHorizon ? max(RageReadSecondaryInteriorWeight(instIdx), glassIntW) : 0.0f;
+        bool isIndoorHit = (!clampHorizon && hitIntW > 0.5f);
         if (Bridge::HasEnvMap())
         {
             float3 hemiDir = normalize(shadeN + float3(0.0f, 0.0f, 0.75f));
-            float skyVis = WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, hemiDir);
-            if (!clampHorizon && hitIntW > 0.5f && skyVis > 0.5f)
-                skyVis = min(skyVis, WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, float3(0.0f, 0.0f, 1.0f)));
-            // Roofed interior hit on SHaRC miss: NEVER flood dark room walls with 15,000 cd/m^2
-            // outdoor daylight sky ambient (`zenSky * 0.02` still turns microwave reflections bright blue!).
-            bool indoorOccluded = (!clampHorizon && hitIntW > 0.5f && skyVis < 0.5f);
+            float skyVis = WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, hemiDir, isIndoorHit);
+            if (isIndoorHit && skyVis > 0.5f)
+                skyVis = min(skyVis, WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, float3(0.0f, 0.0f, 1.0f), true));
+            bool indoorOccluded = (isIndoorHit && skyVis < 0.5f);
             if (!indoorOccluded)
             {
                 float3 zenSky = env.Eval(float3(0.0f, 0.0f, 1.0f), 0.0f);
@@ -588,7 +606,7 @@ inline void TraceWaterRadianceSample(
                 }
             }
         }
-        // Active local (512B) + distant LOD (92B) lights packed in `t_CloudShadowParams[7..]` (3 float4/light).
+        // Active local (512B, including persisted nearby lamps) + distant LOD (92B) lights packed in `t_CloudShadowParams[7..]`.
         uint waterLightCount = min(asuint(t_CloudShadowParams[6].x), 128u);
         [loop]
         for (uint li = 0u; li < waterLightCount; ++li)
@@ -605,11 +623,13 @@ inline void TraceWaterRadianceSample(
             float NoL = saturate(dot(shadeN, L));
             if (NoL <= 0.0f)
                 continue;
-            float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*r18Gate
+            float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*(r18Gate | noShadow<<2)
             float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (0 = point), w = invConeDelta
             float gateF = floor((lw1.w + 2.0f) * 0.1f);
-            uint r18Gate = (gateF > 0.5f) ? (uint)gateF : 0u;
-            float cosOuter = lw1.w - float(r18Gate) * 10.0f;
+            uint packedGate = (gateF > 0.5f) ? (uint)gateF : 0u;
+            uint r18Gate = packedGate & 3u;
+            bool skipShadow = (packedGate & 4u) != 0u;
+            float cosOuter = lw1.w - float(packedGate) * 10.0f;
             float intGate = 1.0f;
             if (!clampHorizon && r18Gate != 0u)
             {
@@ -627,12 +647,14 @@ inline void TraceWaterRadianceSample(
                 if (coneAtten <= 0.0f)
                     continue;
             }
-            if (!clampHorizon && !WaterTraceLocalLightVisibility(hitPos + faceN * 0.02f, L, dist2 * invDist, clampHorizon))
+            if (!clampHorizon && !skipShadow && !WaterTraceLocalLightVisibility(hitPos + faceN * 0.02f, L, dist2 * invDist, clampHorizon))
                 continue;
             float w = 1.0f - x * x;
             float atten = (w * w * coneAtten * intGate) / max(dist2, 0.04f);
             reflRad += (albedo * 0.318309886f) * (NoL * atten) * lw1.rgb;
         }
+        if (hasSharc)
+            reflRad = lerp(reflRad, sharcCacheRad, sharcBlend);
         }
     }
     else
@@ -698,11 +720,27 @@ inline void TraceWaterRadianceSample(
             skyRad = env.Eval(R, envMip);
             if (!clampHorizon)
             {
-                // Retail `06bb6e72:0x3b0c` (`sr_tracing:CS_RayMiss`): tint sky misses seen from
-                // indoor glass (under a roof) by live `s0[+0x148]` `interiorSkyTint`!
-                float3 gt = t_CloudShadowParams[6].yzw;
-                if (any(gt > 1e-4f) && WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), float3(0.0f, 0.0f, 1.0f)) < 0.5f)
-                    skyRad *= gt;
+                // Retail `06bb6e72:0x3b0c` + `f22a76fc`: on indoor glass (`glassIntW > 0.5`), if the
+                // reflection ray misses a behind-camera culled room wall without crossing a `0x1000`
+                // MLO portal, suppress bright blue outdoor sky completely instead of strobing daylight!
+                if (glassIntW > 0.5f)
+                {
+                    float skyVisUp = WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), R, true);
+                    if (skyVisUp < 0.5f)
+                        skyRad = float3(0.0f, 0.0f, 0.0f);
+                    else
+                    {
+                        float3 gt = t_CloudShadowParams[6].yzw;
+                        if (any(gt > 1e-4f))
+                            skyRad *= gt;
+                    }
+                }
+                else
+                {
+                    float3 gt = t_CloudShadowParams[6].yzw;
+                    if (any(gt > 1e-4f) && WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), float3(0.0f, 0.0f, 1.0f), false) < 0.5f)
+                        skyRad *= gt;
+                }
             }
         }
         reflRad = skyRad;
@@ -1103,6 +1141,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (gp == 0u || !(glassDepth > 0.0f) || !isfinite(glassDepth))
     {
         u_WaterReflRgb9e5[px] = 0u;
+        u_WaterHitTOut[px] = 0.0f;
         return;
     }
 
@@ -1111,6 +1150,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (!ReconstructWaterPosW(px, glassDepth, glassPosW, glassDist))
     {
         u_WaterReflRgb9e5[px] = 0u;
+        u_WaterHitTOut[px] = 0.0f;
         return;
     }
 
@@ -1145,13 +1185,13 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         glassIntW = saturate(t_RageInteriorMask[px]);
     if (glassIntW <= 0.01f && (flags & 262144u) != 0u)
         glassIntW = ((t_RageStencil[px].g & 8u) != 0u) ? 1.0f : 0.0f;
-    // Stabilize rough/frosted glass (kitchen window, terrarium, headlights) with 4 stratified R2
-    // samples using a spatial-only seed (zero per-frame random hash flicker!) while smooth mirror
-    // glass (`<= 0.06`) stays 1 spp.
+    // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
+    // Golden-Ratio sequence so DLSS-RR converges smoothly over frames instead of boiling a fixed
+    // screen-locked spatial hash, while smooth mirror glass (`<= 0.06`) stays 1 spp.
     uint spp = isRefMode ? 8u : ((glassRough > 0.06f) ? 4u : 1u);
-    uint frameSeed = isRefMode ? (g_Const.ptConsts.frameIndex * 1664525u + 97531u) : 97531u;
-    float baseU1 = WaterHash01(px, frameSeed + 1u);
-    float baseU2 = WaterHash01(px, frameSeed + 2u);
+    uint frameIdx = g_Const.ptConsts.frameIndex;
+    float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
+    float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);
 
     float3 reflSum = float3(0.0f, 0.0f, 0.0f);
     float hitTSum = 0.0f;

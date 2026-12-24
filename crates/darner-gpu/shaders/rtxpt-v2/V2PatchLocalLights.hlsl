@@ -189,15 +189,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 oldDir = hasClip ? u_LightClipsBuf[m.clipIdx].dirFade.xyz : float3(0.0f, 0.0f, -1.0f);
 
     // Match Frame-N GPU light record:
-    // CRITICAL: Multiple static indoor MLO lamps (e.g. warm ceiling lamp `li=0` + cool under-cabinet
-    // lamp `li=5`) share the exact same `(ownerKey52, ownerKey53)` 2-4 m apart! Using `36.0` (6 m)
-    // on static `hasStableOwner` lights cross-patched the warm ceiling lamp's color/pos onto the
-    // cyan under-cabinet lamp during camera pan & wall pitch! Restrict static lights (`!isMoving`)
-    // to a tight 20 cm (`0.04 m^2`) match radius and allow 3 m (`9.0 m^2`) ONLY for actively moving
-    // vehicle/dynamic lights (`isMoving`).
+    // Multiple static indoor MLO lamps share `(ownerKey52, ownerKey53)` 2-4 m apart, so static
+    // lights (`!isMoving`) use an 80 cm (`0.64 m^2`) radius WITH directional alignment (`dot >= 0.88`
+    // for oriented spots/capsules/rects) so walking/orbiting 20-60 cm over the 2-frame async readback
+    // latency still patches cleanly while never cross-patching opposite/distant MLO fixtures.
     uint matchedSlot = 0xFFFFFFFFu;
     float3 matchedPosRel = oldRefPos;
-    float maxMatchDist2 = isMoving ? 9.0f : 0.04f;
+    float maxMatchDist2 = isMoving ? 9.0f : 0.64f;
+    bool checkDir = (mKind != 0u) && hasClip && (dot(oldDir, oldDir) > 0.25f);
 
     if (srcSlot < liveRecs)
     {
@@ -210,7 +209,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 float3 pRel = ToCamRelative(pr, eyeWorld, eyeLen2);
                 float3 dp = pRel - oldRefPos;
-                if (dot(dp, dp) < maxMatchDist2)
+                bool dirOk = true;
+                if (checkDir)
+                {
+                    float3 liveDir = asfloat(t_LiveLightRecs.Load3(srcSlot * 512u + 16u));
+                    float dl2 = dot(liveDir, liveDir);
+                    if (all(isfinite(liveDir)) && dl2 > 1e-4f)
+                        dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
+                }
+                if (dirOk && dot(dp, dp) < maxMatchDist2)
                 {
                     matchedSlot = srcSlot;
                     matchedPosRel = pRel;
@@ -239,9 +246,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float d2 = dot(dp, dp);
                 if (d2 < bestD2)
                 {
-                    bestD2 = d2;
-                    matchedSlot = s;
-                    matchedPosRel = pRel;
+                    bool dirOk = true;
+                    if (checkDir)
+                    {
+                        float3 liveDir = asfloat(t_LiveLightRecs.Load3(s * 512u + 16u));
+                        float dl2 = dot(liveDir, liveDir);
+                        if (all(isfinite(liveDir)) && dl2 > 1e-4f)
+                            dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
+                    }
+                    if (dirOk)
+                    {
+                        bestD2 = d2;
+                        matchedSlot = s;
+                        matchedPosRel = pRel;
+                    }
                 }
             }
         }

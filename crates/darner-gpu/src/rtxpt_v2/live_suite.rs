@@ -18,9 +18,32 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static CONTROL_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Closed-loop virtual right-stick override for exact camera-yaw rotation (`spin` IPC command).
+/// Closed-loop virtual right-stick override for exact camera-yaw/pitch rotation (`spin`/`pitch`).
 /// `u64::MAX` = inactive; otherwise `(x.to_bits() as u64) | ((y.to_bits() as u64) << 32)`.
 static VIRTUAL_RIGHT_STICK: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Deterministic virtual left-stick override for movement repros (`walk` IPC command).
+static VIRTUAL_LEFT_STICK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Returns the active deterministic virtual left-stick `(x, y)` override, if any.
+pub fn virtual_left_stick() -> Option<(f32, f32)> {
+    let raw = VIRTUAL_LEFT_STICK.load(Ordering::Relaxed);
+    if raw == u64::MAX {
+        return None;
+    }
+    let x = f32::from_bits(raw as u32);
+    let y = f32::from_bits((raw >> 32) as u32);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn set_virtual_left_stick(stick: Option<(f32, f32)>) {
+    let raw = match stick {
+        Some((x, y)) if x.is_finite() && y.is_finite() => {
+            u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32)
+        }
+        _ => u64::MAX,
+    };
+    VIRTUAL_LEFT_STICK.store(raw, Ordering::Relaxed);
+}
 
 /// Returns the active closed-loop virtual right-stick `(x, y)` override, if any.
 /// Consumed by `darner-hle::modules::gameinput::script` on pad slot 0.
@@ -117,6 +140,15 @@ pub enum ControlCmd {
     Flicker {
         frames: u32,
         prefix: PathBuf,
+    },
+    /// Holds virtual left stick `(x, y)` for `frames` frames (walking/strafing repros, e.g.
+    /// walking from kitchen to bed or walking outdoors), optionally capturing `shots` screenshots.
+    Walk {
+        x: f32,
+        y: f32,
+        frames: u32,
+        shots: u32,
+        prefix: Option<PathBuf>,
     },
 }
 
@@ -232,6 +264,29 @@ pub fn parse_control_batch(text: &str) -> ControlBatch {
                     prefix: PathBuf::from(p.trim()),
                 });
             }
+        } else if let Some(rest) = l.strip_prefix("walk ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let (Some(Ok(x)), Some(Ok(y)), Some(Ok(frames))) = (
+                parts.first().map(|s| s.parse::<f32>()),
+                parts.get(1).map(|s| s.parse::<f32>()),
+                parts.get(2).map(|s| s.parse::<u32>()),
+            ) && x.is_finite()
+                && y.is_finite()
+                && frames > 0
+            {
+                let shots = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let prefix = parts
+                    .get(4)
+                    .filter(|s| **s != "-" && !s.is_empty())
+                    .map(PathBuf::from);
+                cmds.push(ControlCmd::Walk {
+                    x: x.clamp(-1.0, 1.0),
+                    y: y.clamp(-1.0, 1.0),
+                    frames,
+                    shots,
+                    prefix,
+                });
+            }
         } else if let Some(rest) = l.strip_prefix("freeze ") {
             let r = rest.trim();
             if !r.is_empty() {
@@ -333,6 +388,16 @@ struct ActiveFlicker {
     prefix: PathBuf,
 }
 
+struct ActiveWalk {
+    x: f32,
+    y: f32,
+    total_frames: u32,
+    elapsed_frames: u32,
+    shots: u32,
+    prefix: Option<PathBuf>,
+    next_shot_idx: u32,
+}
+
 struct ControlWatcher {
     path: PathBuf,
     last_content: String,
@@ -346,6 +411,7 @@ struct ControlWatcher {
     active_spin: Option<ActiveSpin>,
     active_pitch: Option<ActivePitch>,
     active_flicker: Option<ActiveFlicker>,
+    active_walk: Option<ActiveWalk>,
     last_spin_err_deg: f32,
     last_pitch_deg: f32,
     anchor_yaw_deg: Option<f32>,
@@ -451,6 +517,7 @@ fn init_state() -> LiveState {
                 active_spin: None,
                 active_pitch: None,
                 active_flicker: None,
+                active_walk: None,
                 last_spin_err_deg: 0.0,
                 last_pitch_deg: 0.0,
                 anchor_yaw_deg: None,
@@ -733,6 +800,35 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
         return;
     }
 
+    // 0c. Advance active virtual left-stick walk sequence.
+    if let Some(w) = ctrl.active_walk.as_mut() {
+        w.elapsed_frames += 1;
+        set_virtual_left_stick(Some((w.x, w.y)));
+        if w.shots > 0
+            && let Some(ref pfx) = w.prefix
+        {
+            while w.next_shot_idx < w.shots {
+                let target_f = ((w.next_shot_idx + 1) * w.total_frames) / w.shots.max(1);
+                if w.elapsed_frames >= target_f && !crate::screenshot::any_pending() {
+                    let shot = PathBuf::from(format!("{}_w{:02}.png", pfx.display(), w.next_shot_idx + 1));
+                    if let Some(parent) = shot.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    crate::screenshot::request(shot);
+                    w.next_shot_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if w.elapsed_frames >= w.total_frames {
+            set_virtual_left_stick(None);
+            ctrl.active_walk = None;
+            ctrl.wait_remaining = 4;
+        }
+        return;
+    }
+
     // 1. Poll for new batch content every 2 frames when idle.
     if ctrl.queue.is_empty()
         && ctrl.wait_remaining == 0
@@ -895,6 +991,26 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
                     total_frames: frames,
                     captured: 0,
                     prefix,
+                });
+                return;
+            }
+            ControlCmd::Walk {
+                x,
+                y,
+                frames,
+                shots,
+                prefix,
+            } => {
+                tracing::info!(x, y, frames, shots, "RTXPT v2 control IPC starting virtual left-stick walk");
+                set_virtual_left_stick(Some((x, y)));
+                ctrl.active_walk = Some(ActiveWalk {
+                    x,
+                    y,
+                    total_frames: frames,
+                    elapsed_frames: 0,
+                    shots,
+                    prefix,
+                    next_shot_idx: 0,
                 });
                 return;
             }
@@ -1208,5 +1324,35 @@ flicker 8 C:/tmp/fl
         );
         assert!((wrap_deg_180(350.0) - (-10.0)).abs() < 1e-4);
         assert!((wrap_deg_180(-190.0) - 170.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_walk_command_and_sets_virtual_left_stick() {
+        let raw = "seq 9\nwalk -0.35 0.90 75 5 C:/tmp/bedwalk\nwalk 0.0 -1.0 30\n";
+        let batch = parse_control_batch(raw);
+        assert_eq!(batch.seq, Some(9));
+        assert_eq!(
+            batch.cmds,
+            vec![
+                ControlCmd::Walk {
+                    x: -0.35,
+                    y: 0.90,
+                    frames: 75,
+                    shots: 5,
+                    prefix: Some(PathBuf::from("C:/tmp/bedwalk")),
+                },
+                ControlCmd::Walk {
+                    x: 0.0,
+                    y: -1.0,
+                    frames: 30,
+                    shots: 0,
+                    prefix: None,
+                },
+            ]
+        );
+        set_virtual_left_stick(Some((-0.35, 0.90)));
+        assert_eq!(virtual_left_stick(), Some((-0.35, 0.90)));
+        set_virtual_left_stick(None);
+        assert_eq!(virtual_left_stick(), None);
     }
 }

@@ -155,11 +155,14 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         // Normal-aware 3x3 filter of `u_SpecularHitT` (`dot(N, Nq) >= 0.90` + 3% depth check)
-        // AND 4-neighbor surface curvature `kappa = max(|dN/dP|_x, |dN/dP|_y)`!
+        // AND smooth macro curvature `kappa` (rejecting normal-map micro-bumps / 90-deg bevel edges
+        // via `dot(N, Nq) >= 0.88`, averaging valid cardinal neighbors instead of raw 1-px `max`,
+        // and fading `dp` smoothly via `smoothstep(0.40, 0.15, dp)` with zero distance cliff!).
         int2 maxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
         float hitTSum = 0.0f;
         float hitTW = 0.0f;
-        float maxKappa = 0.0f;
+        float kappaSum = 0.0f;
+        float kappaW = 0.0f;
         [unroll]
         for (int dy = -1; dy <= 1; ++dy)
         {
@@ -176,7 +179,8 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 if (nqLen2 <= 1e-6f)
                     continue;
                 Nq *= rsqrt(nqLen2);
-                if (dot(N, Nq) >= 0.90f)
+                float nDotNq = dot(N, Nq);
+                if (nDotNq >= 0.90f)
                 {
                     float hq = u_SpecularHitT[q];
                     if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
@@ -186,17 +190,19 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                         hitTW += w;
                     }
                 }
-                if ((abs(dx) + abs(dy)) == 1)
+                if ((abs(dx) + abs(dy)) == 1 && nDotNq >= 0.88f)
                 {
                     float3 posQ;
                     float distQ;
                     if (FinalizeReconstructPosAndDist(uint2(q), dq, posQ, distQ))
                     {
                         float dp = length(posQ - posW);
-                        if (dp > 1e-4f && dp < 0.25f)
+                        float dpFade = smoothstep(0.40f, 0.15f, dp);
+                        if (dp > 1e-4f && dpFade > 1e-3f)
                         {
                             float dn = length(Nq - N);
-                            maxKappa = max(maxKappa, dn / dp);
+                            kappaSum += min(dn / dp, 6.0f) * dpFade;
+                            kappaW += 1.0f;
                         }
                     }
                 }
@@ -210,8 +216,9 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         float hitT = hitTSum / hitTW;
+        float smoothKappa = (kappaW > 0.0f) ? (kappaSum / kappaW) : 0.0f;
         // Exact optical mirror equation: `1 / d_eff = 2 * kappa + 1 / d_o`.
-        float dEff = rcp(2.0f * maxKappa + rcp(max(hitT, 1e-3f)));
+        float dEff = rcp(2.0f * smoothKappa + rcp(max(hitT, 1e-3f)));
         Ray opaqueRay = Bridge::computeCameraRay(px);
         float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + dEff);
         float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
@@ -248,6 +255,10 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         float nDotV = saturate(dot(glassNorm, -camRay.dir));
         float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, glassRough * glassRough, nDotV);
+        // Match Stock `dlss/rr/glass.rs:216-220`: keep `specGuide >= 0.25 * (1 - frosted)` on smooth
+        // smoked glass (e.g. microwave door, F0 = 0.04) so DLSS-RR reliably tracks `SpecularMvec`.
+        float glassSpecFloor = 0.25f * (1.0f - smoothstep(0.45f, 0.75f, glassRough));
+        specGuide = max(specGuide, glassSpecFloor.xxx);
 
         float2 glassSpecMv = rawTitleMv;
         float glassSpecHitT = 0.0f;
@@ -257,7 +268,36 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
             float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
             glassSpecMv = glassPaneMv;
-            float gh = t_RageGlassTrans[px].r;
+            // Depth-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`) to stabilize glass SpecularMvec.
+            int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
+            float ghSum = 0.0f;
+            float ghW = 0.0f;
+            bool anySkyHit = false;
+            [unroll]
+            for (int gdy = -1; gdy <= 1; ++gdy)
+            {
+                [unroll]
+                for (int gdx = -1; gdx <= 1; ++gdx)
+                {
+                    int2 gq = clamp(int2(px) + int2(gdx, gdy), int2(0, 0), gMaxPx);
+                    uint2 gwq = t_RageGlassLayer[gq];
+                    float gdq = asfloat(gwq.y);
+                    if ((gwq.x & 0xFFFFFFu) == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > glassDepth * 0.03f)
+                        continue;
+                    float hq = t_RageGlassTrans[gq].r;
+                    if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
+                    {
+                        float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
+                        ghSum += hq * w;
+                        ghW += w;
+                    }
+                    else if (isfinite(hq) && hq >= 65000.0f && gdx == 0 && gdy == 0)
+                    {
+                        anySkyHit = true;
+                    }
+                }
+            }
+            float gh = (ghW > 0.0f) ? (ghSum / ghW) : (anySkyHit ? 65504.0f : 0.0f);
             float reflWeight = smoothstep(0.35f, 0.08f, glassRough);
             if (reflWeight > 1e-3f && isfinite(gh) && gh > 1e-3f && gh < 65000.0f)
             {
@@ -273,7 +313,11 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
         }
 
-        u_Depth[px] = glassDepth;
+        // Match Stock `dlss/rr/glass.rs`: NEVER overwrite `DLSS.Input.Depth` (`u_Depth`) with
+        // `glassDepth` when opaque geometry sits behind the glass (`hwDepth > 0`), because
+        // `primary_motion` carries the behind-glass motion at `hwDepth`! Overwriting `u_Depth` with
+        // `glassDepth` (35 cm closer on the microwave door) causes continuous DLSS-RR disocclusion flicker!
+        u_Depth[px] = (hwDepth > 0.0f) ? hwDepth : glassDepth;
         // NEVER derive `u_RRDiffuseAlbedo` from noisy post-glass `stockCol` when opaque geometry
         // sits behind the glass; include attenuated behind-glass specular albedo (`* 0.35`) so bare
         // metallic interiors behind glass (microwave cavity `F0 = 0.506`) do not demodulate by `0.04`!

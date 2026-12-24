@@ -92,6 +92,56 @@ void V2Stage3OpaqueOutCS(
             u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
             u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
         }
+        else
+        {
+            // Preserve glossy coat roughness & specular albedo for DLSS-RR on outdoor standing
+            // rainwater puddles (`WETCOAT`, `GBuffer5.a < 1`) and car paint (`CLEARCOAT`, `matId 1/13..17`)
+            // so DLSS-RR computes real virtual Specular Motion Vectors instead of smearing wet streets/cars!
+            float4 curNR = u_RRNormalsAndRoughness[px];
+            float coatRoughOut = curNR.w;
+            float coatF0Add = 0.0f;
+            float coatWOut = 0.0f;
+            bool isClearcoatMat = (opMatId == 1u || (opMatId >= 13u && opMatId <= 17u));
+            if (isClearcoatMat)
+            {
+                uint g2a = (uint)round(saturate(t_RageSpecular[px].a) * 255.0f);
+                bool packed44 = (opMatId == 15u || opMatId == 16u);
+                float4 e3 = t_RageExtra3[px];
+                float4 e4 = t_RageExtra4[px];
+                float rawCoat = packed44 ? ((float)(g2a & 0x0Fu) * (1.0f / 15.0f)) : ((float)(g2a & 0x7Fu) * (1.0f / 127.0f));
+                float cw = saturate(rawCoat * (1.0f - saturate(e3.y)));
+                if (cw > 0.02f)
+                {
+                    float cr = packed44
+                        ? ((float)((g2a >> 4u) & 0x0Fu) * (1.0f / 15.0f))
+                        : ((opMatId == 1u) ? saturate(e4.r) : ((opMatId == 14u) ? saturate(e4.a) : saturate(e4.g)));
+                    bool highIor = (opMatId == 15u || opMatId == 16u) && (((uint)round(saturate(e4.g) * 255.0f) & 128u) != 0u);
+                    coatWOut = cw;
+                    coatRoughOut = lerp(curNR.w, min(curNR.w, max(cr, 0.04f)), cw);
+                    coatF0Add = (highIor ? 0.08f : 0.04f) * cw;
+                }
+            }
+            else
+            {
+                float4 g5 = t_RageWetness[px];
+                float wetCoat = saturate((1.0f - g5.a) * (255.0f / 128.5f));
+                if (wetCoat > 0.02f)
+                {
+                    float3 nWet = any(g5.rgb > 1e-4f) ? RageDecodeOct24(g5.rgb) : curNR.xyz;
+                    float puddle = smoothstep(0.99f, 1.0f, pow(saturate(nWet.z), 10.0f) * wetCoat);
+                    float rWet = clamp(lerp(curNR.w, 0.14f * (1.0f - puddle), wetCoat * wetCoat), 0.045f, 1.0f);
+                    coatWOut = wetCoat;
+                    coatRoughOut = lerp(curNR.w, min(curNR.w, rWet), wetCoat);
+                    coatF0Add = 0.025f * wetCoat;
+                }
+            }
+            if (coatWOut > 0.02f)
+            {
+                u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
+                sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
+                u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+            }
+        }
         if (matAuditHeatmap)
         {
             uint matFlags = RageDecodeMatFlags(opMatId);
@@ -194,11 +244,12 @@ void V2Stage3OpaqueOutCS(
     if (validOpaque)
     {
         float rgbLum = dot(outCol, float3(0.2125f, 0.7154f, 0.0721f));
-        // Match Stock's motel auto-exposure balance (`title_exp ~ 0.070`) while preventing a 5x
-        // inversion when pitching from dark walls (`effAlb ~ 0.14`) down onto beige tile floors!
-        float effAlb = clamp(dot(dAlb + sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.20f, 1.0f);
+        // Match retail `TL_PS_PBR_MATERIAL_*` irradiance metering across BOTH dark outdoor asphalt /
+        // foliage (`effAlb ~ 0.06..0.12`, needing 6-8x demodulation to avoid daylight overexposure)
+        // and indoor motel walls/floors (`effAlb ~ 0.14..0.50`, avoiding >8x pitch-wall spikes).
+        float effAlb = clamp(dot(dAlb + sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.09f, 1.0f);
         albedoFreeLum = (rgbLum > 1e-5f)
-            ? lerp(rgbLum, clamp(rgbLum * (0.78f / effAlb), rgbLum, min(rgbLum * 3.5f, 65000.0f)), 0.75f)
+            ? lerp(rgbLum, clamp(rgbLum * (0.78f / effAlb), rgbLum, min(rgbLum * 8.0f, 65000.0f)), 0.80f)
             : 0.0f;
     }
     gs_Stage3LumSum[groupIndex] = validOpaque ? clamp(albedoFreeLum, 0.0f, 65000.0f) : 0.0f;
