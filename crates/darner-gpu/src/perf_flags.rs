@@ -29,6 +29,13 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool(&ON, "DARNER_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
+/// `DARNER_TWIN_SAME` (`crate::twins`). Goes once measured.
+#[inline]
+pub(crate) fn twin_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "DARNER_TWIN_SAME", "no copies between stencil planes and twins that hold the same")
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -93,6 +100,21 @@ pub(crate) fn heap_direct() -> bool {
     env_bool(&ON, "DARNER_HEAP_DIRECT", "the fed graphics heap written in place in card memory the CPU maps")
 }
 
+/// `DARNER_COPIES_AHEAD`: how many copies into the fed graphics heap wait
+/// before the announcing thread records them ahead of the submission
+/// (`crate::heapfeed`'s `ahead`); 0, the default, leaves them all to it. Only
+/// with [`opt_copy_batch`], whose send takes them. Goes once measured.
+#[inline]
+pub(crate) fn copies_ahead() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = darner_core::switch::word("DARNER_COPIES_AHEAD", &["0", "64", "128", "256"]);
+        let most = asked.and_then(|n| n.parse().ok()).filter(|_| opt_copy_batch()).unwrap_or(0);
+        tracing::info!(most, "perf: heap copies recorded ahead of the submission (DARNER_COPIES_AHEAD)");
+        most
+    })
+}
+
 /// Buffer objects' copies in card memory the CPU maps, written there in
 /// place at a write lock's close where no queued upload or submission in
 /// flight is in the way (`crate::shadow`'s `objdirect`). Only where the host
@@ -142,8 +164,19 @@ pub(crate) fn heaps_give_back() -> bool {
     env_bool(&ON, "DARNER_HEAPS_GIVE_BACK", "empty card heaps given back near the card's budget")
 }
 
+/// Chunks of reserved buffers (ray tracing's and streamed geometry's) in
+/// small heaps of their own, and unmapped sooner while the card is over its
+/// budget (`crate::heaps`, "Heaps of their own for chunks"; `crate::sparse`).
+/// `DARNER_TILE_HEAPS=0` cuts them from the 128 MiB heaps of placed buffers
+/// as before. A switch for comparing the two: remove it once measured.
+#[inline]
+pub(crate) fn tile_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "DARNER_TILE_HEAPS", "chunks of reserved buffers in small heaps of their own")
+}
+
 /// Textures moved out of nearly empty heaps while the card's use is past its
-/// target (`crate::mips` `compact`). `DARNER_COMPACT_TEXTURES=0` leaves them.
+/// target or within the reserve of it (`crate::mips` `compact`). `DARNER_COMPACT_TEXTURES=0` leaves them.
 #[inline]
 pub(crate) fn compact_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

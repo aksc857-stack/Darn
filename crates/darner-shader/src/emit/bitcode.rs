@@ -99,6 +99,7 @@ enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -304,9 +305,28 @@ pub(crate) struct Module {
     fast_fp: bool,
     /// Output signature ids whose backward cone stays strict ([`fastfp`]).
     strict_outputs: Vec<u32>,
+    /// The guarded legacy products ([`Self::note_product`]) and what the program's float class
+    /// tests read ([`Self::note_class_input`]).
+    products: Vec<u32>,
+    class_inputs: Vec<V>,
+    /// Every lane that runs takes part in wave operations: not a pixel program, whose helper
+    /// lanes do not ([`opt::VALUES`]).
+    no_helper_lanes: bool,
+    /// Blocks of a pixel program whose quads run together, as the lowering knows ([`opt::lean`]).
+    whole_quad: std::collections::HashSet<usize>,
 }
 
 impl Module {
+    /// Block `b` of a pixel program runs for whole quads.
+    pub fn mark_whole_quad(&mut self, b: usize) {
+        self.whole_quad.insert(b);
+    }
+
+    /// Says that the program has no helper lanes (every stage but the pixel's).
+    pub fn set_no_helper_lanes(&mut self, none: bool) {
+        self.no_helper_lanes = none;
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -369,6 +389,9 @@ impl Module {
     }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
+    }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
     }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
@@ -1019,6 +1042,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);

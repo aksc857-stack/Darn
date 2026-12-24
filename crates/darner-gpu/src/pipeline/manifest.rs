@@ -1,23 +1,41 @@
 //! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
+//! same set of shaders, the name of its blob on disk (`super::blobs::name`), so that a
 //! start after the first passes over a pipeline made only for its blob
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
 //!
 //! A blob's name is a hash of the host description, which follows from the
-//! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
+//! title pipeline's key only for one state of everything between them: the
+//! translations this run uses (`crate::shader_cache::set_id`; the older
+//! set's in a run that uses one), how the layer describes a pipeline (the
+//! number `super::preload::PIPELINES`), the translation's settings
+//! ([`translation_settings`]), the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
+//! switches. The file is named by a hash of all of them ([`Parts`]) and holds it, so
+//! an update that changes none of it goes on with the manifest there, where
+//! each executable began with none and its first start described 83,000
+//! pipelines again (56 s of a 110 s load, 2026-12-23).
+//!
+//! The executable's bytes are not in it: should `PIPELINES` not be raised
+//! after a change of the description, a pipeline is passed over whose new
+//! blob is not there, and is made at its first draw. Those that earlier runs
+//! drew with are never passed over (`super::make`, `keep_drawn`).
+//!
+//! Our own shaders (`crate::shader_replace`) are a hash beside the identity:
+//! where it differs, the pipelines that use one of them are described again
+//! ([`replaced_stale`]) and the others are passed over. The new hash is
+//! written once the title was held until all were made ([`replaced_done`]).
+//!
+//! A preload's processes describe pipelines too, several at a time, and
+//! beside a game that uses another set: each appends its records, with no
+//! header, to `warm-part-<both hashes>.bin` ([`append_part`]), which
+//! [`load`] reads after the manifest. A name
 //! with this run's own sampler places is never kept ([`note`]). A pipeline
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
+//! The file, `warm-manifest-<16 hex digits>.bin` beside the blobs: [`MAGIC`], the
+//! identity and the replacements' hash (32 bytes each), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
 //! whole, to a temporary name renamed over it, by whoever saves the list of
@@ -34,22 +52,37 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const MAGIC: &[u8; 8] = b"DRNMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
-const HEADER: usize = MAGIC.len() + IDENTITY;
+const HEADER: usize = MAGIC.len() + 2 * IDENTITY;
+/// The manifests kept beside the blobs, the newest first: the sets a player goes back and forth between.
+const KEPT: usize = 4;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 52] = [
+const RUNTIME_ONLY: [&str; 80] = [
+    // Where things are kept and who plays (the blobs' folder is a part of its own), and a test run's script and pictures.
+    "DARNER_HOME",
+    "DARNER_DATA_DIR",
+    "DARNER_CACHE_DIR",
+    "DARNER_PIPELINE_CACHE_DIR",
+    "DARNER_PROFILE",
+    "DARNER_RELAUNCHED_FROM",
+    "DARNER_NV_HEAP_OFFER",
+    "DARNER_CAPTURE",
+    "DARNER_SCREENSHOT_DIR",
+    "DARNER_INPUT_SCRIPT",
+    "DARNER_TILE_HEAPS",
+    "DARNER_TIGHT_COPIES",
+    "DARNER_PATCH_CLZERO",
     "DARNER_PRELOAD",
     "DARNER_CLEAR_SHADERS",
     "DARNER_FIRST_START_PRELOAD",
@@ -58,6 +91,10 @@ const RUNTIME_ONLY: [&str; 52] = [
     "DARNER_KEEP_GRAPHICS_PIPELINES",
     "DARNER_KEEP_DRAWN_PIPELINES",
     "DARNER_KEEP_WORLD_LOAD",
+    "DARNER_EARLY_PIPELINES",
+    "DARNER_SHORT_HOLD",
+    "DARNER_SHIPPED_PIPELINES",
+    "DARNER_BLEND_TWINS",
     "DARNER_QUAD_PREWARM",
     "DARNER_QUAD_VARIANT_WAIT",
     "DARNER_PIPELINE_WAIT_MS",
@@ -66,6 +103,11 @@ const RUNTIME_ONLY: [&str; 52] = [
     "DARNER_WORKER_STACK_MB",
     "DARNER_LOG",
     "DARNER_CARD_TIMES",
+    "DARNER_CARD_RESERVE",
+    "DARNER_HEAP_SPEED",
+    "DARNER_HEAP_MARKS_KB",
+    "DARNER_COPIES_AHEAD",
+    "DARNER_TWIN_SAME",
     "DARNER_TRACY_FINE",
     "DARNER_TRACY_WAIT",
     "DARNER_WARM_MANIFEST",
@@ -77,6 +119,12 @@ const RUNTIME_ONLY: [&str; 52] = [
     "DARNER_MEMORY_FLOOR_MB",
     "DARNER_COMPILE_MEMORY",
     "DARNER_COMMIT_GROWTH",
+    "DARNER_DSTORAGE_SPARE_CORES",
+    // How ray tracing structures are built, and a script call answered in place of a crash.
+    "DARNER_RT_FAST_TRACE",
+    "DARNER_SCRIPT_NULL",
+    // How the alias pool's host copies lie in their heap (`crate::poolheap`).
+    "DARNER_ALIAS_LIMITS",
     // The upscaler, frame generation, Reflex and the sharpener: F1's picture rows
     // run after the title's passes and name no title pipeline, so a DLSS preset
     // or frame generation changed between the preload and a run keeps every blob.
@@ -84,6 +132,7 @@ const RUNTIME_ONLY: [&str; 52] = [
     "DARNER_UPSCALER_SCALE",
     "DARNER_UPSCALE_FALLBACK",
     "DARNER_DLSS_PRESET",
+    "DARNER_DLSS_KEEP_SR",
     "DARNER_DLSS_PATH",
     "DARNER_DLSS_JITTER",
     "DARNER_DLSS_LOG",
@@ -105,6 +154,7 @@ const RUNTIME_ONLY: [&str; 52] = [
     "DARNER_REFLEX_SLEEP",
     "DARNER_SHARPENER",
     "DARNER_SHARPENING",
+    "DARNER_SHARPEN_DIRECT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["DARNER_PRELOAD_", "DARNER_LOG_"];
@@ -165,6 +215,12 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The replacements' hash of this run, and of the file read ([`replaced_stale`]).
+    replacements: [u8; 32],
+    replacements_read: [u8; 32],
+    replaced_stale: AtomicBool,
+    /// The preload's records read with the file, and how many bytes they were.
+    part: (PathBuf, u64),
     state: Mutex<State>,
 }
 
@@ -182,9 +238,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
+/// Reads the manifest of this run's set of shaders, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -199,30 +255,84 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+    let (identity, replacements) = (identity_now(dir), crate::shader_replace::identity());
+    let path = dir.join(file_name(&identity));
+    let (mut entries, replacements_read) = match std::fs::read(&path) {
+        Ok(bytes) => decode(&bytes, &identity).unwrap_or((Entries::new(), replacements)),
         Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+            }
+            (Entries::new(), replacements)
         }
     };
+    let part = dir.join(part_name(&identity, &replacements));
+    let records = std::fs::read(&part).unwrap_or_default();
+    read_records(&records, &mut entries);
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let stale = replacements != replacements_read;
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        replacements,
+        replacements_read,
+        replaced_stale: AtomicBool::new(stale),
+        part: (part, records.len() as u64),
+        state: Mutex::new(State { entries, dirty: !records.is_empty() }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(entries = count, set = %short(&identity), our_shaders_changed = stale, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(set = %short(&identity), ?mode, ms, "pipeline warm manifest: no entries, every pipeline is described at this start");
     }
+}
+
+fn short(hash: &[u8; 32]) -> String {
+    to_hex(hash[..16].try_into().expect("16 bytes"))[..16].to_owned()
+}
+
+fn file_name(identity: &[u8; IDENTITY]) -> String {
+    format!("warm-manifest-{}.bin", short(identity))
+}
+
+fn part_name(identity: &[u8; IDENTITY], replacements: &[u8; 32]) -> String {
+    format!("warm-part-{}-{}.bin", short(identity), short(replacements))
+}
+
+/// Whether the manifest was written with other replacements of ours: a pipeline that uses one is
+/// described again then.
+pub(crate) fn replaced_stale() -> bool {
+    MANIFEST.get().is_some_and(|loaded| loaded.replaced_stale.load(Ordering::Relaxed))
+}
+
+/// The title was held until every pipeline it created was made: those of [`replaced_stale`] too.
+pub(crate) fn replaced_done() {
+    if let Some(loaded) = MANIFEST.get()
+        && loaded.replaced_stale.swap(false, Ordering::Relaxed)
+    {
+        state(loaded).dirty = true;
+    }
+}
+
+/// The names a preload's process learnt, by pipeline key: appended in one write for the first
+/// start with this set of shaders.
+pub(crate) fn append_part(names: &[(String, Option<String>, bool)]) -> io::Result<()> {
+    let Some(dir) = super::blobs::entries_dir() else { return Ok(()) };
+    let mut entries = Entries::new();
+    for (key, name, run_own) in names {
+        described_into(&mut entries, key, name.as_deref(), *run_own);
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let bytes: Vec<u8> = entries.iter().flat_map(|(key, name)| key.iter().chain(name).copied()).collect();
+    let part = dir.join(part_name(&identity_now(dir), &crate::shader_replace::identity()));
+    File::options().create(true).append(true).open(part)?.write_all(&bytes)
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -308,9 +418,17 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let stale = loaded.replaced_stale.load(Ordering::Relaxed);
+    let bytes = encode(&loaded.identity, if stale { &loaded.replacements_read } else { &loaded.replacements }, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            // The preload's records are in it now, if no more were added since. (While our
+            // shaders are another's still they stay: they name this run's.)
+            let (part, read) = &loaded.part;
+            if !stale && *read > 0 && std::fs::metadata(part).is_ok_and(|m| m.len() == *read) {
+                let _ = std::fs::remove_file(part);
+            }
+            drop_old(&loaded.path);
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -326,28 +444,48 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+/// Deletes the manifests beside `path` past the [`KEPT`] newest, and the build's of before 2026-12-23.
+fn drop_old(path: &Path) {
+    let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
+    let mut all: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("warm-manifest-") && n.ends_with(".bin")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort_by(|a, b| b.cmp(a));
+    for (_, old) in all.iter().skip(KEPT).filter(|(_, old)| old != path) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// The file's entries and the replacements they were made with, if it is a manifest of `identity`.
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<(Entries, [u8; 32])> {
+    let (at, end) = (MAGIC.len(), MAGIC.len() + IDENTITY);
+    if bytes.len() < HEADER || &bytes[..at] != MAGIC || bytes[at..end] != identity[..] {
         return None;
     }
     let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    read_records(&bytes[HEADER..], &mut entries);
+    Some((entries, bytes[end..HEADER].try_into().ok()?))
+}
+
+/// The records of `bytes` into `entries`, a torn last one left out (`chunks_exact`).
+fn read_records(bytes: &[u8], entries: &mut Entries) {
+    for record in bytes.chunks_exact(RECORD) {
         let (key, name) = record.split_at(16);
         if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
             entries.insert(key, name);
         }
     }
-    Some(entries)
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn encode(identity: &[u8; IDENTITY], replacements: &[u8; 32], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
     let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
+    bytes.extend_from_slice(replacements);
     for (key, name) in entries {
         bytes.extend_from_slice(&key);
         bytes.extend_from_slice(&name);
@@ -358,7 +496,7 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -372,7 +510,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -402,15 +540,13 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// The translations this run uses (`crate::shader_cache::set_id`).
+    set: [u8; 32],
+    /// How the layer describes a pipeline (`super::preload::PIPELINES`).
+    describes: u32,
+    /// The translation's settings ([`translation_settings`]).
     translation: [u8; 32],
     diagnostics: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
-    replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
@@ -418,7 +554,7 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
-    /// The loaded D3D12 runtime's modules: path, size and time.
+    /// The loaded D3D12 runtime's modules, by their files' bytes.
     modules: [Vec<u8>; 2],
     /// The `DARNER_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -433,10 +569,10 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.set);
+        part(&self.describes.to_le_bytes());
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
-        part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
@@ -454,30 +590,35 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// The variables that count ([`blob_env`]), as they were when first asked: by the start, where it
+/// decides about the preload (`super::preload::take_env`), so that the game and the preload it
+/// starts, which inherits them there, name one manifest whatever the game sets later.
+/// (The folder our shaders are in is named by them: only that it is off counts.)
+pub(super) fn env_taken() -> &'static Vec<(Vec<u8>, Vec<u8>)> {
+    static TAKEN: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+    TAKEN.get_or_init(|| {
+        let counts = |(key, value): &(OsString, OsString)| key != "DARNER_SHADER_REPLACE" || value == "0" || value == "off";
+        blob_env(std::env::vars_os().filter(counts))
+    })
+}
+
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        set: crate::shader_cache::set_id(),
+        describes: super::preload::PIPELINES,
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
-        env: blob_env(std::env::vars_os()),
+        env: env_taken().clone(),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -488,13 +629,12 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`)
-/// or AMD's (`host_amd`),
+/// or AMD's (`host_amd`), whether it lacks inline ray queries (`host_ray_queries`),
 /// every switch a translation reads
 /// (`darner_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]. The translator
+/// itself is in [`Parts::set`].
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(darner_shader::emit::host_float_bits())
@@ -516,6 +656,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(darner_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(darner_shader::emit::host_amd())]);
+    if !darner_shader::emit::host_ray_queries() {
+        hash.update(b"no ray queries");
+    }
     hash.update(&darner_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(darner_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in darner_shader::SWITCHES {
@@ -536,15 +679,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
-}
-
-/// The loaded module `name`: its path and the bytes of its file, or that it
-/// is not loaded.
+/// The loaded module `name`: the bytes of its file, wherever it is (as
+/// [`runtime_identity`]), or that it is not loaded.
 fn module(name: &str) -> Vec<u8> {
     let mut out = name.as_bytes().to_vec();
     let path = match module_path(name) {
@@ -554,8 +690,6 @@ fn module(name: &str) -> Vec<u8> {
             return out;
         }
     };
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
     match module_bytes(&path) {
         Ok(identity) => {
             out.push(1);
@@ -655,10 +789,10 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            set: [1; 32],
+            describes: 1,
             translation: [2; 32],
             diagnostics: false,
-            replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
             samplers: b"title places",
@@ -709,10 +843,10 @@ mod tests {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 15] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("set of shaders", |p| p.set[31] ^= 1),
+            ("how a pipeline is described", |p| p.describes += 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
-            ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
@@ -741,7 +875,8 @@ mod tests {
         let vars = [
             "DARNER_PRELOAD", "DARNER_PRELOAD_FLUSH_S", "DARNER_PRELOAD_JOBS", "DARNER_CLEAR_SHADERS",
             "DARNER_FIRST_START_PRELOAD", "DARNER_PORTED_HOLD", "DARNER_WARM_BAD", "DARNER_KEEP_GRAPHICS_PIPELINES", "DARNER_KEEP_DRAWN_PIPELINES",
-            "DARNER_KEEP_WORLD_LOAD", "DARNER_QUAD_PREWARM", "DARNER_QUAD_VARIANT_WAIT", "DARNER_PIPELINE_BLOBS_MEMORY_MB",
+            "DARNER_KEEP_WORLD_LOAD", "DARNER_EARLY_PIPELINES", "DARNER_SHORT_HOLD", "DARNER_QUAD_PREWARM", "DARNER_QUAD_VARIANT_WAIT",
+            "DARNER_PIPELINE_BLOBS_MEMORY_MB", "DARNER_BLEND_TWINS",
             "DARNER_PIPELINE_WAIT_MS", "DARNER_PIPELINE_HOLD_PRIORITY", "DARNER_WORKER_STACK_MB", "DARNER_LOG",
             "DARNER_LOG_FILE", "DARNER_CARD_TIMES", "DARNER_WARM_MANIFEST", "darner_log", "PATH", "DARNERX",
             "DARNER_SHADER_REPLACE", "VKD3D_CONFIG", "DARNER_PRELOADX", "Darner_Pipeline_Blobs",
@@ -754,11 +889,11 @@ mod tests {
     #[test]
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), &[3; 32], vec![(name(1), name(2))]);
         for (key, value) in [("DARNER_TRACY_FINE", "1"), ("DARNER_TRACY_WAIT", "10")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
+            let (entries, _) = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
@@ -783,6 +918,7 @@ mod tests {
             ("DARNER_STACKS", "10,60"),
             ("DARNER_STACKS_AT_KILL", "1"),
             ("DARNER_TITLE_WATCHDOG", "0"),
+            ("DARNER_SHARPEN_DIRECT", "0"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
@@ -831,17 +967,17 @@ mod tests {
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
         let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
+        let bytes = encode(&identity, &[3; 32], entries.clone());
         assert_eq!(bytes.len(), HEADER + 3 * RECORD);
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(decode(&bytes, &identity), Some((expected.clone(), [3; 32])));
         // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(bytes, encode(&identity, &[3; 32], entries.iter().rev().copied().collect()));
 
         // A torn last record is left out.
         let mut torn = bytes.clone();
         torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
+        assert_eq!(decode(&torn, &identity), Some((expected.clone(), [3; 32])));
 
         // Another build's, another format's, or no manifest at all.
         assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
@@ -849,19 +985,19 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(decode(&magic, &identity), None);
         assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&bytes[..HEADER], &identity), Some((Entries::new(), [3; 32])));
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
         twice.extend_from_slice(&name(3));
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(decode(&twice, &identity).unwrap().0.get(&name(3)), Some(&name(9)));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("darner-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let path = dir.join(file_name(&identity));
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);

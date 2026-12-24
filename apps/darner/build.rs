@@ -11,7 +11,13 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
 //! under `shaders/`), or the compiler; and a `.views` or `.interface` file
-//! beside a source of the same name is copied beside the output. A file that fails,
+//! beside a source of the same name is copied beside the output. A source
+//! `<16 hex>.<stage>.rooted.hlsl`, the variant of one that reads its tables through the
+//! translator's root constant buffers, is compiled the same way into `rooted/`, under the
+//! program's own name, and the `<16 hex>.<stage>.rooted` that names those buffers copied beside
+//! it; neither goes without the other or without the plain source. A source with a `.views`
+//! file traces rays: it is compiled once more into `no-rays/`, with every ray a miss
+//! (`no_rays.hlsli`), for hosts without inline ray queries. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -140,6 +146,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     bundle_d3d12();
+    bundle_native();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         icon();
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -162,7 +169,7 @@ fn main() {
 /// `shaders/replace` (an output a removed source left behind is not taken),
 /// as `(path under the folder, include_bytes!)`, and `BUNDLE_ID`, a hash of
 /// the paths and bytes. `src/bundled_shaders.rs` writes them out at a start
-/// with no `shader-replace` folder beside the program, so the release is the
+/// outside the build tree, so the release is the
 /// exe alone.
 fn bundle_replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -180,10 +187,14 @@ fn bundle_replacements() {
             // `<16 hex>.<stage>.<kind>`: kept when `<16 hex>.<stage>.hlsl` is a source.
             let mut parts = name.splitn(3, '.');
             let (Some(hash), Some(stage)) = (parts.next(), parts.next()) else { continue };
-            if !sources.join(format!("{hash}.{stage}.hlsl")).is_file() {
+            let rel = path.strip_prefix(base).expect("under the folder").to_string_lossy().replace('\\', "/");
+            // (`rooted/`: also when `<16 hex>.<stage>.rooted.hlsl` is.)
+            let rooted = rel.starts_with("rooted/");
+            if !sources.join(format!("{hash}.{stage}.hlsl")).is_file()
+                || rooted && !sources.join(format!("{hash}.{stage}.rooted.hlsl")).is_file()
+            {
                 continue;
             }
-            let rel = path.strip_prefix(base).expect("under the folder").to_string_lossy().replace('\\', "/");
             into.push((rel, path));
         }
     }
@@ -275,7 +286,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// Walks `dir` for the shaders' inputs: a rerun line for every file the
-/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// compile reads (sources, includes, and the `.views`/`.interface`/`.rooted` copies),
 /// and the newest include's modification time, since every `.hlsl` output
 /// depends on any include.
 fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
@@ -288,7 +299,7 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface" | "rooted") {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
@@ -342,8 +353,16 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    no_rays: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
+    // (dxc has no switch that includes a file first: a source of two lines does)
+    let first = no_rays.then(|| to.with_extension("no-rays.part"));
+    if let Some(first) = &first {
+        let include = |p: &Path| format!("#include \"{}\"\n", p.display().to_string().replace('\\', "/"));
+        let text = include(&from.with_file_name("no_rays.hlsli")) + &include(from);
+        std::fs::write(first, text).map_err(|e| format!("{}: {e}", first.display()))?;
+    }
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
@@ -351,11 +370,11 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DDARNER_VIEW_HEAP_SIZE={size}u"));
     }
-    let run = command
-        .arg(from)
-        .arg("-Fo")
-        .arg(&part)
-        .output()
+    let run = command.arg(first.as_deref().unwrap_or(from)).arg("-Fo").arg(&part).output();
+    if let Some(first) = &first {
+        let _ = std::fs::remove_file(first);
+    }
+    let run = run
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
@@ -426,16 +445,21 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "rooted") {
             continue;
         }
+        // The variant for root constant buffers: `<name>.rooted.hlsl`, with `<name>.rooted`.
+        let (name, rooted) = match name.strip_suffix(".rooted") {
+            Some(plain) if kind == "hlsl" => (plain, true),
+            _ => (name, kind == "rooted"),
+        };
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
@@ -444,7 +468,7 @@ fn replacements() {
         if kind != "hlsl" {
             // A `.views`/`.interface` is data for the `.hlsl` of the same
             // name (the stem): one without it would be copied for nothing.
-            let source = sources.join(format!("{name}.hlsl"));
+            let source = sources.join(if rooted { format!("{name}.rooted.hlsl") } else { format!("{name}.hlsl") });
             if !source.is_file() {
                 failed.push(format!(
                     "{}: no source named {}",
@@ -453,7 +477,9 @@ fn replacements() {
                 ));
                 continue;
             }
-            let to = out.join(format!("{name}.{kind}"));
+            let dir = if rooted { out.join("rooted") } else { out.clone() };
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -461,11 +487,21 @@ fn replacements() {
             }
             continue;
         }
+        if rooted {
+            let missing = [format!("{name}.rooted"), format!("{name}.hlsl")].into_iter().find(|f| !sources.join(f).is_file());
+            if let Some(missing) = missing {
+                failed.push(format!("{}: no {missing} beside it", path.display()));
+                continue;
+            }
+        }
+        let out = if rooted { out.join("rooted") } else { out.clone() };
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
-        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute" && !rooted;
+        let traces = !rooted && sources.join(format!("{name}.views")).is_file();
+        let no_rays = out.join("no-rays");
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
         ]
@@ -475,6 +511,8 @@ fn replacements() {
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
         }))
+        .chain(traces.then(|| (no_rays.clone(), uses_layout.then_some(1_000_000), "-O3")))
+        .chain((traces && uses_layout).then(|| (no_rays.join("heap-2097152"), Some(2_097_152), "-O3")))
         .collect();
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -482,7 +520,7 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, dir.starts_with(&no_rays)));
         }
     }
     if !jobs.is_empty() {
@@ -497,10 +535,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, no_rays)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, no_rays) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -535,4 +573,36 @@ fn bundle_d3d12() {
     let license = dir.as_ref().map(|d| d.join("microsoft-d3d12-license.txt")).filter(|p| p.is_file());
     let text = item("CORE", core) + &item("LICENSE", license);
     std::fs::write(&out, text).expect("writing bundled_d3d12.rs");
+}
+
+/// `DARNER_NATIVE_DIR=<folder>`: `darner_native.dll` and `darner-native.exe`, built from `native/`, go into the program with their BLAKE3; a start writes
+/// them to `native\` beside itself (`src/native/parts.rs`). Without the variable none are carried; with it, one that is missing fails the build.
+/// `DARNER_NATIVE_LIST=<file>`, the same for the list of the engine's pipelines that `darner pipeline-list --carry` made.
+fn bundle_native() {
+    println!("cargo:rerun-if-env-changed=DARNER_NATIVE_DIR");
+    println!("cargo:rerun-if-env-changed=DARNER_NATIVE_LIST");
+    let mut text = String::from("pub static PARTS: &[Part] = &[\n");
+    if let Some(dir) = std::env::var_os("DARNER_NATIVE_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) {
+        for name in ["darner_native.dll", "darner-native.exe"] {
+            let file = dir.join(name);
+            println!("cargo:rerun-if-changed={}", file.display());
+            let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("DARNER_NATIVE_DIR: {}: {e}", file.display()));
+            let packed = pack(&file, &format!("{name}.z"));
+            text.push_str(&format!("    Part {{ name: {name:?}, hash: \"{}\", packed: include_bytes!({:?}) }},\n", blake3::hash(&bytes), packed));
+        }
+    }
+    text.push_str("];\n");
+    text.push_str("pub static GIVEN: Option<Part> = ");
+    match std::env::var_os("DARNER_NATIVE_LIST").filter(|file| !file.is_empty()).map(PathBuf::from) {
+        Some(file) => {
+            println!("cargo:rerun-if-changed={}", file.display());
+            let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("DARNER_NATIVE_LIST: {}: {e}", file.display()));
+            assert!(bytes.starts_with(b"VICPSOS1"), "DARNER_NATIVE_LIST: {} is no list of pipelines", file.display());
+            let packed = pack(&file, "render.pipelines.z");
+            text.push_str(&format!("Some(Part {{ name: \"render.pipelines\", hash: \"{}\", packed: include_bytes!({:?}) }});\n", blake3::hash(&bytes), packed));
+        }
+        None => text.push_str("None;\n"),
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("bundled_native.rs");
+    std::fs::write(&out, text).expect("writing bundled_native.rs");
 }

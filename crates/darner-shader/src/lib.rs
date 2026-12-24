@@ -15,6 +15,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod revision;
 pub mod spill;
 pub mod structure;
 
@@ -37,8 +38,8 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
-/// Subsystem sources included per-program via [`emit::rules_for`] rather than
-/// hashing them into every shader's global key (`emit/rayquery.rs` and
+/// Subsystem sources of single programs, which [`emit::rules_for`] marks as reached by them (by
+/// name: a change of one of them is a change of the converter, [`revision`]) (`emit/rayquery.rs` and
 /// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
 /// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
@@ -73,19 +74,29 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        include_str!("emit/abi.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/fastfp.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guards.rs"),
+        include_str!("emit/bitcode/opt/lean.rs"),
+        include_str!("emit/bitcode/opt/lean/forms.rs"),
+        include_str!("emit/bitcode/opt/lean/guarded.rs"),
+        include_str!("emit/bitcode/opt/lean/mesh.rs"),
         include_str!("emit/bitcode/opt/more.rs"),
         include_str!("emit/bitcode/opt/more/lanes.rs"),
         include_str!("emit/bitcode/opt/more/scan.rs"),
+        include_str!("emit/bitcode/opt/more/values.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/handed.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/glass_smudge.rs"),
         include_str!("emit/lower/reflection_color.rs"),
+        include_str!("emit/lower/tables.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -125,9 +136,12 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
-/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
+/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only) and the numbers kept translations
+/// go by (`revision.rs`).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/opt/guards/tests.rs"),
+        include_str!("emit/bitcode/opt/lean/tests.rs"),
         include_str!("emit/bitcode/opt/more/tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/fastfp_tests.rs"),
@@ -135,20 +149,28 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
+        include_str!("revision.rs"),
     ]
 }
 
 /// The switches the translation of a shader reads (`DARNER_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "DARNER_CBUF_DWORD",
+    "DARNER_CLASS_CONE",
     "DARNER_EARLY_DEPTH",
     "DARNER_FAST_FP",
+    "DARNER_GUARDED_SELECTS",
     "DARNER_LICM_CBUF",
+    "DARNER_LOOP_ALIKE",
     "DARNER_LOOP_REPORT",
     "DARNER_MESH_EDGE_FLAGS",
+    "DARNER_MESH_EXACT",
     "DARNER_MOVREL_WATERFALL",
     "DARNER_OPT_MORE",
+    "DARNER_PAIRED_LANE_READS",
     "DARNER_ROOT_CONSTANTS",
+    "DARNER_ROOT_LISTS",
     "DARNER_RR",
     "DARNER_SHADER_LOOP_LIMIT",
     "DARNER_SHADER_NONUNIFORM_HELPER",

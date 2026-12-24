@@ -646,6 +646,25 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What [`pipeline`] last found for one it created on this thread
+    /// ([`take_last_blob`]).
+    static LAST_BLOB: std::cell::Cell<Option<Blob>> = const { std::cell::Cell::new(None) };
+}
+
+/// What was on disk for a pipeline when it was created: only one whose blob
+/// was [`Blob::Found`] was loaded, the others were compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blob {
+    Found,
+    Absent,
+    /// The host did not take it.
+    Refused,
+    Damaged,
+}
+
+/// What [`pipeline`] last found for one it created on this thread, taken.
+pub(crate) fn take_last_blob() -> Option<Blob> {
+    LAST_BLOB.take()
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -665,6 +684,13 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
 /// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
 pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
+}
+
+/// The bytes of the blob named `name` if it is on disk; one still queued for
+/// the writer is not.
+pub(crate) fn len_on_disk(name: &str) -> Option<u64> {
+    let file = std::fs::metadata(path_of(entries_dir()?, name)).ok()?;
+    (file.is_file() && file.len() > HEADER as u64).then(|| file.len())
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -896,7 +922,7 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let (found, blob, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(data) => {
             let blob = data.payload();
             let created = Instant::now();
@@ -907,6 +933,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
+                    LAST_BLOB.set(Some(Blob::Found));
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -936,17 +963,17 @@ fn pipeline_in<T>(
                              counts line has them by code"
                         );
                     }
-                    (format!("its blob refused: {e}"), true)
+                    (format!("its blob refused: {e}"), Blob::Refused, true)
                 }
             }
         }
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
+            ("no blob".to_owned(), Blob::Absent, false)
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+            ("its blob damaged".to_owned(), Blob::Damaged, true)
         }
     };
     // The driver's compiler takes gigabytes for a big program, and where it finds no memory it
@@ -960,6 +987,7 @@ fn pipeline_in<T>(
         create(None)?
     };
     let driver = created.elapsed();
+    LAST_BLOB.set(Some(blob));
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

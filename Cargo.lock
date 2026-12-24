@@ -240,11 +240,13 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "darner-archive",
  "darner-core",
  "darner-game",
  "darner-gpu",
  "darner-hle",
  "darner-loader",
+ "darner-pack",
  "darner-pe",
  "darner-shader",
  "darner-tracy",
@@ -258,8 +260,19 @@ dependencies = [
  "tracing",
  "ureq",
  "walkdir",
+ "windows",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "darner-archive"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "darner-shader",
+ "memchr",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -296,11 +309,9 @@ dependencies = [
  "darner-core",
  "darner-formats",
  "darner-loader",
- "memchr",
  "thiserror",
  "tracing",
  "windows-sys 0.61.2",
- "zlib-rs",
 ]
 
 [[package]]
@@ -368,6 +379,15 @@ name = "darner-mp-relay"
 version = "0.1.0"
 dependencies = [
  "darner-mp",
+]
+
+[[package]]
+name = "darner-pack"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "darner-archive",
+ "darner-shader",
 ]
 
 [[package]]

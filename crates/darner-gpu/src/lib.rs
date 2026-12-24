@@ -46,6 +46,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod poolfresh;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -126,6 +127,8 @@ mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
+mod heapspeed;
+mod cardreserve;
 mod root_text;
 // The driver compile memory guard (Darner's): `memguard` the floors, `compilemem` the gate.
 mod memguard;
@@ -142,6 +145,7 @@ mod light_records;
 mod lighting_passes;
 mod program_text;
 mod rt_mode;
+mod rtcount;
 /// Whether this run's ray tracing is off (F1 > Picture > Ray tracing, or the card's default
 /// where the row keeps no value: off on AMD RX 6000 and on cards of 8 GB or less).
 pub fn ray_tracing_off() -> bool {
@@ -173,6 +177,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod twins;
 mod upscale_fallback;
 pub mod planes;
 mod stall;

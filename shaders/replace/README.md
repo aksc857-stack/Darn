@@ -25,6 +25,13 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Views at registers, for the native renderer's pack
+
+`<hash>.<stage>.tabled` beside a source says that it can also be compiled with `DARNER_PACK_TABLES`: its views, constants and raw
+buffers are then at registers the root signature serves, in place of the descriptor heap. The file lists those registers as the
+translator chooses them for the program; `crates/darner-pack` compiles this form too, takes it for NVIDIA's cards and refuses it where the
+translation has something else at one of them. Darner's own renderer compiles the source without it.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
@@ -148,6 +155,36 @@ The layer's own registers in `space1`, bound only when the translation declares 
 samplers from the console's sampler words. One the translation uses for comparison has a comparison filter:
 `SamplerComparisonState`.
 
+## Root constant buffers
+
+On NVIDIA cards the translator binds, for a program's tables, the constant views it reads most and the tables'
+lists as root constant buffers (`HostShader::rooted`: `DARNER_ROOT_CONSTANTS`, `DARNER_ROOT_LISTS`). A replacement
+reads them through `t252` and `t253` as above, and its program is translated without them, unless it has a second
+form beside it:
+
+- `<hash>.<stage>.rooted.hlsl`: the same program with only its bindings changed;
+- `<hash>.<stage>.rooted`: the buffers it was written for, all the translator chooses, in its order. One per line:
+
+```
+# register (b, space1)  root parameter  entry of its table (byte offset / 32), or `list`
+128 1 18
+129 0 list
+```
+
+`b<128+k> space1` with an entry holds the constants of that constant view (`uint4` rows). With `list` it holds the
+table's list: 64 dwords of shifts, then the slots. The dword at `64 + e` is the slot of entry `e`; the shift of
+entry `e`, below 1024, is the two bits at `2 * (e % 16)` of dword `e / 16`, times 4 (`list_word` and `list_shift`
+in the files here).
+
+The build compiles it to `rooted/<hash>.<stage>.dxil` (and `rooted/heap-2097152/`). The layer uses it only while the
+translator chooses exactly the buffers the file names, in that order, and declares all it binds. In every other case
+(another card, a switch that is off, a change of the translator's choice, which the log says, or a pipeline
+without room for them) the plain replacement is used, with a translation made without root constant buffers.
+`DARNER_ROOT_REPLACED=0` leaves these forms out. Change both sources of a program together: a test compares them.
+`DARNER_ROOTED_SAVED=<folder of .cdxil files>` with the test
+`saved_programs_are_translated_with_the_buffers_their_sidecars_name` (`crates/darner-gpu`) says what the translator
+chooses.
+
 ## Per stage
 
 - **Compute.** The host dispatches one group per console group, as many as the console asks (`SV_GroupID`
@@ -161,6 +198,11 @@ samplers from the console's sampler words. One the translation uses for comparis
   "host pipeline refused" after the "shader replaced" line.
 
 ## Ray tracing
+
+A host without inline ray queries (DXR tier 1.0: the GTX 16 cards) refuses a shader that has one. The build
+compiles each source with a `.views` file once more into `no-rays/`, with `no_rays.hlsli` in front: a stand-in
+for `RayQuery` whose rays all miss, and no structure bound. Such a host runs that one. A source needs nothing
+for it, but may only use the query's functions that file has.
 
 A host ray query traces `t<248+k> space1` (`k` 0 to 3), a root SRV the host binds at each dispatch to the host
 top level of one of the title's structure views (`crate::rt`; a view with no host structure gets an empty top

@@ -19,7 +19,7 @@
 //!   container's `#hash`.
 //!
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
+//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`OWN_PART_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
@@ -290,6 +290,13 @@ const ALIKE: &[u64] = include!("by_hash/alike.rs");
 /// holds all of them, and the halves meet before and after the region.
 const HALF_WAVE_LDS: &[u64] = include!("by_hash/half_wave_lds.rs");
 
+/// Programs whose every LDS write (stores and atomics) goes to a part of LDS that is the
+/// thread's own: no other thread writes there. Of a console wave run as two host waves, neither
+/// half's writes then need an order with the other half's, only with its reads: the meetings
+/// before a write that no read came before are left out (`lower::lds_left_out`), and the next
+/// one before a read stays. What bounds each program's addresses: with the entries.
+const OWN_PART_LDS: &[u64] = include!("by_hash/own_part_lds.rs");
+
 /// Programs whose lane reads (`v_readlane_b32` at a lane of the other host wave, in a block
 /// every lane runs) that stand together in one block share their two group barriers, one LDS
 /// dword each (`Lower::lane_reads`).
@@ -365,6 +372,8 @@ pub(super) struct Lowering {
     pub alike: bool,
     /// [`HALF_WAVE_LDS`].
     pub halves: bool,
+    /// [`OWN_PART_LDS`].
+    pub own_part: bool,
     /// [`BATCHED_LANE_READS`].
     pub batch: bool,
     /// [`COUNTED_VIEWS`].
@@ -396,6 +405,7 @@ fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
+        own_part: OWN_PART_LDS.contains(&h),
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
@@ -417,6 +427,7 @@ thread_local! {
         const { std::cell::Cell::new(Lowering {
             alike: false,
             halves: false,
+            own_part: false,
             batch: false,
             counted: false,
             chosen_samplers: false,
@@ -471,6 +482,23 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// Programs never paired for their counters ([`super::counts_in_order`]): the six tiled shadow
+/// programs with code that moves values between lanes, for which lane pairs draw dark blocks on
+/// 32-lane hosts, why is open (the note in `by_hash/stripped_gone.rs`).
+const UNPAIRED: [u64; 6] = [
+    0xf133e35efed2a48a,
+    0x20b78ee12ecdb57d,
+    0xce79e9eba7ae0348,
+    0xfa0bd10a35bfef3c,
+    0x922e1d0ee1e19a85,
+    0xbe6ce5d849d51127,
+];
+
+/// Whether the program in `c` is one of [`UNPAIRED`].
+pub(super) fn unpaired(c: &Container) -> bool {
+    UNPAIRED.contains(&hash(c))
+}
+
 /// Whether program `h` reads its tables' constants only through the tables' lists, never through
 /// root constant buffers ([`super::HostShader::rooted`]): the sun's two 16x16 tile programs, whose
 /// tiles went dark with their constants bound so in Vodka on NVIDIA (PandaChanMan's report there).
@@ -496,48 +524,50 @@ fn rule_of(h: u64) -> Option<Rule> {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
-    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+/// What marks a program as one a subsystem has a part in: the subsystem's name. (Its source, until
+/// 2026-12-23: an edit made every such program's translation again, changed or not.)
+fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, name: &'static str) -> &'static [u8; 32] {
+    cell.get_or_init(|| *blake3::hash(name.as_bytes()).as_bytes())
 }
 
 fn scoped_rayquery_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
+    scoped_digest(&DIGEST, "rayquery")
 }
 
 fn scoped_alike_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
+    scoped_digest(&DIGEST, "alike")
 }
 
 fn scoped_own_bits_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
+    scoped_digest(&DIGEST, "own bits")
 }
 
 fn scoped_sites_plan_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+    scoped_digest(&DIGEST, "sites plan")
 }
 
 fn scoped_pairs_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_PAIRS)
+    scoped_digest(&DIGEST, "pairs")
 }
 
 fn scoped_intersect_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_INTERSECT)
+    scoped_digest(&DIGEST, "intersect")
 }
 
 fn scoped_perm_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_PERM)
+    scoped_digest(&DIGEST, "perm")
 }
 
 fn scoped_counted_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
+    scoped_digest(&DIGEST, "counted")
 }
 
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
@@ -553,7 +583,8 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
+/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and for a group of
+/// one console wave with several counters in group memory,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
@@ -674,7 +705,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -704,6 +735,9 @@ fn rules_digest_with_scoped(
         }
         if rounded_points {
             f.u64(14);
+        }
+        if own_part {
+            f.u64(15);
         }
         any = true;
     }
@@ -737,17 +771,17 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
-    {
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
+    // (paired by name, or for its counters: `emit`'s `counts_in_order`)
+    let named = rule_of(h) == Some(Rule::LanePairs)
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64);
+    if host_wave32 && (named || features.group_counters && program.is_some_and(super::one_console_wave)) {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -829,13 +863,14 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("OWN_PART_LDS", OWN_PART_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
@@ -864,7 +899,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 10);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1181,6 +1216,20 @@ mod tests {
         }
     }
 
+    /// The local exposure grid has [`Lowering::own_part`] on and no other detail, and its cache
+    /// key takes it: with nothing else by hash, its digest would be an unlisted program's.
+    #[test]
+    fn the_exposure_grid_is_lowered_with_its_own_part_of_lds() {
+        const GRID: u64 = 0xfd46_5200_3220_8bed;
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        assert_eq!(lowering_of(GRID), Lowering { own_part: true, ..Lowering::default() });
+        assert_eq!(lowering_of(UNLISTED), Lowering::default());
+        for host_wave32 in [false, true] {
+            let digest = |h| rules_digest(h, None, Rules::default(), host_wave32, None);
+            assert_ne!(digest(GRID), digest(UNLISTED), "wave32 host {host_wave32}");
+        }
+    }
+
     #[test]
     fn digest_injective_over_tables() {
         let mut all_hashes: Vec<u64> = WHOLE
@@ -1190,6 +1239,7 @@ mod tests {
             .chain(IDLE_LDS_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
+            .chain(OWN_PART_LDS.iter().copied())
             .chain(BATCHED_LANE_READS.iter().copied())
             .chain(BOUNDED_SCALAR_READS.iter().copied())
             .chain(CUBE_ARRAYS.iter().map(|e| e.0))

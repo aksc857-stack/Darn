@@ -1168,6 +1168,12 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| &s.0)
     }
 
+    /// What stands before a table's list of view slots `words`
+    /// (`darner_shader::emit::LIST_LEAD`): each view's shift in dwords, two bits an entry.
+    pub(crate) fn list_lead(&self, words: &[u32]) -> [u32; darner_shader::emit::LIST_LEAD as usize] {
+        lead_of(words, |w| Some(self.shifts.as_ref()?.2.held.get(w as usize)?.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
     /// view made so; see the field). Written with the slot's descriptor,
@@ -2409,6 +2415,40 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
+/// [`HostHeap::list_lead`], with the shift each slot holds as `held` says it.
+fn lead_of(words: &[u32], held: impl Fn(u32) -> Option<u8>) -> [u32; darner_shader::emit::LIST_LEAD as usize] {
+    let mut lead = [0; darner_shader::emit::LIST_LEAD as usize];
+    for (k, &w) in words.iter().take(lead.len() * 16).enumerate() {
+        // (None held for bytes named by their place, whose word is no slot.)
+        if let Some(shift) = held(w) {
+            lead[k / 16] |= (u32::from(shift) / 4 & 3) << (2 * (k % 16));
+        }
+    }
+    lead
+}
+
+/// Each view's shift stands before its list as the translated programs read it: two bits an
+/// entry, in dwords, and none for bytes named by their place.
+#[cfg(test)]
+#[test]
+fn shifts_before_a_list() {
+    let held = [0u8, 4, 8, 12];
+    let mut words = vec![0u32; 1100];
+    (words[1], words[15], words[16], words[1023], words[1024]) = (1, 2, 3, 2, 3);
+    words[2] = darner_shader::emit::BYTES_IN_HEAP | 3;
+    let lead = lead_of(&words, |w| held.get(w as usize).copied());
+    let shift = |k: usize| (lead[k / 16] >> (2 * (k % 16)) & 3) * 4;
+    for k in 0..1024 {
+        let expected = match k {
+            1 => 4,
+            15 | 1023 => 8,
+            16 => 12,
+            _ => 0,
+        };
+        assert_eq!(shift(k), expected, "entry {k}");
+    }
+}
+
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
 /// dwords shaders read, mapped, and what each of them holds, in memory of
 /// ours.
@@ -3487,6 +3527,26 @@ fn stores(format: u32, unordered: bool) -> bool {
     false
 }
 
+/// Whether an unordered access view of a depth texture with a stencil plane
+/// is of that plane, and so of its twin ([`twin_uav`]): it names plane 1 or
+/// a stencil view format (22, 47). Any other is of the depth plane.
+fn names_stencil(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
+    let plane = match desc.ViewDimension {
+        // SAFETY: the member the dimension names.
+        D3D12_UAV_DIMENSION_TEXTURE2D => unsafe { desc.Anonymous.Texture2D.PlaneSlice },
+        // SAFETY: the member the dimension names.
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => unsafe { desc.Anonymous.Texture2DArray.PlaneSlice },
+        _ => 0,
+    };
+    plane == 1 || matches!(desc.Format.0, 22 | 47)
+}
+
+/// [`names_stencil`] of the title's description, as a slot's view is made
+/// from it; none describes the depth plane, as [`twin_uav`] has it.
+pub(crate) fn stencil_view(desc: Option<&[u32; 10]>) -> bool {
+    desc.is_some_and(|words| names_stencil(&uav_desc(words)))
+}
+
 /// The title's unordered access view of a depth texture, as a view of the
 /// texture's colour twin `twin` ([`crate::resource::Twin`]): the same mip
 /// and slices, in the colour format of the twin's family for a depth or
@@ -3498,6 +3558,8 @@ fn stores(format: u32, unordered: bool) -> bool {
 /// a twin of its own, viewed as a depth texture's without stencil: a view
 /// in the format of the depth plane of a depth-stencil format (21, 46)
 /// takes the twin's colour format too.
+///
+/// Which of the two it is, [`names_stencil`] says.
 fn twin_uav(
     twin: &ID3D12Resource,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
@@ -3521,24 +3583,23 @@ fn twin_uav(
     // A stencil plane's twin (R8 typeless, 60): the title's view is of the
     // stencil plane if it names plane 1 or a stencil view format (22, 47).
     if d.Format.0 == 60 {
-        let mut plane = 0;
+        if !names_stencil(&desc) {
+            return None;
+        }
         match desc.ViewDimension {
             D3D12_UAV_DIMENSION_TEXTURE2D => {
                 // SAFETY: the member the dimension names.
                 let mut view = unsafe { desc.Anonymous.Texture2D };
-                plane = std::mem::take(&mut view.PlaneSlice);
+                view.PlaneSlice = 0;
                 desc.Anonymous.Texture2D = view;
             }
             D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
                 // SAFETY: the member the dimension names.
                 let mut view = unsafe { desc.Anonymous.Texture2DArray };
-                plane = std::mem::take(&mut view.PlaneSlice);
+                view.PlaneSlice = 0;
                 desc.Anonymous.Texture2DArray = view;
             }
             _ => {}
-        }
-        if plane != 1 && !matches!(desc.Format.0, 22 | 47) {
-            return None;
         }
         desc.Format.0 = 62;
         return Some(desc);
@@ -4379,6 +4440,24 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The views that write a stencil plane's twin are those made of it: plane 1 of a 2D view or
+    /// an array's, or a stencil format; the depth plane's and a view with no description are not.
+    #[test]
+    fn a_stencil_view_is_told_by_its_plane_or_format() {
+        let view = |format: u32, dimension: u32, rest: [u32; 4]| {
+            super::stencil_view(Some(&[format, dimension, rest[0], rest[1], rest[2], rest[3], 0, 0, 0, 0]))
+        };
+        // 2D (4): mip, plane. Array (5): mip, first slice, slices, plane.
+        assert!(view(62, 4, [0, 1, 0, 0]));
+        assert!(!view(56, 4, [0, 0, 0, 0]));
+        assert!(!view(56, 4, [1, 0, 0, 0]));
+        assert!(view(62, 5, [0, 0, 1, 1]));
+        assert!(!view(56, 5, [0, 1, 1, 0]));
+        assert!(view(47, 4, [0, 0, 0, 0]));
+        assert!(view(22, 5, [0, 0, 1, 0]));
+        assert!(!super::stencil_view(None));
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

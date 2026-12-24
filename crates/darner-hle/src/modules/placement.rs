@@ -39,7 +39,15 @@
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//!   whose cores are all alike to the process binds nothing, and neither does one
+//!   whose faster class has fewer than [`CLASS_LEAST`] processors (a Core Ultra
+//!   200's 8 of 20 or 24, small laptops): the title runs some twenty threads. Named
+//!   in the variable, `fast` binds there too.
+//! - `ccd`: `fast`, and on a host whose fastest cores sit under several L3
+//!   caches of one size (Ryzen 9 5950X, 7950X, 9950X), the first of them that
+//!   holds the console's processors. `fast` took it by itself until 2026-12-23:
+//!   on a 5950X, 6 runs a side of one exe, that gave no fps and some 58% more
+//!   frames of 50 ms or more while traffic streamed in (gamingwithhomie).
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -78,6 +86,10 @@ pub struct GroupAffinity {
 
 /// Processors the console gives a title, numbered from 0.
 const CONSOLE_PROCESSORS: usize = 14;
+
+/// The fewest processors of the faster class threads are bound to, unless
+/// `DARNER_CORES=fast` asks for it ([`enough`]).
+const CLASS_LEAST: u32 = 12;
 
 /// Why the host has no core for each console processor.
 #[derive(Clone, Copy)]
@@ -176,12 +188,24 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// Whether the host's cores are all of one kind (no efficiency cores beside
+/// faster ones). `false` too where the host does not describe them in one
+/// group.
+pub(crate) fn one_kind_of_core() -> bool {
+    classed_cores().is_ok_and(|cores| one_kind(&cores))
+}
+
+/// [`one_kind_of_core`] of the cores [`classed_cores`] gives.
+fn one_kind(cores: &[(u8, u64)]) -> bool {
+    !cores.is_empty() && cores.iter().all(|core| core.0 == cores[0].0)
+}
+
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
 ///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+/// Several of one size are taken together: such a host's cores are alike.
+/// With `one` (`DARNER_CORES=ccd`), the lowest-numbered of them that holds all
+/// console processors, if any does.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one: bool) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -198,7 +222,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
+    if one
+        && masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -211,10 +236,11 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// sizes differ (with `one`, one of several of a size: [`largest_cache_mask`]);
+/// otherwise all of that class. And all of that class.
+/// `None` where the host does not describe its cores or has several processor
+/// groups.
+fn better(one: bool) -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -229,14 +255,27 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let under = largest_cache_mask(&caches, fast, one);
+    Some((if under & fast != 0 { under & fast } else { fast }, fast))
+}
+
+/// Whether threads are bound to `wanted`, chosen among the processors `fast` of the
+/// faster class: not to a whole class of fewer than [`CLASS_LEAST`]. A choice by cache
+/// size inside the class stands, whatever its size.
+fn enough(wanted: u64, fast: u64) -> bool {
+    wanted != fast || wanted.count_ones() >= CLASS_LEAST
+}
+
+/// Whether the user's `DARNER_CORES` names `fast`, rather than leaving it the default.
+fn asks_fast(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).is_some_and(|v| v.trim().eq_ignore_ascii_case("fast"))
 }
 
 /// What `DARNER_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
+    Ccd,
     Title,
     Free,
 }
@@ -253,17 +292,18 @@ fn mode() -> Mode {
     })
 }
 
-/// `DARNER_CORES` (`fast`, `title` or `free`), as [`darner_core::switch::word`]
+/// `DARNER_CORES` (`fast`, `ccd`, `title` or `free`), as [`darner_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match darner_core::switch::word_in("DARNER_CORES", value, &["fast", "title", "free"]) {
+    match darner_core::switch::word_in("DARNER_CORES", value, &["fast", "ccd", "title", "free"]) {
+        Some("ccd") => Mode::Ccd,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
+/// Reads the mode and, in [`Mode::Fast`] and [`Mode::Ccd`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
@@ -286,23 +326,20 @@ pub fn start() {
 }
 
 /// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+/// bound to (the module's text): in [`Mode::Fast`] and [`Mode::Ccd`] the host's better cores
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
 }
 
 fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
+    let Some(allowed) = process_mask() else {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
-    }
-    let Some(better) = better() else {
+    };
+    let Some((better, fast)) = better(mode() == Mode::Ccd) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -312,6 +349,15 @@ fn chosen() -> Option<usize> {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
+        );
+        return None;
+    }
+    if !enough(wanted, fast & allowed as u64) && !asks_fast(std::env::var_os("DARNER_CORES").as_deref()) {
+        tracing::info!(
+            faster = listed(wanted),
+            processors = listed(allowed as u64),
+            "thread placement: the host's faster cores are too few for the title's threads; nothing is bound \
+             (DARNER_CORES=fast binds them)"
         );
         return None;
     }
@@ -512,23 +558,31 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: passed on in [`Mode::Title`] only (the
+/// module's text). Otherwise the answer is the mask the thread is taken to have: the
+/// better cores, or all of the process's processors where nothing is bound.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
+    match bound_to().or_else(|| if mode() == Mode::Title { None } else { process_mask() }) {
+        Some(has) => {
             SAID.call_once(|| {
                 tracing::debug!(
                     asked = listed(mask as u64),
                     "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
                 )
             });
-            bound
+            has
         }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
+}
+
+/// The process's processors; `None` where the host would not say them.
+fn process_mask() -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    (get(process, &mut allowed, &mut system) != 0 && allowed != 0).then_some(allowed)
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -823,6 +877,14 @@ mod tests {
     }
 
     #[test]
+    fn efficiency_cores_are_a_second_kind_of_core() {
+        assert!(super::one_kind(&[(0, 0b11), (0, 0b1100)]));
+        assert!(super::one_kind(&[(1, 0b11)]));
+        assert!(!super::one_kind(&[(1, 0b11), (0, 0b100)]));
+        assert!(!super::one_kind(&[]));
+    }
+
+    #[test]
     fn title_priorities_raise_idle_and_lowest_only() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(|p| title_priority(p, true, 2)).collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
@@ -869,6 +931,7 @@ mod tests {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("ccd"), Mode::Ccd);
         assert_eq!(mode("title"), Mode::Title);
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
@@ -884,11 +947,35 @@ mod tests {
     }
 
     #[test]
+    fn a_faster_class_of_few_processors_is_not_bound_to() {
+        // 8 of 20 (Core Ultra 200), 12 of 16 and 16 of 24 (12th to 14th generation).
+        assert!(!super::enough(0xff, 0xff));
+        assert!(super::enough(0xfff, 0xfff));
+        assert!(super::enough(0xffff, 0xffff));
+        // 8 of 16 alike, chosen by their larger cache.
+        assert!(super::enough(0xff, 0xffff));
+    }
+
+    #[test]
+    fn only_a_named_fast_is_asked_for() {
+        let asks = |v: &str| super::asks_fast(Some(std::ffi::OsStr::new(v)));
+        assert!(asks("fast") && asks(" FAST "));
+        assert!(!asks("") && !asks("free") && !super::asks_fast(None));
+    }
+
+    #[test]
+    fn symmetric_l3_domains_are_alike_unless_one_is_asked_for() {
+        let (first, second) = (0xffff, 0xffff_0000);
+        let all = largest_cache_mask(&[(32, second), (32, first)], first | second, false);
+        assert_eq!(all, first | second);
+    }
+
+    #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
         let first = 0xffff;
         let second = 0xffff_0000;
         assert_eq!(
-            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            largest_cache_mask(&[(32, second), (32, first)], first | second, true),
             first
         );
     }
@@ -898,7 +985,7 @@ mod tests {
         let first = 0x0fff;
         let second = 0x0fff_0000;
         assert_eq!(
-            largest_cache_mask(&[(32, first), (32, second)], first | second),
+            largest_cache_mask(&[(32, first), (32, second)], first | second, true),
             first | second
         );
     }
@@ -910,7 +997,8 @@ mod tests {
         assert_eq!(
             largest_cache_mask(
                 &[(32, second_fourteen), (32, fourteen)],
-                fourteen | second_fourteen
+                fourteen | second_fourteen,
+                true
             ),
             fourteen
         );
@@ -920,7 +1008,8 @@ mod tests {
         assert_eq!(
             largest_cache_mask(
                 &[(32, second_thirteen), (32, thirteen)],
-                thirteen | second_thirteen
+                thirteen | second_thirteen,
+                true
             ),
             thirteen | second_thirteen
         );
@@ -931,7 +1020,7 @@ mod tests {
         let first = 0xffff;
         let second = 0xffff_0000;
         assert_eq!(
-            largest_cache_mask(&[(32, first), (96, second)], first | second),
+            largest_cache_mask(&[(32, first), (96, second)], first | second, false),
             second
         );
     }
@@ -943,7 +1032,8 @@ mod tests {
         assert_eq!(
             largest_cache_mask(
                 &[(96, larger_cache), (32, smaller_cache)],
-                larger_cache | smaller_cache
+                larger_cache | smaller_cache,
+                false
             ),
             larger_cache
         );
@@ -953,12 +1043,12 @@ mod tests {
     fn selected_l3_mask_is_limited_to_the_fastest_class() {
         let first = 0xffff;
         let fastest = 0x00ff;
-        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest, false), fastest);
     }
 
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
-        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+        assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
     }
 }
 

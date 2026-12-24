@@ -59,6 +59,8 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/opt/guards/tests.rs",
+    "emit/bitcode/opt/lean/tests.rs",
     "emit/bitcode/opt/more/tests.rs",
     "emit/buffer_tests.rs",
     "emit/fastfp_tests.rs",
@@ -66,6 +68,7 @@ const AUX: &[&str] = &[
     "emit/rect.rs",
     "emit/validator.rs",
     "ir/tests.rs",
+    "revision.rs",
 ];
 
 #[test]

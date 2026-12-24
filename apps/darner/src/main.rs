@@ -18,15 +18,19 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod instance_list;
 mod mips;
 mod mods;
 mod offline_store;
+#[cfg(windows)]
+mod native;
 mod native_1440p;
 #[cfg(windows)]
 mod nvprofile;
 mod picture;
 mod play_log;
 mod pieces;
+mod pipeline_list;
 mod preload;
 mod preload_gate;
 #[cfg(windows)]
@@ -34,12 +38,15 @@ mod preload_ui;
 mod profile_pick;
 mod preload_resume;
 mod preload_scope;
+mod rain;
 mod record_guard;
 mod record_room;
 mod run;
 mod sdk_offer;
 mod shader;
+mod shader_prints;
 mod subrender;
+mod title_shaders;
 mod translate;
 mod update_check;
 mod ziplogs;
@@ -198,6 +205,54 @@ enum Command {
     /// Show the paths the environment gives (`DARNER_GAME_DIR`,
     /// `DARNER_CACHE_DIR`, `DARNER_DATA_DIR`) and check them.
     Config,
+    /// Count the shader containers in your own game files, without starting the game, and
+    /// optionally how many of the programs other files name are among them.
+    #[command(hide = true)]
+    TitleShaders {
+        /// The game folder (default: `DARNER_GAME_DIR`, then the current folder).
+        game: Option<PathBuf>,
+        /// A `created-shaders.bin`, `created-pipelines.bin`, `render.pipelines` or `render.pack`.
+        #[arg(long)]
+        against: Vec<PathBuf>,
+        /// Print the hashes that are missing.
+        #[arg(long)]
+        missing: bool,
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// What the converter makes of every collected shader, a hash each, and which come out changed
+    /// (docs/kept-shaders.md).
+    #[command(hide = true)]
+    ShaderPrints {
+        /// `created-shaders.bin` of a pipelines folder.
+        store: PathBuf,
+        out: PathBuf,
+        /// The prints made before the change.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Settle the numbers of kept translations in this folder (`crates/darner-shader/kept`).
+        #[arg(long)]
+        kept: Option<PathBuf>,
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Make the native port's `render.pipelines` from what the engine created in earlier runs on this PC and the player's own copy of the game.
+    #[command(hide = true)]
+    PipelineList {
+        out: PathBuf,
+        /// A list of created pipelines (default: those in this PC's pipelines folder).
+        #[arg(long)]
+        from: Vec<PathBuf>,
+        /// The title's executable (default: beside darner.exe, else in `DARNER_GAME_DIR`).
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// A ready list: say how many of its entries match, differ and are missing.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Make the list a build carries (`DARNER_NATIVE_LIST`) from those named with `--from`, and nothing else.
+        #[arg(long, requires = "from")]
+        carry: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Show the choice of who plays for the profiles of a data folder (`<data>\<title id>`),
@@ -222,6 +277,9 @@ enum Command {
         /// Write the mark of a finished preload whatever the scope (the start's own preload).
         #[arg(long, hide = true)]
         record: bool,
+        /// Made while the game that started it is played: ends with it.
+        #[arg(long, hide = true)]
+        beside: bool,
         /// A child process: the list's numbers of the pipelines it makes.
         #[arg(long, hide = true, requires = "dir", conflicts_with_all = ["exe", "used", "all", "record"])]
         these: Option<String>,
@@ -305,6 +363,11 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--profile-self-test")) {
         return training_snapshot();
     }
+    // (What the native start has done in processes of their own.)
+    #[cfg(windows)]
+    if let Some(code) = native::helper() {
+        std::process::exit(code);
+    }
     // Started with nothing after its name (a double click): the game (`bare_start`).
     let given: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let bare = starts_bare(&given);
@@ -357,8 +420,8 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
     if !asks_help {
         agility::ask_for_upload_heaps();
     }
-    // The compiled replacement shaders this exe carries, written out where no
-    // `shader-replace` folder is beside it (SAFETY: still no other thread).
+    // The compiled replacement shaders this exe carries, written out outside
+    // the build tree (SAFETY: still no other thread).
     let bundled = if asks_help { None } else { unsafe { bundled_shaders::ensure() } };
     darner_core::logging::init();
     match &play_log {
@@ -371,6 +434,19 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
     }
     for line in &folder_lines {
         println!("folders        {line}");
+    }
+    #[cfg(windows)]
+    if bare {
+        match native::start(std::path::Path::new(&args[2]), play_log.as_ref().and_then(|log| log.as_deref().ok())) {
+            native::Start::Over => return Ok(()),
+            native::Start::Classic(None) => {}
+            native::Start::Classic(Some(why)) => {
+                println!("native         not used: {why}; the game starts the classic way");
+                if let Some(lines) = native::not_used(&why) {
+                    darner_gpu::start_notice::add(&lines);
+                }
+            }
+        }
     }
     darner_tracy::thread_name("darner-main");
     darner_tracy::wait_for_profiler();
@@ -503,11 +579,18 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::ShaderPrints { store, out, against, kept, jobs } => {
+            shader_prints::run(&store, &out, against.as_deref(), kept, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PipelineList { out, from, game, against, carry } => pipeline_list::run(&out, from, game, against.as_deref(), carry),
+        Command::TitleShaders { game, against, missing, jobs } => {
+            title_shaders::run(game, &against, missing, jobs.map(std::num::NonZeroUsize::get))
+        }
         Command::ZipLogs => ziplogs::run(),
         Command::Profiles { data } => profile_pick::preview(&data),
-        Command::Preload { exe, jobs, used, all, record, these, dir } => match these {
+        Command::Preload { exe, jobs, used, all, record, beside, these, dir } => match these {
             Some(these) => preload::child_process(&preload::child_dir(dir)?, &these),
-            None => preload::run(exe.as_deref(), jobs.map(std::num::NonZeroUsize::get), used, all, record),
+            None => preload::run(exe.as_deref(), jobs.map(std::num::NonZeroUsize::get), used, all, record, beside),
         },
         Command::ClearShaders { exe } => preload::start::clear_shaders(exe.as_deref()),
         Command::GetDlss => sdk_offer::get_dlss(),

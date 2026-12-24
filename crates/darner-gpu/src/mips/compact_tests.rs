@@ -141,3 +141,67 @@ fn kept_textures_of_the_sparse_heaps_leave_the_store() {
     assert_eq!(m.store.kept.values().map(|n| n.index).collect::<Vec<_>>(), [2]);
     assert_eq!(m.store.by_name.len(), 1);
 }
+
+#[test]
+fn within_the_reserve_a_heap_with_a_kept_texture_is_left_alone() {
+    let mut m = Mips::default();
+    for (i, heap) in [(1, 10), (2, 20)] {
+        stored(&mut m, name(i), &Hosted::for_test(heap, true), 0);
+        m.store.kept.insert(u64::from(i), name(i));
+    }
+    // Shown, not kept.
+    stored(&mut m, name(3), &Hosted::for_test(30, true), 1);
+    let mut sparse = vec![30, 10, 40, 20];
+    m.store.leave_kept(&mut sparse);
+    assert_eq!(sparse, [30, 40]);
+    assert_eq!(m.store.kept.len(), 2);
+}
+
+#[test]
+fn packing_starts_at_the_line_the_kept_textures_are_trimmed_from() {
+    use crate::cardmem::Figures;
+    assert_eq!(packing(None), Packing::No);
+    for budget in [5u64 << 30, 8 << 30, 10_637 << 20, 24 << 30] {
+        let at = |used| Figures { budget, system: budget, used };
+        let target = at(0).target();
+        let line = target - at(0).reserve();
+        for (used, what) in [
+            (line, Packing::No),
+            (line + 1, Packing::Early),
+            (target, Packing::Early),
+            (target + 1, Packing::Full),
+            (budget, Packing::Full),
+        ] {
+            assert_eq!(packing(Some(at(used))), what, "{budget} {used}");
+            assert_eq!(at(used).free_asked() > 0, what != Packing::No);
+        }
+        // A heap given back takes as much off what the trim asks for as off the free space.
+        let heap = crate::texheap::BLOCK;
+        assert_eq!(at(target).free_asked() - at(target - heap).free_asked(), heap);
+    }
+}
+
+#[test]
+fn a_pass_waits_for_a_submission_with_nothing_to_drain_but_not_for_ever() {
+    // Not due, past the budget or not: whether anything waits is not asked.
+    for over in [false, true] {
+        assert!(!pass_now(9, 10, over, || panic!("asked before the pass is due")));
+    }
+    // Due: the first submission with nothing waiting, in the same frame too.
+    assert!(!pass_now(10, 10, false, || true));
+    assert!(pass_now(10, 10, false, || false));
+    // Work at every submission: put off, then made all the same.
+    let made = |over| (10..).find(|&frame| pass_now(frame, 10, over, || true));
+    assert_eq!(made(false), Some(10 + PUT_OFF_FRAMES));
+    // Past the budget: not put off.
+    assert_eq!(made(true), Some(10));
+    // No frame begins: still made as soon as nothing waits.
+    assert!((0..100).all(|_| !pass_now(11, 10, false, || true)) && pass_now(11, 10, false, || false));
+}
+
+#[test]
+fn the_store_looks_at_the_first_submission_of_each_frame_alone() {
+    let looked = AtomicU64::new(u64::MAX);
+    let looks: Vec<bool> = [0, 0, 0, 1, 1, 4, 4].into_iter().map(|frame| look_now(&looked, frame)).collect();
+    assert_eq!(looks, [true, false, false, true, false, true, false]);
+}

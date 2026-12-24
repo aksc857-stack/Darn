@@ -67,13 +67,19 @@ pub type Made = HashMap<u64, [u8; 16]>;
 
 /// A hash of all a translation gives the host for one shader: its code and what the
 /// host's root signature is made from. Two translators that give the same have
-/// the same pipelines and blobs (`super::blobs::name` hashes the code).
-fn made_hash(shader: darner_shader::emit::HostShader) -> [u8; 16] {
+/// the same pipelines and blobs (`super::blobs::name` hashes the code). With our own code for
+/// the program (`replaced`, `shader_replace::content`) that is what the pipeline is made of:
+/// without it in the hash, an update that changed only that code left the marks, and the
+/// pipelines were compiled in play. One without such code keeps the marks it had.
+fn made_hash(shader: darner_shader::emit::HostShader, replaced: Option<[u8; 32]>) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(&(shader.dxil.len() as u64).to_le_bytes());
     h.update(&shader.dxil);
     let rest = darner_shader::emit::HostShader { dxil: Vec::new(), ..shader };
     h.update(format!("{rest:?}").as_bytes());
+    if let Some(replaced) = replaced {
+        h.update(&replaced);
+    }
     h.finalize().as_bytes()[..16].try_into().expect("16 bytes")
 }
 
@@ -265,7 +271,8 @@ fn read_index(dir: &Path) -> io::Result<Index> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{INDEX_FILE}: {what}"));
     let index = Index::decode(&std::fs::read(dir.join(INDEX_FILE))?).ok_or_else(|| bad("not a whole index"))?;
     let len = |file: &str| std::fs::metadata(dir.join(file)).map_or(0, |m| m.len());
-    if len(created::FILE) != index.list_len || len(created::SHADERS_FILE) != index.shaders_len {
+    // (Both only ever grow, and a game that runs beside the preload adds to them.)
+    if len(created::FILE) < index.list_len || len(created::SHADERS_FILE) < index.shaders_len {
         return Err(bad("the list changed since it was written"));
     }
     Ok(index)
@@ -304,7 +311,7 @@ pub fn translate(dir: &Path, threads: usize, slot: impl Fn(usize, usize, &dyn Fn
                         // The translation depends on the host's view heap (`probe_view_limit`).
                         crate::descriptor::host::probe_view_limit();
                         crate::shader_cache::host_shader(&container)
-                            .map(|shader| made.lock().unwrap_or_else(|e| e.into_inner()).insert(short, made_hash(shader)))
+                            .map(|shader| made.lock().unwrap_or_else(|e| e.into_inner()).insert(short, made_hash(shader, crate::shader_replace::content(&container))))
                             .is_ok()
                     });
                     failed.fetch_add(usize::from(!ok), Ordering::Relaxed);
@@ -342,6 +349,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         };
         bodies.push(body);
     }
+    let mut names = Vec::new();
     let mut states = GraphicsStates::default();
     for (&n, body) in which.iter().zip(&bodies) {
         let Some(listed) = body.as_deref().and_then(created::listed) else { continue };
@@ -355,13 +363,17 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let made = shaders.len() == listed.shaders().len() && {
             let (graphics, described) = listed.graphics_cached(&mut states);
             let p = Arc::new(Pending::new_described(shaders, graphics, described));
-            let made = super::make::make_for_preload(&p);
+            let made = super::make::make_for_preload(&p, &mut names);
             if made && quads.contains(p.key()) {
-                super::make::make_for_preload(&Pending::quad_of(&p));
+                super::make::make_for_preload(&Pending::quad_of(&p), &mut names);
             }
             made
         };
         each(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+    // For the first start with them; without it that start describes them once more.
+    if let Err(e) = super::manifest::append_part(&names) {
+        tracing::warn!(error = %e, "pipeline warm manifest: the preload's names are not kept");
     }
     Ok(())
 }
@@ -398,6 +410,75 @@ pub fn finish() -> u64 {
         std::thread::sleep(Duration::from_millis(100));
     }
     super::blobs::queued_writes() + super::blobs::failed_writes()
+}
+
+/// The number of how the layer describes a pipeline to the host: raise it when a change alters
+/// what most of them are created with, so that a start preloads once more.
+pub(super) const PIPELINES: u32 = 1;
+
+/// What a finished preload stands for beside the card and its driver, before the host device is
+/// made: how shaders are translated and pipelines described (their numbers and the
+/// environment's switches), our own shaders and the D3D12 runtime. The same for every build that
+/// changes none of them. `None` when our shaders or the runtime cannot be read.
+pub fn kept_id() -> Option<String> {
+    let mut h = blake3::Hasher::new();
+    h.update(&PIPELINES.to_le_bytes());
+    h.update(&darner_shader::revision::identity());
+    h.update(&darner_shader::revision::rules_identity());
+    h.update(&darner_shader::emit::loop_limit().to_le_bytes());
+    h.update(&darner_shader::emit::shader_opt().to_le_bytes());
+    for name in darner_shader::SWITCHES.iter().chain(&["DARNER_HOST_FLOAT", "DARNER_SHADER_REPLACE"]) {
+        // (the folder our shaders are in is named by them already: only that it is off counts)
+        let value = std::env::var_os(name).filter(|v| *name != "DARNER_SHADER_REPLACE" || v == "0" || v == "off");
+        h.update(name.as_bytes());
+        h.update(&[u8::from(value.is_some())]);
+        h.update(value.unwrap_or_default().as_encoded_bytes());
+        h.update(&[0]);
+    }
+    h.update(&crate::shader_replace::all_content()?);
+    h.update(&super::manifest::runtime_identity()?);
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// Takes the switches the warm manifest is named by, before the start hands them on
+/// (`super::manifest::env_taken`).
+pub fn take_env() {
+    super::manifest::env_taken();
+}
+
+/// What a finished set of translations is kept under (`shader_cache::settled`), as 16 hex digits:
+/// what the player chose and the PC has, and nothing an update changes by itself. A switch not set
+/// counts as absent, so a new one, or another default, leaves the name. The screen effects left
+/// out are not in it: the set names those per program, and only the few that have them are made
+/// again. To be asked before the host device is made, as [`kept_id`]: the runtime counts as the
+/// modules loaded at that moment.
+pub fn settled_id() -> Option<String> {
+    let (card, driver) = crate::smallcard::card_and_driver().filter(|&(_, driver)| driver != 0)?;
+    let mut h = blake3::Hasher::new();
+    h.update(&PIPELINES.to_le_bytes());
+    h.update(card.as_bytes());
+    h.update(&[0]);
+    h.update(&driver.to_le_bytes());
+    for name in darner_shader::SWITCHES.iter().chain(&["DARNER_HOST_FLOAT", "DARNER_SHADER_REPLACE"]) {
+        if let Some(value) = std::env::var_os(name).filter(|v| *name != "DARNER_SHADER_REPLACE" || v == "0" || v == "off") {
+            h.update(name.as_bytes());
+            h.update(b"=");
+            h.update(value.as_encoded_bytes());
+            h.update(&[0]);
+        }
+    }
+    h.update(&super::manifest::runtime_identity()?);
+    Some(h.finalize().to_hex().as_str()[..16].to_owned())
+}
+
+/// Every pipeline of the preload just done is made: names its translations in `file`, for the
+/// starts after an update (`shader_cache::settled`). How many it names.
+pub fn settle(dir: &Path, file: &Path) -> io::Result<usize> {
+    let index = read_index(dir)?;
+    let mut store = File::open(dir.join(created::SHADERS_FILE))?;
+    let mut places: Vec<Place> = index.shaders.values().copied().collect();
+    places.sort_unstable();
+    crate::shader_cache::settled::write(file, places.into_iter().filter_map(|(at, len)| read_at(&mut store, at, len).ok()))
 }
 
 /// What the pipelines made here are made for, as 16 hex digits: the
@@ -508,15 +589,20 @@ mod tests {
         std::fs::write(dir.join(created::FILE), file(created::TAG, &[&record(&[(5, short)]), &record(&[(5, 1)])])).unwrap();
         let entries = entries(&dir).unwrap();
         let index = read_index(&dir);
-        // Written again with one more record, the list no longer fits the index.
+        // One more record at its end, as a game played beside the preload adds: the index still
+        // names the first two. A list shorter than the one it was written for no longer fits it.
         std::fs::write(dir.join(created::FILE), file(created::TAG, &[&record(&[(5, short)]), &record(&[(5, 1)]), &record(&[(5, 2)])])).unwrap();
+        let grown = read_index(&dir);
+        std::fs::write(dir.join(created::FILE), file(created::TAG, &[&record(&[(5, short)])])).unwrap();
         let stale = read_index(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.compute));
         assert_eq!(entries.iter().map(|e| e.stored).collect::<Vec<_>>(), [true, false]);
         assert_ne!(entries[0].key, entries[1].key);
-        assert_eq!(index.unwrap().records.len(), 2);
+        let index = index.unwrap();
+        assert_eq!(index.records.len(), 2);
+        assert_eq!(grown.unwrap(), index);
         assert!(stale.is_err());
     }
 

@@ -324,6 +324,8 @@ pub(super) struct Canvas {
     bitmap: *mut c_void,
     old_bitmap: *mut c_void,
     bits: *mut u8,
+    /// The fonts made for this picture, each once ([`Canvas::with_face`]).
+    fonts: Vec<(Face, *mut c_void)>,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -365,7 +367,7 @@ impl Canvas {
             }
             let old_bitmap = SelectObject(hdc, bitmap);
             SetBkMode(hdc, TRANSPARENT);
-            Some(Canvas { hdc, bitmap, old_bitmap, bits: bits.cast::<u8>(), width, height })
+            Some(Canvas { hdc, bitmap, old_bitmap, bits: bits.cast::<u8>(), fonts: Vec::new(), width, height })
         }
     }
 
@@ -439,15 +441,36 @@ impl Canvas {
     pub(super) fn shade(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), left: Rgb, right: Rgb, alpha_left: f32, alpha_right: f32) {
         let (w, h) = (self.width as i32, self.height as i32);
         let span = (x1 - x0).max(1.0);
-        let buf = self.pixels_mut();
-        for py in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
-            let cover_y = ((py + 1) as f32).min(y1) - (py as f32).max(y0);
-            for px in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+        let from = (x0.floor() as i32).max(0);
+        // Each column's colour, and its alpha before the row's cover: the same in every row. (They
+        // were worked out for each pixel: the box's ground alone is millions of them at 4K.)
+        let columns: Vec<(Rgb, f32)> = (from..(x1.ceil() as i32).min(w))
+            .map(|px| {
                 let cover_x = ((px + 1) as f32).min(x1) - (px as f32).max(x0);
                 let t = ((px as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
-                let alpha = (alpha_left + (alpha_right - alpha_left) * t) * cover_x.clamp(0.0, 1.0) * cover_y.clamp(0.0, 1.0);
-                let at = (py * w + px) as usize * 4;
-                over(&mut buf[at..at + 4], mix(left, right, t), alpha);
+                (mix(left, right, t), (alpha_left + (alpha_right - alpha_left) * t) * cover_x.clamp(0.0, 1.0))
+            })
+            .collect();
+        if columns.is_empty() {
+            return;
+        }
+        // Where every pixel of a whole row is solid, the row's bytes, copied.
+        let solid: Option<Vec<u8>> = columns
+            .iter()
+            .all(|&(_, alpha)| alpha >= 1.0)
+            .then(|| columns.iter().flat_map(|&((r, g, b), _)| [b, g, r, 0xFF]).collect());
+        let buf = self.pixels_mut();
+        for py in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+            let cover_y = (((py + 1) as f32).min(y1) - (py as f32).max(y0)).clamp(0.0, 1.0);
+            let at = (py * w + from) as usize * 4;
+            let row = &mut buf[at..at + columns.len() * 4];
+            match &solid {
+                Some(solid) if cover_y >= 1.0 => row.copy_from_slice(solid),
+                _ => {
+                    for (px, &(colour, alpha)) in row.chunks_exact_mut(4).zip(&columns) {
+                        over(px, colour, alpha * cover_y);
+                    }
+                }
             }
         }
     }
@@ -508,14 +531,33 @@ impl Canvas {
 
     /// Runs `drawn` with `face` picked into the picture's device context.
     fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
+        let font = self.font(face);
+        // SAFETY: the picture's device context and a font of ours that lives as long as it does,
+        // picked for the call; without a font the context's own draws.
+        unsafe {
+            let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
+            let out = drawn(self.hdc);
+            if !font.is_null() {
+                SelectObject(self.hdc, old);
+            }
+            out
+        }
+    }
+
+    /// `face`'s font, made at its first use in this picture: a menu has a hundred texts and more in
+    /// a dozen faces, and a font was made and deleted for each. Null if Windows makes none.
+    fn font(&mut self, face: Face) -> *mut c_void {
+        if let Some(&(_, font)) = self.fonts.iter().find(|(f, _)| *f == face) {
+            return font;
+        }
         let (name, stand_in) = host_face(face.name);
         let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
         let px = face.px.max(SMALLEST);
         let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
-        // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a
-        // terminated string that outlives the call.
-        unsafe {
-            let font = CreateFontW(
+        // SAFETY: `name` is a terminated string that outlives the call; the font is ours, deleted
+        // with the picture.
+        let font = unsafe {
+            CreateFontW(
                 -(px as i32),
                 width,
                 0,
@@ -530,15 +572,12 @@ impl Canvas {
                 ANTIALIASED_QUALITY,
                 0,
                 name.as_ptr(),
-            );
-            let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
-            let out = drawn(self.hdc);
-            if !font.is_null() {
-                SelectObject(self.hdc, old);
-                DeleteObject(font);
-            }
-            out
+            )
+        };
+        if !font.is_null() {
+            self.fonts.push((face, font));
         }
+        font
     }
 
     /// How wide `text` is in `face`, in pixels.
@@ -711,11 +750,15 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        // SAFETY: the objects `new` made, given back in the order they were taken.
+        // SAFETY: the objects `new` made, given back in the order they were taken, and the fonts,
+        // none of them picked into the context between calls.
         unsafe {
             SelectObject(self.hdc, self.old_bitmap);
             DeleteObject(self.bitmap);
             DeleteDC(self.hdc);
+            for &(_, font) in &self.fonts {
+                DeleteObject(font);
+            }
         }
     }
 }
@@ -831,6 +874,37 @@ mod tests {
 
     /// Text is drawn where it is put, in its colour, and measured as wide as it is drawn:
     /// right-aligned text ends at its edge, and Consolas gives every character the same width.
+    /// The pictures of [`Canvas::shade`] are those of the plain formula, pixel by pixel.
+    #[test]
+    fn shading_by_columns_gives_the_same_pixels() {
+        let (left, right) = ((13, 10, 24), (201, 77, 5));
+        for (area, al, ar) in [
+            ((0.0, 0.0, 64.0, 40.0), 1.0, 1.0),
+            ((3.3, 2.6, 41.7, 30.2), 1.0, 1.0),
+            ((-5.0, -3.5, 90.0, 12.5), 0.9, 0.1),
+            ((10.0, 5.0, 11.2, 9.5), 1.0, 1.0),
+            ((70.0, 5.0, 80.0, 9.5), 1.0, 1.0),
+        ] {
+            let mut c = Canvas::new(64, 40).expect("a picture");
+            c.clear((40, 90, 160));
+            c.shade(area, left, right, al, ar);
+            let (x0, y0, x1, y1): (f32, f32, f32, f32) = area;
+            for y in 0..40u32 {
+                for x in 0..64u32 {
+                    let mut px = [160, 90, 40, 0xFF];
+                    let (fx, fy) = (x as f32, y as f32);
+                    if fx >= x0.floor() && fx < x1.ceil() && fy >= y0.floor() && fy < y1.ceil() {
+                        let cover = ((fx + 1.0).min(x1) - fx.max(x0)).clamp(0.0, 1.0);
+                        let t = ((fx + 0.5 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+                        let alpha = (al + (ar - al) * t) * cover * ((fy + 1.0).min(y1) - fy.max(y0)).clamp(0.0, 1.0);
+                        over(&mut px, mix(left, right, t), alpha);
+                    }
+                    assert_eq!(c.pixel(x, y), (px[2], px[1], px[0]), "{area:?} at {x}, {y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn text_is_drawn_and_measured() {
         let mut c = Canvas::new(200, 40).expect("a canvas");

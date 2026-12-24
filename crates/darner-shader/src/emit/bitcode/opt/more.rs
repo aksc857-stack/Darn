@@ -1,5 +1,5 @@
 //! More clean-up passes, each behind a pass bit of its own ([`super::WATERFALL`] to
-//! [`super::BARRIERS`]), none of them in [`super::DEFAULT`]: `DARNER_OPT_MORE` (on by
+//! [`super::FENCES`]), none of them in [`super::DEFAULT`]: `DARNER_OPT_MORE` (on by
 //! default) adds them all. Every one is exact: the module computes the same values and has
 //! the same effects for every input. Each asks for proof before it changes anything:
 //!
@@ -12,21 +12,27 @@
 //!   assumption about the host's tables);
 //! - [`super::SCAN`]: only in programs that require waves of 32; the records are shared out
 //!   over the lanes that run (not over every lane of the wave), and the first record is looked
-//!   at even when the count is 0, as the loop did.
+//!   at even when the count is 0, as the loop did;
+//! - [`super::VALUES`]: the values an integer can have, from the program's constants and what
+//!   its branches let through, 16 at most ([`values`]); any more, or one from elsewhere, and
+//!   everything made of it stays;
+//! - [`super::FENCES`]: only when no UAV read or write, whoever put it there, can run before
+//!   any of the program's UAV fences; what the pass does not know counts as a write.
 //!
 //! [`super::CFG`] has no pass here: [`super::FOLD`]'s own `simplify_cfg` does that work in
 //! every round. Credits: `NOTICE.md`.
 
 use super::super::{Attr, Bin, Cast, Const, FxHashMap, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
 use super::{
-    BARRIERS, DIAMONDS, Effect, HEAP_HOIST, LINEAR, NARROW, SCAN, SELECT_TREES, WATERFALL, WAVE_UNIFORM, WIDE, map_operands,
-    mask, resolve,
+    BARRIERS, DIAMONDS, Effect, FENCES, HEAP_HOIST, LINEAR, NARROW, SCAN, SELECT_TREES, VALUES, WATERFALL, WAVE_UNIFORM,
+    WIDE, map_operands, mask, resolve,
 };
 
 mod lanes;
 mod scan;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+mod values;
 
 impl Module {
     /// The passes of [`super::Module::optimise_in`]'s rounds: whether one changed anything.
@@ -50,6 +56,9 @@ impl Module {
         if passes & SCAN != 0 && wave32 {
             changed |= self.rewrite_interval_scan_loops();
         }
+        if passes & VALUES != 0 {
+            changed |= self.fold_few_values();
+        }
         changed
     }
 
@@ -66,22 +75,165 @@ impl Module {
         }
     }
 
-    /// [`super::NARROW`] and [`super::BARRIERS`], after dead code.
+    /// [`super::NARROW`], [`super::BARRIERS`] and [`super::FENCES`], after dead code.
     pub(super) fn more_last(&mut self, passes: u32) {
         if self.blocks.is_empty() {
             return;
         }
         if passes & NARROW != 0 {
             self.narrow_raw_loads();
+            self.drop_idle_clamps();
         }
         if passes & BARRIERS != 0 {
             self.dedup_barriers();
+        }
+        // (after `dedup_barriers`: a barrier of mode 11 covers more of its neighbours)
+        if passes & FENCES != 0 {
+            self.drop_idle_uav_fences();
+        }
+    }
+
+    /// Takes off each `UMin(x, k)` whose `x` is at most `k` anyway ([`Module::upper_bound`]):
+    /// most are the 2 GiB clamp of a raw buffer's address. Last, as other passes know an
+    /// address by its clamp.
+    fn drop_idle_clamps(&mut self) {
+        let mut repl = vec![None; self.insts.len()];
+        let mut any = false;
+        for b in &self.blocks {
+            for &i in &b.body {
+                if let Some((x, k)) = self.umin_limit(&self.insts[i as usize].op)
+                    && self.upper_bound(x, 8) <= k
+                {
+                    repl[i as usize] = Some(x);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            for b in &mut self.blocks {
+                b.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+            // (A declaration without a call is refused by the validator.)
+            self.drop_unused_functions();
+        }
+    }
+
+    /// Takes off the check of each sum that cannot pass 2^32 anyway: `off + shift < shift ? off : off + shift` (`lower.rs` `shifted`) is
+    /// the sum where the bounds of both say so, as for a place the code fixes and a shift of 12 bytes at most. Then the clamps idle by it.
+    pub(crate) fn drop_idle_wraps(&mut self) {
+        let mut repl = vec![None; self.insts.len()];
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Select(wrapped, off, sum) = self.insts[i as usize].op else { continue };
+            let Some(&Op::Cmp(pred::IULT, checked, by)) = self.op_of(wrapped) else { continue };
+            let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(sum) else { continue };
+            if checked == sum
+                && ((p, q) == (off, by) || (q, p) == (off, by))
+                && self.int_bits(self.insts[i as usize].ty) == Some(32)
+                && self.upper_bound(off, 8) + self.upper_bound(by, 8) <= u64::from(u32::MAX)
+            {
+                repl[i as usize] = Some(sum);
+            }
+        }
+        if repl.iter().all(Option::is_none) {
+            return;
+        }
+        for b in &mut self.blocks {
+            b.body.retain(|&i| repl[i as usize].is_none());
+        }
+        self.rewrite_values(&repl);
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
+        self.drop_idle_clamps();
+    }
+
+    /// The reads of one raw view share the bound of their addresses. A read at `off` of a view that begins `shift` bytes early is
+    /// `UMin(off + shift < shift ? off : off + shift, L)` (`lower.rs` `shifted`, `shader.rs` `op`): four instructions each. With
+    /// `s = UMin(shift, L)` it is `UMin(off, L - s) + s` for every `off` and every `shift` below 2 GiB, and `s` and `L - s` are made
+    /// once, behind `shift`. (A sum of such a `shift` wraps only where `off` is past `L` itself.) The host sees to that `shift`
+    /// (`emit::set_lean`); with a larger one a small `off` would give `L`. Last, as other passes know an address by its clamp. (After
+    /// Vodka's `share_view_shift_bounds`, which asks the program for proof of a small `shift`.)
+    pub(crate) fn share_address_bounds(&mut self) {
+        const LIMIT: u64 = 0x7fff_ffc0;
+        let mut reads: FxHashMap<u32, Vec<(u32, V)>> = FxHashMap::default();
+        for b in &self.blocks {
+            for &i in &b.body {
+                let Some((x, LIMIT)) = self.umin_limit(&self.insts[i as usize].op) else { continue };
+                let Some(&Op::Select(wrapped, off, sum)) = self.op_of(x) else { continue };
+                let Some(&Op::Cmp(pred::IULT, checked, V::Inst(shift))) = self.op_of(wrapped) else { continue };
+                let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(sum) else { continue };
+                let by = V::Inst(shift);
+                if checked == sum && ((p, q) == (off, by) || (q, p) == (off, by)) {
+                    reads.entry(shift).or_default().push((i, off));
+                }
+            }
+        }
+        // (One read alone has as many instructions either way.)
+        reads.retain(|_, r| r.len() > 1);
+        if reads.is_empty() {
+            return;
+        }
+        let limit = self.i32(LIMIT as u32);
+        let i32t = self.int(32);
+        let mut bounded: FxHashMap<u32, (V, V)> = FxHashMap::default();
+        for b in 0..self.blocks.len() {
+            let mut at = 0;
+            let phis = self.blocks[b].phis.clone();
+            for shift in phis {
+                if reads.contains_key(&shift) {
+                    bounded.insert(shift, self.bound_shift(b, &mut at, shift, limit, i32t));
+                }
+            }
+            while let Some(&i) = self.blocks[b].body.get(at) {
+                at += 1;
+                if reads.contains_key(&i) {
+                    bounded.insert(i, self.bound_shift(b, &mut at, i, limit, i32t));
+                }
+            }
+        }
+        let of_read: FxHashMap<u32, (V, V, V)> = reads
+            .iter()
+            .filter_map(|(shift, r)| bounded.get(shift).map(|&(s, room)| r.iter().map(move |&(i, off)| (i, (off, s, room)))))
+            .flatten()
+            .collect();
+        for b in 0..self.blocks.len() {
+            let mut at = 0;
+            while let Some(&i) = self.blocks[b].body.get(at) {
+                if let Some(&(off, s, room)) = of_read.get(&i) {
+                    let within = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, room]);
+                    self.place_last(b, &mut at);
+                    self.insts[i as usize].op = Op::Bin(Bin::Add, within, s);
+                }
+                at += 1;
+            }
+        }
+        // (what checked each sum is read by nothing now)
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
+        self.drop_unused_functions();
+    }
+
+    /// `UMin(shift, limit)` and `limit` less that, at place `at` of block `b`.
+    fn bound_shift(&mut self, b: usize, at: &mut usize, shift: u32, limit: V, i32t: Ty) -> (V, V) {
+        let s = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[V::Inst(shift), limit]);
+        self.place_last(b, at);
+        let room = self.bin(b, Bin::Sub, limit, s);
+        self.place_last(b, at);
+        (s, room)
+    }
+
+    /// Moves the last instruction of block `b` to place `at`, which is behind it then.
+    fn place_last(&mut self, b: usize, at: &mut usize) {
+        let body = &mut self.blocks[b].body;
+        if let Some(last) = body.pop() {
+            body.insert(*at, last);
+            *at += 1;
         }
     }
 
     // ---- shared helpers ----
 
-    fn op_of(&self, v: V) -> Option<&Op> {
+    pub(super) fn op_of(&self, v: V) -> Option<&Op> {
         let V::Inst(i) = v else { return None };
         Some(&self.insts[i as usize].op)
     }
@@ -106,7 +258,7 @@ impl Module {
 
     /// Everything that read a replaced value reads its replacement; replaced joins leave
     /// their blocks.
-    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+    pub(in crate::emit::bitcode) fn rewrite_values(&mut self, repl: &[Option<V>]) {
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
@@ -140,7 +292,7 @@ impl Module {
     }
 
     /// A call of `dx.op.<suffix>` (declared on first use) in `block`.
-    fn emit_dx_op(&mut self, block: usize, suffix: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
+    pub(super) fn emit_dx_op(&mut self, block: usize, suffix: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let i32t = self.int(32);
         let mut params = Vec::with_capacity(args.len() + 1);
         params.push(i32t);
@@ -320,6 +472,47 @@ impl Module {
             Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
             _ => false,
         }
+    }
+
+    /// The low 4 bits of `v` where they are the same whatever the program computes.
+    fn low_nibble(&self, v: V, depth: u32) -> Option<u32> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some(k as u32 & 15);
+        }
+        let next = depth.checked_sub(1)?;
+        let of = |x| self.low_nibble(x, next);
+        let r = match *self.op_of(v)? {
+            Op::Bin(Bin::Shl, x, s) => match self.int_k(s)? {
+                (32, 4..=31) => 0,
+                (32, s @ 0..=3) => of(x)? << s,
+                _ => return None,
+            },
+            Op::Bin(Bin::Add, a, b) => of(a)?.wrapping_add(of(b)?),
+            Op::Bin(Bin::Sub, a, b) => of(a)?.wrapping_sub(of(b)?),
+            Op::Bin(Bin::Or, a, b) => of(a)? | of(b)?,
+            Op::Bin(Bin::Xor, a, b) => of(a)? ^ of(b)?,
+            // a 0 on either side is enough
+            Op::Bin(Bin::And | Bin::Mul, a, b) if of(a) == Some(0) || of(b) == Some(0) => 0,
+            Op::Bin(Bin::And, a, b) => of(a)? & of(b)?,
+            Op::Bin(Bin::Mul, a, b) => of(a)? * of(b)?,
+            _ => return None,
+        };
+        Some(r & 15)
+    }
+
+    /// For a byte address `at` whose place in its 16-byte row is known: that place, and, of a sum
+    /// of `x` and a constant, `x` and the constant that gives the row's first byte.
+    pub(in crate::emit) fn row_place(&self, at: V) -> Option<(u32, Option<(V, u32)>)> {
+        let place = self.low_nibble(at, 8)?;
+        let sum = match self.op_of(at) {
+            Some(&Op::Bin(Bin::Add, a, b)) => match (self.int_k(a), self.int_k(b)) {
+                (None, Some((32, k))) => Some((a, k)),
+                (Some((32, k)), None) => Some((b, k)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Some((place, sum.map(|(x, k)| (x, (k as u32).wrapping_sub(place)))))
     }
 
     /// The trailing zero bits `v` surely has (a constant's, or a shift's, product's or
@@ -821,6 +1014,115 @@ impl Module {
                 body
             };
         }
+    }
+
+    // ---- UAV fences ([`FENCES`]) ----
+
+    /// [`FENCES`]: every barrier of mode 11 (the group meets, with a UAV fence and a group
+    /// memory fence) becomes one of mode 9 (no UAV fence), if no lane can have touched a UAV
+    /// when it comes to any UAV fence of the program.
+    ///
+    /// A UAV fence orders the UAV accesses its lanes made before it against those they make
+    /// after it. With none before, there is nothing to order or to make visible. This holds
+    /// for globally coherent views too: what another group wrote is ordered against this
+    /// group's reads only once this group has seen something of it, by a UAV read or an
+    /// atomic, and that is an access before the fence. Reads count for this reason, and
+    /// because a lane may write after the fence what another lane read before it.
+    ///
+    /// Reads through a view known to be read-only hold no fence: a UAV fence orders UAV
+    /// accesses alone, so it never promised anything of them, and the host has no state in
+    /// which one resource is read through such a view and written through a UAV at once.
+    ///
+    /// All of the program's fences or none: lanes of a group that meet at different barriers
+    /// are then in the same position, whichever way each of them came.
+    fn drop_idle_uav_fences(&mut self) {
+        let effects = self.effects();
+        let touches: Vec<bool> =
+            self.blocks.iter().map(|blk| blk.body.iter().any(|&i| self.may_touch_uav(&effects, i))).collect();
+        // Per block: whether a UAV access may have run when a lane enters it, over every way
+        // there (round a loop as well); `None` where no lane comes.
+        let mut entry: Vec<Option<bool>> = vec![None; self.blocks.len()];
+        entry[0] = Some(false);
+        let mut work = vec![0usize];
+        while let Some(b) = work.pop() {
+            let out = Some(entry[b] == Some(true) || touches[b]);
+            for &s in successors(self.blocks[b].term).iter() {
+                // (`None` < `Some(false)` < `Some(true)`: each block is gone through twice at most)
+                if entry[s] < out {
+                    entry[s] = out;
+                    work.push(s);
+                }
+            }
+        }
+        let mut idle = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let Some(mut touched) = entry[b] else { continue };
+            for &i in &blk.body {
+                if !self.is_barrier(i) {
+                    touched |= self.may_touch_uav(&effects, i);
+                    continue;
+                }
+                // Bits 1 and 2: the UAV fences, of the whole device and of the group.
+                match self.barrier_mode(i) {
+                    Some(mode) if mode & 6 == 0 => {}
+                    Some(mode) if !touched => {
+                        if mode == 11 {
+                            idle.push(i);
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        }
+        if idle.is_empty() {
+            return;
+        }
+        let mode = self.i32(9);
+        for i in idle {
+            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                args[1] = mode;
+            }
+        }
+    }
+
+    fn is_barrier(&self, i: u32) -> bool {
+        matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.barrier")
+    }
+
+    /// Whether `i` may read or write a UAV: any call with an effect but a barrier, and any
+    /// read of memory but through a view known to be read-only. (A pointer is to group memory
+    /// or the lane's own: DXIL has none to a UAV.)
+    fn may_touch_uav(&self, effects: &[Effect], i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        if name == "dx.op.barrier" || name.starts_with("dx.op.createHandle") {
+            return false;
+        }
+        match effects[*f as usize] {
+            Effect::Pure | Effect::Lanes => false,
+            Effect::Reads => !args.get(1).is_some_and(|&view| self.read_only_view(view)),
+            Effect::Writes => true,
+        }
+    }
+
+    /// Whether `view` is a handle annotated in place as no UAV (bit 12 of the first word of
+    /// its properties clear).
+    fn read_only_view(&self, view: V) -> bool {
+        let Some(Op::Call(f, args)) = self.op_of(view) else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        words.first().and_then(|&w| self.int_k(V::Const(w))).is_some_and(|(bits, k)| bits == 32 && k & 0x1000 == 0)
     }
 
     // ---- control flow ([`DIAMONDS`], [`LINEAR`]) ----

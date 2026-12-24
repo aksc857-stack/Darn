@@ -91,7 +91,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -992,6 +992,12 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
 
+/// Whether the frame's depth and motion vectors are copied whatever the neural pass wants:
+/// for frame generation, Streamline's too, or for Frame Warp.
+pub(crate) fn copies_for_others() -> bool {
+    generated_each() != 0 || (crate::slfg::live() && asked() != 0) || crate::dlss::framewarp::wanted()
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -1000,11 +1006,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     // The neural pass at the present (`crate::dlss::neural`) reads the same copies,
     // and so does Frame Warp (`crate::dlss::framewarp`).
-    if generated_each() == 0
-        && !(crate::slfg::live() && asked() != 0)
-        && !crate::dlss::neural::enabled()
-        && !crate::dlss::framewarp::wanted()
-    {
+    if !copies_for_others() && !crate::dlss::neural::enabled() {
         return;
     }
     let _zone = darner_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1410,6 +1412,10 @@ unsafe impl Send for NgxFeature {}
 unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+/// Microseconds the title's present waited for [`PRESENTING`] (which the
+/// pacer holds while it shows a picture) since the start, for the hitch line
+/// (`crate::host`'s `long_frame`); nothing zeroes it.
+pub(crate) static LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
@@ -1478,10 +1484,12 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    /// `textures`: the title textures the list uses ([`Host::run_own`]).
     fn run(
         &mut self,
         host: &Host,
         name: &'static str,
+        textures: impl IntoIterator<Item = usize>,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         let (finished, _) = self.reclaim();
@@ -1528,7 +1536,7 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                host.run_own(&own.list, &self.fence, self.sent + 1, textures)
             })()
         };
         match ran {
@@ -1692,8 +1700,11 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = darner_tracy::zone!("frame generation: swap chain Present");
+        let called = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::PRESENT_US.fetch_add(called.elapsed().as_micros() as u64, Relaxed);
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -2006,7 +2017,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    let picture = DXGI_FORMAT(e.pictures.made_for.2);
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(crate::fsrfg::hdr(picture, crate::hdr::hdr_active())));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -2275,6 +2287,9 @@ fn switch(
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
+        // Off for good, not held: a movie or a pause comes as `plain` frames
+        // ([`present`]) and never here.
+        crate::hudless::forget();
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -2300,6 +2315,9 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    if !crate::hudless::needed(wanted, Some(generator)) {
+        crate::hudless::forget();
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2336,7 +2354,9 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let lock_asked = Instant::now();
     let mut presenting = held(&PRESENTING);
+    LOCK_WAIT_US.fetch_add(lock_asked.elapsed().as_micros() as u64, Relaxed);
     let _zone = darner_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2453,9 +2473,10 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let used = std::iter::once(shown).chain(over.iter().map(|plane| plane.0)).map(|t| std::ptr::from_ref(t) as usize);
+    let ran = p.run(host, CARD_KEPT, used, |list, zones| {
         // The neural pass first: the picture kept and generated from is its result.
-        crate::dlss::neural::at_present(host, list, shown, size);
+        crate::dlss::neural::at_present(host, list, shown, size, &|name| zones.mark(list, name.unwrap_or(CARD_KEPT)));
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2634,8 +2655,20 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run: the title's textures it copied too, which the
+    // title may release while it is in the air (`crate::host::retire` counts no list of ours).
+    let titles: Vec<ID3D12Resource> =
+        std::iter::once(&shown.texture).chain(over.iter().map(|plane| &plane.0.texture)).cloned().collect();
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), titles)));
+    if !ran {
+        // (The caller's list, which runs behind those before it, takes the pass along.)
+        crate::dlss::neural::not_run();
+        crate::dlss::framewarp::not_run();
+    } else {
+        for left in [crate::dlss::neural::left(), crate::sharpen::left()].into_iter().flatten() {
+            p.retire(left);
+        }
+    }
     if !warp_keep.is_empty() || field_recorded {
         p.retire(Box::new((warp_keep, field.as_ref().filter(|_| field_recorded).cloned())));
     }
@@ -2860,7 +2893,8 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs",
+         start {} DLSS features and {} FSR contexts made, {} input copy pairs; of its lists sent while compute \
+         work was in the air ({:.2} per frame), {:.2} waited for such work on the shown picture or a plane",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -2882,6 +2916,8 @@ pub(crate) fn report(frames: f64) {
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
+        take(&crate::host::OWN_BEHIND[0]) / frames,
+        take(&crate::host::OWN_BEHIND[1]) / frames,
     );
 }
 

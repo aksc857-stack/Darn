@@ -4,14 +4,15 @@
 
 use super::super::super::{Attr, Bin, Cast, Const, Module, Op, Term, V, pred};
 use super::super::{
-    ALL, BARRIERS, CFG, DEAD, DEFAULT, DIAMONDS, FOLD, HEAP_HOIST, LINEAR, LOADS, MORE, NARROW, REUSE, SCAN, SELECT_TREES,
-    WATERFALL, WAVE_UNIFORM, WIDE, mask, signed,
+    ALL, BARRIERS, CFG, DEAD, DEFAULT, DIAMONDS, FENCES, FOLD, GUARDS, HEAP_HOIST, LINEAR, LOADS, MORE, NARROW, REUSE, SCAN,
+    SELECT_TREES, VALUES, WATERFALL, WAVE_UNIFORM, WIDE, mask, signed,
 };
 use crate::emit::shader::Shader;
 
 /// Every bit of [`MORE`], one by one.
-const BITS: [u32; 11] =
-    [WATERFALL, WIDE, SCAN, HEAP_HOIST, WAVE_UNIFORM, NARROW, CFG, DIAMONDS, LINEAR, SELECT_TREES, BARRIERS];
+const BITS: [u32; 13] = [
+    WATERFALL, WIDE, SCAN, HEAP_HOIST, WAVE_UNIFORM, NARROW, CFG, DIAMONDS, LINEAR, SELECT_TREES, BARRIERS, VALUES, FENCES,
+];
 
 #[test]
 fn the_bits_are_the_extra_passes_and_none_is_in_the_default() {
@@ -27,15 +28,15 @@ fn the_bits_are_the_extra_passes_and_none_is_in_the_default() {
 }
 
 /// `main` with one block and a function of each kind of effect.
-struct Kit {
-    m: Module,
-    b: usize,
+pub(in super::super) struct Kit {
+    pub m: Module,
+    pub b: usize,
     pure: V,
     reads: V,
-    writes: V,
+    pub writes: V,
 }
 
-fn kit() -> Kit {
+pub(in super::super) fn kit() -> Kit {
     let mut m = Module::default();
     let i32t = m.int(32);
     let void = m.void();
@@ -70,7 +71,7 @@ fn calls_reached(m: &Module, name: &str) -> usize {
 
 /// Runs `m` on `inputs`: the stores it makes, in order (and how it ended). Reads a value
 /// before its definition ran: a panic.
-fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+pub(in super::super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory = [0u64; 16];
     let mut trace = Vec::new();
@@ -120,7 +121,10 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                                 Bin::Shl => x << y,
                                 Bin::LShr => x >> y,
                                 Bin::AShr => (signed(bits, x) >> y) as u64,
-                                _ => panic!("no divisions here"),
+                                // (by 0: all ones, as D3D has it)
+                                Bin::UDiv => x.checked_div(y).unwrap_or(u64::MAX),
+                                Bin::URem => x.checked_rem(y).unwrap_or(u64::MAX),
+                                Bin::SDiv => panic!("no division with sign here"),
                             };
                             r & mask(bits)
                         }
@@ -129,6 +133,7 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                             let r = match op {
                                 Bin::Add => x + y,
                                 Bin::Sub => x - y,
+                                Bin::SDiv => x / y,
                                 _ => x * y,
                             };
                             u64::from(r.to_bits())
@@ -179,6 +184,8 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         (Cast::Bitcast, _, _) | (Cast::ZExt, _, _) => x,
                         (Cast::SExt, Some(f), Some(t)) => signed(f, x) as u64 & mask(t),
                         (Cast::Trunc, _, Some(t)) => x & mask(t),
+                        (Cast::UiToFp, _, None) => u64::from((x as u32 as f32).to_bits()),
+                        (Cast::FpToUi, None, Some(32)) => u64::from(float(x) as u32),
                         _ => panic!("a cast the generator does not make"),
                     }
                 }
@@ -187,12 +194,22 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                     let name = m.funcs[*f as usize].name.as_str();
                     match name {
                         "dx.op.loadInput.i32" => u64::from(inputs[(a[0] ^ a[1]) as usize % inputs.len()]),
-                        "dx.op.binary.i32" => a[0].min(a[1]),
+                        // (with a code: what a pass made; without: the generator's own)
+                        "dx.op.binary.i32" => match a[..] {
+                            [37, x, y] => signed(32, x).max(signed(32, y)) as u64 & mask(32),
+                            [38, x, y] => signed(32, x).min(signed(32, y)) as u64 & mask(32),
+                            [39, x, y] => x.max(y),
+                            [40, x, y] => x.min(y),
+                            [x, y] => x.min(y),
+                            _ => panic!("a binary call {a:?}"),
+                        },
                         "dx.op.cbufferLoadLegacy.i32" => {
                             u64::from(inputs[a[0] as usize % inputs.len()].rotate_left(a[1] as u32 & 31))
                         }
                         "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                         "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                        // (a wave of one lane)
+                        "dx.op.waveAnyTrue" | "dx.op.waveAllTrue" => a[1],
                         _ => {
                             memory[a[0] as usize % 16] = a[1];
                             trace.push((name.to_owned(), a));
@@ -443,7 +460,7 @@ impl Gen {
     }
 }
 
-fn random_program(seed: u64) -> Module {
+pub(in super::super) fn random_program(seed: u64) -> Module {
     let mut k = kit();
     let i32t = k.m.int(32);
     let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -478,14 +495,15 @@ fn random_program(seed: u64) -> Module {
     g.k.m
 }
 
-/// The interpreter test, over the extra bits: each alone, each with the default passes, all
-/// of them, and every pass; also written (`single_latches`, `write`) after.
+/// The interpreter test, over the extra bits and [`GUARDS`]: each alone, each with the default
+/// passes, all of them, and every pass; also written (`single_latches`, `write`) after.
 #[test]
 fn every_extra_pass_leaves_what_random_programs_store() {
     let mut sets: Vec<u32> = BITS.to_vec();
     sets.extend(BITS.iter().map(|b| b | DEFAULT));
+    sets.extend([GUARDS, GUARDS | DEFAULT, GUARDS | DEFAULT | MORE]);
     sets.extend([MORE, DEFAULT | MORE, ALL, FOLD | CFG | DIAMONDS | LINEAR, REUSE | SELECT_TREES | DEAD]);
-    let mut changed = 0;
+    let (mut changed, mut guarded) = (0, 0);
     for seed in 1..=300u64 {
         let plain = random_program(seed);
         let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -516,11 +534,17 @@ fn every_extra_pass_leaves_what_random_programs_store() {
                 d.single_latches();
                 changed += usize::from(d.write() != bytes);
             }
+            if passes == GUARDS {
+                let mut d = random_program(seed);
+                d.single_latches();
+                guarded += usize::from(d.write() != bytes);
+            }
         }
     }
     // The select and block passes find work in some of these programs (the default passes
     // do the control-flow work already).
     assert!(changed > 0, "{changed} programs changed by the extra passes");
+    assert!(guarded > 0, "{guarded} programs changed by the guarded selects pass");
 }
 
 // ---- each pass ----
@@ -1190,6 +1214,397 @@ fn the_shared_scan_finds_the_records_the_loop_did() {
     }
 }
 
+// ---- ballots of a constant ----
+
+#[test]
+fn a_ballot_of_a_constant_folds_only_where_no_lane_count_can_change_it() {
+    let build = || {
+        let Kit { mut m, b, writes, .. } = kit();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let (yes, no, k0) = (m.bool(true), m.bool(false), m.i32(0));
+        let x = m.emit_dx_op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0]);
+        let own = m.cmp(b, pred::EQ, x, k0);
+        let asked = [("waveAnyTrue", 113, no), ("waveAllTrue", 114, yes), ("waveAnyTrue", 113, yes), ("waveAllTrue", 114, no)];
+        for (n, (name, code, of)) in asked.into_iter().chain([("waveAnyTrue", 113, own), ("waveAllTrue", 114, own)]).enumerate() {
+            let r = m.emit_dx_op(b, name, Attr::NoUnwind, i1t, code, &[of]);
+            let r = m.cast(b, Cast::ZExt, r, i32t);
+            let at = m.i32(n as u32);
+            m.call(b, writes, vec![at, r]);
+        }
+        m.terminate(b, Term::Ret);
+        m
+    };
+    let mut m = build();
+    m.optimise(DEFAULT);
+    // Left: "some lane" of true and of a lane's own, "every lane" of false and of that.
+    assert_eq!(calls(&m, 0, "dx.op.waveAnyTrue"), 2);
+    assert_eq!(calls(&m, 0, "dx.op.waveAllTrue"), 2);
+    for inputs in [[0u32; 7], [5; 7]] {
+        assert_eq!(run(&m, &inputs), run(&build(), &inputs));
+    }
+}
+
+/// A loop that writes a register in its first round and goes on while some lane is left: a
+/// lane is while its rounds are fewer than input 4 (`left`), or none ever is (the constant
+/// false, as in a first-lane loop whose lanes all match at once).
+fn round_again(left: bool) -> Module {
+    let Kit { mut m, b: entry, writes, .. } = kit();
+    let (i1t, i32t) = (m.int(1), m.int(32));
+    let (yes, no, k0, k1, most) = (m.bool(true), m.bool(false), m.i32(0), m.i32(1), m.i32(4096));
+    let x = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0]);
+    let (head, exit) = (m.new_block(), m.new_block());
+    m.terminate(entry, Term::Br(head));
+    let (rounds, reg, first) = (m.phi(head, i32t), m.phi(head, i32t), m.phi(head, i1t));
+    let written = m.select(head, first, x, reg);
+    let next = m.bin(head, Bin::Add, rounds, k1);
+    let still = if left { m.cmp(head, pred::IULT, next, x) } else { no };
+    let some = m.emit_dx_op(head, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[still]);
+    let bound = m.cmp(head, pred::IULT, next, most);
+    let go = m.bin(head, Bin::And, some, bound);
+    m.terminate(head, Term::CondBr(go, head, exit));
+    m.set_phi(rounds, vec![(k0, entry), (next, head)]);
+    m.set_phi(reg, vec![(k0, entry), (written, head)]);
+    m.set_phi(first, vec![(yes, entry), (no, head)]);
+    m.call(exit, writes, vec![k0, written]);
+    m.call(exit, writes, vec![k1, next]);
+    m.terminate(exit, Term::Ret);
+    m
+}
+
+#[test]
+fn a_loop_no_lane_is_left_in_runs_once_and_one_with_lanes_left_stays() {
+    for passes in [DEFAULT, DEFAULT | MORE] {
+        for left in [false, true] {
+            let mut m = round_again(left);
+            m.optimise(passes);
+            assert_eq!(calls_reached(&m, "dx.op.waveAnyTrue"), usize::from(left), "passes {passes:#x}");
+            let reached = m.reached();
+            let branches = (0..m.blocks.len())
+                .filter(|&b| reached[b] && matches!(m.blocks[b].term, Some(Term::CondBr(..))))
+                .count();
+            assert_eq!(branches, usize::from(left), "passes {passes:#x}");
+            if !left {
+                assert!((0..m.blocks.len()).all(|b| !reached[b] || m.blocks[b].phis.is_empty()));
+            }
+            for x in [0, 1, 7] {
+                assert_eq!(run(&m, &[x; 7]), run(&round_again(left), &[x; 7]), "passes {passes:#x}, input {x}");
+            }
+        }
+    }
+}
+
+// ---- integers with few values ----
+
+/// Registers written by index in a counted loop, as the lowering makes `v_movreld_b32`.
+#[derive(Debug, Clone, Copy)]
+struct Indexed {
+    /// The index of the first write (`None`: read, not known).
+    start: Option<u32>,
+    step: u32,
+    /// The writes of one round, the index `step` more after each.
+    writes: u32,
+    /// The index the loop ends at (`None`: read, not known).
+    until: Option<u32>,
+    /// It goes on while the index is below `until`, not while it is not `until`.
+    below: bool,
+    /// The lanes decide together (`waveAllTrue`).
+    ballot: bool,
+    regs: usize,
+    /// The register that is the index itself, which the writes could name too.
+    own: Option<usize>,
+}
+
+/// 12 registers of 16 written in two rounds of six.
+const TWELVE: Indexed =
+    Indexed { start: Some(0), step: 1, writes: 6, until: Some(12), below: false, ballot: true, regs: 16, own: None };
+
+/// The loop of `s` behind block `entry`, writing `payload` and the index added; `read` is
+/// what is not known. Gives the block after it and the registers there.
+fn indexed(m: &mut Module, entry: usize, payload: V, read: V, s: &Indexed) -> (usize, Vec<V>) {
+    let (i1t, i32t) = (m.int(1), m.int(32));
+    let (k0, k1, most, yes, step) = (m.i32(0), m.i32(1), m.i32(64), m.bool(true), m.i32(s.step));
+    let number = |m: &mut Module, x: Option<u32>| x.map_or(read, |x| m.i32(x));
+    let (start, until) = (number(m, s.start), number(m, s.until));
+    let (head, exit) = (m.new_block(), m.new_block());
+    m.terminate(entry, Term::Br(head));
+    let joins: Vec<V> = (0..s.regs).map(|_| m.phi(head, i32t)).collect();
+    let (count, rounds) = (m.phi(head, i32t), m.phi(head, i32t));
+    let mut regs = joins.clone();
+    let mut i = s.own.map_or(count, |own| regs[own]);
+    for _ in 0..s.writes {
+        let value = m.bin(head, Bin::Add, payload, i);
+        for (k, r) in regs.iter_mut().enumerate() {
+            let k = m.i32(k as u32);
+            let is = m.cmp(head, pred::EQ, i, k);
+            *r = m.select(head, is, value, *r);
+        }
+        if let Some(own) = s.own {
+            i = regs[own];
+        }
+        i = m.bin(head, Bin::Add, i, step);
+        if let Some(own) = s.own {
+            regs[own] = i;
+        }
+    }
+    let mut again = if s.below {
+        m.cmp(head, pred::IULT, i, until)
+    } else {
+        let there = m.cmp(head, pred::EQ, until, i);
+        m.bin(head, Bin::Xor, there, yes)
+    };
+    if s.ballot {
+        again = m.emit_dx_op(head, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[again]);
+    }
+    let next = m.bin(head, Bin::Add, rounds, k1);
+    let bound = m.cmp(head, pred::IULT, next, most);
+    let go = m.bin(head, Bin::And, again, bound);
+    m.terminate(head, Term::CondBr(go, head, exit));
+    for (k, &p) in joins.iter().enumerate() {
+        let before = if s.own == Some(k) { start } else { k0 };
+        m.set_phi(p, vec![(before, entry), (regs[k], head)]);
+    }
+    m.set_phi(count, vec![(start, entry), (i, head)]);
+    m.set_phi(rounds, vec![(k0, entry), (next, head)]);
+    (exit, regs)
+}
+
+/// [`indexed`] as a program that stores every register after it (input 4 the payload,
+/// input 5 what is not known), of a stage without helper lanes.
+fn indexed_program(s: &Indexed) -> Module {
+    let Kit { mut m, b, writes, .. } = kit();
+    let i32t = m.int(32);
+    let (k0, k1) = (m.i32(0), m.i32(1));
+    let payload = m.emit_dx_op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0]);
+    let read = m.emit_dx_op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k1]);
+    let (exit, regs) = indexed(&mut m, b, payload, read, s);
+    for (k, r) in regs.into_iter().enumerate() {
+        let at = m.i32(k as u32);
+        m.call(exit, writes, vec![at, r]);
+    }
+    m.terminate(exit, Term::Ret);
+    m.no_helper_lanes = true;
+    m
+}
+
+/// The tests for one number in the blocks reached.
+fn equals(m: &Module) -> usize {
+    let reached = m.reached();
+    let blocks = m.blocks.iter().enumerate().filter(|(b, _)| reached[*b]);
+    blocks.flat_map(|(_, blk)| &blk.body).filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::EQ, ..))).count()
+}
+
+/// [`equals`] after the default passes, and after [`VALUES`] too.
+fn equals_without_and_with(s: &Indexed, no_helper_lanes: bool) -> (usize, usize) {
+    let [off, on] = [DEFAULT, DEFAULT | VALUES].map(|passes| {
+        let mut m = indexed_program(s);
+        m.no_helper_lanes = no_helper_lanes;
+        m.optimise(passes);
+        equals(&m)
+    });
+    (off, on)
+}
+
+#[test]
+fn indexed_writes_of_a_counted_loop_name_only_the_registers_they_can_reach() {
+    let inputs = [0, 0, 0, 0, 1000, 3, 0];
+    for own in [None, Some(14)] {
+        let s = Indexed { own, ..TWELVE };
+        // Each of the six writes names two registers, one a round; and the loop's own test.
+        assert_eq!(equals_without_and_with(&s, true), (16 * 6 + 1, 2 * 6 + 1), "{s:?}");
+        let mut m = indexed_program(&s);
+        m.optimise(DEFAULT | VALUES);
+        // It still goes round.
+        let reached = m.reached();
+        assert!((0..m.blocks.len()).any(|b| reached[b] && matches!(m.blocks[b].term, Some(Term::CondBr(..)))));
+        let stored = run(&m, &inputs);
+        assert_eq!(stored, run(&indexed_program(&s), &inputs), "{s:?}");
+        // Both ends of the range are written, the first register behind it is not.
+        let register = |k: usize| stored[k].1[1];
+        assert_eq!([register(0), register(5), register(6), register(11), register(12)], [1000, 1005, 1006, 1011, 0]);
+    }
+    // A loop that goes on while the index is below 12 and passes it: 0, 5, 10.
+    let s = Indexed { step: 5, writes: 1, below: true, ..TWELVE };
+    assert_eq!(equals_without_and_with(&s, true), (16, 3));
+}
+
+#[test]
+fn indexed_writes_whose_index_could_leave_the_range_stay_whole() {
+    let kept = [
+        // the first index, or the last, not known
+        Indexed { start: None, ..TWELVE },
+        Indexed { until: None, ..TWELVE },
+        // 1, 3, 5 ... never meets 12
+        Indexed { start: Some(1), step: 2, writes: 1, ..TWELVE },
+        // more values than are followed
+        Indexed { until: Some(20), writes: 1, ..TWELVE },
+    ];
+    for s in kept {
+        let (off, on) = equals_without_and_with(&s, true);
+        assert_eq!(off, 16 * s.writes as usize + 1, "{s:?}");
+        assert_eq!(on, off, "{s:?}");
+    }
+    // A pixel program: a helper lane is not asked, so the lanes' common answer says nothing
+    // of it. Its own does.
+    assert_eq!(equals_without_and_with(&TWELVE, false), (97, 97));
+    assert_eq!(equals_without_and_with(&Indexed { ballot: false, ..TWELVE }, false), (97, 13));
+}
+
+/// Whether each value stored in block `b` is a constant, in order.
+fn stores_constants(m: &Module, b: usize) -> Vec<bool> {
+    let stores = m.blocks[b].body.iter().filter_map(|&i| match &m.insts[i as usize].op {
+        Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.bufferStore.i32" => Some(args[1]),
+        _ => None,
+    });
+    stores.map(|v| m.int_k(v).is_some()).collect()
+}
+
+/// The interpreter's wave has one lane, so what another lane can do is looked for in the
+/// form. Lanes count by 2 from 0 or from 2 and are done at 4, those from 2 a round earlier.
+#[test]
+fn another_lane_can_end_the_loop_or_keep_it_going() {
+    let made = |all: bool| {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let (k0, k1, k2, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(4));
+        let x = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0]);
+        let from_0 = m.cmp(entry, pred::EQ, x, k0);
+        let start = m.select(entry, from_0, k0, k2);
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        // (the rounds enter as a constant, which the pass asks for)
+        let (rounds, i) = (m.phi(head, i32t), m.phi(head, i32t));
+        let round = m.bin(head, Bin::Add, rounds, k1);
+        let below = m.cmp(head, pred::IULT, i, k4);
+        let below = m.cast(head, Cast::ZExt, below, i32t);
+        let next = m.bin(head, Bin::Add, i, k2);
+        let left = m.cmp(head, pred::NE, next, k4);
+        let (name, code) = if all { ("waveAllTrue", 114) } else { ("waveAnyTrue", 113) };
+        let go = m.emit_dx_op(head, name, Attr::NoUnwind, i1t, code, &[left]);
+        m.terminate(head, Term::CondBr(go, head, exit));
+        m.set_phi(rounds, vec![(k0, entry), (round, head)]);
+        m.set_phi(i, vec![(start, entry), (next, head)]);
+        let last = m.phi(exit, i32t);
+        m.set_phi(last, vec![(next, head)]);
+        m.call(exit, writes, vec![k0, last]);
+        m.call(exit, writes, vec![k1, below]);
+        m.terminate(exit, Term::Ret);
+        m.no_helper_lanes = true;
+        m.optimise(VALUES);
+        stores_constants(&m, exit)
+    };
+    // On while every lane is left: a lane from 0 leaves with 2 because one from 2 has 4. In
+    // the loop both are below 4.
+    assert_eq!(made(true), [false, true]);
+    // On while some lane is left: a lane from 2 goes on past 4 because one from 0 has 2.
+    assert_eq!(made(false), [false, false]);
+}
+
+/// Wave operations on what a counter makes the same in every round: a pixel program's helper
+/// lanes take no part in them, so where only those run the answer is not that value.
+#[test]
+fn helper_lanes_keep_the_wave_operations_on_a_known_value() {
+    for no_helper_lanes in [false, true] {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let (k0, k1, k2, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(4));
+        let (head, inner, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        let (yes, no) = (m.cmp(head, pred::IULT, i, k4), m.cmp(head, pred::IUGE, i, k4));
+        let zero = m.bin(head, Bin::LShr, i, k2);
+        let some = m.emit_dx_op(head, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[yes]);
+        let every = m.emit_dx_op(head, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[no]);
+        let first = m.emit_dx_op(head, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[zero]);
+        m.terminate(head, Term::CondBr(some, inner, latch));
+        let every = m.cast(inner, Cast::ZExt, every, i32t);
+        m.call(inner, writes, vec![k0, every]);
+        m.call(inner, writes, vec![k1, first]);
+        m.terminate(inner, Term::Br(latch));
+        let next = m.bin(latch, Bin::Add, i, k1);
+        let left = m.cmp(latch, pred::NE, next, k4);
+        m.terminate(latch, Term::CondBr(left, head, exit));
+        m.set_phi(i, vec![(k0, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+        m.no_helper_lanes = no_helper_lanes;
+        m.optimise(DEFAULT | VALUES);
+        for name in ["dx.op.waveAnyTrue", "dx.op.waveAllTrue", "dx.op.waveReadLaneFirst.i32"] {
+            assert_eq!(calls_reached(&m, name), usize::from(!no_helper_lanes), "{name}, no helper lanes: {no_helper_lanes}");
+        }
+    }
+}
+
+/// Every mixture of the above, by what is stored: indexes past the last register, loops that
+/// end at once or by their bound, an index the write itself changes.
+#[test]
+fn indexed_writes_store_the_same_with_few_values_followed() {
+    for n in 0..3 * 3 * 2 * 5 * 2 * 2 * 3usize {
+        let mut rest = n;
+        let mut pick = |of: usize| {
+            let k = rest % of;
+            rest /= of;
+            k
+        };
+        let s = Indexed {
+            start: [Some(0), Some(3), None][pick(3)],
+            step: 1 + pick(3) as u32,
+            writes: [1, 3][pick(2)],
+            until: [Some(4), Some(12), Some(13), Some(20), None][pick(5)],
+            below: pick(2) == 1,
+            ballot: pick(2) == 1,
+            regs: 10,
+            own: [None, Some(2), Some(9)][pick(3)],
+        };
+        let plain = indexed_program(&s);
+        let known = [0, 7, 12].map(|read| {
+            let inputs = [0, 0, 0, 0, 1000, read, 0];
+            (inputs, run(&plain, &inputs))
+        });
+        for passes in [VALUES, DEFAULT | VALUES, DEFAULT | MORE] {
+            let mut m = indexed_program(&s);
+            m.optimise(passes);
+            for (inputs, stored) in &known {
+                assert_eq!(&run(&m, inputs), stored, "{s:?}, passes {passes:#x}, read {}", inputs[5]);
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_writes_make_dxil_the_validator_takes() {
+    let made = |passes: u32| {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.flags |= crate::emit::shader::flags::WAVE_OPS;
+        let b = s.entry;
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let uav = s.root_uav_handle(0);
+        let undef = s.m.undef(i32t);
+        let (k0, k4, m1) = (s.m.i32(0), s.m.i32(4), s.m.i8(1));
+        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let (exit, regs) = indexed(&mut s.m, b, tid, gid, &TWELVE);
+        let mut all = k0;
+        for r in regs {
+            all = s.m.bin(exit, Bin::Add, all, r);
+        }
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, tid, undef, all, undef, undef, undef, m1, k4]);
+        s.m.terminate(exit, Term::Ret);
+        let was = crate::emit::TEST_SHADER_OPT.replace(Some(passes));
+        let dxil = s.finish();
+        crate::emit::TEST_SHADER_OPT.set(was);
+        dxil
+    };
+    let (off, on) = (made(DEFAULT), made(DEFAULT | VALUES));
+    assert!(on.len() < off.len(), "{} bytes, {} without the pass", on.len(), off.len());
+    let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) else {
+        eprintln!("no dxil.dll: not validated");
+        return;
+    };
+    for (what, mut dxil) in [("without", off), ("with", on), ("every pass", made(DEFAULT | MORE))] {
+        v.validate(&mut dxil).unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e}"));
+    }
+}
+
 // ---- DXIL the validator takes ----
 
 /// A compute program of waves of 32 with something for each pass: raw reads of a root view
@@ -1319,7 +1734,7 @@ fn every_pass_on_writes_dxil_the_validator_takes() {
     let on = finished(DEFAULT | MORE);
     assert_ne!(off, on, "the passes changed the program");
     let mut each = Vec::new();
-    for bit in BITS {
+    for bit in BITS.into_iter().chain([GUARDS, MORE | GUARDS]) {
         each.push((bit, finished(DEFAULT | bit)));
     }
     let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) else {
@@ -1336,19 +1751,536 @@ fn every_pass_on_writes_dxil_the_validator_takes() {
     }
 }
 
+// ---- UAV fences ----
+
+/// A barrier of `mode` in block `b`. (The kit comes last here and below: `k.b` and its
+/// functions are read before it is borrowed.)
+fn fence(b: usize, mode: u32, k: &mut Kit) {
+    let (op80, mode) = (k.m.i32(80), k.m.i32(mode));
+    fence_of(b, op80, mode, k);
+}
+
+fn fence_of(b: usize, op80: V, mode: V, k: &mut Kit) {
+    let i32t = k.m.int(32);
+    let void = k.m.void();
+    let fty = k.m.func_ty(void, vec![i32t, i32t]);
+    k.m.ptr(fty);
+    let barrier = k.m.function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+    k.m.call(b, barrier, vec![op80, mode]);
+}
+
+/// A call of `f` (one of the kit's functions) in block `b`.
+fn touch(b: usize, f: V, k: &mut Kit) {
+    let zero = k.m.i32(0);
+    k.m.call(b, f, vec![zero, zero]);
+}
+
+/// Ends block `b` with a branch on a value no pass knows.
+fn fork(b: usize, t: usize, f: usize, k: &mut Kit) {
+    let zero = k.m.i32(0);
+    let x = k.m.call(b, k.pure, vec![zero, zero]);
+    let c = k.m.cmp(b, pred::EQ, x, zero);
+    k.m.terminate(b, Term::CondBr(c, t, f));
+}
+
+/// The barriers' modes, block by block (`u32::MAX`: not a constant).
+fn modes(m: &Module) -> Vec<u32> {
+    m.blocks
+        .iter()
+        .flat_map(|blk| &blk.body)
+        .filter(|&&i| m.is_barrier(i))
+        .map(|&i| m.barrier_mode(i).unwrap_or(u32::MAX))
+        .collect()
+}
+
+/// The modes after [`FENCES`] alone of the program `build` makes (which ends its own blocks).
+fn fenced(build: impl Fn(&mut Kit)) -> Vec<u32> {
+    let mut k = kit();
+    build(&mut k);
+    k.m.optimise(FENCES);
+    modes(&k.m)
+}
+
+#[test]
+fn a_uav_fence_stays_only_after_an_access() {
+    // no access at all
+    assert_eq!(fenced(|k| {
+        fence(k.b, 11, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [9]);
+    // a write after
+    assert_eq!(fenced(|k| {
+        fence(k.b, 11, k);
+        touch(k.b, k.writes, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [9]);
+    // a write before
+    assert_eq!(fenced(|k| {
+        touch(k.b, k.writes, k);
+        fence(k.b, 11, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [11]);
+    // a read before, through a view not known to be read-only: a lane may write after the
+    // fence what another read before it
+    assert_eq!(fenced(|k| {
+        touch(k.b, k.reads, k);
+        fence(k.b, 11, k);
+        touch(k.b, k.writes, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [11]);
+    // a write between two: both stay
+    assert_eq!(fenced(|k| {
+        fence(k.b, 11, k);
+        touch(k.b, k.writes, k);
+        fence(k.b, 11, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [11, 11]);
+}
+
+/// Without the bit, the other passes that look at barriers leave the fence.
+#[test]
+fn a_uav_fence_stays_without_the_bit() {
+    let mut k = kit();
+    fence(k.b, 11, &mut k);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(DEAD | (MORE & !FENCES));
+    assert_eq!(modes(&k.m), [11]);
+}
+
+#[test]
+fn a_write_in_one_branch_keeps_the_fence_after_the_join() {
+    // entry -> (left | right) -> join: `left` writes, the fence is in `join`
+    let diamond = |fences: [usize; 2]| {
+        fenced(move |k| {
+            let (left, right, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            fork(k.b, left, right, k);
+            touch(left, k.writes, k);
+            for b in fences {
+                if b != 0 {
+                    fence(b, 11, k);
+                }
+            }
+            k.m.terminate(left, Term::Br(join));
+            k.m.terminate(right, Term::Br(join));
+            k.m.terminate(join, Term::Ret);
+        })
+    };
+    // (the kit's own block is 0; left, right and join are 1, 2 and 3)
+    assert_eq!(diamond([3, 0]), [11], "after the join");
+    assert_eq!(diamond([2, 0]), [9], "in the arm that does not write");
+    assert_eq!(diamond([1, 0]), [11], "in the arm that writes");
+    // Lanes that meet one at each barrier: the one that wrote needs its fence, both keep it.
+    assert_eq!(diamond([1, 2]), [11, 11], "one in each arm");
+}
+
+#[test]
+fn a_write_in_a_loop_reaches_the_fences_of_its_next_round() {
+    // entry -> head -> latch -> (head | exit), with `fence` and `write` in the blocks named
+    // (0: entry, 1: head, 2: latch, 3: exit)
+    let looped = |at: usize, write: usize| {
+        fenced(move |k| {
+            let (head, latch, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            // (in a block that holds both, the fence is first)
+            fence(at, 11, k);
+            touch(write, k.writes, k);
+            k.m.terminate(k.b, Term::Br(head));
+            k.m.terminate(head, Term::Br(latch));
+            fork(latch, head, exit, k);
+            k.m.terminate(exit, Term::Ret);
+        })
+    };
+    assert_eq!(looped(1, 2), [11], "written later in the loop's body");
+    assert_eq!(looped(1, 1), [11], "written after the fence in its own block");
+    assert_eq!(looped(2, 1), [11], "written earlier in the loop's body");
+    assert_eq!(looped(1, 0), [11], "written before the loop");
+    assert_eq!(looped(3, 2), [11], "written in the loop, the fence after it");
+    assert_eq!(looped(0, 2), [9], "the fence before the loop");
+    assert_eq!(looped(1, 3), [9], "written after the loop");
+}
+
+/// Every way to write, and what the pass has never heard of. By-address stores are
+/// `rawBufferStore` too, through a page's view.
+#[test]
+fn every_kind_of_write_keeps_the_fence() {
+    for name in [
+        "dx.op.textureStore.f32",
+        "dx.op.textureStore.i32",
+        "dx.op.bufferStore.f32",
+        "dx.op.rawBufferStore.i32",
+        "dx.op.atomicBinOp.i32",
+        "dx.op.atomicBinOp.i64",
+        "dx.op.atomicCompareExchange.i32",
+        "dx.op.bufferUpdateCounter",
+        "dx.op.neverHeardOf",
+        "helper",
+    ] {
+        let modes = fenced(|k| {
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let f = k.m.function(name, fty, Some(Attr::NoUnwind), false);
+            touch(k.b, f, k);
+            fence(k.b, 11, k);
+            k.m.terminate(k.b, Term::Ret);
+        });
+        assert_eq!(modes, [11], "{name}");
+    }
+}
+
+/// Group memory is not a UAV; its fence (bit 3) stays in both modes.
+#[test]
+fn a_group_memory_write_needs_no_uav_fence() {
+    assert_eq!(fenced(|k| {
+        let i32t = k.m.int(32);
+        let shared = k.m.global("shared", i32t, 3);
+        let one = k.m.i32(1);
+        k.m.store(k.b, shared, one);
+        fence(k.b, 11, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [9]);
+}
+
+#[test]
+fn barriers_of_other_modes_stay_as_they_are() {
+    assert_eq!(fenced(|k| {
+        for mode in [1, 2, 3, 8, 9, 10, 11] {
+            fence(k.b, mode, k);
+        }
+        k.m.terminate(k.b, Term::Ret);
+    }), [1, 2, 3, 8, 9, 10, 9]);
+    // A UAV fence of another mode after a write keeps the others too; a barrier without one
+    // does not.
+    for (mode, first) in [(3, 11), (5, 11), (9, 9), (1, 9)] {
+        assert_eq!(fenced(|k| {
+            fence(k.b, 11, k);
+            touch(k.b, k.writes, k);
+            fence(k.b, mode, k);
+            k.m.terminate(k.b, Term::Ret);
+        }), [first, mode]);
+    }
+    // A mode that is no constant: not known, all stay.
+    assert_eq!(fenced(|k| {
+        fence(k.b, 11, k);
+        let (zero, op80) = (k.m.i32(0), k.m.i32(80));
+        let x = k.m.call(k.b, k.pure, vec![zero, zero]);
+        fence_of(k.b, op80, x, k);
+        k.m.terminate(k.b, Term::Ret);
+    }), [11, u32::MAX]);
+}
+
+/// With [`BARRIERS`], the barrier that covers its neighbour is found first.
+#[test]
+fn barriers_in_a_row_are_joined_before_the_fence_goes() {
+    let mut k = kit();
+    for mode in [3, 11, 9] {
+        fence(k.b, mode, &mut k);
+    }
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(BARRIERS | FENCES);
+    assert_eq!(modes(&k.m), [9]);
+}
+
+/// A compute program with a raw read, a barrier of mode 11 and a raw write; the read through
+/// a read-only view or the UAV, the write before the barrier or after it.
+fn fence_shader(read_uav: bool, write_first: bool) -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let b = s.entry;
+    let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
+    let srv = s.root_srv_handle(0);
+    let uav = s.root_uav_handle(1);
+    let undef = s.m.undef(i32t);
+    let (k0, k4, k11, m1) = (s.m.i32(0), s.m.i32(4), s.m.i32(11), s.m.i8(1));
+    let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let from = if read_uav { uav } else { srv };
+    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[from, k0, undef, m1, k4]);
+    let x = s.m.extract(b, r, 0);
+    let x = s.m.cast(b, Cast::Bitcast, x, i32t);
+    let at = s.m.bin(b, Bin::Mul, tid, k4);
+    let write = [uav, at, undef, x, undef, undef, undef, m1, k4];
+    if write_first {
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &write);
+    }
+    s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[k11]);
+    if !write_first {
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &write);
+    }
+    s.m.terminate(b, Term::Ret);
+    s
+}
+
+#[test]
+fn a_read_counts_unless_its_view_is_read_only() {
+    for (read_uav, write_first, mode) in [(false, false, 9), (true, false, 11), (false, true, 11)] {
+        let mut s = fence_shader(read_uav, write_first);
+        s.m.optimise(DEFAULT | MORE);
+        assert_eq!(modes(&s.m), [mode], "UAV read {read_uav}, write first {write_first}");
+    }
+}
+
+/// Typed reads, by the calls and views the lowering makes: through a UAV they count, through a
+/// read-only view they do not.
+#[test]
+fn a_typed_read_of_a_uav_keeps_the_fence() {
+    // (kind 2: a 2D texture, 10: a typed buffer; 0x1000: a UAV; 0x409: four floats)
+    for (texture, uav, mode) in [(true, true, 11), (true, false, 9), (false, true, 11), (false, false, 9)] {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
+        let undef = s.m.undef(i32t);
+        let (k0, k11) = (s.m.i32(0), s.m.i32(11));
+        let kind = (if texture { 2 } else { 10 }) | (if uav { 0x1000 } else { 0 });
+        let view = s.heap_handle(b, k0, false, false, (kind, 0x409));
+        if texture {
+            let mip = if uav { undef } else { k0 };
+            let args = [view, mip, k0, k0, undef, undef, undef, undef];
+            s.op(b, "textureLoad.f32", Attr::ReadOnly, res_ret, 66, &args);
+        } else {
+            s.op(b, "bufferLoad.f32", Attr::ReadOnly, res_ret, 68, &[view, k0, undef]);
+        }
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[k11]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FENCES);
+        assert_eq!(modes(&s.m), [mode], "texture {texture}, UAV {uav}");
+    }
+}
+
+/// A view that comes from a join is not looked into: a read through it counts, though both
+/// sides are read-only here.
+#[test]
+fn a_read_through_a_view_from_a_join_keeps_the_fence() {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let b = s.entry;
+    let (i32t, i1t, void, res_ret, handle) = (s.t.i32, s.m.int(1), s.t.void, s.t.res_ret, s.t.handle);
+    let (one, other) = (s.root_srv_handle(0), s.root_srv_handle(1));
+    let undef = s.m.undef(i32t);
+    let (k0, k4, k11, m1) = (s.m.i32(0), s.m.i32(4), s.m.i32(11), s.m.i8(1));
+    let c = s.m.undef(i1t);
+    let (left, right, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+    s.m.terminate(b, Term::CondBr(c, left, right));
+    s.m.terminate(left, Term::Br(join));
+    s.m.terminate(right, Term::Br(join));
+    let view = s.m.phi(join, handle);
+    s.m.set_phi(view, vec![(one, left), (other, right)]);
+    s.op(join, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[view, k0, undef, m1, k4]);
+    s.op(join, "barrier", Attr::NoDuplicate, void, 80, &[k11]);
+    s.m.terminate(join, Term::Ret);
+    s.m.optimise(FENCES);
+    assert_eq!(modes(&s.m), [11]);
+}
+
+/// A block no lane comes to: its write counts nowhere, not in the block it jumps to either, its
+/// own fence after the write holds back no other, and is left as it is.
+#[test]
+fn a_block_nothing_reaches_does_not_count() {
+    assert_eq!(fenced(|k| {
+        let (dead, join) = (k.m.new_block(), k.m.new_block());
+        fence(k.b, 11, k);
+        k.m.terminate(k.b, Term::Br(join));
+        touch(dead, k.writes, k);
+        fence(dead, 11, k);
+        k.m.terminate(dead, Term::Br(join));
+        fence(join, 11, k);
+        k.m.terminate(join, Term::Ret);
+    }), [9, 11, 9]);
+}
+
+/// The finished program: another one with the bit only where the fence goes, and one the
+/// validator takes.
+#[test]
+fn a_program_without_its_uav_fence_validates() {
+    let finish = |passes: u32, write_first: bool| {
+        let was = crate::emit::TEST_SHADER_OPT.replace(Some(passes));
+        let dxil = fence_shader(false, write_first).finish();
+        crate::emit::TEST_SHADER_OPT.set(was);
+        dxil
+    };
+    let others = DEFAULT | (MORE & !FENCES);
+    assert_eq!(finish(others, true), finish(DEFAULT | MORE, true));
+    let mut dxil = finish(DEFAULT | MORE, false);
+    assert_ne!(finish(others, false), dxil);
+    let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) else {
+        eprintln!("no dxil.dll: not validated");
+        return;
+    };
+    v.validate(&mut dxil).unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+}
+
 // ---- the switches ----
 
-/// Unset, the switches add the extra passes to the default ones; the default passes alone
-/// write something else for a program the extra passes find work in.
+/// Unset, the switches add the extra passes and [`GUARDS`] to the default ones; the default
+/// passes alone write something else for a program the extra passes find work in.
 #[test]
 fn unset_gives_the_default_passes_and_the_extra_ones() {
     let default = finished(DEFAULT);
     let was = crate::emit::TEST_SHADER_OPT.replace(None);
     let unset = every_pass_shader().finish();
     crate::emit::TEST_SHADER_OPT.set(was);
-    if std::env::var_os("DARNER_SHADER_OPT").is_some() || std::env::var_os("DARNER_OPT_MORE").is_some() {
+    if ["DARNER_SHADER_OPT", "DARNER_OPT_MORE", "DARNER_GUARDED_SELECTS"].iter().any(|n| std::env::var_os(n).is_some()) {
         return;
     }
-    assert_eq!(finished(DEFAULT | MORE), unset, "the switches unset give the default passes and the extra ones");
+    assert_eq!(finished(DEFAULT | MORE | GUARDS), unset, "the switches unset give the default passes and the extra ones");
     assert_ne!(default, unset);
+}
+
+/// `UMin(x, k)` goes where `x` cannot pass `k`, and stays where it can.
+#[test]
+fn a_clamp_that_never_acts_goes() {
+    for (mask, stays) in [(0x7fff_ffc0u32, 0), (0x7fff_ffff, 1), (0xffff_ffff, 1)] {
+        let mut k = kit();
+        let (umin, limit, zero, m) = (k.m.i32(40), k.m.i32(0x7fff_ffc0), k.m.i32(0), k.m.i32(mask));
+        let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+        let x = k.m.bin(k.b, Bin::And, x, m);
+        let at = k.m.call(k.b, k.pure, vec![umin, x, limit]);
+        k.m.call(k.b, k.writes, vec![at, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(DEAD | NARROW);
+        assert_eq!(calls(&k.m, k.b, "dx.op.binary.i32"), stays, "{mask:#x}");
+        assert_eq!(calls(&k.m, k.b, "dx.op.bufferStore.i32"), 1);
+    }
+}
+
+/// The check of a sum that cannot wrap goes, and the clamp of it; one that can wrap keeps both.
+#[test]
+fn a_sum_that_cannot_wrap_is_not_checked() {
+    for (mask, stays) in [(12u32, 0), (u32::MAX - 1520, 0), (u32::MAX - 1519, 1), (u32::MAX, 1)] {
+        let mut k = kit();
+        let (umin, limit, zero, m, off) = (k.m.i32(40), k.m.i32(0x7fff_ffc0), k.m.i32(0), k.m.i32(mask), k.m.i32(1520));
+        let shift = k.m.call(k.b, k.reads, vec![zero, zero]);
+        let shift = k.m.bin(k.b, Bin::And, shift, m);
+        let sum = k.m.bin(k.b, Bin::Add, off, shift);
+        let wrapped = k.m.cmp(k.b, pred::IULT, sum, shift);
+        let to = k.m.select(k.b, wrapped, off, sum);
+        let at = k.m.call(k.b, k.pure, vec![umin, to, limit]);
+        k.m.call(k.b, k.writes, vec![at, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.drop_idle_wraps();
+        let count = |f: fn(&Op) -> bool| k.m.blocks[k.b].body.iter().filter(|&&i| f(&k.m.insts[i as usize].op)).count();
+        assert_eq!(count(|o| matches!(o, Op::Select(..))), stays, "{mask:#x}");
+        assert_eq!(count(|o| matches!(o, Op::Cmp(..))), stays, "{mask:#x}");
+        assert_eq!(calls(&k.m, k.b, "dx.op.binary.i32"), usize::from(mask != 12), "{mask:#x}");
+        assert_eq!(calls(&k.m, k.b, "dx.op.bufferStore.i32"), 1);
+    }
+}
+
+/// Reads of one view at several places: the shift's bound is made once, and nothing but it, a clamp and a sum is left of each. And the
+/// form is the same number for every place and every shift below 2 GiB.
+#[test]
+fn reads_of_a_view_share_the_bound_of_its_shift() {
+    const LIMIT: u32 = 0x7fff_ffc0;
+    let edges = [0, 4, 12, 16, LIMIT - 16, LIMIT - 4, LIMIT, LIMIT + 4, 0x7fff_fff0, 0x8000_0000, 0x8000_0040, u32::MAX - 12, u32::MAX];
+    for off in edges {
+        for shift in edges.into_iter().filter(|&s| s < 1 << 31) {
+            let sum = off.wrapping_add(shift);
+            let was = if sum < shift { off } else { sum }.min(LIMIT);
+            let s = shift.min(LIMIT);
+            assert_eq!(off.min(LIMIT - s).wrapping_add(s), was, "{off:#x} {shift:#x}");
+        }
+    }
+    for reads in [1usize, 5] {
+        let mut k = kit();
+        let (umin, limit, zero) = (k.m.i32(40), k.m.i32(LIMIT), k.m.i32(0));
+        let shift = k.m.call(k.b, k.reads, vec![zero, zero]);
+        for n in 0..reads as u32 {
+            let place = k.m.i32(n);
+            let off = k.m.call(k.b, k.reads, vec![place, zero]);
+            let sum = k.m.bin(k.b, Bin::Add, off, shift);
+            let wrapped = k.m.cmp(k.b, pred::IULT, sum, shift);
+            let to = k.m.select(k.b, wrapped, off, sum);
+            let at = k.m.call(k.b, k.pure, vec![umin, to, limit]);
+            k.m.call(k.b, k.writes, vec![at, zero]);
+        }
+        k.m.terminate(k.b, Term::Ret);
+        k.m.share_address_bounds();
+        let count = |f: fn(&Op) -> bool| k.m.blocks[k.b].body.iter().filter(|&&i| f(&k.m.insts[i as usize].op)).count();
+        let selects = count(|o| matches!(o, Op::Select(..)));
+        let shared = usize::from(reads > 1);
+        assert_eq!(selects, if shared == 1 { 0 } else { 1 });
+        assert_eq!(count(|o| matches!(o, Op::Bin(Bin::Sub, ..))), shared);
+        assert_eq!(count(|o| matches!(o, Op::Bin(Bin::Add, ..))), reads);
+        assert_eq!(calls(&k.m, k.b, "dx.op.binary.i32"), reads + shared);
+        assert_eq!(calls(&k.m, k.b, "dx.op.bufferStore.i32"), reads);
+    }
+}
+
+/// `(i * 36 + 8) << 4`, plus 20: the second dword of its row, whose first byte is the shift plus
+/// 16. A record of 12 bytes stands anywhere in a row, so nothing is known of it.
+#[test]
+fn a_records_place_in_its_row_is_known_from_its_stride() {
+    let mut k = kit();
+    let [zero, stride, eight, four, more, twelve] = [0u32, 36, 8, 4, 20, 12].map(|x| k.m.i32(x));
+    let i = k.m.call(k.b, k.reads, vec![zero, zero]);
+    let at = k.m.bin(k.b, Bin::Mul, i, stride);
+    let at = k.m.bin(k.b, Bin::Add, at, eight);
+    let row = k.m.bin(k.b, Bin::Shl, at, four);
+    assert_eq!(k.m.row_place(row), Some((0, None)));
+    let dword = k.m.bin(k.b, Bin::Add, row, more);
+    assert_eq!(k.m.row_place(dword), Some((4, Some((row, 16)))));
+    let packed = k.m.bin(k.b, Bin::Mul, i, twelve);
+    let packed = k.m.bin(k.b, Bin::Add, packed, more);
+    assert_eq!(k.m.row_place(packed), None);
+    assert_eq!(k.m.row_place(i), None);
+}
+
+/// A loop over `i` whose rounds hold a branch each lane takes its own way, with a first-lane read
+/// of `i` in every round and one of a value joined after the loop. `way` is what the branch does:
+/// it goes round a part of the round, leaves the loop, or goes back to the top by itself.
+/// Gives the reads left in the round and after the loop.
+fn reads_left_of_a_light_loop(way: &str) -> (usize, usize) {
+    let Kit { mut m, b: entry, reads, writes, .. } = kit();
+    let i32t = m.int(32);
+    let [k0, k1, k2, most] = [0u32, 1, 2, 100].map(|x| m.i32(x));
+    let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+    let [top, part, latch, exit] = [0; 4].map(|_| m.new_block());
+    m.terminate(entry, Term::Br(top));
+    let i = m.phi(top, i32t);
+    let first = m.emit_dx_op(top, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[i]);
+    m.call(top, writes, vec![first, k0]);
+    // each lane's own: what it reads at its place
+    let own = m.call(top, reads, vec![tid, first]);
+    let mine = m.cmp(top, pred::EQ, own, k0);
+    let next_part = m.bin(part, Bin::Add, i, k2);
+    let next = m.bin(latch, Bin::Add, i, k1);
+    let more = m.cmp(latch, pred::IULT, next, most);
+    m.terminate(latch, Term::CondBr(more, top, exit));
+    let mut into_top = vec![(k0, entry), (next, latch)];
+    let mut into_exit = vec![(k1, latch)];
+    match way {
+        "round" => {
+            m.terminate(top, Term::CondBr(mine, part, latch));
+            m.terminate(part, Term::Br(latch));
+        }
+        "leave" => {
+            m.terminate(top, Term::CondBr(mine, part, latch));
+            m.terminate(part, Term::Br(exit));
+            into_exit.push((k2, part));
+        }
+        "again" => {
+            m.terminate(top, Term::CondBr(mine, part, latch));
+            m.terminate(part, Term::Br(top));
+            into_top.push((next_part, part));
+        }
+        _ => unreachable!(),
+    }
+    m.set_phi(i, into_top);
+    let after = m.phi(exit, i32t);
+    m.set_phi(after, into_exit);
+    let last = m.emit_dx_op(exit, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[after]);
+    m.call(exit, writes, vec![last, k1]);
+    m.terminate(exit, Term::Ret);
+    m.fold_uniform_wave_reads();
+    // (a folded read stays in its block until the dead go)
+    m.optimise(DEAD);
+    (calls(&m, top, "dx.op.waveReadLaneFirst.i32"), calls(&m, exit, "dx.op.waveReadLaneFirst.i32"))
+}
+
+#[test]
+fn a_loop_counter_is_alike_though_lanes_skip_or_leave() {
+    // round a part and back together: the counter and what follows the loop are alike
+    assert_eq!(reads_left_of_a_light_loop("round"), (0, 0));
+    // some leave: the counter of those that stay is alike, but not which way each one left
+    assert_eq!(reads_left_of_a_light_loop("leave"), (0, 1));
+    // two ways back to the top with counts of their own: neither is alike (nor when each leaves)
+    assert_eq!(reads_left_of_a_light_loop("again").0, 1);
 }

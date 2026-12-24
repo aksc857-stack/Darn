@@ -105,7 +105,19 @@ pub fn streamline_asked_now() -> bool {
 /// Unset, Streamline on Windows; under Wine (Proton) Darner's own NGX path stays the default,
 /// as Streamline there is untried.
 fn wants_streamline(value: Option<&std::ffi::OsStr>, preferred: bool) -> bool {
-    (value.is_none() && !crate::host::on_wine()) || asks_streamline(value) || preferred
+    (value.is_none() && !crate::host::on_wine() && !OWN_PREFERRED.load(Acquire)) || asks_streamline(value) || preferred
+}
+
+/// [`prefer_own`] was called.
+static OWN_PREFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Picks Darner's own path where `DARNER_FG_BACKEND` names none: `darner run` does for the built-in
+/// MFG unlocker on an RTX 40. That lifts the check `nvngx_dlssg.dll` makes of each evaluation's
+/// `DLSSG.MultiFrameCount`; Streamline has a limit of its own, of what the card said before, and
+/// refuses more than one generated frame ("invalid state") whatever the unlocker did. Call
+/// before the host device is made.
+pub fn prefer_own() {
+    OWN_PREFERRED.store(true, Release);
 }
 
 /// `DARNER_FG_BACKEND` names Streamline (`streamline` or `sl`), as
@@ -114,6 +126,17 @@ fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
     let backends = ["ngx", "streamline", "sl"];
     let backend = darner_core::switch::word_in("DARNER_FG_BACKEND", value, &backends);
     matches!(backend, Some("streamline" | "sl"))
+}
+
+/// Whether Darner's own path was asked for by name (`DARNER_FG_BACKEND=ngx`, F1's pick too):
+/// not where it runs because Streamline's files are missing.
+pub(crate) fn own_path_picked() -> bool {
+    static PICKED: OnceLock<bool> = OnceLock::new();
+    *PICKED.get_or_init(|| names_own_path(std::env::var_os("DARNER_FG_BACKEND").as_deref()))
+}
+
+fn names_own_path(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("ngx"))
 }
 
 /// [`prefer`] was called.
@@ -195,7 +218,7 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 
 /// Frame generation through Streamline can run: device and swap chain are
 /// its proxies.
-pub(crate) fn live() -> bool {
+pub fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
@@ -912,7 +935,8 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
-    /// The input copies tagged last: kept until a later present.
+    /// What the last presents tagged, an entry each ([`keep_last`]): the input copies, and
+    /// Frame Warp's field where there was one.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
@@ -956,12 +980,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, [wanted, requested], size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, [wanted, requested], size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1023,20 +1047,25 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     state.field_tagged = tagged && field.is_some();
-    if let Some((texture, _)) = field {
-        // Held as the inputs are, past the present Streamline may read it at.
-        state.kept.push(Box::new(texture));
+    // Held past the present Streamline may read them at.
+    if field.is_some() || inputs.is_some() {
+        keep_last(&mut state.kept, Box::new((field, inputs.map(|f| f.keep))));
     }
-    if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
-        }
-    }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, [wanted, requested], size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// The presents whose tagged textures are kept.
+const KEPT_PRESENTS: usize = 4;
+
+/// Keeps `present`, what one present tagged, and lets go of what is older than the last
+/// [`KEPT_PRESENTS`]: by presents, however many textures each tagged.
+fn keep_last<T>(kept: &mut Vec<T>, present: T) {
+    kept.push(present);
+    let over = kept.len().saturating_sub(KEPT_PRESENTS);
+    kept.drain(..over);
 }
 
 /// The state Frame Warp's distortion field rests in (`crate::dlss::framewarp::field::REST`).
@@ -1056,7 +1085,9 @@ fn field_tag(resource: Option<&mut abi::Resource>, field_size: Option<[u32; 2]>,
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+/// Switches frame generation. `wanted` is what this present may have (none while it is held
+/// off), `requested` what the setting asks.
+fn switch(functions: &Functions, state: &mut State, on: bool, [wanted, requested]: [u32; 2], size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
@@ -1091,7 +1122,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     // Retain allocations across normal menus; after a VRAM warning, let Streamline
     // reclaim them on a background off transition (even if already off from a menu).
-    let retain = state.focus.retain(on);
+    // Turned off by the player (none asked), it keeps nothing; held off for a movie, a pause
+    // or the background, the setting still asks.
+    let retain = state.focus.retain(on) && (on || requested != 0);
     let release_now = !on && !retain && state.retained;
     if on == state.on && generated == state.generated && !release_now {
         return;
@@ -1112,10 +1145,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     };
     let was_on = state.on;
     let code = try_set(on, generated);
+    if !on && !retain {
+        // Asked once, whatever the answer: not again at every present.
+        state.retained = false;
+    }
     if !on && !retain && code == abi::RESULT_OK {
         state.focus.pressure = false;
-        state.retained = false;
-        tracing::info!("Streamline: background FG off without retaining allocations after VRAM warning");
+        tracing::info!("Streamline: DLSS Frame Generation off without keeping its memory (turned off, or in the background after a memory warning)");
     }
     state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
@@ -1292,6 +1328,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_present_keeps_its_textures_for_four_presents_however_many_it_tagged() {
+        let alive = std::sync::Arc::new(());
+        let mut kept: Vec<Vec<std::sync::Arc<()>>> = Vec::new();
+        // Presents with the inputs alone and with a warp's field beside them.
+        for present in 0..20usize {
+            keep_last(&mut kept, vec![alive.clone(); 1 + present % 2]);
+            assert_eq!(kept.len(), (present + 1).min(KEPT_PRESENTS));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&alive), 1 + 6);
+        let mut order = Vec::new();
+        for present in 0..6 {
+            keep_last(&mut order, present);
+        }
+        assert_eq!(order, [2, 3, 4, 5]);
+    }
+
+    #[test]
     fn frame_warp_field_is_tagged_as_streamlines_distortion_field_and_cleared_after() {
         // `sl::kBufferTypeBidirectionalDistortionField` in sl_core_types.h (2.14.16).
         assert_eq!(abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD, 50);
@@ -1329,6 +1382,18 @@ mod tests {
         assert!(gate.retain(true));
         assert!(gate.retain(false));
         assert!(gate.update(false));
+    }
+
+    /// Unset is not `ngx`: on Windows it is Streamline, so a menu row that shows Darner's
+    /// path has to hand `ngx` over.
+    #[test]
+    fn darners_path_has_to_be_named() {
+        let ngx = Some(std::ffi::OsStr::new("ngx"));
+        assert!(!wants_streamline(ngx, false));
+        assert_eq!(wants_streamline(None, false), !crate::host::on_wine());
+        assert!(names_own_path(ngx));
+        assert!(!names_own_path(None));
+        assert!(!names_own_path(Some(std::ffi::OsStr::new("streamline"))));
     }
 
     #[test]

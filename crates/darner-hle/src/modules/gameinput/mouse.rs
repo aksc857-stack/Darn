@@ -28,6 +28,8 @@ use std::time::Instant;
 pub(super) mod darner;
 mod actions;
 mod direct;
+#[cfg(windows)]
+mod rawthread;
 pub(crate) use darner::{WHEEL_UP, Wheel};
 
 use super::{
@@ -76,6 +78,14 @@ fn mnk_switch(value: Option<&str>) -> Option<bool> {
 fn mouse_capture_wanted() -> bool {
     static ON: darner_core::live::Live<bool> =
         darner_core::live::Live::new(|| std::env::var("DARNER_MOUSE_CAPTURE").map_or(true, |v| v.trim() != "0"));
+    ON.get()
+}
+
+/// `DARNER_GAME_KEYBOARD` (F1 > Controls > KEYBOARD IN THE GAME): on unless `0`. Off, the
+/// title gets no key, mapped to a pad or as its keyboard; F1 and our own keys still work.
+pub(super) fn game_keyboard() -> bool {
+    static ON: darner_core::live::Live<bool> =
+        darner_core::live::Live::new(|| std::env::var("DARNER_GAME_KEYBOARD").map_or(true, |v| v.trim() != "0"));
     ON.get()
 }
 
@@ -3024,9 +3034,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(darner_core::pad::PadControl, Vec<u8>)>
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot. Last, a key that
+        // presses one in menus only ([`menu_trigger_key`]); a prompt shows the first.
+        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk, menu_trigger_key(cfg, cfg.left_trigger_vk, b'Z').unwrap_or(0)])),
+        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk, menu_trigger_key(cfg, cfg.right_trigger_vk, b'X').unwrap_or(0)])),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -3152,6 +3163,16 @@ static AT_WHEEL: AtomicBool = AtomicBool::new(false);
 /// in the Classic layout with no menu up): the key caps of the triggers name them then.
 pub fn at_the_wheel() -> bool {
     AT_WHEEL.load(Ordering::Relaxed)
+}
+
+/// Whether a menu of the title's took the mouse at the last read of the keys: a click there
+/// is confirm or back (`crate::mousehook::menumouse`), never a trigger.
+static MENU_TAKES_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a menu of the title's takes the mouse now: the key caps of the triggers name their
+/// keys then, not the mouse buttons.
+pub fn menu_takes_mouse() -> bool {
+    MENU_TAKES_MOUSE.load(Ordering::Relaxed)
 }
 
 /// Whether keyboard driving is asked for (`keyboard_driving`,
@@ -3304,14 +3325,19 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
-        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-        dwFlags: 0,
-        hwndTarget: hwnd,
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    let register = |flags, target| {
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: flags,
+            hwndTarget: target,
+        };
+        // SAFETY: one device, its size as passed.
+        unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
     };
-    unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+    // The reports come to our own thread's window; `hwnd` is the window they are for.
+    rawthread::sink().is_some_and(|sink| register(RIDEV_INPUTSINK, sink)) || register(0, hwnd)
 }
 
 #[cfg(windows)]
@@ -3424,6 +3450,31 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
         return None;
     }
     Some((m.lLastX, m.lLastY))
+}
+
+/// Whether the mouse's motion counts now, the mouse being captured: in Darner's layout only
+/// while the keys are the title's.
+#[cfg(windows)]
+fn takes_motion() -> bool {
+    !DARNER_LAYOUT.load(Ordering::Relaxed) || super::maps_keys()
+}
+
+/// The relative motion of the raw input `lparam`, for the camera and the stick.
+#[cfg(windows)]
+fn take_raw_motion(lparam: isize) {
+    let Some((dx, dy)) = os_raw_mouse_delta(lparam) else { return };
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    if deliberate_motion(dx, dy) {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+    // The direct camera's share (DARNER_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
 }
 
 #[cfg(windows)]
@@ -3698,6 +3749,12 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if message == rawthread::NUDGE {
+        // The mouse moved; its motion is taken already (`rawthread`).
+        rawthread::nudged();
+        let _ = handle_window_message(hwnd, wm::WM_INPUT, 0, 0);
+        return true;
+    }
     reconcile_thread_cursor();
 
     if crate::settings::is_open() && REBIND_CAPTURING.load(Ordering::Relaxed) {
@@ -4118,23 +4175,8 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) || (darner && !super::maps_keys()) {
-                return false;
-            }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (DARNER_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+            if owns_capture(target) && takes_motion() {
+                take_raw_motion(lparam);
             }
             false
         }
@@ -4222,6 +4264,29 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
+}
+
+/// The key that presses a trigger in the title's menus while they take the mouse, where the
+/// trigger's own row names no key of the keyboard: a click there is confirm or back, so no key
+/// pressed it (a workshop's engine rev, with the shoot row on the left button; a player,
+/// 2026-12-23). It is that row's default, `stand_in`, unless another row has it.
+fn menu_trigger_key(cfg: &Bindings, row: u8, stand_in: u8) -> Option<u8> {
+    let taken = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || [cfg.left_trigger_vk, cfg.right_trigger_vk, cfg.handbrake_vk, cfg.right_stick_mouse_vk].contains(&vk)
+            || [
+                &cfg.focus_vks, &cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right, &cfg.walk_vks,
+                &cfg.horn_vks, &cfg.nitrous_vks, &cfg.radio_vks, &cfg.headlights_vks, &cfg.screenshot_vks,
+                &cfg.left_drag_vks, &cfg.right_drag_vks,
+            ]
+            .into_iter()
+            .chain(&cfg.look)
+            .chain(&cfg.strength)
+            .chain(&cfg.actions)
+            .chain(&cfg.direct)
+            .any(|keys| keys.contains(&vk))
+    };
+    (cfg.darner.is_none() && (row == 0 || is_mouse_vk(row)) && !taken(stand_in)).then_some(stand_in)
 }
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
@@ -4765,7 +4830,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    AT_WHEEL.store(driving && (cfg.darner.is_some() || !crate::mousehook::is_menu_or_paused()), Ordering::Relaxed);
+    let title_menu = crate::mousehook::is_menu_or_paused();
+    AT_WHEEL.store(driving && (cfg.darner.is_some() || !title_menu), Ordering::Relaxed);
+    // (As the window's messages have it, `title_ui` there.)
+    let menu_mouse = crate::mousehook::menumouse::enabled() || (cfg.darner.is_some() && darner::native_mouse());
+    MENU_TAKES_MOUSE.store(menu_mouse && title_menu && !map_open && !crate::settings::is_open(), Ordering::Relaxed);
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -4826,6 +4895,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             let mut lx = (on_any(&cfg.move_right) - on_any(&cfg.move_left)) * key_factor;
             let mut ly = (on_any(&cfg.move_up) - on_any(&cfg.move_down)) * key_factor;
             let menu = crate::mousehook::is_menu_or_paused();
+            if MENU_TAKES_MOUSE.load(Ordering::Relaxed) {
+                let held = |key: Option<u8>| f32::from(key.is_some_and(|vk| bound_vk_held(keys, mb, vk)));
+                lt = lt.max(held(menu_trigger_key(&cfg, cfg.left_trigger_vk, b'Z')));
+                rt = rt.max(held(menu_trigger_key(&cfg, cfg.right_trigger_vk, b'X')));
+            }
             if driving && !menu {
                 apply_driving_overrides(&cfg, keys, mb, wheel_open, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
                 // With the phone up the car still drives (W / S gas and brake), but Ctrl is the
@@ -5772,7 +5846,19 @@ mod tests {
         cfg.right_trigger_vk = 0x01;
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
-        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X'], "X in menus only");
+    }
+
+    #[test]
+    fn a_trigger_on_a_mouse_button_alone_has_a_free_key_in_menus() {
+        let mut cfg = default_bindings();
+        assert_eq!(menu_trigger_key(&cfg, cfg.right_trigger_vk, b'X'), None, "its row has a key");
+        cfg.right_trigger_vk = 0x01;
+        assert_eq!(menu_trigger_key(&cfg, cfg.right_trigger_vk, b'X'), Some(b'X'));
+        cfg.right_trigger_vk = 0;
+        assert_eq!(menu_trigger_key(&cfg, cfg.right_trigger_vk, b'X'), Some(b'X'));
+        cfg.horn_vks = vec![b'X'];
+        assert_eq!(menu_trigger_key(&cfg, cfg.right_trigger_vk, b'X'), None, "another row has it");
     }
 
     #[test]

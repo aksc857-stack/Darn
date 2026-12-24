@@ -96,6 +96,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod alike;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
@@ -106,10 +107,12 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod postfx;
 mod rect;
@@ -125,17 +128,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
-pub use lower::{with_rooted, 
-    host_amd, host_float_bits, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia,
+pub use lower::{with_rooted, with_tables,
+    host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
+    set_host_nvidia, set_host_ray_queries,
 };
 pub use lower::reflection_color::raw_reflection_for;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, MEMORY_FAULTS,
-    MEMORY_PAGES, ROOTED_CBV, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GLASS_SMUDGE_UAV, USER_GLASS_TRANS_UAV, USER_GROUP_BASE,
-    USER_MEMORY_BASE,
-USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_ZERO,
+    MEMORY_PAGES, ROOTED_CBV, TABLED_SRV, WHOLE_LIST, LIST_LEAD, LISTED_SHIFT, LISTED_SLOT, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GLASS_SMUDGE_UAV, USER_GLASS_TRANS_UAV, USER_GROUP_BASE, USER_MEMORY_BASE,
+    USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_RAW_SHIFTS, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -283,9 +286,9 @@ thread_local! {
 /// `DARNER_FAST_FP` (on; `0` or `off` turns it off, [`on_by_default`]): the fast float
 /// lowering. LLVM `fast` flags on 32-bit float sums, differences, products and quotients
 /// outside the strict cone (`bitcode/fastfp.rs`: position, depth, layer and viewport
-/// index, clip and cull outputs, NaN and infinity tests, quotients, values that may be
-/// infinite); a 16-bit narrowing as the host's one conversion; float `max`/`min` without
-/// the test that orders -0 below +0; `med3` as a clamp or a median without the NaN rule;
+/// index, clip and cull outputs, quotients, values that may be infinite; not what the
+/// title's class tests read, which are compares of the bits); a 16-bit narrowing as the
+/// host's one conversion; float `max`/`min` without the test that orders -0 below +0; `med3` as a clamp or a median without the NaN rule;
 /// sine and cosine without the exact zeros; a legacy multiply as a plain product where the
 /// program tests no float class and no factor may be infinite (`lower.rs`). With `0`,
 /// every translation is as it was before the switch. Part of the translation: the shader
@@ -297,6 +300,63 @@ pub(crate) fn fast_fp() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("DARNER_FAST_FP").ok().as_deref()))
+}
+
+/// `DARNER_CLASS_CONE=1` (off), with [`fast_fp`]: in a program that
+/// tests a float's class, a legacy multiply keeps its rule only where such a test, or an output
+/// that must stay exact, reads what it gives, or where the program itself can make a factor
+/// infinite or the sign of a zero matter; elsewhere it is the plain product. And where one
+/// factor alone may be infinite, only the other is compared with zero, in every program
+/// (`bitcode/fastfp.rs` `relax_products`). Off: infinities read from memory are not seen, a
+/// NaN spreads through the title's filters as black or bright dots, and the gain (0.1 to 0.3 ms
+/// a frame, a guess) is not measured. A trial switch: it goes once it is. In [`crate::SWITCHES`].
+/// Unset, it is on for [`lean`] programs.
+pub(crate) fn class_cone() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("DARNER_CLASS_CONE").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    fast_fp() && asked.unwrap_or_else(lean)
+}
+
+static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the programs of the native renderer's pack, in this process: [`class_cone`] unless the environment says otherwise, and the
+/// bounds of a raw view's reads shared (`bitcode::opt::more`, `share_address_bounds`): for a host whose raw views begin less than 2 GiB
+/// early, short addresses in a table's word among them (the native renderer's end at 2 GiB). The programs of Darner's own renderer stay as
+/// they are, and so do the translations players keep.
+pub fn set_lean(on: bool) {
+    LEAN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn lean() -> bool {
+    LEAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `DARNER_CBUF_DWORD` (on; `0` off, [`on_by_default`]): a dword read at a computed address of a
+/// constant buffer whose place in its row is known is taken from the row at once
+/// (`lower.rs` `cbuffer_dword`). In [`crate::SWITCHES`].
+pub(crate) fn cbuf_dword() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("DARNER_CBUF_DWORD").ok().as_deref()))
+}
+
+/// `DARNER_LOOP_ALIKE` (on; `0` off, [`on_by_default`]): what every lane holds alike is followed
+/// through loops some lanes leave or skip a part of (`bitcode/opt/more/lanes.rs`
+/// `split_joins`), and through half-float conversions. In [`crate::SWITCHES`].
+pub(crate) fn loop_alike() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("DARNER_LOOP_ALIKE").ok().as_deref()))
+}
+
+/// `DARNER_PAIRED_LANE_READS=1` (off): a first-lane read some lanes may skip asks the other
+/// half wave whether it has a lane and for its value in one meeting instead of two
+/// (`lower.rs` `exchange_two`). In [`crate::SWITCHES`].
+pub(crate) fn paired_lane_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PAIRED_LANE_READS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A translation switch's value where the switch is on by default: off with `0`, `off`,
@@ -355,6 +415,48 @@ pub fn rooted_constants() -> bool {
     asked.unwrap_or_else(host_nvidia)
 }
 
+static NO_LISTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a host that binds constant views as root constant buffers but no lists (the native port): [`rooted_lists`] is off
+/// in this process, whatever the environment says.
+pub fn set_no_root_lists() {
+    NO_LISTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `DARNER_ROOT_LISTS` (on; `0` off), with [`rooted_constants`]: the lists that name the views of
+/// the tables a program reads at fixed places ([`SLOT_TABLES`]) are bound as root constant
+/// buffers too ([`WHOLE_LIST`]), so a view's slot and the bytes it begins early by are
+/// constants and not memory reads before each access. Part of the translation ([`crate::SWITCHES`]).
+pub fn rooted_lists() -> bool {
+    if NO_LISTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_ROOT_LISTS").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`mesh_exact`], whatever the environment says.
+    pub(crate) static TEST_MESH_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_MESH_EXACT` (on; `0` or `off` turns it off, [`on_by_default`]): a mesh program
+/// whose vertex and primitive counts are provably one pair for its whole thread group gives
+/// the host those counts; any other, and every one with `0`, the declared maxima
+/// ([`meshexact`]). The console draws the program's counts alone, so the picture is the same.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+/// Not in the pack's programs ([`lean`]): with the maxima, said at the start, they can run in groups of one host wave
+/// (`bitcode::opt::lean`, `lean_fold_mesh`), which counts known halfway through rule out.
+pub(crate) fn mesh_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !lean() && *ON.get_or_init(|| on_by_default(std::env::var("DARNER_MESH_EXACT").ok().as_deref()))
+}
+
 /// `DARNER_SHADER_NONUNIFORM_HELPER` (#1118): whether a pixel program's heap handle whose
 /// descriptor address comes from a first-lane read that helper lanes take their own value of
 /// (`lower::Lower::helper_reads_own`) is made with `NonUniformResourceIndex`. On unless `0`.
@@ -409,8 +511,12 @@ fn early_depth_is_on_unless_0() {
 /// (compute programs of waves of 32), 32768 heap handles made once above the blocks that
 /// make them, 65536 first-lane reads of values every lane holds alike, 131072 raw reads
 /// of the dwords used, 524288 small two-armed branches as selects, 1048576 blocks reached
-/// by one jump joined, 2097152 selects of selects, 4194304 barriers in a row. (262144 runs
-/// nothing: pass 2 does its work.)
+/// by one jump joined, 2097152 selects of selects, 4194304 barriers in a row, 16777216
+/// integers with few values, in programs with a counted loop, 33554432 group barriers without
+/// a UAV fence where nothing touched a UAV before. (262144 runs nothing: pass 2 does its work.)
+///
+/// 8388608 (`bitcode::opt::GUARDS`: by `DARNER_GUARDED_SELECTS`, on unless `0`, or by
+/// number) a select whose every reader wants one side alone as that side.
 ///
 /// Part of the translation: the shader cache keys on it (`darner-gpu`'s
 /// does).
@@ -422,17 +528,26 @@ pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let all = *PASSES.get_or_init(|| {
         let asked = parse_shader_opt(std::env::var("DARNER_SHADER_OPT").ok().as_deref());
-        if opt_more_on(std::env::var("DARNER_OPT_MORE").ok().as_deref()) {
+        let asked = if opt_more_on(std::env::var("DARNER_OPT_MORE").ok().as_deref()) {
             asked | bitcode::opt::MORE
+        } else {
+            asked
+        };
+        if guarded_selects_on(std::env::var("DARNER_GUARDED_SELECTS").ok().as_deref()) {
+            asked | bitcode::opt::GUARDS
         } else {
             asked
         }
     });
     // The programs of [`OPT_MORE_HELD`] keep the passes they had.
-    if OPT_MORE_HELD.contains(&by_hash::current_hash()) { all & !bitcode::opt::MORE } else { all }
+    if OPT_MORE_HELD.contains(&by_hash::current_hash()) {
+        all & !(bitcode::opt::MORE | bitcode::opt::GUARDS)
+    } else {
+        all
+    }
 }
 
-/// Programs the extra passes (`bitcode::opt::MORE`) leave alone: the deferred lighting
+/// Programs the extra passes (`bitcode::opt::MORE`, `GUARDS`) leave alone: the deferred lighting
 /// pass (flat 8 x 4-pixel blocks in its output were reported with clean-up passes on it)
 /// and a particle compute pass (a buffer's size query and its loads on one view-heap index
 /// fault AMD's compiler while it makes the pipeline; passes that merge values can make one
@@ -453,6 +568,26 @@ fn opt_more_on(value: Option<&str>) -> bool {
     on_by_default(value)
 }
 
+/// `DARNER_GUARDED_SELECTS` (on; `0` or `off` turns it off, [`on_by_default`]): [`shader_opt`]
+/// adds `bitcode::opt::GUARDS`. With `0` the translation is the one made without that pass.
+/// Part of the translation: in [`crate::SWITCHES`].
+fn guarded_selects_on(value: Option<&str>) -> bool {
+    on_by_default(value)
+}
+
+#[cfg(test)]
+#[test]
+fn the_guarded_selects_pass_is_on_unless_turned_off() {
+    assert!(guarded_selects_on(None));
+    assert!(guarded_selects_on(Some("1")));
+    assert!(!guarded_selects_on(Some("0")));
+    assert!(!guarded_selects_on(Some("off")));
+    // Neither an unset `DARNER_SHADER_OPT` nor the extra passes hold its bit.
+    let others = bitcode::opt::DEFAULT | bitcode::opt::MORE;
+    assert_eq!((parse_shader_opt(None) | others) & bitcode::opt::GUARDS, 0);
+    assert_eq!(parse_shader_opt(Some("8388608")), bitcode::opt::GUARDS);
+}
+
 #[cfg(test)]
 #[test]
 fn the_extra_passes_are_on_unless_turned_off() {
@@ -470,6 +605,7 @@ fn the_extra_passes_are_on_unless_turned_off() {
     // By number: each of them alone.
     assert_eq!(parse_shader_opt(Some("4096")), bitcode::opt::WATERFALL);
     assert_eq!(parse_shader_opt(Some("0x400000")), bitcode::opt::BARRIERS);
+    assert_eq!(parse_shader_opt(Some("33554432")), bitcode::opt::FENCES);
     assert_eq!(bitcode::opt::MORE & 0x0FFF, 0);
 }
 
@@ -548,8 +684,8 @@ pub struct HostShader {
     pub half_accesses: u32,
     /// A console wave64 compute program run as two host waves of 32 that meet at a group
     /// barrier around its LDS accesses (`lower::Lower::split_lds`): the meetings made, and
-    /// those left out where no LDS write can lie since the halves last met
-    /// (`lower::lds_left_out`). Zero for every other program.
+    /// those left out where no LDS write can lie since the halves last met, or only writes to
+    /// the thread's own part (`lower::lds_left_out`). Zero for every other program.
     pub lds_meetings: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
@@ -571,8 +707,39 @@ pub struct HostShader {
     /// The tables' constant views (root parameter, entry) the program reads through a root
     /// constant buffer of the host's: the one at position k through `b<`[`ROOTED_CBV`]` + k>` in
     /// [`ROOT_CBV_SPACE`] ([`rooted_constants`]). The host binds the bytes the table's list
-    /// names there.
+    /// names there; for the entry [`WHOLE_LIST`] the list itself.
     pub rooted: Vec<(u8, u32)>,
+    /// What else of the tables the host binds itself. Nothing unless asked for ([`with_tables`]).
+    pub tables: Tables,
+}
+
+/// What a program reads through registers the host's root signature serves, of what it names at places its code fixes: views and raw
+/// buffers of the title's tables, samplers of its sampler heap. A row of `views`, `samplers` and `unordered` is a register of space 2, the
+/// table's root parameter, the entry there, and the kind; rows are in the order of their registers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tables {
+    /// Raw buffer views bound by their address, `t<`[`TABLED_SRV`]` + k>` in [`ROOT_CBV_SPACE`]: the register, the root parameter, the
+    /// entry, the end of the bytes read. The register is among [`HostShader::root_srvs`] too.
+    pub raw: Vec<(u8, u8, u32, u32)>,
+    /// `t<n>`: the kind is the view's shape in DXIL (2 a 2D texture, 10 a typed buffer, 11 a raw one), and bit 7 for unsigned integers.
+    pub views: Vec<(u8, u8, u32, u8)>,
+    /// The last so many of `views` are one descriptor table together (0 or at least two); each other is a table of its own.
+    pub shared: u8,
+    /// `s<n>`: of the title's sampler heap (255 for the root parameter), the first sampler and how many follow each other.
+    pub samplers: Vec<(u8, u8, u32, u8)>,
+    /// `u<n>`, all in one descriptor table; the kinds as of `views`.
+    pub unordered: Vec<(u8, u8, u32, u8)>,
+    /// The raw ones of `views`: where the shifts of `unordered` go on ([`USER_RAW_SHIFTS`]).
+    pub unordered_shift_base: u8,
+    /// The words of the tables' lists hold the views' shifts beside their slots ([`LISTED_SLOT`]).
+    pub packed: bool,
+}
+
+impl Tables {
+    /// Whether any register is bound so.
+    pub fn binds(&self) -> bool {
+        !(self.raw.is_empty() && self.views.is_empty() && self.samplers.is_empty() && self.unordered.is_empty())
+    }
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -584,6 +751,19 @@ impl HostShader {
     pub fn root_dwords(&self) -> u32 {
         let views = self.root_cbvs.len() + self.root_srvs.len() + self.root_uavs.len();
         self.user_data_dwords() + 2 * views as u32
+    }
+
+    /// The words of the root signature the program takes on a host that binds [`Tables`]: as [`Self::root_dwords`], but the tables'
+    /// lists and every descriptor table are one word. (The other views the host shares among all programs still count as root views, though
+    /// a host may have them in the lists' table: so a program with them leaves the room it always did.)
+    pub fn table_words(&self) -> u32 {
+        let t = &self.tables;
+        let constants = self.root_cbvs.iter().filter(|&&b| b < ROOTED_CBV).count() + self.rooted.len();
+        let lists = self.root_srvs.contains(&SLOT_TABLES);
+        let views = self.root_srvs.len() - usize::from(lists) + self.root_uavs.len();
+        let alone = t.views.len() - usize::from(t.shared);
+        let tables = alone + usize::from(t.shared != 0) + t.samplers.len() + usize::from(!t.unordered.is_empty());
+        self.user_data_dwords() + 2 * (constants + views) as u32 + u32::from(lists) + tables as u32
     }
 
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -681,6 +861,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         rooted: Vec::new(),
+        tables: Tables::default(),
         lds_meetings: [0; 2],
     })
 }
@@ -822,7 +1003,23 @@ pub fn emit(
     };
     // (the sun's tile classifiers keep their lists: bound so, their tiles went dark in Vodka)
     let rooted = lower::rooting() && !by_hash::reads_lists(by_hash::hash(c));
-    let unrooted = emitted;
+    if rooted && lower::tabling() {
+        // The room is an estimate: once more with less where the program takes more than its stage may have. One that then still does, or
+        // does not translate so, is made without.
+        let mut less = 0;
+        for _ in 0..2 {
+            let Ok(shader) = lower::with_table_words(Some(less), &emitted) else { break };
+            // (Nothing to give back: the title's own parameters take that much.)
+            if shader.rooted.is_empty() && !shader.tables.binds() {
+                return Ok(shader);
+            }
+            match shader.table_words().checked_sub(lower::tables::most_words(native.stage)) {
+                None | Some(0) if shader.root_uavs.len() + shader.tables.unordered.len() <= 8 => return Ok(shader),
+                over => less += over.unwrap_or(0) + 2,
+            }
+        }
+    }
+    let unrooted = || lower::with_tables(false, &emitted);
     let emitted = || lower::with_rooted(rooted, unrooted);
     match emitted() {
         // Constant views as root constant buffers that leave no room for the rest of the
@@ -833,6 +1030,25 @@ pub fn emit(
         Err(_) if rooted => lower::with_rooted(false, unrooted),
         r => r,
     }
+}
+
+/// Whether a thread group of the program is one console wave of 64 lanes.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// Whether the program's one console wave takes two counters in group memory or more, whose
+/// old values it reads: the lanes' order must be the same at each.
+fn counts_in_order(native: &NativeProgram, p: &ir::Program) -> bool {
+    one_console_wave(native)
+        && p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| crate::gfx10::returning_counter(i.name()))
+            .count()
+            >= 2
 }
 
 /// [`emit`]: the forms tried.
@@ -852,6 +1068,21 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // Several counters in group memory: the console's one wave takes them all in one order of
+    // its lanes, two host waves each in their own, and what a lane is given by one no longer
+    // belongs to what it is given by another (particle emitters with another's texture or
+    // place). One host wave of lane pairs keeps the order; where a program cannot be paired it
+    // keeps the forms below.
+    if host_uses_wave32()
+        && by_hash::rule(c).is_none()
+        && !by_hash::unpaired(c)
+        && by_hash::current_lowering().own_barriers.is_none()
+        && counts_in_order(native, p)
+        && let Ok((shader, wave)) = lane_pairs(c, native, p)
+        && wave != Some(64)
+    {
+        return Ok(shader);
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1281,7 +1512,7 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or of one console wave, which may use it.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1414,6 +1645,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         rooted: l.rooted,
+        tables: l.tables,
     };
     Ok((shader, wave_size))
 }

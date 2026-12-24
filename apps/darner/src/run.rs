@@ -200,11 +200,11 @@ pub fn run(
             // to answer.
             let _ = AUTO_AT_START.set(auto_prompt_style());
         }
-        let styles = vec![Style::KeyCaps, Style::PlayStation, Style::DrivingKeyCaps];
+        let styles = vec![Style::KeyCaps, Style::PlayStation, Style::DrivingKeyCaps, Style::MenuKeyCaps];
         // The achievements page's pad buttons follow the same choice.
         darner_hle::achievements::hub::set_prompt_style(live_prompt_style);
         let pick: darner_game::prompts::hook::Pick =
-            Box::new(|| at_the_wheel_style(live_prompt_style(), mouse::at_the_wheel()));
+            Box::new(|| key_caps_now(live_prompt_style(), mouse::at_the_wheel(), mouse::menu_takes_mouse()));
         if mouse::mnk_enabled() {
             darner_game::prompts::use_bound_keys(mouse::bound_keys());
         }
@@ -317,12 +317,16 @@ pub fn run(
     // `DARNER_RECORD_GUARD=0` (on by default; F1 > Advanced): the title's record
     // sets kept from passing their 16-bit capacity (`record_guard`).
     crate::record_guard::install(&hash, image.base());
+    // The frame's list of visible objects kept within its room (`instance_list`).
+    crate::instance_list::install(&hash, image.base());
     // F1 > Screen effects: aim and speed vignette, lens flare, weather (`crate::picture`).
     // SAFETY: the mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe {
         crate::picture::title_patches(image.base(), image.info().size_of_image as usize)
     };
+    // Rain that falls (`DARNER_WEATHER=rain` or `classic`), and the weathers said in the log.
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, darner_loader::weather::rains());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { darner_hle::mapmouse::install(image.base()) };
@@ -357,6 +361,18 @@ pub fn run(
     // (on unless DARNER_IMPULSE_TRIGGERS=0).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { darner_hle::impulse::install(&hash, image.base()) };
+    // The console-only instructions (clzero loops, SSE4a) at the places the build's table
+    // names, replaced where this CPU lacks them (`DARNER_PATCH_CLZERO=0`: not one byte changes
+    // here); every place that still faults is emulated as before and logged once. After every
+    // hook and patch above, so their compares saw the build's own bytes. No thread of the
+    // title runs yet: none is made before `spawn_main` below.
+    #[cfg(windows)]
+    {
+        let places = darner_game::hooks::hooks(&hash).map_or(&[][..], |h| h.console_places);
+        // SAFETY: the title's image is mapped and stays mapped, and no thread runs its code
+        // yet (above).
+        unsafe { darner_loader::replace_known(places, image.base(), image.info().size_of_image as usize) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -987,14 +1003,17 @@ fn live_prompt_style() -> Option<darner_game::prompts::Style> {
     })
 }
 
-/// `style`, its key caps those of the wheel while the player drives with the keyboard.
-fn at_the_wheel_style(
+/// `style`, its key caps those of the wheel while the player drives with the keyboard, and
+/// those of the menus while one takes the mouse.
+fn key_caps_now(
     style: Option<darner_game::prompts::Style>,
     at_the_wheel: bool,
+    menu_takes_mouse: bool,
 ) -> Option<darner_game::prompts::Style> {
     use darner_game::prompts::Style;
     match style {
         Some(Style::KeyCaps) if at_the_wheel => Some(Style::DrivingKeyCaps),
+        Some(Style::KeyCaps) if menu_takes_mouse => Some(Style::MenuKeyCaps),
         other => other,
     }
 }
@@ -1041,7 +1060,11 @@ fn auto_prompt_style() -> Option<darner_game::prompts::Style> {
             ControlsMode::Auto => "auto",
         },
         style = match style {
-            Some(darner_game::prompts::Style::KeyCaps | darner_game::prompts::Style::DrivingKeyCaps) => "key caps",
+            Some(
+                darner_game::prompts::Style::KeyCaps
+                | darner_game::prompts::Style::DrivingKeyCaps
+                | darner_game::prompts::Style::MenuKeyCaps,
+            ) => "key caps",
             Some(darner_game::prompts::Style::PlayStation) => "PlayStation",
             None => "Xbox",
         },
@@ -1104,14 +1127,16 @@ mod prompt_style_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn only_key_caps_change_at_the_wheel() {
-        use super::at_the_wheel_style as at;
-        assert_eq!(at(Some(Style::KeyCaps), true), Some(Style::DrivingKeyCaps));
+    fn only_key_caps_change_at_the_wheel_and_in_menus() {
+        use super::key_caps_now as at;
+        assert_eq!(at(Some(Style::KeyCaps), true, false), Some(Style::DrivingKeyCaps));
+        assert_eq!(at(Some(Style::KeyCaps), true, true), Some(Style::DrivingKeyCaps));
+        assert_eq!(at(Some(Style::KeyCaps), false, true), Some(Style::MenuKeyCaps));
         for style in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
-            assert_eq!(at(style, false), style);
+            assert_eq!(at(style, false, false), style);
         }
         for style in [None, Some(Style::PlayStation)] {
-            assert_eq!(at(style, true), style, "a pad's prompts stay");
+            assert_eq!(at(style, true, true), style, "a pad's prompts stay");
         }
     }
 
@@ -1294,7 +1319,7 @@ fn controls_choices(value: &dyn Fn(&str) -> Option<String>) {
 /// [`controls_choices`]' variables from the menu's values (`value`): those
 /// that differ from the default.
 fn controls_menu_vars(value: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
-    let rows: [(&str, &'static str, fn(&str) -> Option<String>); 13] = [
+    let rows: [(&str, &'static str, fn(&str) -> Option<String>); 14] = [
         ("mouse_capture", "DARNER_MOUSE_CAPTURE", |v| (v == "0").then(|| "0".to_owned())),
         ("menu_mouse", "DARNER_MENU_MOUSE", |v| (v == "0").then(|| "0".to_owned())),
         ("menu_layout", "DARNER_MENU_LAYOUT", |v| (v == "left" || v == "right").then(|| v.to_owned())),
@@ -1310,6 +1335,7 @@ fn controls_menu_vars(value: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static s
             darner_hle::settings::MAP_KEY_SPEEDS.iter().map(|(s, _)| *s).find(|s| !s.is_empty() && *s == v).map(str::to_owned)
         }),
         ("english_keyboard", "DARNER_IME_ENGLISH", |v| (v == "1").then(|| "1".to_owned())),
+        ("game_keyboard", "DARNER_GAME_KEYBOARD", |v| (v == "0").then(|| "0".to_owned())),
         ("generic_pads", "DARNER_GENERIC_PADS", |v| (v == "0").then(|| "0".to_owned())),
         ("hid_pads", "DARNER_HID_PADS", |v| (v == "0").then(|| "0".to_owned())),
     ];
@@ -1323,6 +1349,14 @@ pub(crate) fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
     let title = manifest_title(title_dir_of(exe));
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
     Some(storage.with_file_name("settings.ini"))
+}
+
+/// No output size chosen: the monitor's, where it is smaller than the title's 3840x2160. As a classic start does it, for one of the native program,
+/// which reads the same file.
+#[cfg(windows)]
+pub(crate) fn fit_native_to_monitor(settings: &Path) {
+    let small = darner_hle::settings::chosen_console(settings).unwrap_or_else(|| matches!(console_by_card(), Console::SeriesS));
+    darner_hle::settings::fit_resolution_to_monitor(settings, small, monitor_size());
 }
 
 /// Apply the title settings used by the preload before selecting a device or
@@ -1386,20 +1420,10 @@ pub(crate) fn preload_menu_choices(settings: &Path) {
     }
 }
 
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Some(settings) = settings_file(exe) else { return (stream, card) };
-    let value = |key: &str| darner_hle::settings::menu_value(&settings, key);
-    // `DARNER_*` lines written in the menu's own file (menu_style.ini): set as if given at
-    // launch (a launch option goes first), so a player needs no PowerShell for them.
-    for (var, to) in darner_hle::settings::menu_vars(&settings) {
-        if std::env::var_os(&var).is_none() {
-            // SAFETY: at the start, before any thread of ours reads the environment.
-            unsafe { std::env::set_var(&var, &to) };
-            println!("settings       menu_style.ini: {var}={to}");
-        }
-    }
-    preload_menu_choices(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 29] = [
+/// The menu file's start rows [`menu_choices`] hands on: the key, its variable, and the value
+/// for a value kept (none: the row's default, nothing set).
+fn menu_rows() -> [(&'static str, &'static str, fn(&str) -> Option<&'static str>); 30] {
+    [
         // F1 > Memory > RRB (off by default).
         ("rrb", "DARNER_RRB", |v| match v {
             "1" => Some("1"),
@@ -1460,14 +1484,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "0" => Some("0"),
             "4" => Some("4"),
             "6" => Some("6"),
-            "8" => Some("8"),
             "10" => Some("10"),
             "12" => Some("12"),
             "14" => Some("14"),
             _ => None,
         }),
         ("mfg_unlocker", "DARNER_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "DARNER_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        // Automatic is unset: `darner_gpu::slfg` picks. Darner's own path has to be named.
+        ("fg_backend", "DARNER_FG_BACKEND", |v| match v {
+            "darner" => Some("ngx"),
+            "streamline" => Some("streamline"),
+            _ => None,
+        }),
         ("perf_overlay", "DARNER_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -1477,6 +1505,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("stretch", "DARNER_STRETCH", |v| (v == "1").then_some("1")),
         // F1 > Picture > Bars beside the pause menu and map: saved "0" turns them off.
         ("pause_bars", "DARNER_PAUSE_BARS", |v| (v == "0").then_some("0")),
+        ("cutscene_bars", "DARNER_CUTSCENE_BARS", |v| (v == "0").then_some("0")),
         // F1 > Picture > Supersampling (`darner_core::supersample`).
         ("supersampling", "DARNER_SUPERSAMPLING", |v| match v {
             "1.25" => Some("1.25"),
@@ -1548,8 +1577,23 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "midnight" => Some("midnight"),
             _ => None,
         }),
-    ];
-    for (key, var, to) in vars {
+    ]
+}
+
+pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let Some(settings) = settings_file(exe) else { return (stream, card) };
+    let value = |key: &str| darner_hle::settings::menu_value(&settings, key);
+    // `DARNER_*` lines written in the menu's own file (menu_style.ini): set as if given at
+    // launch (a launch option goes first), so a player needs no PowerShell for them.
+    for (var, to) in darner_hle::settings::menu_vars(&settings) {
+        if std::env::var_os(&var).is_none() {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(&var, &to) };
+            println!("settings       menu_style.ini: {var}={to}");
+        }
+    }
+    preload_menu_choices(&settings);
+    for (key, var, to) in menu_rows() {
         if std::env::var_os(var).is_some() {
             continue;
         }
@@ -1621,6 +1665,46 @@ fn darners_texture_quality_maps_to_levels_down() {
     assert_eq!(texture_quality_levels(Some("high")), Some("1"));
     assert_eq!(texture_quality_levels(Some("half")), Some("1"));
     assert_eq!(texture_quality_levels(Some(" low ")), Some("2"));
+}
+
+/// Every value a row of F1 can keep reaches the start, and the row's default sets nothing: a
+/// row whose pick is dropped shows a choice the run does not make (Frame generation pacing's
+/// own path was, and Frame gen paused in cutscenes).
+#[cfg(test)]
+#[test]
+fn every_kept_value_of_a_start_row_is_handed_on() {
+    // What a row kept as `kept` gives, by the tables `menu_choices` goes through.
+    let handed = |key: &str, kept: &str| -> Option<String> {
+        let value = |k: &str| (k == key).then(|| kept.to_owned());
+        let row = |(_, _, to): &(&str, &str, fn(&str) -> Option<&'static str>)| to(kept).map(str::to_owned);
+        menu_rows().iter().find(|r| r.0 == key).and_then(row)
+            .or_else(|| crate::display_rows::ROWS.iter().find(|r| r.0 == key).and_then(row))
+            .or_else(|| memory_choice(key, kept).map(str::to_owned))
+            .or_else(|| controls_menu_vars(&value).into_iter().next().map(|(_, _, to)| to))
+            .or_else(|| darner_hle::settings::advanced_start_vars(value).into_iter().next().map(|(_, to)| to.to_owned()))
+    };
+    for row in darner_hle::settings::start_rows() {
+        // Read in their own places: numbers (`parse_budget_mb`, the preload's workers), the
+        // cards of this PC, ReBAR (its own test), and which program the game is (`native`).
+        if matches!(row.key, "stream_budget" | "card_budget" | "preload_workers" | "adapter" | "rebar" | "engine") {
+            continue;
+        }
+        // (The lighting rows hand their default on too: it is the reader's.)
+        if row.kept.iter().any(|kept| darner_hle::settings::lighting_variable(row.key, kept).is_some()) {
+            assert!(row.kept.iter().all(|kept| darner_hle::settings::lighting_variable(row.key, kept).is_some()), "{}", row.key);
+            continue;
+        }
+        let untouched = crate::picture::switch_of(row.key, None);
+        assert_eq!(handed(row.key, row.default), None, "{}: its default", row.key);
+        assert_eq!(crate::picture::switch_of(row.key, Some(row.default)), untouched, "{}", row.key);
+        for kept in &row.kept {
+            let picture = crate::picture::switch_of(row.key, Some(kept)) != untouched;
+            assert!(picture || handed(row.key, kept).is_some(), "{} = {kept} is kept and not handed on", row.key);
+        }
+    }
+    assert_eq!(handed("fg_backend", "auto"), None);
+    assert_eq!(handed("fg_backend", "darner").as_deref(), Some("ngx"));
+    assert_eq!(handed("fg_backend", "streamline").as_deref(), Some("streamline"));
 }
 
 /// F1 > Memory's start rows from Darner and the variable each sets
@@ -1775,6 +1859,7 @@ mod controls_menu_tests {
             ("native_mouse", "0"),
             ("map_key_speed", "0.25"),
             ("english_keyboard", "1"),
+            ("game_keyboard", "0"),
             ("generic_pads", "0"),
             ("hid_pads", "0"),
         ]);
@@ -1791,13 +1876,14 @@ mod controls_menu_tests {
                 ("DARNER_NATIVE_MOUSE", "0".to_owned()),
                 ("DARNER_KEY_STICK_MENU", "0.25".to_owned()),
                 ("DARNER_IME_ENGLISH", "1".to_owned()),
+                ("DARNER_GAME_KEYBOARD", "0".to_owned()),
                 ("DARNER_GENERIC_PADS", "0".to_owned()),
                 ("DARNER_HID_PADS", "0".to_owned()),
             ]
         );
         // The defaults, and values the rows do not have, set nothing.
         let defaults = kept(&[
-            ("mouse_capture", "1"), ("map_key_speed", "9"), ("english_keyboard", "0"), ("hid_pads", "1"),
+            ("mouse_capture", "1"), ("map_key_speed", "9"), ("english_keyboard", "0"), ("game_keyboard", "1"), ("hid_pads", "1"),
             ("menu_mouse", "1"), ("bindings_only", "0"), ("wheel_hold", "0"),
             ("wheel_sensitivity", "0.008"), ("map_drag_sensitivity", "2.5"),
         ]);

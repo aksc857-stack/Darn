@@ -450,8 +450,17 @@ fn framegen_lines() -> Vec<String> {
         lines.push(gpu);
     }
     let (n, name, _, _) = super::perf::generation();
-    lines.push(if n > 1 { format!("FRAME GEN: {name} {n}X") } else { "FRAME GEN: ASKED FOR, NOT RUNNING (SEE THE LOG)".to_owned() });
+    lines.push(framegen_line(n, name, crate::world::world_since().is_some()));
     lines
+}
+
+/// Its state in a line, `n` pictures shown to each of the title's. It begins with the world, so before that it is not broken but still to come.
+fn framegen_line(n: u32, name: &str, world: bool) -> String {
+    match (n > 1, world) {
+        (true, _) => format!("FRAME GEN: {name} {n}X"),
+        (false, false) => "FRAME GEN: STARTS ONCE YOU ARE IN THE GAME".to_owned(),
+        (false, true) => "FRAME GEN: ASKED FOR, NOT RUNNING (SEE THE LOG)".to_owned(),
+    }
 }
 
 /// The boxes' state, on the presenting thread.
@@ -469,6 +478,8 @@ struct Boxes {
     commit_gone: bool,
     /// The card's memory over what Windows allows ([`full_card`]).
     full_card: full_card::Watch,
+    /// The card slowing itself down against heat ([`hot_card`]).
+    hot_card: full_card::Watch,
     /// The advisor: shown now, the first start's minute, its sample's start.
     advising: bool,
     first: bool,
@@ -532,6 +543,7 @@ pub(crate) fn frame() {
             commit_said: None,
             commit_gone: false,
             full_card: full_card::Watch::default(),
+            hot_card: full_card::Watch::default(),
             advising: false,
             first: first_start_of_build(),
             first_since: None,
@@ -604,10 +616,16 @@ pub(crate) fn frame() {
     if b.notice_done {
         low_commit::step(b, now);
         if !low_commit::showing(b) {
-            full_card::step(&mut b.full_card, now);
+            // One notice at a time: they share a place.
+            if !b.hot_card.showing() {
+                full_card::step(&mut b.full_card, now);
+            }
+            if !b.full_card.showing() {
+                hot_card::step(&mut b.hot_card, now);
+            }
         }
     }
-    let notice = (b.notice.is_some() && !b.notice_done) || low_commit::showing(b) || b.full_card.showing();
+    let notice = (b.notice.is_some() && !b.notice_done) || low_commit::showing(b) || b.full_card.showing() || b.hot_card.showing();
 
     // The frame-rate line, while no performance panel has that corner.
     let line = match rates() {
@@ -656,7 +674,7 @@ pub(crate) fn frame() {
         ms,
         gpu_ms: ms * (busy / 100.0).clamp(0.0, 1.0),
         wait_ms: 0.0,
-        making: crate::pipeline::making(),
+        making: crate::pipeline::making_for_play(),
         dropped: dropped as f64 / frames,
         vram: gb(own[1]),
         budget: gb(own[0]),
@@ -697,6 +715,14 @@ pub(super) fn at(place: super::Place, (w, h): (u32, u32), (width, height): (u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_generation_is_not_called_broken_before_the_world() {
+        assert_eq!(framegen_line(2, "DLSS", false), "FRAME GEN: DLSS 2X");
+        let (before, after) = (framegen_line(1, "", false), framegen_line(1, "", true));
+        assert!(before.contains("STARTS") && after.contains("NOT RUNNING"));
+        assert!(before.len() <= NOTICE_COLUMNS && after.len() <= NOTICE_COLUMNS);
+    }
 
     #[test]
     fn the_fps_line_says_the_shown_frames_with_frame_generation() {
@@ -868,7 +894,7 @@ mod full_card {
         ]
     }
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("DARNER_FULL_CARD_NOTICE").map_or(true, |v| v.trim() != "0"))
     }
@@ -949,6 +975,49 @@ mod full_card {
     }
 }
 
+/// A notice when the card slows itself down hard because it is too hot
+/// (`crate::host::temps::overheated`, NVIDIA cards only), shown as
+/// [`full_card`]'s is and turned off with it.
+///
+/// Why: one player's frames went from 32 to 80 ms within seconds, at every
+/// scene and for good, with a hotspot of 106 °C seen after; nothing on the
+/// screen told that from a fault of the game's.
+mod hot_card {
+    use super::full_card::{Do, Watch, on};
+    use super::{Instant, paint_notice, painted};
+
+    pub(super) const LINES: [&str; 4] = [
+        "THE GRAPHICS CARD IS TOO HOT",
+        "IT RUNS MUCH SLOWER TO PROTECT ITSELF",
+        "CHECK ITS FANS AND CLEAN OUT DUST, OR",
+        "LOWER ITS POWER LIMIT",
+    ];
+
+    pub(super) fn step(w: &mut Watch, now: Instant) {
+        if !on() {
+            return;
+        }
+        match w.look(now, crate::host::temps::overheated()) {
+            Do::Nothing => {}
+            Do::TakeAway => super::super::take_away(super::super::Place::Notice),
+            Do::Show => {
+                tracing::warn!("the graphics card is too hot and slows itself down (its hardware's heat protection): frames are slow until it cools");
+                let lines = LINES.map(str::to_owned).to_vec();
+                super::super::put_content(
+                    super::super::Place::Notice,
+                    super::super::Content::Painted(painted(move |h| paint_notice(&lines, h))),
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_lines_fit() {
+        assert!(LINES.iter().all(|l| l.len() <= super::NOTICE_COLUMNS));
+    }
+}
+
 /// A notice when Windows is almost out of commit: the memory it can still
 /// promise, counted with what the page files may still grow by
 /// (`crate::memguard::figures_now`).
@@ -957,12 +1026,13 @@ mod full_card {
 /// players see a crash with no card error, or a black weapon-wheel
 /// background and a map that does not draw. Read every five seconds; shown
 /// once a run for the notice's 30 seconds. `DARNER_LOW_COMMIT_MB` sets the
-/// floor (2048 by default; 0 turns it off).
+/// floor (6144 by default: when 4096 would not be left after one, the memory guard puts
+/// compiles off and their draws are left out; 0 turns it off).
 mod low_commit {
     use super::{Boxes, Duration, Instant, NOTICE_FOR, paint_notice, painted};
 
     const EVERY: Duration = Duration::from_secs(5);
-    pub(super) const FLOOR_MB: u64 = 2048;
+    pub(super) const FLOOR_MB: u64 = 6144;
     pub(super) const LINES: [&str; 4] = [
         "WINDOWS IS ALMOST OUT OF MEMORY (COMMIT)",
         "THE GAME MAY CRASH, OR MENUS AND THE MAP BREAK",

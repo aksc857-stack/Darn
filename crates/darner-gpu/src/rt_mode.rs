@@ -9,8 +9,9 @@
 //! - `off`: the non-ray-traced mode for weaker cards. The title is told no bottom level has
 //!   any bytes (its prebuild answered 0, the title's own word for no structure: it allocates
 //!   and builds none), a bottom-level build or rehydrate that comes all the same is not
-//!   made, and top levels are built over instances that name no host structure, which the
-//!   instance pass gives mask 0. So every ray the title traces finds nothing, as with
+//!   made, and no top level is built either: with no bottom level every instance of one is
+//!   inactive, so the layer's empty top level is bound in its place (`crate::rt::structure`).
+//!   So every ray the title traces finds nothing, as with
 //!   Darner's `DARNER_BVH_MISS=1` with its builder off, and the card does none of the
 //!   building. The light the rays would have brought is stood in for by
 //!   `crate::ambient` (Light estimate, Fog cap, Reflection estimate, Neutral probe light,
@@ -52,13 +53,27 @@ fn default_mode(rdna2: bool, small: bool) -> Mode {
 }
 
 /// The mode of this run, read once and said once. Unset, it waits for the host's card to be
-/// known before it keeps an answer ([`default_mode`]); before that it answers hardware.
+/// known before it keeps an answer ([`default_mode`]), as it does unless off was picked;
+/// before that it answers hardware.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     if let Some(mode) = MODE.get() {
         return *mode;
     }
     let value = std::env::var("DARNER_MENU_RT").ok();
+    // Without inline ray queries (DXR tier 1.0) every ray misses, whatever was picked: off,
+    // with what stands in for the light.
+    if parse(value.as_deref()) != Mode::Off {
+        if crate::host::host().is_none() {
+            return Mode::Hardware;
+        }
+        if !darner_shader::emit::host_ray_queries() {
+            return *MODE.get_or_init(|| {
+                tracing::info!("ray tracing: off, this card has no inline ray queries (DXR tier 1.1)");
+                Mode::Off
+            });
+        }
+    }
     let default = if value.is_none() {
         match crate::host::host() {
             Some(host) => Some(default_mode(
@@ -109,13 +124,15 @@ pub(crate) enum Kept {
     Build,
     /// Rehydrates (prebuilt bottom levels) not made.
     Rehydrate,
+    /// Top levels not built: the empty one is bound in their place.
+    Top,
 }
 
-static KEPT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn kept(what: Kept) {
     if KEPT[what as usize].fetch_add(1, Relaxed) == 0 {
-        tracing::info!(kind = ?what, "ray tracing off (DARNER_MENU_RT=off): a bottom level not made (the first of its kind)");
+        tracing::info!(kind = ?what, "ray tracing off (DARNER_MENU_RT=off): a structure not made (the first of its kind)");
     }
 }
 

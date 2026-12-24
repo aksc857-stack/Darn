@@ -1376,6 +1376,48 @@ pub struct RecordSetGuard {
     pub record_type_at: usize,
 }
 
+/// The title's list of the objects a frame sees (`apps/darner`
+/// `instance_list.rs`): a fixed array of 32-byte records with the
+/// pointer to the next free one right behind the last, and the array of the
+/// batches they came in, with its count right behind it. The setup at
+/// `+0x80D5C3` writes both capacities (47,500 and 5,500) into the scan's
+/// settings, but neither function here reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// `(object) -> record`: adds one record (`lock xadd [next], 20h`). Its
+    /// two callers drop the result.
+    pub add: Function,
+    /// `(job, batch)`: adds what one visibility job found, up to 320 records
+    /// that lie at `batch + 10h`, their count (u32) at `batch + 4`. The job's
+    /// first word is the scan's settings.
+    pub add_batch: Function,
+    /// In the scan's settings: the address of the next-record pointer of the
+    /// list the batch goes to.
+    pub scan_next_at: usize,
+    /// Offsets in the image of the records and of the next-record pointer.
+    pub records: usize,
+    pub next: usize,
+    /// Offsets in the image of the batches (16 bytes each: address, count)
+    /// and of their u32 count.
+    pub batches: usize,
+    pub batches_used: usize,
+}
+
+impl InstanceList {
+    /// One record's size in bytes.
+    pub const RECORD: usize = 32;
+
+    /// How many records the list has room for.
+    pub const fn most_records(&self) -> usize {
+        (self.next - self.records) / Self::RECORD
+    }
+
+    /// How many batches it has room for.
+    pub const fn most_batches(&self) -> usize {
+        (self.batches_used - self.batches) / 16
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1491,6 +1533,8 @@ pub struct Hooks {
     pub material_sidecar: Option<MaterialSidecarHooks>,
     /// Native GTA VI ray-tracing BVH quality & LOD0 hooks for RTXPT v2.
     pub bvh_quality: Option<BvhQuality>,
+    /// The guard of the list of visible objects (`apps/darner` `instance_list.rs`).
+    pub instance_list: Option<InstanceList>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1504,6 +1548,16 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The console-only instructions (AMD's, which fault on an Intel CPU)
+    /// at places confirmed by faults at run time: replaced before any
+    /// thread of the title runs, where this CPU lacks them
+    /// (`darner_loader::replace_known`). Only places seen faulting, never
+    /// ones found by a byte pattern (which can lie inside another
+    /// instruction or in data); a run logs every place still faulting as
+    /// "console instruction not in the table". The wait pair (`monitorx`,
+    /// `mwaitx`) is left to the trap handler.
+    #[cfg(windows)]
+    pub console_places: &'static [darner_loader::ConsolePlace],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1517,6 +1571,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         default_compare: 0x10_A330,
     }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    #[cfg(windows)]
+    console_places: {
+        use darner_loader::{ConsoleKind::*, ConsolePlace as P};
+        &[
+            // insertq xmm9, xmm7, 8, 0 / xmm11, xmm12, 16, 16 / xmm0, xmm1, 16, 16.
+            P { rva: 0x27_C8F2, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xCF, 0x08, 0x00] },
+            P { rva: 0x7F_1AC9, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xDC, 0x10, 0x10] },
+            P { rva: 0x2E_7FF1, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10] },
+            // More `insertq`, as the first run with the table logged them ("not in the table").
+            P { rva: 0x27_E9F1, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xC7, 0x18, 0x00] },
+            P { rva: 0x7F_1B29, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xE3, 0x10, 0x10] },
+            P { rva: 0x7F_1B38, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xEB, 0x10, 0x10] },
+            P { rva: 0x7F_1B44, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xF3, 0x10, 0x10] },
+            P { rva: 0x269_DCB2, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xE5, 0x10, 0x30] },
+            P { rva: 0x508_4782, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC0, 0x08, 0x18] },
+            // Two more a staff run on an Intel CPU logged "not in the table":
+            // insertq xmm1, xmm1, 8, 24 / xmm1, xmm1, 8, 16.
+            P { rva: 0x455_BAC7, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC9, 0x08, 0x10] },
+            P { rva: 0x55B_1811, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC9, 0x08, 0x18] },
+            // Three more from players' logs. (Two, at 0x43D_440E and 0x43D_491B, cross their sixteen
+            // bytes and stay with the trap handler.)
+            P { rva: 0xF7_5FB3, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x10, 0x10] },
+            P { rva: 0x32B_C150, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC2, 0x10, 0x10] },
+            P { rva: 0x546_D4A2, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC0, 0x08, 0x18] },
+            // Three beside the one at 0xF7_5FB3, from a scan of the whole image, function by
+            // function: no other `insertq` or `extrq` is left but the two above.
+            P { rva: 0xF7_62B7, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x10, 0x10] },
+            P { rva: 0xF7_65B5, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x10, 0x10] },
+            P { rva: 0xF7_68B0, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x10, 0x10] },
+            // The five `clzero` loops of one function (`clzero; add rax, 40h; cmp rax, <end>; jb`).
+            // (Its other five are for addresses at the very end of the address space.)
+            P { rva: 0x4E8_AA70, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AA90, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAB0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC8, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAD0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAF0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4] },
+            // The wait for a value of the card's fence (+0x4FB_0AD0), its two loops: the render
+            // thread turns in the first at the end of a frame until the card is done.
+            P { rva: 0x4FB_0BD7, kind: Monitorx, bytes: &[0x0F, 0x01, 0xFA] },
+            P { rva: 0x4FB_0C00, kind: Mwaitx, bytes: &[0x0F, 0x01, 0xFB] },
+            P { rva: 0x4FB_0D21, kind: Monitorx, bytes: &[0x0F, 0x01, 0xFA] },
+            P { rva: 0x4FB_0D52, kind: Mwaitx, bytes: &[0x0F, 0x01, 0xFB] },
+        ]
+    },
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -2311,6 +2409,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
         none: 0x6BA_7C30,
     }),
+    instance_list: Some(InstanceList {
+        // push rsi, rdi, rbx; mov eax, 20h.
+        add: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        add_batch: Function { rva: 0x4F2_AAD0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        scan_next_at: 0x2_8578,
+        records: 0x940_BFF0,
+        next: 0x957_F170,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
+    }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     material_sidecar: Some(MaterialSidecarHooks {
@@ -2560,6 +2669,52 @@ mod tests {
         assert_eq!(r.kill.bytes[0xE], 0x75);
         assert_eq!(r.kill.rva + 0x10 + r.kill.bytes[0xF] as usize, r.kill_release.rva);
         assert!(r.pusher.rip_relative.is_empty() && (5..=19).contains(&r.pusher.entry.len()));
+    }
+
+    /// The room of the list of visible objects, from its places, is what the
+    /// title's setup writes into the scan's settings.
+    #[test]
+    fn the_instance_list_has_the_titles_capacities() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.instance_list)
+            .expect("the build's entry");
+        assert_eq!((l.most_records(), l.most_batches()), (0xB98C, 0x157C));
+        assert_eq!((l.next - l.records) % InstanceList::RECORD, 0);
+        assert_eq!((l.next % 8, l.batches_used % 4), (0, 0));
+    }
+
+    /// The console places of each build: inside one aligned 16 bytes (the
+    /// replacement's store), no two overlapping, and each loop ends in its
+    /// `jb` back to its `clzero`.
+    #[cfg(windows)]
+    #[test]
+    fn console_places_are_well_formed() {
+        use darner_loader::ConsoleKind;
+        for h in HOOKS {
+            let mut spans: Vec<(usize, usize)> = h.console_places.iter().map(|p| (p.rva, p.rva + p.bytes.len())).collect();
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "overlapping places");
+            for p in h.console_places {
+                let n = match p.kind {
+                    ConsoleKind::ClzeroLoop => 5,
+                    _ => p.bytes.len(),
+                };
+                assert!((p.rva & 15) + n <= 16, "title+{:#x} crosses its sixteen bytes", p.rva);
+                if p.kind == ConsoleKind::ClzeroLoop {
+                    assert_eq!(p.bytes.len(), 12);
+                    assert_eq!(p.bytes[..3], [0x0F, 0x01, 0xFC]);
+                    assert_eq!(p.bytes[10..], [0x72, 0xF4]);
+                }
+            }
+        }
+        let b = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the build's entry");
+        assert_eq!(b.console_places.len(), 26);
+        // The two logged by a staff run, with the bytes the build has there.
+        for (rva, bytes) in [(0x455_BAC7, [0xF2, 0x0F, 0x78, 0xC9, 0x08, 0x10]), (0x55B_1811, [0xF2, 0x0F, 0x78, 0xC9, 0x08, 0x18])] {
+            let p = b.console_places.iter().find(|p| p.rva == rva).expect("in the table");
+            assert_eq!(p.kind, ConsoleKind::Insertq);
+            assert_eq!(p.bytes, &bytes[..]);
+        }
     }
 
     #[test]

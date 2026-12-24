@@ -48,7 +48,7 @@ darner takes the high-performance card first. To pick another card, use **F1 > P
 
 ### Step 4: Shader preparation
 - **A new `darner.exe`'s first start** preloads the shaders that earlier runs used, in a **Preparing shaders** window, before the game starts. It can take a long time, depending mostly on the processor. **Play now** starts the game with what is built so far, **Quit** stops; what is done is kept and the next preload goes on from there.
-- **Your very first run** has no list of shaders yet, so the game makes them as it plays and the first minutes can stutter. The next start of a new build preloads them.
+- **Your very first run** does the same: `darner.exe` brings the list of what the game draws with, and everything on it is built on your PC before play, which takes some minutes. With **Play now** the rest is built after you close the game, and that session can stutter.
 - **F1 > Shaders** has **Preload shaders** (restart and preload everything) and **Clear shader cache**.
 
 After the logos, the game's idle screen can look like a plain grey screen waiting for a **Start** press. That is expected, not a hang: press **Enter** (keyboard) or **Start** / **A** (controller).
@@ -71,11 +71,11 @@ The first start picks the console, resolution, upscaler mode, frame generation a
 |---|---|
 | under 6 GB | Series S, 1920x1080, DLSS Ultra performance, textures 2 levels down |
 | 8 GB | Series S, 1920x1080, DLSS Performance, textures 1 level down |
-| 10-12 GB | Series S, 1920x1080, DLSS Quality, textures 1 level down |
+| 10-12 GB | Series X, 2560x1440 (1920x1080 on a monitor of fewer lines), DLSS Quality; RTX 20 / 30 cards: textures 1 level down |
 | 16-20 GB | Series X, 2560x1440, DLSS Quality |
 | 24 GB and more | Series X, native (DLAA); 3840x2160 only on a 4K monitor, else 2560x1440 |
 
-With 16 GB of RAM or less, or a laptop card, it stays at the 8 GB row; RTX 20 / 30 cards stay at most at the 10-12 GB row. A card without DLSS (AMD, Intel, GTX) plays Series S, 1920x1080, upscaled from 1280x720. Series X on a 12 GB card is your choice in **F1 > Picture > Console**.
+With 16 GB of RAM or less, or a laptop card, it stays at the 8 GB row; RTX 20 / 30 cards stay at most at the 10-12 GB row. A card without DLSS (AMD, Intel, GTX) plays Series S, 1920x1080, upscaled from 1280x720.
 
 ### Picture rows worth knowing
 - **Resolution** (output size): 1280x720 up to 3840x2160, plus 3440x1440 and 5120x1440. Takes effect at the next start.
@@ -146,7 +146,7 @@ On RTX 20 / 30 cards an external unlocker DLL can be used. It hooks NVIDIA Strea
 
 1. **Unlocker DLL.** darner loads the first `winmm.dll` or `MFGUnlocker.dll` it finds in an `mfg\` or `mfg-unlocker\` folder: in the Darner folder (`DARNER_HOME`, else `%LOCALAPPDATA%\darner`), beside `darner.exe`, or one folder above it; else a `winmm.dll` beside `darner.exe`. Or set `DARNER_MFG_UNLOCKER_DLL` to the DLL's full path.
 2. **Streamline DLLs (NVIDIA-signed):** `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlssg.dll` in one folder: `DARNER_STREAMLINE_DIR`, else a `streamline\` or `dlss\` folder beside `darner.exe`, `DARNER_DLSS_PATH`, or the folder `darner.exe get-dlss` filled. darner checks the signature of `sl.interposer.dll` first.
-3. With both there, darner picks the Streamline backend by itself (**F1 > Frame generation > Frame generation pacing**, or `DARNER_FG_BACKEND`, overrides it). If a file is missing, the log names it and the folders searched.
+3. With both there, darner picks the Streamline backend by itself (**F1 > Frame generation > Frame generation pacing**, or `DARNER_FG_BACKEND`, overrides it; on darner's own path an external unlocker refuses DLSS's generated frames). If a file is missing, the log names it and the folders searched.
 4. **In game:** set the frame generator to DLSS and turn frame generation on in F1, then pick the multiplier in the unlocker's own menu.
 
 On some setups an external unlocker stays at 2x, for example on RTX 30 cards. On RTX 20 / 30 its hooks can also make DLSS upscaling fail (`0xBAD00004`) while Streamline frame generation still works; a warning is logged. All switches are in [Switches](environment-variables.md).

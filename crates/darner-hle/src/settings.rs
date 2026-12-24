@@ -533,11 +533,11 @@ fn ours_status(target: Target) -> String {
 }
 
 pub use tools::{first_start_auto_detect, fit_resolution_to_monitor};
-pub use lighting::lighting_choices;
+pub use lighting::{lighting_choices, variable_for as lighting_variable};
 pub use extra::{PRELOAD_WORKERS, by_menu, env_chooses, restart_to_clear_shaders, restart_to_preload, set_by_controller, set_by_menu, shader_heap_is};
 /// F1 > Advanced: the variables its rows ask of the next start (`advanced`).
 pub use advanced::start_vars as advanced_start_vars;
-pub use extra::MAP_KEY_SPEEDS;
+pub use extra::{MAP_KEY_SPEEDS, StartRow, start_rows};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -590,8 +590,8 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 /// menu: `darner run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
 
-/// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
-/// settings file at `settings`, as written (its last line); none without
+/// The value of one of the layer's own keys ([`LAYER_KEYS`]), or of an option
+/// a start needs before the settings are loaded (`nvapi_cvv`), in the settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     let text = read_text(settings).ok()?;
@@ -1283,8 +1283,8 @@ pub unsafe fn applying(block: *mut u8) {
             update_rr_reflection_quality(tier);
         }
         if o.def.key == "frame_rate" {
-            // The title asks for no frame interval under 60's, whatever its cap: above 60 the
-            // host's frame clock paces at the cap (`darner_gpu::frame::set_rate_cap`).
+            // The title's frame interval does not follow its cap: the host's frame clock
+            // paces at the cap itself (`darner_gpu::frame::set_rate_cap`).
             darner_gpu::frame::set_rate_cap(o.written().unwrap_or(was));
         }
         let mut written = o.written();

@@ -1318,7 +1318,9 @@ fn cutscene_poll() {
         }
         *last = Some(now);
     }
-    let playing = call(N::IsCutscenePlaying, &[]).is_some_and(|r| r[0] & 0xff != 0);
+    // (Before the player is there the title's function reads through a pointer it does not have yet, and the game ends.)
+    let there = call(N::PlayerPedId, &[]).is_some_and(|p| [p[0], p[1]] != [0, 0]);
+    let playing = there && call(N::IsCutscenePlaying, &[]).is_some_and(|r| r[0] & 0xff != 0);
     darner_gpu::moviegate::set_cutscene(playing);
 }
 
@@ -1439,6 +1441,7 @@ static THREAD: Mutex<Option<Thread>> = Mutex::new(None);
 /// After each script update (`crate::scripthook`): the switches and the
 /// actions asked for.
 pub(crate) fn tick() {
+    crate::mousehook::cutscene_bars_tick();
     if !ready() {
         return;
     }

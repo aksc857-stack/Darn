@@ -60,8 +60,12 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+/// `DARNER_COPIES_AHEAD` (off): queued copies recorded ahead of the submission.
+mod ahead;
 /// `DARNER_HEAP_DIRECT` (on unless `=0`): announcements written in place.
 mod direct;
+
+pub(crate) use ahead::Ahead;
 
 /// `Host::submit` (and every other numbered host submission), under the
 /// submission lock, right after its last take of the queued copies
@@ -73,6 +77,7 @@ mod direct;
 /// `DARNER_OBJECT_DIRECT` both off.
 pub(crate) fn cut(number: u64) {
     if direct::in_use() {
+        let _stage = crate::submitzones::enter(crate::submitzones::Place::CutWait);
         let epoch = {
             let _feed = feed();
             direct::cut_locked(number)
@@ -219,11 +224,11 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+/// A copy queued: `len` bytes from `offset` of upload arena `arena`
+/// (`crate::staging::Piece`), or of the upload buffer of its own `own`, to
+/// offset `at` of the card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) own: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
@@ -254,6 +259,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Parts of the queue taken out before what `queued` holds, in order
+    /// ([`ahead`]).
+    ahead: Vec<Arc<Ahead>>,
     staging: Staging,
     /// `DARNER_HEAP_DIRECT`: where the CPU maps the card buffer, when
     /// announcements are written in place ([`direct`]); 0 otherwise.
@@ -277,6 +285,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    ahead: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     direct: 0,
     cards_own: Vec::new(),
@@ -402,9 +411,8 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, own: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
@@ -413,10 +421,26 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { own, offset, arena, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
+    }
+
+    /// The queue as a part for the caller to record once the lock is let go
+    /// ([`ahead::Ahead::record`]), where that is due after an announcement
+    /// (`event`). The part is then before everything queued from here on.
+    fn take_ahead(&mut self, event: Event) -> Option<Arc<Ahead>> {
+        let most = crate::perf_flags::copies_ahead();
+        if !ahead::due(most, self.direct != 0, event, self.queued.len(), self.ahead.len()) {
+            return None;
+        }
+        let to = self.heap.as_ref()?.shadow.buffer.clone();
+        let queued = std::mem::replace(&mut self.queued, Vec::with_capacity(most));
+        // ([`QUEUED`] stays told: the part waits for a submission.)
+        let part = Ahead::new(Taken { queued, to, arenas: self.staging.buffers(), ahead: Vec::new() });
+        self.ahead.push(part.clone());
+        Some(part)
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -427,7 +451,7 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece { own, offset, data, arena } = self.staging.cut_from(len, made)?;
         if self.direct != 0 {
             direct::queued(from - start, to - start);
         }
@@ -440,11 +464,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            self.push_queued(own, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued(own, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 
@@ -458,8 +482,15 @@ impl Feed {
     /// would hold every recording thread up. With the check they are written
     /// here, through the model. False: not taken (always, with the switch
     /// off); the caller queues the range.
-    fn put_direct(&mut self, start: usize, from: usize, to: usize, later: &mut Vec<(usize, *mut u8, usize)>) -> bool {
-        if self.direct == 0 || !direct::may(from - start, to - start) {
+    fn put_direct(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        event: Event,
+        later: &mut Vec<(usize, *mut u8, usize)>,
+    ) -> bool {
+        if self.direct == 0 || !direct::may(from - start, to - start, event) {
             return false;
         }
         let dst = (self.direct + (from - start)) as *mut u8;
@@ -765,8 +796,11 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let done =
-                    if feed.put_direct(start, a, b, &mut in_place) { Ok(()) } else { feed.queue(start, a, b, &mut made) };
+                let done = if feed.put_direct(start, a, b, event, &mut in_place) {
+                    Ok(())
+                } else {
+                    feed.queue(start, a, b, &mut made)
+                };
                 match done {
                     Ok(()) => {
                         kept += b - a;
@@ -795,8 +829,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         let direct_epoch = (!in_place.is_empty()).then(|| direct::writing(in_place.len()));
+        let part = feed.take_ahead(event);
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(part) = part {
+            part.record();
+        }
         // `DARNER_HEAP_DIRECT`: the bytes taken in place, with no lock held.
         if let Some(direct_epoch) = direct_epoch {
             for &(from, dst, len) in &in_place {
@@ -1807,8 +1845,8 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
+fn lie<'a>(queued: impl Iterator<Item = &'a Queued>) {
+    let mut order: Vec<&Queued> = queued.collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
@@ -1821,7 +1859,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.arena.is_some() && q.arena == r.arena && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1880,25 +1918,50 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// The copies a submission took ([`take_for_send`]), and the buffers they
+/// name.
+pub(crate) struct Taken {
+    pub(crate) queued: Vec<Queued>,
+    /// The card buffer.
+    pub(crate) to: ID3D12Resource,
+    /// The upload arenas' buffers, by index.
+    arenas: Vec<Option<ID3D12Resource>>,
+    /// The parts that go before `queued`, in order ([`ahead`]).
+    pub(crate) ahead: Vec<Arc<Ahead>>,
+}
+
+impl Taken {
+    /// The upload buffer `q` copies from.
+    pub(crate) fn source<'a>(&'a self, q: &'a Queued) -> &'a ID3D12Resource {
+        q.own
+            .as_ref()
+            .or_else(|| self.arenas.get(q.arena?)?.as_ref())
+            .expect("a queued copy's upload buffer lives until it is sent")
+    }
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<Taken> {
+    let taken = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && feed.ahead.is_empty() {
             return None;
         }
+        let ahead = std::mem::take(&mut feed.ahead);
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        for part in ahead.iter().map(|a| &a.copies.queued).chain([&queued]) {
+            take_queued_pieces(part, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        }
         direct::sent(&queued, number);
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        Taken { queued, to: heap.shadow.buffer.clone(), arenas: feed.staging.buffers(), ahead }
     };
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(taken.ahead.iter().flat_map(|a| &a.copies.queued).chain(&taken.queued));
     }
-    Some((queued, buffer))
+    Some(taken)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1906,29 +1969,18 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        direct::sent(&queued, number);
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
+    let Some(taken) = take_for_send(number) else { return };
+    // (No parts: they are made only for the send that batches.)
+    debug_assert!(taken.ahead.is_empty());
+    // Borrow both destination and source via `CopyRef` so `copy_send_refs`
+    // performs zero per-copy COM AddRef/Release traffic.
+    let copies: Vec<CopyRef<'_>> = taken
+        .queued
         .iter()
         .map(|q| CopyRef {
             class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
+            to: &taken.to,
+            from: taken.source(q),
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1937,10 +1989,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
+    for buffer in taken.queued.into_iter().filter_map(|q| q.own) {
+        crate::host::retire(buffer);
     }
 }
 
@@ -1956,13 +2006,14 @@ mod tests {
         let mut feed = Feed {
             heap: None,
             queued: Vec::new(),
+            ahead: Vec::new(),
             staging: Staging::new("test", uploads_made),
             direct: 0,
             cards_own: Vec::new(),
         };
         let mut later = Vec::new();
-        assert!(!feed.put_direct(0x1000, 0x1000, 0x2000, &mut later));
-        assert!(!feed.put_direct(0x1000, 0x1800, 0x1801, &mut later));
+        assert!(!feed.put_direct(0x1000, 0x1000, 0x2000, Event::Flip, &mut later));
+        assert!(!feed.put_direct(0x1000, 0x1800, 0x1801, Event::Flip, &mut later));
         assert!(later.is_empty());
         assert!(!direct::in_use());
         // A cut with nothing in place waits for nothing.

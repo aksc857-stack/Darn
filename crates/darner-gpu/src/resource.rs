@@ -508,7 +508,6 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -569,7 +568,6 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -1286,6 +1284,20 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// It lies in the alias pool's heap where another resource's place
+    /// overlaps it (`crate::poolheap::overlaps`).
+    shared: bool,
+    /// The last frame it is cleared in for a pass that writes it and was
+    /// dropped, and for one that never runs; 0 for none (`crate::poolfresh`).
+    unwritten: [std::sync::atomic::AtomicU64; 2],
+    /// Diagnostics: which of the glass resolve's outputs it is, 0 for none
+    /// (`crate::poolfresh::glass`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) glass: std::sync::atomic::AtomicU8,
+    /// Diagnostics: the lists submitted so far leave it taken into use with
+    /// nothing written since (`crate::poolfresh::read_first`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) taken: std::sync::atomic::AtomicBool,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1630,6 +1642,12 @@ pub(crate) fn cast_at(
     }
 }
 
+/// The title texture the host renders to or writes at `address`, if one is
+/// there ([`TARGETS_AT`]).
+pub(crate) fn target_at(address: u64) -> Option<usize> {
+    TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&address).copied()
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -1731,7 +1749,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, pooled)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1761,6 +1779,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.shared = pooled && crate::poolheap::overlaps(at);
+        if host.shared {
+            crate::poolfresh::made();
+        }
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -2059,6 +2081,12 @@ impl HostTexture {
             serial,
             bytes,
             flags: desc.Flags.0 as u32,
+            shared: false,
+            unwritten: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            glass: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            taken: std::sync::atomic::AtomicBool::new(false),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2100,6 +2128,24 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether another resource's place overlaps its memory
+    /// (`crate::poolheap`).
+    pub(crate) fn shared(&self) -> bool {
+        self.shared
+    }
+
+    /// A pass that writes it was dropped, or `never` runs: it is cleared up to
+    /// frame `until` (`crate::poolfresh`).
+    pub(crate) fn left_unwritten(&self, never: bool, until: u64) {
+        self.unwritten[usize::from(never)].fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The frames [`HostTexture::left_unwritten`] keeps, for a pass dropped and
+    /// for one that never runs; 0 for none.
+    pub(crate) fn unwritten(&self) -> [u64; 2] {
+        self.unwritten.each_ref().map(|until| until.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -2381,14 +2427,15 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`), else and otherwise committed. The last of what
+/// is returned: whether it was placed there.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2441,7 +2488,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2467,7 +2514,8 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    // RRB (`crate::rrb`): a texture object that is no target or depth in the PC's memory.
+    // RRB (`crate::rrb`): a texture object that is no target or depth, nor written by shaders,
+    // in the PC's memory.
     let rrb = if in_pool.is_none() && crate::rrb::on() {
         // SAFETY: a plain query of a description of the host's layout.
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes;
@@ -2566,13 +2614,10 @@ fn host_texture(
                     crate::rrb::made(crate::rrb::Kind::Texture, bytes);
                 }
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
-                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3268,7 +3313,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, ..)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3579,6 +3624,38 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
+
+/// A 64x64 title texture of 32-bit depth and stencil (D32_FLOAT_S8X24_UINT)
+/// with unordered access, as the title creates one; [`test_release`] lets it go.
+#[cfg(test)]
+pub(crate) fn test_depth_stencil() -> This {
+    const DEPTH_WRITE: u32 = 0x10;
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 20,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0x2 | 0x4,
+    };
+    let mut out: This = std::ptr::null();
+    let null = std::ptr::null();
+    assert_eq!(create_committed(null, &heap, 0, &desc, DEPTH_WRITE, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+    out
+}
+
+/// The last reference to a texture of [`test_depth_stencil`].
+#[cfg(test)]
+pub(crate) fn test_release(this: This) {
+    assert_eq!(resource_release(this), 0);
+}
+
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {

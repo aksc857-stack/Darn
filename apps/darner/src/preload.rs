@@ -11,7 +11,8 @@
 //!
 //! What is done is kept: `warm-done.txt` names the pipelines made with what
 //! each was made for (`darner_gpu::pipeline::preload::made_for`: the card, its
-//! driver and the translations of the pipeline's own shaders), so a preload
+//! driver and the pipeline's own shaders, as translated and with our own code
+//! where that replaces one), so a preload
 //! stopped half way goes on from there, and one after an update makes again
 //! only the pipelines whose shaders it translates otherwise.
 //!
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use darner_gpu::pipeline::preload as pipelines;
 
+mod beside;
 mod schedule;
 pub(crate) mod start;
 
@@ -145,13 +147,22 @@ fn to_make(candidates: &[usize], keys: &[&str], done: &HashSet<&str>) -> (Vec<us
     (all, reused, twins)
 }
 
+/// Whether `why` ends in the way a process ends that someone stopped: `taskkill` and the Task
+/// Manager (exit code 1), or its console closed or Ctrl+C pressed. "Play now" and a closed
+/// window had each worker's pipeline of that moment named as bad, and left to be made in play.
+fn stopped_from_outside(why: &str) -> bool {
+    [": 1", ": 0xc000013a"].iter().any(|code| why.trim_end().ends_with(&format!("exit code{code}")))
+}
+
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: a pipeline
 /// that ended a process stays out until the translator, the card or its driver
 /// changes, then it is tried again. Lines are `<key> fp=<fingerprint> <why>`,
-/// or `<key> <why>` without one: those stay out whatever the fingerprint.
+/// or `<key> <why>` without one: those stay out whatever the fingerprint. A line whose
+/// reason is a stop from outside ([`stopped_from_outside`]) says nothing of its pipeline.
 fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
     let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
     text.lines()
+        .filter(|line| !line.split_once(' ').is_some_and(|(_, rest)| stopped_from_outside(rest)))
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let key = words.next()?;
@@ -266,8 +277,12 @@ pub(crate) fn prepare_graphics(exe: Option<&Path>) {
 /// `exe` (its settings may name the pipelines' folder). `record`: the start asked for it
 /// (`preload::start`), and its mark is written when it ends whole; otherwise the mark is
 /// written for a preload of every pipeline (`--all`, or no list of used ones).
-pub(crate) fn run(exe: Option<&Path>, jobs: Option<usize>, used: bool, all: bool, record: bool) -> Result<()> {
+pub(crate) fn run(exe: Option<&Path>, jobs: Option<usize>, used: bool, all: bool, record: bool, beside: bool) -> Result<()> {
     let began = Instant::now();
+    if beside {
+        beside::stay_aside();
+        beside::end_with_the_game();
+    }
     prepare_graphics(exe);
     let dir = crate::run::pipelines_for(exe)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -276,7 +291,7 @@ pub(crate) fn run(exe: Option<&Path>, jobs: Option<usize>, used: bool, all: bool
         println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
     }
     explain();
-    // DARNER_PRELOAD_CONTROLS=1: limit and pause arrive on stdin.
+    // Limit and pause arrive on stdin.
     crate::preload_gate::start();
     let recorded = used_pipelines_recorded(&dir)?;
     let used = preload_used(used, all, recorded);
@@ -291,6 +306,7 @@ pub(crate) fn run(exe: Option<&Path>, jobs: Option<usize>, used: bool, all: bool
         }
     );
     let mark = (record || !used).then(start::mark).flatten();
+    let set_file = mark.as_ref().and_then(|_| beside::set_file());
     // The pipelines' and translations' folders of a run, and its replacement shaders.
     pipelines::begin(dir.clone());
     let cfg = darner_core::Config::load()?;
@@ -323,6 +339,7 @@ pub(crate) fn run(exe: Option<&Path>, jobs: Option<usize>, used: bool, all: bool
         crate::preload_resume::clear(mark);
         // The first play session can supply the list for the next start.
         if !entries.is_empty() {
+            beside::keep_set(&dir, set_file.as_deref());
             start::write_mark(mark);
         }
     }
@@ -419,13 +436,14 @@ fn make_pipelines(dir: &Path, entries: &[pipelines::Entry], made: &pipelines::Ma
             for _ in 0..threads {
                 s.spawn(|| {
                     let slot = slots.fetch_add(1, Ordering::Relaxed);
-                    // Parked here while paused or over the preload's limit (off unless
-                    // DARNER_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
+                    // Parked here while paused or over the preload's limit (controls off with
+                    // DARNER_PRELOAD_CONTROLS=0): no chunk is taken and no child started, so
                     // the silent-child watchdog has nothing to time.
                     'chunks: while crate::preload_gate::wait_turn(slot, threads, &|| queue.has_pending()) {
                         let Some(range) = queue.take() else { break };
                         let mut rest = &todo[range];
                         let mut failed_starts = 0;
+                        let mut stopped_at = None;
                         while !rest.is_empty() {
                             let mut replies = Vec::new();
                             let (made, ended, at) = child(&exe, dir, rest, |n, ms, there| {
@@ -454,6 +472,16 @@ fn make_pipelines(dir: &Path, entries: &[pipelines::Entry], made: &pipelines::Ma
                                 }
                             }
                             rest = &rest[made.min(rest.len())..];
+                            // Stopped from outside, the pipeline is not to blame, unless it is
+                            // the same one twice.
+                            let (at, ended) = match ended {
+                                Some(why) if at.is_some() && stopped_from_outside(&why) => {
+                                    let again = stopped_at == at;
+                                    stopped_at = at;
+                                    (at.filter(|_| again), Some(if again { format!("{why}, twice") } else { why }))
+                                }
+                                other => (at, other),
+                            };
                             match after(rest, ended.is_some(), at) {
                                 After::Done => break,
                                 After::Blame(i) => {
@@ -663,6 +691,20 @@ mod tests {
         assert_eq!(after(&[3, 4, 5], true, Some(4)), After::Blame(1));
         assert_eq!(after(&[3, 4, 5], true, None), After::Again);
         assert_eq!(after(&[3, 4, 5], true, Some(9)), After::Again);
+    }
+
+    #[test]
+    fn a_process_stopped_from_outside_blames_no_pipeline() {
+        for why in ["exit code: 1", "exit code: 0xc000013a"] {
+            assert!(stopped_from_outside(why));
+            assert!(!stopped_from_outside(&format!("{why}, twice")));
+        }
+        for why in ["exit code: 0xc0000005", "exit code: 101", "exit code: 0xc0000001", "hung for 180 s", ""] {
+            assert!(!stopped_from_outside(why), "{why}");
+        }
+        let (a, b, fp) = ("a".repeat(32), "b".repeat(32), "0123456789abcdef");
+        let listed = format!("{a} fp={fp} exit code: 0xc000013a\n{b} fp={fp} exit code: 0xc0000005\n");
+        assert_eq!(bad_keys(&listed, fp), HashSet::from([b.as_str()]));
     }
 
     #[test]

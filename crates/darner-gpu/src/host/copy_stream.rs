@@ -64,8 +64,15 @@ fn emit(
     batch: bool,
     copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
+    // The fed heap's copies stay as queued: two whose upload pieces touch were
+    // cut, and so queued, one after the other, and are one copy already
+    // (`crate::heapfeed`, `push_queued`), so sorting finds next to nothing to join
+    // (two pieces with one of a buffer of its own queued between them).
+    // They come last in a batch; what follows none of another class is them.
+    let heap = super::CopyClass::Heap as usize;
+    let others = run.len() - run.iter().rev().take_while(|&&i| info(i).5 == heap).count();
+    if batch && others > 2 {
+        run[..others].sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
         });
@@ -170,6 +177,38 @@ mod tests {
             }
             for batch in [false, true] {
                 assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
+            }
+        }
+    }
+
+    /// Copies recorded in parts, a list each, and the parts sent in order leave
+    /// the bytes that all of them one after another leave.
+    #[test]
+    fn copies_in_parts_leave_the_same_bytes() {
+        let mut seed = 77u64;
+        for trial in 0..600 {
+            let mut v: Vec<Info> = vec![];
+            for i in 0..trial % 150 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Heap copies alone, as the parts have them, or with others before them.
+                let class = usize::from(trial % 2 == 1 && i < 20);
+                v.push((1 + class, 9, (seed >> 40) % 200, i as u64 * 32, 1 + (seed >> 20) % 32, class));
+            }
+            let write = |bytes: &mut [[u64; 256]; 2], c: &Info, len: u64| {
+                for k in 0..len {
+                    bytes[c.0 - 1][(c.2 + k) as usize] = 1 + c.3 + k;
+                }
+            };
+            let mut whole = [[0u64; 256]; 2];
+            v.iter().for_each(|c| write(&mut whole, c, c.4));
+            for part in [1, 7, 64, 200] {
+                let mut parts = [[0u64; 256]; 2];
+                for p in v.chunks(part) {
+                    for run in sequence(p, true, true) {
+                        run.iter().for_each(|&(i, len)| write(&mut parts, &p[i], len));
+                    }
+                }
+                assert_eq!(parts, whole, "{} copies in parts of {part}", v.len());
             }
         }
     }

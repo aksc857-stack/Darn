@@ -4,12 +4,18 @@
 //! mean time as a rate, as the performance panel has it), the frames over
 //! 50 ms and the longest; then the card's memory as last looked at
 //! (`crate::cardmem::last_figures`, no new look) and the process's private
-//! bytes (`crate::host::private_bytes`, one counter read).
+//! bytes (`crate::host::private_bytes`, one counter read). A second line has the
+//! PC's memory: what of the process is in it, what is free, the commit left, and
+//! what Windows read back from disk in the stretch ([`pages_read`]). A third, on NVIDIA
+//! cards, has the card's heat, clocks and power (`crate::host::temps::since_last`).
+//! A last one, from a thread of its own, has Windows' count of the process's card memory and
+//! what of it lies in the PC's memory, and what other programs leave of the card ([`windows_count`]).
 //!
 //! Diagnostic only: nothing else reads it. Fed by the frame meter at each
 //! present ([`presented`]): an uncontended lock and a push; the figures are
 //! made once per line. `DARNER_HEARTBEAT_S=0` writes no line.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -68,7 +74,102 @@ pub(crate) fn presented(now: Instant, gap: Duration) {
     let memory = crate::cardmem::last_figures().map(|f| (f.used, f.budget));
     let private = crate::host::private_bytes();
     tracing::info!("{}", line(&mut gaps, took, memory, private));
+    if let Some(f) = crate::memguard::figures_now() {
+        static READ: Mutex<Option<u32>> = Mutex::new(None);
+        let read = pages_read();
+        let before = std::mem::replace(&mut *READ.lock().unwrap_or_else(|e| e.into_inner()), read);
+        let read = before.zip(read).map(|(before, now)| now.wrapping_sub(before));
+        tracing::info!("{}", memory_line(crate::ramtrim::working_set(), f.free_physical, f.physical, f.free_commit, read));
+    }
+    if let Some(card) = crate::host::temps::since_last() {
+        tracing::info!("{card}");
+    }
     overlays();
+    windows_count();
+}
+
+/// Says where Windows has the process's card memory now, from a thread of its own (the
+/// counters take a while to load). Windows moves memory off a full card without a word to
+/// the process: the frame rate falls and no other line here shows why.
+fn windows_count() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("darner-card-count".to_owned()).spawn(|| {
+        if let Some(host) = crate::host::host() {
+            // SAFETY: a plain query of a live device.
+            let luid = unsafe { host.device.GetAdapterLuid() };
+            if let (Some(there), Some([_, shared])) = (crate::host::specs::process_card_memory(luid), host.video_memory_groups()) {
+                let whole = crate::host::specs::card(host).map_or(0, |(_, bytes)| bytes);
+                tracing::info!("{}", windows_line(there, shared[1], whole));
+            }
+        }
+        BUSY.store(false, Ordering::Relaxed);
+    });
+    if started.is_err() {
+        BUSY.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The line for Windows' count (bytes of the game on the card, in the PC's memory, and of
+/// all programs on the card) beside `asked`, what the process put in the PC's memory itself,
+/// and the card's `whole` memory. What the others leave can be less than the budget Windows
+/// names: in two logged runs memory went out where the use reached it, under that budget.
+fn windows_line([card, pc, all]: [u64; 3], asked: u64, whole: u64) -> String {
+    let others = all.saturating_sub(card);
+    format!(
+        "heartbeat card memory by Windows' count: {} MB on the card, {} MB in the PC's memory, {} MB more there than the game \
+         put there itself; other programs have {} MB of the card's {}, which leaves the game {} MB",
+        card >> 20,
+        pc >> 20,
+        pc.saturating_sub(asked) >> 20,
+        others >> 20,
+        whole >> 20,
+        whole.saturating_sub(others) >> 20,
+    )
+}
+
+/// The heartbeat's second line: the PC's memory (bytes) and the pages `read` back from disk
+/// since the last line, if known.
+fn memory_line(working: u64, free: u64, all: u64, commit: u64, read: Option<u32>) -> String {
+    let read = read.map_or_else(|| "not known yet".to_owned(), |pages| format!("{} MB", (u64::from(pages) * 4096) >> 20));
+    format!(
+        "heartbeat memory: {} MB of the process in the PC's memory, {} of {} MB free, {} MB of commit left; read back from disk by Windows, all programs: {read}",
+        working >> 20,
+        free >> 20,
+        all >> 20,
+        commit >> 20,
+    )
+}
+
+/// The pages Windows has read from disk because a program touched them (hard faults; mapped
+/// files and the page file, all programs, since the PC started; wraps around). The process's
+/// own count is not to be had without a look at every process. `None` where the call fails.
+#[cfg(windows)]
+fn pages_read() -> Option<u32> {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: i32, info: *mut core::ffi::c_void, len: u32, wrote: *mut u32) -> i32;
+    }
+    /// `SystemPerformanceInformation`, and `PageReadCount` in its answer, in words (looked up
+    /// on Windows 11 against the counter "Memory: Pages Input").
+    const CLASS: i32 = 2;
+    const PAGE_READ_COUNT: usize = 20;
+    // (Newer versions of Windows answer with more fields behind the older ones.)
+    let mut info = [0u64; 128];
+    let mut wrote = 0u32;
+    // SAFETY: a buffer of the size said, larger than any version's answer.
+    let status = unsafe {
+        NtQuerySystemInformation(CLASS, info.as_mut_ptr().cast(), size_of_val(&info) as u32, &mut wrote)
+    };
+    let word = info.get(PAGE_READ_COUNT / 2)?;
+    (status >= 0 && wrote as usize > PAGE_READ_COUNT * 4).then_some(*word as u32)
+}
+
+#[cfg(not(windows))]
+fn pages_read() -> Option<u32> {
+    None
 }
 
 /// Overlay programs whose libraries hook the presents from inside the process, by the
@@ -179,6 +280,27 @@ mod tests {
         assert_eq!(overlays_line(None, &["Steam overlay"]).as_deref(), Some("overlays: hooked into the game: Steam overlay"));
         assert_eq!(overlays_line(Some(&["Steam overlay"]), &["Steam overlay"]), None, "unchanged: no line");
         assert_eq!(overlays_line(Some(&["Steam overlay"]), &[]).as_deref(), Some("overlays: none hooked into the game now"));
+    }
+
+    #[test]
+    fn the_memory_line_says_what_was_read_back() {
+        let text = memory_line(4 << 30, 2 << 30, 16 << 30, 6 << 30, Some(512));
+        assert_eq!(
+            text,
+            "heartbeat memory: 4096 MB of the process in the PC's memory, 2048 of 16384 MB free, 6144 MB of commit left; \
+             read back from disk by Windows, all programs: 2 MB"
+        );
+        assert!(memory_line(0, 0, 0, 0, None).ends_with("not known yet"));
+    }
+
+    #[test]
+    fn the_windows_count_says_what_was_moved_out() {
+        assert_eq!(
+            windows_line([8723 << 20, 2147 << 20, 11_130 << 20], 1333 << 20, 11_943 << 20),
+            "heartbeat card memory by Windows' count: 8723 MB on the card, 2147 MB in the PC's memory, 814 MB more there \
+             than the game put there itself; other programs have 2407 MB of the card's 11943, which leaves the game 9536 MB"
+        );
+        assert!(windows_line([0, 1 << 20, 0], 2 << 20, 0).contains(" 0 MB more"));
     }
 
     #[test]

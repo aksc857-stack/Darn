@@ -171,6 +171,64 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// The state the title gives a second pipeline of the same shaders in play
+    /// where this one, of its start set, blends by its colour's alpha into one
+    /// half-float target, tests depth and does not write it: the same, but
+    /// blended by the pixel shader's second colour
+    /// (`super::make::blend_twins`). `None` for any other state.
+    pub(crate) fn blend_twin(&self) -> Option<GraphicsState> {
+        let from = &self.blend.RenderTarget[0];
+        let by_alpha = (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
+        let takes = !self.blend.AlphaToCoverageEnable.as_bool()
+            && !self.blend.IndependentBlendEnable.as_bool()
+            && from.BlendEnable.as_bool()
+            && !from.LogicOpEnable.as_bool()
+            && (from.SrcBlend, from.DestBlend, from.BlendOp) == by_alpha
+            && (from.SrcBlendAlpha, from.DestBlendAlpha, from.BlendOpAlpha) == by_alpha
+            && from.RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8
+            && self.targets.NumRenderTargets == 1
+            && self.targets.RTFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && self.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+            && !self.depth.StencilEnable.as_bool()
+            && self.inputs.is_empty();
+        if !takes {
+            return None;
+        }
+        // The title writes the other targets out as unused: no blend, mask 0.
+        let unused = D3D12_RENDER_TARGET_BLEND_DESC {
+            RenderTargetWriteMask: 0,
+            ..GraphicsState::default().blend.RenderTarget[0]
+        };
+        let mut blend = D3D12_BLEND_DESC {
+            IndependentBlendEnable: true.into(),
+            RenderTarget: [unused; 8],
+            ..self.blend
+        };
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_SRC1_COLOR,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_SRC1_ALPHA,
+            ..*from
+        };
+        Some(GraphicsState {
+            blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        })
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -422,6 +480,10 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// It may store to a texture through a view that no bind names
+    /// (`crate::twins`): one it picks from the view heap, or a table's entry
+    /// at a place its code does not fix or its used resources leave out.
+    pub(crate) stores_unseen: bool,
 }
 
 /// One table of a [`Plan`].
@@ -454,6 +516,18 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+/// [`Plan::stores_unseen`] of a stage. `stores`: it may store to textures
+/// (a replacement's code is not read, so it may); `picks_views`: it is given
+/// the view heap itself; of each table [`TablePlan::every_slot`],
+/// [`TablePlan::slot_bits`] and [`TablePlan::named_bits`].
+fn stores_unseen<'a>(
+    stores: bool,
+    picks_views: bool,
+    mut tables: impl Iterator<Item = (bool, &'a [u64], &'a [u64])>,
+) -> bool {
+    stores && (picks_views || tables.any(|(every, slots, named)| every || !crate::twins::all_named(slots, named)))
+}
+
 impl Plan {
     fn of(t: &Translated) -> Plan {
         use darner_shader::RootType;
@@ -479,7 +553,7 @@ impl Plan {
         {
             slots[usize::from(slot / 64)] |= 1 << (slot % 64);
         }
-        let tables = slots.into_iter().enumerate().flat_map(|(word, mut bits)| {
+        let tables: Vec<TablePlan> = slots.into_iter().enumerate().flat_map(|(word, mut bits)| {
             std::iter::from_fn(move || {
                 if bits == 0 {
                     return None;
@@ -545,6 +619,11 @@ impl Plan {
             biased,
             structure_user,
             table_used,
+            stores_unseen: stores_unseen(
+                t.stores_images || t.replaced,
+                t.picks_views,
+                tables.iter().map(|p| (p.every_slot, &p.slot_bits[..], &p.named_bits[..])),
+            ),
             tables,
         }
     }
@@ -797,7 +876,9 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| darner_shader::emit::sites::is_rtas_slot(s))
+                // (without ray queries its rays all miss, and no structure is bound)
+                walks_listed: darner_shader::emit::host_ray_queries()
+                    && !t.root_srvs.iter().any(|&s| darner_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(darner_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
@@ -889,7 +970,10 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: match kind {
+                                    D3D12_ROOT_PARAMETER_TYPE_CBV if root_static() => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                                    _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1650,6 +1734,13 @@ mod cache_tests {
             assert!(device2(&warp).is_none(), "another device asks afresh");
         }
     }
+}
+
+/// `DARNER_ROOT_STATIC=1` (off): the card is told that nothing writes the data of a root constant
+/// buffer while it is bound.
+fn root_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_ROOT_STATIC").is_ok_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]

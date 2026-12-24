@@ -16,7 +16,7 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -69,6 +69,8 @@ pub(crate) struct Shader {
     plain: [OnceLock<Option<Translated>>; 2],
     /// Its part in the stand-ins for traced light (`crate::ambient`, `crate::mirror`).
     pub(crate) lighting: crate::ambient::Parts,
+    /// [`Shader::image_writes`].
+    image_writes: OnceLock<Vec<(u8, u32)>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -125,9 +127,26 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 plain: Default::default(),
                 lighting,
+                image_writes: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// The containers seen so far whose short hash (`created::short_hash`) is in
+/// `wanted`, by that hash.
+fn live_shaders(wanted: &HashSet<u64>) -> HashMap<u64, Arc<Shader>> {
+    let mut live = HashMap::new();
+    for shard in &SHADERS {
+        let shaders = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for (full, shader) in shaders.iter().flatten() {
+            let short = created::short_hash(blake3::Hash::from_bytes(*full));
+            if wanted.contains(&short) {
+                live.insert(short, Arc::clone(shader));
+            }
+        }
+    }
+    live
 }
 
 /// A translated shader and the console resources its code reads.
@@ -143,6 +162,9 @@ pub(crate) struct Translated {
     /// Whether it can store to textures through unordered access
     /// ([`stores_images`]); true when its code is not known.
     pub(crate) stores_images: bool,
+    /// Whether the title's program is given the view heap itself, to pick views from by an index
+    /// it computes: no bind sees which; true when its code is not known.
+    pub(crate) picks_views: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
@@ -151,6 +173,26 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The table entries (root slot, dword in the table) the program reads as
+    /// unordered access, if it can store to textures: from its console code
+    /// alone, with no translation, so also for a program that is left out or
+    /// still being made. Entries picked from the heap by index are not seen.
+    fn image_writes(&self) -> &[(u8, u32)] {
+        self.image_writes.get_or_init(|| {
+            use darner_shader::{Container, FourCC, ResourceType, RootType};
+            let Ok(c) = Container::parse(&self.container) else { return Vec::new() };
+            let Some(part) = c.part(FourCC::DXIL) else { return Vec::new() };
+            darner_shader::native_programs(part.data)
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| stores_images(p))
+                .flat_map(|p| p.used.iter())
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .map(|u| (u.slot, u.table_offset_dwords))
+                .collect()
+        })
+    }
+
     /// Its translation, or with `quad` its quad mask variant; with `plain`, one that reads its
     /// tables' constants through the tables' lists, never through root constant buffers
     /// (`HostShader::rooted`): for a pipeline whose root signature has no room for them.
@@ -159,7 +201,12 @@ impl Shader {
         if !plain || t.host.rooted.is_empty() {
             return Some(t);
         }
-        let make = || crate::shader_cache::unrooted(|| translate(&self.container, quad)).ok();
+        let make = || {
+            let mut plain = crate::shader_cache::unrooted(|| translate(&self.container, quad)).ok()?;
+            // (a replaced program's is its replacement that reads the lists)
+            plain.replaced = t.replaced && crate::shader_replace::apply(&self.hash, self.stage, &mut plain.host).is_some();
+            Some(plain)
+        };
         self.plain[usize::from(quad)].get_or_init(make).as_ref()
     }
 
@@ -171,6 +218,11 @@ impl Shader {
             || {
                 let zone = darner_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
+                // Root constant buffers its replacement was not written for: without them, for
+                // the replacement that reads the tables' lists.
+                if done.as_ref().is_ok_and(|t| !crate::shader_replace::takes(&self.hash, self.stage, &t.host)) {
+                    done = crate::shader_cache::unrooted(|| translate(&self.container, false));
+                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -226,7 +278,7 @@ impl Shader {
                             made,
                             left,
                             "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
-                             since they met"
+                             since they met, or only writes to the thread's own part"
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -405,6 +457,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        picks_views: false,
         threads: None,
         replaced: false,
     }));
@@ -417,6 +470,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         plain: Default::default(),
         lighting: Default::default(),
+        image_writes: OnceLock::new(),
     }))
 }
 
@@ -458,6 +512,8 @@ fn native_half(host: darner_shader::emit::HostShader, programs: Vec<darner_shade
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let picks_views = programs.is_empty()
+        || programs.iter().any(|p| p.layout.iter().any(|e| e.root == darner_shader::RootType::ResourceHeap));
     let threads = programs.iter().find_map(|p| match p.io {
         darner_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -472,7 +528,7 @@ fn native_half(host: darner_shader::emit::HostShader, programs: Vec<darner_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, picks_views, threads, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -635,6 +691,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// [`making`] without the rest that `DARNER_SHORT_HOLD=1` makes beside play:
+/// what the screens tell the player is being made.
+pub(crate) fn making_for_play() -> u64 {
+    make::waiting_for_play()
+}
+
 /// For the benchmark record (`crate::bench`), monotonic totals: host
 /// pipelines made without a blob and their µs, loaded from their blobs and
 /// their µs (from the lookup).
@@ -650,17 +712,20 @@ pub(crate) fn made_so_far() -> u64 {
 }
 
 /// Whether the display driver is busy with pipelines: some are queued or
-/// being made (`crate::ramtrim` leaves its cache files alone meanwhile).
+/// being made (`crate::ramtrim` leaves its cache files alone meanwhile). The
+/// rest that `DARNER_SHORT_HOLD=1` makes beside play counts only while one of
+/// it is being made, not while it is paused.
 pub(crate) fn driver_busy() -> bool {
-    making() > 0 || make::making_now() > 0
+    making_for_play() > 0 || make::making_now() > 0
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
-/// translation and the driver's compile), and queued and not made yet.
+/// translation and the driver's compile), and queued and not made yet
+/// ([`making_for_play`]).
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting_for_play()]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -701,6 +766,25 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// The table entries the programs of `this` write textures through
+/// ([`Shader::image_writes`]).
+pub(crate) fn image_writes<'a>(this: This) -> impl Iterator<Item = (u8, u32)> + 'a {
+    let shaders: &'a [Arc<Shader>] = if this.is_null() { &[] } else { &pipeline(this).shaders };
+    shaders.iter().flat_map(|s| s.image_writes().iter().copied())
+}
+
+/// Whether `this` is the glass resolve (`crate::lighting_passes`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn is_glass_resolve(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.hash == crate::lighting_passes::GLASS_RESOLVE)
+}
+
+/// Whether `this` never runs on the host: left out by a switch or a rule, or
+/// its host pipeline could not be made. One still being made is none.
+pub(crate) fn never_runs(this: This) -> bool {
+    is_skipped(this) || !this.is_null() && pipeline(this).host.never_made()
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -1040,6 +1124,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::first_asked;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1057,6 +1142,13 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// Since the start: microseconds title threads waited for pipelines
+/// (`make::blocked_us`), and pipelines loaded or compiled on any thread
+/// (`make::made_so_far`).
+pub(crate) fn wait_totals() -> [u64; 2] {
+    [make::blocked_us(), make::made_so_far()]
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1113,7 +1205,7 @@ pub(crate) fn lds_meetings_report() {
     tracing::debug!(
         "compute programs whose console waves are two host waves meeting around their LDS accesses: {} \
          translated since the start, {} meetings made in them and {} left out where no LDS write lies since \
-         they met (each named in a line \"console waves in two host waves\")",
+         they met, or only writes to the thread's own part (each named in a line \"console waves in two host waves\")",
         LDS_MEETINGS[0].load(Relaxed),
         LDS_MEETINGS[1].load(Relaxed),
         LDS_MEETINGS[2].load(Relaxed)

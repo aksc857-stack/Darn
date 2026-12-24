@@ -255,7 +255,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.presets", &["+picture_preset", "+graphics_preset"]),
             (
                 "look.section.output",
-                &["resolution", "*console", "+aspect_ratio", "+supersampling", "+stretch", "+pause_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
+                &["resolution", "*console", "+aspect_ratio", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance"]),
@@ -310,7 +310,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr4_int8", "cutscene_gate", "+movie_gate"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
             ("look.section.compat", &["+mfg_unlocker", "+force_mfg_rtx40"]),
         ],
     ),
@@ -364,7 +364,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             // SPEED; the pads' with OTHER CONTROLLERS and STADIA CONTROLLER; and
             // KEY BINDINGS' list (`fill_bindings`).
             (SHARE_CONTROLS, &[]),
-            ("look.section.input", &["+controls", "*mnk", "+mouse_capture", "+english_keyboard"]),
+            ("look.section.input", &["+controls", "*mnk", "+game_keyboard", "+mouse_capture", "+english_keyboard"]),
             (
                 "look.section.mouse",
                 &["+sensitivity", "+native_mouse", "+invert_y", "+lmb_melee", "+menu_mouse", "+wheel_invert",
@@ -416,7 +416,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.menu", &["*see", "*text", "+menu_layout", "+menu_graphs"]),
             ("look.section.folders", &["*home_folder", "*cache_folder"]),
-            ("look.section.shaders", &["+preload_workers"]),
+            ("look.section.shaders", &["+preload_workers", "+engine"]),
         ],
     ),
     // Darner's last tab (`super::advanced`), its rows in Darner's order.
@@ -1167,7 +1167,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"rtxpt_v2_mode"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
-                        |"menu_layout"|"menu_graphs"),
+                        |"menu_layout"|"menu_graphs"
+                        // Which way the title starts: the way back from one that does not work here.
+                        |"engine"),
                     Item::Neural(_)=>true,
                     Item::Heap=>false,
                     _=>true,
@@ -1191,15 +1193,15 @@ fn tabs(s: &State) -> Vec<Tab> {
         }
     }
     // The search's results: every row whose name has all the words typed, once, in the
-    // order of the tabs (not QUICK's copies).
+    // order of the tabs (not QUICK's copies). The English names count too: a language typed
+    // through an input method (Chinese, Japanese, Korean) reaches the box as plain letters.
     if let Some(words) = &s.menu.look.search {
         let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
         let mut found: Vec<Item> = Vec::new();
         for t in tabs.iter().filter(|t| t.name != QUICK) {
             for section in &t.sections {
                 for &item in &section.items {
-                    let name = format!("{} {}", label_of(s, item), t_section(section.title)).to_lowercase();
-                    if !words.is_empty() && words.iter().all(|w| name.contains(w.as_str())) && !found.contains(&item) {
+                    if !found.contains(&item) && named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) {
                         found.push(item);
                     }
                 }
@@ -1207,14 +1209,39 @@ fn tabs(s: &State) -> Vec<Tab> {
         }
         // The trainer's options too, their section's page open or not: by name, section and hotkey.
         for (i, d) in crate::trainer::ACTIONS.iter().enumerate().filter(|&(i, _)| !crate::trainer::locked() && !crate::trainer::in_group(i)) {
-            let name = format!("{} {} {}", super::trainer::label(i), t(d.section.locale_key()), hotkey_shown(i, false)).to_lowercase();
-            if !words.is_empty() && words.iter().all(|w| name.contains(w.as_str())) && !found.contains(&Item::Trainer(i)) {
+            let name = || format!("{} {} {}", super::trainer::label(i), t(d.section.locale_key()), hotkey_shown(i, false));
+            if !found.contains(&Item::Trainer(i)) && named(&words, name) {
                 found.push(Item::Trainer(i));
             }
         }
         tabs.push(Tab { name: SEARCH, sections: vec![Section { title: RESULTS, items: found }] });
     }
     tabs
+}
+
+/// Whether the search's `words` (small letters) are all in `name`, in the language shown or
+/// all in English; no words, no match.
+fn named(words: &[String], name: impl Fn() -> String) -> bool {
+    use darner_core::i18n;
+    let has = |name: String| {
+        let name = name.to_lowercase();
+        words.iter().all(|w| name.contains(w.as_str()))
+    };
+    !words.is_empty() && (has(name()) || (i18n::language() != "en" && has(i18n::in_english(&name))))
+}
+
+/// The letter a key puts in the search box: the keyboard layout's own where it is a letter
+/// or a digit (Cyrillic, umlauts), else the key's plain one.
+fn search_letter(vk: u8) -> Option<char> {
+    let plain = match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as char).to_ascii_lowercase()),
+        0x60..=0x69 => Some((b'0' + (vk - 0x60)) as char),
+        0x20 => Some(' '),
+        0xBD | 0x6D => Some('-'),
+        _ => None,
+    };
+    let own = if matches!(vk, 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2) { textbox::typed(vk) } else { None };
+    own.filter(|c| c.is_alphanumeric()).and_then(|c| c.to_lowercase().next()).or(plain)
 }
 
 /// A section's heading in the language shown (the untested groups are named by tab keys).
@@ -1294,11 +1321,10 @@ pub(super) fn search_input(s: &mut State, pressed: &[u8]) -> bool {
                 changed |= words.pop().is_some();
                 continue;
             }
-            0x30..=0x39 | 0x41..=0x5A => (vk as char).to_ascii_lowercase(),
-            0x60..=0x69 => (b'0' + (vk - 0x60)) as char,
-            0x20 => ' ',
-            0xBD | 0x6D => '-',
-            _ => continue,
+            _ => match search_letter(vk) {
+                Some(c) => c,
+                None => continue,
+            },
         };
         if words.chars().count() < 32 {
             words.push(typed);
@@ -2094,6 +2120,10 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
         dmenu::Hit::Answer(yes) => act_on(s, if yes { CONFIRM } else { BACK }),
         dmenu::Hit::Key(k) => text_key(s, k),
         dmenu::Hit::Tab(tab) => {
+            // The tab that is open already: up from its page.
+            if s.menu.look.tab == tab && let Some(name) = tabs(s).get(tab).map(|t| t.name) {
+                page_up(s, tab, name);
+            }
             s.menu.look.tab = tab;
             s.menu.look.choosing = None;
             s.menu.note = None;
@@ -2222,6 +2252,26 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
     Some((x.min(width - 1), y.min(height - 1)))
 }
 
+/// From a page of the Online or Trainer tab to the one it was opened from; whether `tab` (called `name`) shows such a page.
+fn page_up(s: &mut State, tab: usize, name: &str) -> bool {
+    let row = if name == ONLINE && let Some(up) = online::parent(online::page()) {
+        online::set_page(up);
+        0
+    } else if name == TRAINER && let Some(k) = super::trainer::page() {
+        // (On its card.)
+        super::trainer::set_page(None);
+        k
+    } else {
+        return false;
+    };
+    if s.menu.look.row.len() <= tab {
+        s.menu.look.row.resize(tab + 1, 0);
+    }
+    s.menu.look.row[tab] = row;
+    s.menu.look.top = None;
+    true
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     if studio::active(s){studio::act(s,act);return}
@@ -2320,6 +2370,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         return;
     }
     if s.menu.look.bar.is_some() {
+        // With the focus on the bar too, back leaves such a page before it closes the settings.
+        if act & BACK != 0 && s.menu.look.open.is_none() && page_up(s, tab, tabs[tab].name) {
+            s.menu.look.bar = None;
+            return;
+        }
         bar_act(s, act, armed, list.len(), n);
         settle_footer(s);
         return;
@@ -2350,23 +2405,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else {
         0
     };
-    // Back on an Online page: to the page it was opened from.
-    if act & BACK != 0
-        && tabs[tab].name == ONLINE
-        && let Some(up) = online::parent(online::page())
-    {
-        online::set_page(up);
-        s.menu.look.row[tab] = 0;
-        s.menu.look.top = None;
-        return;
-    }
-    // Back on a trainer section's page: to the cards, on its card.
-    if act & BACK != 0
-        && tabs[tab].name == TRAINER
-        && let Some(k) = super::trainer::page()
-    {
-        super::trainer::set_page(None);
-        s.menu.look.row[tab] = k;
+    // Back on an Online page or a trainer section's: to the page it was opened from.
+    if act & BACK != 0 && page_up(s, tab, tabs[tab].name) {
         return;
     }
     if at >= cards || act & (PREV_PAGE | NEXT_PAGE) != 0 {
@@ -2480,6 +2520,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::TrainerFold(k)) => {
                 if act & CONFIRM != 0 {
+                    if k == super::trainer::BOUND && super::trainer::fold_items(k).is_empty() {
+                        // Nothing to show there yet: how an option gets one.
+                        s.menu.note = Some(t("trainer.hotkey.how").to_owned());
+                        return;
+                    }
                     super::trainer::set_page(Some(k));
                     s.menu.look.row[tab] = 0;
                 }
@@ -3363,6 +3408,15 @@ fn view(s: &State) -> View {
                 // Darner's fourth value, which the row's text came before.
                 notes.push(t("look.controls.dualsense_about").to_owned());
             }
+            if o.key == "fg_backend" {
+                // Which one runs now: automatic does not say, and a pick waits for the next start.
+                let streamline = darner_gpu::slfg::live();
+                let now = if streamline { "Streamline" } else { t("look.fg_backend.darner") };
+                notes.push(darner_core::i18n::format("look.fg_backend.now", &[&now]));
+                if !streamline && darner_gpu::mfg::external_loaded() && o.values[at].0 == "darner" {
+                    notes.push(t("look.fg_backend.unlocker").to_owned());
+                }
+            }
             if o.key == "native_mouse" && !mouse::live_enabled() {
                 notes.push(t("look.native_mouse.needs_mnk").to_owned());
             }
@@ -3829,8 +3883,6 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
-/// Shows the menu as it stands in the new look, from the next present on.
-/// False if it cannot be (the caller shows the classic panel).
 /// The size [`show`] first paints the menu at, to learn whether it can be painted.
 const PROBE: (u32, u32) = (1280, 720);
 
@@ -3842,7 +3894,12 @@ pub(super) fn open_from_pause(s: &mut State) {
     show(s);
 }
 
+/// Shows the menu as it stands in the new look, from the next present on.
+/// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &State) -> bool {
+    /// The layout last tried and when: it is tried again when it changes, else once a second. Tried
+    /// at every step it was a second painting, on the thread that reads the keys.
+    static TRIED: std::sync::Mutex<Option<((bool, u32, u32), std::time::Instant)>> = std::sync::Mutex::new(None);
     if s.opts.is_empty() {
         return false;
     }
@@ -3851,9 +3908,16 @@ pub(super) fn show(s: &State) -> bool {
     // smallest picture Darner's box is laid out for (below 200 lines it is not
     // painted, so a smaller try would always fall back to the classic panel).
     // `fits`, not `paint`: the trial must not move where clicks land.
-    if !dmenu::fits(&darner_view(&v), PROBE.0, PROBE.1) {
-        return false;
+    let layout = (v.dock, v.scale, v.text.to_bits());
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !tried.is_some_and(|(was, at)| was == layout && at.elapsed() < std::time::Duration::from_secs(1)) {
+        *tried = None;
+        if !dmenu::fits(&darner_view(&v), PROBE.0, PROBE.1) {
+            return false;
+        }
+        *tried = Some((layout, std::time::Instant::now()));
     }
+    drop(tried);
     darner_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
 }
@@ -4163,11 +4227,13 @@ mod tests {
         assert!(matches!(rq.page, Page::Picture | Page::Untested));
     }
 
-    /// Every start row (Darner's rows and the base's) is shown in a tab.
+    /// Every start row (Darner's rows and the base's) is shown in a tab, by its `+key`: without
+    /// the `+` it is looked for among the title's settings and left out (`cutscene_gate` was).
     #[test]
     fn every_start_row_has_a_place_in_the_layout() {
-        let keys = layout_keys();
-        let missing: Vec<&str> = super::super::extra::STARTS.iter().map(|o| o.key).filter(|k| !keys.contains(k)).collect();
+        let keys: Vec<&str> = LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter().copied()).collect();
+        let missing: Vec<&str> =
+            super::super::extra::STARTS.iter().map(|o| o.key).filter(|k| !keys.iter().any(|l| l.strip_prefix('+') == Some(*k))).collect();
         assert!(missing.is_empty(), "not in any tab: {missing:?}");
     }
 
@@ -4655,6 +4721,17 @@ mod tests {
         assert!(!s.menu.look.footer_menu);
     }
 
+    /// The way back to the console's program is on a page without Expert mode and without a search.
+    #[test]
+    fn how_the_title_starts_is_shown_without_expert() {
+        let mut s = state();
+        s.menu.look.expert = false;
+        let shown = tabs(&s).iter().filter(|t| t.name == "look.tab.advanced").flat_map(rows).any(
+            |i| matches!(i, Item::Start(n) if super::super::extra::STARTS[n].key == "engine"),
+        );
+        assert!(shown);
+    }
+
     #[test]
     fn simple_and_expert_share_settings_and_search() {
         let mut s = state();
@@ -4680,6 +4757,20 @@ mod tests {
         click(&mut s, dmenu::Hit::Expert);
         assert_eq!(s.menu.look.tab, 0);
         assert!(s.menu.look.search.is_none());
+    }
+
+    #[test]
+    fn the_search_takes_the_words_of_one_language_at_a_time() {
+        let words = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_lowercase).collect() };
+        let name = || "Shadow Quality Picture".to_owned();
+        assert!(named(&words("shadow pict"), name));
+        assert!(!named(&words("shadow water"), name));
+        assert!(!named(&[], name));
+        // Digits, a space and the minus are the same in every layout.
+        assert_eq!(search_letter(0x34), Some('4'));
+        assert_eq!(search_letter(0x65), Some('5'));
+        assert_eq!(search_letter(0x20), Some(' '));
+        assert_eq!(search_letter(0x70), None);
     }
 
     #[test]
@@ -4747,6 +4838,7 @@ mod tests {
         for key in [
             "+controls",
             "*mnk",
+            "+game_keyboard",
             "+mouse_capture",
             "+english_keyboard",
             "+native_mouse",
@@ -4800,6 +4892,7 @@ mod tests {
 
     #[test]
     fn the_trainer_tab_is_cards_and_a_page_per_section() {
+        let _one = super::super::STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let was = super::super::trainer::page();
         let n = crate::trainer::Section::ALL.len();
         super::super::trainer::set_page(None);
@@ -4807,6 +4900,8 @@ mod tests {
         assert_eq!(cards[..=n], (0..=n).map(Item::TrainerFold).collect::<Vec<_>>()[..], "a card per section, then Bound hotkeys");
         assert_eq!(cards[n + 1], Item::TrainerTempt, "Don't tempt me under the cards");
         assert_eq!(trainer_cards(), n + 1);
+        super::super::trainer::set_page(Some(n));
+        assert_eq!(trainer_rows(), cards, "without a hotkey there is no page of them, and the tab keeps its cards");
         super::super::trainer::set_page(Some(0));
         let player = super::super::trainer::sections()[0].1.clone();
         assert_eq!(trainer_rows(), player.iter().map(|&i| Item::Trainer(i)).collect::<Vec<_>>());
@@ -4860,6 +4955,29 @@ mod tests {
         assert_eq!(capture_step(0, 0, &[0xA0], &[]), Asked::Nothing);
         // A key held from before is no press.
         assert_eq!(capture_step(0, 0, &[0x48], &[0x48]), Asked::Nothing);
+    }
+
+    /// Back from a section's page with the focus on the bar closed the settings, which opened on that page again; and the tab
+    /// itself, clicked, did nothing.
+    #[test]
+    fn a_trainer_page_is_left_from_the_bar_and_by_its_tab() {
+        let _one = super::super::STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let was = super::super::trainer::page();
+        let mut s = state();
+        let tab = tabs(&s).iter().position(|t| t.name == TRAINER).expect("the Trainer tab");
+        s.menu.look.tab = tab;
+        super::super::trainer::set_page(Some(2));
+        s.menu.look.bar = Some(BarSpot::Save);
+        act_on(&mut s, BACK);
+        assert_eq!((super::super::trainer::page(), s.menu.look.bar, s.menu.look.row[tab]), (None, None, 2), "on its card");
+        super::super::trainer::set_page(Some(1));
+        click(&mut s, dmenu::Hit::Tab(tab));
+        assert_eq!((super::super::trainer::page(), s.menu.look.tab), (None, tab));
+        super::super::trainer::set_page(Some(1));
+        s.menu.look.tab = 0;
+        click(&mut s, dmenu::Hit::Tab(tab));
+        assert_eq!((super::super::trainer::page(), s.menu.look.tab), (Some(1), tab), "from another tab: where it was");
+        super::super::trainer::set_page(was);
     }
 
     #[test]
