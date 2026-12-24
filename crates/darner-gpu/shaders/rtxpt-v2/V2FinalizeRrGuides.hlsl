@@ -1,0 +1,346 @@
+// RTXPT v2 Arch 2A Post-Stage-9 DLSS-RR Guide Finalizer (`V2FinalizeRrGuides.hlsl`).
+// Runs once at `dlss.rs` right before the single NGX DLSS Ray Reconstruction pass, AFTER GTA VI
+// has executed Stages 4-9 natively onto `primary_color` (`t_RageStockColor`):
+//   - Opaque pixels (`hwDepth > 0`, no water/glass in front): left 100% UNTOUCHED (keeps exact
+//     Stage-3 `PrepareDLSSRRGuides` + `V2SkinSssCS` albedo, normals, specMV, and SSS guide!).
+//   - Water pixels (`waterDepth >= hwDepth * 0.999`): writes wave normal, roughness, `EnvBRDFApprox2`
+//     (`F0 = 0.02`), virtual reflection `specMV` from `t_WaterHitT`, `depth = waterDepth`, `sss = 0`.
+//   - Forward Glass pixels (`glassDepth >= hwDepth * 0.995`): writes glass Oct24 normal, roughness,
+//     `EnvBRDFApprox2` (`F0 = 0.04`), `depth = glassDepth`, `sss = 0`.
+//   - Sky pixels (`hwDepth == 0`, no water/glass): writes `RageStableAlbedoGuide(primary_color)`,
+//     `spec = 0`, `normal = (0,0,1,0)`, `specMV = skyMv`, `depth = 0`, `sss = 0`.
+
+#define NON_PATH_TRACING_PASS 1
+#include "Bindings/ShaderResourceBindings.hlsli"
+#include "PathTracerBridgeDonut.hlsli"
+#include "RageMaterial.hlsli"
+
+inline float3 FinalizeEnvBRDF(float3 specColor, float alpha, float nDotV)
+{
+    nDotV = abs(nDotV);
+    float4 X = float4(1.0f, nDotV, nDotV * nDotV, nDotV * nDotV * nDotV);
+    float4 Y = float4(1.0f, alpha, alpha * alpha, alpha * alpha * alpha);
+    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
+    float3x3 M2 = float3x3(1.0f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
+    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
+    float3x3 M4 = float3x3(1.0f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
+    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
+    bias *= saturate(specColor.g * 50.0f);
+    return mad(specColor, max(0.0f, scale), max(0.0f, bias));
+}
+
+inline float3 FinalizeStableAlbedo(float3 hdrRgb)
+{
+    if (!all(isfinite(hdrRgb)))
+        return float3(0.1f, 0.1f, 0.1f);
+    hdrRgb = max(hdrRgb, 0.0f.xxx);
+    float m = max(hdrRgb.r, max(hdrRgb.g, hdrRgb.b));
+    float3 reinhard = hdrRgb / (1.0f + max(m, 0.0f));
+    float3 s = sqrt(saturate(reinhard));
+    return max(lerp(s, 0.5f.xxx, 0.2f), 0.0001f.xxx);
+}
+
+inline bool FinalizeReconstructPosAndDist(uint2 px, float depthVal, out float3 outPosW, out float outDist)
+{
+    outPosW = float3(0.0f, 0.0f, 0.0f);
+    outDist = 0.0f;
+    if (!(depthVal > 0.0f) || !isfinite(depthVal))
+        return false;
+    float2 jit = g_Const.ptConsts.camera.Jitter;
+    float2 uv = (float2(px) + 0.5f.xx + float2(-jit.x, jit.y)) * g_Const.view.viewportSizeInv;
+    float4 clip = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depthVal, 1.0f);
+    float4 world = mul(clip, g_Const.view.matClipToWorldNoOffset);
+    if (abs(world.w) < 1e-6f)
+        return false;
+    outPosW = world.xyz / world.w;
+    outDist = length(outPosW - g_Const.ptConsts.camera.PosW);
+    return all(isfinite(outPosW)) && isfinite(outDist) && outDist > 1e-3f;
+}
+
+inline bool FinalizeReconstructDist(uint2 px, float depthVal, out float outDist)
+{
+    float3 dummyPos;
+    return FinalizeReconstructPosAndDist(px, depthVal, dummyPos, outDist);
+}
+
+// Convert exact pixel-space delta (`prev_px - curr_px`, used by `Bridge::computeMotionVector`)
+// into GTA VI's raw `primary_motion` coordinate space (`mv_px / mvScale`) because under Arch 2A
+// NGX DLSS-RR receives GTA VI's real `primary_motion` with `MV.Scale = scale`!
+inline float2 PixelDeltaToTitleMv(float2 pxDelta, float2 invMvScale)
+{
+    float2 outMv = pxDelta * invMvScale;
+    return all(isfinite(outMv)) ? outMv : float2(0.0f, 0.0f);
+}
+
+[numthreads(8, 8, 1)]
+void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    uint2 px = dispatchThreadID.xy;
+    if (px.x >= g_Const.ptConsts.imageWidth || px.y >= g_Const.ptConsts.imageHeight)
+        return;
+
+    // Retail GTA VI sets bit 31 (negative sign) on cutout hair/foliage depth (`*scene + 0x0F80`);
+    // strip sign via `abs()` so cutout hair & leaves are NEVER misclassified as sky dome!
+    float hwDepth = abs(t_RageDepth[px]);
+    if (!isfinite(hwDepth))
+        hwDepth = 0.0f;
+
+    uint flags = g_MiniConst.params2.z;
+    bool hasWater = (flags & 4u) != 0u;
+    bool ptWaterRefl = (flags & 8u) != 0u;
+    bool hasGlassLayer = (flags & 128u) != 0u;
+
+    float2 mvScale = asfloat(g_MiniConst.params1.xy);
+    float2 invMvScale = float2(
+        (abs(mvScale.x) > 1e-6f) ? rcp(mvScale.x) : 1.0f,
+        (abs(mvScale.y) > 1e-6f) ? rcp(mvScale.y) : 1.0f);
+    float2 rawTitleMv = t_RageMotion[px];
+    if (!all(isfinite(rawTitleMv)))
+        rawTitleMv = float2(0.0f, 0.0f);
+
+    bool glassInFront = false;
+    float glassDepth = 0.0f;
+    uint2 glassWord = uint2(0u, 0u);
+    if (hasGlassLayer)
+    {
+        glassWord = t_RageGlassLayer[px];
+        glassDepth = asfloat(glassWord.y);
+        glassInFront = (glassWord.x & 0xFFFFFFu) != 0u && glassDepth > 0.0f && isfinite(glassDepth)
+            && (!(hwDepth > 0.0f) || glassDepth >= hwDepth * 0.995f);
+    }
+
+    bool waterInFront = false;
+    float waterDepth = 0.0f;
+    float4 water = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint waterMask = 0u;
+    if (hasWater)
+    {
+        water = t_RageWater[px];
+        waterDepth = t_RageWaterDepth[px];
+        uint waterAlpha = (uint)round(saturate(water.a) * 255.0f);
+        waterMask = waterAlpha & 63u;
+        waterInFront = any(water.rgb > 0.0f) && (waterAlpha & 0xC0u) != 0u
+            && waterDepth > 0.0f && isfinite(waterDepth) && waterDepth >= hwDepth * 0.999f;
+    }
+
+    // Opaque pixel with neither water nor glass in front: keep Stage-3 albedo, normals, roughness,
+    // depth, and SSS guide intact, and compute curvature-corrected, normal-aware virtual specular
+    // motion vectors with a smooth roughness ramp (`smoothstep(0.35, 0.08, rough)`):
+    //   - Eliminates blocky square islands on rough/beveled props (`DenoiseSpecHitT` cross-normal bleed + binary `r < 0.25` cliff).
+    //   - Uses the exact optical mirror equation `d_eff = 1 / (2*kappa + 1/hitT)` so flat mirrors (`kappa ~ 0`)
+    //     keep exact planar `hitT`, while curved convex chrome (toaster `R ~ 0.2 m`, `hitT ~ 8 m`) gets exact
+    //     curved virtual image distance `d_i ~ R/2 ~ 0.10 m` instead of 10.35 m (eliminating >10 px/frame orbit boiling!).
+    if (hwDepth > 0.0f && !waterInFront && !glassInFront)
+    {
+        float4 nr = u_RRNormalsAndRoughness[px];
+        float rough = saturate(nr.w);
+        float specWeight = smoothstep(0.35f, 0.08f, rough);
+        if (specWeight <= 1e-3f)
+        {
+            u_RRSpecMotionVectors[px] = rawTitleMv;
+            return;
+        }
+
+        float3 N = nr.xyz;
+        float nLen2 = dot(N, N);
+        N = (nLen2 > 1e-6f) ? (N * rsqrt(nLen2)) : float3(0.0f, 0.0f, 1.0f);
+
+        float3 posW;
+        float surfDist;
+        if (!FinalizeReconstructPosAndDist(px, hwDepth, posW, surfDist))
+        {
+            u_RRSpecMotionVectors[px] = rawTitleMv;
+            return;
+        }
+
+        // Normal-aware 3x3 filter of `u_SpecularHitT` (`dot(N, Nq) >= 0.90` + 3% depth check)
+        // AND 4-neighbor surface curvature `kappa = max(|dN/dP|_x, |dN/dP|_y)`!
+        int2 maxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
+        float hitTSum = 0.0f;
+        float hitTW = 0.0f;
+        float maxKappa = 0.0f;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
+                float dq = abs(t_RageDepth[q]);
+                if (!(dq > 0.0f) || abs(dq - hwDepth) > hwDepth * 0.03f)
+                    continue;
+                float4 nrq = u_RRNormalsAndRoughness[q];
+                float3 Nq = nrq.xyz;
+                float nqLen2 = dot(Nq, Nq);
+                if (nqLen2 <= 1e-6f)
+                    continue;
+                Nq *= rsqrt(nqLen2);
+                if (dot(N, Nq) >= 0.90f)
+                {
+                    float hq = u_SpecularHitT[q];
+                    if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
+                    {
+                        float w = (dx == 0 && dy == 0) ? 2.0f : 1.0f;
+                        hitTSum += hq * w;
+                        hitTW += w;
+                    }
+                }
+                if ((abs(dx) + abs(dy)) == 1)
+                {
+                    float3 posQ;
+                    float distQ;
+                    if (FinalizeReconstructPosAndDist(uint2(q), dq, posQ, distQ))
+                    {
+                        float dp = length(posQ - posW);
+                        if (dp > 1e-4f && dp < 0.25f)
+                        {
+                            float dn = length(Nq - N);
+                            maxKappa = max(maxKappa, dn / dp);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hitTW <= 0.0f)
+        {
+            u_RRSpecMotionVectors[px] = rawTitleMv;
+            return;
+        }
+
+        float hitT = hitTSum / hitTW;
+        // Exact optical mirror equation: `1 / d_eff = 2 * kappa + 1 / d_o`.
+        float dEff = rcp(2.0f * maxKappa + rcp(max(hitT, 1e-3f)));
+        Ray opaqueRay = Bridge::computeCameraRay(px);
+        float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + dEff);
+        float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
+        u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv, specWeight);
+        return;
+    }
+
+    float3 stockCol = max(t_RageStockColor[px].rgb, 0.0f.xxx);
+    Ray camRay = Bridge::computeCameraRay(px);
+
+    // 1. Glass in front (over opaque, water, or sky): supply crisp glass normal, roughness,
+    //    F0 = 0.04 specular guide, glass depth, and exact glass reflection virtual motion vector
+    //    from `V2GlassReflCS`'s `glass_hit_t` (`t_RageGlassTrans[px].r`, falling back to glass-pane
+    //    motion at `glassDepth` — NEVER behind-glass `rawTitleMv`!).
+    if (glassInFront && (!waterInFront || glassDepth >= waterDepth * 0.999f))
+    {
+        uint gp = glassWord.x & 0xFFFFFFu;
+        float2 ge = float2((float)(gp & 0xFFFu), (float)((gp >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+        float3 gn = float3(ge, 1.0f - abs(ge.x) - abs(ge.y));
+        float gt = saturate(-gn.z);
+        gn.x -= gn.x >= 0.0f ? gt : -gt;
+        gn.y -= gn.y >= 0.0f ? gt : -gt;
+        float gl2 = dot(gn, gn);
+        float3 glassNorm = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
+        float glassRough = clamp(float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f), 0.02f, 1.0f);
+
+        // On frosted transmission panes where `od == gd` (`glass_layer` encodes outer reflection
+        // roughness `0.00`, NOT transmission frostiness `0.835`!), preserve Stage 3's frosted roughness
+        // so DLSS-RR does not treat frosted transmission as a crisp 0.02 mirror!
+        float4 stage3NR = u_RRNormalsAndRoughness[px];
+        bool isFrostedCoplanar = (hwDepth > 0.0f) && (abs(glassDepth - hwDepth) < hwDepth * 0.015f) && (stage3NR.w > 0.35f);
+        if (isFrostedCoplanar)
+            glassRough = max(glassRough, saturate(stage3NR.w));
+
+        float nDotV = saturate(dot(glassNorm, -camRay.dir));
+        float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, glassRough * glassRough, nDotV);
+
+        float2 glassSpecMv = rawTitleMv;
+        float glassSpecHitT = 0.0f;
+        float glassDist = 0.0f;
+        if (FinalizeReconstructDist(px, glassDepth, glassDist))
+        {
+            float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
+            float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
+            glassSpecMv = glassPaneMv;
+            float gh = t_RageGlassTrans[px].r;
+            float reflWeight = smoothstep(0.35f, 0.08f, glassRough);
+            if (reflWeight > 1e-3f && isfinite(gh) && gh > 1e-3f && gh < 65000.0f)
+            {
+                glassSpecHitT = gh;
+                float3 virtualPos = camRay.origin + camRay.dir * (glassDist + gh);
+                float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
+                glassSpecMv = lerp(glassPaneMv, virtMv, reflWeight);
+            }
+            else if (reflWeight > 1e-3f && isfinite(gh) && gh >= 65000.0f)
+            {
+                float2 skyMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+                glassSpecMv = lerp(glassPaneMv, skyMv, reflWeight);
+            }
+        }
+
+        u_Depth[px] = glassDepth;
+        // NEVER derive `u_RRDiffuseAlbedo` from noisy post-glass `stockCol` when opaque geometry
+        // sits behind the glass; include attenuated behind-glass specular albedo (`* 0.35`) so bare
+        // metallic interiors behind glass (microwave cavity `F0 = 0.506`) do not demodulate by `0.04`!
+        if (hwDepth > 0.0f)
+        {
+            float3 behindAlb = max(u_RRDiffuseAlbedo[px].rgb + u_RRSpecAlbedo[px].rgb * 0.35f, 0.04f.xxx);
+            u_RRDiffuseAlbedo[px] = float4(behindAlb, 1.0f);
+        }
+        else
+        {
+            u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol) * 0.5f, 1.0f);
+        }
+        u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
+        u_RRNormalsAndRoughness[px] = float4(glassNorm, glassRough);
+        u_RRSpecMotionVectors[px] = glassSpecMv;
+        u_SpecularHitT[px] = glassSpecHitT;
+        u_RRSssGuide[px] = 0.0f;
+        return;
+    }
+
+    // 2. Open-air Ocean / Water Surface: supply exact wave normal, roughness, water EnvBRDF,
+    //    and virtual reflection specular motion vector from `t_WaterHitT`.
+    if (waterInFront)
+    {
+        float3 waveN = RageDecodeWaterOct24(water.rgb);
+        float roughBias = asfloat(g_MiniConst.params2.w);
+        if (!isfinite(roughBias))
+            roughBias = 0.0f;
+        float rough = clamp(float(waterMask) * (1.0f / 63.0f) + roughBias, 0.045f, 1.0f);
+        float nDotV = saturate(dot(waveN, -camRay.dir));
+        float3 specGuide = FinalizeEnvBRDF(0.02f.xxx, rough * rough, nDotV);
+
+        float2 specMv = rawTitleMv;
+        float specHitT = 65504.0f;
+        float waterDist = 0.0f;
+        if (ptWaterRefl && FinalizeReconstructDist(px, waterDepth, waterDist))
+        {
+            float h = t_WaterHitT[px];
+            if (isfinite(h) && h > 0.0f && h < 65000.0f)
+            {
+                specHitT = h;
+                float3 virtualPos = camRay.origin + camRay.dir * (waterDist + h);
+                specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
+            }
+            else
+            {
+                specMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+            }
+        }
+
+        u_Depth[px] = waterDepth;
+        u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol) * 0.35f, 1.0f);
+        u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
+        u_RRNormalsAndRoughness[px] = float4(waveN, rough);
+        u_RRSpecMotionVectors[px] = specMv;
+        u_SpecularHitT[px] = specHitT;
+        u_RRSssGuide[px] = 0.0f;
+        return;
+    }
+
+    // 3. Pure Sky Dome (`hwDepth == 0.0`): preserve native 4K clouds + atmospheric sky cleanly.
+    float2 skyMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+    u_Depth[px] = 0.0f;
+    u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol), 1.0f);
+    u_RRSpecAlbedo[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    u_RRNormalsAndRoughness[px] = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    u_RRSpecMotionVectors[px] = skyMv;
+    u_SpecularHitT[px] = 65504.0f;
+    u_RRSssGuide[px] = 0.0f;
+}

@@ -90,9 +90,14 @@ pub(crate) fn sss_guide_enabled() -> bool {
 }
 
 /// Whether draw-time HDR colour-buffer hooks should run.
+/// Under Arch 2A, Stage 3 writes real path-traced opaque HDR into `primary_color` before
+/// Stage 4+ alpha/particles run, so `ColorBeforeTransparency` captures cleanly for DLSS-RR
+/// (while `before_sss`/`after_sss` stays skipped because `V2SkinSssCS` owns `rr_sss_guide`).
 #[inline]
 pub(crate) fn wanted() -> bool {
-    !crate::rtxpt_v2::is_enabled()
+    let allow_v2 = !crate::rtxpt_v2::is_enabled()
+        || (crate::rtxpt_v2::arch2a_enabled() && transparency_cut() != TransparencyCut::Off);
+    allow_v2
         && super::asked()
         && COLOR_SERIAL.load(Relaxed) != 0
         && (transparency_cut() != TransparencyCut::Off || dof_guide_enabled() || sss_guide_enabled())
@@ -636,7 +641,7 @@ pub(crate) fn before_draw(
 
     match kind {
         RrPassKind::SssResolve => {
-            if sss_guide_enabled() {
+            if sss_guide_enabled() && !crate::rtxpt_v2::is_enabled() {
                 if list.rr_before_sss() == 0 {
                     let id = BEFORE_SSS.record_sss_before(list, target, color_serial);
                     if id != 0 {
@@ -1166,6 +1171,60 @@ pub(super) struct Prepared {
     pub color_before_transparency: Option<ID3D12Resource>,
     pub dof_guide: Option<ID3D12Resource>,
     pub sss_guide: Option<ID3D12Resource>,
+}
+
+/// Gathers only `DLSSD.ColorBeforeTransparency` for RTXPT v2 Arch 2A (preserving `V2SkinSssCS`
+/// for `DLSSD.ScreenSpaceSubsurfaceScatteringGuide`).
+pub(crate) fn prepare_cbt_for_rtxpt_v2(
+    host: &HostList,
+    render: [u32; 2],
+    color_title: This,
+    depth_title: usize,
+    primary_color: &ID3D12Resource,
+    primary_depth: &ID3D12Resource,
+    held: &mut Vec<crate::resource::Held>,
+    fresh: u64,
+) -> Option<ID3D12Resource> {
+    let cut = transparency_cut();
+    if cut == TransparencyCut::Off {
+        return None;
+    }
+    note_targets(color_title, depth_title);
+    let color_serial = COLOR_SERIAL.load(Relaxed);
+    if color_serial == 0 {
+        return None;
+    }
+    // SAFETY: live D3D12 texture.
+    let color_format = unsafe { primary_color.GetDesc().Format.0 };
+    let key = MatchKey {
+        color_serial,
+        depth_serial: depth_serial_of(depth_title),
+        render,
+        format: color_format,
+        now: crate::queue::presented() + 1,
+        fresh,
+    };
+    BEFORE_TRANSP.select_earliest_current(host.rr_before_transp(), key).map(|s| {
+        let preserve_rt_glass = matches!(cut, TransparencyCut::NonGlass | TransparencyCut::Particles);
+        if preserve_rt_glass {
+            crate::cardzones::own(host, "layer: RR CBT glass merge");
+            if let Some(merged) = merge_rt_glass_into_before_transp(
+                host,
+                render,
+                &s.texture,
+                primary_color,
+                primary_depth,
+                held,
+                fresh,
+            ) {
+                super::once!(info, "RTXPT v2 Arch 2A: tagged DLSSD.ColorBeforeTransparency (RT glass preserved)");
+                return merged;
+            }
+        }
+        host.keep(&s.texture);
+        super::once!(info, "RTXPT v2 Arch 2A: tagged DLSSD.ColorBeforeTransparency");
+        s.texture
+    })
 }
 
 /// Gathers `ColorBeforeTransparency`, `DepthOfFieldGuide`, and `ScreenSpaceSubsurfaceScatteringGuide`

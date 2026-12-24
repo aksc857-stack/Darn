@@ -38,7 +38,13 @@ pub(crate) struct Pipelines {
     pub skin_sss_prefilter: ID3D12PipelineState,
     pub skin_sss_resolve: ID3D12PipelineState,
     pub sync_hdr: ID3D12PipelineState,
+    pub stage3_opaque_out: ID3D12PipelineState,
+    pub finalize_rr_guides: ID3D12PipelineState,
     pub water_refl: ID3D12PipelineState,
+    pub glass_refl: ID3D12PipelineState,
+    pub glass_trans_rs: ID3D12RootSignature,
+    pub glass_trans_mip: ID3D12PipelineState,
+    pub glass_trans_blur: ID3D12PipelineState,
     pub ref_accum_rs: ID3D12RootSignature,
     pub ref_accum: ID3D12PipelineState,
 }
@@ -293,7 +299,15 @@ impl Pipelines {
         let sss_pre = load_dxil(dir, "rtxpt_v2_skin_sss_prefilter")?;
         let sss_res = load_dxil(dir, "rtxpt_v2_skin_sss_resolve")?;
         let sync_hdr_dxil = load_dxil(dir, "rtxpt_v2_sync_hdr")?;
+        let s3_out_dxil = load_dxil(dir, "rtxpt_v2_stage3_opaque_out")?;
+        let fin_rr_dxil = load_dxil(dir, "rtxpt_v2_finalize_rr_guides")?;
         let water_rf = load_dxil(dir, "rtxpt_v2_water_refl")?;
+        let glass_rf = load_dxil(dir, "rtxpt_v2_glass_refl")?;
+        let glass_trans_mip_dxil = load_dxil(dir, "rtxpt_v2_glass_trans_mip")?;
+        let glass_trans_blur_dxil = load_dxil(dir, "rtxpt_v2_glass_trans_blur")?;
+        let glass_trans_rs = root_sig::create_glass_trans_root_signature(device)?;
+        let glass_trans_mip = create_compute_pso(device, &glass_trans_rs, &glass_trans_mip_dxil, "glass_trans_mip")?;
+        let glass_trans_blur = create_compute_pso(device, &glass_trans_rs, &glass_trans_blur_dxil, "glass_trans_blur")?;
         let ref_acc_dxil = load_dxil(dir, "rtxpt_v2_ref_accum")?;
         let ref_accum_rs = root_sig::create_ref_accum_root_signature(device)?;
         let ref_accum = create_compute_pso(device, &ref_accum_rs, &ref_acc_dxil, "ref_accum")?;
@@ -317,7 +331,13 @@ impl Pipelines {
             skin_sss_prefilter: create_compute_pso(device, &global_rs, &sss_pre, "skin_sss_prefilter")?,
             skin_sss_resolve: create_compute_pso(device, &global_rs, &sss_res, "skin_sss_resolve")?,
             sync_hdr: create_compute_pso(device, &global_rs, &sync_hdr_dxil, "sync_hdr")?,
+            stage3_opaque_out: create_compute_pso(device, &global_rs, &s3_out_dxil, "stage3_opaque_out")?,
+            finalize_rr_guides: create_compute_pso(device, &global_rs, &fin_rr_dxil, "finalize_rr_guides")?,
             water_refl: create_compute_pso(device, &global_rs, &water_rf, "water_refl")?,
+            glass_refl: create_compute_pso(device, &global_rs, &glass_rf, "glass_refl")?,
+            glass_trans_rs,
+            glass_trans_mip,
+            glass_trans_blur,
             ref_accum_rs,
             ref_accum,
             global_rs,

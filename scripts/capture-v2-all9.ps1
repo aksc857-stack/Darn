@@ -10,7 +10,15 @@ param(
         "ch2-sarc0001",
         "ch2-sarc0002",
         "ch2-sarc0003",
-        "ch2-sarc0006"
+        "ch2-sarc0006",
+        "ch1-sarc0001",
+        "ch1-sarc0010",
+        "ch1-sarc0006",
+        "ch1-sarc0002",
+        "ch1-sarc0003",
+        "ch1-sarc0005",
+        "ch1-sarc0009",
+        "ch1-sarc0012"
     ),
     [switch]$FreezeFrame
 )

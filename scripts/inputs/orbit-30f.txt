@@ -1,0 +1,13 @@
+# Canonical 30-frame smooth camera orbit script for Oracle #4 (Motion-Compensated Flicker).
+# Format: <when> <what> (parsed by `darner-hle::modules::gameinput::script`)
+
+# Settle after save load
+f240 stick r 0.0 0.0
+
+# Smooth left orbit around character (45 frames)
+f260 stick r -0.45 0.0
+f305 stick r 0.0 0.0
+
+# Brief hold, then smooth right orbit back (45 frames)
+f320 stick r 0.45 0.0
+f365 stick r 0.0 0.0

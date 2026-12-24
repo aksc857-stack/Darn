@@ -154,7 +154,9 @@ pub const RAGE_MAT_SSS: u32 = 1 << 5;
 pub const RAGE_MAT_HAIR: u32 = 1 << 7;
 pub const RAGE_MAT_EYE_CORNEA: u32 = 1 << 10;
 pub const RAGE_MAT_SKIN: u32 = 1 << 13;
+pub const RAGE_MAT_HAZE: u32 = 1 << 14;
 pub const RAGE_MAT_PACKED_A4: u32 = 1 << 17;
+pub const RAGE_MAT_BLUR_TRANS: u32 = 1 << 18;
 
 fn iec_srgb_to_linear(c: f32) -> f32 {
     let s = c.clamp(0.0, 1.0);
@@ -203,9 +205,10 @@ pub fn decode_rage_gbuffer_pixel(
     let mat_id = ((gbuf0[3].clamp(0.0, 1.0) * 255.0).round() as u32) & 31;
     let mat_flags = decode_rage_mat_flags(mat_id);
     let has_clearcoat = (mat_flags & RAGE_MAT_CLEARCOAT) != 0;
-    let is_emissive = mat_id == 4 || mat_id == 23;
+    let is_emissive = (mat_flags & (1 << 6)) != 0; // matId 4, 23, 24
     let is_skin = (mat_flags & RAGE_MAT_SKIN) != 0;
     let is_eye = (mat_flags & RAGE_MAT_EYE_CORNEA) != 0;
+    let is_cloth = (mat_flags & RAGE_MAT_CLOTH) != 0;
     let is_cloth_sheen = (mat_flags & (RAGE_MAT_CLOTH | RAGE_MAT_SHEEN_FOL)) == (RAGE_MAT_CLOTH | RAGE_MAT_SHEEN_FOL);
     let is_cloth_sss = is_cloth_sheen && (mat_flags & RAGE_MAT_SSS) != 0;
 
@@ -243,16 +246,39 @@ pub fn decode_rage_gbuffer_pixel(
 
     let (clearcoat_weight, clearcoat_roughness, clearcoat_f0) = if has_clearcoat {
         let g2a = (gbuf2[3].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let cf0 = if (g2a & 0x80) != 0 { 0.08 } else { 0.04 };
-        let raw_coat = ((g2a & 0x7F) as f32) / 127.0;
+        let e4g = (extra4[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let packed44 = mat_id == 15 || mat_id == 16;
+        let cf0 = if if packed44 { (e4g & 0x80) != 0 } else { (g2a & 0x80) != 0 } {
+            0.08
+        } else {
+            0.04
+        };
+        let raw_coat = if packed44 {
+            ((g2a & 0x0F) as f32) / 15.0
+        } else {
+            ((g2a & 0x7F) as f32) / 127.0
+        };
         let cw = (raw_coat * (1.0 - extra3[1].clamp(0.0, 1.0))).clamp(0.0, 1.0);
-        let cr = extra4[0].clamp(0.050, 0.90);
+        let cr = if packed44 {
+            (((g2a >> 4) & 0x0F) as f32) / 15.0
+        } else if mat_id == 1 {
+            extra4[0].clamp(0.0, 1.0)
+        } else if mat_id == 14 {
+            extra4[3].clamp(0.0, 1.0)
+        } else {
+            extra4[1].clamp(0.0, 1.0)
+        };
         (cw, cr, cf0)
     } else {
         (0.0, 0.08, 0.04)
     };
 
-    let translucency = if (mat_flags & RAGE_MAT_PACKED_A4) != 0 {
+    let has_haze = (mat_flags & RAGE_MAT_HAZE) != 0;
+    let has_blur_trans = (mat_flags & RAGE_MAT_BLUR_TRANS) != 0;
+
+    let translucency = if has_blur_trans {
+        ((1.0 - extra3[1].clamp(0.0, 1.0)) * gbuf2[3].clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    } else if (mat_flags & RAGE_MAT_PACKED_A4) != 0 {
         let a8 = (gbuf2[3].clamp(0.0, 1.0) * 255.0).round() as u32;
         if (mat_flags & RAGE_MAT_TRANSLUCENT) != 0 {
             (((a8 >> 4) & 0xF) as f32) / 15.0
@@ -277,10 +303,52 @@ pub fn decode_rage_gbuffer_pixel(
         gbuf0[2].clamp(0.0, 1.0),
     ];
     let mut specular_f0 = f0;
-    let mut roughness = raw_rough;
+    let mut roughness = if has_clearcoat && clearcoat_weight > 0.004 {
+        // Exact `d45b2b89:0009e8`: rough coat blurs under-coat base (`max`, NEVER `min`).
+        raw_rough + (raw_rough.max(clearcoat_roughness) - raw_rough) * clearcoat_weight
+    } else if has_haze {
+        // Exact `be640574:0007d0`: sharp primary lobe (0.045) + haze lobe clamp(raw_rough, 0, 0.2).
+        0.045
+    } else {
+        raw_rough
+    };
     let mut translucency = translucency;
+    if has_blur_trans && translucency > 0.004 {
+        // Exact `0e44bcc5:000920`: `diffScale = 1 - 0.6 * saturate(2 * trans)`.
+        let diff_scale = 1.0 - 0.6 * (2.0 * translucency).clamp(0.0, 1.0);
+        for ch in &mut diffuse_albedo {
+            *ch *= diff_scale;
+        }
+    }
 
-    if is_cloth_sheen {
+    if mat_id == 20 {
+        // Exact retail `95088e9dd85295fd` (`SHEEN_IRIDESCENCE`): `GBuf1.r` = `1 - baseRough`!
+        let dryness = 1.0 - extra3[1].clamp(0.0, 1.0);
+        roughness = raw_rough.clamp(0.045, 1.0);
+        let cloth_trans = (gbuf2[3].clamp(0.0, 1.0) * dryness).clamp(0.0, 1.0);
+        if normal_w[2].abs() < 0.65 && cloth_trans > 0.004 {
+            translucency = cloth_trans;
+            let diff_scale = 1.0 - 0.6 * (2.0 * cloth_trans).clamp(0.0, 1.0);
+            for ch in &mut diffuse_albedo {
+                *ch *= diff_scale;
+            }
+        }
+    } else if is_cloth && !is_cloth_sheen {
+        // Exact retail `78a7a69c077ecfdc` (`TL_PS_PBR_MATERIAL_SHEEN`, `matId 7`):
+        // `GBuffer1.r = 1 - sheenRough`, `Extra4.a = baseRoughDry = max(0.1, Extra4.a)`,
+        // `baseRough = lerp(sheenRough, baseRoughDry, dryness)`, `trans = dryness * gbuf2.a`.
+        let dryness = 1.0 - extra3[1].clamp(0.0, 1.0);
+        let base_rough_dry = extra4[3].clamp(0.0, 1.0).max(0.1);
+        roughness = (raw_rough + (base_rough_dry - raw_rough) * dryness).clamp(0.045, 1.0);
+        let cloth_trans = (gbuf2[3].clamp(0.0, 1.0) * dryness).clamp(0.0, 1.0);
+        if normal_w[2].abs() < 0.65 && cloth_trans > 0.004 {
+            translucency = cloth_trans;
+            let diff_scale = 1.0 - 0.6 * (2.0 * cloth_trans).clamp(0.0, 1.0);
+            for ch in &mut diffuse_albedo {
+                *ch *= diff_scale;
+            }
+        }
+    } else if is_cloth_sheen {
         // Mirror `RageMaterial.hlsli` (`e719b4c6e4da60b5` & `5a53c4e2b9144bea`):
         // `1 - gbuf1.r` is Charlie sheen roughness (smooth ~0.17 on satin quilts, ~0.80 on matte cotton).
         // Preserve satin sheen roughness when strong `sheen_color` drives `specular_f0`.
@@ -404,9 +472,10 @@ pub fn decode_shadow_table_136b(bytes: &[u8]) -> Vec<ShadowMapEntry> {
     out
 }
 
-/// Decoded GTA VI 512-byte local analytic light record (`2561af9577c47289` + `07c93bfb77fecebb`).
-#[derive(Clone, Copy, Debug)]
+/// Decoded GTA VI 512-byte local analytic light record (`d45b2b89` + `2561af95` + `07c93bfb`).
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RageLocalLight {
+    pub slot_idx: u16,
     pub pos_raw: [f32; 3],
     pub dir: [f32; 3],
     pub tangent_a: [f32; 3],
@@ -432,10 +501,23 @@ pub struct RageLocalLight {
     pub clip_invert: bool,
     pub clip_plane_data: [[f32; 4]; 4],
     pub shadow_idx: u16,
+    pub raster_shadow_idx: u16,
     pub shadow_strength: u8,
+    pub gobo_max_mip: u8,
     pub owner_key52: u32,
     pub owner_key53: u32,
     pub shadow_near_bias: f32,
+    // Retail 2D/Cube Gobo (`+0x30`, `+0x28`, `+0x70`, `+0x50`, `+0x40`, `+0x34`, `+0x64`) & `+0x4C` matte roughness boost:
+    pub gobo_srv_idx: u32,
+    pub capsule_gobo_blend: u8,
+    pub gobo_proj_xy_z: [f32; 2],
+    pub gobo_uv_scale: [f32; 2],
+    pub proj_mip_scale_xy: [f32; 2],
+    pub gobo_tint_rgb24: u32,
+    pub gobo_fade_slope: f32,
+    pub gobo_fade_bias: f32,
+    pub min_roughness_boost: u8,
+    pub spec_emit_radius: f32,
 }
 
 pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
@@ -454,13 +536,10 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
         let r14 = ru(rec, 0x14);
         let r18 = ru(rec, 0x18);
         let r1c = ru(rec, 0x1C);
-        // `2561af9577c47289:5740` (RTGI surfel bounce) & `6871d6e4:1254` (volumetric fog) skip
-        // bit 17 (`0x0002_0000`), which marks direct-only / character-rig lights (carrying live
-        // shadow maps `si = 0, 1` in `shadow_table_136b`). Only bit 25 (`0x0200_0000`) marks
-        // non-surface lights to skip in primary path tracing.
-        if (r18 & 0x0200_0000) != 0 {
-            continue;
-        }
+        // `2561af9577c47289:5740` (RTGI surfel bounce) skips bits 17|25 (`0x0202_0000`), whereas
+        // `d45b2b89` (deferred direct lighting) DOES shade bit-25 lights on primary surfaces and gates
+        // bit 17 (`PED_ONLY`), bit 26 (`EXCLUDE_PEDS`), bit 20/21 (`INTERIOR/EXTERIOR`). Keep them in
+        // `flags_r18` so `RageEvalLightClipAtten` applies the exact retail primary vs bounce gate!
         if r10 == 0 && r14 == 0 && r18 == 0 && r1c == 0 {
             continue;
         }
@@ -649,8 +728,13 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
             clip_plane_data[k] = [rf(rec, base), rf(rec, base + 4), rf(rec, base + 8), rf(rec, base + 12)];
         }
 
-        let shadow_idx = ((r10 >> 9) & 0x1FF) as u16;
+        // Exact retail screen-space shadow mask slot (`d45b2b89:@002DD8..@002DFC`): `rec[+0x54] & 0x1FF` (`0x1FF` = unshadowed).
+        // Exact retail 136B raster shadow table slot (`2561af95:5835`): `(r10 >> 9) & 0x1FF` (`0x1FF` = none).
+        // Exact retail gobo mip count (`d45b2b89:@003144..@003758`): `(r10 >> 18) & 0xF` (0..15, NOT a specular multiplier!).
+        let shadow_idx = (ru(rec, 0x54) & 0x1FF) as u16;
+        let raster_shadow_idx = ((r10 >> 9) & 0x1FF) as u16;
         let shadow_strength = ((ru(rec, 0x60) >> 24) & 0xFF) as u8;
+        let gobo_max_mip = ((r10 >> 18) & 0xF) as u8;
         let w68 = ru(rec, 0x68);
         let w6c = ru(rec, 0x6C);
         let w8c = ru(rec, 0x8C);
@@ -663,7 +747,46 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
             0.0
         } + emitter_shift;
 
+        // Retail 2D/Cube Gobo (`d45b2b89:003120..003678, 0048f8..004b5c`) & `+0x4C` matte roughness boost:
+        let r30 = ru(rec, 0x30);
+        let gobo_srv_idx = r30 & 0x00FF_FFFF;
+        let capsule_gobo_blend = ((r30 >> 24) & 0xFF) as u8;
+        let r34 = ru(rec, 0x34);
+        let raw_gfs = f16_to_f32((r34 & 0xFFFF) as u16);
+        let gobo_fade_slope = if raw_gfs.is_finite() { raw_gfs } else { 0.0 };
+        let raw_gfb = rf(rec, 0x64);
+        let gobo_fade_bias = if raw_gfb.is_finite() { raw_gfb } else { 0.0 };
+        let gobo_tint_rgb24 = ru(rec, 0x40) & 0x00FF_FFFF;
+        let min_roughness_boost = ((ru(rec, 0x4C) >> 24) & 0xFF) as u8;
+        // Exact retail `a944b2f7:@001D30, @003C6C..@003C9C` hair Karis area-light emitter radius `f16(rec[+0x4A])`:
+        let raw_ser = f16_to_f32((ru(rec, 0x48) >> 16) as u16);
+        let spec_emit_radius = if raw_ser.is_finite() && raw_ser > 0.0 {
+            raw_ser.min(32.0)
+        } else {
+            0.0
+        };
+        let gobo_proj_xy_z = if kind == 1 && barn_c_scale.is_finite() && barn_c_bias.is_finite() {
+            [barn_c_scale, barn_c_bias]
+        } else {
+            [0.0, 0.0]
+        };
+        let r50 = ru(rec, 0x50);
+        let pmx = f16_to_f32((r50 & 0xFFFF) as u16);
+        let pmy = f16_to_f32((r50 >> 16) as u16);
+        let proj_mip_scale_xy = [
+            if pmx.is_finite() { pmx } else { 0.0 },
+            if pmy.is_finite() { pmy } else { 0.0 },
+        ];
+        let r70 = ru(rec, 0x70);
+        let gsu = f16_to_f32((r70 & 0xFFFF) as u16);
+        let gsv = f16_to_f32((r70 >> 16) as u16);
+        let gobo_uv_scale = [
+            if gsu.is_finite() { gsu } else { 1.0 },
+            if gsv.is_finite() { gsv } else { 1.0 },
+        ];
+
         out.push(RageLocalLight {
+            slot_idx: i as u16,
             pos_raw,
             dir,
             tangent_a,
@@ -689,10 +812,22 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
             clip_invert,
             clip_plane_data,
             shadow_idx,
+            raster_shadow_idx,
             shadow_strength,
+            gobo_max_mip,
             owner_key52,
             owner_key53,
             shadow_near_bias,
+            gobo_srv_idx,
+            capsule_gobo_blend,
+            gobo_proj_xy_z,
+            gobo_uv_scale,
+            proj_mip_scale_xy,
+            gobo_tint_rgb24,
+            gobo_fade_slope,
+            gobo_fade_bias,
+            min_roughness_boost,
+            spec_emit_radius,
         });
     }
     out
@@ -922,19 +1057,32 @@ mod tests {
         wu(&mut recs, 512, 0x2C, (f32_to_f16(0.013) as u32) | ((f32_to_f16(0.001) as u32) << 16));
         wf(&mut recs, 512, 0x58, 1.0 / (0.013 * 0.013));
 
-        // Light 2: bit 25 set -> MUST be skipped!
+        // Light 2: bit 25 (`NO_GI_BOUNCE`) set -> preserved for primary direct lighting (gated out on secondary bounces in HLSL),
+        // with retail 2D Spot Gobo (`+0x30` SRV, `+0x40` tint, `+0x70` UV scale, `+0x4C` matte roughness boost)!
         wf(&mut recs, 1024, 0x00, 2.0);
         wf(&mut recs, 1024, 0x04, 2.0);
         wf(&mut recs, 1024, 0x08, 2.0);
         wu(&mut recs, 1024, 0x10, 2);
-        wu(&mut recs, 1024, 0x18, 0x0200_0000);
+        wu(&mut recs, 1024, 0x18, 0x4200_0000); // kind=1 (spot) | bit 25 (NO_GI_BOUNCE)
+        wu(&mut recs, 1024, 0x30, 512 | (128 << 24));
+        wu(&mut recs, 1024, 0x40, 0x00FF_8040);
+        wu(&mut recs, 1024, 0x48, (f32_to_f16(0.35) as u32) << 16);
+        wu(&mut recs, 1024, 0x4C, 255 << 24);
+        wu(&mut recs, 1024, 0x70, (f32_to_f16(1.5) as u32) | ((f32_to_f16(2.0) as u32) << 16));
         wf(&mut recs, 1024, 0x58, 10.0);
 
         let parsed = parse_rage_512b_lights(&recs, &cols);
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].flags_r18, 0x6003_B819);
         let flux_factor = parsed[1].w58 * parsed[1].raw_radius * parsed[1].raw_radius;
         assert!((flux_factor - 1.0).abs() < 0.05, "flux_factor={flux_factor}");
+        assert_eq!(parsed[2].flags_r18 & 0x0200_0000, 0x0200_0000);
+        assert_eq!(parsed[2].gobo_srv_idx, 512);
+        assert_eq!(parsed[2].gobo_tint_rgb24, 0x00FF_8040);
+        assert_eq!(parsed[2].min_roughness_boost, 255);
+        assert!((parsed[2].spec_emit_radius - 0.35).abs() < 0.01);
+        assert!((parsed[2].gobo_uv_scale[0] - 1.5).abs() < 0.02);
+        assert!((parsed[2].gobo_uv_scale[1] - 2.0).abs() < 0.02);
 
         // Verify `PathTracerBridgeDonut.hlsli::RageIsPedPrimarySurface` bitmask (`0x207C_00C0`)
         // matches GTA VI's exact `RAGE_MAT_SKIN | RAGE_MAT_HAIR | RAGE_MAT_CLOTH | RAGE_MAT_EYE_CORNEA`.
@@ -964,8 +1112,8 @@ mod tests {
         let head_n = decode_rage_oct16([0.5, 0.5]);
         assert!(head_n[2] > 0.99, "hair N_head should decode from Extra4.ba Oct16, got {:?}", head_n);
 
-        // `matId == 1` (`RAGE_MAT_CLEARCOAT`): keep opaque dielectric clearcoat strictly above fp16(0.040f)
-        // (`f16(0.040) = 0.03998 < kMinRoughness`) to avoid upstream DeltaReflection sky-miss energy loss.
+        // `matId == 1` (`RAGE_MAT_CLEARCOAT`, `d45b2b89:000ad0`): preserves exact unclamped `Extra4.r`
+        // for the 2-lobe coat (`alphaCoat = max(0.001, coatRough^2)`) and never artificially polishes base roughness.
         let car = decode_rage_gbuffer_pixel(
             [0.58, 0.0, 0.0, 1.0 / 255.0],
             [0.59, 0.5, 0.5, 0.5],
@@ -974,11 +1122,38 @@ mod tests {
             [2.0 / 255.0, 0.5, 0.5, 0.5],
         );
         assert_eq!(car.mat_id, 1);
-        let fp16_coat = f16_to_f32(f32_to_f16(car.clearcoat_roughness));
         assert!(
-            fp16_coat > 0.040 && fp16_coat <= 0.055,
-            "expected fp16 clearcoat roughness in (0.040, 0.055], got {fp16_coat}"
+            (car.clearcoat_roughness - 2.0 / 255.0).abs() < 1e-4,
+            "expected unclamped retail Extra4.r clearcoat roughness (~0.00784), got {}",
+            car.clearcoat_roughness
         );
+        assert!(
+            (car.roughness - 0.41).abs() < 0.01,
+            "smooth coat must not artificially polish rough base (max, never min): got {}",
+            car.roughness
+        );
+
+        // `matId == 10` (`HAZE`, `be640574`) & `matId == 28` (`BLURTRANSMISSION`, `0e44bcc5`):
+        let haze = decode_rage_gbuffer_pixel(
+            [0.8, 0.8, 0.8, 10.0 / 255.0],
+            [0.85, 0.0, 8.0 / 255.0, 128.0 / 255.0],
+            [0.9, 0.9, 0.9, 0.5],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        assert_eq!(haze.mat_id, 10);
+        assert!((haze.roughness - 0.045).abs() < 1e-4);
+
+        let bt = decode_rage_gbuffer_pixel(
+            [1.0, 1.0, 1.0, 28.0 / 255.0],
+            [0.6, 0.0, 8.0 / 255.0, 128.0 / 255.0],
+            [0.2, 0.2, 0.2, 0.5],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.9, 0.7, 0.5, 0.0],
+        );
+        assert_eq!(bt.mat_id, 28);
+        assert!((bt.translucency - 0.5).abs() < 1e-4);
+        assert!((bt.diffuse_albedo[0] - 0.4).abs() < 1e-4, "expected diffScale = 1 - 0.6*1.0 = 0.4");
     }
 
     #[test]
@@ -1032,6 +1207,23 @@ mod tests {
         );
         assert_eq!(cloth19.mat_id, 19);
         assert!((cloth19.roughness - 0.72).abs() < 1e-3, "matId=19 dry roughness must read gbuf2.g=0.72, got {}", cloth19.roughness);
+
+        // Live `ch1-sarc0000` `matId == 7` (`TL_PS_PBR_MATERIAL_SHEEN`, `78a7a69c077ecfdc`) pixel:
+        // `gbuf0 = 0x079da8a6`, `gbuf1 = 0xec06c75d` (`sheenRough = 1 - 93/255 = 0.6353`),
+        // `gbuf2 = 0x5e1f1f1f` (`trans = 94/255 = 0.3686`), `extra3 = 0x11e20081` (`dryness = 1.0`),
+        // `extra4 = 0xda505352` (`baseRoughDry = 218/255 = 0.8549`).
+        let sheen7 = decode_rage_gbuffer_pixel(
+            [0.3813, 0.3916, 0.3372, 7.0 / 255.0],
+            [0x5d as f32 / 255.0, 0xc7 as f32 / 255.0, 0x06 as f32 / 255.0, 0xec as f32 / 255.0],
+            [0x1f as f32 / 255.0, 0x1f as f32 / 255.0, 0x1f as f32 / 255.0, 0x5e as f32 / 255.0],
+            [0x81 as f32 / 255.0, 0x00 as f32 / 255.0, 0xe2 as f32 / 255.0, 0x11 as f32 / 255.0],
+            [0x52 as f32 / 255.0, 0x53 as f32 / 255.0, 0x50 as f32 / 255.0, 0xda as f32 / 255.0],
+        );
+        assert_eq!(sheen7.mat_id, 7);
+        assert_eq!(sheen7.metallic, 0.0);
+        assert!((sheen7.roughness - 218.0 / 255.0).abs() < 1e-3, "matId=7 dry base roughness must use Extra4.a=0.8549, got {}", sheen7.roughness);
+        assert!((sheen7.translucency - 94.0 / 255.0).abs() < 1e-3, "matId=7 translucency must match gbuf2.a*dryness, got {}", sheen7.translucency);
+        assert!((sheen7.diffuse_albedo[0] - 0.3813 * (1.0 - 0.6 * (2.0 * 94.0 / 255.0))).abs() < 1e-3);
     }
 
     #[test]

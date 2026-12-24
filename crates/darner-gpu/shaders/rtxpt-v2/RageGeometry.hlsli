@@ -378,7 +378,9 @@ inline bool RageAlphaTestCore(
         return isShadow;
 
     bool hasExplicitCutoff = (rawCutoff > 0.0f && isfinite(rawCutoff));
-    uint rejectMask = (isShadow && hasExplicitCutoff) ? 0x3C000u : 0x3DA00u;
+    // Always skip `0x1000` (MLO interior portal quads) and `0x0800` (`0x0C` synthetic quads)
+    // alongside `0x3C000` glass (`f22a76fc @001E20..@002038`, `0x1455751E0`) when `0x08` is enabled.
+    uint rejectMask = (isShadow && hasExplicitCutoff) ? 0x3D800u : 0x3DA00u;
     if ((word0 & rejectMask) != 0u)
         return false;
     if (word0 == 0u && rawCutoff == 0.0f && texSlot == 0u)

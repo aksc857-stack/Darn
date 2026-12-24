@@ -209,10 +209,32 @@ inline RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_S
     }
     else
     {
+        if (ls.lightType == PolymorphicLightType::kSphere && lightInfo.Extended.IesProfileIndex != 0u)
+        {
+            RageLightClipData capCd = t_RageLightClips[lightInfo.Extended.IesProfileIndex - 1u];
+            if ((capCd.meta.z & 3u) == 2u
+                && (capCd.meta.w & 4u) != 0u
+                && (capCd.ownerKeysBias.w & (1u << 20u)) == 0u)
+            {
+                float3 surfacePos = surface.GetPosW();
+                float3 capCenter = capCd.lightPosInvRmaxSq.xyz;
+                float capHalfLen = capCd.barnDoors.x;
+                float tSeg = clamp(dot(surfacePos - capCenter, capCd.dirFade.xyz), -capHalfLen, capHalfLen);
+                float3 pClosest = capCenter + capCd.dirFade.xyz * tSeg;
+                float3 toClosest = pClosest - surfacePos;
+                float d2Closest = max(dot(toClosest, toClosest), 1e-4f);
+                float rBulbSq = asfloat(capCd.meta.y);
+                float rBulb2 = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? rBulbSq : 2.5e-5f;
+                float rProxy = max(f16tof32(lightInfo.Base.Scalars), 1e-4f);
+                pls.Position = pClosest;
+                pls.Normal = toClosest * (-rsqrt(d2Closest));
+                pls.Radiance *= (3.14159265f * rProxy * rProxy * pls.SolidAnglePdf) / max(rBulb2 + d2Closest, 1e-4f);
+            }
+        }
         RageRecordSampledLightClip(pls.Position, lightInfo.Extended.IesProfileIndex);
         if (lightInfo.Extended.IesProfileIndex != 0u)
         {
-            pls.Radiance *= RageEvalLightClipAtten(lightInfo.Extended.IesProfileIndex, surface.GetPosW());
+            pls.Radiance *= RageEvalLightClipAtten(lightInfo.Extended.IesProfileIndex, surface.GetPosW(), lightInfo.Extended.CosConeAngleAndSoftness);
         }
         ls.position = pls.Position;
         ls.normal = pls.Normal;
@@ -603,7 +625,9 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
                     mat.roughness = clamp(1.0f - saturate(g1.r), (gMetal > 0.80f) ? 0.0f : 0.045f, 1.0f);
                     mat.normalW = gn;
                     bool gIsThinCloth = RageIsThinTranslucentMat(mId);
-                    mat.translucency = (gIsThinCloth && g2.a > 0.004f) ? (saturate(g2.a) * 0.45f) : 0.0f;
+                    mat.translucency = (gIsThinCloth && g2.a > 0.004f)
+                        ? ((mId == 5u) ? saturate(g2.a) : (saturate(g2.a) * 0.45f))
+                        : 0.0f;
                     mat.transmissionColor = mat.diffuse;
                     mat.emissive = gEmissive ? min(RageDecodeRgb9e5(e4), 50.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
                     const bool hasAnalyticOcean2 = (g_MiniConst.params2.z & 2052u) != 0u;
@@ -746,7 +770,7 @@ inline RAB_RayPayload PtTraceScatterRay(RayDesc ray, bool isSpecular)
     // Double-sided (`RAY_FLAG_NONE`) traversal keeps single-sided GTA VI interior walls watertight
     // against outdoor sky leakage while skipping coarse `0x20` 2D billboard tree shadow cards,
     // and excludes `0x01` hair cards when leaving a primary `matId == 6` dithered hair pixel.
-    uint mask = isSpecular ? 0xDFu : 0xD5u;
+    uint mask = isSpecular ? 0xDFu : 0xDAu;
     if (RageIsPrimaryHairOrigin(ray.Origin))
     {
         ray.TMin = max(ray.TMin, 0.005f);

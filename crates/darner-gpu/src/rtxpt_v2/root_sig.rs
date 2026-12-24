@@ -15,10 +15,10 @@ pub(crate) const RP_UAV_DEBUG: u32 = 6; // u51..u54 (4 UAVs)
 pub(crate) const RP_UAV_PROBE: u32 = 7; // u60..u65 (6 UAVs: u60/u61 ReSTIR GI, u62 probe, u63 water RGB9E5, u64 water hitT, u65 native HDR sync)
 pub(crate) const RP_UAV_RR_GUIDES: u32 = 8; // u70..u76 (7 UAVs)
 pub(crate) const RP_UAV_DEBUG_OUT: u32 = 9; // u126 (1 UAV — `u_DebugOut` in `DenoisingGuidesBaker.hlsl`)
-pub(crate) const RP_MAT_TABLES: u32 = 11; // t49..t55 (7 live Stage-2 GPU material tables)
+pub(crate) const RP_MAT_TABLES: u32 = 11; // t49..t63 (Stage-2 GPU mat tables, FarSceneBVH, WaterTrans2D, Stencil, InteriorMask, Hair LUT1/3/4/5)
 
 pub(crate) const SRV_TABLE_COUNT: u32 = 43;
-pub(crate) const MAT_TABLES_COUNT: u32 = 7;
+pub(crate) const MAT_TABLES_COUNT: u32 = 15; // t49..t55 mat tables, t56 FarSceneBVH, t57 WaterTrans2D, t58 Stencil, t59 InteriorMask, t60..t63 Hair LUT1/3/4/5
 pub(crate) const UAV_OUT_COUNT: u32 = 9;
 pub(crate) const UAV_LIGHT_FB_COUNT: u32 = 2;
 pub(crate) const UAV_LAYERS_COUNT: u32 = 6;
@@ -106,6 +106,24 @@ fn static_sampler(reg: u32, filter: D3D12_FILTER, addr: D3D12_TEXTURE_ADDRESS_MO
     }
 }
 
+fn static_sampler_border_black(reg: u32, filter: D3D12_FILTER) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ShaderRegister: reg,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
 pub(crate) fn create_global_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let r_srv = range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, SRV_TABLE_COUNT);
     let r_u_out = range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, UAV_OUT_COUNT);
@@ -167,6 +185,7 @@ pub(crate) fn create_global_root_signature(device: &ID3D12Device) -> Result<ID3D
         static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
         static_sampler(2, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
         static_sampler(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        static_sampler_border_black(5, D3D12_FILTER_MIN_MAG_MIP_LINEAR),
     ];
 
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
@@ -268,6 +287,7 @@ pub(crate) fn create_rtxdi_root_signature(device: &ID3D12Device) -> Result<ID3D1
         static_sampler(2, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
         static_sampler(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
         static_sampler(4, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        static_sampler_border_black(5, D3D12_FILTER_MIN_MAG_MIP_LINEAR),
     ];
 
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
@@ -316,6 +336,44 @@ pub(crate) fn create_ref_accum_root_signature(device: &ID3D12Device) -> Result<I
         },
     };
     serialize_and_create(device, &desc, "rtxpt_v2_ref_accum")
+}
+
+/// Compact root signature for `V2GlassTransPrefilter.hlsl` (`V2GlassTransPrefilterMipCS` +
+/// `V2GlassTransBlurCS`): `b0` (8 root constants), `t0..t4` (5 SRVs), `u0..u6` (7 UAVs), `s0` (linear clamp).
+pub(crate) fn create_glass_trans_root_signature(
+    device: &ID3D12Device,
+) -> Result<ID3D12RootSignature, String> {
+    let r_srv = range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 5);
+    let r_uav = range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 7);
+    let params = [
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 8,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        table_param(&r_srv),
+        table_param(&r_uav),
+    ];
+    let samplers = [static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP)];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    serialize_and_create(device, &desc, "rtxpt_v2_glass_trans")
 }
 
 fn serialize_and_create(

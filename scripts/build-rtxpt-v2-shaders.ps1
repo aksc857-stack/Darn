@@ -5,10 +5,40 @@
 param(
     [string]$RtxptDir = "",
     [string]$OutDir = "",
-    [switch]$Dxr12
+    [switch]$Dxr12,
+    [string[]]$Filter = @(),
+    [switch]$FastSubset
 )
 
 $ErrorActionPreference = "Stop"
+
+# Expand comma-separated filter tokens and optional -FastSubset inner-loop bundle.
+$expandedFilters = @()
+foreach ($f in $Filter) {
+    foreach ($part in ($f -split ",")) {
+        $t = $part.Trim()
+        if ($t.Length -gt 0) { $expandedFilters += $t }
+    }
+}
+if ($FastSubset -and $expandedFilters.Count -eq 0) {
+    $expandedFilters = @(
+        "rtxpt_build_layers_rgs",
+        "rtxpt_build_layers_chs",
+        "rtxpt_fill_rgs",
+        "rtxpt_fill_chs",
+        "rtxpt_sharc_train_rgs",
+        "rtxpt_sharc_train_chs",
+        "rtxpt_v2_sky_handoff",
+        "rtxpt_v2_skin_sss_prefilter",
+        "rtxpt_v2_skin_sss_resolve",
+        "rtxpt_v2_sync_hdr",
+        "rtxpt_v2_stage3_opaque_out",
+        "rtxpt_v2_finalize_rr_guides",
+        "rtxpt_v2_water_refl",
+        "rtxpt_v2_glass_refl"
+    )
+}
+$script:BuiltShaderCount = 0
 
 $repoRoot  = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $bridgeDir = Join-Path $repoRoot "crates\darner-gpu\shaders\rtxpt-v2"
@@ -80,6 +110,7 @@ $commonFlags = @(
     "-DPT_USE_RESTIR_GI=0",
     "-DRTXPT_NESTED_DIELECTRICS_QUALITY=1",
     "-DRTXPT_USE_APPROXIMATE_MIS=0",
+    "-DSHARC_SAMPLE_NUM_THRESHOLD=4",
     "-DActiveBSDF=StandardBSDF",
     "-DRTXPT_PIPELINE_PERMUTATION_NAME=DarnerV2",
     "-DRTXPT_MATERIAL_PERMUTATION_NAME=Standard"
@@ -101,6 +132,16 @@ function Invoke-DxcBuild {
         [string[]]$ExtraDefines,
         [string[]]$OverrideIncludes = @()
     )
+    if ($expandedFilters.Count -gt 0) {
+        $matched = $false
+        foreach ($f in $expandedFilters) {
+            if ($Name -eq $f -or $Name -like "*$f*") {
+                $matched = $true
+                break
+            }
+        }
+        if (-not $matched) { return }
+    }
     $outPath = Join-Path $OutDir "$Name.dxil"
     $tmpPath = Join-Path $OutDir "$Name.dxil.tmp"
     $args = @()
@@ -127,6 +168,7 @@ function Invoke-DxcBuild {
     }
     Move-Item -Force -Path $tmpPath -Destination $outPath
     $size = (Get-Item $outPath).Length
+    $script:BuiltShaderCount++
     Write-Host "OK ($size bytes, $($sw.ElapsedMilliseconds) ms)"
 }
 
@@ -136,11 +178,15 @@ $sharcRes  = Join-Path $RtxptDir "Rtxpt\Shaders\Libraries\SHaRC\SharcResolve.hls
 $envImpSrc = Join-Path $RtxptDir "Rtxpt\Lighting\Distant\EnvMapImportanceSamplingBaker.hlsl"
 $dgbSrc    = Join-Path $bridgeDir "V2GuidesBaker.hlsl"
 $skySrc    = Join-Path $bridgeDir "V2SkyHandoff.hlsl"
+$s3OutSrc  = Join-Path $bridgeDir "V2Stage3OpaqueOut.hlsl"
+$finRrSrc  = Join-Path $bridgeDir "V2FinalizeRrGuides.hlsl"
 $sssSrc    = Join-Path $bridgeDir "V2SkinSss.hlsl"
 $waterSrc  = Join-Path $bridgeDir "V2WaterRefl.hlsl"
+$gTransSrc = Join-Path $bridgeDir "V2GlassTransPrefilter.hlsl"
 $refAccSrc = Join-Path $bridgeDir "V2RefAccum.hlsl"
 $ommSrc    = Join-Path $bridgeDir "V2BakeOmm.hlsl"
 $envMipSrc = Join-Path $bridgeDir "V2EnvMipDownsample.hlsl"
+$patchLSrc = Join-Path $bridgeDir "V2PatchLocalLights.hlsl"
 $subCmpSrc = Join-Path $bridgeDir "V2SubSamplingCompaction.hlsl"
 $rtxdiSrc  = Join-Path $bridgeDir "V2RtxdiPass.hlsl"
 $ptSrc     = Join-Path $bridgeDir "V2RestirPtPass.hlsl"
@@ -170,58 +216,60 @@ Invoke-DxcBuild -Name "rtxpt_build_layers_chs" -Source $hitSrc -Profile $libProf
 )
 
 # 3. Denoising Layers Fill (1 spp full + official SobolBlock 3/4, 1/2, 1/4 + StochasticCompacted, SHaRC consuming)
-# Official NVIDIA real-time setting (`RTXPT_USE_APPROXIMATE_MIS=1` per `SampleUI.cpp` Perf/Balanced/Quality):
-# avoids 1024x1024 `t_EnvLookupMap` quadtree lookup + proxy-counter read on every BSDF miss & hit while keeping
-# Reference (`PATH_TRACER_MODE=0`) at exact `RTXPT_USE_APPROXIMATE_MIS=0`.
+# Keep exact MIS (`RTXPT_USE_APPROXIMATE_MIS=0`): upstream `PathTracerHandleHit.hlsli:320` does not
+# guard `ComputeLightVsBSDF_MIS_ForBSDF_Approx` against `neeTriangleLightIndex == 0xFFFFFFFF`, which
+# multiplied every indirect bounce hitting GTA VI emissive meshes (lamps, shades, TVs) by ~0.016
+# (destroying 98.4% of warm emissive bounce) while exact MIS matches Reference to 0.002 R/B at 0 ms cost.
 Invoke-DxcBuild -Name "rtxpt_fill_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_3q_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=2", "-DRTXPT_SUB_SAMPLING_RATE_NUM=3", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=2", "-DRTXPT_SUB_SAMPLING_RATE_NUM=3", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_half_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=1", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=1", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_quarter_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=2", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SUB_SAMPLING_SCALE_X=2", "-DRTXPT_SUB_SAMPLING_SCALE_Y=2", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1", "-DRTXPT_SUB_SAMPLING_PATTERN=3", "-DRTXPT_SUB_SAMPLING_BLOCK_SIZE=8")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0")
 )
 Invoke-DxcBuild -Name "rtxpt_subsampling_compact" -Source $subCmpSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @("-DPATH_TRACER_MODE=2")
 
 # 3b. Denoising Layers Fill variants with official upstream RTXDI ReSTIR DI / GI
 Invoke-DxcBuild -Name "rtxpt_fill_restir_di_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=0")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=0")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_restir_di_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=0")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=0")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_restir_gi_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=0", "-DPT_USE_RESTIR_GI=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=0", "-DPT_USE_RESTIR_GI=1")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_restir_gi_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=0", "-DPT_USE_RESTIR_GI=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=0", "-DPT_USE_RESTIR_GI=1")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_restir_digi_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=1")
 )
 Invoke-DxcBuild -Name "rtxpt_fill_restir_digi_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=1")
+    $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=1")
 )
 
-# 4. SHaRC Update (sub-sampled radiance cache training, 6x6 grid + Approx MIS) + Resolve
+# 4. SHaRC Update (sub-sampled radiance cache training, 6x6 grid + Exact MIS) + Resolve
 Invoke-DxcBuild -Name "rtxpt_sharc_train_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=6", "-DRTXPT_SUB_SAMPLING_SCALE_Y=6", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1")
+    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=6", "-DRTXPT_SUB_SAMPLING_SCALE_Y=6", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1")
 )
 Invoke-DxcBuild -Name "rtxpt_sharc_train_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=1", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1")
+    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1")
 )
 Invoke-DxcBuild -Name "rtxpt_sharc_resolve" -Source $sharcRes -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
 
-# 5. Environment Map Importance Map Baker + Mip Pyramid Downsample
+# 5. Environment Map Importance Map Baker + Mip Pyramid Downsample + Stage 6D GPU Frame-N Local-Light Patch
 Invoke-DxcBuild -Name "rtxpt_envmap_importance" -Source $envImpSrc -Profile "cs_6_6" -Entry "BuildMIPDescentImportanceMapCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_env_mip_downsample" -Source $envMipSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_patch_local_lights" -Source $patchLSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
 
 # 6. Official NVIDIA DLSS-RR Guide Preparation (`DenoiseSpecHitT` + `PrepareDLSSRRGuides`)
 Invoke-DxcBuild -Name "rtxpt_denoise_spechitt" -Source $dgbSrc -Profile "cs_6_6" -Entry "DenoiseSpecHitT" -ExtraDefines @("-DPATH_TRACER_MODE=2")
@@ -238,7 +286,12 @@ Invoke-DxcBuild -Name "rtxpt_v2_sky_handoff" -Source $skySrc -Profile $waterProf
 Invoke-DxcBuild -Name "rtxpt_v2_skin_sss_prefilter" -Source $sssSrc -Profile "cs_6_6" -Entry "V2SkinSssPrefilterCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
 Invoke-DxcBuild -Name "rtxpt_v2_skin_sss_resolve" -Source $sssSrc -Profile "cs_6_6" -Entry "V2SkinSssResolveCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
 Invoke-DxcBuild -Name "rtxpt_v2_sync_hdr" -Source $skySrc -Profile "cs_6_6" -Entry "V2SyncNativeHdrCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
+Invoke-DxcBuild -Name "rtxpt_v2_stage3_opaque_out" -Source $s3OutSrc -Profile "cs_6_6" -Entry "V2Stage3OpaqueOutCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
+Invoke-DxcBuild -Name "rtxpt_v2_finalize_rr_guides" -Source $finRrSrc -Profile "cs_6_6" -Entry "V2FinalizeRrGuidesCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
 Invoke-DxcBuild -Name "rtxpt_v2_water_refl" -Source $waterSrc -Profile $waterProfile -Entry "V2WaterReflCS" -ExtraDefines $waterExtra
+Invoke-DxcBuild -Name "rtxpt_v2_glass_refl" -Source $waterSrc -Profile $waterProfile -Entry "V2GlassReflCS" -ExtraDefines $waterExtra
+Invoke-DxcBuild -Name "rtxpt_v2_glass_trans_mip" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2GlassTransPrefilterMipCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_glass_trans_blur" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2GlassTransBlurCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_ref_accum" -Source $refAccSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
 
 # 8. DXR 1.2 Hardware Opacity Micromap (OMM) GPU Baker
@@ -315,6 +368,9 @@ foreach ($p in $ptPasses) {
     Invoke-DxcBuild -Name $p[0] -Source $ptSrc -Profile $rtxdiProfile -Entry "main" -OverrideIncludes $rtxdiOverrideInc -ExtraDefines ($rtxdiExtra + @("-DDARNER_PT_STAGE=$($p[1])"))
 }
 
+if ($script:BuiltShaderCount -eq 0) {
+    throw "No shaders matched -Filter ($($expandedFilters -join ', '))"
+}
 $stampPath = Join-Path $OutDir "reload.stamp"
 [System.IO.File]::WriteAllText($stampPath, [DateTime]::UtcNow.ToString("O"))
-Write-Host "All 62 RTXPT v2 shaders built cleanly into $OutDir (hot-reload stamp updated)"
+Write-Host "Built $script:BuiltShaderCount RTXPT v2 shader(s) cleanly into $OutDir (hot-reload stamp updated)"

@@ -51,18 +51,25 @@ StructuredBuffer<float4>        t_CloudShadowParams : register(t30);
 Texture2D<float4>               t_RageWater         : register(t31);
 Texture2D<float>                t_RageWaterDepth    : register(t32);
 
-// GTA VI per-light clip-plane, finite-range (`r_max`), barn-door, and RT shadow owner-fixture descriptor (`160B`, `t33`).
+// GTA VI per-light clip-plane, finite-range (`r_max`), barn-door, 2D/Cube Gobo, `r18` flags,
+// and RT shadow owner-fixture descriptor (`224B`, `t33`, exact match to `abi.rs::RageLightClipData`).
 struct RageLightClipData
 {
     float4 clipPlanes[4];
     float4 lightPosInvRmaxSq; // xyz = unshifted camera-relative light center, w = 1 / r_max^2
-    uint4  meta;              // x = clipCount (0..4), y = clipInvert (0/1), z = kind, w = hasBarnDoors (0/1)
-    float4 axisAHw;           // xyz = rect tangent_a, w = halfWidth
-    float4 axisCHh;           // xyz = rect axis_c = cross(dir, tangent_a), w = halfHeight
+    uint4  meta;              // x = clipCount(0..4) | (clipInvert<<3), y = kind==3 ? f16(fadeSlope)|(f16(fadeBias)<<16) : clipInvert, z = kind | (r18_hi16<<16), w = barn/beam | (f16(rectHairScale)<<16)
+    float4 axisAHw;           // xyz = tangent_a, w = halfWidth
+    float4 axisCHh;           // xyz = axis_c = cross(dir, tangent_a), w = halfHeight
     float4 barnDoors;         // [aScale, aBias, cScale, cBias]
     uint4  ownerKeysBias;     // [owner_key52, owner_key53, shadow_near_bias_bits, shadow_flags]
+    float4 dirFade;           // xyz = normalized light dir, w = gobo_dist_fade_bias (`+0x64`)
+    float4 goboProjUv;        // xy = Spot(goboProjXY,goboProjZ) / Rect(projMipScaleXY), zw = goboUvScale (`+0x70`)
+    uint4  goboMeta;          // x = gobo_srv_idx (`+0x30[23:0]`), y = gobo_tint_rgb24 (`+0x40[23:0]`), z = f16(gobo_fade_slope) | (capBlend << 16), w = minRoughBoost | (f16(specEmitRadius) << 16)
+    float4 motionMeta;        // xyz = delta_world_pos, w = is_moving (0/1)
 };
 StructuredBuffer<RageLightClipData> t_RageLightClips : register(t33);
+// Retail Spot 2D Gobo sampler (`SQ_IMG_SAMP_WORD0 = 0x01B6`: Linear + CLAMP_TO_BORDER black (0,0,0,0)).
+SamplerState s_LinearBorderBlackSampler : register(s5);
 Texture2D<float>                t_WaterHitT         : register(t34);
 // GTA VI native forward transparent glass geometry (`R32G32_UINT`: Oct24 normal + roughness + reverse-Z depth),
 // dual-source Beer-Lambert spectral transmittance (`mrt1.rgb`), and unbaked glass smudges (`DLSS.TransparencyLayer`).
@@ -77,6 +84,8 @@ Texture2D<float4>               t_RageWetness       : register(t38);
 ByteAddressBuffer               t_EntityTintTable   : register(t39); // 48B stride: u16 tintSlot at +0
 ByteAddressBuffer               t_TintRowTable      : register(t40); // 8B stride: float liveRow at +0
 ByteAddressBuffer               t_RageSssProfiles   : register(t41); // 48B stride: invD_mm, worldRadius_mm, flags
+// GTA VI live half-res 2D raymarched volumetric aerial perspective transmittance (`577248728544d74b` `roots[1]+0x60`).
+Texture2D<float4>               t_AerialTrans2D     : register(t42);
 
 // GTA VI unified Stage-2 RT material resolve live GPU tables (`*scene` slots 81, 43, 80, 72, 45, 44, 38):
 ByteAddressBuffer               t_RageMatHeap       : register(t49); // *scene+0x0A20: global GPU material/CBV heap (`R[+0x40/+0x60/+0x38]`)
@@ -86,6 +95,19 @@ ByteAddressBuffer               t_VehInst           : register(t52); // *scene+0
 ByteAddressBuffer               t_VehDecal          : register(t53); // *scene+0x05A0: vehicle livery/decal UV/tint/SRV table
 ByteAddressBuffer               t_EntityEmissive    : register(t54); // *scene+0x0580: per-entity live emissive intensity/color/override table
 ByteAddressBuffer               t_PedTint2D         : register(t55); // *scene+0x04C0: 48B ped 2D tint palette row table (`invH`, `row0|1|2`)
+// GTA VI live Far-World TLAS (`6d7fe7745ab9c6d8` view 0 / `scene0`, up to 10 km distant islands, bridges & skyline).
+RaytracingAccelerationStructure FarSceneBVH         : register(t56);
+// GTA VI live half-res 2D raymarched underwater volumetric transmittance (`cad2edef5ecea3ba` `roots[1]+24*4`, `t426`).
+Texture2D<float4>               t_WaterTrans2D      : register(t57);
+// GTA VI live G-buffer stencil plane (`*scene + 0x06C0`, bit 3 `0x08` = interior) & full-res interior mask (`*scene + 0x1400`, `d45b2b89:0001e0..0012f8`).
+Texture2D<uint2>                t_RageStencil          : register(t58);
+Texture2D<float4>               t_RageInteriorMask     : register(t59);
+// GTA VI live Hair Dual-Scattering LUTs (`a944b2f732760372` / `e5a6ec7657990b89`):
+// t60 = LUT1 256x2 Fresnel/L_path, t61 = LUT3 256x32x8 DualScale, t62 = LUT4 32x32x32 LongM, t63 = LUT5 32x64x32 AzimN.
+Texture2D<float4>               t_HairLut1_FresnelPath : register(t60);
+Texture3D<float>                t_HairLut3_DualScale   : register(t61);
+Texture3D<float4>               t_HairLut4_LongM       : register(t62);
+Texture3D<float4>               t_HairLut5_AzimN       : register(t63);
 
 // Optional 1-pixel forensic readback probe (256 bytes = 64 floats/uints; u60/u61 reserved for ReSTIR GI),
 // plus native water reflection outputs (`u63` = RAGE `441c0b3940ddfa2d` RGB9E5 output, `u64` = DLSS-RR hitT).

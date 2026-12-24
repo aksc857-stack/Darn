@@ -2150,6 +2150,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         // Tick live mode-switching control file & 1-launch capture suite BEFORE selecting path.
         crate::rtxpt_v2::live_suite::on_upscale_frame(render, upscale);
+        if crate::rtxpt_v2::mat_audit::is_audit_busy() {
+            crate::rtxpt_v2::mat_audit::note_hdr_color_target(title_color as usize);
+        }
         if crate::rtxpt_v2::mat_audit_enabled() {
             static DRAW_CAPTURE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
             crate::rtxpt_v2::mat_audit::note_hdr_color_target(title_color as usize);
@@ -2189,31 +2192,60 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let v2_switched_reset = crate::rtxpt_v2::take_dlss_reset();
 
         if crate::rtxpt_v2::is_enabled() {
-            if let Some(v2_out) = crate::rtxpt_v2::execute::run_frame(
-                list,
-                render,
-                jitter,
-                scale,
-                title_depth as usize,
-                color_res,
-                depth_res,
-                vectors_res,
-                pre_exposure,
-            ) {
+            // Keep `color_guides::color_serial()` populated on direct RTXPT v2 boot so forward
+            // dual-source glass transmittance (`glass_trans`) and glass smudges (`glass_smudge`)
+            // capture from frame 0 without waiting for a Stock `rr::gather()` pass.
+            rr::color_guides::note_targets(title_color, title_depth as usize);
+            let v2_out_opt = if crate::rtxpt_v2::execute::stage3_ran_this_frame() {
+                crate::rtxpt_v2::execute::finalize_rr_guides(
+                    list,
+                    render,
+                    jitter,
+                    scale,
+                    title_color,
+                    title_depth as usize,
+                    color_res,
+                    depth_res,
+                    vectors_res,
+                    pre_exposure,
+                )
+            } else {
+                crate::rtxpt_v2::execute::run_frame(
+                    list,
+                    render,
+                    jitter,
+                    scale,
+                    title_depth as usize,
+                    color_res,
+                    depth_res,
+                    vectors_res,
+                    pre_exposure,
+                )
+            };
+            if let Some(v2_out) = v2_out_opt {
                 rr_used_list = true;
                 match v2_out {
-                    crate::rtxpt_v2::execute::FrameOutput::Reference { color: ref_col, accum_count } => {
+                    crate::rtxpt_v2::execute::FrameOutput::Reference {
+                        color: ref_col,
+                        accum_count,
+                        color_is_title_srv,
+                    } => {
                         rtxpt_v2_ref_accum = accum_count;
+                        let ref_rest_state = if color_is_title_srv {
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        } else {
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                        };
                         if render == upscale {
                             // SAFETY: open host list; `ref_col` and `out_res` are valid same-size textures.
                             unsafe {
                                 list.list.ResourceBarrier(&[
-                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    crate::host::transition(&ref_col, ref_rest_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                     crate::host::transition(out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
                                 ]);
                                 list.list.CopyResource(out_res, &ref_col);
                                 list.list.ResourceBarrier(&[
-                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_COPY_SOURCE, ref_rest_state),
                                     crate::host::transition(out_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                                 ]);
                             }
@@ -2223,31 +2255,40 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             return;
                         }
                         // Render < display: feed accumulated Reference HDR into DLSS SR for clean spatial upscale.
-                        // SAFETY: open host list; `ref_col` transitions UAV -> SRV for DLSS SR.
-                        unsafe {
-                            list.list.ResourceBarrier(&[
-                                crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                            ]);
+                        if !color_is_title_srv {
+                            // SAFETY: open host list; `ref_col` transitions UAV -> SRV for DLSS SR.
+                            unsafe {
+                                list.list.ResourceBarrier(&[
+                                    crate::host::transition(&ref_col, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                                ]);
+                            }
+                            rtxpt_v2_restore.push(ref_col.clone());
                         }
                         color = ref_col.as_raw();
-                        rtxpt_v2_restore.push(ref_col);
                     }
                     crate::rtxpt_v2::execute::FrameOutput::DirectRr {
                         color: v2_col,
                         depth: v2_dep,
                         motion_vectors: v2_mv,
+                        color_is_title_srv,
+                        mv_is_title_srv,
+                        mv_scale_override,
                         guides: v2_guides,
                     } => {
-                        // Direct NVIDIA NGX DLSS-RR handoff: transition all 8 official RTXPT guide
-                        // textures UAV -> NON_PIXEL_SHADER_RESOURCE and bypass legacy `rr::gather()`!
-                        let mut to_srv = vec![
-                            v2_col.clone(),
-                            v2_dep.clone(),
-                            v2_mv.clone(),
-                            v2_guides.diffuse_albedo.clone(),
-                            v2_guides.specular_albedo.clone(),
-                            v2_guides.normals.clone(),
-                        ];
+                        // Direct NVIDIA NGX DLSS-RR handoff: transition ONLY RTXPT-owned UAV guide
+                        // textures UAV -> NON_PIXEL_SHADER_RESOURCE (never transition title SRVs
+                        // `primary_color` / `primary_motion` under Arch 2A — they already rest in SRV!).
+                        let mut to_srv = Vec::with_capacity(9);
+                        if !color_is_title_srv {
+                            to_srv.push(v2_col.clone());
+                        }
+                        to_srv.push(v2_dep.clone());
+                        if !mv_is_title_srv {
+                            to_srv.push(v2_mv.clone());
+                        }
+                        to_srv.push(v2_guides.diffuse_albedo.clone());
+                        to_srv.push(v2_guides.specular_albedo.clone());
+                        to_srv.push(v2_guides.normals.clone());
                         if let Some(ref h) = v2_guides.specular_hit_distance {
                             to_srv.push(h.clone());
                         }
@@ -2261,17 +2302,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             .iter()
                             .map(|r| crate::host::transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
                             .collect();
-                        // SAFETY: open host list; all textures just completed UAV passes.
+                        // SAFETY: open host list; all textures in `to_srv` just completed UAV passes.
                         unsafe { list.list.ResourceBarrier(&bars) };
                         color = v2_col.as_raw();
                         depth = v2_dep.as_raw();
                         vectors = v2_mv.as_raw();
-                        rr_scale = [1.0, 1.0];
+                        rr_scale = mv_scale_override.unwrap_or([1.0, 1.0]);
                         rtxpt_v2_restore = to_srv;
                         rtxpt_v2_guides = Some(v2_guides);
                     }
                 }
             }
+        }
+
+        if !crate::rtxpt_v2::is_enabled() && crate::rtxpt_v2::dumper::is_dump_busy() {
+            crate::rtxpt_v2::dumper::maybe_dump_stock_frame(
+                list,
+                render,
+                color_res,
+                depth_res,
+                vectors_res,
+                title_depth as usize,
+                pre_exposure,
+            );
         }
 
         if rtxpt_v2_guides.is_some() || (!crate::rtxpt_v2::is_enabled() && rr::ready()) {

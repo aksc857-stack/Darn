@@ -117,7 +117,7 @@ impl Stage2MatTables {
         ]
     }
 
-    pub fn keep_on(&self, list: &crate::host::HostList) {
+    pub(crate) fn keep_on(&self, list: &crate::host::HostList) {
         for s in [
             &self.mat_heap,
             &self.veh_paint_mat,
@@ -142,6 +142,8 @@ pub struct FrameSnapshot {
     pub sky_cube: Option<ID3D12Resource>,
     pub sky_cubes_extra: Vec<(u32, ID3D12Resource)>,
     pub cloud_shadow: Option<ID3D12Resource>,
+    pub aerial_trans_2d: Option<ID3D12Resource>,
+    pub water_trans_2d: Option<ID3D12Resource>,
     pub cloud_shadow_params: CloudShadowParams,
     pub cloud_base_max: f32,
     pub title_exposure: Option<ID3D12Resource>,
@@ -153,12 +155,16 @@ pub struct FrameSnapshot {
     pub entity_tint_table: Option<BufferSlice>,
     pub tint_row_table: Option<BufferSlice>,
     pub sss_profiles: Option<BufferSlice>,
+    pub live_light_recs: Option<BufferSlice>,
+    pub live_light_cols: Option<BufferSlice>,
     pub stage2_mat_tables: Stage2MatTables,
     pub near_tlas: Option<TlasSnapshot>,
     pub far_tlas_va: u64,
     pub gbuf_extra3: usize,
     pub gbuf_extra4: usize,
     pub gbuf_wetness: usize,
+    pub gbuf_stencil: usize,
+    pub gbuf_interior_mask: usize,
     /// Immutable GTA VI Hair Dual-Scattering LUTs (`a944b2f732760372`):
     /// `[0]=LUT1 Fresnel/L_path (2D), [1]=LUT3 DualScale (3D), [2]=LUT4 LongM (3D), [3]=LUT5 AzimN (3D)`.
     pub hair_luts: [Option<ID3D12Resource>; 4],
@@ -168,6 +174,14 @@ pub struct FrameSnapshot {
     pub sun_half_angle_rad: f32,
     pub ped_sun_half_angle_rad: f32,
     pub sun_valid: bool,
+    /// Live per-interior / MLO sky color tint from `sun_s0[+0x148..+0x154]` (`b48d48f8:0x6334`, `d45b2b89:0x2030`).
+    pub interior_sky_tint: [f32; 3],
+    pub has_interior_sky_tint: bool,
+    /// Live distance-dependent & global sky scale from `sun_s48[+0x71C/+0x720/+0x728]` (`b48d48f8:0x2504`).
+    pub sky_near_scale: f32,
+    pub sky_fade_dist: f32,
+    pub sky_global_scale: f32,
+    pub has_sky_s48: bool,
     pub title_exp_linear: f32,
     pub inv_pre_exposure_val: f32,
     /// Exact live `g_LuxCompressionInfo[0].z` (`+0x08`, `CBV[+0x50]` in `SetLuxCompressionInfo`)
@@ -214,6 +228,14 @@ pub fn note_sky_cubes_extra(cubes: Vec<(u32, ID3D12Resource)>) {
 
 pub fn note_cloud_shadow(tex: ID3D12Resource) {
     with_state_mut(|s| s.cloud_shadow = Some(tex));
+}
+
+pub fn note_aerial_trans_2d(tex: ID3D12Resource) {
+    with_state_mut(|s| s.aerial_trans_2d = Some(tex));
+}
+
+pub fn note_water_trans_2d(tex: ID3D12Resource) {
+    with_state_mut(|s| s.water_trans_2d = Some(tex));
 }
 
 static CAMERA_EYE: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
@@ -286,6 +308,10 @@ pub(crate) fn note_rtxpt_avg_lum(p50_si: f32, hi_band_si: f32, p98_si: f32) {
 
 pub(crate) fn clear_rtxpt_avg_lum() {
     *RTXPT_AVG_LUM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn has_rtxpt_avg_lum() -> bool {
+    latest_rtxpt_avg_lum().is_some()
 }
 
 fn latest_rtxpt_avg_lum() -> Option<[f32; 3]> {
@@ -667,6 +693,26 @@ static SHADOW_CARDS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapsho
     last_slice: None,
 });
 
+static LIVE_LIGHT_RECS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
+    slots: Vec::new(),
+    was_used: Vec::new(),
+    cursor: 0,
+    last_frame: u64::MAX,
+    last_src_ptr: 0,
+    last_src_offset: 0,
+    last_slice: None,
+});
+
+static LIVE_LIGHT_COLS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
+    slots: Vec::new(),
+    was_used: Vec::new(),
+    cursor: 0,
+    last_frame: u64::MAX,
+    last_src_ptr: 0,
+    last_src_offset: 0,
+    last_slice: None,
+});
+
 /// Per-command-list RTXPT v2 bindings captured at recording time and published strictly in GPU
 /// submission order in `host.rs::submit` so parallel recording threads can never desync
 /// `SceneBVH`, `t_RageRouting`, `t_RageAttributes`, `t_RageShadowCards`, `t_RageInstances`, or `t_RtInstanceOffsets`.
@@ -674,6 +720,7 @@ static SHADOW_CARDS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapsho
 pub(crate) struct RtxptV2ListBindings {
     pub top_levels: Vec<crate::rt::TopLevelSnapshot>,
     pub hero_tlas_dest: Option<u64>,
+    pub far_tlas_dest: Option<u64>,
     pub routing: Option<BufferSlice>,
     pub attributes: Option<BufferSlice>,
     pub shadow_cards: Option<BufferSlice>,
@@ -681,6 +728,8 @@ pub(crate) struct RtxptV2ListBindings {
     pub entity_tint_table: Option<BufferSlice>,
     pub tint_row_table: Option<BufferSlice>,
     pub sss_profiles: Option<BufferSlice>,
+    pub live_light_recs: Option<BufferSlice>,
+    pub live_light_cols: Option<BufferSlice>,
     pub stage2_mat_tables: Stage2MatTables,
     pub sky_cube: Option<ID3D12Resource>,
     pub cloud_shadow: Option<ID3D12Resource>,
@@ -694,6 +743,7 @@ pub(crate) struct RtxptV2SubmitPatch {
     pub base_slot: u32,
     pub srv_offset: u32,
     pub mat_tables_offset: u32,
+    pub light_patch_base_slot: u32,
     pub is_water_pass: bool,
     pub fallback_cube: ID3D12Resource,
 }
@@ -702,6 +752,7 @@ pub(crate) struct RtxptV2SubmitPatch {
 struct SubmittedBindings {
     top_levels: Vec<crate::rt::TopLevelSnapshot>,
     hero_tlas_dest: u64,
+    far_tlas_dest: u64,
     routing: Option<BufferSlice>,
     attributes: Option<BufferSlice>,
     shadow_cards: Option<BufferSlice>,
@@ -709,6 +760,8 @@ struct SubmittedBindings {
     entity_tint_table: Option<BufferSlice>,
     tint_row_table: Option<BufferSlice>,
     sss_profiles: Option<BufferSlice>,
+    live_light_recs: Option<BufferSlice>,
+    live_light_cols: Option<BufferSlice>,
     stage2_mat_tables: Stage2MatTables,
     sky_cube: Option<ID3D12Resource>,
     cloud_shadow: Option<ID3D12Resource>,
@@ -739,6 +792,11 @@ pub(crate) fn submitted_bindings(b: RtxptV2ListBindings) {
     {
         s.hero_tlas_dest = hero;
     }
+    if let Some(far) = b.far_tlas_dest
+        && far != 0
+    {
+        s.far_tlas_dest = far;
+    }
     if let Some(r) = b.routing {
         s.routing = Some(r);
     }
@@ -759,6 +817,12 @@ pub(crate) fn submitted_bindings(b: RtxptV2ListBindings) {
     }
     if let Some(sss) = b.sss_profiles {
         s.sss_profiles = Some(sss);
+    }
+    if let Some(lr) = b.live_light_recs {
+        s.live_light_recs = Some(lr);
+    }
+    if let Some(lc) = b.live_light_cols {
+        s.live_light_cols = Some(lc);
     }
     s.stage2_mat_tables.merge_from(&b.stage2_mat_tables);
     if let Some(sky) = b.sky_cube {
@@ -784,6 +848,7 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
     };
     let (
         tlas,
+        far_tlas,
         routing,
         attributes,
         shadow_cards,
@@ -791,6 +856,8 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
         entity_tint_table,
         tint_row_table,
         sss_profiles,
+        live_light_recs,
+        live_light_cols,
         stage2_mat_tables,
         sky_cube,
         cloud_shadow,
@@ -807,8 +874,18 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
         } else {
             s.top_levels.iter().max_by_key(|x| x.instance_count).cloned()
         };
+        let far_tlas = if s.far_tlas_dest != 0 {
+            s.top_levels
+                .iter()
+                .rev()
+                .find(|x| x.title_dest == s.far_tlas_dest)
+                .cloned()
+        } else {
+            None
+        };
         (
             tlas,
+            far_tlas,
             s.routing.clone(),
             s.attributes.clone(),
             s.shadow_cards.clone(),
@@ -816,6 +893,8 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
             s.entity_tint_table.clone(),
             s.tint_row_table.clone(),
             s.sss_profiles.clone(),
+            s.live_light_recs.clone(),
+            s.live_light_cols.clone(),
             s.stage2_mat_tables.clone(),
             s.sky_cube.clone(),
             s.cloud_shadow.clone(),
@@ -946,6 +1025,28 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
         } else {
             super::execute::write_null_raw_srv(device, mat_cpu(idx as u32));
         }
+    }
+    if patch.light_patch_base_slot != 0 {
+        let lp_cpu = |off: u32| view_heap.cpu(patch.light_patch_base_slot + off);
+        if let (Some(lr), Some(lc)) = (live_light_recs.as_ref(), live_light_cols.as_ref()) {
+            super::execute::write_raw_srv(device, &lr.resource, lr.offset, lr.size, lp_cpu(0));
+            super::execute::write_raw_srv(device, &lc.resource, lc.offset, lc.size, lp_cpu(1));
+            list.keep(&lr.resource);
+            list.keep(&lc.resource);
+        } else {
+            super::execute::write_null_raw_srv(device, lp_cpu(0));
+            super::execute::write_null_raw_srv(device, lp_cpu(1));
+        }
+    }
+    if let Some(ref far) = far_tlas {
+        super::execute::write_tlas_srv(device, far.tlas_gpu, mat_cpu(7));
+        far.keep_on(list);
+    } else if let Some(far_gpu) = crate::rt::latest_far_top_level_gpu(list) {
+        super::execute::write_tlas_srv(device, far_gpu, mat_cpu(7));
+    } else if let Some(ref near) = tlas {
+        super::execute::write_tlas_srv(device, near.tlas_gpu, mat_cpu(7));
+    } else {
+        super::execute::write_null_raw_srv(device, mat_cpu(7));
     }
 }
 
@@ -1178,6 +1279,17 @@ pub fn note_gbuf_extras(extra3: usize, extra4: usize, wetness: usize) {
     });
 }
 
+pub fn note_gbuf_interior(stencil: usize, interior_mask: usize) {
+    with_state_mut(|s| {
+        if stencil != 0 {
+            s.gbuf_stencil = stencil;
+        }
+        if interior_mask != 0 {
+            s.gbuf_interior_mask = interior_mask;
+        }
+    });
+}
+
 pub fn note_hair_luts(luts: [Option<ID3D12Resource>; 4]) {
     with_state_mut(|s| {
         s.hair_luts = luts;
@@ -1364,6 +1476,8 @@ static RING_SUN_S0: Mutex<ReadbackRing> =
     Mutex::new(ReadbackRing::new("rtxpt_v2 sun s0 rb", SUN_PKT_STRIDE));
 static RING_SUN_S48: Mutex<ReadbackRing> =
     Mutex::new(ReadbackRing::new("rtxpt_v2 sun s48 rb", SUN_PKT_STRIDE));
+static RING_SKY_S48: Mutex<ReadbackRing> =
+    Mutex::new(ReadbackRing::new("rtxpt_v2 sky s48 rb", SUN_PKT_STRIDE));
 static RING_CLOUD_S48: Mutex<ReadbackRing> =
     Mutex::new(ReadbackRing::new("rtxpt_v2 cloud s48 rb", SUN_PKT_STRIDE));
 static RING_SUN_S61: Mutex<ReadbackRing> =
@@ -1915,6 +2029,8 @@ pub(crate) fn capture_title_exposure(list: &crate::host::HostList, tex: &ID3D12R
     ring.last_copy_frame = frame;
 }
 
+static SYNC_LOCAL_LIGHTS_FRAME: AtomicUsize = AtomicUsize::new(0);
+
 /// Schedules GPU-timeline copies of GTA VI's live lighting & volumetric cloud shadow buffers during `2561af9577c47289`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_lighting_buffers(
@@ -1926,6 +2042,7 @@ pub(crate) fn capture_lighting_buffers(
     cloud_s15_cpu: Option<[u8; 48]>,
     light_recs: Option<&BufferSlice>,
     light_cols: Option<&BufferSlice>,
+    sync_lights_cpu: Option<(&[u8], &[u8])>,
     shadow_tbl: Option<&BufferSlice>,
 ) {
     if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
@@ -1934,15 +2051,18 @@ pub(crate) fn capture_lighting_buffers(
     if let Some(s0) = sun_s0
         && s0.size >= 312
     {
+        // Copy bytes 272..340 (68B, exact `s0_size = 340` in `2561af9577c47289`) when available so
+        // `+0x148..+0x154` (`interiorSkyTint` at bytes 328..340) is captured alongside sun direction/color.
+        let copy_len = if s0.size >= 340 { 68 } else { 48 };
         let sub = BufferSlice {
             resource: s0.resource.clone(),
             offset: s0.offset + 272,
-            size: 48,
+            size: copy_len,
         };
         RING_SUN_S0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, &sub, 48);
+            .copy_from(list, &sub, copy_len);
     }
     if let Some(s48) = sun_s48
         && s48.size >= 288
@@ -1966,6 +2086,19 @@ pub(crate) fn capture_lighting_buffers(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .copy_from(list, &cs_sub, 8);
+        }
+        if s48.size >= 1836 {
+            // Retail `b48d48f8:0x2504..0x2574` / `06bb6e72:0x0cf0`: live sky nearScale (+0x71C),
+            // fadeDist (+0x720), and globalScale (+0x728).
+            let sky_sub = BufferSlice {
+                resource: s48.resource.clone(),
+                offset: s48.offset + 1820,
+                size: 16,
+            };
+            RING_SKY_S48
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copy_from(list, &sky_sub, 16);
         }
     }
     if let Some(s61) = sun_s61
@@ -2005,19 +2138,76 @@ pub(crate) fn capture_lighting_buffers(
             }
         }
     }
-    if let (Some(r), Some(c)) = (light_recs, light_cols) {
-        RING_LIGHT_RECS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, r, LIGHT_RECS_STRIDE);
-        RING_LIGHT_COLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, c, LIGHT_COLS_STRIDE);
+    // Stage 6D Zero-Latency Frame-N Local Lights: when `*scene + 60*32` / `+ 63*32` are CPU-written
+    // shadow buffers (`!found.owned`), parse the live Frame-N 512B records synchronously right here
+    // (0-frame lag for moving headlights!) instead of waiting 2 frames on `RING_LIGHT_RECS`.
+    let mut synced_n = false;
+    if let Some((recs_cpu, cols_cpu)) = sync_lights_cpu {
+        let frame = crate::queue::presented() + 1;
+        let parsed = parse_rage_512b_lights(recs_cpu, cols_cpu);
+        if !parsed.is_empty() {
+            let eye_now = latest_camera_eye();
+            let copy_eye = (eye_now.iter().any(|&v| v.abs() > 1e-4)).then_some(eye_now);
+            let dumping = super::dump_dir().is_some();
+            let raw = dumping.then(|| (recs_cpu.to_vec(), cols_cpu.to_vec()));
+            {
+                let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+                let s = Arc::make_mut(&mut *g);
+                s.local_lights = parsed;
+                s.local_lights_copy_eye = copy_eye;
+                if let Some((r, c)) = raw {
+                    s.raw_lights_512b = r;
+                    s.raw_colors_16b = c;
+                }
+            }
+            SYNC_LOCAL_LIGHTS_FRAME.store(frame as usize, Ordering::Release);
+            synced_n = true;
+            static ONCE_SYNC_L: std::sync::Once = std::sync::Once::new();
+            ONCE_SYNC_L.call_once(|| {
+                tracing::info!(frame, "RTXPT v2 Stage 6D: zero-latency Frame-N CPU local lights active (0-frame headlight lag!)");
+            });
+        }
     }
-    if super::dump_dir().is_some()
-        && let Some(st) = shadow_tbl
-    {
+    if let (Some(r), Some(c)) = (light_recs, light_cols) {
+        // Stage 6D GPU Frame-N Local-Light Patch: snapshot live Frame-N 512B records & 16B colors
+        // into an immutable GPU ring so `V2PatchLocalLightsCS` runs with 0 frames of lag.
+        if let (Some(lr), Some(lc)) = (
+            snapshot_buf_ring(list, r, &LIVE_LIGHT_RECS_RING, LIGHT_RECS_STRIDE, 512, "live_light_recs"),
+            snapshot_buf_ring(list, c, &LIVE_LIGHT_COLS_RING, LIGHT_COLS_STRIDE, 16, "live_light_cols"),
+        ) {
+            list.note_rtxpt_v2_bindings(|b| {
+                b.live_light_recs = Some(lr.clone());
+                b.live_light_cols = Some(lc.clone());
+            });
+            with_state_mut(|s| {
+                s.live_light_recs = Some(lr);
+                s.live_light_cols = Some(lc);
+            });
+        }
+        if !synced_n {
+            RING_LIGHT_RECS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copy_from(list, r, LIGHT_RECS_STRIDE);
+            RING_LIGHT_COLS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copy_from(list, c, LIGHT_COLS_STRIDE);
+        }
+    }
+    if let Some(st) = shadow_tbl {
+        note_shadow_table(list, st);
+    }
+}
+
+/// Schedules a GPU-timeline copy of GTA VI's live 136-byte raster shadow table (`roots[0]+0x0000`
+/// on deferred lighting / `2561af95`) so raster-shadowed local lights (`r18` bit 28 == 0) receive
+/// their exact retail `z_near` near-plane clip radius (preventing lampshades from blocking bulbs).
+pub(crate) fn note_shadow_table(list: &crate::host::HostList, st: &BufferSlice) {
+    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+        return;
+    }
+    if st.size >= 136 {
         RING_SHADOW_TBL
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2161,10 +2351,12 @@ pub fn poll_readbacks() {
     let sun_update = {
         let mut r0 = RING_SUN_S0.lock().unwrap_or_else(|e| e.into_inner());
         let mut r48 = RING_SUN_S48.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rsky48 = RING_SKY_S48.lock().unwrap_or_else(|e| e.into_inner());
         let mut r61 = RING_SUN_S61.lock().unwrap_or_else(|e| e.into_inner());
         let mut rcone = RING_SUN_CONE.lock().unwrap_or_else(|e| e.into_inner());
         let s0_ready = r0.latest_ready_slot(now);
         let s48_ready = r48.latest_ready_slot(now);
+        let sky48_ready = rsky48.latest_ready_slot(now);
         let s61_ready = r61.latest_ready_slot(now);
         let cone_ready = rcone
             .rb
@@ -2176,6 +2368,7 @@ pub fn poll_readbacks() {
             .map(|(slot, &frame)| (slot, frame));
         let any_new = s0_ready.is_some_and(|(_, f)| f != r0.last_polled_frame)
             || s48_ready.is_some_and(|(_, f)| f != r48.last_polled_frame)
+            || sky48_ready.is_some_and(|(_, f)| f != rsky48.last_polled_frame)
             || s61_ready.is_some_and(|(_, f)| f != r61.last_polled_frame)
             || cone_ready.is_some_and(|(_, f)| f != rcone.rb.last_polled_frame);
         if any_new && let Some((slot0, f0)) = s0_ready {
@@ -2184,12 +2377,26 @@ pub fn poll_readbacks() {
             if b0.len() >= 40 {
                 let mut sun_buf = [0u8; 40];
                 sun_buf.copy_from_slice(&b0[..40]);
+                let interior_tint_buf = (b0.len() >= 68).then(|| {
+                    let mut a = [0u8; 12];
+                    a.copy_from_slice(&b0[56..68]);
+                    a
+                });
                 let s48_buf = s48_ready.and_then(|(s, f)| {
                     r48.last_polled_frame = f;
                     let sl = r48.slot_slice(s);
                     (sl.len() >= 8).then(|| {
                         let mut a = [0u8; 8];
                         a.copy_from_slice(&sl[..8]);
+                        a
+                    })
+                });
+                let sky48_buf = sky48_ready.and_then(|(s, f)| {
+                    rsky48.last_polled_frame = f;
+                    let sl = rsky48.slot_slice(s);
+                    (sl.len() >= 16).then(|| {
+                        let mut a = [0u8; 16];
+                        a.copy_from_slice(&sl[..16]);
                         a
                     })
                 });
@@ -2217,7 +2424,7 @@ pub fn poll_readbacks() {
                         None
                     }
                 });
-                Some((sun_buf, s48_buf, s61_buf, cone_buf))
+                Some((sun_buf, interior_tint_buf, s48_buf, sky48_buf, s61_buf, cone_buf))
             } else {
                 None
             }
@@ -2309,8 +2516,12 @@ pub fn poll_readbacks() {
         })
         .flatten();
 
-    // Parse 512B local lights directly from mapped readback slices (zero 256 KiB Vec allocation!).
-    let local_lights_update = {
+    // Parse 512B local lights directly from mapped readback slices ONLY when Stage-6D Frame-N
+    // synchronous CPU capture did not already populate this frame (GPU-owned fallback).
+    let sync_f = SYNC_LOCAL_LIGHTS_FRAME.load(Ordering::Acquire) as u64;
+    let local_lights_update = if sync_f.saturating_add(2) >= now && sync_f > 0 {
+        None
+    } else {
         let mut r_rec = RING_LIGHT_RECS.lock().unwrap_or_else(|e| e.into_inner());
         let mut r_col = RING_LIGHT_COLS.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some((sr, fr)), Some((sc, fc))) = (r_rec.latest_ready_slot(now), r_col.latest_ready_slot(now)) {
@@ -2470,14 +2681,12 @@ pub fn poll_readbacks() {
         }
     };
 
-    let sm_update = if dumping {
-        RING_SHADOW_TBL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .poll_latest_with(now, |st, _| (decode_shadow_table_136b(st), st.to_vec()))
-    } else {
-        None
-    };
+    let sm_update = RING_SHADOW_TBL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .poll_latest_with(now, |st, _| {
+            (decode_shadow_table_136b(st), if dumping { st.to_vec() } else { Vec::new() })
+        });
 
     let sun_lut_rgb = {
         let ring = RING_SUN_LUT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2594,8 +2803,51 @@ pub fn poll_readbacks() {
                 });
             }
         }
-        if let Some((b, s48_bytes, s61_bytes, sun_cone_bytes)) = sun_update {
+        if let Some((b, interior_tint_bytes, s48_bytes, sky48_bytes, s61_bytes, sun_cone_bytes)) = sun_update {
             let rf = |src: &[u8], off: usize| f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+            if let Some(ref it) = interior_tint_bytes {
+                let tint = [rf(it, 0), rf(it, 4), rf(it, 8)];
+                if tint.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 16.0) {
+                    snap.interior_sky_tint = tint;
+                    snap.has_interior_sky_tint = true;
+                }
+            }
+            if let Some(ref sk) = sky48_bytes {
+                let near_scale = rf(sk, 0);
+                let fade_dist = rf(sk, 4);
+                let global_scale = rf(sk, 12);
+                if near_scale.is_finite() && near_scale >= 0.0 && near_scale <= 16.0 {
+                    snap.sky_near_scale = near_scale;
+                    snap.has_sky_s48 = true;
+                }
+                if fade_dist.is_finite() && fade_dist >= 0.0 && fade_dist <= 100_000.0 {
+                    snap.sky_fade_dist = fade_dist;
+                }
+                if global_scale.is_finite() && global_scale >= 0.0 && global_scale <= 16.0 {
+                    snap.sky_global_scale = global_scale;
+                    snap.has_sky_s48 = true;
+                }
+            }
+            static ONCE_SKY_S48: std::sync::Once = std::sync::Once::new();
+            if sky48_bytes.is_some() {
+                ONCE_SKY_S48.call_once(|| {
+                    tracing::info!(
+                        sky_near_scale = snap.sky_near_scale,
+                        sky_fade_dist = snap.sky_fade_dist,
+                        sky_global_scale = snap.sky_global_scale,
+                        "RTXPT v2 live retail s48 sky modifiers (+0x71C..+0x728)"
+                    );
+                });
+            }
+            static ONCE_SKY_S0_TINT: std::sync::Once = std::sync::Once::new();
+            if interior_tint_bytes.is_some() {
+                ONCE_SKY_S0_TINT.call_once(|| {
+                    tracing::info!(
+                        interior_sky_tint = ?snap.interior_sky_tint,
+                        "RTXPT v2 live retail s0[+0x148] interiorSkyTint captured!"
+                    );
+                });
+            }
             let neg_dir = [rf(&b, 0), rf(&b, 4), rf(&b, 8)];
             let dlen = (neg_dir[0] * neg_dir[0] + neg_dir[1] * neg_dir[1] + neg_dir[2] * neg_dir[2]).sqrt();
             let base_rgb = [rf(&b, 28), rf(&b, 32), rf(&b, 36)];

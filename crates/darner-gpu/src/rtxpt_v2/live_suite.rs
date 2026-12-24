@@ -1,4 +1,4 @@
-//! Live mode-switching controller and 1-launch Stock-to-Reference capture sequencer for RTXPT v2.
+//! Live mode-switching controller, synchronous control IPC, and 1-launch capture sequencer for RTXPT v2.
 //!
 //! Two runtime interfaces (both zero-overhead when unset):
 //! 1. **Automated 1-launch capture suite** (`DARNER_RTXPT_V2_SUITE`, `DARNER_RTXPT_V2_SUITE_DIR`,
@@ -6,12 +6,257 @@
 //!    requested profile (`stock`, `neeat`, `balanced`, `restir-both`, `restir-pt`, `reference`, ...),
 //!    captures exact consecutive PNG frames via `crate::screenshot::request`, measures steady-state
 //!    frame time / FPS per mode, and atomically writes `<dir>/suite-done.json`.
-//! 2. **Live control file** (`DARNER_RTXPT_V2_CONTROL_FILE=<path>`): polled every 10 frames so an
-//!    external script or developer can switch modes or trigger named screenshots on a running game.
+//! 2. **Synchronous live control IPC** (`DARNER_RTXPT_V2_CONTROL_FILE=<path>`): polled every 2 frames
+//!    when idle. Accepts multi-line command batches (`seq`, `profile`, `freeze`, `wait`, `probe`,
+//!    `dump`, `audit`, `shot`), executes them sequentially waiting for every async GPU readback/flush,
+//!    and atomically writes `<stem>.ack.json` when the entire batch completes.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+static CONTROL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Closed-loop virtual right-stick override for exact camera-yaw rotation (`spin` IPC command).
+/// `u64::MAX` = inactive; otherwise `(x.to_bits() as u64) | ((y.to_bits() as u64) << 32)`.
+static VIRTUAL_RIGHT_STICK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Returns the active closed-loop virtual right-stick `(x, y)` override, if any.
+/// Consumed by `darner-hle::modules::gameinput::script` on pad slot 0.
+pub fn virtual_right_stick() -> Option<(f32, f32)> {
+    let raw = VIRTUAL_RIGHT_STICK.load(Ordering::Relaxed);
+    if raw == u64::MAX {
+        return None;
+    }
+    let x = f32::from_bits(raw as u32);
+    let y = f32::from_bits((raw >> 32) as u32);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn set_virtual_right_stick(stick: Option<(f32, f32)>) {
+    let raw = match stick {
+        Some((x, y)) if x.is_finite() && y.is_finite() => {
+            u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32)
+        }
+        _ => u64::MAX,
+    };
+    VIRTUAL_RIGHT_STICK.store(raw, Ordering::Relaxed);
+}
+
+fn live_camera_yaw_deg(render: [u32; 2]) -> Option<f32> {
+    let view = crate::dlss::rr::latest_view(render)?;
+    let m = view.world_to_view;
+    let fx = m[0][2];
+    let fy = m[1][2];
+    if !fx.is_finite() || !fy.is_finite() || (fx * fx + fy * fy) < 1e-6 {
+        return None;
+    }
+    Some(fy.atan2(fx).to_degrees())
+}
+
+fn live_camera_pitch_deg(render: [u32; 2]) -> Option<f32> {
+    let view = crate::dlss::rr::latest_view(render)?;
+    let m = view.world_to_view;
+    let fx = -m[0][2];
+    let fy = -m[1][2];
+    let fz = -m[2][2];
+    if !fx.is_finite() || !fy.is_finite() || !fz.is_finite() {
+        return None;
+    }
+    let horiz = (fx * fx + fy * fy).sqrt();
+    if horiz + fz.abs() < 1e-4 {
+        return None;
+    }
+    Some(fz.atan2(horiz).to_degrees())
+}
+
+fn wrap_deg_180(mut d: f32) -> f32 {
+    while d > 180.0 {
+        d -= 360.0;
+    }
+    while d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Returns `true` when `DARNER_RTXPT_V2_CONTROL_FILE` is configured for this session.
+pub(crate) fn is_control_active() -> bool {
+    CONTROL_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlCmd {
+    Profile(String),
+    Freeze(String),
+    Wait(u32),
+    Probe { px: Option<[u32; 2]>, out_path: Option<PathBuf> },
+    Dump(PathBuf),
+    Audit(PathBuf),
+    Shot(PathBuf),
+    /// Closed-loop camera-yaw rotation: spins exact `target_deg` degrees (positive = CCW/left,
+    /// negative = CW/right) using live `rr::latest_view` yaw feedback, optionally capturing
+    /// `shots + 1` screenshots at exact angular intervals (`0°, step, ..., target_deg`).
+    Spin {
+        target_deg: f32,
+        shots: u32,
+        prefix: Option<PathBuf>,
+        speed: f32,
+    },
+    /// Closed-loop camera-pitch sweep to absolute `target_deg` (`+` up, `-` down) using live
+    /// `rr::latest_view` pitch feedback with physical pitch-stop stall detection.
+    Pitch {
+        target_deg: f32,
+        shots: u32,
+        prefix: Option<PathBuf>,
+        speed: f32,
+    },
+    /// Captures `frames` consecutive screenshots (`<prefix>_f01.png` .. `<prefix>_fNN.png`)
+    /// for mandatory temporal flicker verification.
+    Flicker {
+        frames: u32,
+        prefix: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlBatch {
+    pub seq: Option<u64>,
+    pub cmds: Vec<ControlCmd>,
+}
+
+/// Parses a multi-line control IPC file into an ordered [`ControlBatch`].
+pub fn parse_control_batch(text: &str) -> ControlBatch {
+    let mut seq = None;
+    let mut cmds = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("seq ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                seq = Some(n);
+            }
+        } else if let Some(rest) = l.strip_prefix("wait ") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                cmds.push(ControlCmd::Wait(n));
+            }
+        } else if let Some(rest) = l.strip_prefix("shot ") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                cmds.push(ControlCmd::Shot(PathBuf::from(p)));
+            }
+        } else if let Some(rest) = l.strip_prefix("dump ") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                cmds.push(ControlCmd::Dump(PathBuf::from(p)));
+            }
+        } else if let Some(rest) = l.strip_prefix("audit ") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                cmds.push(ControlCmd::Audit(PathBuf::from(p)));
+            }
+        } else if let Some(rest) = l.strip_prefix("probe ") {
+            let r = rest.trim();
+            if r.eq_ignore_ascii_case("off") || r.eq_ignore_ascii_case("none") {
+                cmds.push(ControlCmd::Probe { px: None, out_path: None });
+            } else {
+                let mut parts = r.splitn(3, char::is_whitespace).filter(|s| !s.is_empty());
+                if let (Some(xs), Some(ys)) = (parts.next(), parts.next())
+                    && let (Ok(x), Ok(y)) = (xs.parse::<u32>(), ys.parse::<u32>())
+                {
+                    let out_path = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                    cmds.push(ControlCmd::Probe { px: Some([x, y]), out_path });
+                }
+            }
+        } else if let Some(rest) = l.strip_prefix("spin ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(Ok(deg)) = parts.first().map(|s| s.parse::<f32>())
+                && deg.is_finite()
+                && deg.abs() >= 0.5
+            {
+                let shots = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let prefix = parts
+                    .get(2)
+                    .filter(|s| **s != "-" && !s.is_empty())
+                    .map(PathBuf::from);
+                let speed = parts
+                    .get(3)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.05 && *v <= 1.0)
+                    .unwrap_or(0.85);
+                cmds.push(ControlCmd::Spin {
+                    target_deg: deg,
+                    shots,
+                    prefix,
+                    speed,
+                });
+            }
+        } else if let Some(rest) = l.strip_prefix("pitch ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(Ok(deg)) = parts.first().map(|s| s.parse::<f32>())
+                && deg.is_finite()
+            {
+                let shots = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let prefix = parts
+                    .get(2)
+                    .filter(|s| **s != "-" && !s.is_empty())
+                    .map(PathBuf::from);
+                let speed = parts
+                    .get(3)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.05 && *v <= 1.0)
+                    .unwrap_or(0.85);
+                cmds.push(ControlCmd::Pitch {
+                    target_deg: deg.clamp(-89.0, 89.0),
+                    shots,
+                    prefix,
+                    speed,
+                });
+            }
+        } else if let Some(rest) = l.strip_prefix("flicker ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            if let (Some(ns), Some(p)) = (parts.next(), parts.next())
+                && let Ok(frames) = ns.parse::<u32>()
+                && frames > 0
+                && !p.trim().is_empty()
+            {
+                cmds.push(ControlCmd::Flicker {
+                    frames,
+                    prefix: PathBuf::from(p.trim()),
+                });
+            }
+        } else if let Some(rest) = l.strip_prefix("freeze ") {
+            let r = rest.trim();
+            if !r.is_empty() {
+                cmds.push(ControlCmd::Freeze(r.to_ascii_lowercase()));
+            }
+        } else if let Some(rest) = l.strip_prefix("profile ") {
+            let r = rest.trim();
+            if !r.is_empty() {
+                cmds.push(ControlCmd::Profile(r.to_string()));
+            }
+        } else {
+            cmds.push(ControlCmd::Profile(l.to_string()));
+        }
+    }
+    ControlBatch { seq, cmds }
+}
+
+/// Computes `<stem>.ack.json` next to `<ctrl_path>` (e.g. `ctrl.txt` -> `ctrl.ack.json`).
+pub fn ack_path_for(ctrl_path: &Path) -> PathBuf {
+    let stem = ctrl_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ctrl");
+    ctrl_path.with_file_name(format!("{stem}.ack.json"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiteStage {
@@ -48,9 +293,62 @@ struct SuiteRunner {
     upscale: [u32; 2],
 }
 
+struct ActiveSpin {
+    nominal_abs_deg: f32,
+    target_abs_deg: f32,
+    want_sign: f32,
+    stick_sign: f32,
+    speed: f32,
+    shots: u32,
+    prefix: Option<PathBuf>,
+    next_shot_idx: u32,
+    start_yaw: Option<f32>,
+    prev_yaw: Option<f32>,
+    cum_deg: f32,
+    sign_checked: bool,
+    frames: u32,
+    started_at: Instant,
+}
+
+struct ActivePitch {
+    target_deg: f32,
+    want_sign: f32,
+    stick_sign: f32,
+    speed: f32,
+    shots: u32,
+    prefix: Option<PathBuf>,
+    next_shot_idx: u32,
+    start_pitch: Option<f32>,
+    prev_pitch: Option<f32>,
+    span_deg: f32,
+    sign_checked: bool,
+    stall_frames: u32,
+    frames: u32,
+    started_at: Instant,
+}
+
+struct ActiveFlicker {
+    total_frames: u32,
+    captured: u32,
+    prefix: PathBuf,
+}
+
 struct ControlWatcher {
     path: PathBuf,
     last_content: String,
+    queue: VecDeque<ControlCmd>,
+    wait_remaining: u32,
+    active_seq: Option<u64>,
+    auto_seq: u64,
+    batch_start_time: Option<Instant>,
+    batch_start_frame: u64,
+    needs_ack: bool,
+    active_spin: Option<ActiveSpin>,
+    active_pitch: Option<ActivePitch>,
+    active_flicker: Option<ActiveFlicker>,
+    last_spin_err_deg: f32,
+    last_pitch_deg: f32,
+    anchor_yaw_deg: Option<f32>,
 }
 
 struct LiveState {
@@ -137,9 +435,26 @@ fn init_state() -> LiveState {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|p| ControlWatcher {
-            path: PathBuf::from(p),
-            last_content: String::new(),
+        .map(|p| {
+            CONTROL_ACTIVE.store(true, Ordering::Relaxed);
+            tracing::info!(path = %p, "RTXPT v2 synchronous control IPC armed");
+            ControlWatcher {
+                path: PathBuf::from(p),
+                last_content: String::new(),
+                queue: VecDeque::new(),
+                wait_remaining: 0,
+                active_seq: None,
+                auto_seq: 0,
+                batch_start_time: None,
+                batch_start_frame: 0,
+                needs_ack: false,
+                active_spin: None,
+                active_pitch: None,
+                active_flicker: None,
+                last_spin_err_deg: 0.0,
+                last_pitch_deg: 0.0,
+                anchor_yaw_deg: None,
+            }
         });
 
     LiveState {
@@ -149,42 +464,447 @@ fn init_state() -> LiveState {
     }
 }
 
-fn poll_control_file(ctrl: &mut ControlWatcher) {
-    let Ok(text) = std::fs::read_to_string(&ctrl.path) else {
-        return;
+fn write_control_ack(ctrl: &ControlWatcher, frame: u64) {
+    let seq = ctrl.active_seq.unwrap_or(ctrl.auto_seq);
+    let elapsed_ms = ctrl
+        .batch_start_time
+        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let frames = frame.saturating_sub(ctrl.batch_start_frame);
+    let fps = if frames > 0 && elapsed_ms > 1.0 {
+        (frames as f64) * 1000.0 / elapsed_ms
+    } else {
+        0.0
     };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed == ctrl.last_content {
-        return;
+    let ack_path = ack_path_for(&ctrl.path);
+    let tmp_path = ack_path.with_extension("json.tmp");
+    let json = format!(
+        "{{\n  \"seq\": {},\n  \"frame\": {},\n  \"profile\": \"{}\",\n  \"fps\": {:.2},\n  \"elapsed_ms\": {:.1},\n  \"hot_reloads\": {},\n  \"spin_err_deg\": {:.2},\n  \"pitch_deg\": {:.2}\n}}\n",
+        seq,
+        frame,
+        json_escape(super::active_profile_name()),
+        fps,
+        elapsed_ms,
+        super::hot_reload_count(),
+        ctrl.last_spin_err_deg,
+        ctrl.last_pitch_deg,
+    );
+    if let Some(parent) = ack_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    ctrl.last_content = trimmed.to_string();
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
+    let res = std::fs::write(&tmp_path, json.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp_path, &ack_path))
+        .or_else(|_| std::fs::write(&ack_path, json.as_bytes()));
+    if let Err(e) = res {
+        tracing::warn!(error = %e, path = %ack_path.display(), "RTXPT v2 failed writing control ack");
+    } else {
+        tracing::info!(
+            seq,
+            frame,
+            profile = super::active_profile_name(),
+            hot_reloads = super::hot_reload_count(),
+            path = %ack_path.display(),
+            "RTXPT v2 control IPC batch complete"
+        );
+    }
+}
+
+fn async_ops_busy() -> bool {
+    super::dumper::is_dump_busy()
+        || super::mat_audit::is_audit_busy()
+        || super::is_probe_busy()
+        || crate::screenshot::any_pending()
+}
+
+fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
+    // 0a. Advance active closed-loop camera-yaw spin (runs BEFORE async_ops_busy so rotation stays
+    //     smooth while async screenshot writebacks complete in the background!).
+    if let Some(spin) = ctrl.active_spin.as_mut() {
+        spin.frames += 1;
+        if let Some(yaw) = live_camera_yaw_deg(render) {
+            if spin.start_yaw.is_none() {
+                spin.start_yaw = Some(yaw);
+                spin.prev_yaw = Some(yaw);
+                // On full 360-deg spins, lock onto the session's first anchor yaw so repeated
+                // multi-mode 360-deg spins accumulate ZERO multi-mode drift (< 0.5 deg total!).
+                if (spin.target_abs_deg - 360.0).abs() < 1.0 {
+                    let anchor = *ctrl.anchor_yaw_deg.get_or_insert(yaw);
+                    let drift = wrap_deg_180(anchor - yaw) * spin.want_sign;
+                    spin.target_abs_deg = (360.0 + drift).clamp(330.0, 390.0);
+                }
+                if spin.shots > 0
+                    && let Some(ref pfx) = spin.prefix
+                {
+                    let shot = PathBuf::from(format!("{}_000deg.png", pfx.display()));
+                    if let Some(parent) = shot.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    crate::screenshot::request(shot);
+                    spin.next_shot_idx = 1;
+                }
+            } else if let Some(prev) = spin.prev_yaw {
+                let d = wrap_deg_180(yaw - prev);
+                spin.cum_deg += d;
+                spin.prev_yaw = Some(yaw);
+                // Auto-detect stick-to-yaw sign if camera rotated the opposite direction (> 4 deg).
+                if !spin.sign_checked && spin.cum_deg.abs() > 4.0 {
+                    if spin.cum_deg * spin.want_sign < 0.0 {
+                        spin.stick_sign = -spin.stick_sign;
+                        spin.cum_deg = -spin.cum_deg;
+                        spin.want_sign = -spin.want_sign;
+                    }
+                    spin.sign_checked = true;
+                }
+            }
         }
-        if let Some(rest) = l.strip_prefix("shot ") {
-            let p = rest.trim();
-            if !p.is_empty() {
-                let pb = PathBuf::from(p);
-                if let Some(parent) = pb.parent() {
+        let progress = (spin.cum_deg * spin.want_sign).max(0.0);
+        if spin.shots > 0
+            && let Some(ref pfx) = spin.prefix
+        {
+            while spin.next_shot_idx <= spin.shots {
+                let milestone = spin.target_abs_deg * (spin.next_shot_idx as f32) / (spin.shots as f32);
+                if progress + 0.75 >= milestone && !crate::screenshot::any_pending() {
+                    let deg_lbl = (spin.nominal_abs_deg * (spin.next_shot_idx as f32) / (spin.shots as f32)).round() as u32;
+                    let shot = PathBuf::from(format!("{}_{:03}deg.png", pfx.display(), deg_lbl));
+                    if let Some(parent) = shot.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    crate::screenshot::request(shot);
+                    spin.next_shot_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let remaining = spin.target_abs_deg - progress;
+        // GTA VI rotates in degrees/sec (frame-rate independent), so allow up to 1800 frames / 35s
+        // so high-FPS modes (UltraPerf/Stock) never hit a frame-count timeout mid-360 spin.
+        let timed_out = spin.frames >= 1800 || spin.started_at.elapsed().as_secs_f32() > 35.0;
+        if remaining <= 0.6 || timed_out {
+            set_virtual_right_stick(None);
+            if spin.shots > 0
+                && spin.next_shot_idx <= spin.shots
+                && let Some(ref pfx) = spin.prefix
+            {
+                if crate::screenshot::any_pending() && !timed_out {
+                    return;
+                }
+                let deg_lbl = spin.nominal_abs_deg.round() as u32;
+                let shot = PathBuf::from(format!("{}_{:03}deg.png", pfx.display(), deg_lbl));
+                if let Some(parent) = shot.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                crate::screenshot::request(pb);
-                tracing::info!(path = p, "RTXPT v2 control file requested screenshot");
+                crate::screenshot::request(shot);
+                spin.next_shot_idx = spin.shots + 1;
             }
-        } else if let Some(rest) = l.strip_prefix("freeze ") {
-            match rest.trim().to_ascii_lowercase().as_str() {
+            let err = remaining;
+            ctrl.last_spin_err_deg = err;
+            tracing::info!(
+                target_deg = spin.target_abs_deg * spin.want_sign,
+                actual_deg = spin.cum_deg,
+                err_deg = err,
+                frames = spin.frames,
+                timed_out,
+                "RTXPT v2 closed-loop camera spin complete"
+            );
+            ctrl.active_spin = None;
+            // Wait 2 frames for camera angular velocity to settle before next command.
+            ctrl.wait_remaining = 2;
+        } else {
+            // GTA VI's right-stick analog deadzone ends at ~0.27: keep magnitude strictly >= 0.36
+            // so the camera never stalls in the deadzone near 353 deg while still tapering smoothly
+            // in the final 20 deg for < 0.8 deg stop accuracy (and zero cumulative drift via anchor_yaw)!
+            let taper = (remaining / 20.0).clamp(0.0, 1.0);
+            let mag = 0.36 + (spin.speed.max(0.36) - 0.36) * taper;
+            let rx = spin.stick_sign * mag;
+            set_virtual_right_stick(Some((rx, 0.0)));
+        }
+        return;
+    }
+
+    // 0a2. Advance active closed-loop camera-pitch sweep (with physical pitch-stop stall detection).
+    if let Some(p) = ctrl.active_pitch.as_mut() {
+        p.frames += 1;
+        let mut cur_pitch = p.prev_pitch.unwrap_or(0.0);
+        if let Some(pitch) = live_camera_pitch_deg(render) {
+            cur_pitch = pitch;
+            if p.start_pitch.is_none() {
+                p.start_pitch = Some(pitch);
+                p.prev_pitch = Some(pitch);
+                p.want_sign = if p.target_deg >= pitch { 1.0 } else { -1.0 };
+                p.stick_sign = p.want_sign;
+                p.span_deg = (p.target_deg - pitch).abs().clamp(4.0, 90.0);
+                if p.shots > 0
+                    && let Some(ref pfx) = p.prefix
+                {
+                    let shot = PathBuf::from(format!("{}_f00.png", pfx.display()));
+                    if let Some(parent) = shot.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    crate::screenshot::request(shot);
+                    p.next_shot_idx = 1;
+                }
+            } else if let Some(prev) = p.prev_pitch {
+                let d = pitch - prev;
+                p.prev_pitch = Some(pitch);
+                let total_move = pitch - p.start_pitch.unwrap_or(pitch);
+                if !p.sign_checked && total_move.abs() > 2.0 {
+                    if total_move * p.want_sign < 0.0 {
+                        p.stick_sign = -p.stick_sign;
+                    }
+                    p.sign_checked = true;
+                }
+                if p.frames > 8 && d.abs() < 0.12 {
+                    p.stall_frames += 1;
+                } else {
+                    p.stall_frames = 0;
+                }
+            }
+        }
+        let start_p = p.start_pitch.unwrap_or(cur_pitch);
+        let progress = ((cur_pitch - start_p) * p.want_sign).max(0.0);
+        if p.shots > 0
+            && let Some(ref pfx) = p.prefix
+        {
+            while p.next_shot_idx <= p.shots {
+                let milestone = p.span_deg * (p.next_shot_idx as f32) / (p.shots as f32);
+                if progress + 0.5 >= milestone && !crate::screenshot::any_pending() {
+                    let shot = PathBuf::from(format!("{}_f{:02}.png", pfx.display(), p.next_shot_idx));
+                    if let Some(parent) = shot.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    crate::screenshot::request(shot);
+                    p.next_shot_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let remaining = (p.target_deg - cur_pitch) * p.want_sign;
+        let hit_stop = p.stall_frames >= 12;
+        let timed_out = p.frames >= 900 || p.started_at.elapsed().as_secs_f32() > 20.0;
+        if remaining <= 0.6 || hit_stop || timed_out {
+            set_virtual_right_stick(None);
+            if p.shots > 0
+                && let Some(ref pfx) = p.prefix
+            {
+                if crate::screenshot::any_pending() && !timed_out {
+                    return;
+                }
+                let shot = PathBuf::from(format!("{}_end.png", pfx.display()));
+                if let Some(parent) = shot.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                crate::screenshot::request(shot);
+            }
+            ctrl.last_pitch_deg = cur_pitch;
+            tracing::info!(
+                target_deg = p.target_deg,
+                final_pitch_deg = cur_pitch,
+                hit_stop,
+                timed_out,
+                frames = p.frames,
+                "RTXPT v2 closed-loop camera pitch complete"
+            );
+            ctrl.active_pitch = None;
+            ctrl.wait_remaining = 2;
+        } else {
+            let taper = (remaining / 15.0).clamp(0.0, 1.0);
+            let mag = 0.36 + (p.speed.max(0.36) - 0.36) * taper;
+            let ry = p.stick_sign * mag;
+            set_virtual_right_stick(Some((0.0, ry)));
+        }
+        return;
+    }
+
+    // 0b. Advance active consecutive-frame flicker burst.
+    if let Some(fl) = ctrl.active_flicker.as_mut() {
+        if async_ops_busy() {
+            return;
+        }
+        fl.captured += 1;
+        let shot = PathBuf::from(format!("{}_f{:02}.png", fl.prefix.display(), fl.captured));
+        if let Some(parent) = shot.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        crate::screenshot::request(shot);
+        if fl.captured >= fl.total_frames {
+            ctrl.active_flicker = None;
+        }
+        return;
+    }
+
+    // 1. Poll for new batch content every 2 frames when idle.
+    if ctrl.queue.is_empty()
+        && ctrl.wait_remaining == 0
+        && !ctrl.needs_ack
+        && frame.is_multiple_of(2)
+        && let Ok(text) = std::fs::read_to_string(&ctrl.path)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != ctrl.last_content {
+            ctrl.last_content = trimmed.to_string();
+            let batch = parse_control_batch(trimmed);
+            ctrl.auto_seq = ctrl.auto_seq.wrapping_add(1);
+            ctrl.active_seq = batch.seq;
+            ctrl.batch_start_time = Some(Instant::now());
+            ctrl.batch_start_frame = frame;
+            ctrl.queue = batch.cmds.into_iter().collect();
+            ctrl.needs_ack = true;
+            tracing::info!(
+                seq = ctrl.active_seq.unwrap_or(ctrl.auto_seq),
+                cmds = ctrl.queue.len(),
+                frame,
+                "RTXPT v2 control IPC received batch"
+            );
+        }
+    }
+
+    if !ctrl.needs_ack {
+        return;
+    }
+
+    // 2. Honor explicit frame wait before dispatching the next command.
+    if ctrl.wait_remaining > 0 {
+        ctrl.wait_remaining -= 1;
+        return;
+    }
+
+    // 3. Wait for any in-flight GPU readback / screenshot / dump / audit / probe before advancing.
+    if async_ops_busy() {
+        return;
+    }
+
+    // 4. Execute queued commands sequentially until hitting a `wait`, `profile` boundary, or async op.
+    while let Some(cmd) = ctrl.queue.pop_front() {
+        match cmd {
+            ControlCmd::Wait(n) => {
+                ctrl.wait_remaining = n;
+                return;
+            }
+            ControlCmd::Profile(name) => {
+                let ok = super::apply_profile(&name);
+                tracing::info!(profile = %name, ok, "RTXPT v2 control IPC profile switch");
+                // Profile switches commit on `queue::present()`, so wait 1 frame before subsequent
+                // dump/audit/probe/shot commands unless the batch already starts with `wait`.
+                if !matches!(ctrl.queue.front(), Some(ControlCmd::Wait(_))) && !ctrl.queue.is_empty() {
+                    ctrl.wait_remaining = 1;
+                    return;
+                }
+            }
+            ControlCmd::Freeze(mode) => match mode.as_str() {
                 "on" | "1" | "true" | "time" => super::freeze::set_time_freeze(true),
                 "gpu" => super::freeze::request_capture_now(),
                 "off" | "0" | "false" => super::freeze::unfreeze(),
                 _ => {}
+            },
+            ControlCmd::Probe { px, out_path } => {
+                if px.is_some() && out_path.is_some() && !super::is_enabled() {
+                    tracing::warn!("RTXPT v2 control IPC probe ignored while Mode::Off (stock)");
+                    continue;
+                }
+                super::set_probe_pixel(px, out_path);
+                if super::is_probe_busy() {
+                    return;
+                }
             }
-        } else if let Some(rest) = l.strip_prefix("profile ") {
-            let _ = super::apply_profile(rest.trim());
-        } else {
-            let _ = super::apply_profile(l);
+            ControlCmd::Dump(dir) => {
+                super::dumper::request_dump(dir);
+                return;
+            }
+            ControlCmd::Audit(out_path) => {
+                if !super::is_enabled() {
+                    tracing::warn!(path = %out_path.display(), "RTXPT v2 control IPC audit ignored while Mode::Off (stock)");
+                    continue;
+                }
+                super::mat_audit::request_audit(out_path);
+                return;
+            }
+            ControlCmd::Shot(pb) => {
+                if let Some(parent) = pb.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                tracing::info!(path = %pb.display(), "RTXPT v2 control IPC requested screenshot");
+                crate::screenshot::request(pb);
+                return;
+            }
+            ControlCmd::Spin {
+                target_deg,
+                shots,
+                prefix,
+                speed,
+            } => {
+                let want_sign = if target_deg >= 0.0 { 1.0 } else { -1.0 };
+                let stick_sign = -want_sign;
+                tracing::info!(
+                    target_deg,
+                    shots,
+                    speed,
+                    "RTXPT v2 control IPC starting closed-loop camera spin"
+                );
+                ctrl.active_spin = Some(ActiveSpin {
+                    nominal_abs_deg: target_deg.abs(),
+                    target_abs_deg: target_deg.abs(),
+                    want_sign,
+                    stick_sign,
+                    speed,
+                    shots,
+                    prefix,
+                    next_shot_idx: 0,
+                    start_yaw: None,
+                    prev_yaw: None,
+                    cum_deg: 0.0,
+                    sign_checked: false,
+                    frames: 0,
+                    started_at: Instant::now(),
+                });
+                return;
+            }
+            ControlCmd::Pitch {
+                target_deg,
+                shots,
+                prefix,
+                speed,
+            } => {
+                tracing::info!(
+                    target_deg,
+                    shots,
+                    speed,
+                    "RTXPT v2 control IPC starting closed-loop camera pitch"
+                );
+                ctrl.active_pitch = Some(ActivePitch {
+                    target_deg,
+                    want_sign: if target_deg >= 0.0 { 1.0 } else { -1.0 },
+                    stick_sign: if target_deg >= 0.0 { 1.0 } else { -1.0 },
+                    speed,
+                    shots,
+                    prefix,
+                    next_shot_idx: 0,
+                    start_pitch: None,
+                    prev_pitch: None,
+                    span_deg: 45.0,
+                    sign_checked: false,
+                    stall_frames: 0,
+                    frames: 0,
+                    started_at: Instant::now(),
+                });
+                return;
+            }
+            ControlCmd::Flicker { frames, prefix } => {
+                tracing::info!(frames, prefix = %prefix.display(), "RTXPT v2 control IPC starting flicker burst");
+                ctrl.active_flicker = Some(ActiveFlicker {
+                    total_frames: frames,
+                    captured: 0,
+                    prefix,
+                });
+                return;
+            }
         }
+    }
+
+    // 5. All commands dispatched and all async ops completed -> atomically emit ack JSON!
+    if !async_ops_busy() {
+        write_control_ack(ctrl, frame);
+        ctrl.needs_ack = false;
     }
 }
 
@@ -396,10 +1116,8 @@ pub(crate) fn on_upscale_frame(render: [u32; 2], upscale: [u32; 2]) {
     let frame = state.upscale_frames;
     state.upscale_frames = frame.wrapping_add(1);
 
-    if frame.is_multiple_of(10)
-        && let Some(ref mut ctrl) = state.control
-    {
-        poll_control_file(ctrl);
+    if let Some(ref mut ctrl) = state.control {
+        step_control(ctrl, frame, render);
     }
 
     if let Some(ref mut runner) = state.suite {
@@ -419,5 +1137,76 @@ mod tests {
         assert_eq!(stages[1], SuiteStage { profile: "neeat".into(), settle_frames: 30, capture_frames: 6 });
         assert_eq!(stages[2], SuiteStage { profile: "restir-pt".into(), settle_frames: 30, capture_frames: 4 });
         assert_eq!(stages[3], SuiteStage { profile: "reference".into(), settle_frames: 64, capture_frames: 1 });
+    }
+
+    #[test]
+    fn parses_synchronous_control_batch_and_ack_path() {
+        let raw = "\
+# inner loop verification batch
+seq 42
+profile neeat
+wait 15
+probe 960 540 C:/tmp/probe.json
+dump C:/tmp/dump_neeat
+audit C:/tmp/audit.json
+shot C:/tmp/neeat.png
+probe off
+";
+        let batch = parse_control_batch(raw);
+        assert_eq!(batch.seq, Some(42));
+        assert_eq!(
+            batch.cmds,
+            vec![
+                ControlCmd::Profile("neeat".into()),
+                ControlCmd::Wait(15),
+                ControlCmd::Probe {
+                    px: Some([960, 540]),
+                    out_path: Some(PathBuf::from("C:/tmp/probe.json")),
+                },
+                ControlCmd::Dump(PathBuf::from("C:/tmp/dump_neeat")),
+                ControlCmd::Audit(PathBuf::from("C:/tmp/audit.json")),
+                ControlCmd::Shot(PathBuf::from("C:/tmp/neeat.png")),
+                ControlCmd::Probe { px: None, out_path: None },
+            ]
+        );
+        assert_eq!(
+            ack_path_for(Path::new("C:/tmp/ctrl.txt")),
+            PathBuf::from("C:/tmp/ctrl.ack.json")
+        );
+    }
+
+    #[test]
+    fn parses_closed_loop_spin_and_flicker_commands() {
+        let raw = "\
+seq 7
+spin 360 8 C:/tmp/spin_neeat 0.8
+spin -135 0 - 0.75
+flicker 8 C:/tmp/fl
+";
+        let batch = parse_control_batch(raw);
+        assert_eq!(batch.seq, Some(7));
+        assert_eq!(
+            batch.cmds,
+            vec![
+                ControlCmd::Spin {
+                    target_deg: 360.0,
+                    shots: 8,
+                    prefix: Some(PathBuf::from("C:/tmp/spin_neeat")),
+                    speed: 0.8,
+                },
+                ControlCmd::Spin {
+                    target_deg: -135.0,
+                    shots: 0,
+                    prefix: None,
+                    speed: 0.75,
+                },
+                ControlCmd::Flicker {
+                    frames: 8,
+                    prefix: PathBuf::from("C:/tmp/fl"),
+                },
+            ]
+        );
+        assert!((wrap_deg_180(350.0) - (-10.0)).abs() < 1e-4);
+        assert!((wrap_deg_180(-190.0) - 170.0).abs() < 1e-4);
     }
 }

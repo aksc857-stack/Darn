@@ -39,7 +39,7 @@ inline bool RageReconstructDepthPosW(uint2 pixelPos, float hwDepth, out float3 o
 // Reconstruct world-space position from GTA VI reverse-Z primary hardware depth at `pixelPos`.
 inline bool RageReconstructGBufferPosW(uint2 pixelPos, out float3 outPosW, out float outDist)
 {
-    return RageReconstructDepthPosW(pixelPos, t_RageDepth[pixelPos], outPosW, outDist);
+    return RageReconstructDepthPosW(pixelPos, abs(t_RageDepth[pixelPos]), outPosW, outDist);
 }
 
 PathTracer::Surface Bridge::loadSurface(
@@ -122,7 +122,48 @@ PathTracer::Surface Bridge::loadSurface(
                 // already applies exact `IOR = 1.5` dielectric `(1 - F)` inside `BxDF.hlsli:437,517`.
                 float nDotV = max(dot(glassN, V), 0.001f);
                 float fGlass = 0.04f + 0.96f * pow(saturate(1.0f - nDotV), 5.0f);
-                float3 transAlbedo = isDeltaGlass ? (glassTrans * saturate(1.0f - fGlass)) : glassTrans;
+
+                // When the background behind this glass pane is GTA VI's live ocean/water surface,
+                // pure 4K volumetric-cloud sky (`hwDepth == 0`), or distant beyond-Near-TLAS geometry
+                // (`bgDist > 220 m`, e.g. far islands/bridges), do NOT trace a transmitted ray into
+                // Near-only `SceneBVH` (which misses far islands and replaces water/clouds with a fake
+                // mirror or low-res cubemap). Instead set `transAlbedo = 0` so unmodified RTXPT traces
+                // ONLY the 3D Fresnel interior/world glass reflection (`F_glass * L_refl`) cleanly into
+                // `u_OutputColor[px]`, and `V2SkyHandoff.hlsl` composites the exact unified water /
+                // 4K-cloud / distant-island (`t_AerialTrans2D`) radiance behind the glass!
+                bool glassOverExternalBg = false;
+                if (!(hwDepth > 0.0f) || !isfinite(hwDepth))
+                {
+                    glassOverExternalBg = true;
+                }
+                else
+                {
+                    if ((flags & 4u) != 0u)
+                    {
+                        float4 wSamp = t_RageWater[pixelPos];
+                        float wD = t_RageWaterDepth[pixelPos];
+                        uint wA = (uint)round(saturate(wSamp.a) * 255.0f);
+                        if (any(wSamp.rgb > 0.0f) && (wA & 0xC0u) != 0u
+                            && wD > 0.0f && isfinite(wD)
+                            && wD >= hwDepth * 0.999f
+                            && glassDepth >= wD * 0.999f)
+                        {
+                            glassOverExternalBg = true;
+                        }
+                    }
+                    if (!glassOverExternalBg)
+                    {
+                        float3 bgPosW;
+                        float bgDist;
+                        if (RageReconstructDepthPosW(pixelPos, hwDepth, bgPosW, bgDist) && bgDist > 220.0f)
+                        {
+                            glassOverExternalBg = true;
+                        }
+                    }
+                }
+                float3 transAlbedo = glassOverExternalBg
+                    ? float3(0.0f, 0.0f, 0.0f)
+                    : (isDeltaGlass ? (glassTrans * saturate(1.0f - fGlass)) : glassTrans);
 
                 ShadingData gsd = ShadingData::make();
                 // Push primary glass surface slightly along `V` (toward the camera, guaranteed in open air)
@@ -148,7 +189,7 @@ PathTracer::Surface Bridge::loadSurface(
                 // `deltaLobes[0] = deltaTransmission` (`P1 = 1`), `deltaLobes[1] = deltaReflection` (`P1 = 2`).
                 // Heavily smoked automotive glass (`max(T) < 0.22`) favors the crisp reflection layer as
                 // dominant; clear/tinted glass & taillight lenses favor transmission through to the 3D interior.
-                gsd.shadingFlags.setPSDDominantDeltaLobeP1((maxT < 0.22f) ? 2u : 1u);
+                gsd.shadingFlags.setPSDDominantDeltaLobeP1((glassOverExternalBg || maxT < 0.22f) ? 2u : 1u);
                 gsd.SetIoR(1.0f, (lpfloat)1.5f);
 
                 StandardBSDFData gdata = StandardBSDFData::make(
@@ -216,6 +257,8 @@ PathTracer::Surface Bridge::loadSurface(
     // AND on depth-snapped primary G-buffer hits (which overwrite `posW` & `faceN` directly).
     float3 triW0 = posW, triW1 = posW, triW2 = posW;
     float3 faceN = V;
+    g_DarnerUncutLidInstance = 0xFFFFFFFFu;
+    g_DarnerInsideSealedBox = false;
     bool hasTriVerts = false;
 
     RageDecodedMaterial mat = (RageDecodedMaterial)0;
@@ -263,54 +306,18 @@ PathTracer::Surface Bridge::loadSurface(
     const float waterZRel = asfloat(g_MiniConst.params3.x);
     const float3 rayOrigW = WorldRayOrigin();
 
-    // Water surface behind primary glass (`isGlassTransmitted`) or open doorway when GTA VI culled
-    // `t_RageWater` indoors: never snap straight through sea level onto the dry underwater seabed!
-    if ((pathVertexIndex == 1 || isGlassTransmitted) && useGBufferPrimary && hasAnalyticOcean
+    // Fallback analytic sea plane ONLY when GTA VI culled `t_RageWater` indoors (no live water
+    // surface behind glass) and a primary/transmitted ray dives below sea level onto dry seabed.
+    // Live water behind glass is handled natively via `glassOverExternalBg` -> `V2SkyHandoff.hlsl`
+    // (100% exact native GTA VI water SSS/transmission/caustics + `V2WaterReflCS`, zero fake mirror!).
+    // Under Arch 2A Stage 3 (`(miniFlags & 131072u) != 0`), water has not been drawn yet so
+    // `hasWaterTex == false`; NEVER replace underwater seabed with an analytic sky mirror at Stage 3
+    // because Stage 5+ `cad2edef5ecea3ba` reads our path-traced seabed from `primary_color` (`t424`)!
+    const bool isStage3Opaque = (g_MiniConst.params2.z & 131072u) != 0u;
+    if (!isStage3Opaque && (pathVertexIndex == 1 || isGlassTransmitted) && useGBufferPrimary && hasAnalyticOcean
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
-        float hwD0 = t_RageDepth[pixelPos];
-        if (!isfinite(hwD0) || hwD0 < 0.0f)
-            hwD0 = 0.0f;
-        bool useLiveWaterBehindGlass = false;
-        if (isGlassTransmitted && hasWaterTex)
-        {
-            float4 wSample = t_RageWater[pixelPos];
-            float wDepth = t_RageWaterDepth[pixelPos];
-            uint wAlpha = (uint)round(saturate(wSample.a) * 255.0f);
-            if (any(wSample.rgb > 0.0f) && (wAlpha & 0xC0u) != 0u
-                && wDepth > 0.0f && isfinite(wDepth)
-                && wDepth >= hwD0 * 0.999f)
-            {
-                float3 wPosW;
-                float wDist;
-                if (RageReconstructDepthPosW(pixelPos, wDepth, wPosW, wDist) && wDist > glassFrontDist + 0.02f)
-                {
-                    float3 waveN = RageDecodeWaterOct24(wSample.rgb);
-                    if (dot(waveN, V) < 0.0f)
-                        waveN = float3(0.0f, 0.0f, 1.0f);
-                    float nDotVw = saturate(dot(V, waveN));
-                    float fw = 1.0f - nDotVw;
-                    float fw2 = fw * fw;
-                    float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
-                    float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
-                    float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
-                    posW = wPosW;
-                    faceN = float3(0.0f, 0.0f, 1.0f);
-                    mat.normalW = waveN;
-                    mat.diffuse = float3(0.0f, 0.0f, 0.0f);
-                    mat.transmissionColor = float3(0.0f, 0.0f, 0.0f);
-                    mat.specularF0 = float3(0.02f, 0.02f, 0.02f);
-                    mat.roughness = 0.0f;
-                    mat.metallic = 0.0f;
-                    mat.translucency = 0.0f;
-                    mat.emissive = deepWater * (1.0f - fWater);
-                    hitAnalyticWater = true;
-                    usedGBuffer = true;
-                    useLiveWaterBehindGlass = true;
-                }
-            }
-        }
-        if (!useLiveWaterBehindGlass && rayOrigW.z > waterZRel + 0.02f && rayDir.z < -1e-4f)
+        if (!hasWaterTex && rayOrigW.z > waterZRel + 0.02f && rayDir.z < -1e-4f)
         {
             float3 gTestPos;
             float gTestDist;
@@ -319,7 +326,7 @@ PathTracer::Surface Bridge::loadSurface(
             if (gBelowSea)
             {
                 float tWater = (waterZRel - rayOrigW.z) / rayDir.z;
-                float minT = (isGlassTransmitted || hasWaterTex) ? 0.05f : 3.0f;
+                float minT = isGlassTransmitted ? 0.05f : 3.0f;
                 if (tWater > minT && (!isGlassTransmitted ? (tWater < gTestDist) : (glassFrontDist + tWater < gTestDist)))
                 {
                     posW = rayOrigW + rayDir * tWater;
@@ -330,8 +337,9 @@ PathTracer::Surface Bridge::loadSurface(
                     float fw = 1.0f - nDotVw;
                     float fw2 = fw * fw;
                     float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
-                    float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
-                    float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
+                    float3 liveOceanAmb = Bridge::HasEnvMap()
+                        ? Bridge::CreateEnvMap().Eval(float3(rayDir.xy, -max(abs(rayDir.z), 0.15f)), 3.0f)
+                        : float3(0.0f, 0.0f, 0.0f);
                     faceN = float3(0.0f, 0.0f, 1.0f);
                     mat.normalW = waveN;
                     mat.diffuse = float3(0.0f, 0.0f, 0.0f);
@@ -340,7 +348,7 @@ PathTracer::Surface Bridge::loadSurface(
                     mat.roughness = 0.0f;
                     mat.metallic = 0.0f;
                     mat.translucency = 0.0f;
-                    mat.emissive = deepWater * (1.0f - fWater);
+                    mat.emissive = liveOceanAmb * (1.0f - fWater);
                     hitAnalyticWater = true;
                     usedGBuffer = true;
                 }
@@ -362,6 +370,13 @@ PathTracer::Surface Bridge::loadSurface(
                 t_RageExtra4[pixelPos],
                 V,
                 t_RageWetness[pixelPos]);
+            if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR)
+            {
+                // Exact retail `a944b2f7:@000CB0..@000FD0`: combine `hairAO` with 16-tap screen-space
+                // depth groove visibility (`ssHairVis`) so `sqrt(darnerAux) == sqrt(hairAO * ssHairVis)`
+                // carves GTA VI's 5.67x vertical strand ridge-vs-groove contrast into `evalHairIndirect`!
+                mat.darnerAux = saturate(mat.darnerAux * RageEvalSsHairVis(pixelPos));
+            }
             usedGBuffer = true;
             // Snap handling between LOD0 raster G-buffer (`gbufDist`) and `SceneBVH` (`hitT`):
             // - When `SceneBVH` is BEHIND the LOD0 surface (`hitT > gbufDist + tol`), or much closer
@@ -376,7 +391,11 @@ PathTracer::Surface Bridge::loadSurface(
             float bvhInFront = gbufDist - hitT;
             bool glassOverwroteDepth = isGlassTransmitted && (gbufDist <= glassFrontDist + 0.015f);
             bool recessedInsideCoarseBvh = false;
-            if (!isGlassTransmitted && (bvhInFront > tol) && (bvhInFront <= 0.35f) && frontFacing)
+            bool bvhHitIsGlass = ((t_RageRouting.Load((routeIdx & 0x3FFFu) * 116u) & 0x4000u) != 0u);
+            // Tighten coarse-BVH micro-fold containment to true 2.5 cm cloth/quilt folds (`<= 0.025 m`)
+            // and NEVER trigger behind transparent glass (`word0 & 0x4000`): deeper recessed sinks/tubs
+            // and microwave cavities stay at their true 3D depth and escape uncut lids via back-face cull!
+            if (!isGlassTransmitted && !bvhHitIsGlass && (bvhInFront > tol) && (bvhInFront <= 0.025f) && frontFacing)
             {
                 // Exact multi-layer containment test (handles nested/overlapping bed quilts, sheets,
                 // and mattresses with zero magic distance thresholds):
@@ -412,6 +431,18 @@ PathTracer::Surface Bridge::loadSurface(
                 }
             }
             bool depthSnapped = (isGlassTransmitted && !glassOverwroteDepth) || (!isGlassTransmitted && ((hitT - gbufDist) > tol || (bvhInFront > tol && !recessedInsideCoarseBvh)));
+            if (pathVertexIndex == 1 && !isGlassTransmitted && !bvhHitIsGlass && depthSnapped
+                && bvhInFront > 0.025f && bvhInFront < 0.60f)
+            {
+                float3 pHitFaceN;
+                if (RageLoadTriangleFaceNormal(instanceIndex, geometryIndex, triangleIndex, ObjectToWorld3x4(), pHitFaceN))
+                {
+                    if (abs(pHitFaceN.z) > 0.5f)
+                        g_DarnerUncutLidInstance = instanceIndex;
+                    else if (bvhInFront > 0.05f)
+                        g_DarnerInsideSealedBox = true;
+                }
+            }
             if (depthSnapped)
             {
                 // Push snapped primary G-buffer surfaces slightly toward the camera (`V`, guaranteed in open
@@ -506,7 +537,7 @@ PathTracer::Surface Bridge::loadSurface(
                     }
                 }
             }
-#if DARNER_ENABLE_FORENSIC_PROBE
+#if (PATH_TRACER_MODE == PT_DENOISING_LAYERS_BUILD || PATH_TRACER_MODE == PT_REFERENCE)
             if (enableMatAudit && !isGlassTransmitted && (mat.matId != 0u || ((pixelPos.x & 3u) == 0u && (pixelPos.y & 3u) == 0u)))
             {
                 float4 g0 = t_RageAlbedo[pixelPos];
@@ -571,8 +602,9 @@ PathTracer::Surface Bridge::loadSurface(
                 float fw = 1.0f - nDotVw;
                 float fw2 = fw * fw;
                 float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
-                float3 zenSky = Bridge::HasEnvMap() ? Bridge::CreateEnvMap().Eval(float3(0.0f, 0.0f, 1.0f), 2.0f) : float3(0.0f, 0.0f, 0.0f);
-                float3 deepWater = float3(0.015f, 0.058f, 0.072f) * zenSky * 0.318309886f;
+                float3 liveOceanAmb = Bridge::HasEnvMap()
+                    ? Bridge::CreateEnvMap().Eval(float3(rayDir.xy, -max(abs(rayDir.z), 0.15f)), 3.0f)
+                    : float3(0.0f, 0.0f, 0.0f);
                 faceN = float3(0.0f, 0.0f, 1.0f);
                 mat.normalW = waveN;
                 mat.diffuse = float3(0.0f, 0.0f, 0.0f);
@@ -581,7 +613,7 @@ PathTracer::Surface Bridge::loadSurface(
                 mat.roughness = 0.0f;
                 mat.metallic = 0.0f;
                 mat.translucency = 0.0f;
-                mat.emissive = deepWater * (1.0f - fWater);
+                mat.emissive = liveOceanAmb * (1.0f - fWater);
                 hitAnalyticWater = true;
             }
         }
@@ -684,6 +716,83 @@ PathTracer::Surface Bridge::loadSurface(
         }
     }
 
+    // Update per-path GTA VI interior weight & origin for `Bridge::CreateEnvMap()` (`s0[+0x148]`
+    // interior sky tint & `s48[+0x71C..+0x728]` sky scale) and `flags_r18` bits 20/21 light gating.
+    if (usedGBuffer && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
+    }
+    else if (!hitAnalyticWater)
+    {
+        float secIw = RageReadSecondaryInteriorWeight(instanceIndex);
+        // Keep interior status sticky across indoor props/furniture legs/floor cables (`roomId == 0`)
+        // unless the scatter ray actually crossed a `0x1000` MLO portal quad or transmitted out a window!
+        if (g_DarnerPathInteriorWeight > 0.5f && !g_DarnerLastScatterCrossedPortal)
+            g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, secIw);
+        else
+            g_DarnerPathInteriorWeight = secIw;
+    }
+    else
+    {
+        g_DarnerPathInteriorWeight = 0.0f;
+    }
+    g_DarnerPathOriginW = posW;
+    g_DarnerScatterBlockedInteriorSky = false;
+
+    // On secondary bounce hits that land on an on-screen `RAGE_MAT_EMISSIVE` primary surface
+    // (e.g. live playing Bink TV screen `matId == 24`, monitors, lit bulbs written into `Extra4`
+    // RGB9E5 by `TL_PS_PBR_MATERIAL_EMISSIVE`), inject the exact live frame-N HDR self-emissive
+    // radiance whenever 3D depth matches tightly (zero bleed onto occluded surfaces behind the TV!).
+    if (!usedGBuffer && !hitAnalyticWater)
+    {
+        float4 emClip = mul(float4(posW, 1.0f), g_Const.view.matWorldToClip);
+        if (emClip.w > 1e-4f)
+        {
+            float3 emNdc = emClip.xyz / emClip.w;
+            float2 emUv = float2(emNdc.x * 0.5f + 0.5f, 0.5f - emNdc.y * 0.5f);
+            if (emUv.x >= 0.0f && emUv.x < 1.0f && emUv.y >= 0.0f && emUv.y < 1.0f)
+            {
+                uint2 emMaxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
+                uint2 emPx = min(uint2(emUv * g_Const.view.viewportSize), emMaxPx);
+                float emHwD = abs(t_RageDepth[emPx]);
+                if (emHwD > 0.0f && abs(emNdc.z - emHwD) <= max(emHwD * 0.04f, 2e-4f))
+                {
+                    uint emMatId = (uint)round(saturate(t_RageAlbedo[emPx].a) * 255.0f) & 31u;
+                    uint emFlags = RageDecodeMatFlags(emMatId);
+                    if (((emFlags & RAGE_MAT_EMISSIVE) != 0u) && ((emFlags & RAGE_MAT_CLEARCOAT) == 0u))
+                    {
+                        float3 primEm = RageDecodeRgb9e5(t_RageExtra4[emPx]);
+                        if (any(primEm > 1e-4f))
+                            mat.emissive = max(mat.emissive, min(primEm, 50.0f.xxx));
+                    }
+                    else if (RageIsThinTranslucentMat(emMatId))
+                    {
+                        // Secondary bounce rays hitting an on-screen translucent curtain, lampshade,
+                        // bamboo blind, or foliage (`matId 5/2/27`) inherit live G-buffer thin-sheet
+                        // translucency & albedo so sunlit green curtains bounce green transmitted light
+                        // and backlit lampshades bounce warm golden light into the room!
+                        float emTrans = saturate(t_RageSpecular[emPx].a);
+                        if (emTrans > 0.004f)
+                        {
+                            mat.diffuse = t_RageAlbedo[emPx].rgb;
+                            if (emMatId == 5u)
+                            {
+                                mat.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
+                                mat.darnerAux = emTrans;
+                                mat.darnerParam6 = 0u;
+                                mat.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+                            }
+                            else
+                            {
+                                mat.translucency = max(mat.translucency, saturate(2.0f * emTrans));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     ShadingData sd = ShadingData::make();
     sd.posW = posW;
     sd.toPrevPosW = float3(0.0f, 0.0f, 0.0f);
@@ -695,12 +804,14 @@ PathTracer::Surface Bridge::loadSurface(
     // require the SMOOTH interpolated normal (`mat.normalW` on primary G-buffer surfaces, never the coarse
     // faceted BVH triangle `faceN`!) with a small grazing fade (`0.03`) on OPAQUE surfaces.
     // CRITICAL (`PathTracerNEE.hlsli:215-216`): `ComputeLowGrazingAngleFalloff(L, geoN, k, 2k)` returns `0.0`
-    // for all back-hemisphere directions (`dot(L, geoN) <= k`), so thin translucent surfaces (`mat.translucency > 0`,
-    // e.g. backlit palm fronds, foliage, curtains, lampshades) MUST pass `0.0f` or 100% of direct sun & sky
-    // `DiffuseTransmission` NEE is zeroed out!
-    // Smooth curved-terminator fade (`0.10` on thick opaque skin noses/cheeks/arms where `Extra4.a == 0`,
-    // `0.0` on thin backlit ears/foliage/curtains/hair so back-hemisphere NEE is never culled, `0.03` elsewhere).
-    float termK = (mat.translucency > 0.0f || hitAnalyticWater || mat.matId == 6u)
+    // for all back-hemisphere directions (`dot(L, geoN) <= k`), so thin translucent surfaces (`mat.translucency > 0`
+    // OR `DARNER_BSDF_CLASS_SHEEN` with `darnerAux > 0.004`, e.g. backlit palm fronds, bamboo blinds, lampshades,
+    // curtains) MUST pass `0.0f` or 100% of direct sun & local-bulb backlit NEE is zeroed out!
+    bool isThinTrans = (mat.translucency > 0.0f)
+        || (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f);
+    g_DarnerCurVertexThinTrans = isThinTrans;
+    g_DarnerCurVertexN = mat.normalW;
+    float termK = (isThinTrans || hitAnalyticWater || mat.matId == 6u)
         ? 0.0f
         : ((mat.matId == 29u) ? 0.10f : 0.03f);
     sd.SetGeometryNormalAndShadowTerminatorK(usedGBuffer ? ((mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW) : faceN, termK);
@@ -720,7 +831,7 @@ PathTracer::Surface Bridge::loadSurface(
     float posErrorScale = max(max(abs(posW.x), max(abs(posW.y), abs(posW.z))), 4.0f);
     sd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, posErrorScale);
     sd.shadingFlags = ShadingFlags::make();
-    sd.shadingFlags.setThinSurface(mat.translucency > 0.0f);
+    sd.shadingFlags.setThinSurface(isThinTrans);
     sd.shadingFlags.setNestedPriority(1u);
     sd.shadingFlags.setActiveLobes((uint)LobeType::All);
     if (hitAnalyticWater)
@@ -884,12 +995,17 @@ void Bridge::ExportSurface(const PathState path, PathTracer::Surface surface, fl
     if (useGBufferPrimary && path.getVertexIndex() == 1
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
-        float hwDepth = t_RageDepth[pixelPos];
+        float hwDepth = abs(t_RageDepth[pixelPos]);
         if (hwDepth > 0.0f && isfinite(hwDepth))
         {
             depthOut = hwDepth;
-            float2 mvScale = asfloat(g_MiniConst.params1.xy);
-            mvOut = float3(t_RageMotion[pixelPos] * mvScale, 0.0f);
+            // Only overwrite BuildLayers' exact pixel-space `motionVectors` when `t_RageMotion` is
+            // actually bound (bit 21 = 2097152u); never clobber `u_MotionVectors` with `(0, 0)`!
+            if ((g_MiniConst.params2.z & 2097152u) != 0u)
+            {
+                float2 mvScale = asfloat(g_MiniConst.params1.xy);
+                mvOut = float3(t_RageMotion[pixelPos] * mvScale, 0.0f);
+            }
         }
     }
     if (depthOut == 0.0f)

@@ -72,7 +72,14 @@ inline bool DarnerSharcGetCachedRadiance(
 #endif
     bool ok = SharcGetCachedRadiance(sharcParameters, hitAnchored, radiance, skipResponsiveLighting);
     if (ok)
+    {
         radiance *= fromCache;
+        // Never early-terminate `rtxpt_fill` to literal `[0,0,0]` from an under-trained SHaRC
+        // voxel (e.g. frosted-window exterior bounces where sparse 6x6 training rays missed the
+        // Sun): fall through cleanly to real Bounce-1+ NEE and Bounce 2-4!
+        if (!any(radiance > 1e-5f))
+            return false;
+    }
     return ok;
 }
 

@@ -1365,6 +1365,49 @@ pub(crate) fn clear_to_zero(list: &HostList, image: &ID3D12Resource, format: win
     true
 }
 
+/// Clears a raw UAV buffer (`byte_size` must be a multiple of 4) to zero in `list` and emits a UAV barrier.
+/// Replaces the list's descriptor heaps; the caller must rebind its own heaps afterwards.
+pub(crate) fn clear_buffer_to_zero(list: &HostList, buffer: &ID3D12Resource, byte_size: u64) -> bool {
+    let num_dwords = u32::try_from(byte_size / 4).ok().filter(|&n| n > 0);
+    let Some(num_dwords) = num_dwords else { return false };
+    let Some(clearer) = clearer() else { return false };
+    let Some(host) = host() else { return false };
+    let slot = clearer.next.fetch_add(1, AtomicOrdering::Relaxed) % u64::from(CLEAR_SLOTS);
+    let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: num_dwords,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    let at = |heap: &ID3D12DescriptorHeap| {
+        // SAFETY: a plain query of a live heap.
+        unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + slot as usize * clearer.step
+    };
+    let (visible, hidden) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at(&clearer.visible) }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at(&clearer.hidden) });
+    // SAFETY: a plain query of a live heap.
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: unsafe { clearer.visible.GetGPUDescriptorHandleForHeapStart() }.ptr + slot * clearer.step as u64,
+    };
+    let l = &list.list;
+    list.keep(buffer);
+    // SAFETY: an open list; a live buffer kept by `list`; process-lifetime clearer heaps.
+    unsafe {
+        host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&view), visible);
+        host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&view), hidden);
+        l.SetDescriptorHeaps(&[Some(clearer.visible.clone())]);
+        l.ClearUnorderedAccessViewUint(gpu, hidden, buffer, &[0u32; 4], &[]);
+    }
+    uav_barrier(l);
+    true
+}
+
 /// Integer-format twin of [`clear_to_zero`] for `R32_UINT` (e.g. packed RGB9E5 reflection outputs).
 pub(crate) fn clear_to_zero_uint(list: &HostList, image: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
     let Some(clearer) = clearer() else { return false };

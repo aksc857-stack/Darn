@@ -3453,7 +3453,9 @@ impl State {
                 _ => 0,
             };
             if avg_lum_h != 0 {
-                if crate::rtxpt_v2::is_enabled() {
+                if crate::rtxpt_v2::is_enabled()
+                    && !crate::rtxpt_v2::execute::arch2a_stage3_active_for_exposure()
+                {
                     crate::rtxpt_v2::frame_inputs::inject_rtxpt_avg_lum(list, avg_lum_h);
                 } else {
                     crate::rtxpt_v2::frame_inputs::probe_stock_avg_lum(list, avg_lum_h);
@@ -3502,6 +3504,14 @@ impl State {
                     crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp);
                 }
             }
+        }
+        if crate::rtxpt_v2::is_enabled()
+            && crate::rtxpt_v2::skip_rage_rt_mode() != 0
+            && p.stages
+                .iter()
+                .any(|s| (s.shader.lighting.rtxpt_v2_decomm & crate::rtxpt_v2::DECOMM_GRAPHICS_WATER_RESOLVE) != 0)
+        {
+            self.clear_water_resolve_sun_shadow_srv(list);
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
@@ -4679,6 +4689,18 @@ impl State {
             self.clear_miss_image(list, p);
             return;
         }
+        if ![x, y, z].contains(&0)
+            && crate::rtxpt_v2::is_enabled()
+            && crate::rtxpt_v2::arch2a_enabled()
+            && let Some(stage) = p.stages.first()
+            && matches!(
+                stage.shader.hash.as_str(),
+                "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b"
+            )
+            && self.try_replace_glass_trans_prefilter(list, stage.shader.hash.as_str())
+        {
+            return;
+        }
         if p.stages
             .first()
             .is_some_and(|stage| {
@@ -4749,7 +4771,9 @@ impl State {
                 self.note_water_owner();
             }
             if crate::dlss::rr::glass::requested()
-                && p.stages.first().is_some_and(|stage| stage.shader.hash == "1069ceb574bc92ca")
+                && p.stages.first().is_some_and(|stage| {
+                    matches!(stage.shader.hash.as_str(), "1069ceb574bc92ca" | "068786c4b7e04851")
+                })
             {
                 self.note_glass();
             }
@@ -5018,9 +5042,11 @@ impl State {
                         }
                     })
                 });
-                let mut raw = [0; 4];
-                if crate::host::read_into((address + 0x264) as *const u8, &mut raw) {
-                    bias = f32::from_le_bytes(raw);
+                if frame_gpu.is_none() {
+                    let mut raw = [0; 4];
+                    if crate::host::read_into((address + 0x264) as *const u8, &mut raw) {
+                        bias = f32::from_le_bytes(raw);
+                    }
                 }
             }
             let radiance = match crate::descriptor::view(water + 16 * 4) {
@@ -5041,6 +5067,125 @@ impl State {
         }
     }
 
+    /// Replaces GTA VI's Karis-weighted frosted-glass transmission prefilter (`2da4beb386509b77`)
+    /// and separable Gaussian blur (`3d002bca51069e01` X / `f753697c1c03772b` Y) with unbiased
+    /// linear passes under RTXPT v2 Arch 2A so 1-spp Stage-3 radiance never collapses 14x-40x to
+    /// cold blue or shimmers behind frosted windows, headlights, and terrariums.
+    fn try_replace_glass_trans_prefilter(&mut self, list: &HostList, hash: &str) -> bool {
+        let Some(&Root::Table(table1)) = self.roots_ref(true).get(1) else {
+            return false;
+        };
+        let resolve_srv = |off: u64| -> Option<(ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
+            let view = crate::descriptor::view(table1 + off)?;
+            let resolved = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let View::Shader(res, opt_words) = resolved else { return None };
+            let host = crate::dlss::input_resource(list, res as This)
+                .or_else(|| crate::resource::host_resource(res as This))?;
+            let desc = opt_words.as_ref().map(crate::descriptor::host::srv_desc);
+            Some((host.clone(), desc))
+        };
+        let resolve_uav = |off: u64| -> Option<(usize, ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>)> {
+            let view = crate::descriptor::view(table1 + off)?;
+            let resolved = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let View::Unordered(res, _, opt_words) = resolved else { return None };
+            let host = crate::resource::host_resource(res as This)?.clone();
+            let desc = opt_words.as_ref().map(crate::descriptor::host::uav_desc);
+            Some((res, host, desc))
+        };
+        let ok_uav_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let ensure_uav_layout = |res_id: usize, host: &ID3D12Resource| -> Option<crate::barriers::Texture> {
+            if lighting::layout_holds(list, res_id, &ok_uav_layouts) {
+                return None;
+            }
+            let cur_layout = crate::resource::host_copy(res_id as This)
+                .and_then(|c| list.layout_now(&c))?;
+            let pair = crate::barriers::around(
+                host,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+
+        let ok = if hash == "2da4beb386509b77" {
+            let Some(glass_depth) = resolve_srv(0x00) else { return false };
+            let Some(primary_color) = resolve_srv(0x20) else { return false };
+            let Some(opaque_depth) = resolve_srv(0x40) else { return false };
+            // Non-sequential retail UAV order (`2da4beb386509b77`):
+            // +0xa0=Mip0, +0xc0=Mip1, +0x80=Mip2, +0x100=Mip3, +0x60=Mip4, +0xe0=Mip5.
+            let raw_mips = [
+                resolve_uav(0xa0),
+                resolve_uav(0xc0),
+                resolve_uav(0x80),
+                resolve_uav(0x100),
+                resolve_uav(0x60),
+                resolve_uav(0xe0),
+            ];
+            let mut brackets: Vec<crate::barriers::Texture> = Vec::new();
+            let mut seen_ids: Vec<usize> = Vec::new();
+            for item in raw_mips.iter().flatten() {
+                if !seen_ids.contains(&item.0) {
+                    seen_ids.push(item.0);
+                    if let Some(b) = ensure_uav_layout(item.0, &item.1) {
+                        brackets.push(b);
+                    }
+                }
+            }
+            let mip_refs: [Option<(&ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>)>; 6] =
+                std::array::from_fn(|i| raw_mips[i].as_ref().map(|(_, r, d)| (r, *d)));
+            let ran = crate::rtxpt_v2::execute::record_glass_trans_prefilter_mip(
+                list,
+                (&primary_color.0, primary_color.1),
+                (&opaque_depth.0, opaque_depth.1),
+                (&glass_depth.0, glass_depth.1),
+                &mip_refs,
+            );
+            for b in &brackets {
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(b));
+            }
+            if ran {
+                once!("RTXPT v2: replaced Karis frosted-glass prefilter (2da4beb386509b77) with unbiased linear 6-mip prefilter");
+            }
+            ran
+        } else {
+            let vertical = hash == "f753697c1c03772b";
+            let Some(src) = resolve_srv(0x20) else { return false };
+            let Some((dst_id, dst_res, dst_desc)) = resolve_uav(0x40) else { return false };
+            let bracket = ensure_uav_layout(dst_id, &dst_res);
+            let ran = crate::rtxpt_v2::execute::record_glass_trans_blur(
+                list,
+                (&src.0, src.1),
+                (&dst_res, dst_desc),
+                vertical,
+            );
+            if let Some(b) = bracket {
+                crate::barriers::record_known(&list.list7, std::slice::from_ref(&b));
+            }
+            if ran {
+                if vertical {
+                    once!("RTXPT v2: replaced Karis frosted-glass GaussianY (f753697c1c03772b) with unbiased linear blur");
+                } else {
+                    once!("RTXPT v2: replaced Karis frosted-glass GaussianX (3d002bca51069e01) with unbiased linear blur");
+                }
+            }
+            ran
+        };
+        if ok {
+            self.after_foreign(list);
+        }
+        ok
+    }
+
     /// Preserves live RTXPT v2 metadata captures and zeroes superseded water reflection outputs
     /// when a redundant RAGE compute pass is skipped under RTXPT v2.
     fn on_skip_rage_compute(&mut self, list: &HostList, p: &HostPipeline) {
@@ -5053,34 +5198,345 @@ impl State {
         if crate::dlss::rr::water::requested() && matches!(hash, "11276d0c8bbe180a" | "049459e0c78e0d50") {
             self.note_water();
         }
-        if crate::dlss::rr::glass::requested() && hash == "1069ceb574bc92ca" {
+        if crate::dlss::rr::glass::requested()
+            && matches!(hash, "1069ceb574bc92ca" | "068786c4b7e04851")
+        {
             self.note_glass();
         }
         if hash == "441c0b3940ddfa2d" {
             self.clear_water_resolve_outputs(list);
-        } else if hash == "cad2edef5ecea3ba" {
-            self.clear_water_transmission_output(list);
+        } else if matches!(hash, "1069ceb574bc92ca" | "068786c4b7e04851") {
+            self.clear_alpha_resolve_output(list);
+        } else if hash == "191ecaed66eea3b1" {
+            self.clear_water_sun_shadow_output(list);
+        } else if (stage.shader.lighting.rtxpt_v2_decomm & crate::rtxpt_v2::DECOMM_COMPUTE_WATER_SUN_SHADOW) != 0 {
+            self.clear_water_sun_shadow_downsampled(list);
         }
     }
 
-    /// Zero-clears the skipped water transmission composite (`cad2edef5ecea3ba`) output UAV
-    /// (`roots[1] + 64*4`) so GTA VI's water composite pixel shader receives deterministic zero
-    /// transmission (never stale VRAM from prior frames) and `V2SkyHandoff.hlsl` composites
-    /// path-traced seabed + physical Beer-Lambert underwater volume scattering cleanly.
-    fn clear_water_transmission_output(&mut self, list: &HostList) {
+    /// Zero-clears the exact `(sunShadow, cloudShadow)` texture bound at `roots[1] + 0x160` (`t81`)
+    /// right before the native water deferred resolve pixel shader draws, once per frame, so it
+    /// never injects unshadowed direct-sun specular over distant island reflections (while
+    /// `V2SkyHandoff.hlsl` adds exact Near+Far-TLAS ray-traced direct-sun Beckmann specular).
+    fn clear_water_resolve_sun_shadow_srv(&mut self, list: &HostList) {
         use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_TYPELESS,
+            DXGI_FORMAT_R8_UNORM,
         };
-        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
-            once!("RTXPT v2: cad2edef5ecea3ba skipped clear (roots[1] is not a table)");
+        let Some(Root::Table(table1)) = self.roots_ref(false).get(1) else {
             return;
         };
-        let Some(view) = crate::descriptor::view(*table + 64 * 4) else {
+        let Some(view) = crate::descriptor::view(*table1 + 0x160) else {
+            return;
+        };
+        let resolved = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match resolved {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return,
+        };
+        static LAST_CLEARED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let cur_frame = crate::queue::presented();
+        if LAST_CLEARED_FRAME.swap(cur_frame, Ordering::Relaxed) == cur_frame {
+            return;
+        }
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        // SAFETY: live D3D12 host resource.
+        let desc = unsafe { host.GetDesc() };
+        let ok_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+            None
+        } else {
+            let cur_layout = crate::resource::host_copy(resource as This)
+                .and_then(|c| list.layout_now(&c))
+                .unwrap_or(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+            let pair = crate::barriers::around(
+                host,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            match desc.Format {
+                DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8_UNORM)
+                }
+                DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8_UNORM)
+                }
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8B8A8_UNORM)
+                }
+                DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16_FLOAT)
+                }
+                DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16_FLOAT)
+                }
+                DXGI_FORMAT_R16G16_UNORM => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16_UNORM)
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                }
+                DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R10G10B10A2_UNORM)
+                }
+                DXGI_FORMAT_R11G11B10_FLOAT => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if let Some(back) = bracket {
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+        }
+        static LOGGED_WSS_SRV: std::sync::Once = std::sync::Once::new();
+        LOGGED_WSS_SRV.call_once(|| {
+            tracing::info!(
+                width = desc.Width,
+                height = desc.Height,
+                fmt = desc.Format.0,
+                flags = desc.Flags.0,
+                cleared = did,
+                "RTXPT v2 water resolve t81 (roots[1]+0x160) sun-shadow mask pre-clear"
+            );
+        });
+        if did {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Zero-clears the skipped downsampled water sun-shadow mask (`roots[1] + 0x0`) once per frame
+    /// so the native water composite receives deterministic `sunShadow = 0` (preventing unshadowed
+    /// direct sun specular from washing out distant island reflections), while `V2SkyHandoff.hlsl`
+    /// evaluates exact Near+Far-TLAS ray-traced direct sun Beckmann specular.
+    fn clear_water_sun_shadow_downsampled(&mut self, list: &HostList) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM,
+        };
+        let Some(Root::Table(table1)) = self.roots_ref(true).get(1) else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(*table1) else {
             return;
         };
         let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+            return;
+        };
+        static LAST_CLEARED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let cur_frame = crate::queue::presented();
+        if LAST_CLEARED_FRAME.swap(cur_frame, Ordering::Relaxed) == cur_frame {
+            return;
+        }
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        let ok_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+            None
+        } else {
+            let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
+                return;
+            };
+            let pair = crate::barriers::around(
+                host,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+        // SAFETY: live D3D12 host resource.
+        let desc = unsafe { host.GetDesc() };
+        // Zero-clear the skipped downsampled `(sunShadow, cloudShadow)` mask (`roots[1]+0x0`,
+        // `960x544 R8G8_UNORM`) so the water deferred resolve (`roots[1]+0x160`) never injects
+        // unshadowed direct sun specular (`V2SkyHandoff.hlsl` traces Near+Far TLAS Beckmann
+        // sun specular). `5dc3b25986622949` does NOT read this mask (it evaluates live 4-cascade
+        // hardware Sun CSM `t436`, cloud shadow `t147`, and heightfield shadow `t216` directly).
+        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            match desc.Format {
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8B8A8_UNORM)
+                }
+                DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8_UNORM)
+                }
+                DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16_FLOAT)
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                }
+                DXGI_FORMAT_R11G11B10_FLOAT => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if let Some(back) = bracket {
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+        }
+        if did {
+            static LOGGED_WSS_DS: std::sync::Once = std::sync::Once::new();
+            LOGGED_WSS_DS.call_once(|| {
+                tracing::info!(
+                    width = desc.Width,
+                    height = desc.Height,
+                    fmt = desc.Format.0,
+                    "RTXPT v2 zero-cleared skipped downsampled water sun-shadow mask (roots[1]+0x0)"
+                );
+            });
+            self.after_foreign(list);
+        }
+    }
+
+    /// Zero-clears the skipped tiled sun-shadow alpha/water mask (`191ecaed66eea3b1` `roots[0] + 0x7C0`)
+    /// once per frame so no stale shadow-mask values persist across frames while RTXPT v2 skips it.
+    fn clear_water_sun_shadow_output(&mut self, list: &HostList) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM,
+        };
+        let Some(Root::Table(scene)) = self.roots_ref(true).first() else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(*scene + 0x7C0) else {
+            return;
+        };
+        let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+            return;
+        };
+        static LAST_CLEARED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let cur_frame = crate::queue::presented();
+        if LAST_CLEARED_FRAME.swap(cur_frame, Ordering::Relaxed) == cur_frame {
+            return;
+        }
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        let ok_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let bracket = if lighting::layout_holds(list, resource, &ok_layouts) {
+            None
+        } else {
+            let Some(cur_layout) = crate::resource::host_copy(resource as This).and_then(|c| list.layout_now(&c)) else {
+                return;
+            };
+            let pair = crate::barriers::around(
+                host,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+        // SAFETY: live D3D12 host resource.
+        let desc = unsafe { host.GetDesc() };
+        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            match desc.Format {
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8B8A8_UNORM)
+                }
+                DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8G8_UNORM)
+                }
+                DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16_FLOAT)
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                }
+                DXGI_FORMAT_R11G11B10_FLOAT => {
+                    crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if let Some(back) = bracket {
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+        }
+        if did {
+            static LOGGED_WSS: std::sync::Once = std::sync::Once::new();
+            LOGGED_WSS.call_once(|| {
+                tracing::info!(
+                    width = desc.Width,
+                    height = desc.Height,
+                    fmt = desc.Format.0,
+                    "RTXPT v2 zero-cleared skipped water sun-shadow mask (191ecaed66eea3b1 +0x7C0)"
+                );
+            });
+            self.after_foreign(list);
+        }
+    }
+
+    /// Zero-clears the skipped alpha-reflection temporal resolve (`1069ceb574bc92ca`, `roots[1] + 80*4`
+    /// `u31`) so GTA VI's forward glass pixel shaders never composite stale RAGE reflections into
+    /// `primary_color` (`t_RageStockColor`) when RTXPT v2 traces glass reflections directly.
+    fn clear_alpha_resolve_output(&mut self, list: &HostList) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+        };
+        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return;
+        };
+        let resolve_uav = |slot_u32: u64| -> Option<usize> {
+            let view = crate::descriptor::view(*table + slot_u32 * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(r, ..) if r != 0 => Some(r),
+                _ => None,
+            }
+        };
+        // Retail `1069ceb574bc92ca` / `068786c4b7e04851` writes either `roots[1]+80*4` (`u31`, float3)
+        // or `roots[1]+88*4` (`u36`, RGB9E5 `R32_UINT`) depending on `cb[+0x2a0]`.
+        let Some(resource) = resolve_uav(80).or_else(|| resolve_uav(88)) else {
             return;
         };
         let Some(host) = crate::resource::host_resource(resource as This) else {
@@ -5114,6 +5570,16 @@ impl State {
         let desc = unsafe { host.GetDesc() };
         let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             match desc.Format {
+                DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => {
+                    if crate::rtxpt_v2::arch2a_enabled()
+                        && crate::rtxpt_v2::execute::record_glass_reflections(list, host)
+                    {
+                        once!("RTXPT v2 Arch 2A: replaced RAGE alpha reflection resolve (1069ceb574bc92ca) with native DXR 1.2 path-traced glass reflections");
+                        true
+                    } else {
+                        crate::ambient::clear_to_zero_uint(list, host, DXGI_FORMAT_R32_UINT)
+                    }
+                }
                 DXGI_FORMAT_R11G11B10_FLOAT => {
                     crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R11G11B10_FLOAT)
                 }
@@ -5132,7 +5598,15 @@ impl State {
             crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
         }
         if did {
-            once!("RTXPT v2: zero-cleared skipped water transmission output (cad2edef5ecea3ba)");
+            static LOGGED_ALPHA_CLEAR: std::sync::Once = std::sync::Once::new();
+            LOGGED_ALPHA_CLEAR.call_once(|| {
+                tracing::info!(
+                    width = desc.Width,
+                    height = desc.Height,
+                    fmt = desc.Format.0,
+                    "RTXPT v2 zero-cleared skipped alpha reflection resolve (1069ceb574bc92ca roots[1]+80*4)"
+                );
+            });
             self.after_foreign(list);
         }
     }
@@ -5634,6 +6108,75 @@ impl State {
             }
         }
 
+        // 3c. Live water transmission composite (`cad2edef5ecea3ba`):
+        //     capture live half-res 2D raymarched underwater transmittance `t426` (`roots[1] + 24*4` = `0x0060`)
+        //     so `V2SkyHandoff.hlsl` composites path-traced seabed using exact retail `ptSeabed * T_water * (1 - F) * T_aerial`.
+        if hash == "cad2edef5ecea3ba" {
+            if let [_, Root::Table(table), ..] = self.roots_ref(true).as_slice() {
+                let res_ptr = match crate::descriptor::view(*table + 24 * 4) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                    Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                        Some(View::Shader(r, _)) => r,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if res_ptr != 0
+                    && let Some(tex) = crate::resource::host_copy_made(res_ptr as This)
+                {
+                    // SAFETY: live D3D12 texture descriptor query.
+                    let d = unsafe { tex.texture.GetDesc() };
+                    static ONCE_WATER_TRANS: std::sync::Once = std::sync::Once::new();
+                    ONCE_WATER_TRANS.call_once(|| {
+                        tracing::info!(
+                            hash,
+                            width = d.Width,
+                            height = d.Height,
+                            fmt = d.Format.0,
+                            "RTXPT v2 captured live half-res water volumetric transmittance (t_WaterTrans2D, t426)"
+                        );
+                    });
+                    crate::rtxpt_v2::frame_inputs::note_water_trans_2d(tex.texture.clone());
+                }
+            }
+            return;
+        }
+
+        // 3b. Volumetric aerial perspective deferred composite (`577248728544d74b`, `e9f044cc2135ac16`):
+        //     capture live half-res 2D raymarched transmittance SRV at `roots[1] + 0x0060` so
+        //     `V2SkyHandoff.hlsl` composites distant beyond-BVH opaque pixels using exact native
+        //     `surfLit * T.rgb + stockCol.rgb` (since `stockCol` already carries exact inscatter).
+        if matches!(hash, "577248728544d74b" | "e9f044cc2135ac16") {
+            if let [_, Root::Table(table), ..] = self.roots_ref(true).as_slice() {
+                let res_ptr = match crate::descriptor::view(*table + 0x0060) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                    Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                        Some(View::Shader(r, _)) => r,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if res_ptr != 0
+                    && let Some(tex) = crate::resource::host_copy_made(res_ptr as This)
+                {
+                    // SAFETY: live D3D12 texture descriptor query.
+                    let d = unsafe { tex.texture.GetDesc() };
+                    static ONCE_AERIAL_TRANS: std::sync::Once = std::sync::Once::new();
+                    ONCE_AERIAL_TRANS.call_once(|| {
+                        tracing::info!(
+                            hash,
+                            width = d.Width,
+                            height = d.Height,
+                            fmt = d.Format.0,
+                            "RTXPT v2 captured live 2D aerial perspective transmittance (t_AerialTrans2D)"
+                        );
+                    });
+                    crate::rtxpt_v2::frame_inputs::note_aerial_trans_2d(tex.texture.clone());
+                }
+            }
+            return;
+        }
+
         // 3b. RTGI V-buffer gather passes (`3592426e3e9142d8`, `b58eb3ca6ee46427`, `aeb93e0888250bd3`,
         //     `a74a0746279f960d`): bind GTA VI's live 2-level 1D vertex-color tint indirection tables
         //     at `roots[0]` (`*scene + 36*32` = 48B `t_EntityTintTable`, `*scene + 29*32` = 8B `t_TintRowTable`).
@@ -5675,9 +6218,22 @@ impl State {
             return;
         }
 
-        // 3. Hero RT (`6d7fe7745ab9c6d8`): lock near TLAS, 116B routing table, G-buffer extras, exposure.
+        // 3. Hero RT (`6d7fe7745ab9c6d8`): lock near TLAS (`scene1`), far TLAS (`scene0`), 116B routing table, G-buffer extras, exposure.
         if hash == "6d7fe7745ab9c6d8" {
             let _ = self.heap_buffers(list);
+            if let Some((slot, dword)) = stage.plan.structure_user.get(0).copied().flatten()
+                && let Some(title_far) = self.structure_view_address(true, slot, dword)
+            {
+                crate::rt::note_far_tlas(title_far);
+                list.note_rtxpt_v2_bindings(|b| b.far_tlas_dest = Some(title_far));
+                static LOGGED_FAR_TLAS: std::sync::Once = std::sync::Once::new();
+                LOGGED_FAR_TLAS.call_once(|| {
+                    tracing::info!(
+                        title_far = format_args!("{title_far:#x}"),
+                        "RTXPT v2 locked live Far TLAS (6d7fe7745ab9c6d8 view 0)"
+                    );
+                });
+            }
             if let Some((slot, dword)) = stage.plan.structure_user.get(1).copied().flatten()
                 && let Some(title_tlas) = self.structure_view_address(true, slot, dword)
             {
@@ -5824,8 +6380,13 @@ impl State {
             let e3 = res_at(0x0FA0);
             let e4 = res_at(0x13C0);
             let w5 = res_at(0x0DA0);
+            let st_ptr = res_at(0x06C0);
+            let im_ptr = res_at(0x1400);
             if e3 != 0 && e4 != 0 {
                 crate::rtxpt_v2::frame_inputs::note_gbuf_extras(e3, e4, w5);
+            }
+            if st_ptr != 0 || im_ptr != 0 {
+                crate::rtxpt_v2::frame_inputs::note_gbuf_interior(st_ptr, im_ptr);
             }
             let sun_lut_ptr = res_at(212 * 32);
             if sun_lut_ptr != 0
@@ -5884,20 +6445,68 @@ impl State {
                     }
                 }
             }
+            let buf_at_with_cpu = |handle: u64, max_cpu_len: usize| -> (Option<crate::rtxpt_v2::frame_inputs::BufferSlice>, Option<Vec<u8>>, bool) {
+                let Some(view) = crate::descriptor::view(handle) else {
+                    return (None, None, false);
+                };
+                let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view) else {
+                    return (None, None, false);
+                };
+                let Some(offset) = found.offset_in(address) else {
+                    return (None, None, false);
+                };
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return (None, None, false);
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                let owned = found.only_held();
+                let cpu_bytes = if !owned && max_cpu_len > 0 {
+                    let read_len = (avail as usize).min(max_cpu_len);
+                    let mut tmp = vec![0u8; read_len];
+                    if crate::host::read_into(address as *const u8, &mut tmp) {
+                        Some(tmp)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    }),
+                    cpu_bytes,
+                    owned,
+                )
+            };
             let st = buf_at(*scene);
-            let recs = buf_at(*scene + 60 * 32).filter(|b| b.size >= 32 * 1024);
-            let cols = buf_at(*scene + 63 * 32).filter(|b| b.size >= 1024);
+            let (recs, recs_cpu, recs_owned) = buf_at_with_cpu(*scene + 60 * 32, 256 * 1024);
+            let (cols, cols_cpu, cols_owned) = buf_at_with_cpu(*scene + 63 * 32, 8 * 1024);
+            let recs = recs.filter(|b| b.size >= 32 * 1024);
+            let cols = cols.filter(|b| b.size >= 1024);
             static ONCE_2561: std::sync::Once = std::sync::Once::new();
             ONCE_2561.call_once(|| {
                 tracing::info!(
                     presented = crate::queue::presented(),
                     has_s0 = s0.is_some(),
+                    s0_size = s0.as_ref().map_or(0, |b| b.size),
                     has_s48 = s48.is_some(),
+                    s48_size = s48.as_ref().map_or(0, |b| b.size),
                     has_s61 = s61.is_some(),
                     has_s15 = s15.is_some() || s15_cpu.is_some(),
+                    recs_owned,
+                    cols_owned,
+                    has_sync_lights = recs_cpu.is_some() && cols_cpu.is_some(),
                     "RTXPT v2 first observed 2561af9577c47289 dispatch"
                 );
             });
+            let sync_lights = match (recs_cpu.as_deref(), cols_cpu.as_deref()) {
+                (Some(r), Some(c)) if r.len() >= 32 * 1024 && c.len() >= 1024 => Some((r, c)),
+                _ => None,
+            };
             crate::rtxpt_v2::frame_inputs::capture_lighting_buffers(
                 list,
                 s0.as_ref(),
@@ -5907,6 +6516,7 @@ impl State {
                 s15_cpu,
                 recs.as_ref(),
                 cols.as_ref(),
+                sync_lights,
                 st.as_ref(),
             );
             return;
@@ -6161,6 +6771,7 @@ impl State {
                 None,
                 None,
                 None,
+                None,
             );
             return;
         }
@@ -6213,6 +6824,7 @@ impl State {
                     None,
                     None,
                     None,
+                    None,
                 );
             }
         }
@@ -6244,6 +6856,11 @@ impl State {
         let mut bytes = [0; 480];
         if crate::host::read_into(address as *const u8, &mut bytes) {
             crate::dlss::rr::note_view(&bytes, Some([viewport.Width, viewport.Height]), self.depth);
+            if let Some(&vel_target) = self.targets.first()
+                && vel_target != 0
+            {
+                crate::rtxpt_v2::execute::note_velocity_target(vel_target, crate::queue::presented() + 1);
+            }
         }
     }
 
@@ -8510,6 +9127,200 @@ impl State {
         res.after_dof
     }
 
+    /// Arch 2A Stage-3 mid-frame opaque path-tracing interceptor.
+    /// Called at the top of `draw`, `draw_indexed`, and non-dispatch `execute_indirect` BEFORE
+    /// `masked_out` so the VERY FIRST `TL_PS_PBR_MATERIAL_*` draw of the frame:
+    ///   1. Always captures `*scene + 0x5A0` (`t_RageSssProfiles`) and static Hair LUTs.
+    ///   2. Runs `rtxpt_v2::execute::run_stage3_opaque` directly into `self.targets[0]`
+    ///      (`primary_color`) on the first Stage-3 draw of the frame, leaving sky untouched so
+    ///      GTA VI Stages 4-9 run 100% natively!
+    ///   3. Returns `true` to skip all ~480 redundant Stage-3 deferred opaque draws once active.
+    fn handle_stage3_opaque(&mut self, list: &HostList) -> bool {
+        if !crate::rtxpt_v2::arch2a_enabled()
+            || !crate::rtxpt_v2::is_enabled()
+            || crate::rtxpt_v2::skip_rage_rt_mode() == 0
+            || crate::rtxpt_v2::freeze::is_frozen()
+        {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if !p.stages.iter().any(|s| {
+            (s.shader.lighting.rtxpt_v2_decomm & crate::rtxpt_v2::DECOMM_GRAPHICS_STAGE3_OPAQUE) != 0
+        }) {
+            return false;
+        }
+        // Always capture live 136B raster shadow table (`*scene + 0x0000`), live 48B Skin SSS Profile
+        // Table (`*scene + 0x5A0`), and static Hair LUTs before skipping Stage-3 draws.
+        if let Some(Root::Table(scene)) = self.roots_ref(false).first() {
+            Self::capture_hair_luts_from_scene("stage3", *scene);
+            if let Some(view) = crate::descriptor::view(*scene)
+                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                && let Some(offset) = found.offset_in(address)
+            {
+                let avail = found.left(address).min(size);
+                if avail >= 136 && avail.is_multiple_of(136) && offset.is_multiple_of(4) {
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    crate::rtxpt_v2::frame_inputs::note_shadow_table(
+                        list,
+                        &crate::rtxpt_v2::frame_inputs::BufferSlice {
+                            resource: found.buffer.clone(),
+                            offset,
+                            size: avail,
+                        },
+                    );
+                }
+            }
+            if let Some(view) = crate::descriptor::view(*scene + 0x5A0)
+                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+                && let Some(offset) = found.offset_in(address)
+            {
+                let avail = found.left(address).min(size);
+                if avail >= 48 && offset.is_multiple_of(4) {
+                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                    crate::rtxpt_v2::frame_inputs::note_sss_profiles(
+                        list,
+                        crate::rtxpt_v2::frame_inputs::BufferSlice {
+                            resource: found.buffer.clone(),
+                            offset,
+                            size: avail,
+                        },
+                    );
+                }
+            }
+        }
+        // Validate `primary_color` (`targets[0]`), camera CBV (`roots[1] + 96*4`), and `*scene`
+        // G-buffer + Depth descriptors, then match `(color_title, depth_title, cam_bytes)` against
+        // the active Stage-3 frame signature so draws 2..480 of Frame N skip in O(1) while Frame N+1
+        // pipelined ahead of Frame N's `dlss::dispatch` NEVER drops `primary_color` to black!
+        if self.heaps[0] != 0 {
+            crate::rtxpt_v2::frame_inputs::note_active_view_heap(self.heaps[0]);
+        }
+        let Some(&color_title) = self.targets.first() else {
+            return false;
+        };
+        if color_title == 0 {
+            return false;
+        }
+        let Some(color_copy) = crate::resource::host_copy(color_title as This) else {
+            return false;
+        };
+        // SAFETY: live host texture copy.
+        let cdesc = unsafe { color_copy.texture.GetDesc() };
+        if cdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || cdesc.Width < 640
+            || cdesc.Height < 360
+            || (cdesc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+        {
+            return false;
+        }
+        let render = [cdesc.Width as u32, cdesc.Height];
+        let [Root::Table(scene), Root::Table(draw_tbl), ..] = self.roots_ref(false).as_slice() else {
+            return false;
+        };
+        let Some(View::Constant(cb_addr, 480)) = crate::descriptor::view(*draw_tbl + 96 * 4) else {
+            return false;
+        };
+        let mut cam_bytes = [0u8; 480];
+        if !crate::host::read_into(cb_addr as *const u8, &mut cam_bytes) {
+            return false;
+        }
+        let Some(cam_view) = crate::dlss::rr::View::of_constants(&cam_bytes) else {
+            return false;
+        };
+        let res_at = |off: u64| -> usize {
+            match crate::descriptor::view(*scene + off) {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+                Some(v @ View::Placed(false, _, _)) => match crate::descriptor::host::placed_texture(&v) {
+                    Some(View::Shader(r, _)) => r,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        };
+        let g0_ptr = res_at(0x0920);
+        let g1_ptr = res_at(0x1240);
+        let g2_ptr = res_at(0x0BC0);
+        let e3_ptr = res_at(0x0FA0);
+        let e4_ptr = res_at(0x13C0);
+        let w5_ptr = res_at(0x0DA0);
+        let st_ptr = res_at(0x06C0);
+        let im_ptr = res_at(0x1400);
+        // Prefer the raw unsigned `D32_FLOAT` `OMSetRenderTargets` G-buffer depth over `*scene + 0x0F80`
+        // (which is GTA VI's sign-bit-encoded `R32_FLOAT` copy storing `-depth` on cutout/hair pixels),
+        // also keeping `PRIMARY_DEPTH_SERIAL` matched to `dlss::dispatch` so `ColorBeforeTransparency` captures!
+        let depth_title = crate::dlss::rr::gbuffer::latest_depth_title_for(render, 6)
+            .unwrap_or_else(|| res_at(0x0F80));
+        if g0_ptr == 0 || depth_title == 0 {
+            return false;
+        }
+        let frame_sig =
+            crate::rtxpt_v2::execute::compute_stage3_frame_sig(color_title, depth_title, &cam_bytes);
+        if crate::rtxpt_v2::execute::stage3_ran_for_frame(frame_sig) {
+            return true;
+        }
+        if e3_ptr != 0 && e4_ptr != 0 {
+            crate::rtxpt_v2::frame_inputs::note_gbuf_extras(e3_ptr, e4_ptr, w5_ptr);
+        }
+        if st_ptr != 0 || im_ptr != 0 {
+            crate::rtxpt_v2::frame_inputs::note_gbuf_interior(st_ptr, im_ptr);
+        }
+        crate::dlss::rr::note_view(&cam_bytes, Some([render[0] as f32, render[1] as f32]), depth_title);
+        crate::dlss::rr::color_guides::note_targets(color_title as This, depth_title);
+
+        let resolve_srv = |ptr: usize| -> Option<ID3D12Resource> {
+            if ptr == 0 {
+                return None;
+            }
+            crate::dlss::input_resource(list, ptr as This)
+                .cloned()
+                .or_else(|| crate::resource::host_copy(ptr as This).map(|t| t.texture.clone()))
+        };
+        let Some(primary_depth) = resolve_srv(depth_title) else {
+            return false;
+        };
+        let cur_frame = crate::queue::presented() + 1;
+        let vel_ptr = crate::rtxpt_v2::execute::latest_velocity_target(cur_frame);
+        let primary_motion = if vel_ptr != 0 { resolve_srv(vel_ptr) } else { None };
+        let inputs = crate::rtxpt_v2::execute::Stage3OpaqueInputs {
+            render,
+            view: cam_view,
+            depth_title,
+            frame_sig,
+            primary_color: color_copy.texture.clone(),
+            primary_depth,
+            primary_motion,
+            gbuf0: resolve_srv(g0_ptr),
+            gbuf1: resolve_srv(g1_ptr),
+            gbuf2: resolve_srv(g2_ptr),
+            gbuf_extra3: resolve_srv(e3_ptr),
+            gbuf_extra4: resolve_srv(e4_ptr),
+            gbuf_wetness: resolve_srv(w5_ptr),
+            gbuf_stencil: resolve_srv(st_ptr),
+            gbuf_interior_mask: resolve_srv(im_ptr),
+        };
+
+        let Some(cur_layout) = list.layout_now(&color_copy) else {
+            return false;
+        };
+        let [to_uav, back] = crate::barriers::around(
+            &color_copy.texture,
+            crate::barriers::WHOLE,
+            cur_layout,
+            crate::barriers::ACCESS_UNORDERED_ACCESS,
+        );
+        crate::barriers::record_known(&list.list7, std::slice::from_ref(&to_uav));
+        let ok = crate::rtxpt_v2::execute::run_stage3_opaque(list, inputs);
+        crate::barriers::record_known(&list.list7, std::slice::from_ref(&back));
+        list.hold(Box::new(color_copy));
+        self.after_foreign(list);
+        if ok {
+            once!("RTXPT v2 Arch 2A: mid-frame Stage-3 opaque path tracing active (Stages 4-9 running 100% natively; DARNER_RTXPT_V2_ARCH2A=0 disables)");
+        }
+        ok
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -8518,6 +9329,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if self.handle_stage3_opaque(list) {
+            return;
+        }
         if self.masked_out() || (crate::hudless::interface_hidden() && self.is_interface_composite(vertices == 3 && instances == 1)) {
             return;
         }
@@ -8850,6 +9664,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if self.handle_stage3_opaque(list) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -8941,6 +9758,9 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         // (done: nothing of it exists)
+        if kind != DISPATCH && self.handle_stage3_opaque(list) {
+            return true;
+        }
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
@@ -8987,6 +9807,19 @@ impl State {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off (DARNER_RAYMISS_KEEP=1 runs it)");
             self.clear_miss_image(list, p);
             return false;
+        }
+        if kind == DISPATCH
+            && max != 0
+            && crate::rtxpt_v2::is_enabled()
+            && crate::rtxpt_v2::arch2a_enabled()
+            && let Some(stage) = p.stages.first()
+            && matches!(
+                stage.shader.hash.as_str(),
+                "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b"
+            )
+            && self.try_replace_glass_trans_prefilter(list, stage.shader.hash.as_str())
+        {
+            return true;
         }
         if kind == DISPATCH
             && p.stages
@@ -9214,7 +10047,9 @@ impl State {
                     self.note_water_owner();
                 }
                 if crate::dlss::rr::glass::requested()
-                    && p.stages.first().is_some_and(|stage| stage.shader.hash == "1069ceb574bc92ca")
+                    && p.stages.first().is_some_and(|stage| {
+                        matches!(stage.shader.hash.as_str(), "1069ceb574bc92ca" | "068786c4b7e04851")
+                    })
                 {
                     self.note_glass();
                 }

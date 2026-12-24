@@ -43,6 +43,44 @@ inline float3 RageStableAlbedoGuide(float3 hdrRgb)
     return max(lerp(s, 0.5f.xxx, 0.2f), 0.0001f.xxx);
 }
 
+// Exact `.a`-weighted 2x2 bilinear upsample of GTA VI's half-res water volumetric transmittance
+// (`cad2edef5ecea3ba` `0003e8..0005d0` `t426` bound at `t57`): non-water texels store `(1,1,1,0)`
+// (`5dc3b259` `0001c0..0001dc`), so plain hardware bilinear sampling bleeds `1.0` halos onto
+// dock pilings, boats, and shoreline silhouettes unless weighted and normalized by `tap.a`.
+inline float3 SampleWaterTrans2D(uint2 px)
+{
+    uint tw = 0u, th = 0u;
+    t_WaterTrans2D.GetDimensions(tw, th);
+    if (tw == 0u || th == 0u)
+        return float3(0.0f, 0.0f, 0.0f);
+    float2 uv = (float2(px) + 0.5f.xx) * g_Const.view.viewportSizeInv;
+    float2 fc = uv * float2(tw, th) - 0.5f.xx;
+    int2 i0 = int2(floor(fc));
+    float2 f = saturate(fc - float2(i0));
+    int2 maxIdx = int2(int(tw) - 1, int(th) - 1);
+    int2 p00 = clamp(i0 + int2(0, 0), int2(0, 0), maxIdx);
+    int2 p10 = clamp(i0 + int2(1, 0), int2(0, 0), maxIdx);
+    int2 p01 = clamp(i0 + int2(0, 1), int2(0, 0), maxIdx);
+    int2 p11 = clamp(i0 + int2(1, 1), int2(0, 0), maxIdx);
+    float4 t00 = t_WaterTrans2D.Load(int3(p00, 0));
+    float4 t10 = t_WaterTrans2D.Load(int3(p10, 0));
+    float4 t01 = t_WaterTrans2D.Load(int3(p01, 0));
+    float4 t11 = t_WaterTrans2D.Load(int3(p11, 0));
+    float w00 = (1.0f - f.x) * (1.0f - f.y) * max(t00.a, 0.0f);
+    float w10 = f.x * (1.0f - f.y) * max(t10.a, 0.0f);
+    float w01 = (1.0f - f.x) * f.y * max(t01.a, 0.0f);
+    float w11 = f.x * f.y * max(t11.a, 0.0f);
+    float wSum = w00 + w10 + w01 + w11;
+    if (!(wSum > 1e-5f) || !isfinite(wSum))
+        return float3(0.0f, 0.0f, 0.0f);
+    float3 tSum = max(t00.rgb, 0.0f.xxx) * w00
+        + max(t10.rgb, 0.0f.xxx) * w10
+        + max(t01.rgb, 0.0f.xxx) * w01
+        + max(t11.rgb, 0.0f.xxx) * w11;
+    float3 res = tSum / wSum;
+    return all(isfinite(res)) ? saturate(res) : float3(0.0f, 0.0f, 0.0f);
+}
+
 inline float3 SanitizeStockColor(float3 c)
 {
     if (!all(isfinite(c)))
@@ -78,7 +116,68 @@ inline bool ReconstructWaterDist(uint2 px, float waterDepth, out float outDist)
     return ReconstructDepthPosW(px, waterDepth, dummyPosW, outDist);
 }
 
-inline bool HandoffTraceSunVisibility(float3 origin, float3 sunDir)
+// Exact GTA VI `PS_ResolveDeferred_0_1cb4ed87_Wrapped` Smith-Beckmann height-correlated Lambda.
+inline float RageWaterBeckmannLambda(float nDotX, float a)
+{
+    float cos2 = max(nDotX * nDotX, 1e-4f);
+    float tanT = sqrt(max(1.0f - cos2, 0.0f)) / max(nDotX, 1e-3f);
+    float v = 1.0f / max(a * tanT, 1e-4f);
+    if (v >= 1.6f)
+        return 0.0f;
+    return (1.0f - 1.259f * v + 0.396f * v * v) / max(3.535f * v + 2.181f * v * v, 1e-4f);
+}
+
+// Exact GTA VI `PS_ResolveDeferred_0_1cb4ed87_Wrapped` (ISA 0x1114..0x13D0) representative-point
+// direct sun Beckmann specular on ocean water, evaluated ONLY when `HandoffTraceSunVisibility`
+// (Near + Far TLAS) confirms clear line-of-sight to the sun.
+inline float3 RageEvalWaterSunBeckmannSpec(
+    float3 waveN,
+    float3 V,
+    float rough,
+    float3 sunDir,
+    float sunHalfAngRad,
+    float3 sunIrradPreExp,
+    float cloudTrans)
+{
+    float3 R = reflect(-V, waveN);
+    float sinR = sin(clamp(sunHalfAngRad, 0.00465f, 0.06f));
+    float cosR = cos(clamp(sunHalfAngRad, 0.00465f, 0.06f));
+    // Clamp reflected ray R onto the sun angular disk cone (`ClampToSunDisk`)
+    float rDotS = dot(R, sunDir);
+    float3 Lrep = sunDir;
+    if (rDotS >= cosR)
+    {
+        Lrep = R;
+    }
+    else
+    {
+        float3 perp = R - sunDir * rDotS;
+        float perpLen2 = dot(perp, perp);
+        if (perpLen2 > 1e-8f)
+            Lrep = normalize(sunDir * cosR + perp * (sinR * rsqrt(perpLen2)));
+    }
+    float nDotV = max(dot(waveN, V), 1e-3f);
+    float nDotL = saturate(dot(waveN, Lrep));
+    if (nDotL <= 1e-4f)
+        return float3(0.0f, 0.0f, 0.0f);
+    float3 H = normalize(Lrep + V);
+    float nDotH = saturate(dot(waveN, H));
+    float vDotH = saturate(dot(V, H));
+    float a = max(rough * rough, 0.01f);
+    float a2 = max(a * a, 1e-4f);
+    float nDotH2 = max(nDotH * nDotH, 1e-4f);
+    float D = exp(-(1.0f - nDotH2) / (a2 * nDotH2)) / max(3.14159265f * a2 * nDotH2 * nDotH2, 1e-6f);
+    float G = 1.0f / (1.0f + RageWaterBeckmannLambda(nDotV, a) + RageWaterBeckmannLambda(nDotL, a));
+    float oneMinusVoH = 1.0f - vDotH;
+    float f5 = oneMinusVoH * oneMinusVoH;
+    f5 = f5 * f5 * oneMinusVoH;
+    float F = 0.02f + 0.97f * f5;
+    float normDisk = (a2 * (vDotH + 0.001f)) / max(a2 * (vDotH + 0.001f) + 0.25f * sinR * (sinR + 3.0f * a), 1e-6f);
+    float brdf = F * (D * G / max(4.0f * nDotV, 1e-3f)) * normDisk;
+    return sunIrradPreExp * (cloudTrans * brdf);
+}
+
+inline bool HandoffTraceSunVisibility(float3 origin, float3 sunDir, bool hasFarTlas)
 {
     RayDesc sray;
     sray.Origin = origin;
@@ -109,7 +208,35 @@ inline bool HandoffTraceSunVisibility(float3 origin, float3 sunDir)
             }
         }
     }
-    return sq.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+    if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return false;
+    if (hasFarTlas)
+    {
+        sray.TMin = 0.05f;
+        sray.TMax = 4096.0f;
+        sq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
+        while (sq.Proceed())
+        {
+            if (sq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                float3 hitPos = sray.Origin + sray.Direction * sq.CandidateTriangleRayT();
+                [branch] if (RageAlphaTestShadow(
+                    sq.CandidateInstanceID(),
+                    sq.CandidateInstanceContributionToHitGroupIndex(),
+                    sq.CandidateGeometryIndex(),
+                    sq.CandidatePrimitiveIndex(),
+                    sq.CandidateTriangleBarycentrics(),
+                    0.5f,
+                    hitPos))
+                {
+                    sq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            return false;
+    }
+    return true;
 }
 
 [numthreads(8, 8, 1)]
@@ -137,38 +264,61 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     bool isReference = (flags & 16u) != 0u;
     bool matAuditHeatmap = (flags & 64u) != 0u;
     bool hasGlassLayer = (flags & 128u) != 0u;
+    bool hasGlassTrans = (flags & 256u) != 0u;
     bool hasGlassSmudge = (flags & 512u) != 0u;
     bool skipRageRt = (flags & 1024u) != 0u;
+    bool hasAerialTrans2D = (flags & 4096u) != 0u;
+    bool hasFarTlas = (flags & 8192u) != 0u;
+    bool hasWaterTrans2D = (flags & 16384u) != 0u;
+    bool zeroOpaqueReady = (flags & 32768u) != 0u;
 
     bool glassInFront = false;
     float glassDepth = 0.0f;
     uint2 glassWord = uint2(0u, 0u);
+    float3 glassTrans = float3(0.88f, 0.91f, 0.90f);
     if (hasGlassLayer)
     {
         glassWord = t_RageGlassLayer[px];
         glassDepth = asfloat(glassWord.y);
         glassInFront = (glassWord.x & 0xFFFFFFu) != 0u && glassDepth > 0.0f && isfinite(glassDepth)
             && (!(hwDepth > 0.0f) || glassDepth >= hwDepth * 0.995f);
+        if (glassInFront && hasGlassTrans)
+        {
+            float4 gt4 = t_RageGlassTrans[px];
+            if (gt4.a > 0.5f && all(isfinite(gt4.rgb)))
+                glassTrans = clamp(gt4.rgb, 0.015f.xxx, 0.98f.xxx);
+        }
     }
 
-    // 1. GTA VI Ocean / Water Surface:
+    // 1. GTA VI Ocean / Water Surface (unified for BOTH open air and seen through transparent glass!):
     //    `water.a` bits 6..7 (`0xC0`) mark water-surface presence (`128..191`), while bits 0..5 (`0..63`)
     //    encode quantized roughness (which reaches `0` on calm close-up wave troughs).
+    //    GTA VI's real 12-pass `water_shading:CS_Transmission*` + 5-pass 3D Alpha Irradiance Volume
+    //    stay 100% LIVE, so `t_RageStockColor` carries exact retail `V2WaterRefl * F_water +
+    //    native_L_inscatter_SSS * (1 - F_water) + foam + aerial_inscatter` (already multiplied by
+    //    `mrt1 = glassTrans` with zero stale RAGE glass reflection when `waterBehindGlass` is true!).
+    //    We composite ONLY our Near+Far TLAS ray-traced direct sun Beckmann specular and (in open air)
+    //    path-traced underwater seabed attenuated by GTA VI's exact live `t_WaterTrans2D` (`t426`)
+    //    and `t_AerialTrans2D` (`577248728544d74b`) — ZERO fake Jerlov approximations!
     if (hasWater)
     {
         float4 water = t_RageWater[px];
         float waterDepth = t_RageWaterDepth[px];
         uint waterAlpha = (uint)round(saturate(water.a) * 255.0f);
         uint waterMask = waterAlpha & 63u;
-        bool waterBehindTracedGlass = glassInFront && ptDepth > 0.0f && glassDepth >= waterDepth * 0.999f;
-        if (!waterBehindTracedGlass && any(water.rgb > 0.0f) && (waterAlpha & 0xC0u) != 0u
+        if (any(water.rgb > 0.0f) && (waterAlpha & 0xC0u) != 0u
             && waterDepth > 0.0f && isfinite(waterDepth) && waterDepth >= hwDepth * 0.999f)
         {
+            bool waterBehindGlass = glassInFront && glassDepth >= waterDepth * 0.999f;
             float3 stockCol = SanitizeStockColor(t_RageStockColor[px].rgb);
-            // `PrimaryVBuffer` + `PathTracerFill` already path-traced the real underwater seabed
-            // into `u_OutputColor[px]` (because GTA VI's G-buffer under water IS the seabed).
-            // Read it BEFORE overwriting `u_OutputColor[px]`!
-            float3 ptSeabed = (hwDepth > 0.0f && ptDepth > 0.0f)
+            // Read `u_OutputColor[px]` BEFORE overwriting it:
+            // - Open air: holds path-traced underwater seabed (`PrimaryVBuffer` + `Fill` on `hwDepth > 0`).
+            // - Behind glass: holds pure 3D Fresnel glass reflection (`F_glass * L_refl_interior`),
+            //   because `PathTracerSurfaceBridgeDonut` set `transAlbedo = 0` on `glassOverExternalBg`.
+            float3 ptGlassRefl = (waterBehindGlass && ptDepth > 0.0f)
+                ? SanitizeStockColor(u_OutputColor[px].rgb)
+                : float3(0.0f, 0.0f, 0.0f);
+            float3 ptSeabed = (!waterBehindGlass && hwDepth > 0.0f && ptDepth > 0.0f)
                 ? SanitizeStockColor(u_OutputColor[px].rgb)
                 : float3(0.0f, 0.0f, 0.0f);
             float2 mvScale = asfloat(g_MiniConst.params1.xy);
@@ -190,34 +340,21 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             float waterDist = 0.0f;
             bool hasWaterPos = ReconstructDepthPosW(px, waterDepth, waterPosW, waterDist);
 
-            // When RAGE's starved water transmission passes are retired (`skipRageRt`),
-            // `t_RageStockColor` carries pure deterministic `V2WaterReflCS * F_water + sunGGX + foam`
-            // with zero stale transmission bleed. Composite the real path-traced underwater seabed
-            // + analytical Beer-Lambert coastal turquoise-teal volume scattering lit by live sky & sun!
-            float3 waterCol = stockCol;
+            float3 waterCol = waterBehindGlass ? SanitizeStockColor(ptGlassRefl + stockCol) : stockCol;
             if (skipRageRt && hasWaterPos)
             {
-                float3 seabedPosW = float3(0.0f, 0.0f, 0.0f);
-                float seabedDist = 0.0f;
-                bool hasSeabedPos = (hwDepth > 0.0f) && ReconstructDepthPosW(px, hwDepth, seabedPosW, seabedDist);
-                bool hasSeabed = hasSeabedPos && seabedDist > waterDist;
-                float rayPath_m = hasSeabed ? min(seabedDist - waterDist, 40.0f) : 40.0f;
-                float vertDepth_m = hasSeabed ? max(waterPosW.z - seabedPosW.z, 0.0f) : 25.0f;
+                float2 uv = (float2(px) + 0.5f.xx) * g_Const.view.viewportSizeInv;
+                float3 T_aerial = hasAerialTrans2D
+                    ? saturate(t_AerialTrans2D.SampleLevel(s_LinearClampSampler, uv, 0.0f).rgb)
+                    : exp(-waterDist * 0.00035f).xxx;
+                float3 T_water = hasWaterTrans2D
+                    ? SampleWaterTrans2D(px)
+                    : float3(0.0f, 0.0f, 0.0f);
 
-                // Jerlov coastal ocean optical properties (Leonida Keys):
-                // red absorbs within ~2 m, green moderately, blue penetrates deepest -> deep navy-teal.
-                const float3 sigmaT = float3(0.46f, 0.19f, 0.12f);
-                const float3 singleScatAlb = float3(0.016f, 0.062f, 0.098f);
-                const float3 sigmaS = sigmaT * singleScatAlb;
-
-                float3 upTrans = exp(-sigmaT * rayPath_m);
-                float3 downTrans = exp(-sigmaT * min(vertDepth_m, 16.0f) * 0.45f);
-                float3 seabedContrib = (hasSeabed && ptDepth > 0.0f) ? (ptSeabed * downTrans * upTrans) : float3(0.0f, 0.0f, 0.0f);
-
-                // Direct sunlit volume scattering with live cloud shadow + Near-TLAS sun shadow ray
-                // so docks, bridges, boats, and palm trees cast crisp real shadows into the water!
-                float3 sunInscatter = float3(0.0f, 0.0f, 0.0f);
-                float sunVisFactor = 0.5f;
+                // Exact retail `PS_ResolveDeferred_0` Beckmann sun specular with live cloud shadow +
+                // Near & Far TLAS sun shadow rays so docks, bridges, boats, and distant mangrove islands
+                // cast crisp real shadows across direct sun glitter.
+                float3 sunSpec = float3(0.0f, 0.0f, 0.0f);
                 float4 sunDirParam = t_CloudShadowParams[4];
                 float4 sunIrradParam = t_CloudShadowParams[5];
                 float3 sunDir = sunDirParam.xyz;
@@ -226,47 +363,51 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     float cloudTrans = RageEvalCloudShadow(waterPosW);
                     if (cloudTrans > 0.001f)
                     {
-                        bool sunVis = (waterDist >= 140.0f)
+                        bool sunVis = (waterDist >= 4000.0f)
                             ? true
-                            : HandoffTraceSunVisibility(waterPosW + float3(0.0f, 0.0f, 0.06f), sunDir);
-                        sunVisFactor = sunVis ? cloudTrans : 0.0f;
+                            : HandoffTraceSunVisibility(waterPosW + float3(0.0f, 0.0f, 0.06f), sunDir, hasFarTlas);
                         if (sunVis)
                         {
-                            float dz = max(-camRay.dir.z, 0.08f);
-                            float3 kSun = sigmaT * (1.0f + dz / max(sunDir.z, 0.22f));
-                            float3 sunInt = (1.0f - exp(-kSun * rayPath_m)) / max(kSun, 1e-4f.xxx);
-                            float cosTheta = dot(camRay.dir, sunDir);
-                            float phase = 0.26f + 0.12f * saturate(0.5f + 0.5f * cosTheta);
-                            sunInscatter = (sunIrradParam.rgb * (0.318309886f * cloudTrans * phase)) * (sigmaS * sunInt);
+                            float waterReflHitT = ptWaterRefl ? t_WaterHitT[px] : 65504.0f;
+                            bool reflHitSolid = ptWaterRefl && isfinite(waterReflHitT) && waterReflHitT > 0.0f && waterReflHitT < 65000.0f;
+                            float reflSunVis = reflHitSolid
+                                ? (1.0f - smoothstep(0.75f, 0.92f, dot(reflect(camRay.dir, waveN), sunDir)))
+                                : 1.0f;
+                            sunSpec = RageEvalWaterSunBeckmannSpec(
+                                waveN, -camRay.dir, rough, sunDir, sunDirParam.w, sunIrradParam.rgb, cloudTrans) * reflSunVis;
                         }
                     }
-                    else
-                    {
-                        sunVisFactor = 0.0f;
-                    }
                 }
 
-                // Sky hemisphere ambient in-scattering (replaces starved 3D alpha volume `s0:t135`),
-                // gently attenuated under shaded docks/seawalls to preserve crisp piling reflections.
-                float3 skyAmb = float3(0.0f, 0.0f, 0.0f);
-                if (Bridge::HasEnvMap())
+                if (waterBehindGlass)
                 {
-                    EnvMap env = Bridge::CreateEnvMap();
-                    float3 zenSky = env.Eval(float3(0.0f, 0.0f, 1.0f), 4.0f);
-                    float3 horizSky = env.Eval(normalize(float3(camRay.dir.x, camRay.dir.y, 0.35f)), 4.0f);
-                    skyAmb = lerp(zenSky, horizSky, 0.35f);
+                    // `stockCol` already carries `glassTrans * (V2WaterRefl * F + native_L_inscatter * (1 - F) + foam + aerialInscatter)`.
+                    waterCol = SanitizeStockColor(ptGlassRefl + stockCol + (sunSpec * T_aerial) * glassTrans);
                 }
-                float dockShadeAo = lerp(0.55f, 1.0f, saturate(sunVisFactor));
-                float3 ambInscatter = (skyAmb * (0.24f * dockShadeAo)) * singleScatAlb * (1.0f - upTrans);
-
-                float3 refrTrans = saturate(1.0f - specGuide);
-                float aerialAtten = exp(-waterDist * 0.0012f);
-                waterCol = SanitizeStockColor(stockCol + (seabedContrib + ambInscatter + sunInscatter) * (refrTrans * aerialAtten));
+                else
+                {
+                    // Exact retail composite (`cad2edef5ecea3ba` + `PS_ResolveDeferred_0` + `577248728544d74b`):
+                    // `stockCol` carries exact native `V2WaterRefl * F + volInscatter * (1 - F) + foam + aerialInscatter`
+                    // (with zero seabed double-counting once `zeroOpaqueReady` is true and `V2SyncNativeHdrCS`
+                    // zeroes opaque `primary_color`; during the 4-frame switch warmup, skip `seabedTerm` so
+                    // seabed is never double-added on top of `primary_color`!).
+                    float3 seabedTerm = zeroOpaqueReady
+                        ? (ptSeabed * T_water * saturate(1.0f - specGuide))
+                        : float3(0.0f, 0.0f, 0.0f);
+                    waterCol = SanitizeStockColor(stockCol + (sunSpec + seabedTerm) * T_aerial);
+                }
             }
 
             float specHitT = 65504.0f;
             float2 specMv = mv;
-            if (ptWaterRefl)
+            if (waterBehindGlass)
+            {
+                // Preserve glass surface depth & specular motion vectors / hitT from RTXPT's reflection trace
+                // when the glass pane is in front of ocean water.
+                specHitT = u_SpecularHitT[px];
+                specMv = u_RRSpecMotionVectors[px];
+            }
+            else if (ptWaterRefl)
             {
                 float h = t_WaterHitT[px];
                 if (isfinite(h) && h > 0.0f)
@@ -285,13 +426,16 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
 
             u_OutputColor[px] = float4(waterCol, 1.0f);
-            u_Depth[px] = waterDepth;
+            u_Depth[px] = waterBehindGlass ? glassDepth : waterDepth;
             u_MotionVectors[px] = float4(mv, 0.0f, 0.0f);
             u_RRDiffuseAlbedo[px] = float4(RageStableAlbedoGuide(waterCol) * 0.35f, 1.0f);
-            u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
-            u_RRNormalsAndRoughness[px] = float4(waveN, rough);
-            u_RRSpecMotionVectors[px] = specMv;
-            u_SpecularHitT[px] = specHitT;
+            if (!waterBehindGlass)
+            {
+                u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
+                u_RRNormalsAndRoughness[px] = float4(waveN, rough);
+                u_RRSpecMotionVectors[px] = specMv;
+                u_SpecularHitT[px] = specHitT;
+            }
             if (matAuditHeatmap)
                 u_OutputColor[px] = float4(lerp(waterCol * 0.25f, float3(0.05f, 0.85f, 1.0f) * 2.0f, 0.70f), 1.0f);
             else if (isReference && hasGlassSmudge && glassInFront)
@@ -305,15 +449,21 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     // 2. Pure Sky Dome (`hwDepth == 0.0`): GTA VI's rasterizer saw zero opaque/alpha-tested geometry.
+    //    When seen through `glassInFront`, preserve RTXPT's 3D Fresnel glass reflection (`ptGlassRefl`)
+    //    and add `stockCol` (which already carries `glassTrans * 4K volumetric clouds/sky`)!
     if (hwDepth == 0.0f)
     {
         float3 stockCol = SanitizeStockColor(t_RageStockColor[px].rgb);
+        float3 ptGlassRefl = (glassInFront && ptDepth > 0.0f)
+            ? SanitizeStockColor(u_OutputColor[px].rgb)
+            : float3(0.0f, 0.0f, 0.0f);
+        float3 skyCol = glassInFront ? SanitizeStockColor(ptGlassRefl + stockCol) : stockCol;
         float3 skyMv = Bridge::computeSkyMotionVector(px);
         if (isReference && hasGlassSmudge && glassInFront)
         {
             float4 sm = t_RageGlassSmudge[px];
             if (all(isfinite(sm)) && (sm.a > 0.0f || any(sm.rgb > 0.0f)))
-                stockCol = stockCol * saturate(1.0f - sm.a) + max(sm.rgb, 0.0f.xxx);
+                skyCol = skyCol * saturate(1.0f - sm.a) + max(sm.rgb, 0.0f.xxx);
         }
         float3 skyNorm = float3(0.0f, 0.0f, 1.0f);
         float skyRough = 0.0f;
@@ -329,19 +479,27 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             skyNorm = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
             skyRough = clamp(float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f), 0.0f, 1.0f);
         }
-        u_OutputColor[px] = float4(matAuditHeatmap ? lerp(stockCol * 0.25f, float3(0.05f, 0.30f, 0.60f), 0.55f) : stockCol, 1.0f);
+        u_OutputColor[px] = float4(matAuditHeatmap ? lerp(skyCol * 0.25f, float3(0.05f, 0.30f, 0.60f), 0.55f) : skyCol, 1.0f);
         u_Depth[px] = glassInFront ? glassDepth : 0.0f;
         u_MotionVectors[px] = float4(skyMv, 0.0f);
-        u_RRDiffuseAlbedo[px] = float4(RageStableAlbedoGuide(stockCol), 1.0f);
-        u_RRSpecAlbedo[px] = float4(glassInFront ? 0.04f.xxx : 0.0f.xxx, 1.0f);
-        u_RRNormalsAndRoughness[px] = float4(skyNorm, skyRough);
-        u_RRSpecMotionVectors[px] = skyMv.xy;
-        u_SpecularHitT[px] = 65504.0f;
+        u_RRDiffuseAlbedo[px] = float4(RageStableAlbedoGuide(skyCol), 1.0f);
+        if (!glassInFront || !(ptDepth > 0.0f))
+        {
+            u_RRSpecAlbedo[px] = float4(glassInFront ? 0.04f.xxx : 0.0f.xxx, 1.0f);
+            u_RRNormalsAndRoughness[px] = float4(skyNorm, skyRough);
+            u_RRSpecMotionVectors[px] = skyMv.xy;
+            u_SpecularHitT[px] = 65504.0f;
+        }
         return;
     }
 
-    // 3. Distant Geometry beyond Near TLAS (`hwDepth > 0.0 && u_Depth == 0.0`, e.g. far islands/bridges).
-    if (ptDepth > 0.0f)
+    // 3. Distant Geometry beyond Near TLAS (`hwDepth > 0.0`, either `u_Depth == 0.0` in open air OR
+    //    `distBehindGlass` when `glassInFront` covers distant islands/bridges > 220 m!).
+    float3 distPosWCheck = float3(0.0f, 0.0f, 0.0f);
+    float distLenCheck = 0.0f;
+    bool hasDistPosCheck = ReconstructDepthPosW(px, hwDepth, distPosWCheck, distLenCheck);
+    bool distBehindGlass = glassInFront && hasDistPosCheck && distLenCheck > 220.0f;
+    if (ptDepth > 0.0f && !distBehindGlass)
     {
         if (isReference && hasGlassSmudge && glassInFront && !matAuditHeatmap)
         {
@@ -366,6 +524,9 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    float3 ptGlassReflDist = (distBehindGlass && ptDepth > 0.0f)
+        ? SanitizeStockColor(u_OutputColor[px].rgb)
+        : float3(0.0f, 0.0f, 0.0f);
     float3 stockCol = SanitizeStockColor(t_RageStockColor[px].rgb);
     float2 mvScale = asfloat(g_MiniConst.params1.xy);
     float2 mv = t_RageMotion[px] * mvScale;
@@ -383,24 +544,27 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         -camRay.dir,
         t_RageWetness[px]);
 
-    // Physically shade distant beyond-BVH opaque pixels (`hwDepth > 0 && ptDepth == 0`: far islands,
-    // bridges, skyline > 268 m) directly from GTA VI's live sun + cloud shadow + live HDR sky cubemap
-    // so all RAGE deferred opaque pixel passes (`48e74d16`, `1702071f`, `1cd9bc63`, `a9a0b814`) can be
-    // retired cleanly (~0.75 ms/frame saved) with zero stale-buffer ghosting!
+    // Physically shade distant beyond-BVH opaque pixels (`hwDepth > 0 && (ptDepth == 0 || distBehindGlass)`:
+    // far islands, bridges, skyline, blimp > 220 m) directly from GTA VI's live sun + cloud shadow + live HDR sky
+    // cubemap, then composite with GTA VI's exact live volumetric aerial perspective:
+    // because the 4 `TL_PS_*` deferred passes are retired while `577248728544d74b` still runs on
+    // `primary_color`, `stockCol` ALREADY equals GTA VI's exact volumetric `inscatter.rgb` (times `glassTrans`
+    // when behind glass), and `t_AerialTrans2D` (`roots[1]+0x60`) holds the exact live transmittance `T.rgb`!
     float3 diffGuide = max(mat.diffuse * (1.0f - mat.metallic), 0.0001f.xxx);
     float3 specGuide = lerp(mat.specularF0, mat.diffuse, mat.metallic);
-    float3 distCol = stockCol;
-    if (skipRageRt)
+    float3 distCol = distBehindGlass ? SanitizeStockColor(ptGlassReflDist + stockCol) : stockCol;
+    if (skipRageRt && hasDistPosCheck)
     {
-        float3 distPosW;
-        float distLen;
-        if (ReconstructDepthPosW(px, hwDepth, distPosW, distLen))
+        float3 distPosW = distPosWCheck;
+        float distLen = distLenCheck;
         {
             float3 N = mat.normalW;
             float3 V = -camRay.dir;
             float3 sunDir = t_CloudShadowParams[4].xyz;
             float3 sunIrr = t_CloudShadowParams[5].xyz;
             float sunLen2 = dot(sunDir, sunDir);
+            bool isDistVeg = (mat.matId == 2u || mat.matId == 5u || mat.matId == 27u);
+            float canopyAo = isDistVeg ? 0.22f : 0.65f;
             float3 direct = float3(0.0f, 0.0f, 0.0f);
             if (sunLen2 > 0.25f && any(sunIrr > 0.0f))
             {
@@ -409,6 +573,10 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 if (nDotL > 0.0f)
                 {
                     float cs = RageEvalCloudShadow(distPosW);
+                    float lowSun = smoothstep(0.35f, 0.05f, sunDir.z);
+                    float backlit = saturate(dot(camRay.dir, sunDir));
+                    float backlitOcc = lerp(1.0f, 0.08f, backlit * lowSun);
+                    float distantSelfOcc = backlitOcc * canopyAo * lerp(0.55f, 1.0f, saturate(0.5f + 0.5f * N.z));
                     float3 diffTerm = diffGuide * 0.318309886f;
                     float3 H = normalize(sunDir + V);
                     float nDotH = saturate(dot(N, H));
@@ -417,7 +585,7 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
                     float D = a2 / max(3.14159265f * denom * denom, 1e-5f);
                     float3 specTerm = specGuide * (D * 0.25f);
-                    direct = (diffTerm + specTerm) * sunIrr * (nDotL * cs);
+                    direct = (diffTerm + specTerm) * sunIrr * (nDotL * cs * distantSelfOcc);
                 }
             }
             float3 skyDiff = float3(0.0f, 0.0f, 0.0f);
@@ -427,7 +595,8 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 EnvMap env = Bridge::CreateEnvMap();
                 float3 hemiDir = normalize(float3(N.xy * 0.65f, max(N.z, 0.15f)));
-                skyDiff = env.Eval(hemiDir, 3.0f) * diffGuide * 0.50f;
+                float hemiVis = saturate(0.5f + 0.5f * N.z);
+                skyDiff = env.Eval(hemiDir, 3.0f) * diffGuide * (0.28f * canopyAo * hemiVis);
                 float3 reflDir = reflect(camRay.dir, N);
                 if (reflDir.z < 0.02f)
                     reflDir = normalize(float3(reflDir.xy, 0.02f));
@@ -435,22 +604,72 @@ void V2SkyHandoffCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 horizonSky = env.Eval(normalize(float3(camRay.dir.xy, max(camRay.dir.z, 0.03f))), 1.5f);
             }
             float3 surfLit = direct + skyDiff + skySpec + mat.emissive;
-            float airTrans = exp(-max(distLen - 140.0f, 0.0f) * 0.00042f);
-            distCol = lerp(horizonSky, surfLit, airTrans);
+            if (hasAerialTrans2D)
+            {
+                float2 uv = (float2(px) + 0.5f.xx) * g_Const.view.viewportSizeInv;
+                float3 T = saturate(t_AerialTrans2D.SampleLevel(s_LinearClampSampler, uv, 0.0f).rgb);
+                // Guard against half-res foreground railing leakage (`T ~ 1.0`) onto far-horizon edges.
+                float maxDistTrans = exp(-max(distLen - 160.0f, 0.0f) * 0.00018f);
+                T = min(T, maxDistTrans.xxx);
+                // Exact retail `577248728544d74b` composite: `surfLit * T + liveInscatter` (`stockCol`).
+                // Behind glass: `stockCol` already carries `liveInscatter * glassTrans`, so attenuate `surfLit * T`
+                // by `glassTrans` and add RTXPT's 3D Fresnel interior glass reflection `ptGlassReflDist`!
+                distCol = distBehindGlass
+                    ? (ptGlassReflDist + (surfLit * T) * glassTrans + stockCol)
+                    : (surfLit * T + stockCol);
+            }
+            else
+            {
+                float airTrans = exp(-max(distLen - 140.0f, 0.0f) * 0.00042f);
+                float3 openCol = lerp(horizonSky, surfLit, airTrans);
+                distCol = distBehindGlass ? (ptGlassReflDist + openCol * glassTrans) : openCol;
+            }
             if (!all(isfinite(distCol)))
-                distCol = horizonSky;
+                distCol = distBehindGlass ? (ptGlassReflDist + stockCol) : stockCol;
             distCol = clamp(distCol, 0.0f.xxx, g_Const.ptConsts.DLSSRRBrightnessClampK.xxx);
         }
     }
 
+    if (isReference && hasGlassSmudge && distBehindGlass && !matAuditHeatmap)
+    {
+        float4 sm = t_RageGlassSmudge[px];
+        if (all(isfinite(sm)) && (sm.a > 0.0f || any(sm.rgb > 0.0f)))
+            distCol = distCol * saturate(1.0f - sm.a) + max(sm.rgb, 0.0f.xxx);
+    }
+
     u_OutputColor[px] = float4(distCol, 1.0f);
-    u_Depth[px] = hwDepth;
-    u_MotionVectors[px] = float4(mv, 0.0f, 0.0f);
-    u_RRDiffuseAlbedo[px] = float4(diffGuide, 1.0f);
-    u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
-    u_RRNormalsAndRoughness[px] = float4(mat.normalW, mat.roughness);
-    u_RRSpecMotionVectors[px] = mv;
-    u_SpecularHitT[px] = 0.0f;
+    if (!distBehindGlass)
+    {
+        u_Depth[px] = hwDepth;
+        u_MotionVectors[px] = float4(mv, 0.0f, 0.0f);
+        u_RRDiffuseAlbedo[px] = float4(diffGuide, 1.0f);
+        u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
+        u_RRNormalsAndRoughness[px] = float4(mat.normalW, mat.roughness);
+        u_RRSpecMotionVectors[px] = mv;
+        u_SpecularHitT[px] = 0.0f;
+    }
+    else
+    {
+        u_RRDiffuseAlbedo[px] = float4(RageStableAlbedoGuide(distCol) * 0.5f, 1.0f);
+        if (!(ptDepth > 0.0f))
+        {
+            uint gp = glassWord.x & 0xFFFFFFu;
+            float2 ge = float2((float)(gp & 0xFFFu), (float)((gp >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+            float3 gn = float3(ge, 1.0f - abs(ge.x) - abs(ge.y));
+            float gt = saturate(-gn.z);
+            gn.x -= gn.x >= 0.0f ? gt : -gt;
+            gn.y -= gn.y >= 0.0f ? gt : -gt;
+            float gl2 = dot(gn, gn);
+            float3 glassNorm = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
+            float glassRough = clamp(float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f), 0.0f, 1.0f);
+            u_Depth[px] = glassDepth;
+            u_MotionVectors[px] = float4(mv, 0.0f, 0.0f);
+            u_RRSpecAlbedo[px] = float4(0.04f.xxx, 1.0f);
+            u_RRNormalsAndRoughness[px] = float4(glassNorm, glassRough);
+            u_RRSpecMotionVectors[px] = mv;
+            u_SpecularHitT[px] = 65504.0f;
+        }
+    }
 }
 
 // Writes RTXPT v2's final pre-exposed HDR radiance (`u_OutputColor`) back into GTA VI's native
@@ -497,7 +716,16 @@ void V2SyncNativeHdrCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupI
             meterLum = lerp(siLum, albedoFreeLum, 0.75f);
         }
         if ((g_MiniConst.params.y & 1u) != 0u)
-            u_NativeHdrSync[px] = float4(col, clamp(meterLum / invPre, 0.0f, 65000.0f));
+        {
+            // Keep `primary_color.rgb` zeroed on opaque pixels (`hwDepth > 0`) once `RTXPT_AVG_LUM`
+            // has warmed up (`(params.y & 2u) != 0u`), so next frame's in-place volumetric composite
+            // (`577248728544d74b`) never compounds fog and `cad2edef5ecea3ba` outputs pure water
+            // `volInscatter` without seabed double-counting. During the 4-frame warmup immediately
+            // after `Stock -> NEE-AT`, keep `col` populated so `00fae01469d3945d` never meters black!
+            bool zeroOpaque = (g_MiniConst.params.y & 2u) != 0u;
+            float3 syncRgb = (zeroOpaque && hwDepth > 0.0f) ? float3(0.0f, 0.0f, 0.0f) : col;
+            u_NativeHdrSync[px] = float4(syncRgb, clamp(meterLum / invPre, 0.0f, 65000.0f));
+        }
     }
     gs_AvgLin[groupIndex] = inBounds ? meterLum : 0.0f;
     gs_AvgLog[groupIndex] = inBounds ? log2(max(meterLum, 1e-4f)) : 0.0f;

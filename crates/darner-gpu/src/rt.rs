@@ -2097,11 +2097,19 @@ impl TopLevelSnapshot {
 /// THIS frame's exact hero near TLAS (never a stale or overwritten slot from 1–2 frames ago!).
 static TLAS_SNAPSHOTS: Mutex<Vec<TopLevelSnapshot>> = Mutex::new(Vec::new());
 static HERO_TLAS_DEST: AtomicU64 = AtomicU64::new(0);
+static FAR_TLAS_DEST: AtomicU64 = AtomicU64::new(0);
 
 /// Notes the title address of the hero near TLAS observed at `6d7fe7745ab9c6d8`.
 pub(crate) fn note_hero_tlas(title_dest: u64) {
     if title_dest != 0 {
         HERO_TLAS_DEST.store(title_dest, Ordering::Relaxed);
+    }
+}
+
+/// Notes the title address of the far-world TLAS (`scene0`) observed at `6d7fe7745ab9c6d8`.
+pub(crate) fn note_far_tlas(title_dest: u64) {
+    if title_dest != 0 {
+        FAR_TLAS_DEST.store(title_dest, Ordering::Relaxed);
     }
 }
 
@@ -2132,6 +2140,47 @@ pub(crate) fn latest_top_level() -> Option<TopLevelSnapshot> {
         return Some(found.clone());
     }
     ring.iter().max_by_key(|s| s.instance_count).cloned()
+}
+
+/// Returns THIS frame's exact far-world top-level BVH GPU VA (`scene0`, up to 10 km) from `rt::MAP`
+/// (the same persistent table `rt::structure` uses, since GTA VI only rebuilds the Far TLAS on sector
+/// crossings rather than every frame!) and keeps its host resources alive on `list`.
+pub(crate) fn latest_far_top_level_gpu(list: &HostList) -> Option<u64> {
+    let far = FAR_TLAS_DEST.load(Ordering::Relaxed);
+    if far == 0 {
+        return None;
+    }
+    let map = map_read();
+    let s = map.as_ref()?.get(&far).filter(|s| s.top)?;
+    list.keep(&s.resource);
+    keep_span(list, &s.span);
+    if let Some(holds) = &s.holds {
+        keep_holds(list, holds);
+    }
+    if let Some(r) = &s.ranges {
+        list.hold(Box::new(r.clone()));
+    }
+    static LOGGED_FAR_HIT: std::sync::Once = std::sync::Once::new();
+    LOGGED_FAR_HIT.call_once(|| {
+        tracing::info!(
+            far_dest = format_args!("{far:#x}"),
+            far_gpu = format_args!("{:#x}", s.gpu),
+            "RTXPT v2 resolved live Far TLAS GPU VA from rt::MAP (t56 FarSceneBVH active)"
+        );
+    });
+    Some(s.gpu)
+}
+
+/// Returns whether a live far-world TLAS is currently resident in `rt::MAP`.
+pub(crate) fn has_far_top_level() -> bool {
+    let far = FAR_TLAS_DEST.load(Ordering::Relaxed);
+    if far == 0 {
+        return false;
+    }
+    map_read()
+        .as_ref()
+        .and_then(|m| m.get(&far))
+        .is_some_and(|s| s.top)
 }
 
 /// The host address of the sites' counters (`darner_shader::emit::sites::SLOT_RT_COUNTS`).

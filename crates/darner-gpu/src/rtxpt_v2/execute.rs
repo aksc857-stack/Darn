@@ -8,6 +8,7 @@
 //!       4. `DenoiseSpecHitT` (2-pass ping/pong)
 //!       5. `PrepareDLSSRRGuides` -> Direct NGX DLSS-RR handoff (ZERO legacy hybrid RR!)
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -20,9 +21,9 @@ use crate::host::{HostList, host, transition};
 use super::abi::{
     EnvMapImportanceSamplingParams, EnvMapSceneParams, LIGHT_TYPE_DIRECTIONAL,
     LightsBakerEnvMapParams, NeeatControlData, POLYMORPHIC_LIGHT_SHAPING_BIT,
-    PathTracerCameraData, PathTracerConstants, PolymorphicLightInfo, PolymorphicLightInfoEx,
-    RageLightClipData, SampleConstants, SharcConstants, SimpleViewConstants,
-    make_directional_light, make_rect_as_triangles, make_sphere_light,
+    PatchLocalLightMeta, PathTracerCameraData, PathTracerConstants, PolymorphicLightInfo,
+    PolymorphicLightInfoEx, RageLightClipData, SampleConstants, SharcConstants,
+    SimpleViewConstants, make_directional_light, make_rect_as_triangles, make_sphere_light,
 };
 use super::rage_decode::{f32_to_f16, oct_encode_unorm32};
 use super::dumper;
@@ -49,14 +50,165 @@ use super::{Mode, PrimarySource, SubSamplingMode};
 /// Direct output handed straight to `dlss.rs` (zero legacy `rr::gather()`).
 pub(crate) enum FrameOutput {
     /// `Mode::Reference`: unbiased multi-frame accumulated HDR image ready for direct copy / clean upscale.
-    Reference { color: ID3D12Resource, accum_count: u32 },
+    Reference {
+        color: ID3D12Resource,
+        accum_count: u32,
+        /// When `true` (Arch 2A post-Stage-9 `primary_color`), `color` already rests in
+        /// `NON_PIXEL_SHADER_RESOURCE` rather than `UNORDERED_ACCESS`.
+        color_is_title_srv: bool,
+    },
     /// `Mode::Ultra` / `Mode::High`: official NVIDIA `PrepareDLSSRRGuides` textures for direct NGX DLSS-RR.
     DirectRr {
         color: ID3D12Resource,
         depth: ID3D12Resource,
         motion_vectors: ID3D12Resource,
+        /// True when `color` is GTA VI's native `primary_color` already in `NON_PIXEL_SHADER_RESOURCE` (Arch 2A).
+        color_is_title_srv: bool,
+        /// True when `motion_vectors` is GTA VI's native `primary_motion` already in `NON_PIXEL_SHADER_RESOURCE` (Arch 2A).
+        mv_is_title_srv: bool,
+        /// Motion-vector scale for NGX DLSS-RR (`Some(title_scale)` under Arch 2A; `None` -> `[1.0, 1.0]` under Arch 1).
+        mv_scale_override: Option<[f32; 2]>,
         guides: rr::Guides,
     },
+}
+
+/// Inputs gathered at GTA VI Stage 3 (first `TL_PS_PBR_MATERIAL_*` deferred opaque draw)
+/// for Arch 2A mid-frame opaque path tracing directly into `primary_color`.
+pub(crate) struct Stage3OpaqueInputs {
+    pub render: [u32; 2],
+    pub view: rr::View,
+    pub depth_title: usize,
+    pub frame_sig: u64,
+    pub primary_color: ID3D12Resource,
+    pub primary_depth: ID3D12Resource,
+    pub primary_motion: Option<ID3D12Resource>,
+    pub gbuf0: Option<ID3D12Resource>,
+    pub gbuf1: Option<ID3D12Resource>,
+    pub gbuf2: Option<ID3D12Resource>,
+    pub gbuf_extra3: Option<ID3D12Resource>,
+    pub gbuf_extra4: Option<ID3D12Resource>,
+    pub gbuf_wetness: Option<ID3D12Resource>,
+    pub gbuf_stencil: Option<ID3D12Resource>,
+    pub gbuf_interior_mask: Option<ID3D12Resource>,
+}
+
+/// Frame state handed from Stage 3 (`run_stage3_opaque`) to `dlss.rs` (`finalize_rr_guides`).
+struct Stage3CarryState {
+    frame_num: u64,
+    frame_idx: u32,
+    ring: usize,
+    render: [u32; 2],
+    cb_gpu: u64,
+    view: rr::View,
+    eye_world: [f32; 3],
+    inv_pre_exp: f32,
+    pre_exp: f32,
+    cloud_active: bool,
+    light_count: u32,
+    tlas_instances: u32,
+    snap: std::sync::Arc<FrameSnapshot>,
+    gbuf0: Option<ID3D12Resource>,
+    gbuf1: Option<ID3D12Resource>,
+    gbuf2: Option<ID3D12Resource>,
+    gbuf_extra3: Option<ID3D12Resource>,
+    gbuf_extra4: Option<ID3D12Resource>,
+    gbuf_wetness: Option<ID3D12Resource>,
+    gbuf_stencil: Option<ID3D12Resource>,
+    gbuf_interior_mask: Option<ID3D12Resource>,
+    sharc: SharcConstants,
+    ff_threshold: f32,
+    rt_mini_base: [u32; 16],
+}
+
+static STAGE3_PENDING: AtomicBool = AtomicBool::new(false);
+static STAGE3_RECORDED_PRESENT: AtomicU64 = AtomicU64::new(0);
+static STAGE3_FRAME_SIG: AtomicU64 = AtomicU64::new(0);
+static STAGE3_EXPOSURE_PRESENT: AtomicU64 = AtomicU64::new(0);
+static LATEST_VELOCITY_TEX: Mutex<(usize, u64)> = Mutex::new((0, 0));
+
+/// Computes a fast 64-bit frame signature from `(color_title, depth_title, cam_bytes)` so
+/// multi-frame command-list pipelining never skips Frame N+1's Stage-3 dispatch when Frame N's
+/// `dlss::dispatch` has not yet cleared `STAGE3_PENDING` (eliminating opening-scene blackouts!).
+#[inline]
+pub(crate) fn compute_stage3_frame_sig(color_title: usize, depth_title: usize, cam_bytes: &[u8; 480]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, color_title as u64);
+    mix(&mut h, depth_title as u64);
+    // Hash camera projection/view/jitter rows (first 192 bytes cover view/proj + jitter).
+    for chunk in cam_bytes[..192].chunks_exact(8) {
+        mix(&mut h, u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Records the velocity pass's render target so Arch 2A Stage 3 can sample it if velocity ran early.
+pub(crate) fn note_velocity_target(target_title: usize, frame: u64) {
+    if target_title != 0 {
+        *LATEST_VELOCITY_TEX.lock().unwrap_or_else(|e| e.into_inner()) = (target_title, frame);
+    }
+}
+
+/// Returns the title resource pointer of this frame's velocity buffer if it already ran before Stage 3.
+pub(crate) fn latest_velocity_target(frame: u64) -> usize {
+    let (ptr, f) = *LATEST_VELOCITY_TEX.lock().unwrap_or_else(|e| e.into_inner());
+    if ptr != 0 && f == frame { ptr } else { 0 }
+}
+
+/// Clears any pending Stage-3 carry state on profile switches (e.g. NEE-AT -> Stock/Reference).
+pub(crate) fn reset_stage3_pending() {
+    STAGE3_PENDING.store(false, Ordering::Release);
+    STAGE3_FRAME_SIG.store(0, Ordering::Release);
+    STAGE3_EXPOSURE_PRESENT.store(0, Ordering::Release);
+}
+
+/// Returns true when Arch 2A Stage 3 is actively driving `primary_color` for Post-FX auto-exposure
+/// (`00fae01469d3945d`). Unlike `STAGE3_PENDING`, this is NOT cleared by `finalize_rr_guides`
+/// (which runs BEFORE Post-FX `00fae014`), preventing stale Arch-1 `RTXPT_AVG_LUM` from hijacking
+/// indoor auto-exposure!
+#[inline]
+pub(crate) fn arch2a_stage3_active_for_exposure() -> bool {
+    if !super::arch2a_enabled() {
+        return false;
+    }
+    let exp_p = STAGE3_EXPOSURE_PRESENT.load(Ordering::Acquire);
+    if exp_p == 0 {
+        return false;
+    }
+    let now = crate::queue::presented().saturating_add(1);
+    now.saturating_sub(exp_p) <= 2
+}
+
+/// Returns true when Arch 2A Stage 3 already executed for the in-flight frame and has not yet
+/// been consumed by `dlss.rs::finalize_rr_guides`. When `sig != 0`, also requires the exact
+/// `(color_title, depth_title, cam_bytes)` frame signature to match so Frame N+1 pipelined ahead
+/// of Frame N's `dlss::dispatch` NEVER skips Stage 3 and drops `primary_color` to black!
+#[inline]
+pub(crate) fn stage3_ran_this_frame() -> bool {
+    stage3_ran_for_frame(0)
+}
+
+#[inline]
+pub(crate) fn stage3_ran_for_frame(sig: u64) -> bool {
+    if !STAGE3_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
+    let rec = STAGE3_RECORDED_PRESENT.load(Ordering::Acquire);
+    let now = crate::queue::presented();
+    if now.saturating_sub(rec) >= 2 {
+        STAGE3_PENDING.store(false, Ordering::Release);
+        return false;
+    }
+    if sig != 0 {
+        let last_sig = STAGE3_FRAME_SIG.load(Ordering::Acquire);
+        if last_sig != 0 && sig != last_sig {
+            return false;
+        }
+    }
+    true
 }
 
 /// Fixed-bucket 2.0 m intrusive spatial hash grid for O(N+M) local-vs-LOD light deduplication.
@@ -136,10 +288,23 @@ struct AnalyticLightScratch {
     lights_ex: Vec<PolymorphicLightInfoEx>,
     hashes: Vec<u64>,
     light_clips: Vec<RageLightClipData>,
+    patch_meta: Vec<PatchLocalLightMeta>,
     local_grid: SpatialGrid2m,
     lod_cands: Vec<(f32, [f32; 3], usize)>,
     water_params: Vec<f32>,
     water_lights: Vec<(f32, [f32; 12])>,
+    // Stable `(owner_key52, owner_key53, kind, coarse_cell)` -> world pos tracker to detect moving
+    // vehicle/dynamic lights without cross-colliding multiple static bulbs sharing one MLO owner.
+    prev_owner_pos: std::collections::HashMap<(u32, u32, u8, i32, i32, i32), [f32; 3]>,
+    cur_owner_pos: std::collections::HashMap<(u32, u32, u8, i32, i32, i32), [f32; 3]>,
+    owner_counts: std::collections::HashMap<(u32, u32, u8), u32>,
+    // Continuous world-space TTL persistence cache (600 frames, matched by 3D Euclidean distance
+    // rather than quantized grid hashes so duplicate light double-counting is impossible!) for
+    // frustum-culled stationary interior/nearby lamps during steep pitch-down/up & spin sweeps.
+    persisted_local_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3], u64)>,
+    persisted_eye: [f32; 3],
+    persisted_tick: u64,
+    moving_lights_active: bool,
 }
 
 impl Default for AnalyticLightScratch {
@@ -149,12 +314,31 @@ impl Default for AnalyticLightScratch {
             lights_ex: Vec::with_capacity(512),
             hashes: Vec::with_capacity(512),
             light_clips: Vec::with_capacity(512),
+            patch_meta: Vec::with_capacity(512),
             local_grid: SpatialGrid2m::default(),
             lod_cands: Vec::with_capacity(1024),
             water_params: Vec::with_capacity(28 + 128 * 12),
             water_lights: Vec::with_capacity(256),
+            prev_owner_pos: std::collections::HashMap::with_capacity(128),
+            cur_owner_pos: std::collections::HashMap::with_capacity(128),
+            owner_counts: std::collections::HashMap::with_capacity(64),
+            persisted_local_lights: Vec::with_capacity(64),
+            persisted_eye: [0.0; 3],
+            persisted_tick: 0,
+            moving_lights_active: false,
         }
     }
+}
+
+/// Stable 64-bit NEE-AT identity hash for dynamic/vehicle lights keyed by `(owner_key52, owner_key53)`
+/// (with optional coarse-cell disambiguator `cell_salt` when multiple bulbs share one MLO/vehicle owner).
+fn owner_light_identity_hash(owner52: u32, owner53: u32, kind: u32, sub: u32, cell_salt: u64) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ cell_salt;
+    h ^= u64::from(owner52) | (u64::from(owner53) << 32);
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (u64::from(kind) << 16) | u64::from(sub);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)).max(1)
 }
 
 struct Engine {
@@ -165,6 +349,7 @@ struct Engine {
     frame_res: Option<FrameResources>,
     frame_index: u32,
     water_frame_index: u32,
+    glass_frame_index: u32,
     prev_view: Option<SimpleViewConstants>,
     prev_cam_data: Option<PathTracerCameraData>,
     prev_rr_view: Option<rr::View>,
@@ -194,8 +379,26 @@ struct Engine {
     water_ring_view_heap_ptr: usize,
     water_ring_base_slots: [u32; RING_SLOTS],
     water_ring_static_init: [bool; RING_SLOTS],
+    glass_ring_view_heap_ptr: usize,
+    glass_ring_base_slots: [u32; RING_SLOTS],
+    glass_ring_static_init: [bool; RING_SLOTS],
+    glass_trans_ring_view_heap_ptr: usize,
+    glass_trans_ring_base: u32,
+    glass_trans_ring_idx: u32,
+    glass_trans_hist_ping: bool,
+    glass_trans_hist_valid: bool,
+    glass_trans_prev_pre_exp: f32,
+    finalize_ring_view_heap_ptr: usize,
+    finalize_ring_base_slots: [u32; RING_SLOTS],
+    finalize_ring_per_res_gen: [u64; RING_SLOTS],
+    stage3_carry: Option<Stage3CarryState>,
+    gbuf_slot_extra3: Option<usize>,
+    gbuf_slot_extra4: Option<usize>,
+    gbuf_slot_wetness: Option<usize>,
     light_scratch: AnalyticLightScratch,
     shader_stamp: Option<std::time::SystemTime>,
+    pending_ipc_audit: Option<(u32, std::path::PathBuf)>,
+    pending_ipc_probe: Option<(u32, [u32; 2], std::path::PathBuf)>,
 }
 
 static ENGINE: OnceLock<Mutex<Result<Engine, String>>> = OnceLock::new();
@@ -288,13 +491,16 @@ fn build_view_and_camera(view: &rr::View, size: [u32; 2]) -> (SimpleViewConstant
     (simple, camera, eye_world)
 }
 
-/// Builds GTA VI's per-light clip-plane, finite-range (`r_max`), and rect barn-door descriptor
-/// (`2561af9577c47289.compute.hlsl:5751-5815, 6155-6164, 6706-6756`) when any shaping is active.
+/// Builds GTA VI's per-light clip-plane, finite-range (`r_max`), rect barn-door, 2D/Cube Gobo,
+/// `r18` flag gating, and RT shadow owner-fixture descriptor (`d45b2b89` + `2561af95` + `07c93bfb`).
 fn make_rage_light_clip(
     pl: &super::rage_decode::RageLocalLight,
     pos_unshifted: [f32; 3],
     hw: f32,
     hh: f32,
+    delta_world: [f32; 3],
+    is_moving: bool,
+    raster_z_near: f32,
 ) -> Option<RageLightClipData> {
     let has_clips = pl.clip_planes > 0;
     let inv_rmax_sq = if pl.r_max.is_finite() && pl.r_max > 0.1 && pl.r_max < 350.0 {
@@ -307,20 +513,52 @@ fn make_rage_light_clip(
         && hh > 0.01
         && pl.barn_doors.iter().all(|v| v.is_finite())
         && (pl.barn_doors[0].abs() > 1e-4 || pl.barn_doors[2].abs() > 1e-4);
-    let is_ped_only = (pl.flags_r18 & 0x0002_0000) != 0;
+    let has_spot_beam = pl.kind == 1
+        && pl.spot_beam.iter().all(|v| v.is_finite())
+        && (pl.spot_beam[0] > 1e-4 || pl.spot_beam[1] > 1e-4);
+    let has_fade = pl.fade_slope.is_finite()
+        && pl.fade_bias.is_finite()
+        && (pl.fade_slope.abs() > 1e-6 || (pl.fade_bias - 1.0).abs() > 1e-4);
+    let eff_shadow_str = if pl.shadow_idx == 0x1FF { 0u8 } else { pl.shadow_strength };
+    let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
+    let has_retail_shadow = eff_shadow_str < 255 || !has_rt_shadow;
+    let is_spot_cone = pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995;
+    let r18_hi16 = (pl.flags_r18 >> 16) & 0xFFFF;
+    let has_r18_gate = (r18_hi16 & 0x0632) != 0; // bit 17 PED_ONLY, bit 20 INTERIOR_ONLY, bit 21 EXTERIOR_ONLY, bit 25 NO_GI_BOUNCE, bit 26 EXCLUDE_PEDS
+    let has_gobo = pl.gobo_srv_idx != 0;
     let has_owner_skip = (pl.owner_key53 & 0x8000_0000) != 0
         && (pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF);
-    let shadow_near_bias = if pl.shadow_near_bias.is_finite() && pl.shadow_near_bias > 0.0 {
-        pl.shadow_near_bias.min(0.5)
+    let base_near_bias = if pl.shadow_near_bias.is_finite() && pl.shadow_near_bias > 0.0 {
+        pl.shadow_near_bias
     } else {
         0.0
     };
-    if !has_clips && inv_rmax_sq <= 0.0 && !has_barn && !is_ped_only && !has_owner_skip && shadow_near_bias <= 1e-4 {
+    let eff_raster_near = if !has_rt_shadow && raster_z_near.is_finite() && raster_z_near > 0.0 && raster_z_near < 0.5 {
+        raster_z_near
+    } else {
+        0.0
+    };
+    let shadow_near_bias = base_near_bias.max(eff_raster_near).min(0.5);
+    let has_hair_area = pl.spec_emit_radius > 0.0 || pl.min_roughness_boost > 0 || pl.kind == 3;
+    if !has_clips
+        && inv_rmax_sq <= 0.0
+        && !has_barn
+        && !has_spot_beam
+        && !has_fade
+        && !has_retail_shadow
+        && !is_spot_cone
+        && !has_r18_gate
+        && !has_gobo
+        && !has_owner_skip
+        && !has_hair_area
+        && shadow_near_bias <= 1e-4
+        && !is_moving
+    {
         return None;
     }
     let ax = pl.tangent_a;
     let d = pl.dir;
-    // Exact GTA VI `axisC = cross(dir, axisA)` (`2561af9577c47289.compute.hlsl:5730-5738`).
+    // Exact GTA VI `axisC = cross(dir, axisA)` (`d45b2b89:002b68-002b9c`, `2561af95:5730-5738`).
     let c_raw = [
         d[1] * ax[2] - d[2] * ax[1],
         d[2] * ax[0] - d[0] * ax[2],
@@ -328,23 +566,84 @@ fn make_rage_light_clip(
     ];
     let cl = (c_raw[0] * c_raw[0] + c_raw[1] * c_raw[1] + c_raw[2] * c_raw[2]).sqrt().max(1e-6);
     let ac = [c_raw[0] / cl, c_raw[1] / cl, c_raw[2] / cl];
+    let gobo_proj_xy = if pl.kind == 3 {
+        pl.proj_mip_scale_xy
+    } else {
+        pl.gobo_proj_xy_z
+    };
+    // Bit 0: `has_owner_skip`, bits 8..15: `eff_shadow_str`, bit 16: retail shadow metadata valid,
+    // bit 20: `has_rt_shadow` (`r18` bit 28, `07c93bfb:1756`).
+    let owner_flags_packed = u32::from(has_owner_skip)
+        | (u32::from(eff_shadow_str) << 8)
+        | (1u32 << 16)
+        | (u32::from(has_rt_shadow) << 20);
+    // Exact retail `a944b2f7:@0038F4..@003920`: Rect hair `v100 = barnDoors * cosLight / d^2` (no `w58`, no `Area`, no `1/PI`)
+    // vs RTXPT v2 `kTriangle` irradiance `col * (w58 * 4 * hw * hh / PI) * cosLight / d^2`:
+    // exact ratio = `PI / (w58 * 4 * hw * hh)` packed as fp16 in `meta.w >> 16`.
+    let rect_hair_scale = if pl.kind == 3 && hw > 0.01 && hh > 0.01 && pl.w58.is_finite() && pl.w58 > 1e-4 {
+        (std::f32::consts::PI / (pl.w58 * 4.0 * hw * hh)).clamp(0.01, 4.0)
+    } else {
+        1.0
+    };
+    let has_capsule_seg = pl.kind == 2 && pl.shadow_hi.is_finite() && pl.shadow_hi > 0.01;
+    let rect_fade_packed = if pl.kind == 3 {
+        u32::from(f32_to_f16(pl.fade_slope.clamp(-65000.0, 65000.0)))
+            | (u32::from(f32_to_f16(pl.fade_bias.clamp(-65000.0, 65000.0))) << 16)
+    } else {
+        // Exact retail `d45b2b89:@00332c, @003894`: store `r_bulb^2 = hs_lo^2` (`rec[+0x2C].lo^2`)
+        // for softened Spot (`1 / (r_bulb^2 + distSq)`) & Capsule closest-point evaluation.
+        (pl.hs_lo * pl.hs_lo).to_bits()
+    };
     Some(RageLightClipData {
         clip_planes: pl.clip_plane_data,
         light_pos_inv_rmax_sq: [pos_unshifted[0], pos_unshifted[1], pos_unshifted[2], inv_rmax_sq],
         meta: [
-            u32::from(pl.clip_planes.min(4)),
-            u32::from(pl.clip_invert),
-            u32::from(pl.kind) | if is_ped_only { 0x100 } else { 0 },
-            u32::from(has_barn),
+            u32::from(pl.clip_planes.min(4)) | (u32::from(pl.clip_invert) << 3),
+            rect_fade_packed,
+            u32::from(pl.kind) | (r18_hi16 << 16),
+            u32::from(has_barn)
+                | (if has_spot_beam { 2 } else { 0 })
+                | (if has_capsule_seg { 4 } else { 0 })
+                | (u32::from(f32_to_f16(rect_hair_scale)) << 16),
         ],
-        axis_a_hw: [ax[0], ax[1], ax[2], hw],
-        axis_c_hh: [ac[0], ac[1], ac[2], hh],
-        barn_doors: if has_barn { pl.barn_doors } else { [0.0; 4] },
+        // For `kind == 3` (Rect): `.w = hw/hh`; for `kind != 3` (Point/Spot/Capsule): `.w = fade_slope/fade_bias` (`+0x3C/+0x38`).
+        axis_a_hw: [ax[0], ax[1], ax[2], if pl.kind == 3 { hw } else { pl.fade_slope }],
+        axis_c_hh: [ac[0], ac[1], ac[2], if pl.kind == 3 { hh } else { pl.fade_bias }],
+        // Disjoint by `kind`: `kind == 3` uses `barn_doors`, `kind == 1` uses `spot_beam`,
+        // `kind == 2` uses `[0.5 * shadow_hi, 0, 0, 0]` for exact segment `distSq` (`d45b2b89:@00384c`).
+        barn_doors: if has_barn {
+            pl.barn_doors
+        } else if has_spot_beam {
+            pl.spot_beam
+        } else if has_capsule_seg {
+            [0.5 * pl.shadow_hi.clamp(0.01, 16.0), 0.0, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        },
         owner_keys_bias: [
             pl.owner_key52,
             pl.owner_key53,
             shadow_near_bias.to_bits(),
-            u32::from(has_owner_skip),
+            owner_flags_packed,
+        ],
+        dir_fade: [d[0], d[1], d[2], pl.gobo_fade_bias],
+        gobo_proj_uv: [
+            gobo_proj_xy[0],
+            gobo_proj_xy[1],
+            pl.gobo_uv_scale[0],
+            pl.gobo_uv_scale[1],
+        ],
+        gobo_meta: [
+            pl.gobo_srv_idx,
+            pl.gobo_tint_rgb24,
+            u32::from(f32_to_f16(pl.gobo_fade_slope)) | (u32::from(pl.capsule_gobo_blend) << 16),
+            u32::from(pl.min_roughness_boost) | (u32::from(f32_to_f16(pl.spec_emit_radius)) << 16),
+        ],
+        motion_meta: [
+            delta_world[0],
+            delta_world[1],
+            delta_world[2],
+            if is_moving { 1.0 } else { 0.0 },
         ],
     })
 }
@@ -386,14 +685,44 @@ fn build_analytic_lights_into(
     scratch.lights_ex.clear();
     scratch.hashes.clear();
     scratch.light_clips.clear();
+    scratch.patch_meta.clear();
     scratch.local_grid.clear();
     scratch.lod_cands.clear();
+    std::mem::swap(&mut scratch.prev_owner_pos, &mut scratch.cur_owner_pos);
+    scratch.cur_owner_pos.clear();
+    scratch.owner_counts.clear();
+    scratch.moving_lights_active = false;
+    scratch.persisted_tick = scratch.persisted_tick.wrapping_add(1);
+    let cam_jump_d2 = (eye_world[0] - scratch.persisted_eye[0]).powi(2)
+        + (eye_world[1] - scratch.persisted_eye[1]).powi(2)
+        + (eye_world[2] - scratch.persisted_eye[2]).powi(2);
+    if !cam_jump_d2.is_finite() || cam_jump_d2 > 15.0 * 15.0 {
+        scratch.persisted_local_lights.clear();
+    }
+    scratch.persisted_eye = eye_world;
+    for pl in &snap.local_lights {
+        let has_stable_owner =
+            pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
+        if has_stable_owner {
+            *scratch
+                .owner_counts
+                .entry((pl.owner_key52, pl.owner_key53, pl.kind))
+                .or_insert(0) += 1;
+        }
+    }
     let lights = &mut scratch.lights;
     let lights_ex = &mut scratch.lights_ex;
     let hashes = &mut scratch.hashes;
     let light_clips = &mut scratch.light_clips;
+    let patch_meta = &mut scratch.patch_meta;
     let local_grid = &mut scratch.local_grid;
     let lod_cands = &mut scratch.lod_cands;
+    let prev_owner_pos = &scratch.prev_owner_pos;
+    let cur_owner_pos = &mut scratch.cur_owner_pos;
+    let owner_counts = &scratch.owner_counts;
+    let persisted_local_lights = &mut scratch.persisted_local_lights;
+    let cur_tick = scratch.persisted_tick;
+    let moving_lights_active = &mut scratch.moving_lights_active;
 
     const SUN_DIST: f32 = 600.0;
     let sun_raw = snap.sun_dir_to;
@@ -437,10 +766,14 @@ fn build_analytic_lights_into(
         let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
         (s2.is_finite() && s2 < 2500.0).then_some(s)
     });
+    // Build combined local light list: live Frame-N-2 readback lights + continuous-distance
+    // deduplicated stationary nearby/interior lights that were frustum-culled during steep
+    // pitch-down/up or 360-degree sweeps. Matching by continuous 3D Euclidean distance (0.45 m)
+    // and updating in place makes quantized-grid duplicate double-counting mathematically impossible!
+    let mut combined_locals: Vec<(super::rage_decode::RageLocalLight, bool)> =
+        Vec::with_capacity(snap.local_lights.len() + persisted_local_lights.len());
+    let mut matched_persist = vec![false; persisted_local_lights.len()];
     for pl in &snap.local_lights {
-        if lights.len() + 4 >= MAX_V2_LIGHTS {
-            break;
-        }
         let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
         let is_world_pos = eye_len2 > 250_000.0 && {
             let d = [
@@ -450,7 +783,88 @@ fn build_analytic_lights_into(
             ];
             d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
         };
-        let mut pos_rel = if is_world_pos {
+        let pos_rel_tmp = if is_world_pos {
+            [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
+        } else if let Some(shift) = cam_shift {
+            [pl.pos_raw[0] + shift[0], pl.pos_raw[1] + shift[1], pl.pos_raw[2] + shift[2]]
+        } else {
+            pl.pos_raw
+        };
+        let d2_tmp = pos_rel_tmp[0] * pos_rel_tmp[0] + pos_rel_tmp[1] * pos_rel_tmp[1] + pos_rel_tmp[2] * pos_rel_tmp[2];
+        if d2_tmp.is_finite() && d2_tmp < 22.0 * 22.0 && d2_tmp > 1e-6 {
+            let wp = [pos_rel_tmp[0] + eye_world[0], pos_rel_tmp[1] + eye_world[1], pos_rel_tmp[2] + eye_world[2]];
+            let mut best_idx: Option<usize> = None;
+            let mut best_d2 = 0.45f32 * 0.45f32;
+            for (idx, (prev_pl, prev_wp, _)) in persisted_local_lights.iter().enumerate() {
+                if matched_persist[idx] || prev_pl.kind != pl.kind {
+                    continue;
+                }
+                let dp = [wp[0] - prev_wp[0], wp[1] - prev_wp[1], wp[2] - prev_wp[2]];
+                let pd2 = dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
+                if pd2 < best_d2 {
+                    let dir_ok = pl.kind == 0
+                        || (pl.dir[0] * prev_pl.dir[0] + pl.dir[1] * prev_pl.dir[1] + pl.dir[2] * prev_pl.dir[2]) > 0.85;
+                    if dir_ok {
+                        best_d2 = pd2;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+            let is_interior = (pl.flags_r18 & (1 << 20)) != 0;
+            if let Some(idx) = best_idx {
+                matched_persist[idx] = true;
+                let prev_wp = persisted_local_lights[idx].1;
+                let moved_d2 = (wp[0] - prev_wp[0]).powi(2) + (wp[1] - prev_wp[1]).powi(2) + (wp[2] - prev_wp[2]).powi(2);
+                if moved_d2 < 0.08 * 0.08 {
+                    persisted_local_lights[idx] = (*pl, wp, cur_tick);
+                } else {
+                    // Moving vehicle/dynamic light: mark stale so it is never persisted after culling.
+                    persisted_local_lights[idx].2 = 0;
+                }
+            } else if (is_interior || d2_tmp < 14.0 * 14.0) && persisted_local_lights.len() < 128 {
+                persisted_local_lights.push((*pl, wp, cur_tick));
+                matched_persist.push(true);
+            }
+        }
+        combined_locals.push((*pl, false));
+    }
+    let mut keep_idx = 0usize;
+    persisted_local_lights.retain(|(pl, wp, last_tick)| {
+        let was_matched = matched_persist.get(keep_idx).copied().unwrap_or(false);
+        keep_idx += 1;
+        if *last_tick == 0 || cur_tick.saturating_sub(*last_tick) > 600 {
+            return false;
+        }
+        if was_matched {
+            return true;
+        }
+        let rel = [wp[0] - eye_world[0], wp[1] - eye_world[1], wp[2] - eye_world[2]];
+        let d2 = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
+        if !d2.is_finite() || d2 > 24.0 * 24.0 || d2 < 1e-6 {
+            return false;
+        }
+        let mut p = *pl;
+        p.pos_raw = rel;
+        combined_locals.push((p, true));
+        true
+    });
+    for (pl_val, is_persisted) in &combined_locals {
+        let pl = pl_val;
+        if lights.len() + 4 >= MAX_V2_LIGHTS {
+            break;
+        }
+        let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
+        let is_world_pos = !*is_persisted && eye_len2 > 250_000.0 && {
+            let d = [
+                pl.pos_raw[0] - eye_world[0],
+                pl.pos_raw[1] - eye_world[1],
+                pl.pos_raw[2] - eye_world[2],
+            ];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
+        };
+        let mut pos_rel = if *is_persisted {
+            pl.pos_raw
+        } else if is_world_pos {
             [
                 pl.pos_raw[0] - eye_world[0],
                 pl.pos_raw[1] - eye_world[1],
@@ -470,7 +884,7 @@ fn build_analytic_lights_into(
             pl.pos_raw
         };
         let dist2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
-        if !dist2.is_finite() || dist2 > 350.0 * 350.0 || dist2 < 0.04 {
+        if !dist2.is_finite() || dist2 > 350.0 * 350.0 || dist2 < 1e-6 {
             continue;
         }
         let pos_unshifted = pos_rel;
@@ -485,17 +899,118 @@ fn build_analytic_lights_into(
             pos_rel[1] + eye_world[1],
             pos_rel[2] + eye_world[2],
         ];
+        let has_stable_owner =
+            pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF;
+        let owner_shared = has_stable_owner
+            && owner_counts
+                .get(&(pl.owner_key52, pl.owner_key53, pl.kind))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+        let (cell_x, cell_y, cell_z) = if owner_shared {
+            (
+                (world_pos[0] * 2.0).round() as i32,
+                (world_pos[1] * 2.0).round() as i32,
+                (world_pos[2] * 2.0).round() as i32,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let cell_salt = if owner_shared {
+            (u64::from(cell_x as u32) << 42)
+                ^ (u64::from(cell_y as u32) << 21)
+                ^ u64::from(cell_z as u32)
+        } else {
+            0
+        };
+        let is_interior_light = (pl.flags_r18 & (1 << 20)) != 0;
+        let (delta_world, is_moving) = if has_stable_owner && !*is_persisted && !is_interior_light {
+            let key = (pl.owner_key52, pl.owner_key53, pl.kind, cell_x, cell_y, cell_z);
+            cur_owner_pos.insert(key, world_pos);
+            if let Some(prev) = prev_owner_pos.get(&key) {
+                let d = [
+                    world_pos[0] - prev[0],
+                    world_pos[1] - prev[1],
+                    world_pos[2] - prev[2],
+                ];
+                let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                // Realistic per-frame vehicle/dynamic light speed: 4 cm .. 2.0 m/frame.
+                // Never treat cross-room static MLO lamp slot swaps (> 2 m) as moving!
+                let moved = d2.is_finite() && d2 > 0.04 * 0.04 && d2 < 2.0 * 2.0;
+                if moved && dist2 < 100.0 * 100.0 {
+                    *moving_lights_active = true;
+                }
+                (d, moved)
+            } else {
+                ([0.0; 3], false)
+            }
+        } else {
+            ([0.0; 3], false)
+        };
+        let make_hash = |sub: u32| -> u64 {
+            if has_stable_owner {
+                owner_light_identity_hash(pl.owner_key52, pl.owner_key53, u32::from(pl.kind), sub, cell_salt)
+            } else {
+                light_identity_hash(u32::from(pl.kind), world_pos, sub)
+            }
+        };
         let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
-        let r_proxy = if pl.radius.is_finite() { pl.radius.clamp(0.015, 0.85) } else { 0.035 };
-        let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_proxy };
+        let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
+        let r_default = if pl.radius.is_finite() {
+            pl.radius.clamp(0.015, 0.85)
+        } else {
+            0.035
+        };
+        let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_default };
+        // Retail `07c93bfb` / `bc76c37f`: lights with `r18` bit 28 == 0 (`!has_rt_shadow`, e.g.
+        // under-cabinet spot `li=1` 3.8 cm under the cabinet & unshadowed tube `li=5`) use pinhole
+        // raster shadows or are unshadowed, NEVER a wide `rec[+0x80]` RT penumbra sphere that pokes
+        // into the cabinet underside and self-occludes! Keep a tight 1.5 cm proxy on normal bulbs
+        // while expanding up to 3.5 cm on very bright bulbs (`li=0`, `col ~ 2357`) so radiance
+        // never hits the 50,000 clamp and `scale` conserves 100% of physical flux (`w58 * r_raw^2`).
+        let r_proxy = if !has_rt_shadow && pl.kind != 3 {
+            let max_col = pl.color_intensity[0]
+                .max(pl.color_intensity[1])
+                .max(pl.color_intensity[2])
+                .max(0.0);
+            let r_min_no_clamp =
+                ((max_col * w58 * r_raw * r_raw * pre_exposure) / (std::f32::consts::PI * 40_000.0)).sqrt();
+            if r_min_no_clamp.is_finite() {
+                r_min_no_clamp.clamp(0.015, 0.035)
+            } else {
+                0.015
+            }
+        } else {
+            r_default
+        };
         let rect_hw = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 { pl.hs_lo.clamp(0.01, 50.0) } else { 0.0 };
         let rect_hh = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 { pl.hs_hi.clamp(0.01, 50.0) } else { 0.0 };
-        let clip_idx_plus_one = if let Some(clip) = make_rage_light_clip(pl, pos_unshifted, rect_hw, rect_hh) {
+        let raster_z_near = if pl.raster_shadow_idx != 0x1FF {
+            snap.shadow_table
+                .get(usize::from(pl.raster_shadow_idx))
+                .map_or(0.0, |e| e.z_near)
+        } else {
+            0.0
+        };
+        let clip_idx_plus_one = if let Some(clip) = make_rage_light_clip(
+            pl,
+            pos_unshifted,
+            rect_hw,
+            rect_hh,
+            delta_world,
+            is_moving,
+            raster_z_near,
+        ) {
             light_clips.push(clip);
             light_clips.len() as u32
         } else {
             0
         };
+        let clip_idx_0 = if clip_idx_plus_one > 0 { clip_idx_plus_one - 1 } else { u32::MAX };
+        let base_meta_bits = u32::from(pl.slot_idx)
+            | (u32::from(pl.kind & 3) << 16)
+            | (u32::from(has_stable_owner) << 24)
+            | (u32::from(is_moving) << 26);
         match pl.kind {
             3 if pl.hs_lo > 0.01 && pl.hs_hi > 0.01 => {
                 let hw = rect_hw;
@@ -504,9 +1019,22 @@ fn build_analytic_lights_into(
                 let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
                 for (sub, (mut l, mut lx)) in make_rect_as_triangles(pos_rel, pl.tangent_a, pl.dir, hw, hh, rad).into_iter().enumerate() {
                     attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
+                    let a_idx = lights.len() as u32;
                     lights.push(l);
                     lights_ex.push(lx);
-                    hashes.push(light_identity_hash(u32::from(pl.kind), world_pos, sub as u32));
+                    hashes.push(make_hash(sub as u32));
+                    if !*is_persisted {
+                        patch_meta.push(PatchLocalLightMeta {
+                            analytic_idx: a_idx,
+                            clip_idx: clip_idx_0,
+                            src_slot_and_meta: base_meta_bits | (((sub as u32) & 7) << 18) | (2u32 << 21),
+                            owner_key52: pl.owner_key52,
+                            owner_key53: pl.owner_key53,
+                            scale_bits: scale.to_bits(),
+                            aux0_bits: hw.to_bits(),
+                            aux1_bits: hh.to_bits(),
+                        });
+                    }
                 }
             }
             1 => {
@@ -523,14 +1051,30 @@ fn build_analytic_lights_into(
                 });
                 let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, spot);
                 attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
+                let a_idx = lights.len() as u32;
                 lights.push(l);
                 lights_ex.push(lx);
-                hashes.push(light_identity_hash(u32::from(pl.kind), world_pos, 0));
+                hashes.push(make_hash(0));
+                if !*is_persisted {
+                    patch_meta.push(PatchLocalLightMeta {
+                        analytic_idx: a_idx,
+                        clip_idx: clip_idx_0,
+                        src_slot_and_meta: base_meta_bits | (1u32 << 21),
+                        owner_key52: pl.owner_key52,
+                        owner_key53: pl.owner_key53,
+                        scale_bits: scale.to_bits(),
+                        aux0_bits: pl.emitter_shift.to_bits(),
+                        aux1_bits: r_proxy.to_bits(),
+                    });
+                }
             }
-            2 if pl.shadow_hi > r_proxy * 1.5 && pl.shadow_hi > 0.05 => {
-                // GTA VI capsule/tube light (`07c93bfb77fecebb.compute.hlsl:1926-2084`):
+            2 if has_rt_shadow && pl.shadow_hi > r_proxy * 1.5 && pl.shadow_hi > 0.05 => {
+                // RT-shadowed GTA VI capsule/tube light (`07c93bfb77fecebb.compute.hlsl:1926-2084`):
                 // emit N flux-conserving spheres along `pl.dir` over `[-0.5 * L, +0.5 * L]`
-                // so fluorescent/tube fixtures cast true elongated 360-degree soft shadows.
+                // so RT-shadowed fluorescent/tube fixtures cast true elongated 360-degree soft shadows.
+                // Non-RT-shadowed capsules (`!has_rt_shadow`, e.g. `sh_idx == 0x1FF` under-cabinet tube)
+                // fall through to a single sphere and evaluate exact `d45b2b89:@003778..@003B84`
+                // closest-point segment irradiance in `DarnerPolymorphicLight::CalcSample`!
                 let len = pl.shadow_hi.clamp(0.05, 8.0);
                 let r_seg = r_proxy.clamp(0.02, 0.35);
                 let segs = ((len / (2.0 * r_seg)).ceil() as usize).clamp(2, 4);
@@ -545,9 +1089,22 @@ fn build_analytic_lights_into(
                     ];
                     let (mut l, mut lx) = make_sphere_light(c, r_seg, rad, None);
                     attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
+                    let a_idx = lights.len() as u32;
                     lights.push(l);
                     lights_ex.push(lx);
-                    hashes.push(light_identity_hash(u32::from(pl.kind), world_pos, k as u32));
+                    hashes.push(make_hash(k as u32));
+                    if !*is_persisted {
+                        patch_meta.push(PatchLocalLightMeta {
+                            analytic_idx: a_idx,
+                            clip_idx: clip_idx_0,
+                            src_slot_and_meta: base_meta_bits | (((k as u32) & 7) << 18) | (((segs as u32) & 7) << 21) | (1u32 << 25),
+                            owner_key52: pl.owner_key52,
+                            owner_key53: pl.owner_key53,
+                            scale_bits: scale.to_bits(),
+                            aux0_bits: t.to_bits(),
+                            aux1_bits: r_seg.to_bits(),
+                        });
+                    }
                 }
             }
             0 | 2 | 3 => {
@@ -555,9 +1112,22 @@ fn build_analytic_lights_into(
                 let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
                 let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, None);
                 attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
+                let a_idx = lights.len() as u32;
                 lights.push(l);
                 lights_ex.push(lx);
-                hashes.push(light_identity_hash(u32::from(pl.kind), world_pos, 0));
+                hashes.push(make_hash(0));
+                if !*is_persisted {
+                    patch_meta.push(PatchLocalLightMeta {
+                        analytic_idx: a_idx,
+                        clip_idx: clip_idx_0,
+                        src_slot_and_meta: base_meta_bits | (1u32 << 21),
+                        owner_key52: pl.owner_key52,
+                        owner_key53: pl.owner_key53,
+                        scale_bits: scale.to_bits(),
+                        aux0_bits: 0.0f32.to_bits(),
+                        aux1_bits: r_proxy.to_bits(),
+                    });
+                }
             }
             _ => {}
         }
@@ -658,6 +1228,10 @@ fn build_analytic_lights_into(
                 axis_c_hh: [0.0; 4],
                 barn_doors: [0.0; 4],
                 owner_keys_bias: [0, 0, 0, 0],
+                dir_fade: [ll.dir[0], ll.dir[1], ll.dir[2], 0.0],
+                gobo_proj_uv: [0.0; 4],
+                gobo_meta: [0; 4],
+                motion_meta: [0.0; 4],
             });
             attach_clip_index(&mut l, &mut lx, light_clips.len() as u32, ll.dir);
             let world_pos = [
@@ -804,7 +1378,7 @@ fn build_lights(
             pl.pos_raw
         };
         let dist2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
-        if !dist2.is_finite() || dist2 > 350.0 * 350.0 || dist2 < 0.04 {
+        if !dist2.is_finite() || dist2 > 350.0 * 350.0 || dist2 < 1e-6 {
             continue;
         }
         if pl.kind == 1 && pl.emitter_shift > 1e-4 {
@@ -813,8 +1387,34 @@ fn build_lights(
             pos_rel[2] += pl.dir[2] * pl.emitter_shift;
         }
         let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
-        let r_proxy = if pl.radius.is_finite() { pl.radius.clamp(0.015, 0.85) } else { 0.035 };
-        let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_proxy };
+        let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
+        let r_default = if pl.radius.is_finite() {
+            pl.radius.clamp(0.015, 0.85)
+        } else {
+            0.035
+        };
+        let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_default };
+        // Retail `07c93bfb` / `bc76c37f`: lights with `r18` bit 28 == 0 (`!has_rt_shadow`, e.g.
+        // under-cabinet spot `li=1` 3.8 cm under the cabinet & unshadowed tube `li=5`) use pinhole
+        // raster shadows or are unshadowed, NEVER a wide `rec[+0x80]` RT penumbra sphere that pokes
+        // into the cabinet underside and self-occludes! Keep a tight 1.5 cm proxy on normal bulbs
+        // while expanding up to 3.5 cm on very bright bulbs (`li=0`, `col ~ 2357`) so radiance
+        // never hits the 50,000 clamp and `scale` conserves 100% of physical flux (`w58 * r_raw^2`).
+        let r_proxy = if !has_rt_shadow && pl.kind != 3 {
+            let max_col = pl.color_intensity[0]
+                .max(pl.color_intensity[1])
+                .max(pl.color_intensity[2])
+                .max(0.0);
+            let r_min_no_clamp =
+                ((max_col * w58 * r_raw * r_raw * pre_exposure) / (std::f32::consts::PI * 40_000.0)).sqrt();
+            if r_min_no_clamp.is_finite() {
+                r_min_no_clamp.clamp(0.015, 0.035)
+            } else {
+                0.015
+            }
+        } else {
+            r_default
+        };
         let luma_i = 0.2126 * pl.color_intensity[0] + 0.7152 * pl.color_intensity[1] + 0.0722 * pl.color_intensity[2];
         let dist_atten = 1.0 / (dist2 + 0.5);
         match pl.kind {
@@ -1090,9 +1690,9 @@ pub(crate) fn write_tex3d_srv(
     unsafe { device.CreateShaderResourceView(res, Some(&desc), at) };
 }
 
-pub(super) fn write_null_tex3d_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+pub(super) fn write_null_tex3d_srv_fmt(device: &ID3D12Device, fmt: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: fmt,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -1101,6 +1701,10 @@ pub(super) fn write_null_tex3d_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPT
     };
     // SAFETY: valid device and heap slot.
     unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+}
+
+pub(super) fn write_null_tex3d_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16G16B16A16_FLOAT, at);
 }
 
 pub(crate) fn concrete_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
@@ -1283,6 +1887,41 @@ fn dispatch_rays(list4: &ID3D12GraphicsCommandList4, rt: &RtPipeline, w: u32, h:
     }
 }
 
+/// Arch 2A entry point called from `draw.rs` on the first Stage-3 `TL_PS_PBR_MATERIAL_*`
+/// deferred opaque lighting draw of the frame. Writes path-traced opaque HDR + albedo-free
+/// luminance directly into `inputs.primary_color` (which the caller must bracket in
+/// `ACCESS_UNORDERED_ACCESS`) so GTA VI Stages 4-9 run 100% natively!
+pub(crate) fn run_stage3_opaque(list: &HostList, inputs: Stage3OpaqueInputs) -> bool {
+    if !super::arch2a_enabled()
+        || !super::is_enabled()
+        || super::freeze::is_frozen()
+    {
+        return false;
+    }
+    let render = inputs.render;
+    let depth_title = inputs.depth_title;
+    let pcol = inputs.primary_color.clone();
+    let pdep = inputs.primary_depth.clone();
+    let pmot = inputs.primary_motion.clone();
+    let jitter_px = [
+        -0.5 * render[0] as f32 * inputs.view.jitter[0],
+        0.5 * render[1] as f32 * inputs.view.jitter[1],
+    ];
+    run_frame_inner(
+        list,
+        render,
+        jitter_px,
+        [1.0, 1.0],
+        depth_title,
+        &pcol,
+        &pdep,
+        pmot.as_ref(),
+        0.0,
+        Some(inputs),
+    )
+    .is_some()
+}
+
 /// Runs one frame of RTXPT v2 and returns either the pure Reference output or the official
 /// NVIDIA `PrepareDLSSRRGuides` textures for direct NGX DLSS-RR handoff.
 #[allow(clippy::too_many_arguments)]
@@ -1297,6 +1936,35 @@ pub(crate) fn run_frame(
     primary_motion: &ID3D12Resource,
     pre_exposure_param: f32,
 ) -> Option<FrameOutput> {
+    run_frame_inner(
+        list,
+        render,
+        jitter,
+        mvec_scale,
+        depth_title,
+        primary_color,
+        primary_depth,
+        Some(primary_motion),
+        pre_exposure_param,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_frame_inner(
+    list: &HostList,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    mvec_scale: [f32; 2],
+    depth_title: usize,
+    primary_color: &ID3D12Resource,
+    primary_depth: &ID3D12Resource,
+    primary_motion_opt: Option<&ID3D12Resource>,
+    pre_exposure_param: f32,
+    stage3_inputs: Option<Stage3OpaqueInputs>,
+) -> Option<FrameOutput> {
+    let is_stage3 = stage3_inputs.is_some();
+    let stage3_frame_sig = stage3_inputs.as_ref().map_or(0, |s| s.frame_sig);
     let mode = super::mode();
     if mode == Mode::Off {
         return None;
@@ -1325,6 +1993,7 @@ pub(crate) fn run_frame(
                 frame_res: None,
                 frame_index: 0,
                 water_frame_index: 0,
+                glass_frame_index: 0,
                 prev_view: None,
                 prev_cam_data: None,
                 prev_rr_view: None,
@@ -1353,8 +2022,26 @@ pub(crate) fn run_frame(
                 water_ring_view_heap_ptr: 0,
                 water_ring_base_slots: [0; RING_SLOTS],
                 water_ring_static_init: [false; RING_SLOTS],
+                glass_ring_view_heap_ptr: 0,
+                glass_ring_base_slots: [0; RING_SLOTS],
+                glass_ring_static_init: [false; RING_SLOTS],
+                glass_trans_ring_view_heap_ptr: 0,
+                glass_trans_ring_base: 0,
+                glass_trans_ring_idx: 0,
+                glass_trans_hist_ping: false,
+                glass_trans_hist_valid: false,
+                glass_trans_prev_pre_exp: 1.0,
+                finalize_ring_view_heap_ptr: 0,
+                finalize_ring_base_slots: [0; RING_SLOTS],
+                finalize_ring_per_res_gen: [0; RING_SLOTS],
+                stage3_carry: None,
+                gbuf_slot_extra3: None,
+                gbuf_slot_extra4: None,
+                gbuf_slot_wetness: None,
                 light_scratch: AnalyticLightScratch::default(),
                 shader_stamp,
+                pending_ipc_audit: None,
+                pending_ipc_probe: None,
             })
         })())
     });
@@ -1395,10 +2082,37 @@ pub(crate) fn run_frame(
         gbuf_extra3,
         gbuf_extra4,
         gbuf_wetness,
+        gbuf_stencil,
+        gbuf_interior_mask,
         water_surface,
         glass_layer,
         glass_trans,
-    ) = if let Some(frz) = frozen {
+    ) = if let Some(s3) = stage3_inputs {
+        let tlas = crate::rt::latest_top_level()?;
+        let snap = frame_inputs::latest_snapshot();
+        (
+            s3.view,
+            tlas,
+            snap,
+            jitter,
+            mvec_scale,
+            pre_exposure_param,
+            s3.primary_color,
+            s3.primary_depth,
+            s3.primary_motion,
+            s3.gbuf0,
+            s3.gbuf1,
+            s3.gbuf2,
+            s3.gbuf_extra3,
+            s3.gbuf_extra4,
+            s3.gbuf_wetness,
+            s3.gbuf_stencil,
+            s3.gbuf_interior_mask,
+            None,
+            None,
+            None,
+        )
+    } else if let Some(frz) = frozen {
         (
             frz.view,
             frz.tlas,
@@ -1408,13 +2122,15 @@ pub(crate) fn run_frame(
             frz.pre_exposure_param,
             frz.primary_color,
             frz.primary_depth,
-            frz.zero_motion,
+            Some(frz.zero_motion),
             frz.gbuf0,
             frz.gbuf1,
             frz.gbuf2,
             frz.gbuf_extra3,
             frz.gbuf_extra4,
             frz.gbuf_wetness,
+            None,
+            None,
             frz.water_surface,
             frz.glass_layer,
             frz.glass_trans,
@@ -1424,26 +2140,83 @@ pub(crate) fn run_frame(
         let tlas = crate::rt::latest_top_level()?;
         let snap = frame_inputs::latest_snapshot();
         let gbuf_bound = rr::gbuffer::latest(depth_title);
-        let resolve_gbuf_slot = |slot: usize| -> Option<ID3D12Resource> {
-            let bound = gbuf_bound.as_ref()?;
-            let res_ptr = rr::gbuffer::slot_resource(bound, slot);
+        let resolve_title_tex = |res_ptr: usize| -> Option<ID3D12Resource> {
             if res_ptr == 0 {
                 return None;
             }
-            crate::resource::host_copy(res_ptr as crate::object::This).map(|t| t.texture.clone())
+            // Route every G-buffer target through `crate::dlss::input_resource` (matching Stock
+            // `dlss/rr.rs::prepared_texture`) so Xbox format-aliased placed transient targets
+            // (`crate::texture::alias`) and `NON_PIXEL_SHADER_RESOURCE` layout synchronization
+            // (`crate::list::uses`) always run before RTXPT v2 samples `t20..t26, t38`!
+            crate::dlss::input_resource(list, res_ptr as crate::object::This)
+                .cloned()
+                .or_else(|| crate::resource::host_copy(res_ptr as crate::object::This).map(|t| t.texture.clone()))
+        };
+        let resolve_gbuf_slot = |slot: usize| -> Option<ID3D12Resource> {
+            let bound = gbuf_bound.as_ref()?;
+            resolve_title_tex(rr::gbuffer::slot_resource(bound, slot))
         };
         let gbuf0 = resolve_gbuf_slot(0);
         let gbuf1 = resolve_gbuf_slot(1);
         let gbuf2 = resolve_gbuf_slot(2);
-        let gbuf_extra3 = (snap.gbuf_extra3 != 0)
-            .then(|| crate::resource::host_copy(snap.gbuf_extra3 as crate::object::This).map(|t| t.texture.clone()))
-            .flatten();
-        let gbuf_extra4 = (snap.gbuf_extra4 != 0)
-            .then(|| crate::resource::host_copy(snap.gbuf_extra4 as crate::object::This).map(|t| t.texture.clone()))
-            .flatten();
-        let gbuf_wetness = (snap.gbuf_wetness != 0)
-            .then(|| crate::resource::host_copy(snap.gbuf_wetness as crate::object::This).map(|t| t.texture.clone()))
-            .flatten();
+        // Self-verifying lockstep matcher for Extra3 (+0x0FA0), Extra4 (+0x13C0), and GBuffer5
+        // wetness (+0x0DA0): only bind an `OMSetRenderTargets` MRT slot `3..6` directly after
+        // positively matching its live title resource pointer against the verified `*scene` SRV
+        // descriptor, preventing any slot-order guesswork while guaranteeing `depth_title` lockstep
+        // if GTA VI ping-pongs G-buffer sets across frames.
+        if let Some(ref bound) = gbuf_bound {
+            static DIAG_GBUF_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let diag_n = DIAG_GBUF_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if diag_n < 4 {
+                let s3 = rr::gbuffer::slot_resource(bound, 3);
+                let s4 = rr::gbuffer::slot_resource(bound, 4);
+                let s5 = rr::gbuffer::slot_resource(bound, 5);
+                tracing::info!(
+                    diag_frame = diag_n,
+                    depth_title = format_args!("{depth_title:#x}"),
+                    slot3 = format_args!("{s3:#x}"),
+                    slot4 = format_args!("{s4:#x}"),
+                    slot5 = format_args!("{s5:#x}"),
+                    snap_e3 = format_args!("{:#x}", snap.gbuf_extra3),
+                    snap_e4 = format_args!("{:#x}", snap.gbuf_extra4),
+                    snap_w5 = format_args!("{:#x}", snap.gbuf_wetness),
+                    e4_aliased = crate::resource::alias_of(snap.gbuf_extra4 as crate::object::This).is_some(),
+                    "RTXPT v2 G-buffer MRT3/4/5 vs *scene lockstep diagnostic"
+                );
+            }
+            for slot in 3..6 {
+                let res_ptr = rr::gbuffer::slot_resource(bound, slot);
+                if res_ptr == 0 {
+                    continue;
+                }
+                if engine.gbuf_slot_extra3.is_none() && res_ptr == snap.gbuf_extra3 {
+                    engine.gbuf_slot_extra3 = Some(slot);
+                    tracing::info!(slot, "RTXPT v2 verified G-buffer MRT slot for Extra3 (+0x0FA0)");
+                }
+                if engine.gbuf_slot_extra4.is_none() && res_ptr == snap.gbuf_extra4 {
+                    engine.gbuf_slot_extra4 = Some(slot);
+                    tracing::info!(slot, "RTXPT v2 verified G-buffer MRT slot for Extra4 (+0x13C0)");
+                }
+                if engine.gbuf_slot_wetness.is_none() && res_ptr == snap.gbuf_wetness {
+                    engine.gbuf_slot_wetness = Some(slot);
+                    tracing::info!(slot, "RTXPT v2 verified G-buffer MRT slot for GBuffer5 wetness (+0x0DA0)");
+                }
+            }
+        }
+        let gbuf_extra3 = engine
+            .gbuf_slot_extra3
+            .and_then(resolve_gbuf_slot)
+            .or_else(|| resolve_title_tex(snap.gbuf_extra3));
+        let gbuf_extra4 = engine
+            .gbuf_slot_extra4
+            .and_then(resolve_gbuf_slot)
+            .or_else(|| resolve_title_tex(snap.gbuf_extra4));
+        let gbuf_wetness = engine
+            .gbuf_slot_wetness
+            .and_then(resolve_gbuf_slot)
+            .or_else(|| resolve_title_tex(snap.gbuf_wetness));
+        let gbuf_stencil = resolve_title_tex(snap.gbuf_stencil);
+        let gbuf_interior_mask = resolve_title_tex(snap.gbuf_interior_mask);
         let water_surface = rr::water::latest_surface(6);
         let glass_layer = rr::glass::latest_layer(6, render);
         let glass_trans = rr::glass_trans::prepare_for_rtxpt_v2(list, render);
@@ -1456,13 +2229,15 @@ pub(crate) fn run_frame(
             pre_exposure_param,
             primary_color.clone(),
             primary_depth.clone(),
-            primary_motion.clone(),
+            primary_motion_opt.cloned(),
             gbuf0,
             gbuf1,
             gbuf2,
             gbuf_extra3,
             gbuf_extra4,
             gbuf_wetness,
+            gbuf_stencil,
+            gbuf_interior_mask,
             water_surface,
             glass_layer,
             glass_trans,
@@ -1470,32 +2245,38 @@ pub(crate) fn run_frame(
     };
     let primary_color = &primary_color_res;
     let primary_depth = &primary_depth_res;
-    let primary_motion = &primary_motion_res;
+    let primary_motion = primary_motion_res.as_ref();
 
     // Extract unbaked forward glass smudges (`DLSS.TransparencyLayer` + `DLSS.TransparencyLayerMvecs`)
-    // before binding RTXPT's descriptor heap (uses RR's own compute heap and rests outputs in SRV state).
-    // `DirectRr` feeds NGX with `rr_scale = [1.0, 1.0]` (exact pixel delta `prev_px - curr_px`), so
-    // `glass_smudge` must scale raw title motion vectors by `mvec_scale` and reproject glass panes
-    // with UV-to-pixel scale `[1 / render_w, 1 / render_h]`.
+    // before binding RTXPT's descriptor heap (Arch 1 only; under Arch 2A this runs at `finalize_rr_guides`
+    // after Stages 4-9 finish so GTA VI's real `primary_motion` and glass layers are ready!).
     let mv_mul_init = [
         if mvec_scale[0] == 0.0 { 1.0 } else { mvec_scale[0] },
         if mvec_scale[1] == 0.0 { 1.0 } else { mvec_scale[1] },
     ];
     let glass_pixel_scale = [1.0 / render[0].max(1) as f32, 1.0 / render[1].max(1) as f32];
+    let pre_reset_view = engine.last_config_gen != super::config_generation() || engine.last_mode != mode;
     let mut smudge_held: Vec<crate::resource::Held> = Vec::new();
-    let glass_smudge = rr::glass_smudge::record(
-        list,
-        render,
-        primary_depth,
-        primary_motion,
-        &view,
-        engine.prev_rr_view.as_ref(),
-        glass_pixel_scale,
-        mv_mul_init,
-        &mut smudge_held,
-        6,
-    );
-    engine.prev_rr_view = Some(view);
+    let glass_smudge = if !is_stage3
+        && let Some(pmot) = primary_motion
+    {
+        let out = rr::glass_smudge::record(
+            list,
+            render,
+            primary_depth,
+            pmot,
+            &view,
+            if pre_reset_view { None } else { engine.prev_rr_view.as_ref() },
+            glass_pixel_scale,
+            mv_mul_init,
+            &mut smudge_held,
+            6,
+        );
+        engine.prev_rr_view = Some(view);
+        out
+    } else {
+        rr::glass_smudge::Prepared { transparency_layer: None, transparency_mvecs: None }
+    };
 
     // Ensure per-resolution render targets exist.
     let needs_resize = engine.frame_res.as_ref().is_none_or(|r| r.size != render);
@@ -1540,10 +2321,11 @@ pub(crate) fn run_frame(
     let frame_idx = engine.frame_index;
     engine.frame_index = engine.frame_index.wrapping_add(1);
 
-    // Live DXIL shader hot-reload: poll `reload.stamp` every 30 frames (~0.5 s) and hot-swap
-    // RTXPT + RTXDI pipelines without restarting GTA VI!
+    // Live DXIL shader hot-reload: poll `reload.stamp` every 5 frames when control IPC is active
+    // (or every 30 frames interactively) and hot-swap RTXPT + RTXDI pipelines without restarting GTA VI!
     let mut hot_reloaded = false;
-    if frame_idx > 0 && frame_idx.is_multiple_of(30) {
+    let reload_poll_interval = if super::live_suite::is_control_active() { 5 } else { 30 };
+    if frame_idx > 0 && frame_idx.is_multiple_of(reload_poll_interval) {
         let cur_stamp = Pipelines::stamp_mtime(&engine.pipelines.shader_dir);
         if cur_stamp.is_some() && cur_stamp != engine.shader_stamp {
             let t0 = std::time::Instant::now();
@@ -1557,8 +2339,10 @@ pub(crate) fn run_frame(
                     }
                     engine.shader_stamp = cur_stamp;
                     engine.ref_accum_count = 0;
+                    let reload_n = super::bump_hot_reload_count();
                     hot_reloaded = true;
                     tracing::info!(
+                        reload_n,
                         ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
                         dir = %dir.display(),
                         "RTXPT v2 LIVE SHADER HOT-RELOAD succeeded!"
@@ -1576,6 +2360,43 @@ pub(crate) fn run_frame(
     let fr = engine.frame_res.as_ref()?;
 
     // 2. Build camera-relative constants & lights in GTA VI's physical HDR working space.
+    let restir = if mode == Mode::Reference {
+        super::RestirMode::Off
+    } else {
+        super::restir_mode()
+    };
+    let cur_gen = super::config_generation();
+    let switched_live = engine.last_config_gen != cur_gen;
+    let reset_history = switched_live
+        || hot_reloaded
+        || engine.last_mode != mode
+        || engine.last_restir_mode != restir
+        || needs_resize;
+    if switched_live {
+        engine.last_config_gen = cur_gen;
+        engine.ref_accum_count = 0;
+        let preset_cfg_now = super::active_preset_config(mode);
+        super::omm_baker::set_hardware_active(engine.pipelines.dxr12_active, preset_cfg_now.omm_force_2state);
+    }
+    if reset_history {
+        engine.last_mode = mode;
+        engine.last_restir_mode = restir;
+        engine.avg_lum_warmup_frames = 0;
+        engine.prev_output_pre_exp = 0.0;
+        engine.prev_view = None;
+        engine.prev_cam_data = None;
+        engine.glass_trans_hist_valid = false;
+        engine.light_scratch.persisted_local_lights.clear();
+        engine.lights_baker.reset_history();
+        tracing::info!(
+            mode = ?mode,
+            restir = ?restir,
+            switched_live,
+            needs_resize,
+            "RTXPT v2 temporal history reset (NEE-AT + ReSTIR DI/GI/PT + SHaRC + Reference)"
+        );
+    }
+
     let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
     frame_inputs::note_frame_eye(crate::queue::presented() + 1, eye_world);
     let had_prev_view = engine.prev_view.is_some();
@@ -1603,7 +2424,7 @@ pub(crate) fn run_frame(
     if engine.prev_cam_data.is_some() {
         prev_cam_data.pos_w = [-delta_cam[0], -delta_cam[1], -delta_cam[2]];
     }
-    let prev_delta_cam = engine.prev_delta_cam;
+    let prev_delta_cam = if had_prev_view { engine.prev_delta_cam } else { [0.0; 3] };
     engine.prev_view = Some(cur_view);
     engine.prev_cam_data = Some(cam_data);
     engine.prev_camera_pos = eye_world;
@@ -1645,39 +2466,6 @@ pub(crate) fn run_frame(
     } else {
         super::nee_mode()
     };
-
-    let restir = if mode == Mode::Reference {
-        super::RestirMode::Off
-    } else {
-        super::restir_mode()
-    };
-
-    let cur_gen = super::config_generation();
-    let switched_live = engine.last_config_gen != cur_gen;
-    let reset_history = switched_live
-        || hot_reloaded
-        || engine.last_mode != mode
-        || engine.last_restir_mode != restir
-        || needs_resize;
-    if switched_live {
-        engine.last_config_gen = cur_gen;
-        engine.ref_accum_count = 0;
-        let preset_cfg_now = super::active_preset_config(mode);
-        super::omm_baker::set_hardware_active(engine.pipelines.dxr12_active, preset_cfg_now.omm_force_2state);
-    }
-    if reset_history {
-        engine.last_mode = mode;
-        engine.last_restir_mode = restir;
-        engine.avg_lum_warmup_frames = 0;
-        engine.lights_baker.reset_history();
-        tracing::info!(
-            mode = ?mode,
-            restir = ?restir,
-            switched_live,
-            needs_resize,
-            "RTXPT v2 temporal history reset (NEE-AT + ReSTIR DI/GI/PT + Reference)"
-        );
-    }
     if mode != Mode::Reference {
         engine.ref_accum_count = 0;
     } else {
@@ -1734,6 +2522,11 @@ pub(crate) fn run_frame(
                 color_multiplier: [sky_scale, sky_scale, sky_scale],
                 enabled: sky_enabled,
             };
+            let frozen_live_lights = if is_frozen {
+                snap.live_light_recs.as_ref().zip(snap.live_light_cols.as_ref())
+            } else {
+                None
+            };
             if let Err(e) = engine.lights_baker.update_begin(
                 list,
                 device,
@@ -1747,6 +2540,13 @@ pub(crate) fn run_frame(
                 &engine.light_scratch.lights,
                 &engine.light_scratch.lights_ex,
                 &engine.light_scratch.hashes,
+                &engine.light_scratch.patch_meta,
+                eye_world,
+                &engine.persistent.light_clips_buf,
+                light_clips_off,
+                light_clips_count,
+                &engine.persistent.light_clips_gpu,
+                frozen_live_lights,
                 u64::from(frame_idx),
             ) {
                 tracing::error!(error = %e, "RTXPT v2 LightsBaker::update_begin failed");
@@ -1759,6 +2559,32 @@ pub(crate) fn run_frame(
             if nee_mode != super::NeeMode::NeeAt {
                 engine.lights_baker.transition_for_path_tracer(list);
             }
+        } else {
+            // ReSTIR PT skips `LightsBaker::update_begin`, so copy `light_clips_buf` -> `light_clips_gpu` directly.
+            let clips_bytes =
+                u64::from(light_clips_count.max(1)) * (std::mem::size_of::<RageLightClipData>() as u64);
+            // SAFETY: open command list; both buffers live for the process.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(
+                    &engine.persistent.light_clips_gpu,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyBufferRegion(
+                    &engine.persistent.light_clips_gpu,
+                    0,
+                    &engine.persistent.light_clips_buf,
+                    light_clips_off,
+                    clips_bytes,
+                );
+                list.list.ResourceBarrier(&[transition(
+                    &engine.persistent.light_clips_gpu,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            list.keep(&engine.persistent.light_clips_buf);
+            list.keep(&engine.persistent.light_clips_gpu);
         }
     }
     let light_count = if restir.use_pt() {
@@ -1801,7 +2627,54 @@ pub(crate) fn run_frame(
     } else {
         0.0
     };
-    let cloud_params_raw: [f32; 28] = if cloud_active {
+    let int_sky_tint = if snap.has_interior_sky_tint {
+        snap.interior_sky_tint
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let sky_near_scale = if snap.has_sky_s48 { snap.sky_near_scale } else { 1.0 };
+    let sky_fade_dist = if snap.has_sky_s48 { snap.sky_fade_dist } else { 0.0 };
+    let sky_global_scale = if snap.has_sky_s48 && snap.sky_global_scale > 0.0 {
+        snap.sky_global_scale
+    } else {
+        1.0
+    };
+    let stencil_tex_ref = gbuf_stencil.as_ref().or(Some(primary_depth));
+    let stencil_srv_fmt = stencil_tex_ref.and_then(|t| {
+        // SAFETY: live depth/stencil texture resource.
+        let raw_fmt = unsafe { t.GetDesc().Format };
+        match raw_fmt {
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT => {
+                Some((DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1u32))
+            }
+            DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT => {
+                Some((DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1u32))
+            }
+            _ => None,
+        }
+    });
+    let has_stencil_srv = stencil_srv_fmt.is_some();
+    let has_interior_mask_srv = gbuf_interior_mask.is_some();
+    static ONCE_INT_MASK_DIAG: std::sync::Once = std::sync::Once::new();
+    if is_stage3 || has_stencil_srv || has_interior_mask_srv {
+        ONCE_INT_MASK_DIAG.call_once(|| {
+            // SAFETY: live texture descriptions.
+            let st_raw = stencil_tex_ref.map(|t| unsafe { t.GetDesc().Format.0 });
+            let im_raw = gbuf_interior_mask.as_ref().map(|t| unsafe { t.GetDesc().Format.0 });
+            tracing::info!(
+                has_stencil_srv,
+                has_interior_mask_srv,
+                st_raw = ?st_raw,
+                im_raw = ?im_raw,
+                int_sky_tint = ?int_sky_tint,
+                sky_near_scale,
+                sky_fade_dist,
+                sky_global_scale,
+                "RTXPT v2 live interior stencil/mask & sky modifier bindings"
+            );
+        });
+    }
+    let cloud_params_raw: [f32; 36] = if cloud_active {
         let cs = snap.cloud_shadow_params;
         let dx = eye_world[0] - cs.copy_eye[0];
         let dy = eye_world[1] - cs.copy_eye[1];
@@ -1818,7 +2691,9 @@ pub(crate) fn run_frame(
             cs.fallback, cs.min_shadow, 1.0, 1.0 / cloud_base,
             sun_dir_4[0], sun_dir_4[1], sun_dir_4[2], sun_dir_4[3],
             sun_irrad_4[0], sun_irrad_4[1], sun_irrad_4[2], sun_irrad_4[3],
-            ped_extra_half_ang, pre_exp, inv_pre_exp, 0.0,
+            ped_extra_half_ang, pre_exp, inv_pre_exp, sky_near_scale,
+            int_sky_tint[0], int_sky_tint[1], int_sky_tint[2], sky_global_scale,
+            sky_fade_dist, if has_stencil_srv { 1.0 } else { 0.0 }, if has_interior_mask_srv { 1.0 } else { 0.0 }, 0.0,
         ]
     } else {
         [
@@ -1826,7 +2701,9 @@ pub(crate) fn run_frame(
             1.0, 0.0, 0.0, 1.0,
             sun_dir_4[0], sun_dir_4[1], sun_dir_4[2], sun_dir_4[3],
             sun_irrad_4[0], sun_irrad_4[1], sun_irrad_4[2], sun_irrad_4[3],
-            ped_extra_half_ang, pre_exp, inv_pre_exp, 0.0,
+            ped_extra_half_ang, pre_exp, inv_pre_exp, sky_near_scale,
+            int_sky_tint[0], int_sky_tint[1], int_sky_tint[2], sky_global_scale,
+            sky_fade_dist, if has_stencil_srv { 1.0 } else { 0.0 }, if has_interior_mask_srv { 1.0 } else { 0.0 }, 0.0,
         ]
     };
     let cloud_params_off = engine.persistent.write_cloud_params(ring, &cloud_params_raw);
@@ -1870,8 +2747,32 @@ pub(crate) fn run_frame(
         SubSamplingMode::ThreeQuarters => 0.35,
         SubSamplingMode::Half | SubSamplingMode::Quarter => 0.20,
     };
-    let ff_thresh = (ff_ui_scale * gray_luma * FF_GRAY_SCALE).clamp(80.0, 8000.0);
-    let sharc_ff_thresh = (0.12 * gray_luma * FF_GRAY_SCALE).clamp(30.0, 1200.0);
+    let sun_peak_pre_exp = if snap.sun_valid && snap.sun_dir_to[2] > 0.0 {
+        let s_rad = snap.sun_radiance_si[0].max(snap.sun_radiance_si[1]).max(snap.sun_radiance_si[2]);
+        let s_tr = if snap.sun_trans_rgb.iter().any(|&v| v > 1e-4) {
+            snap.sun_trans_rgb[0].max(snap.sun_trans_rgb[1]).max(snap.sun_trans_rgb[2])
+        } else {
+            1.0
+        };
+        (s_rad * s_tr * pre_exp * cloud_base).clamp(0.0, 20_000.0)
+    } else {
+        0.0
+    };
+    let sun_bounce_floor = sun_peak_pre_exp * 0.22;
+    let ff_sun_floor = match preset_cfg.sub_sampling {
+        SubSamplingMode::Off => sun_bounce_floor * 1.1,
+        SubSamplingMode::ThreeQuarters => sun_bounce_floor * 0.75,
+        SubSamplingMode::Half | SubSamplingMode::Quarter => sun_bounce_floor * 0.55,
+    };
+    let ff_thresh = (ff_ui_scale * gray_luma * FF_GRAY_SCALE)
+        .max(ff_sun_floor)
+        .clamp(80.0, 8000.0);
+    // Keep SHaRC's firefly clamp above direct sunlit exterior bounce (`sun_peak_pre_exp * 0.30`,
+    // ~1450 when looking out an indoor window into 93k-lux daylight) so warm sunlit outdoor walls
+    // are not hard-clipped down while Fill's tighter `ff_sun_floor` suppresses indoor ceiling specks.
+    let sharc_ff_thresh = (0.85 * gray_luma * FF_GRAY_SCALE)
+        .max(sun_peak_pre_exp * 0.30)
+        .clamp(150.0, 6000.0);
     let sharc_w = render[0].div_ceil(6).max(1);
     let sharc_h = render[1].div_ceil(6).max(1);
     let _ = &engine.pipelines.subsampling_compact;
@@ -1919,6 +2820,30 @@ pub(crate) fn run_frame(
             let dz = eye_world[2] - orig[2];
             !(dx * dx + dy * dy + dz * dz).is_finite() || (dx * dx + dy * dy + dz * dz) > 256.0 * 256.0
         });
+    // Clear all 3 SHaRC spatial hash buffers on history reset / exposure drift / 256 m re-anchor
+    // BEFORE binding `view_heap` (since `ambient::clear_buffer_to_zero` swaps descriptor heaps)
+    // so corrupted voxels from prior Stock/RTXPT exposure never bleed across live switches.
+    if sharc_reanchor {
+        let _ = crate::ambient::clear_buffer_to_zero(
+            list,
+            &engine.persistent.sharc_hash_entries,
+            u64::from(SHARC_CAPACITY) * 8,
+        );
+        let _ = crate::ambient::clear_buffer_to_zero(
+            list,
+            &engine.persistent.sharc_accumulation,
+            u64::from(SHARC_CAPACITY) * 16,
+        );
+        let _ = crate::ambient::clear_buffer_to_zero(
+            list,
+            &engine.persistent.sharc_resolved,
+            u64::from(SHARC_CAPACITY) * 16,
+        );
+        // SAFETY: restore the main shader-visible view heap after `ambient::clear_buffer_to_zero`.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
+        }
+    }
     let sharc_origin = if sharc_reanchor {
         let orig = [eye_world[0].floor(), eye_world[1].floor(), eye_world[2].floor()];
         engine.sharc_origin = Some(orig);
@@ -1953,11 +2878,23 @@ pub(crate) fn run_frame(
             camera_position_prev: sharc_cam_prev,
             entries_num: SHARC_CAPACITY as i32,
             downscale_factor: 6,
-            scene_scale: 35.0,
+            scene_scale: 64.0,
             min_roughness_override: 0.4,
-            terminate_threshold: 1.5,
-            accumulation_frame_num: if sharc_reanchor { 1 } else { 10 },
-            stale_frame_num: if sharc_reanchor { 1 } else { 64 },
+            terminate_threshold: 3.5,
+            accumulation_frame_num: if sharc_reanchor {
+                1
+            } else if engine.light_scratch.moving_lights_active {
+                4
+            } else {
+                10
+            },
+            stale_frame_num: if sharc_reanchor {
+                1
+            } else if engine.light_scratch.moving_lights_active {
+                12
+            } else {
+                64
+            },
             material_demodulation: 1,
             separate_emissive: 1,
             path_state_capacity: sharc_w * sharc_h,
@@ -1993,8 +2930,11 @@ pub(crate) fn run_frame(
     };
     let cb_gpu = engine.persistent.write_sample_cb(ring, &cb);
     let mut sharc_cb = cb;
-    sharc_cb.pt_consts.bounce_count = 5;
-    sharc_cb.pt_consts.diffuse_bounce_count = 2;
+    // Train SHaRC with full upstream 8/4 bounces (1/36 res = ~0.08 ms) so Bounce-1 voxels
+    // indoors actually accumulate 2nd/3rd warm floor/hallway bounces instead of truncating at
+    // 1-bounce direct sky miss (`ch1-sarc0001` & `ch1-sarc0010` blue-shift fix).
+    sharc_cb.pt_consts.bounce_count = 8;
+    sharc_cb.pt_consts.diffuse_bounce_count = 4;
     sharc_cb.pt_consts.nee_candidate_samples = 4;
     sharc_cb.pt_consts.nee_full_samples = 1;
     sharc_cb.pt_consts.tex_lod_bias = 1.0;
@@ -2078,8 +3018,8 @@ pub(crate) fn run_frame(
         write_struct_srv(
             device,
             &engine.persistent.cloud_params_buf,
-            (ring as u64) * 112,
-            7,
+            (ring as u64) * 144,
+            9,
             16,
             slot_cpu(OFF_SRV + 30),
         );
@@ -2132,7 +3072,26 @@ pub(crate) fn run_frame(
         write_struct_uav(device, &engine.persistent.sharc_accumulation, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 1));
         write_struct_uav(device, &engine.persistent.sharc_resolved, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 2));
         for i in 0..MAT_TABLES_COUNT {
-            write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            if i == 8 || i == 10 || i == 11 {
+                write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i == 12 {
+                write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i >= 13 {
+                write_null_tex3d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i == 9 {
+                let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: valid device and descriptor heap slot.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(OFF_MAT_TABLES + i)) };
+            } else {
+                write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            }
         }
         engine.ring_static_init[ring] = true;
     }
@@ -2321,12 +3280,18 @@ pub(crate) fn run_frame(
                 write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + idx as u32));
             }
         }
+        if let Some(far_gpu) = crate::rt::latest_far_top_level_gpu(list) {
+            write_tlas_srv(device, far_gpu, slot_cpu(OFF_MAT_TABLES + 7));
+        } else {
+            write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(OFF_MAT_TABLES + 7));
+        }
     } else {
         list.set_rtxpt_v2_submit_patch(frame_inputs::RtxptV2SubmitPatch {
             view_heap_ptr,
             base_slot,
             srv_offset: OFF_SRV,
             mat_tables_offset: OFF_MAT_TABLES,
+            light_patch_base_slot: if restir.use_pt() { 0 } else { engine.lights_baker.patch_live_srv_slot(ring) },
             is_water_pass: false,
             fallback_cube: engine.persistent.fallback_cube.clone(),
         });
@@ -2357,20 +3322,22 @@ pub(crate) fn run_frame(
     bind_gbuf(21, gbuf1.as_ref(), false);
     bind_gbuf(22, gbuf2.as_ref(), false);
     bind_gbuf(23, Some(primary_depth), false);
-    bind_gbuf(24, Some(primary_motion), false);
+    bind_gbuf(24, primary_motion, false);
     bind_gbuf(25, gbuf_extra3.as_ref(), false);
     bind_gbuf(26, gbuf_extra4.as_ref(), false);
     if is_frozen {
         bind_gbuf(27, snap.title_exposure.as_ref(), false);
         bind_gbuf(29, snap.cloud_shadow.as_ref(), false);
     }
-    bind_gbuf(28, Some(primary_color), false);
+    // Under Arch 2A Stage 3, `primary_color` is bound as UAV `u65` (`u_NativeHdrSync`) in
+    // `ACCESS_UNORDERED_ACCESS`, so keep `t28` null to prevent a simultaneous SRV+UAV state hazard.
+    bind_gbuf(28, if is_stage3 { None } else { Some(primary_color) }, false);
     bind_gbuf(31, water_surface.as_ref().map(|(t, _, _)| t), false);
     bind_gbuf(32, water_surface.as_ref().map(|(_, d, _)| d), false);
     write_struct_srv(
         device,
-        &engine.persistent.light_clips_buf,
-        light_clips_off,
+        &engine.persistent.light_clips_gpu,
+        0,
         light_clips_count,
         std::mem::size_of::<RageLightClipData>() as u32,
         slot_cpu(OFF_SRV + 33),
@@ -2415,7 +3382,76 @@ pub(crate) fn run_frame(
             write_null_raw_srv(device, slot_cpu(OFF_SRV + 41));
         }
     }
-    write_null_raw_srv(device, slot_cpu(OFF_SRV + 42));
+    bind_gbuf(42, snap.aerial_trans_2d.as_ref(), false);
+    // t57 (`OFF_MAT_TABLES + 8`): live half-res GTA VI water volumetric transmittance (`cad2edef5ecea3ba` `t426`).
+    if let Some(ref wt) = snap.water_trans_2d {
+        // SAFETY: live texture resource.
+        let fmt = concrete_srv_format(unsafe { wt.GetDesc().Format });
+        write_tex2d_srv(device, wt, fmt, slot_cpu(OFF_MAT_TABLES + 8));
+        list.keep(wt);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + 8));
+    }
+    // t58 (`OFF_MAT_TABLES + 9`): live GTA VI G-buffer stencil plane (`*scene + 0x06C0`, bit 3 = interior).
+    if let (Some(st_tex), Some((st_fmt, plane_slice))) = (stencil_tex_ref, stencil_srv_fmt) {
+        let sdesc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: st_fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    PlaneSlice: plane_slice,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: live depth/stencil texture with valid stencil plane format.
+        unsafe { device.CreateShaderResourceView(st_tex, Some(&sdesc), slot_cpu(OFF_MAT_TABLES + 9)) };
+        list.keep(st_tex);
+    } else {
+        let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        // SAFETY: valid device and descriptor heap slot.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(OFF_MAT_TABLES + 9)) };
+    }
+    // t59 (`OFF_MAT_TABLES + 10`): live GTA VI interior mask texture (`*scene + 0x1400`, `d45b2b89:001278`).
+    if let Some(ref im) = gbuf_interior_mask {
+        // SAFETY: live texture resource.
+        let fmt = concrete_srv_format(unsafe { im.GetDesc().Format });
+        write_tex2d_srv(device, im, fmt, slot_cpu(OFF_MAT_TABLES + 10));
+        list.keep(im);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + 10));
+    }
+    // t60..t63 (`OFF_MAT_TABLES + 11..14`): live GTA VI Hair Dual-Scattering LUTs (`a944b2f7` / `e5a6ec76`):
+    // LUT1 (2D 256x2 Fresnel/L_path), LUT3 (3D 256x32x8 DualScale), LUT4 (3D 32x32x32 LongM), LUT5 (3D 32x64x32 AzimN).
+    if let Some(ref l1) = snap.hair_luts[0] {
+        // SAFETY: live Texture2D resource captured from GTA VI scene table.
+        let fmt = concrete_srv_format(unsafe { l1.GetDesc().Format });
+        write_tex2d_srv(device, l1, fmt, slot_cpu(OFF_MAT_TABLES + 11));
+        list.keep(l1);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + 11));
+    }
+    for (lut_idx, mat_slot) in [(1usize, 12u32), (2usize, 13u32), (3usize, 14u32)] {
+        if let Some(ref l3d) = snap.hair_luts[lut_idx] {
+            // SAFETY: live Texture3D resource captured from GTA VI scene table.
+            let fmt = concrete_srv_format(unsafe { l3d.GetDesc().Format });
+            write_tex3d_srv(device, l3d, fmt, slot_cpu(OFF_MAT_TABLES + mat_slot));
+            list.keep(l3d);
+        } else if lut_idx == 1 {
+            write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_MAT_TABLES + mat_slot));
+        } else {
+            write_null_tex3d_srv(device, slot_cpu(OFF_MAT_TABLES + mat_slot));
+        }
+    }
 
     // u65: `u_NativeHdrSync` — binds GTA VI's live `primary_color` UAV.
     // SAFETY: live D3D12 resource from `dlss.rs`.
@@ -2439,11 +3475,32 @@ pub(crate) fn run_frame(
     let water_rough_bias = water_surface.as_ref().map_or(0.0f32, |(_, _, b)| *b);
     let pt_water_refl = has_water && super::skip_rage_rt_mode() != 0;
     const MAT_AUDIT_CAPTURE_FRAME: u32 = 12;
-    let mat_audit_capture_now = super::mat_audit_enabled() && frame_idx == MAT_AUDIT_CAPTURE_FRAME;
+    let ipc_audit_req = if engine.pending_ipc_audit.is_none() {
+        super::mat_audit::take_audit_capture_request()
+    } else {
+        None
+    };
+    if let Some(out_path) = ipc_audit_req.as_ref() {
+        engine.pending_ipc_audit = Some((frame_idx, out_path.clone()));
+    }
+    let ipc_probe_req = if engine.pending_ipc_probe.is_none() && probe_px.is_some() {
+        super::take_probe_out_path()
+    } else {
+        None
+    };
+    if let (Some(px), Some(out_path)) = (probe_px, ipc_probe_req.as_ref()) {
+        engine.pending_ipc_probe = Some((frame_idx, px, out_path.clone()));
+    }
+    let mat_audit_capture_now =
+        (super::mat_audit_enabled() && frame_idx == MAT_AUDIT_CAPTURE_FRAME) || ipc_audit_req.is_some();
     let mat_audit_heatmap = super::mat_audit_heatmap();
     let has_glass_layer = glass_layer.is_some();
     let has_glass_trans = glass_trans.is_some();
     let has_glass_smudge = glass_smudge.transparency_layer.is_some();
+    let has_aerial_trans_2d = snap.aerial_trans_2d.is_some();
+    let has_water_trans_2d = snap.water_trans_2d.is_some();
+    let has_far_tlas = crate::rt::has_far_top_level();
+    let zero_opaque_ready = frame_inputs::has_rtxpt_avg_lum();
     let bridge_flags = u32::from(use_gbuf)
         | (u32::from(probe_px.is_some()) << 1)
         | (u32::from(has_water) << 2)
@@ -2455,7 +3512,13 @@ pub(crate) fn run_frame(
         | (u32::from(has_glass_trans) << 8)
         | (u32::from(has_glass_smudge) << 9)
         | (u32::from(super::skip_rage_rt_mode() != 0) << 10)
-        | (u32::from(has_analytic_ocean) << 11);
+        | (u32::from(has_analytic_ocean) << 11)
+        | (u32::from(has_aerial_trans_2d) << 12)
+        | (u32::from(has_far_tlas) << 13)
+        | (u32::from(has_water_trans_2d) << 14)
+        | (u32::from(zero_opaque_ready) << 15)
+        | (u32::from(is_stage3) << 17)
+        | (u32::from(primary_motion.is_some()) << 21);
     if mat_audit_capture_now {
         // Zero the 32 KiB audit/probe buffer before tracing via upload copy (zero extra descriptors/stalls).
         // SAFETY: open list; `probe_gpu` and `probe_zero` live for the process.
@@ -2618,14 +3681,25 @@ pub(crate) fn run_frame(
                     ]);
                 }
             }
-            // Apply single-frame sky / ocean water / distant horizon handoff once onto the converged buffer.
+            // Apply either Stage-3 opaque output injection (Arch 2A) or Arch 1 sky/water handoff once
+            // onto the converged burst buffer so Reference runs the exact same Arch 2A Stages 4-9 as NEE-AT!
             bind_common();
-            // SAFETY: open list, live sky_handoff PSO, depth and output_color UAVs.
+            // SAFETY: open list, live PSO, depth and output_color UAVs.
             unsafe {
                 list.list.ResourceBarrier(&[uav_barrier(&fr.depth)]);
-                list.list.SetPipelineState(&engine.pipelines.sky_handoff);
-                list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
-                list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
+                if is_stage3 {
+                    list.list.SetPipelineState(&engine.pipelines.stage3_opaque_out);
+                    list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, rt_mini.as_ptr().cast(), 0);
+                    list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+                    list.list.ResourceBarrier(&[
+                        uav_barrier(primary_color),
+                        uav_barrier(&fr.output_color),
+                    ]);
+                } else {
+                    list.list.SetPipelineState(&engine.pipelines.sky_handoff);
+                    list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+                    list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
+                }
             }
             engine.ref_accum_count = base_accum.saturating_add(burst_spp);
             tracing::info!(
@@ -2643,10 +3717,12 @@ pub(crate) fn run_frame(
                     uav_barrier(&fr.output_color),
                     uav_barrier(&fr.depth),
                 ]);
-                // Sky / ocean water / distant horizon beyond Near TLAS so Reference matches Ultra 1:1.
-                list.list.SetPipelineState(&engine.pipelines.sky_handoff);
-                list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
-                list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
+                if !is_stage3 {
+                    // Sky / ocean water / distant horizon beyond Near TLAS so Reference matches Ultra 1:1.
+                    list.list.SetPipelineState(&engine.pipelines.sky_handoff);
+                    list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+                    list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
+                }
                 // FP32 Welford multi-frame accumulation while camera is stationary.
                 let acc_consts = [render[0], render[1], engine.ref_accum_count, 0u32];
                 list.list.SetComputeRootSignature(&engine.pipelines.ref_accum_rs);
@@ -2658,6 +3734,19 @@ pub(crate) fn run_frame(
                     uav_barrier(&fr.output_color),
                     uav_barrier(fr.ref_accum.as_ref().expect("ref_accum ensured in Reference mode")),
                 ]);
+            }
+            if is_stage3 {
+                bind_common();
+                // SAFETY: open list, live stage3_opaque_out PSO and `primary_color` in UAV state.
+                unsafe {
+                    list.list.SetPipelineState(&engine.pipelines.stage3_opaque_out);
+                    list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, rt_mini.as_ptr().cast(), 0);
+                    list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+                    list.list.ResourceBarrier(&[
+                        uav_barrier(primary_color),
+                        uav_barrier(&fr.output_color),
+                    ]);
+                }
             }
             engine.ref_accum_count = engine.ref_accum_count.saturating_add(1);
             if matches!(engine.ref_accum_count, 1 | 16 | 32 | 64 | 128) {
@@ -2899,26 +3988,52 @@ pub(crate) fn run_frame(
             ]);
         }
 
-        // 4e. Sky Dome (4K clouds), Distant Horizon (> ~180 m Near TLAS), & Ocean Water Handoff.
-        //     `dlss.rs` immediately transitions all 8 guide textures `UAV -> NON_PIXEL_SHADER_RESOURCE`,
-        //     which implicitly flushes UAV writes; only emit explicit UAV barriers when dumping raw frames.
-        crate::cardzones::own(list, "layer: RTXPT v2 SkyHandoff");
-        // SAFETY: open list with global_rs and descriptor heap bound.
-        unsafe {
-            list.list.SetPipelineState(&engine.pipelines.sky_handoff);
-            list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, rt_mini.as_ptr().cast(), 0);
-            list.list.Dispatch(gx, gy, 1);
-            if super::dump_dir().is_some() {
+        if is_stage3 {
+            // Arch 2A Stage 3: write path-traced opaque HDR + albedo-free luminance directly into
+            // `primary_color` (`u_NativeHdrSync`, already bracketed in `ACCESS_UNORDERED_ACCESS`
+            // by `draw.rs::handle_stage3_opaque`), leaving sky (`hwDepth == 0`) untouched so GTA VI
+            // executes Stages 4-9 (4K clouds, aerial fog, water SSS/caustics, forward glass, alpha,
+            // auto-exposure) 100% natively!
+            crate::cardzones::own(list, "layer: RTXPT v2 Stage3OpaqueOut");
+            // SAFETY: open list with global_rs and descriptor heap bound; `primary_color` is in UAV state.
+            unsafe {
+                list.list.SetPipelineState(&engine.pipelines.stage3_opaque_out);
+                list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, rt_mini.as_ptr().cast(), 0);
+                list.list.Dispatch(gx, gy, 1);
                 list.list.ResourceBarrier(&[
+                    uav_barrier(primary_color),
                     uav_barrier(&fr.output_color),
                     uav_barrier(&fr.depth),
-                    uav_barrier(&fr.motion_vectors),
-                    uav_barrier(&fr.specular_hitt),
                     uav_barrier(&fr.rr_diffuse_albedo),
                     uav_barrier(&fr.rr_spec_albedo),
                     uav_barrier(&fr.rr_normals_and_roughness),
                     uav_barrier(&fr.rr_spec_motion_vectors),
+                    uav_barrier(&fr.rr_sss_guide),
                 ]);
+            }
+        } else {
+            // 4e. Sky Dome (4K clouds), Distant Horizon (> ~180 m Near TLAS), & Ocean Water Handoff.
+            //     `dlss.rs` immediately transitions all 8 guide textures `UAV -> NON_PIXEL_SHADER_RESOURCE`,
+            //     which implicitly flushes UAV writes; only emit explicit UAV barriers when dumping raw frames.
+            crate::cardzones::own(list, "layer: RTXPT v2 SkyHandoff");
+            // SAFETY: open list with global_rs and descriptor heap bound.
+            unsafe {
+                list.list.SetPipelineState(&engine.pipelines.sky_handoff);
+                list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, rt_mini.as_ptr().cast(), 0);
+                list.list.Dispatch(gx, gy, 1);
+                if dumper::is_dump_active() {
+                    list.list.ResourceBarrier(&[
+                        uav_barrier(&fr.output_color),
+                        uav_barrier(&fr.depth),
+                        uav_barrier(&fr.motion_vectors),
+                        uav_barrier(&fr.specular_hitt),
+                        uav_barrier(&fr.rr_diffuse_albedo),
+                        uav_barrier(&fr.rr_spec_albedo),
+                        uav_barrier(&fr.rr_normals_and_roughness),
+                        uav_barrier(&fr.rr_spec_motion_vectors),
+                        uav_barrier(&fr.rr_sss_guide),
+                    ]);
+                }
             }
         }
     }
@@ -2926,21 +4041,28 @@ pub(crate) fn run_frame(
     // 4f. Sync final pre-exposed RTXPT v2 HDR radiance back into GTA VI's native `primary_color`
     //     AND reduce frame SI average luminance (`geo_mean`, `arith_mean`) into `probe_gpu[224..240]`
     //     so GTA VI's own unmodified `00fae01469d3945d` auto-exposure pass adapts directly to the
-    //     real path-traced HDR image even when RAGE GI/AO/shadow-mask passes are retired.
-    let ran_avg_lum_sync = mode != Mode::Reference;
+    //     real path-traced HDR image (Arch 1 only; under Arch 2A Stage 3 already wrote `primary_color`
+    //     and GTA VI's native histogram + `00fae014` meters real Stages 3-9 directly!).
+    let ran_avg_lum_sync = !is_stage3;
     if ran_avg_lum_sync {
         crate::cardzones::own(list, "layer: RTXPT v2 SyncHdr");
         let gx = render[0].div_ceil(8);
         let gy = render[1].div_ceil(8);
+        let write_native_hdr = can_sync_hdr;
+        // Only zero `primary_color.rgb` on opaque pixels once `RTXPT_AVG_LUM` has warmed up (4 frames
+        // after startup / Stock -> NEE-AT switch), so GTA VI's `00fae01469d3945d` auto-exposure never
+        // meters a pitch-black `primary_color` and spikes exposure +4 EV during the switch!
+        let sync_flags = u32::from(write_native_hdr)
+            | (u32::from(write_native_hdr && frame_inputs::has_rtxpt_avg_lum()) << 1);
         let sync_mini: [u32; 16] = [
             inv_pre_exp.to_bits(),
-            u32::from(can_sync_hdr),
+            sync_flags,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         // SAFETY: open list with global_rs & view_heap bound; `primary_color` arrives in SRV state
         // from `dlss.rs::input_resource` and returns to SRV state right after this dispatch.
         unsafe {
-            if can_sync_hdr {
+            if write_native_hdr {
                 list.list.ResourceBarrier(&[
                     uav_barrier(&fr.output_color),
                     uav_barrier(&engine.persistent.probe_gpu),
@@ -2959,7 +4081,7 @@ pub(crate) fn run_frame(
             list.list.SetPipelineState(&engine.pipelines.sync_hdr);
             list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, sync_mini.as_ptr().cast(), 0);
             list.list.Dispatch(gx, gy, 1);
-            if can_sync_hdr {
+            if write_native_hdr {
                 list.list.ResourceBarrier(&[transition(
                     primary_color,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -3125,6 +4247,86 @@ pub(crate) fn run_frame(
             }
         }
     }
+    if let Some((cap_frame, ref out_path)) = engine.pending_ipc_audit
+        && frame_idx >= cap_frame + RING_SLOTS as u32
+    {
+        let audit_slot = (cap_frame as usize) % RING_SLOTS;
+        let mut audit_bytes = vec![0u8; PROBE_BYTES as usize];
+        // SAFETY: `probe_rb_ptr` is permanently mapped and `audit_slot` is >= `RING_SLOTS` frames old.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                engine.persistent.probe_rb_ptr.add(audit_slot * PROBE_BYTES as usize),
+                audit_bytes.as_mut_ptr(),
+                PROBE_BYTES as usize,
+            );
+        }
+        let path = out_path.clone();
+        engine.pending_ipc_audit = None;
+        super::mat_audit::finish_ipc_audit(cap_frame, &audit_bytes, &path);
+    }
+    if let Some((cap_frame, [px, py], ref out_path)) = engine.pending_ipc_probe
+        && frame_idx >= cap_frame + RING_SLOTS as u32
+    {
+        let read_slot = (cap_frame as usize) % RING_SLOTS;
+        let mut raw = [0u32; 48];
+        // SAFETY: `probe_rb_ptr` is permanently mapped and `read_slot` is >= `RING_SLOTS` frames old.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                engine.persistent.probe_rb_ptr.add(read_slot * PROBE_BYTES as usize),
+                raw.as_mut_ptr().cast::<u8>(),
+                raw.len() * 4,
+            );
+        }
+        let f = |i: usize| {
+            let v = f32::from_bits(raw[i]);
+            if v.is_finite() { v } else { 0.0 }
+        };
+        let sc = super::material_sidecar::read_direct(raw[25] as usize);
+        let raw_hex: Vec<String> = raw.iter().map(|w| format!("\"0x{w:08x}\"")).collect();
+        let json = format!(
+            "{{\n  \"frame\": {},\n  \"px\": [{}, {}],\n  \"pos_w\": [{:.6}, {:.6}, {:.6}],\n  \"hit_t\": {:.6},\n  \"gbuf_t\": {:.6},\n  \"diffuse\": [{:.6}, {:.6}, {:.6}],\n  \"roughness\": {:.6},\n  \"normal_w\": [{:.6}, {:.6}, {:.6}],\n  \"face_n\": [{:.6}, {:.6}, {:.6}],\n  \"translucency\": {:.6},\n  \"used_gbuf\": {},\n  \"mat_id\": {},\n  \"route_idx\": {},\n  \"word0\": \"0x{:08x}\",\n  \"inst_idx\": {},\n  \"inst_mask\": \"0x{:02x}\",\n  \"hit_kind\": {},\n  \"cloud_trans\": {:.6},\n  \"hw_depth\": {:.6},\n  \"sun_hit_t\": {:.6},\n  \"sun_route\": {},\n  \"sidecar\": {{\"type_id\": {}, \"schema\": {}, \"flags\": \"0x{:x}\", \"pbr0\": \"0x{:08x}\", \"diff_srv\": {}, \"spec_srv\": {}, \"spec2_srv\": \"0x{:08x}\"}},\n  \"raw_dwords\": [{}]\n}}\n",
+            cap_frame,
+            px,
+            py,
+            f(0), f(1), f(2),
+            f(3),
+            f(15),
+            f(4), f(5), f(6),
+            f(7),
+            f(12), f(13), f(14),
+            f(16), f(17), f(18),
+            f(19),
+            f(23) > 0.5,
+            raw[24],
+            raw[25],
+            raw[26],
+            raw[27],
+            raw[28],
+            raw[29],
+            f(30),
+            f(31),
+            f(32),
+            raw[34],
+            sc.shader_type_flags & 0xFFFF,
+            (sc.shader_type_flags >> 16) & 3,
+            sc.shader_type_flags >> 18,
+            sc.pbr_packed0,
+            sc.diffuse_srv_check,
+            sc.spec_srv,
+            sc.spec2_srv,
+            raw_hex.join(", "),
+        );
+        let path = out_path.clone();
+        engine.pending_ipc_probe = None;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, &json)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .or_else(|_| std::fs::write(&path, &json));
+        super::finish_probe_one_shot();
+    }
     if super::mat_audit_enabled() && frame_idx == MAT_AUDIT_CAPTURE_FRAME + RING_SLOTS as u32 {
         let audit_slot = (MAT_AUDIT_CAPTURE_FRAME as usize) % RING_SLOTS;
         let mut audit_bytes = vec![0u8; PROBE_BYTES as usize];
@@ -3212,13 +4414,14 @@ pub(crate) fn run_frame(
         }
     }
 
-    // Optional 1-shot offline raw frame dump (`DARNER_RTXPT_V2_DUMP=<dir>`): captures both
-    // GTA VI's raw G-buffer inputs AND RTXPT v2's pre-RR outputs in one clean snapshot!
-    if super::dump_dir().is_some() {
-        let mut tex_list: Vec<(&'static str, &ID3D12Resource)> = Vec::with_capacity(16);
+    // Optional offline raw frame dump (`DARNER_RTXPT_V2_DUMP=<dir>` or live IPC `dump <dir>`):
+    // Arch 1 dumps right here; under Arch 2A Stage 3, dumping runs inside `finalize_rr_guides`
+    // after GTA VI Stages 4-9 finish so `stock_color` and finalized guides capture the full frame!
+    if !is_stage3 && dumper::is_dump_active() {
+        let mut tex_list: Vec<(&'static str, &ID3D12Resource)> = Vec::with_capacity(20);
         tex_list.push(("stock_color", primary_color));
         tex_list.push(("depth", primary_depth));
-        tex_list.push(("motion", primary_motion));
+        if let Some(pmot) = primary_motion { tex_list.push(("motion", pmot)); }
         if let Some(ref t) = gbuf0 { tex_list.push(("gbuf0_albedo", t)); }
         if let Some(ref t) = gbuf1 { tex_list.push(("gbuf1_normals", t)); }
         if let Some(ref t) = gbuf2 { tex_list.push(("gbuf2_specular", t)); }
@@ -3229,6 +4432,7 @@ pub(crate) fn run_frame(
             tex_list.push(("water_surface", wt));
             tex_list.push(("water_depth", wd));
         }
+        if let Some(ref wt2d) = snap.water_trans_2d { tex_list.push(("water_trans_2d", wt2d)); }
         if let Some(ref gl) = glass_layer { tex_list.push(("glass_layer", gl)); }
         if let Some(ref gt) = glass_trans { tex_list.push(("glass_trans", gt)); }
         if let Some(ref gs) = glass_smudge.transparency_layer { tex_list.push(("glass_smudge", gs)); }
@@ -3238,6 +4442,8 @@ pub(crate) fn run_frame(
         tex_list.push(("rtxpt_spec_albedo", &fr.rr_spec_albedo));
         tex_list.push(("rtxpt_normals_rough", &fr.rr_normals_and_roughness));
         tex_list.push(("rtxpt_spec_hitt", &fr.specular_hitt));
+        tex_list.push(("rtxpt_spec_mv", &fr.rr_spec_motion_vectors));
+        tex_list.push(("rtxpt_sss_guide", &fr.rr_sss_guide));
         let meta = format!(
             "{{\n  \"frame_idx\": {},\n  \"render\": [{}, {}],\n  \"mode\": \"{:?}\",\n  \"eye\": [{:.4}, {:.4}, {:.4}],\n  \"jitter\": [{:.6}, {:.6}],\n  \"mvec_scale\": [{:.4}, {:.4}],\n  \"pre_exposure\": {:.6},\n  \"inv_pre_exposure\": {:.4},\n  \"title_exp_linear\": {:.6},\n  \"has_sky_cube\": {},\n  \"has_routing\": {},\n  \"cloud_shadow_active\": {},\n  \"cloud_base_max\": {:.4},\n  \"has_water\": {},\n  \"water_rough_bias\": {:.6},\n  \"tlas_instances\": {},\n  \"light_count\": {},\n  \"local_lights\": {},\n  \"sun_valid\": {},\n  \"sun_dir_to\": [{:.5}, {:.5}, {:.5}],\n  \"sun_radiance_si\": [{:.4}, {:.4}, {:.4}],\n  \"sun_trans_rgb\": [{:.4}, {:.4}, {:.4}]\n}}\n",
             frame_idx, render[0], render[1], mode,
@@ -3279,9 +4485,11 @@ pub(crate) fn run_frame(
         );
     }
 
-    maybe_request_frame_shot(frame_idx);
+    if !is_stage3 {
+        maybe_request_frame_shot(frame_idx);
+    }
 
-    if frame_idx == 60 {
+    if frame_idx == 60 || frame_idx == 265 {
         tracing::info!(
             frame_idx,
             tlas_instances = tlas.instance_count,
@@ -3295,6 +4503,12 @@ pub(crate) fn run_frame(
             has_glass_layer,
             has_glass_trans,
             has_glass_smudge,
+            has_stencil_srv,
+            has_interior_mask_srv,
+            int_sky_tint = ?int_sky_tint,
+            sky_near_scale,
+            sky_fade_dist,
+            sky_global_scale,
             title_exp = snap.title_exp_linear,
             inv_pre_exp,
             pre_exp,
@@ -3304,7 +4518,7 @@ pub(crate) fn run_frame(
             sun_irrad = ?snap.sun_radiance_si,
             local_lights = snap.local_lights.len(),
             light_count,
-            "RTXPT v2 steady-state scene inputs (frame 60)"
+            "RTXPT v2 steady-state scene inputs"
         );
         if std::env::var("DARNER_RTXPT_V2_LOG_LIGHTS").is_ok_and(|v| v.trim() == "1") {
             let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
@@ -3336,12 +4550,20 @@ pub(crate) fn run_frame(
                         sh = ?[pl.shadow_lo, pl.shadow_hi],
                         r_emit = pl.radius,
                         sh_bias = pl.shadow_near_bias,
+                        sh_idx = pl.shadow_idx,
+                        r_sh_idx = pl.raster_shadow_idx,
+                        z_near = snap.shadow_table.get(usize::from(pl.raster_shadow_idx)).map_or(0.0, |e| e.z_near),
                         sh_str = pl.shadow_strength,
+                        gobo_mip = pl.gobo_max_mip,
+                        r_max = pl.r_max,
+                        fade = ?[pl.fade_slope, pl.fade_bias],
                         cone = ?[pl.outer_cos, pl.inner_cos],
                         r18 = format_args!("{:#x}", pl.flags_r18),
                         clip_n = pl.clip_planes,
                         clip_inv = pl.clip_invert,
                         clip0 = ?pl.clip_plane_data[0],
+                        clip1 = ?pl.clip_plane_data[1],
+                        clip2 = ?pl.clip_plane_data[2],
                         barn = ?pl.barn_doors,
                         beam = ?pl.spot_beam,
                         col = ?pl.color_intensity,
@@ -3354,6 +4576,7 @@ pub(crate) fn run_frame(
         }
     }
 
+    let tlas_instances = tlas.instance_count;
     // Keep TLAS snapshot alive until this command list finishes (descriptor slice is persistent).
     list.hold(Box::new(tlas));
 
@@ -3361,6 +4584,7 @@ pub(crate) fn run_frame(
     ONCE_RAN.call_once(|| {
         tracing::info!(
             ?mode,
+            arch2a = is_stage3,
             preset = ?preset_cfg.preset,
             subsample = ?preset_cfg.sub_sampling,
             restir = ?restir,
@@ -3377,16 +4601,70 @@ pub(crate) fn run_frame(
         );
     });
 
+    if is_stage3 {
+        let cur_presented = crate::queue::presented();
+        frame_inputs::clear_rtxpt_avg_lum();
+        engine.stage3_carry = Some(Stage3CarryState {
+            frame_num: cur_presented + 1,
+            frame_idx,
+            ring,
+            render,
+            cb_gpu,
+            view,
+            eye_world,
+            inv_pre_exp,
+            pre_exp,
+            cloud_active,
+            light_count,
+            tlas_instances,
+            snap,
+            gbuf0,
+            gbuf1,
+            gbuf2,
+            gbuf_extra3,
+            gbuf_extra4,
+            gbuf_wetness,
+            gbuf_stencil,
+            gbuf_interior_mask,
+            sharc: cb.pt_consts.sharc,
+            ff_threshold: cb.pt_consts.firefly_filter_threshold,
+            rt_mini_base: rt_mini,
+        });
+        STAGE3_RECORDED_PRESENT.store(cur_presented, Ordering::Release);
+        STAGE3_EXPOSURE_PRESENT.store(cur_presented.saturating_add(1), Ordering::Release);
+        if stage3_frame_sig != 0 {
+            STAGE3_FRAME_SIG.store(stage3_frame_sig, Ordering::Release);
+        }
+        STAGE3_PENDING.store(true, Ordering::Release);
+        return Some(FrameOutput::Reference {
+            color: primary_color.clone(),
+            accum_count: 0,
+            color_is_title_srv: false,
+        });
+    }
+
     if mode == Mode::Reference {
         Some(FrameOutput::Reference {
             color: fr.output_color.clone(),
             accum_count: engine.ref_accum_count,
+            color_is_title_srv: false,
         })
     } else {
-        Some(FrameOutput::DirectRr {
+        if super::mode() == Mode::Reference {
+        return Some(FrameOutput::Reference {
+            color: primary_color.clone(),
+            accum_count: engine.ref_accum_count,
+            color_is_title_srv: true,
+        });
+    }
+
+    Some(FrameOutput::DirectRr {
             color: fr.output_color.clone(),
             depth: fr.depth.clone(),
             motion_vectors: fr.motion_vectors.clone(),
+            color_is_title_srv: false,
+            mv_is_title_srv: false,
+            mv_scale_override: None,
             guides: rr::Guides {
                 diffuse_albedo: fr.rr_diffuse_albedo.clone(),
                 specular_albedo: fr.rr_spec_albedo.clone(),
@@ -3411,6 +4689,285 @@ pub(crate) fn run_frame(
             },
         })
     }
+}
+
+/// Arch 2A Stage-9 finalizer called from `dlss.rs` right before the single NGX DLSS Ray
+/// Reconstruction dispatch. Updates DLSS-RR guides ONLY on sky/water/glass pixels (leaving
+/// Stage-3 opaque guides + Skin SSS 100% untouched!) using a dedicated hazard-free 4-ring
+/// descriptor slice, extracts glass smudges + `ColorBeforeTransparency`, and hands GTA VI's
+/// native post-Stage-9 `primary_color` & `primary_motion` directly to DLSS-RR!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_rr_guides(
+    list: &HostList,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    mvec_scale: [f32; 2],
+    color_title: crate::object::This,
+    depth_title: usize,
+    primary_color: &ID3D12Resource,
+    primary_depth: &ID3D12Resource,
+    primary_motion: &ID3D12Resource,
+    pre_exposure_param: f32,
+) -> Option<FrameOutput> {
+    STAGE3_PENDING.store(false, Ordering::Release);
+    let host = host()?;
+    let device = &host.device;
+    let engine_lock = ENGINE.get()?;
+    let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard.as_mut().ok()?;
+    let carry = engine.stage3_carry.take()?;
+    if carry.render != render {
+        return None;
+    }
+
+    let (view_heap_ptr, view_heap) = frame_inputs::active_view_heap()?;
+    const FIN_SRV_OFF: u32 = 0;
+    const FIN_UAV_OUT_OFF: u32 = super::root_sig::SRV_TABLE_COUNT;
+    const FIN_UAV_RR_OFF: u32 = FIN_UAV_OUT_OFF + super::root_sig::UAV_OUT_COUNT;
+    const FINALIZE_PASS_DESCS: u32 = FIN_UAV_RR_OFF + super::root_sig::UAV_RR_GUIDES_COUNT;
+    if engine.finalize_ring_view_heap_ptr != view_heap_ptr {
+        let total = FINALIZE_PASS_DESCS * (RING_SLOTS as u32);
+        let block_base = view_heap.dynamic(total)?;
+        if engine.finalize_ring_view_heap_ptr != 0
+            && let Some(old_h) = crate::descriptor::heap(engine.finalize_ring_view_heap_ptr as crate::object::This).host()
+        {
+            old_h.release(engine.finalize_ring_base_slots[0], total);
+        }
+        engine.finalize_ring_view_heap_ptr = view_heap_ptr;
+        engine.finalize_ring_base_slots = std::array::from_fn(|i| block_base + (i as u32) * FINALIZE_PASS_DESCS);
+        engine.finalize_ring_per_res_gen = [0; RING_SLOTS];
+    }
+
+    let ring = carry.ring;
+    let base_slot = engine.finalize_ring_base_slots[ring];
+    let slot_cpu = |off: u32| view_heap.cpu(base_slot + off);
+    let fr = engine.frame_res.as_ref()?;
+
+    // Extract glass smudges + `ColorBeforeTransparency` before binding RTXPT's descriptor heap
+    // (using GTA VI's real `primary_motion` + `mvec_scale` for NGX DLSS-RR!).
+    let mv_sx = if mvec_scale[0] == 0.0 { 1.0 } else { mvec_scale[0] };
+    let mv_sy = if mvec_scale[1] == 0.0 { 1.0 } else { mvec_scale[1] };
+    // Match Stock `dlss/rr.rs:1279-1285` (`specular_mvec_scale`): pixel-to-title ratio is `mv_s / render`,
+    // NOT reciprocal `1 / (render * mv_s)`!
+    let glass_pixel_scale = [
+        mv_sx / render[0].max(1) as f32,
+        mv_sy / render[1].max(1) as f32,
+    ];
+    let mut smudge_held: Vec<crate::resource::Held> = Vec::new();
+    let glass_smudge = rr::glass_smudge::record(
+        list,
+        render,
+        primary_depth,
+        primary_motion,
+        &carry.view,
+        engine.prev_rr_view.as_ref(),
+        glass_pixel_scale,
+        [1.0, 1.0],
+        &mut smudge_held,
+        6,
+    );
+    engine.prev_rr_view = Some(carry.view);
+
+    let color_before_transparency = rr::color_guides::prepare_cbt_for_rtxpt_v2(
+        list,
+        render,
+        color_title,
+        depth_title,
+        primary_color,
+        primary_depth,
+        &mut smudge_held,
+        6,
+    );
+
+    let water_surface = rr::water::latest_surface(6);
+    let glass_layer = rr::glass::latest_layer(6, render);
+    let has_water = water_surface.is_some();
+    let pt_water_refl = has_water && super::skip_rage_rt_mode() != 0;
+    let has_glass_layer = glass_layer.is_some();
+    let water_rough_bias = water_surface.as_ref().map_or(0.0f32, |(_, _, b)| *b);
+
+    // Initialize invariant null descriptors & per-resolution guide UAVs once per ring slice.
+    if engine.finalize_ring_per_res_gen[ring] != engine.per_res_gen {
+        for s in 0..super::root_sig::SRV_TABLE_COUNT {
+            write_null_tex2d_srv(device, slot_cpu(FIN_SRV_OFF + s));
+        }
+        for u in 0..super::root_sig::UAV_OUT_COUNT {
+            write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_OUT_OFF + u));
+        }
+        write_tex2d_uav(device, &fr.output_color, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_OUT_OFF));
+        // Exact upstream `ShaderResourceBindings.hlsli:24-31` slots: u5=MotionVectors, u6=Depth, u7=SpecularHitT!
+        write_tex2d_uav(device, &fr.motion_vectors, DXGI_FORMAT_R16G16_FLOAT, slot_cpu(FIN_UAV_OUT_OFF + 5));
+        write_tex2d_uav(device, &fr.depth, DXGI_FORMAT_R32_FLOAT, slot_cpu(FIN_UAV_OUT_OFF + 6));
+        write_tex2d_uav(device, &fr.specular_hitt, DXGI_FORMAT_R16_FLOAT, slot_cpu(FIN_UAV_OUT_OFF + 7));
+        write_tex2d_uav(device, &fr.rr_diffuse_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF));
+        write_tex2d_uav(device, &fr.rr_spec_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 1));
+        write_tex2d_uav(device, &fr.rr_normals_and_roughness, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 2));
+        write_tex2d_uav(device, &fr.rr_spec_motion_vectors, DXGI_FORMAT_R16G16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 3));
+        write_tex2d_uav(device, &fr.rr_sss_guide, DXGI_FORMAT_R16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 4));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 5));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 6));
+        write_tex2d_srv(device, &fr.water_hit_t, DXGI_FORMAT_R16_FLOAT, slot_cpu(FIN_SRV_OFF + 34));
+        write_tex2d_srv(device, &fr.glass_hit_t, DXGI_FORMAT_R16_FLOAT, slot_cpu(FIN_SRV_OFF + 36));
+        engine.finalize_ring_per_res_gen[ring] = engine.per_res_gen;
+    }
+
+    let bind_srv = |off: u32, opt: Option<&ID3D12Resource>| {
+        if let Some(tex) = opt {
+            // SAFETY: live texture resource.
+            let fmt = concrete_srv_format(unsafe { tex.GetDesc().Format });
+            write_tex2d_srv(device, tex, fmt, slot_cpu(FIN_SRV_OFF + off));
+            list.keep(tex);
+        } else {
+            write_null_tex2d_srv(device, slot_cpu(FIN_SRV_OFF + off));
+        }
+    };
+    bind_srv(23, Some(primary_depth));
+    bind_srv(24, Some(primary_motion));
+    bind_srv(28, Some(primary_color));
+    bind_srv(31, water_surface.as_ref().map(|(t, _, _)| t));
+    bind_srv(32, water_surface.as_ref().map(|(_, d, _)| d));
+    if let Some(ref gl) = glass_layer {
+        write_tex2d_srv(device, gl, DXGI_FORMAT_R32G32_UINT, slot_cpu(FIN_SRV_OFF + 35));
+        list.keep(gl);
+    } else {
+        let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        // SAFETY: valid device and heap slot.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(FIN_SRV_OFF + 35)) };
+    }
+
+    let mut fin_mini = carry.rt_mini_base;
+    fin_mini[4] = mv_sx.to_bits();
+    fin_mini[5] = mv_sy.to_bits();
+    fin_mini[10] = (u32::from(has_water) << 2)
+        | (u32::from(pt_water_refl) << 3)
+        | (u32::from(has_glass_layer) << 7);
+    fin_mini[11] = water_rough_bias.to_bits();
+
+    crate::cardzones::own(list, "layer: RTXPT v2 FinalizeRrGuides");
+    let gx = render[0].div_ceil(8);
+    let gy = render[1].div_ceil(8);
+    // SAFETY: open list, live heap, root sig, CBV, and guide UAVs resting in `UNORDERED_ACCESS`.
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
+        list.list.SetComputeRootSignature(&engine.pipelines.global_rs);
+        list.list.SetComputeRootConstantBufferView(RP_SAMPLE_CBV, carry.cb_gpu);
+        list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, fin_mini.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(RP_SRV_TABLE, view_heap.gpu_handle(base_slot + FIN_SRV_OFF));
+        list.list.SetComputeRootDescriptorTable(RP_UAV_OUT, view_heap.gpu_handle(base_slot + FIN_UAV_OUT_OFF));
+        list.list.SetComputeRootDescriptorTable(RP_UAV_RR_GUIDES, view_heap.gpu_handle(base_slot + FIN_UAV_RR_OFF));
+        list.list.SetPipelineState(&engine.pipelines.finalize_rr_guides);
+        list.list.Dispatch(gx, gy, 1);
+        if dumper::is_dump_active() {
+            list.list.ResourceBarrier(&[
+                uav_barrier(&fr.depth),
+                uav_barrier(&fr.rr_diffuse_albedo),
+                uav_barrier(&fr.rr_spec_albedo),
+                uav_barrier(&fr.rr_normals_and_roughness),
+                uav_barrier(&fr.rr_spec_motion_vectors),
+                uav_barrier(&fr.rr_sss_guide),
+            ]);
+        }
+    }
+
+    if dumper::is_dump_active() {
+        let mut tex_list: Vec<(&'static str, &ID3D12Resource)> = Vec::with_capacity(20);
+        tex_list.push(("stock_color", primary_color));
+        tex_list.push(("depth", primary_depth));
+        tex_list.push(("motion", primary_motion));
+        if let Some(ref t) = carry.gbuf0 { tex_list.push(("gbuf0_albedo", t)); }
+        if let Some(ref t) = carry.gbuf1 { tex_list.push(("gbuf1_normals", t)); }
+        if let Some(ref t) = carry.gbuf2 { tex_list.push(("gbuf2_specular", t)); }
+        if let Some(ref t) = carry.gbuf_extra3 { tex_list.push(("gbuf_extra3", t)); }
+        if let Some(ref t) = carry.gbuf_extra4 { tex_list.push(("gbuf_extra4", t)); }
+        if let Some(ref t) = carry.gbuf_wetness { tex_list.push(("gbuf_wetness", t)); }
+        if let Some((ref wt, ref wd, _)) = water_surface {
+            tex_list.push(("water_surface", wt));
+            tex_list.push(("water_depth", wd));
+        }
+        if let Some(ref wt2d) = carry.snap.water_trans_2d { tex_list.push(("water_trans_2d", wt2d)); }
+        if let Some(ref gl) = glass_layer { tex_list.push(("glass_layer", gl)); }
+        if let Some(ref gs) = glass_smudge.transparency_layer { tex_list.push(("glass_smudge", gs)); }
+        // Under Arch 2A, `primary_color` holds the complete post-Stage-9 HDR input to DLSS-RR,
+        // while `fr.output_color` holds Stage-3 opaque radiance.
+        tex_list.push(("rtxpt_color", primary_color));
+        tex_list.push(("rtxpt_stage3_opaque", &fr.output_color));
+        tex_list.push(("rtxpt_depth", &fr.depth));
+        tex_list.push(("rtxpt_diff_albedo", &fr.rr_diffuse_albedo));
+        tex_list.push(("rtxpt_spec_albedo", &fr.rr_spec_albedo));
+        tex_list.push(("rtxpt_normals_rough", &fr.rr_normals_and_roughness));
+        tex_list.push(("rtxpt_spec_hitt", &fr.specular_hitt));
+        tex_list.push(("rtxpt_spec_mv", &fr.rr_spec_motion_vectors));
+        tex_list.push(("rtxpt_sss_guide", &fr.rr_sss_guide));
+        let meta = format!(
+            "{{\n  \"frame_idx\": {},\n  \"arch\": \"2A\",\n  \"render\": [{}, {}],\n  \"mode\": \"{:?}\",\n  \"eye\": [{:.4}, {:.4}, {:.4}],\n  \"jitter\": [{:.6}, {:.6}],\n  \"mvec_scale\": [{:.4}, {:.4}],\n  \"pre_exposure\": {:.6},\n  \"dlss_pre_exposure\": {:.6},\n  \"inv_pre_exposure\": {:.4},\n  \"title_exp_linear\": {:.6},\n  \"has_sky_cube\": {},\n  \"has_routing\": {},\n  \"cloud_shadow_active\": {},\n  \"has_water\": {},\n  \"water_rough_bias\": {:.6},\n  \"tlas_instances\": {},\n  \"light_count\": {},\n  \"local_lights\": {},\n  \"sun_valid\": {},\n  \"sun_dir_to\": [{:.5}, {:.5}, {:.5}],\n  \"sun_radiance_si\": [{:.4}, {:.4}, {:.4}],\n  \"sun_trans_rgb\": [{:.4}, {:.4}, {:.4}]\n}}\n",
+            carry.frame_idx, render[0], render[1], super::mode(),
+            carry.eye_world[0], carry.eye_world[1], carry.eye_world[2],
+            jitter[0], jitter[1], mvec_scale[0], mvec_scale[1], carry.pre_exp, pre_exposure_param, carry.inv_pre_exp,
+            carry.snap.title_exp_linear, carry.snap.sky_cube.is_some(), carry.snap.routing.is_some(), carry.cloud_active, has_water, water_rough_bias,
+            carry.tlas_instances, carry.light_count, carry.snap.local_lights.len(), carry.snap.sun_valid,
+            carry.snap.sun_dir_to[0], carry.snap.sun_dir_to[1], carry.snap.sun_dir_to[2],
+            carry.snap.sun_radiance_si[0], carry.snap.sun_radiance_si[1], carry.snap.sun_radiance_si[2],
+            carry.snap.sun_trans_rgb[0], carry.snap.sun_trans_rgb[1], carry.snap.sun_trans_rgb[2],
+        );
+        dumper::maybe_dump_frame(list, u64::from(carry.frame_idx), render, &carry.snap, &tex_list, meta);
+    }
+
+    maybe_request_frame_shot(carry.frame_idx);
+
+    static ONCE_FINALIZE: std::sync::Once = std::sync::Once::new();
+    ONCE_FINALIZE.call_once(|| {
+        tracing::info!(
+            frame_idx = carry.frame_idx,
+            ?render,
+            has_water,
+            has_glass_layer,
+            has_cbt = color_before_transparency.is_some(),
+            "RTXPT v2 Arch 2A: first Stage-9 finalize_rr_guides completed cleanly"
+        );
+    });
+
+    if super::mode() == Mode::Reference {
+        return Some(FrameOutput::Reference {
+            color: primary_color.clone(),
+            accum_count: engine.ref_accum_count,
+            color_is_title_srv: true,
+        });
+    }
+
+    Some(FrameOutput::DirectRr {
+        color: primary_color.clone(),
+        depth: fr.depth.clone(),
+        motion_vectors: primary_motion.clone(),
+        color_is_title_srv: true,
+        mv_is_title_srv: true,
+        mv_scale_override: Some(mvec_scale),
+        guides: rr::Guides {
+            diffuse_albedo: fr.rr_diffuse_albedo.clone(),
+            specular_albedo: fr.rr_spec_albedo.clone(),
+            normals: fr.rr_normals_and_roughness.clone(),
+            roughness: None,
+            specular_hit_distance: None,
+            specular_motion: Some(fr.rr_spec_motion_vectors.clone()),
+            color_before_transparency,
+            dof_guide: None,
+            sss_guide: Some(fr.rr_sss_guide.clone()),
+            responsivity_mask: None,
+            transparency_layer: glass_smudge.transparency_layer,
+            transparency_mvecs: glass_smudge.transparency_mvecs,
+            reflector_depth: None,
+            hit_owners: None,
+            view: carry.view,
+            packed: true,
+            _held: smudge_held,
+        },
+    })
 }
 
 /// Runs RTXPT v2's native DXR 1.2 Hardware OMM path-traced ocean water reflection shader
@@ -3452,6 +5009,7 @@ pub(crate) fn record_water_reflections(
                 frame_res: None,
                 frame_index: 0,
                 water_frame_index: 0,
+                glass_frame_index: 0,
                 prev_view: None,
                 prev_cam_data: None,
                 prev_rr_view: None,
@@ -3480,8 +5038,26 @@ pub(crate) fn record_water_reflections(
                 water_ring_view_heap_ptr: 0,
                 water_ring_base_slots: [0; RING_SLOTS],
                 water_ring_static_init: [false; RING_SLOTS],
+                glass_ring_view_heap_ptr: 0,
+                glass_ring_base_slots: [0; RING_SLOTS],
+                glass_ring_static_init: [false; RING_SLOTS],
+                glass_trans_ring_view_heap_ptr: 0,
+                glass_trans_ring_base: 0,
+                glass_trans_ring_idx: 0,
+                glass_trans_hist_ping: false,
+                glass_trans_hist_valid: false,
+                glass_trans_prev_pre_exp: 1.0,
+                finalize_ring_view_heap_ptr: 0,
+                finalize_ring_base_slots: [0; RING_SLOTS],
+                finalize_ring_per_res_gen: [0; RING_SLOTS],
+                stage3_carry: None,
+                gbuf_slot_extra3: None,
+                gbuf_slot_extra4: None,
+                gbuf_slot_wetness: None,
                 light_scratch: AnalyticLightScratch::default(),
                 shader_stamp,
+                pending_ipc_audit: None,
+                pending_ipc_probe: None,
             })
         })())
     });
@@ -3587,9 +5163,12 @@ pub(crate) fn record_water_reflections(
     };
     let scene_depth_opt = rr::gbuffer::latest_depth_for(render, 6);
     let far_rad_opt = rr::water::latest_radiance(6);
-    // Prefer `&fr.output_color` (frame N-1 post-volumetric, post-4K-cloud, post-blimp-halo,
-    // post-RTXPT HDR radiance) over `water + 16*4` (pre-cloud ExSurfaceLight) once frame 0 has run.
-    let use_prev_pt_rad = engine.frame_index > 0 && engine.prev_output_pre_exp > 1e-6;
+    // Prefer `&fr.output_color` (frame N-1 post-volumetric HDR) ONLY under Arch 1 / Reference;
+    // under Arch 2A, `&fr.output_color` holds Stage-3 opaque-only radiance (without 4K clouds/fog),
+    // so sample GTA VI's complete previous-frame post-Stage-9 HDR buffer `far_rad_opt` instead!
+    let use_prev_pt_rad = (!super::arch2a_enabled() || mode == Mode::Reference)
+        && engine.frame_index > 0
+        && engine.prev_output_pre_exp > 1e-6;
     let has_far_ssr = scene_depth_opt.is_some() && (use_prev_pt_rad || far_rad_opt.is_some());
     let far_exp_ratio = if use_prev_pt_rad {
         (pre_exp / engine.prev_output_pre_exp).clamp(0.25, 4.0)
@@ -3754,8 +5333,26 @@ pub(crate) fn record_water_reflections(
     let eff_post_exp: f32 = (live_exp * inv_pre_exp).clamp(0.02, 20.0);
     let ff_thresh: f32 = (30.0f32 / eff_post_exp).clamp(30.0, 2000.0);
 
+    let has_prev_water_view = use_prev_pt_rad && engine.prev_view.is_some();
+    let mut prev_water_view = engine.prev_view.unwrap_or(cur_view);
+    if has_prev_water_view {
+        let prev_eye = engine.prev_camera_pos;
+        let dcam = [
+            eye_world[0] - prev_eye[0],
+            eye_world[1] - prev_eye[1],
+            eye_world[2] - prev_eye[2],
+        ];
+        prev_water_view.mat_world_to_view = shift_world_to_view(&prev_water_view.mat_world_to_view, dcam);
+        prev_water_view.mat_world_to_clip = mat_mul(&prev_water_view.mat_world_to_view, &prev_water_view.mat_view_to_clip);
+        let mut prev_proj_no_jit = prev_water_view.mat_view_to_clip;
+        prev_proj_no_jit[2][0] = 0.0;
+        prev_proj_no_jit[2][1] = 0.0;
+        prev_water_view.mat_world_to_clip_no_offset = mat_mul(&prev_water_view.mat_world_to_view, &prev_proj_no_jit);
+    }
+
     let mut cb = SampleConstants::default();
     cb.view = cur_view;
+    cb.previous_view = prev_water_view;
     cb.env_map_scene_params = EnvMapSceneParams {
         transform: sky_xform,
         inv_transform: sky_xform,
@@ -3780,7 +5377,26 @@ pub(crate) fn record_water_reflections(
             write_null_raw_srv(device, slot_cpu(i));
         }
         for i in 0..MAT_TABLES_COUNT {
-            write_null_raw_srv(device, slot_cpu(mat_off + i));
+            if i == 8 || i == 10 || i == 11 {
+                write_null_tex2d_srv(device, slot_cpu(mat_off + i));
+            } else if i == 12 {
+                write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(mat_off + i));
+            } else if i >= 13 {
+                write_null_tex3d_srv(device, slot_cpu(mat_off + i));
+            } else if i == 9 {
+                let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: valid device and descriptor heap slot.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(mat_off + i)) };
+            } else {
+                write_null_raw_srv(device, slot_cpu(mat_off + i));
+            }
         }
         if let Some(shifts) = view_heap.shifts_buffer() {
             write_raw_srv(device, shifts, 0, u64::from(view_heap.count()) * 4, slot_cpu(4));
@@ -3932,7 +5548,7 @@ pub(crate) fn record_water_reflections(
         write_null_raw_srv(device, slot_cpu(40));
     }
     write_null_raw_srv(device, slot_cpu(41));
-    write_null_raw_srv(device, slot_cpu(42));
+    write_null_tex2d_srv(device, slot_cpu(42));
     {
         let mt = &snap.stage2_mat_tables;
         for (idx, opt) in [
@@ -3958,6 +5574,11 @@ pub(crate) fn record_water_reflections(
                 write_null_raw_srv(device, slot_cpu(mat_off + idx as u32));
             }
         }
+        if let Some(far_gpu) = crate::rt::latest_far_top_level_gpu(list) {
+            write_tlas_srv(device, far_gpu, slot_cpu(mat_off + 7));
+        } else {
+            write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(mat_off + 7));
+        }
     }
 
     if super::freeze::is_frozen() {
@@ -3968,6 +5589,7 @@ pub(crate) fn record_water_reflections(
             base_slot,
             srv_offset: 0,
             mat_tables_offset: mat_off,
+            light_patch_base_slot: 0,
             is_water_pass: true,
             fallback_cube: engine.persistent.fallback_cube.clone(),
         });
@@ -3977,7 +5599,12 @@ pub(crate) fn record_water_reflections(
     write_tex2d_uav(device, &fr.water_hit_t, DXGI_FORMAT_R16_FLOAT, slot_cpu(uav_off + 4));
 
     let water_mat_strides = snap.stage2_mat_tables.packed_strides();
-    let bridge_flags = u32::from(mode == Mode::Reference) << 4;
+    let has_far_tlas = crate::rt::has_far_top_level();
+    let arch2a_sun_spec = super::arch2a_enabled() && mode != Mode::Reference;
+    let bridge_flags = (u32::from(mode == Mode::Reference) << 4)
+        | (u32::from(has_far_tlas) << 13)
+        | (u32::from(has_prev_water_view) << 15)
+        | (u32::from(arch2a_sun_spec) << 16);
     let mini: [u32; 16] = [
         0, water_mat_strides[0], water_mat_strides[1], water_mat_strides[2],
         0, 0, 0, 0,
@@ -4044,6 +5671,868 @@ pub(crate) fn record_water_reflections(
         }
     }
     list.hold(Box::new(tlas));
+    true
+}
+
+/// Runs RTXPT v2's native DXR 1.2 Hardware OMM path-traced forward glass reflection shader
+/// (`V2GlassReflCS`) directly in place of GTA VI's skipped `1069ceb574bc92ca` alpha reflection pass
+/// under Arch 2A, writing RGB9E5 reflections into `glass_refl_uav` (`u31`, `R32_UINT`).
+pub(crate) fn record_glass_reflections(
+    list: &HostList,
+    glass_refl_uav: &ID3D12Resource,
+) -> bool {
+    let mode = super::mode();
+    if mode == Mode::Off || !super::arch2a_enabled() || super::skip_rage_rt_mode() == 0 {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    let device = &host.device;
+    let Some(engine_lock) = ENGINE.get() else { return false };
+    let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(engine) = guard.as_mut() else { return false };
+    let Some(fr) = engine.frame_res.as_ref() else { return false };
+    let render = fr.size;
+    // SAFETY: live D3D12 resource from `draw.rs`.
+    let uav_desc = unsafe { glass_refl_uav.GetDesc() };
+    if uav_desc.Width as u32 != render[0] || uav_desc.Height != render[1] {
+        return false;
+    }
+    let Some(glass_layer) = rr::glass::latest_layer(6, render) else {
+        return false;
+    };
+    let Some(view) = rr::latest_view(render) else {
+        return false;
+    };
+    let Some(tlas) = crate::rt::latest_top_level() else {
+        return false;
+    };
+    let Some((view_heap_ptr, view_heap)) = frame_inputs::active_view_heap() else {
+        return false;
+    };
+
+    let snap = frame_inputs::latest_snapshot();
+    const GLASS_PASS_DESCS: u32 =
+        super::root_sig::SRV_TABLE_COUNT + super::root_sig::UAV_PROBE_COUNT + MAT_TABLES_COUNT;
+    if engine.glass_ring_view_heap_ptr != view_heap_ptr {
+        let total = GLASS_PASS_DESCS * (RING_SLOTS as u32);
+        let Some(block_base) = view_heap.dynamic(total) else {
+            return false;
+        };
+        if engine.glass_ring_view_heap_ptr != 0
+            && let Some(old_h) = crate::descriptor::heap(engine.glass_ring_view_heap_ptr as crate::object::This).host()
+        {
+            old_h.release(engine.glass_ring_base_slots[0], total);
+        }
+        engine.glass_ring_view_heap_ptr = view_heap_ptr;
+        engine.glass_ring_base_slots = std::array::from_fn(|i| block_base + (i as u32) * GLASS_PASS_DESCS);
+        engine.glass_ring_static_init = [false; RING_SLOTS];
+    }
+    let glass_idx = engine.glass_frame_index;
+    engine.glass_frame_index = engine.glass_frame_index.wrapping_add(1);
+    let ring = (glass_idx as usize) % RING_SLOTS;
+    let base_slot = engine.glass_ring_base_slots[ring];
+    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
+
+    let inv_pre_exp = if snap.inv_pre_exposure_val > 1e-4 { snap.inv_pre_exposure_val } else { 1.0 };
+    let pre_exp = 1.0 / inv_pre_exp;
+    let cloud_active = snap.cloud_shadow.is_some() && snap.cloud_shadow_params.valid;
+    let sky_xform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let rage_sky_cube_to_si = if snap.sky_cube_inv_scale > 0.01 { snap.sky_cube_inv_scale } else { 8.0 };
+    let sky_scale = rage_sky_cube_to_si * pre_exp;
+    let sky_enabled = if snap.sky_cube.is_some() { 1.0 } else { 0.0 };
+
+    let (sun_dir_4, sun_irrad_4) = {
+        let sr = snap.sun_dir_to;
+        let sl = (sr[0] * sr[0] + sr[1] * sr[1] + sr[2] * sr[2]).sqrt();
+        if snap.sun_valid && sl > 1e-4 && snap.sun_radiance_si.iter().any(|&v| v > 1.0) {
+            let sd = [sr[0] / sl, sr[1] / sl, sr[2] / sl];
+            let half_ang = snap.sun_half_angle_rad.clamp(0.00465, 0.05);
+            let trans = if snap.sun_trans_rgb.iter().any(|&v| v > 1e-4) { snap.sun_trans_rgb } else { [1.0; 3] };
+            let irrad = [
+                (snap.sun_radiance_si[0] * trans[0] * pre_exp).max(0.0),
+                (snap.sun_radiance_si[1] * trans[1] * pre_exp).max(0.0),
+                (snap.sun_radiance_si[2] * trans[2] * pre_exp).max(0.0),
+            ];
+            ([sd[0], sd[1], sd[2], half_ang], [irrad[0], irrad[1], irrad[2], 1.0])
+        } else {
+            ([0.0, 0.0, 1.0, 0.005], [0.0, 0.0, 0.0, 0.0])
+        }
+    };
+
+    let scratch = &mut engine.light_scratch;
+    scratch.water_params.clear();
+    let gparams = &mut scratch.water_params;
+    if cloud_active {
+        let cs = snap.cloud_shadow_params;
+        let dx = eye_world[0] - cs.copy_eye[0];
+        let dy = eye_world[1] - cs.copy_eye[1];
+        let dz = eye_world[2] - cs.copy_eye[2];
+        let (dx, dy, dz) = if dx * dx + dy * dy + dz * dz < 2500.0 { (dx, dy, dz) } else { (0.0, 0.0, 0.0) };
+        let mut rows = cs.rows;
+        for r in &mut rows {
+            r[3] += r[0] * dx + r[1] * dy + r[2] * dz;
+        }
+        gparams.extend_from_slice(&[
+            rows[0][0], rows[0][1], rows[0][2], rows[0][3],
+            rows[1][0], rows[1][1], rows[1][2], rows[1][3],
+            rows[2][0], rows[2][1], rows[2][2], rows[2][3],
+            cs.fallback, cs.min_shadow, 1.0, 1.0,
+            sun_dir_4[0], sun_dir_4[1], sun_dir_4[2], sun_dir_4[3],
+            sun_irrad_4[0], sun_irrad_4[1], sun_irrad_4[2], sun_irrad_4[3],
+        ]);
+    } else {
+        gparams.extend_from_slice(&[
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 1.0,
+            sun_dir_4[0], sun_dir_4[1], sun_dir_4[2], sun_dir_4[3],
+            sun_irrad_4[0], sun_irrad_4[1], sun_irrad_4[2], sun_irrad_4[3],
+        ]);
+    }
+    let header_idx = gparams.len();
+    let glass_int_tint = if snap.has_interior_sky_tint {
+        snap.interior_sky_tint
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    gparams.extend_from_slice(&[0.0, glass_int_tint[0], glass_int_tint[1], glass_int_tint[2]]);
+    // Pack up to 64 nearby local lights so indoor mirrors/glass windows reflect interior lamps!
+    let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
+    let cam_shift = snap.local_lights_copy_eye.and_then(|ce| {
+        let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
+        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+        (s2.is_finite() && s2 < 2500.0).then_some(s)
+    });
+    let mut packed_lights = 0u32;
+    for pl in &snap.local_lights {
+        if packed_lights >= 64 { break; }
+        if (pl.flags_r18 & 0x0002_0000) != 0 {
+            continue; // skip character-only rig lights on glass reflections
+        }
+        let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
+        let pos_rel = if eye_len2 > 250_000.0 {
+            let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2 { d } else { pl.pos_raw }
+        } else if let Some(sh) = cam_shift {
+            [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
+        } else {
+            pl.pos_raw
+        };
+        let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
+        if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
+        let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
+        // `pl.color_intensity` is ALREADY in SI radiant intensity (cd); NEVER multiply by
+        // `pl.w58 = 1 / raw_radius^2` (`4,449..999,999`!) which blew up small indoor bulbs by 10,000x!
+        let col = [
+            (pl.color_intensity[0] * pre_exp).clamp(0.0, 50_000.0),
+            (pl.color_intensity[1] * pre_exp).clamp(0.0, 50_000.0),
+            (pl.color_intensity[2] * pre_exp).clamp(0.0, 50_000.0),
+        ];
+        if col[0] + col[1] + col[2] < 1e-4 { continue; }
+        let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
+            let co = pl.outer_cos.clamp(-0.99, 0.995);
+            let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
+            (pl.dir, co, 1.0 / (ci - co).max(1e-3))
+        } else if pl.kind == 3 {
+            // One-sided Rect area light (`li=6`/`li=9` window portals): emit strictly into `+pl.dir`
+            // forward hemisphere instead of 360-degree omnidirectional point light!
+            (pl.dir, 0.0, 10.0)
+        } else {
+            ([0.0, 0.0, 0.0], -1.0, 0.0)
+        };
+        let r18_gate = ((pl.flags_r18 >> 20) & 3) as f32; // bit 0 = INTERIOR_ONLY, bit 1 = EXTERIOR_ONLY
+        gparams.extend_from_slice(&[
+            pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
+            col[0], col[1], col[2], cos_o + r18_gate * 10.0,
+            dir[0], dir[1], dir[2], inv_cd,
+        ]);
+        packed_lights += 1;
+    }
+    gparams[header_idx] = f32::from_bits(packed_lights);
+    let (cloud_params_off, cloud_params_count) = engine.persistent.write_glass_cloud_params(ring, gparams);
+
+    let carry_sharc = engine.stage3_carry.as_ref().map(|c| c.sharc);
+    let carry_ff = engine.stage3_carry.as_ref().map_or(40.0, |c| c.ff_threshold.max(10.0));
+    let carry_stencil = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_stencil.clone());
+    let carry_int_mask = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_interior_mask.clone());
+
+    let mut cb = SampleConstants {
+        view: cur_view,
+        previous_view: cur_view,
+        env_map_scene_params: EnvMapSceneParams {
+            transform: sky_xform,
+            inv_transform: sky_xform,
+            color_multiplier: [sky_scale, sky_scale, sky_scale],
+            enabled: sky_enabled,
+        },
+        ..SampleConstants::default()
+    };
+    cb.pt_consts.camera = cam_data;
+    cb.pt_consts.image_width = render[0];
+    cb.pt_consts.image_height = render[1];
+    cb.pt_consts.frame_index = glass_idx;
+    cb.pt_consts.firefly_filter_threshold = carry_ff;
+    let has_glass_sharc = if let Some(sharc_c) = carry_sharc {
+        cb.pt_consts.sharc = sharc_c;
+        sharc_c.entries_num > 0 && mode != Mode::Reference
+    } else {
+        false
+    };
+    let cb_gpu = engine.persistent.write_glass_cb(ring, &cb);
+
+    let slot_cpu = |off: u32| view_heap.cpu(base_slot + off);
+    let uav_off = super::root_sig::SRV_TABLE_COUNT;
+    let mat_off = uav_off + super::root_sig::UAV_PROBE_COUNT;
+    if !engine.glass_ring_static_init[ring] {
+        for s in 0..super::root_sig::SRV_TABLE_COUNT {
+            write_null_raw_srv(device, slot_cpu(s));
+        }
+        for u in 0..super::root_sig::UAV_PROBE_COUNT {
+            write_null_uav_buf(device, slot_cpu(uav_off + u));
+        }
+        for m in 0..MAT_TABLES_COUNT {
+            if m == 8 || m == 10 || m == 11 {
+                write_null_tex2d_srv(device, slot_cpu(mat_off + m));
+            } else if m == 12 {
+                write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(mat_off + m));
+            } else if m >= 13 {
+                write_null_tex3d_srv(device, slot_cpu(mat_off + m));
+            } else if m == 9 {
+                let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: valid device and descriptor heap slot.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(mat_off + m)) };
+            } else {
+                write_null_raw_srv(device, slot_cpu(mat_off + m));
+            }
+        }
+        if let Some(shifts) = view_heap.shifts_buffer() {
+            write_raw_srv(device, shifts, 0, u64::from(view_heap.count()) * 4, slot_cpu(4));
+        }
+        write_struct_srv(
+            device,
+            &engine.persistent.material_sidecar_buf,
+            0,
+            super::material_sidecar::SIDECAR_TOTAL_SLOTS as u32,
+            std::mem::size_of::<super::material_sidecar::RageMaterialSidecar>() as u32,
+            slot_cpu(8),
+        );
+        engine.glass_ring_static_init[ring] = true;
+    }
+
+    let mut inst_offset_count = 0u32;
+    write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(0));
+    tlas.keep_on(list);
+    if let Some(ref rt) = snap.routing {
+        write_raw_srv(device, &rt.resource, rt.offset, rt.size, slot_cpu(1));
+        list.keep(&rt.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(1));
+    }
+    if let Some(ref inst_buf) = tlas.instance_descs {
+        write_raw_srv(
+            device,
+            inst_buf,
+            0,
+            u64::from(tlas.instance_count.max(1)) * 64,
+            slot_cpu(2),
+        );
+    } else {
+        write_null_raw_srv(device, slot_cpu(2));
+    }
+    if let Some(ref attrs) = snap.attributes {
+        write_raw_srv(device, &attrs.resource, attrs.offset, attrs.size, slot_cpu(3));
+        list.keep(&attrs.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(3));
+    }
+    if let Some(ref pool) = tlas.positions_pool {
+        // SAFETY: live positions pool buffer.
+        let pool_sz = unsafe { pool.GetDesc().Width };
+        write_raw_srv(device, pool, 0, pool_sz.min(u64::from(u32::MAX) * 4), slot_cpu(5));
+        if let Some((at, len)) = tlas.instance_offsets {
+            write_raw_srv(device, pool, at, len, slot_cpu(7));
+            inst_offset_count = (len / 4) as u32;
+        } else {
+            write_null_raw_srv(device, slot_cpu(7));
+        }
+    } else {
+        write_null_raw_srv(device, slot_cpu(5));
+        write_null_raw_srv(device, slot_cpu(7));
+    }
+    let _ = engine.persistent.sync_material_sidecar(list, u64::from(glass_idx));
+    if let Some(ref spm) = snap.studio_ped_mat {
+        write_raw_srv(device, &spm.resource, spm.offset, spm.size, slot_cpu(9));
+        list.keep(&spm.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(9));
+    }
+    let cube = snap.sky_cube.as_ref().unwrap_or(&engine.persistent.fallback_cube);
+    write_cube_srv(device, cube, slot_cpu(10));
+    list.keep(cube);
+    write_null_tex2d_srv(device, slot_cpu(23));
+    write_null_tex2d_srv(device, slot_cpu(28));
+    if let Some(ref cs_tex) = snap.cloud_shadow {
+        // SAFETY: live texture.
+        let fmt = concrete_srv_format(unsafe { cs_tex.GetDesc().Format });
+        write_tex2d_srv(device, cs_tex, fmt, slot_cpu(29));
+        list.keep(cs_tex);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(29));
+    }
+    write_struct_srv(
+        device,
+        &engine.persistent.water_cloud_params_buf,
+        cloud_params_off,
+        cloud_params_count,
+        16,
+        slot_cpu(30),
+    );
+    write_null_tex2d_srv(device, slot_cpu(31));
+    write_null_tex2d_srv(device, slot_cpu(32));
+    write_tex2d_srv(device, &glass_layer, DXGI_FORMAT_R32G32_UINT, slot_cpu(35));
+    list.keep(&glass_layer);
+    if let Some(ref ett) = snap.entity_tint_table {
+        write_raw_srv(device, &ett.resource, ett.offset, ett.size, slot_cpu(39));
+        list.keep(&ett.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(39));
+    }
+    if let Some(ref trt) = snap.tint_row_table {
+        write_raw_srv(device, &trt.resource, trt.offset, trt.size, slot_cpu(40));
+        list.keep(&trt.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(40));
+    }
+    write_null_raw_srv(device, slot_cpu(41));
+    write_null_tex2d_srv(device, slot_cpu(42));
+    {
+        let mt = &snap.stage2_mat_tables;
+        for (idx, opt) in [
+            &mt.mat_heap,
+            &mt.veh_paint_mat,
+            &mt.veh_paint_flags,
+            &mt.veh_inst,
+            &mt.veh_decal,
+            &mt.entity_emissive,
+            &mt.ped_tint_2d,
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(buf) = opt {
+                if idx == 0 {
+                    write_raw_srv(device, &buf.resource, buf.offset, buf.size, slot_cpu(mat_off + idx as u32));
+                } else {
+                    write_raw_srv_aligned(device, &buf.resource, buf.offset, buf.size, slot_cpu(mat_off + idx as u32));
+                }
+                list.keep(&buf.resource);
+            } else {
+                write_null_raw_srv(device, slot_cpu(mat_off + idx as u32));
+            }
+        }
+        if let Some(far_gpu) = crate::rt::latest_far_top_level_gpu(list) {
+            write_tlas_srv(device, far_gpu, slot_cpu(mat_off + 7));
+        } else {
+            write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(mat_off + 7));
+        }
+        if let Some(ref st_tex) = carry_stencil {
+            let st_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        PlaneSlice: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live stencil texture and valid descriptor slot.
+            unsafe { device.CreateShaderResourceView(Some(st_tex), Some(&st_srv), slot_cpu(mat_off + 9)) };
+            list.keep(st_tex);
+        }
+        if let Some(ref im_tex) = carry_int_mask {
+            // SAFETY: live interior mask texture.
+            let fmt = concrete_srv_format(unsafe { im_tex.GetDesc().Format });
+            write_tex2d_srv(device, im_tex, fmt, slot_cpu(mat_off + 10));
+            list.keep(im_tex);
+        }
+    }
+
+    if super::freeze::is_frozen() {
+        list.mark_rtxpt_v2_graphics_submit();
+    } else {
+        list.set_rtxpt_v2_submit_patch(frame_inputs::RtxptV2SubmitPatch {
+            view_heap_ptr,
+            base_slot,
+            srv_offset: 0,
+            mat_tables_offset: mat_off,
+            light_patch_base_slot: 0,
+            is_water_pass: true,
+            fallback_cube: engine.persistent.fallback_cube.clone(),
+        });
+    }
+
+    write_tex2d_uav(device, glass_refl_uav, DXGI_FORMAT_R32_UINT, slot_cpu(uav_off + 3));
+    let glass_hit_t_res = engine
+        .frame_res
+        .as_ref()
+        .filter(|fr| fr.size == render)
+        .map(|fr| fr.glass_hit_t.clone());
+    if let Some(ref ght) = glass_hit_t_res {
+        write_tex2d_uav(device, ght, DXGI_FORMAT_R16_FLOAT, slot_cpu(uav_off + 4));
+        list.keep(ght);
+    } else {
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(uav_off + 4));
+    }
+
+    let mat_strides = snap.stage2_mat_tables.packed_strides();
+    let has_far_tlas = crate::rt::has_far_top_level();
+    // Only enable the analytic ocean-plane intersection when live water is present in the scene
+    // (prevents indoor kitchens/motels above Z=-2 from reflecting a fake blue ocean through floors!).
+    let has_analytic_ocean = eye_world[2] > -2.0 && rr::water::latest_surface(6).is_some();
+    let water_sec = if super::freeze::is_frozen() {
+        *engine.water_frozen_sec.get_or_insert_with(|| engine.water_clock_start.elapsed().as_secs_f32())
+    } else {
+        engine.water_frozen_sec = None;
+        engine.water_clock_start.elapsed().as_secs_f32()
+    };
+    let bridge_flags = (u32::from(mode == Mode::Reference) << 4)
+        | (u32::from(has_analytic_ocean) << 10)
+        | (u32::from(has_far_tlas) << 13)
+        | (u32::from(carry_int_mask.is_some()) << 17)
+        | (u32::from(carry_stencil.is_some()) << 18)
+        | (u32::from(has_glass_sharc) << 19);
+    let mini: [u32; 16] = [
+        0, mat_strides[0], mat_strides[1], mat_strides[2],
+        0, 0, 0, 0,
+        view_heap.count(), inst_offset_count, bridge_flags, 0,
+        (-eye_world[2]).to_bits(), eye_world[0].to_bits(), eye_world[1].to_bits(), water_sec.to_bits(),
+    ];
+
+    crate::cardzones::own(list, "layer: RTXPT v2 GlassRefl");
+    list.keep(glass_refl_uav);
+    // SAFETY: open command list, live resources, valid heap and pipeline.
+    unsafe {
+        if let Some(ref ght) = glass_hit_t_res {
+            list.list.ResourceBarrier(&[transition(
+                ght,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
+        list.list.SetComputeRootSignature(&engine.pipelines.global_rs);
+        list.list.SetComputeRootConstantBufferView(RP_SAMPLE_CBV, cb_gpu);
+        list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, mini.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(RP_SRV_TABLE, view_heap.gpu_handle(base_slot));
+        list.list.SetComputeRootDescriptorTable(RP_UAV_PROBE, view_heap.gpu_handle(base_slot + uav_off));
+        list.list.SetComputeRootDescriptorTable(RP_MAT_TABLES, view_heap.gpu_handle(base_slot + mat_off));
+        list.list.SetPipelineState(&engine.pipelines.glass_refl);
+        list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+        if let Some(ref ght) = glass_hit_t_res {
+            list.list.ResourceBarrier(&[
+                uav_barrier(glass_refl_uav),
+                transition(
+                    ght,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+            ]);
+        } else {
+            list.list.ResourceBarrier(&[uav_barrier(glass_refl_uav)]);
+        }
+    }
+    list.hold(Box::new(tlas));
+    true
+}
+
+const GLASS_TRANS_DESCS: u32 = 12; // t0..t4 (5 SRVs) + u0..u6 (7 UAVs)
+const GLASS_TRANS_RING_SLOTS: u32 = 64;
+
+fn alloc_glass_trans_slot(
+    engine: &mut Engine,
+    view_heap_ptr: usize,
+    view_heap: &crate::descriptor::host::HostHeap,
+) -> Option<u32> {
+    if engine.glass_trans_ring_view_heap_ptr != view_heap_ptr {
+        let total = GLASS_TRANS_DESCS * GLASS_TRANS_RING_SLOTS;
+        let base = view_heap.dynamic(total)?;
+        if engine.glass_trans_ring_view_heap_ptr != 0
+            && let Some(old_h) =
+                crate::descriptor::heap(engine.glass_trans_ring_view_heap_ptr as crate::object::This).host()
+        {
+            old_h.release(engine.glass_trans_ring_base, total);
+        }
+        engine.glass_trans_ring_view_heap_ptr = view_heap_ptr;
+        engine.glass_trans_ring_base = base;
+        engine.glass_trans_ring_idx = 0;
+    }
+    let idx = engine.glass_trans_ring_idx % GLASS_TRANS_RING_SLOTS;
+    engine.glass_trans_ring_idx = engine.glass_trans_ring_idx.wrapping_add(1);
+    Some(engine.glass_trans_ring_base + idx * GLASS_TRANS_DESCS)
+}
+
+fn normalize_glass_trans_srv(
+    res: &ID3D12Resource,
+    opt: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: live D3D12 resource.
+    let rd = unsafe { res.GetDesc() };
+    let mut d = match opt {
+        Some(v) if v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D => v,
+        _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: rd.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: rd.MipLevels as u32,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+    };
+    if d.Format == DXGI_FORMAT_UNKNOWN {
+        d.Format = rd.Format;
+    }
+    d.Format = match d.Format {
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        other => other,
+    };
+    d
+}
+
+fn normalize_glass_trans_uav(
+    res: &ID3D12Resource,
+    opt: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    // SAFETY: live D3D12 resource.
+    let rd = unsafe { res.GetDesc() };
+    let mut d = match opt {
+        Some(v) if v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D => v,
+        _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: rd.Format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        },
+    };
+    if d.Format == DXGI_FORMAT_UNKNOWN {
+        d.Format = rd.Format;
+    }
+    d.Format = match d.Format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        other => other,
+    };
+    d
+}
+
+fn write_null_glass_trans_srv(device: &ID3D12Device, dst: D3D12_CPU_DESCRIPTOR_HANDLE, fmt: DXGI_FORMAT) {
+    let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    // SAFETY: valid CPU descriptor handle and null SRV desc.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), dst) };
+}
+
+fn write_null_tex2d_uav(device: &ID3D12Device, dst: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
+    };
+    // SAFETY: valid CPU descriptor handle and null UAV desc.
+    unsafe {
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d), dst)
+    };
+}
+
+/// Replaces GTA VI's Karis-weighted `2da4beb386509b77` (`CS_AlphTransmissionPrefilterMip_610a2fad`)
+/// with an unbiased linear 6-mip prefilter (`V2GlassTransPrefilterMipCS`) under RTXPT v2 Arch 2A.
+pub(crate) fn record_glass_trans_prefilter_mip(
+    list: &HostList,
+    src_color: (&ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>),
+    opaque_depth: (&ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>),
+    glass_depth: (&ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>),
+    mip_uavs: &[Option<(&ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>)>; 6],
+) -> bool {
+    if !super::is_enabled() || !super::arch2a_enabled() {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    let device = &host.device;
+    let Some(engine_lock) = ENGINE.get() else { return false };
+    let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(engine) = guard.as_mut() else { return false };
+    let Some((view_heap_ptr, view_heap)) = frame_inputs::active_view_heap() else {
+        return false;
+    };
+    let Some(base_slot) = alloc_glass_trans_slot(engine, view_heap_ptr, &view_heap) else {
+        return false;
+    };
+
+    // SAFETY: live D3D12 resource.
+    let base_desc = unsafe { mip_uavs[0].map_or(src_color.0, |(r, _)| r).GetDesc() };
+    let w = base_desc.Width as u32;
+    let h = base_desc.Height;
+    if w == 0 || h == 0 {
+        return false;
+    }
+
+    let srv0 = normalize_glass_trans_srv(src_color.0, src_color.1);
+    let srv1 = normalize_glass_trans_srv(opaque_depth.0, opaque_depth.1);
+    let srv2 = normalize_glass_trans_srv(glass_depth.0, glass_depth.1);
+    // SAFETY: live resources and valid dynamic descriptor slots inside `view_heap`.
+    unsafe {
+        device.CreateShaderResourceView(src_color.0, Some(&srv0), view_heap.cpu(base_slot));
+        device.CreateShaderResourceView(opaque_depth.0, Some(&srv1), view_heap.cpu(base_slot + 1));
+        device.CreateShaderResourceView(glass_depth.0, Some(&srv2), view_heap.cpu(base_slot + 2));
+    }
+    list.keep(src_color.0);
+    list.keep(opaque_depth.0);
+    list.keep(glass_depth.0);
+
+    let mip1_w = (w >> 1).max(1);
+    let mip1_h = (h >> 1).max(1);
+    let cur_pre_exp = engine
+        .stage3_carry
+        .as_ref()
+        .map_or(1.0f32, |c| c.pre_exp)
+        .max(1e-6);
+    let hist_pair = engine
+        .frame_res
+        .as_ref()
+        .filter(|fr| fr.size == [w, h])
+        .map(|fr| {
+            let prev_idx = usize::from(engine.glass_trans_hist_ping);
+            let curr_idx = 1 - prev_idx;
+            (
+                fr.glass_trans_hist[prev_idx].clone(),
+                fr.glass_trans_hist[curr_idx].clone(),
+                fr.motion_vectors.clone(),
+            )
+        });
+    let mut hist_valid_u32 = 0u32;
+    let mut exp_ratio = 1.0f32;
+    if let Some((ref prev_hist, ref curr_hist, ref mv_tex)) = hist_pair {
+        write_tex2d_srv(device, prev_hist, DXGI_FORMAT_R16G16B16A16_FLOAT, view_heap.cpu(base_slot + 3));
+        write_tex2d_srv(device, mv_tex, DXGI_FORMAT_R16G16_FLOAT, view_heap.cpu(base_slot + 4));
+        write_tex2d_uav(device, curr_hist, DXGI_FORMAT_R16G16B16A16_FLOAT, view_heap.cpu(base_slot + 11));
+        list.keep(prev_hist);
+        list.keep(curr_hist);
+        list.keep(mv_tex);
+        if engine.glass_trans_hist_valid && engine.glass_trans_prev_pre_exp > 1e-6 {
+            hist_valid_u32 = 1;
+            exp_ratio = (cur_pre_exp / engine.glass_trans_prev_pre_exp).clamp(0.05, 20.0);
+        }
+        engine.glass_trans_hist_ping = !engine.glass_trans_hist_ping;
+        engine.glass_trans_hist_valid = true;
+        engine.glass_trans_prev_pre_exp = cur_pre_exp;
+    } else {
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 3), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 4), DXGI_FORMAT_R16G16_FLOAT);
+        write_null_tex2d_uav(device, view_heap.cpu(base_slot + 11));
+    }
+
+    let mut mip_mask = 0u32;
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(8);
+    let mut seen_uav_ptrs: Vec<usize> = Vec::with_capacity(8);
+    for (i, slot) in mip_uavs.iter().enumerate() {
+        let dst_cpu = view_heap.cpu(base_slot + 5 + i as u32);
+        if let Some((res, opt_uav)) = slot {
+            let ud = normalize_glass_trans_uav(res, *opt_uav);
+            // SAFETY: live resource and valid CPU handle.
+            unsafe {
+                device.CreateUnorderedAccessView(*res, None::<&ID3D12Resource>, Some(&ud), dst_cpu);
+            }
+            list.keep(*res);
+            mip_mask |= 1u32 << (i as u32);
+            let raw = res.as_raw() as usize;
+            if !seen_uav_ptrs.contains(&raw) {
+                seen_uav_ptrs.push(raw);
+                barriers.push(uav_barrier(res));
+            }
+        } else {
+            write_null_tex2d_uav(device, dst_cpu);
+        }
+    }
+    if mip_mask == 0 {
+        return false;
+    }
+
+    let eff_post_exp = engine
+        .stage3_carry
+        .as_ref()
+        .map_or(1.0f32, |c| {
+            let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
+            (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
+        });
+    let consts = [w, h, 0u32, mip_mask, exp_ratio.to_bits(), hist_valid_u32, eff_post_exp.to_bits(), 0u32];
+    crate::cardzones::own(list, "layer: RTXPT v2 GlassTransPrefilterMip");
+    // SAFETY: open command list, live heap, valid root signature and PSO.
+    unsafe {
+        if let Some((ref prev_hist, _, ref mv_tex)) = hist_pair {
+            list.list.ResourceBarrier(&[
+                transition(
+                    prev_hist,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                transition(
+                    mv_tex,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+            ]);
+        }
+        list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
+        list.list.SetComputeRootSignature(&engine.pipelines.glass_trans_rs);
+        list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, view_heap.gpu_handle(base_slot));
+        list.list.SetComputeRootDescriptorTable(2, view_heap.gpu_handle(base_slot + 5));
+        list.list.SetPipelineState(&engine.pipelines.glass_trans_mip);
+        list.list.Dispatch(mip1_w.div_ceil(16), mip1_h.div_ceil(16), 1);
+        if let Some((ref prev_hist, ref curr_hist, ref mv_tex)) = hist_pair {
+            barriers.push(uav_barrier(curr_hist));
+            barriers.push(transition(
+                prev_hist,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            barriers.push(transition(
+                mv_tex,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        if !barriers.is_empty() {
+            list.list.ResourceBarrier(&barriers);
+        }
+    }
+    true
+}
+
+/// Replaces GTA VI's Karis-weighted `3d002bca51069e01` (`BlurGaussianX`) and `f753697c1c03772b`
+/// (`BlurGaussianY`) with an unbiased linear 9-tap separable Gaussian blur (`V2GlassTransBlurCS`).
+pub(crate) fn record_glass_trans_blur(
+    list: &HostList,
+    src: (&ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>),
+    dst: (&ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>),
+    vertical: bool,
+) -> bool {
+    if !super::is_enabled() || !super::arch2a_enabled() {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    let device = &host.device;
+    let Some(engine_lock) = ENGINE.get() else { return false };
+    let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(engine) = guard.as_mut() else { return false };
+    let Some((view_heap_ptr, view_heap)) = frame_inputs::active_view_heap() else {
+        return false;
+    };
+    let Some(base_slot) = alloc_glass_trans_slot(engine, view_heap_ptr, &view_heap) else {
+        return false;
+    };
+
+    let srv0 = normalize_glass_trans_srv(src.0, src.1);
+    let uav0 = normalize_glass_trans_uav(dst.0, dst.1);
+    // SAFETY: live D3D12 resources and Texture2D union members validated by `normalize_glass_trans_*`.
+    let (src_rd, dst_rd, srv_most_mip, dst_mip) = unsafe {
+        (
+            src.0.GetDesc(),
+            dst.0.GetDesc(),
+            srv0.Anonymous.Texture2D.MostDetailedMip,
+            uav0.Anonymous.Texture2D.MipSlice,
+        )
+    };
+    let mip_w = ((dst_rd.Width as u32) >> dst_mip).max(1);
+    let mip_h = (dst_rd.Height >> dst_mip).max(1);
+    let src_mip = if srv_most_mip == 0
+        && dst_mip > 0
+        && src_rd.Width == dst_rd.Width
+        && src_rd.Height == dst_rd.Height
+    {
+        dst_mip
+    } else {
+        0
+    };
+
+    // SAFETY: live resources and valid dynamic descriptor slots inside `view_heap`.
+    unsafe {
+        device.CreateShaderResourceView(src.0, Some(&srv0), view_heap.cpu(base_slot));
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 1), DXGI_FORMAT_R32_FLOAT);
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 2), DXGI_FORMAT_R32_FLOAT);
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 3), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        write_null_glass_trans_srv(device, view_heap.cpu(base_slot + 4), DXGI_FORMAT_R16G16_FLOAT);
+        device.CreateUnorderedAccessView(
+            dst.0,
+            None::<&ID3D12Resource>,
+            Some(&uav0),
+            view_heap.cpu(base_slot + 5),
+        );
+        for i in 1..7u32 {
+            write_null_tex2d_uav(device, view_heap.cpu(base_slot + 5 + i));
+        }
+    }
+    list.keep(src.0);
+    list.keep(dst.0);
+
+    let eff_post_exp = engine
+        .stage3_carry
+        .as_ref()
+        .map_or(1.0f32, |c| {
+            let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
+            (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
+        });
+    let consts = [mip_w, mip_h, u32::from(vertical), src_mip, 1.0f32.to_bits(), 0u32, eff_post_exp.to_bits(), 0u32];
+    crate::cardzones::own(list, "layer: RTXPT v2 GlassTransBlur");
+    // SAFETY: open command list, live heap, valid root signature and PSO.
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
+        list.list.SetComputeRootSignature(&engine.pipelines.glass_trans_rs);
+        list.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, view_heap.gpu_handle(base_slot));
+        list.list.SetComputeRootDescriptorTable(2, view_heap.gpu_handle(base_slot + 5));
+        list.list.SetPipelineState(&engine.pipelines.glass_trans_blur);
+        list.list.Dispatch(mip_w.div_ceil(8), mip_h.div_ceil(8), 1);
+        list.list.ResourceBarrier(&[uav_barrier(dst.0)]);
+    }
     true
 }
 
@@ -4136,6 +6625,7 @@ mod tests {
             owner_key52: 0,
             owner_key53: 0,
             shadow_near_bias: 0.0,
+            ..Default::default()
         });
         snap.local_lights.push(RageLocalLight {
             pos_raw: [0.5, 1.5, 2.0],
@@ -4167,6 +6657,7 @@ mod tests {
             owner_key52: 0,
             owner_key53: 0,
             shadow_near_bias: 0.0,
+            ..Default::default()
         });
 
         let (ctrl, lights, lights_ex, proxy_counters, proxy_indices) = build_lights(&snap, [0.0; 3], 0.004, 1.0);
@@ -4225,6 +6716,7 @@ mod tests {
                 owner_key52: 0,
                 owner_key53: 0,
                 shadow_near_bias: 0.0,
+                ..Default::default()
             });
             snap
         };
@@ -4244,5 +6736,51 @@ mod tests {
             );
         }
         let _ = lights_a;
+    }
+
+    #[test]
+    fn moving_vehicle_headlight_keeps_stable_owner_hash_and_flags_motion() {
+        let mut scratch = AnalyticLightScratch::default();
+        let make_bike_snap = |pos: [f32; 3]| {
+            let mut snap = FrameSnapshot::default();
+            snap.local_lights.push(RageLocalLight {
+                pos_raw: pos,
+                dir: [0.0, 1.0, -0.15],
+                tangent_a: [1.0, 0.0, 0.0],
+                color_intensity: [2500.0, 2300.0, 2000.0],
+                kind: 1,
+                flags_r18: 1 << 30,
+                radius: 0.05,
+                raw_radius: 0.05,
+                hs_lo: 0.05,
+                shadow_lo: 0.05,
+                w58: 400.0,
+                r_max: 45.0,
+                outer_cos: 0.65,
+                inner_cos: 0.90,
+                fade_bias: 1.0,
+                owner_key52: 0x0012_3456,
+                owner_key53: 0x8000_0042,
+                gobo_srv_idx: 421,
+                gobo_proj_xy_z: [1.0, -1.0],
+                gobo_uv_scale: [1.0, 1.0],
+                ..Default::default()
+            });
+            snap
+        };
+
+        let s0 = make_bike_snap([0.0, 4.0, 0.8]);
+        build_analytic_lights_into(&mut scratch, &s0, [0.0; 3], 0.03, 1.0);
+        let h0 = scratch.hashes[0];
+        assert!(!scratch.moving_lights_active);
+        assert_eq!(scratch.light_clips[0].gobo_meta[0], 421);
+
+        // Bike moves 1.5 m forward on the next frame: NEE-AT hash MUST stay identical and motion MUST flag!
+        let s1 = make_bike_snap([0.0, 5.5, 0.8]);
+        build_analytic_lights_into(&mut scratch, &s1, [0.0; 3], 0.03, 1.0);
+        let h1 = scratch.hashes[0];
+        assert_eq!(h0, h1, "moving vehicle headlight must keep stable owner-key NEE-AT identity");
+        assert!(scratch.moving_lights_active, "moving headlight must trigger responsive SHaRC");
+        assert_eq!(scratch.light_clips[0].motion_meta[3], 1.0);
     }
 }

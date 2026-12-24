@@ -1,0 +1,21 @@
+# Canonical Night-Drive Headlight Motion script for Oracle #5 (Moving-Headlight Road Trail).
+# Run on `car-palms` save with night clock (`23:00`) so vehicle headlights illuminate the asphalt.
+# Format: <when> <what> (parsed by `darner-hle::modules::gameinput::script`)
+
+# Enter the nearby Ganado vehicle
+f210 press Y 200
+
+# Wait for door-close & headlights-on animation, then drive straight forward
+f330 trigger r 0.65
+f330 stick l 0.0 0.0
+
+# Sweep headlights 45 degrees right across the asphalt (exposes road-trail / SHaRC lag!)
+f390 stick l 0.80 0.0
+
+# Straighten and brake to a complete stop
+f435 stick l 0.0 0.0
+f435 trigger r 0.0
+f435 trigger l 1.0
+
+# Release brake and hold steady for post-turn trail decay verification
+f470 trigger l 0.0

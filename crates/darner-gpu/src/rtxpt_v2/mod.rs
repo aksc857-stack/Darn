@@ -115,6 +115,16 @@ impl Capabilities {
     }
 }
 
+/// Returns true unless the user explicitly disables Arch 2A mid-frame Stage-3 opaque injection
+/// via `DARNER_RTXPT_V2_ARCH2A=0` (falls back cleanly to Arch 1 at `dlss.rs` for A/B verification).
+pub fn arch2a_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("DARNER_RTXPT_V2_ARCH2A").unwrap_or_default();
+        !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
 /// Returns true unless the user explicitly disables DXR 1.2 SER/OMM via `DARNER_RTXPT_V2_DXR12=0`.
 pub fn dxr12_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
@@ -169,6 +179,9 @@ static LIVE_SUBSAMPLE: AtomicU8 = AtomicU8::new(0); // 0=PresetDefault, 1=Off, 2
 static LIVE_ARMED: AtomicBool = AtomicBool::new(false);
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 static DLSS_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+/// Queued live profile switch `(mode, restir, nee, preset, sub)` committed strictly at the
+/// `queue::present()` frame boundary so no single frame ever tears half-Stock / half-RTXPT.
+static PENDING_PROFILE: std::sync::Mutex<Option<(u8, u8, u8, u8, u8)>> = std::sync::Mutex::new(None);
 
 fn encode_mode(m: Mode) -> u8 {
     match m {
@@ -361,8 +374,8 @@ impl Preset {
                 sub_sampling: SubSamplingMode::Off,
                 nee_candidate_samples: 5,
                 nee_full_samples: 1,
-                bounce_count: 4,
-                diffuse_bounce_count: 2,
+                bounce_count: 5,
+                diffuse_bounce_count: 3,
                 tex_lod_bias: 0.0,
                 env_diffuse_mip_level: 0.0,
                 active_denoising_layers: 3,
@@ -532,29 +545,101 @@ pub fn take_dlss_reset() -> bool {
     DLSS_RESET_PENDING.swap(false, Ordering::AcqRel)
 }
 
-/// Returns the canonical profile name for the current live RTXPT v2 configuration.
-pub fn active_profile_name() -> &'static str {
-    match mode() {
+fn profile_name_for(m: u8, r: u8, n: u8, preset_code: u8) -> &'static str {
+    let mode = decode_mode(m);
+    match mode {
         Mode::Off => "stock",
         Mode::Reference => "reference",
-        Mode::Ultra | Mode::High => match restir_mode() {
+        Mode::Ultra | Mode::High => match decode_restir(r) {
             RestirMode::Pt => "restir-pt",
             RestirMode::Both => "restir-both",
             RestirMode::Di => "restir-di",
             RestirMode::Gi => "restir-gi",
-            RestirMode::Off => match active_preset_config(mode()).preset {
-                Preset::UltraPerformance => "ultra-performance",
-                Preset::Performance => "performance",
-                Preset::Balanced => "balanced",
-                Preset::Quality => "quality",
-                Preset::UltraQuality => "ultra-quality",
-                Preset::Full => match nee_mode() {
-                    NeeMode::Uniform => "uniform",
-                    NeeMode::Power => "power",
-                    NeeMode::NeeAt => "neeat",
-                },
-            },
+            RestirMode::Off => {
+                let preset = match preset_code {
+                    1 => Preset::UltraPerformance,
+                    2 => Preset::Performance,
+                    3 => Preset::Balanced,
+                    4 => Preset::Quality,
+                    5 => Preset::UltraQuality,
+                    6 => Preset::Full,
+                    _ => match mode {
+                        Mode::High => Preset::Balanced,
+                        _ => Preset::Full,
+                    },
+                };
+                match preset {
+                    Preset::UltraPerformance => "ultra-performance",
+                    Preset::Performance => "performance",
+                    Preset::Balanced => "balanced",
+                    Preset::Quality => "quality",
+                    Preset::UltraQuality => "ultra-quality",
+                    Preset::Full => match decode_nee(n) {
+                        NeeMode::Uniform => "uniform",
+                        NeeMode::Power => "power",
+                        NeeMode::NeeAt => "neeat",
+                    },
+                }
+            }
         },
+    }
+}
+
+/// Returns the canonical profile name for the current live RTXPT v2 configuration
+/// (reflecting any queued frame-boundary switch so UI controls stay responsive).
+pub fn active_profile_name() -> &'static str {
+    ensure_init();
+    if let Some((m, r, n, p, _)) = *PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return profile_name_for(m, r, n, p);
+    }
+    profile_name_for(
+        LIVE_MODE.load(Ordering::Relaxed),
+        LIVE_RESTIR.load(Ordering::Relaxed),
+        LIVE_NEE.load(Ordering::Relaxed),
+        LIVE_PRESET.load(Ordering::Relaxed),
+    )
+}
+
+/// Commits any queued live profile switch at the exact `queue::present()` frame boundary so
+/// a single frame never runs half-Stock and half-RTXPT (eliminating live-switch lighting/exposure corruption).
+pub(crate) fn commit_pending_profile() {
+    let pending = PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((m, r, n, new_preset, new_sub)) = pending {
+        commit_profile_values(m, r, n, new_preset, new_sub, true);
+    }
+}
+
+fn commit_profile_values(m: u8, r: u8, n: u8, new_preset: u8, new_sub: u8, log_switch: bool) {
+    let prev = (
+        LIVE_MODE.swap(m, Ordering::Relaxed),
+        LIVE_RESTIR.swap(r, Ordering::Relaxed),
+        LIVE_NEE.swap(n, Ordering::Relaxed),
+        LIVE_PRESET.swap(new_preset, Ordering::Relaxed),
+        LIVE_SUBSAMPLE.swap(new_sub, Ordering::Relaxed),
+    );
+    if m != 0 {
+        LIVE_ARMED.store(true, Ordering::Relaxed);
+    }
+    if m == 0 || prev.0 != m {
+        frame_inputs::clear_rtxpt_avg_lum();
+        execute::reset_stage3_pending();
+    }
+    if (prev.0 == 0) != (m == 0) {
+        // Switching Stock <-> RTXPT v2: rebuild TLAS bottom table so Stock uses native BLASes
+        // and RTXPT v2 uses DXR 1.2 OMM BLASes.
+        crate::rt::bump_bottoms_for_mode_switch();
+    }
+    if log_switch && prev != (m, r, n, new_preset, new_sub) {
+        let generation = CONFIG_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        DLSS_RESET_PENDING.store(true, Ordering::Release);
+        tracing::info!(
+            profile = profile_name_for(m, r, n, new_preset),
+            mode = ?decode_mode(m),
+            restir = ?decode_restir(r),
+            nee = ?decode_nee(n),
+            generation,
+            "RTXPT v2 live profile switched"
+        );
     }
 }
 
@@ -588,34 +673,14 @@ fn apply_profile_inner(raw: &str, log_switch: bool) -> bool {
     let m = encode_mode(new_mode);
     let r = encode_restir(new_restir);
     let n = encode_nee(new_nee);
-    let prev = (
-        LIVE_MODE.swap(m, Ordering::Relaxed),
-        LIVE_RESTIR.swap(r, Ordering::Relaxed),
-        LIVE_NEE.swap(n, Ordering::Relaxed),
-        LIVE_PRESET.swap(new_preset, Ordering::Relaxed),
-        LIVE_SUBSAMPLE.swap(new_sub, Ordering::Relaxed),
-    );
-    if new_mode != Mode::Off {
-        LIVE_ARMED.store(true, Ordering::Relaxed);
+    if log_switch && crate::queue::presented() > 0 {
+        if new_mode != Mode::Off {
+            LIVE_ARMED.store(true, Ordering::Relaxed);
+        }
+        *PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some((m, r, n, new_preset, new_sub));
     } else {
-        frame_inputs::clear_rtxpt_avg_lum();
-    }
-    if (prev.0 == 0) != (m == 0) {
-        // Switching Stock <-> RTXPT v2: rebuild TLAS bottom table so Stock uses native BLASes
-        // and RTXPT v2 uses DXR 1.2 OMM BLASes.
-        crate::rt::bump_bottoms_for_mode_switch();
-    }
-    if log_switch && prev != (m, r, n, new_preset, new_sub) {
-        let generation = CONFIG_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        DLSS_RESET_PENDING.store(true, Ordering::Release);
-        tracing::info!(
-            profile = active_profile_name(),
-            mode = ?new_mode,
-            restir = ?new_restir,
-            nee = ?new_nee,
-            generation,
-            "RTXPT v2 live profile switched"
-        );
+        *PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        commit_profile_values(m, r, n, new_preset, new_sub, log_switch);
     }
     true
 }
@@ -699,7 +764,12 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
     if !is_enabled() {
         return false;
     }
-    let level = skip_rage_rt_mode();
+    should_skip_rage_compute_for_level(hash, skip_rage_rt_mode())
+}
+
+/// Pure level-parameterized skip check for `should_skip_rage_compute` (unit-testable independently
+/// of process-global `MODE`).
+fn should_skip_rage_compute_for_level(hash: &str, level: u8) -> bool {
     if level == 0 {
         return false;
     }
@@ -784,7 +854,6 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
             | "fd8393c7f4e0e3da"
             | "71883e40620a567a"
             | "4031c6c05fa7ec48"
-            | "36f04a4ed0ad1d9b"
             | "049459e0c78e0d50"
             | "11276d0c8bbe180a"
             | "441c0b3940ddfa2d"
@@ -795,7 +864,6 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
             | "381ef16494cc782d"
             | "41d9434155880e8a"
             | "aeb93e0888250bd3"
-            | "3d121c93c7f9a057"
             | "be59cd593738e557"
             | "ff6fdf23ce0b9048"
             | "dce085c07b9414b6"
@@ -806,6 +874,7 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
             | "06bb6e728c7c99bf"
             | "d2b169b82f67ec5b"
             | "1069ceb574bc92ca"
+            | "068786c4b7e04851"
             | "34992f2b65a789a5"
     );
     if is_rage_shadow_or_gi {
@@ -857,23 +926,17 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
             | "a1266cc7391ae0d6"
             | "3d10c5ac254b9a3d"
             | "a893b565f10994b2"
-            // Water transmission volume lighting, tiling, submerged, temporal, and underwater
-            // transmission composite (superseded by path-traced seabed + analytical water
-            // scattering in `V2SkyHandoff.hlsl`; `6871d6e4b3ac9a10`/`a10179ab7eda0dc3` keep
-            // `DECOMM_COMPUTE_CAPTURE` so frame-0 sun capture still runs in `on_skip_rage_compute`,
-            // and `cad2edef5ecea3ba`'s output UAV is zero-cleared to prevent stale VRAM bleed).
-            | "5dc3b25986622949"
-            | "6f225b641c5b0708"
-            | "c7fd991b910dc7fe"
-            | "cad2edef5ecea3ba"
-            | "6871d6e4b3ac9a10"
-            | "a10179ab7eda0dc3"
-            | "926c46bab3b86bd6"
-            | "bf111839da8168bc"
-            | "1aa247ed3653b616"
-            | "9e27bded35fe7c33"
-            | "5c79138e77a33090"
-            | "0dec87e3f4dc77a5"
+            // NOTE: The 12 native water transmission passes (`5dc3b25986622949`,
+            // `6f225b641c5b0708`, `c7fd991b910dc7fe`, `cad2edef5ecea3ba`, `6871d6e4b3ac9a10`,
+            // `a10179ab7eda0dc3`, `926c46bab3b86bd6`, `bf111839da8168bc`, `1aa247ed3653b616`,
+            // `9e27bded35fe7c33`, `5c79138e77a33090`, `0dec87e3f4dc77a5`) and its 5-pass 3D Alpha
+            // Irradiance Volume (`36f04a4ed0ad1d9b`, `3d121c93c7f9a057`, `b80cd30e37e3fa05`,
+            // `5964b734c70b91eb`, `0b922bb75dab88ed`) remain ACTIVE so ocean/canal water SSS,
+            // Leonida Keys 4-map optical biomes, caustics, and near-camera `< 128 m` irradiance
+            // match retail GTA VI 1:1 (zero fake Jerlov approximations). Because `V2SyncNativeHdrCS`
+            // zeroes `primary_color` on opaque `hwDepth > 0`, `cad2edef5ecea3ba` outputs pure exact
+            // native `volInscatter` while `t426` (`volTransmittance`) is bound to `V2SkyHandoff.hlsl`
+            // (`t_WaterTrans2D`, `t57`) to composite path-traced underwater seabed without double-counting!
             // Screen-space subsurface scatter prefilter, tile-classification, dilate, and resolve
             // compute passes (superseded by RTXPT v2 `V2SkinSssCS` + `DLSSD` SSS guide).
             | "6f3102255ddcda63"
@@ -890,11 +953,6 @@ pub fn should_skip_rage_compute(hash: &str) -> bool {
             | "0606143b82b98517"
             | "49460c1d1b5fafa0"
             | "f8e2389f6320108d"
-            // Orphaned 3D alpha irradiance volume downstream shade and temporal/spatial filters
-            // whose gather producers (`36f04a4ed0ad1d9b`, `3d121c93c7f9a057`) are already skipped.
-            | "b80cd30e37e3fa05"
-            | "5964b734c70b91eb"
-            | "0b922bb75dab88ed"
             // Orphaned combined-reflection temporal resolve and gloss mip chain whose producers
             // are already skipped (prevents stale VRAM temporal flicker on water).
             | "8c8c2931614f0d21"
@@ -910,6 +968,27 @@ pub(crate) const DECOMM_GRAPHICS_MIRROR: u32 = 1 << 1;
 pub(crate) const DECOMM_GRAPHICS_DEAD_PASS: u32 = 1 << 2;
 pub(crate) const DECOMM_COMPUTE_CAPTURE: u32 = 1 << 3;
 pub(crate) const DECOMM_COMPUTE_STAGE2_MAT: u32 = 1 << 4;
+pub(crate) const DECOMM_COMPUTE_WATER_SUN_SHADOW: u32 = 1 << 5;
+pub(crate) const DECOMM_GRAPHICS_WATER_RESOLVE: u32 = 1 << 6;
+pub(crate) const DECOMM_GRAPHICS_STAGE3_OPAQUE: u32 = 1 << 7;
+
+/// Rolling-hash prefixes (`crate::program_text::Text`) identifying all 480 Stage-3 deferred
+/// opaque material lighting pixel shaders (standard + NoDir variants), replaced in-place by
+/// RTXPT v2 under Arch 2A (`execute::run_stage3_opaque`) so Stages 4-9 run 100% natively!
+const V2_STAGE3_OPAQUE_PIXEL_TEXTS: &[crate::program_text::Text] = &[
+    crate::program_text::Text::new(19, 0x2F6F_9650_D804_6500),
+    crate::program_text::Text::new(25, 0x8462_F55F_6DBC_CD19),
+];
+
+/// Rolling-hash prefix identifying the downsampled alpha/water sun-shadow mask pass whose
+/// output UAV (`roots[1] + 0x0`) directly feeds the water composite's direct-sun specular gate.
+const V2_WATER_SUN_SHADOW_DOWNSAMPLE_TEXT: crate::program_text::Text =
+    crate::program_text::Text::new(27, 0x3AB2_2255_DF61_0BF9);
+
+/// Rolling-hash prefix identifying the deferred water composite pixel shaders whose `roots[1] + 0x160`
+/// SRV (`t81`) gates native direct-sun Beckmann specular.
+const V2_WATER_RESOLVE_PIXEL_TEXT: crate::program_text::Text =
+    crate::program_text::Text::new(19, 0x7571_5B00_0FB6_F07C);
 
 /// Rolling-hash prefixes (`crate::program_text::Text`) identifying redundant console compute
 /// passes (screen-probe GI, bent-cone SSAO, irradiance cache, RT shadow-mask helpers, RT/SSR/voxel
@@ -950,6 +1029,11 @@ const V2_SKIP_COMPUTE_TEXTS: &[crate::program_text::Text] = &[
     // Planar mirror deferred lighting & mirror hair resolve compute passes
     crate::program_text::Text::new(16, 0x5012_0452_3266_320F),
     crate::program_text::Text::new(22, 0xC011_89F8_9A81_DD75),
+    // Remaining tiled sun-cascade shadow-mask variants & water sun-shadow downsample
+    crate::program_text::Text::new(33, 0x9DE3_97D3_F6E0_CC8E),
+    crate::program_text::Text::new(32, 0x9F4B_996A_B45D_27A3),
+    crate::program_text::Text::new(30, 0x1B09_749F_A9B0_6BCB),
+    V2_WATER_SUN_SHADOW_DOWNSAMPLE_TEXT,
 ];
 
 /// Rolling-hash prefixes identifying redundant planar mirror view graphics/mesh draws
@@ -1032,12 +1116,17 @@ pub(crate) fn classify_rage_shader(
                     | "a96bb7e19625fc8d"
                     | "6871d6e4b3ac9a10"
                     | "a10179ab7eda0dc3"
+                    | "cad2edef5ecea3ba"
+                    | "577248728544d74b"
+                    | "e9f044cc2135ac16"
             ))
     {
         DECOMM_COMPUTE_CAPTURE
     } else {
         0
     };
+    // Whitelist live lighting/capture anchors AND GTA VI's self-contained 5-pass 3D Alpha
+    // Irradiance Volume (`t135` `*scene+0x800`: near-camera `< 128 m` water SSS & alpha/smoke).
     if matches!(
         hash,
         "7c1419b5888b6d38"
@@ -1045,6 +1134,11 @@ pub(crate) fn classify_rage_shader(
             | "fd46520032208bed"
             | "6318f669e4f17d65"
             | "2561af9577c47289"
+            | "36f04a4ed0ad1d9b"
+            | "3d121c93c7f9a057"
+            | "b80cd30e37e3fa05"
+            | "5964b734c70b91eb"
+            | "0b922bb75dab88ed"
     ) {
         return capture_bit;
     }
@@ -1068,29 +1162,48 @@ pub(crate) fn classify_rage_shader(
         } else {
             0
         };
+        let water_sun_bits = if V2_WATER_SUN_SHADOW_DOWNSAMPLE_TEXT.is_in(container) {
+            DECOMM_COMPUTE_WATER_SUN_SHADOW
+        } else {
+            0
+        };
         if matches!(ambient, Some(crate::ambient::Role::Miss))
             || V2_SKIP_COMPUTE_TEXTS.iter().any(|t| t.is_in(container))
         {
-            return DECOMM_COMPUTE_REDUNDANT | capture_bit | stage2_bits;
+            return DECOMM_COMPUTE_REDUNDANT | capture_bit | stage2_bits | water_sun_bits;
         }
-        return capture_bit | stage2_bits;
-    } else if matches!(
-        hash,
-        // RAGE skin SSS resolve, tiled deferred opaque lighting passes (distant beyond-BVH pixels
-        // are shaded directly from live sun + cloud shadow + sky IBL in `V2SkyHandoff.hlsl`),
-        // and opaque reflection composite (superseded by RTXPT v2).
-        "e070816c3b889df0"
-            | "3fda18401a281695"
-            | "66d484832187660b"
-            | "e3bcc5316b65b7b0"
-            | "48e74d16cbfa45e3"
-            | "1702071f810bed34"
-            | "1cd9bc634417a981"
-            | "a9a0b814cd938ec0"
-    ) {
-        return DECOMM_GRAPHICS_DEAD_PASS;
-    } else if V2_SKIP_MIRROR_GRAPHICS_TEXTS.iter().any(|t| t.is_in(container)) {
-        return DECOMM_GRAPHICS_MIRROR;
+        return capture_bit | stage2_bits | water_sun_bits;
+    } else {
+        let s3_bit = if stage == "pixel" && V2_STAGE3_OPAQUE_PIXEL_TEXTS.iter().any(|t| t.is_in(container)) {
+            DECOMM_GRAPHICS_STAGE3_OPAQUE
+        } else {
+            0
+        };
+        if matches!(
+            hash,
+            // RAGE skin SSS resolve, tiled deferred opaque lighting passes (distant beyond-BVH pixels
+            // are shaded directly from live sun + cloud shadow + sky IBL in `V2SkyHandoff.hlsl`),
+            // and opaque reflection composite (superseded by RTXPT v2).
+            "e070816c3b889df0"
+                | "3fda18401a281695"
+                | "66d484832187660b"
+                | "e3bcc5316b65b7b0"
+                | "48e74d16cbfa45e3"
+                | "1702071f810bed34"
+                | "1cd9bc634417a981"
+                | "a9a0b814cd938ec0"
+        ) {
+            return DECOMM_GRAPHICS_DEAD_PASS | s3_bit;
+        }
+        if s3_bit != 0 {
+            return s3_bit;
+        }
+        if V2_SKIP_MIRROR_GRAPHICS_TEXTS.iter().any(|t| t.is_in(container)) {
+            return DECOMM_GRAPHICS_MIRROR;
+        }
+        if stage == "pixel" && V2_WATER_RESOLVE_PIXEL_TEXT.is_in(container) {
+            return DECOMM_GRAPHICS_WATER_RESOLVE;
+        }
     }
     capture_bit
 }
@@ -1129,16 +1242,75 @@ pub(crate) fn should_skip_rage_local_shadow_draws() -> bool {
     is_enabled() && skip_rage_rt_mode() >= 4
 }
 
-/// Optional single-pixel GPU forensic probe (`DARNER_RTXPT_V2_PROBE=x,y`).
+/// Optional single-pixel GPU forensic probe (`DARNER_RTXPT_V2_PROBE=x,y` or live IPC `probe x y <json>`).
+static PROBE_PIXEL_INIT: OnceLock<()> = OnceLock::new();
+static PROBE_PIXEL_PACKED: AtomicU64 = AtomicU64::new(0);
+static PROBE_OUT_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static PROBE_ONE_SHOT_BUSY: AtomicBool = AtomicBool::new(false);
+static HOT_RELOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_probe_init() {
+    PROBE_PIXEL_INIT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("DARNER_RTXPT_V2_PROBE") {
+            let mut parts = raw.split(',').map(|s| s.trim().parse::<u32>().ok());
+            if let (Some(Some(x)), Some(Some(y))) = (parts.next(), parts.next()) {
+                let packed = ((u64::from(y) + 1) << 32) | (u64::from(x) + 1);
+                PROBE_PIXEL_PACKED.store(packed, Ordering::Release);
+            }
+        }
+    });
+}
+
 pub fn probe_pixel() -> Option<[u32; 2]> {
-    static PX: OnceLock<Option<[u32; 2]>> = OnceLock::new();
-    *PX.get_or_init(|| {
-        let raw = std::env::var("DARNER_RTXPT_V2_PROBE").ok()?;
-        let mut parts = raw.split(',').map(|s| s.trim().parse::<u32>().ok());
-        let x = parts.next()??;
-        let y = parts.next()??;
-        Some([x, y])
-    })
+    ensure_probe_init();
+    let packed = PROBE_PIXEL_PACKED.load(Ordering::Acquire);
+    if packed == 0 {
+        return None;
+    }
+    let x = ((packed & 0xFFFF_FFFF) - 1) as u32;
+    let y = ((packed >> 32) - 1) as u32;
+    Some([x, y])
+}
+
+/// Sets or clears the live single-pixel forensic probe from the control IPC file.
+/// When `out_path` is `Some`, triggers a one-shot JSON write and marks `is_probe_busy()`.
+pub(crate) fn set_probe_pixel(px: Option<[u32; 2]>, out_path: Option<PathBuf>) {
+    ensure_probe_init();
+    match px {
+        Some([x, y]) => {
+            let packed = ((u64::from(y) + 1) << 32) | (u64::from(x) + 1);
+            PROBE_PIXEL_PACKED.store(packed, Ordering::Release);
+            let one_shot = out_path.is_some();
+            *PROBE_OUT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = out_path;
+            PROBE_ONE_SHOT_BUSY.store(one_shot, Ordering::Release);
+        }
+        None => {
+            PROBE_PIXEL_PACKED.store(0, Ordering::Release);
+            *PROBE_OUT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            PROBE_ONE_SHOT_BUSY.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn take_probe_out_path() -> Option<PathBuf> {
+    PROBE_OUT_PATH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+pub(crate) fn finish_probe_one_shot() {
+    PROBE_PIXEL_PACKED.store(0, Ordering::Release);
+    PROBE_ONE_SHOT_BUSY.store(false, Ordering::Release);
+}
+
+pub(crate) fn is_probe_busy() -> bool {
+    PROBE_ONE_SHOT_BUSY.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_hot_reload_count() -> u64 {
+    HOT_RELOAD_COUNT.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn hot_reload_count() -> u64 {
+    HOT_RELOAD_COUNT.load(Ordering::Acquire)
 }
 
 /// Enables proactive material coverage & unknown-state audit telemetry (`DARNER_RTXPT_V2_MAT_AUDIT=1|heatmap`).
@@ -1222,5 +1394,90 @@ mod tests {
         assert_eq!(SubSamplingMode::ThreeQuarters.sobol_dispatch_dims([1920, 1088]), [240 * 48, 136]);
         assert_eq!(SubSamplingMode::Half.sobol_dispatch_dims([1920, 1088]), [240 * 32, 136]);
         assert_eq!(SubSamplingMode::Quarter.sobol_dispatch_dims([1920, 1088]), [240 * 16, 136]);
+    }
+
+    #[test]
+    fn keeps_water_transmission_and_alpha_irradiance_volume_active() {
+        // Sanity-check that active retirement level 1 actually skips retired RAGE compute passes
+        // so the assertions below can never silently pass via a disabled global `MODE`.
+        assert!(should_skip_rage_compute_for_level("191ecaed66eea3b1", 1));
+        assert!(should_skip_rage_compute_for_level("441c0b3940ddfa2d", 1));
+        assert!(should_skip_rage_compute_for_level("1069ceb574bc92ca", 1));
+        assert!(!should_skip_rage_compute_for_level("191ecaed66eea3b1", 0));
+
+        let water_trans_hashes = [
+            "5dc3b25986622949",
+            "6f225b641c5b0708",
+            "c7fd991b910dc7fe",
+            "cad2edef5ecea3ba",
+            "6871d6e4b3ac9a10",
+            "a10179ab7eda0dc3",
+            "926c46bab3b86bd6",
+            "bf111839da8168bc",
+            "1aa247ed3653b616",
+            "9e27bded35fe7c33",
+            "5c79138e77a33090",
+            "0dec87e3f4dc77a5",
+        ];
+        for h in water_trans_hashes {
+            for lvl in [1u8, 2u8] {
+                assert!(
+                    !should_skip_rage_compute_for_level(h, lvl),
+                    "water transmission pass {h} must stay active at skip level {lvl}"
+                );
+            }
+        }
+        let cad_bits = classify_rage_shader("compute", "cad2edef5ecea3ba", &[], None);
+        assert_ne!(cad_bits & DECOMM_COMPUTE_CAPTURE, 0, "cad2edef5ecea3ba must capture t_WaterTrans2D");
+        assert_eq!(cad_bits & DECOMM_COMPUTE_REDUNDANT, 0, "cad2edef5ecea3ba must not be marked redundant");
+
+        let alpha_vol_hashes = [
+            "36f04a4ed0ad1d9b",
+            "3d121c93c7f9a057",
+            "b80cd30e37e3fa05",
+            "5964b734c70b91eb",
+            "0b922bb75dab88ed",
+        ];
+        for h in alpha_vol_hashes {
+            for lvl in [1u8, 2u8] {
+                assert!(
+                    !should_skip_rage_compute_for_level(h, lvl),
+                    "alpha irradiance volume pass {h} must stay active at skip level {lvl}"
+                );
+            }
+            let bits = classify_rage_shader("compute", h, &[], None);
+            assert_eq!(bits & DECOMM_COMPUTE_REDUNDANT, 0, "alpha irradiance volume pass {h} must stay whitelisted");
+        }
+    }
+
+    #[test]
+    fn stage3_opaque_decomm_bit_is_disjoint() {
+        let all = [
+            DECOMM_COMPUTE_REDUNDANT,
+            DECOMM_GRAPHICS_MIRROR,
+            DECOMM_GRAPHICS_DEAD_PASS,
+            DECOMM_COMPUTE_CAPTURE,
+            DECOMM_COMPUTE_STAGE2_MAT,
+            DECOMM_COMPUTE_WATER_SUN_SHADOW,
+            DECOMM_GRAPHICS_WATER_RESOLVE,
+            DECOMM_GRAPHICS_STAGE3_OPAQUE,
+        ];
+        let mut mask = 0u32;
+        for b in all {
+            assert_eq!(b.count_ones(), 1);
+            assert_eq!(mask & b, 0, "duplicate DECOMM bit {b:#x}");
+            mask |= b;
+        }
+    }
+
+    #[test]
+    fn profile_name_mapping_covers_live_modes() {
+        assert_eq!(profile_name_for(encode_mode(Mode::Off), 0, 2, 6), "stock");
+        assert_eq!(profile_name_for(encode_mode(Mode::Ultra), 0, 2, 6), "neeat");
+        assert_eq!(profile_name_for(encode_mode(Mode::Ultra), 0, 2, 3), "balanced");
+        assert_eq!(profile_name_for(encode_mode(Mode::Ultra), 0, 2, 1), "ultra-performance");
+        assert_eq!(profile_name_for(encode_mode(Mode::Ultra), encode_restir(RestirMode::Both), 2, 6), "restir-both");
+        assert_eq!(profile_name_for(encode_mode(Mode::Ultra), encode_restir(RestirMode::Pt), 2, 6), "restir-pt");
+        assert_eq!(profile_name_for(encode_mode(Mode::Reference), 0, 2, 6), "reference");
     }
 }

@@ -133,6 +133,17 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Only include shaders matching these hex hash substrings (comma-separated,
+        /// matched against both the 16-hex BLAKE3 container hash and GFX10 FNV-1a code key).
+        #[arg(long, value_name = "HEX")]
+        filter_hash: Option<String>,
+        /// Only include shaders whose SGD5 record name contains any of these
+        /// case-insensitive substrings (comma-separated).
+        #[arg(long, value_name = "NAME")]
+        filter_name: Option<String>,
+        /// Write one `.asm` disassembly file per matched shader into this directory.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -391,7 +402,19 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            filter_hash,
+            filter_name,
+            out,
+        } => shader::run(
+            paths,
+            shader::Options {
+                verbose: verbose || disasm || filter_hash.is_some() || filter_name.is_some(),
+                disasm: disasm || out.is_some(),
+                filter_hash,
+                filter_name,
+                out,
+            },
+        ),
         Command::Translate {
             paths,
             validate,

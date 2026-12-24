@@ -5,7 +5,7 @@
 # verifies DLSS-RR + ReBAR, generates automatic per-mode Flicker / ΔReference / ΔStock heatmaps,
 # writes summary.json, and refreshes the clean RTXPT v2 Web UI.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015")][string]$Scene,
+    [Parameter(Mandatory=$true)][ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch1-sarc0000", "ch1-sarc0001", "ch1-sarc0002", "ch1-sarc0003", "ch1-sarc0004", "ch1-sarc0005", "ch1-sarc0006", "ch1-sarc0007", "ch1-sarc0008", "ch1-sarc0009", "ch1-sarc0010", "ch1-sarc0011", "ch1-sarc0012", "ch1-sarc0013", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015")][string]$Scene,
     [string]$Tag = "v2",
     [string]$Suite = "stock:25:5,ultra-performance:30:5,balanced:30:5,neeat:35:6,restir-both:35:6,restir-pt:35:6,reference:12:1",
     [int]$RefBurstSpp = 64,
@@ -31,6 +31,7 @@ if (-not (Test-Path $cacheDir)) { $cacheDir = Join-Path $env:LOCALAPPDATA "darne
 $dlssDir   = Join-Path $env:LOCALAPPDATA "darner\nvidia-sdk\Streamline\bin\x64"
 if (-not (Test-Path $dlssDir)) { $dlssDir = Join-Path $gameRoot "nvidia-rt\Streamline\bin\x64" }
 $profSrc   = Join-Path $gameRoot ".tmp\rtxpt-clean-saves\0009000000000001\00000000-0000-0000-0000-00007952987a\SettingsProfileSettings~0b4e25fca06268d0"
+$ch1Saves  = Join-Path $wsRoot "Chapter 1 Missions 1-19\saves"
 $ch2Saves  = Join-Path $wsRoot "Chapter 2 - Can control both characters\saves"
 
 New-Item -ItemType Directory -Force -Path $outBase | Out-Null
@@ -55,18 +56,15 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
 } else {
     $dstSave = Join-Path $tmpData "7952987A\saves"
     New-Item -ItemType Directory -Force -Path (Split-Path $dstSave) | Out-Null
-    $saveSrc = if ($Scene -eq "night-deck") { Join-Path $gameRoot ".tmp\rtxpt-clean-saves" } else { $ch2Saves }
-    $onlyPat = switch ($Scene) {
-        "night-deck"   { "^SARC0015" }
-        "ch2-sarc0000" { "^SARC0000" }
-        "ch2-sarc0001" { "^SARC0001" }
-        "ch2-sarc0002" { "^SARC0002" }
-        "ch2-sarc0003" { "^SARC0003" }
-        "ch2-sarc0004" { "^SARC0004" }
-        "ch2-sarc0005" { "^SARC0005" }
-        "ch2-sarc0006" { "^SARC0006" }
-        "ch2-sarc0015" { "^SARC0015" }
-        default        { "^SARC0001" }
+    $saveSrc = if ($Scene -eq "night-deck") { Join-Path $gameRoot ".tmp\rtxpt-clean-saves" }
+               elseif ($Scene -like "ch1-*") { $ch1Saves }
+               else { $ch2Saves }
+    $onlyPat = if ($Scene -eq "night-deck") {
+        "^SARC0015"
+    } elseif ($Scene -match 'sarc(\d{4})$') {
+        "^SARC$($matches[1])"
+    } else {
+        "^SARC0001"
     }
     Copy-Item -Recurse -Force $saveSrc $dstSave
     Get-ChildItem -Recurse -Directory $tmpData | Where-Object { $_.Name -match '^SARC\d+' -and $_.Name -notmatch $onlyPat } | Remove-Item -Recurse -Force
@@ -75,7 +73,8 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
         Copy-Item -Recurse -Force $profSrc $profDst
     }
     if ($StartFrame -le 0) {
-        $StartFrame = if ($Scene -in @("ch2-sarc0000", "ch2-sarc0002", "ch2-sarc0006")) { 450 }
+        $StartFrame = if ($Scene -in @("ch2-sarc0000", "ch2-sarc0002", "ch2-sarc0006", "ch1-sarc0012")) { 450 }
+                      elseif ($Scene -eq "ch1-sarc0010") { 290 }
                       elseif ($Scene -eq "ch2-sarc0001") { 360 }
                       else { 250 }
     }

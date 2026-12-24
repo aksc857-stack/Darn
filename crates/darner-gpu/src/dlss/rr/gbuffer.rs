@@ -45,6 +45,22 @@ pub(crate) fn slot_resource(bound: &Bound, slot: usize) -> usize {
     bound.slots.get(slot).map_or(0, |s| s.resource)
 }
 
+/// Returns the latest G-buffer title depth resource pointer (`D32_FLOAT` `OMSetRenderTargets`
+/// depth, NOT the sign-bit-encoded `*scene + 0x0F80` copy) matching `size` (within `fresh` frames).
+pub(crate) fn latest_depth_title_for(size: [u32; 2], fresh: u64) -> Option<usize> {
+    let now = crate::queue::presented() + 1;
+    let map = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let bound = map
+        .values()
+        .filter(|b| {
+            b.size == size
+                && b.depth != 0
+                && (now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&b.frame)
+        })
+        .max_by_key(|b| b.frame)?;
+    Some(bound.depth)
+}
+
 /// Returns the latest G-buffer depth texture matching `size` (within `fresh` frames).
 pub(crate) fn latest_depth_for(
     size: [u32; 2],

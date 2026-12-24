@@ -27,6 +27,8 @@ pub(crate) struct FrameResources {
     pub depth: ID3D12Resource,
     pub specular_hitt: ID3D12Resource,
     pub water_hit_t: ID3D12Resource,
+    pub glass_hit_t: ID3D12Resource,
+    pub glass_trans_hist: [ID3D12Resource; 2],
     pub scratch_float1: ID3D12Resource,
     // Denoising layers (`u40`, `u42`, `u44`)
     pub denoising_layers_header: ID3D12Resource,
@@ -51,6 +53,7 @@ pub(crate) struct PersistentResources {
     pub cloud_params_ptr: *mut u8,
     pub light_clips_buf: ID3D12Resource,
     pub light_clips_ptr: *mut u8,
+    pub light_clips_gpu: ID3D12Resource,
     // Dedicated 4-frame upload rings for the pre-composite native water reflection pass (`441c0b3940ddfa2d`)
     pub water_sample_cb: ID3D12Resource,
     pub water_sample_cb_ptr: *mut u8,
@@ -228,6 +231,38 @@ impl FrameResources {
                 uav,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )?,
+            glass_hit_t: committed_tex2d(
+                device,
+                w,
+                h,
+                1,
+                1,
+                DXGI_FORMAT_R16_FLOAT,
+                uav,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )?,
+            glass_trans_hist: [
+                committed_tex2d(
+                    device,
+                    (w >> 1).max(1),
+                    (h >> 1).max(1),
+                    1,
+                    1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    uav,
+                    st,
+                )?,
+                committed_tex2d(
+                    device,
+                    (w >> 1).max(1),
+                    (h >> 1).max(1),
+                    1,
+                    1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    uav,
+                    st,
+                )?,
+            ],
             scratch_float1: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16_FLOAT, uav, st)?,
             denoising_layers_header: committed_tex2d(device, w, h, 4, 1, DXGI_FORMAT_R32_UINT, uav, st)?,
             denoising_layers_buffer: committed_buffer(device, D3D12_HEAP_TYPE_DEFAULT, layers_bytes, uav, st)?,
@@ -268,17 +303,25 @@ impl PersistentResources {
         let cb_total = CB_SLOT_STRIDE * (RING_SLOTS * 2) as u64;
         let (sample_cb, sample_cb_ptr) = upload_buffer(device, cb_total, "rtxpt_v2.sample_cb")?;
         let (cloud_params_buf, cloud_params_ptr) =
-            upload_buffer(device, 112 * RING_SLOTS as u64, "rtxpt_v2.cloud_params")?;
+            upload_buffer(device, 144 * RING_SLOTS as u64, "rtxpt_v2.cloud_params")?;
         let light_clips_stride = (MAX_V2_LIGHTS * std::mem::size_of::<super::abi::RageLightClipData>()) as u64;
         let (light_clips_buf, light_clips_ptr) = upload_buffer(
             device,
             light_clips_stride * RING_SLOTS as u64,
             "rtxpt_v2.light_clips",
         )?;
+        let light_clips_gpu = committed_buffer(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            light_clips_stride,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )?;
+        crate::host::name(&light_clips_gpu, || "rtxpt_v2.light_clips_gpu".to_owned());
         let (water_sample_cb, water_sample_cb_ptr) =
-            upload_buffer(device, cb_total, "rtxpt_v2.water_sample_cb")?;
+            upload_buffer(device, cb_total * 2, "rtxpt_v2.water_sample_cb")?;
         let (water_cloud_params_buf, water_cloud_params_ptr) =
-            upload_buffer(device, 8192 * RING_SLOTS as u64, "rtxpt_v2.water_cloud_params")?;
+            upload_buffer(device, 8192 * (RING_SLOTS * 2) as u64, "rtxpt_v2.water_cloud_params")?;
 
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let st = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -375,6 +418,7 @@ impl PersistentResources {
             cloud_params_ptr,
             light_clips_buf,
             light_clips_ptr,
+            light_clips_gpu,
             water_sample_cb,
             water_sample_cb_ptr,
             water_cloud_params_buf,
@@ -537,6 +581,34 @@ impl PersistentResources {
         }
     }
 
+    pub(crate) fn write_glass_cb(&self, ring: usize, cb: &SampleConstants) -> u64 {
+        let off = ((ring % RING_SLOTS) + RING_SLOTS) as u64 * CB_SLOT_STRIDE;
+        // SAFETY: `water_sample_cb_ptr` is permanently mapped for `2 * RING_SLOTS * CB_SLOT_STRIDE` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (cb as *const SampleConstants).cast::<u8>(),
+                self.water_sample_cb_ptr.add(off as usize),
+                std::mem::size_of::<SampleConstants>(),
+            );
+            self.water_sample_cb.GetGPUVirtualAddress() + off
+        }
+    }
+
+    pub(crate) fn write_glass_cloud_params(&self, ring: usize, data: &[f32]) -> (u64, u32) {
+        let off = ((ring % RING_SLOTS) + RING_SLOTS) as u64 * 8192;
+        let max_floats = 8192 / 4;
+        let count_f32 = data.len().min(max_floats);
+        // SAFETY: `water_cloud_params_ptr` is permanently mapped for `2 * RING_SLOTS * 8192` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr().cast::<u8>(),
+                self.water_cloud_params_ptr.add(off as usize),
+                count_f32 * std::mem::size_of::<f32>(),
+            );
+        }
+        (off, (count_f32 / 4).max(6) as u32)
+    }
+
     pub(crate) fn write_water_cloud_params(&self, ring: usize, data: &[f32]) -> (u64, u32) {
         let off = (ring % RING_SLOTS) as u64 * 8192;
         let max_floats = 8192 / 4;
@@ -552,15 +624,15 @@ impl PersistentResources {
         (off, (count_f32 / 4).max(6) as u32)
     }
 
-    pub(crate) fn write_cloud_params(&self, ring: usize, params: &[f32; 28]) -> u64 {
+    pub(crate) fn write_cloud_params(&self, ring: usize, params: &[f32; 36]) -> u64 {
         let slot = ring % RING_SLOTS;
-        let off = (slot as u64) * 112;
-        // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 112` bytes.
+        let off = (slot as u64) * 144;
+        // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 144` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 params.as_ptr().cast::<u8>(),
                 self.cloud_params_ptr.add(off as usize),
-                112,
+                144,
             );
         }
         off

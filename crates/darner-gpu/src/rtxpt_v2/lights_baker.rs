@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::abi::{
     EnvMapImportanceSamplingBakerConstants, LightsBakerConstants, LightsBakerEnvMapParams,
-    NeeatControlData, PolymorphicLightInfo, PolymorphicLightInfoEx,
+    NeeatControlData, PatchLocalLightMeta, PolymorphicLightInfo, PolymorphicLightInfoEx,
+    RageLightClipData,
 };
 use super::NeeMode;
 use crate::descriptor::host::HostHeap;
@@ -65,14 +66,19 @@ const SLOT_LB_DBG_UAVS: u32 = 28;
 const SLOT_ENV_CUBE_SRV: u32 = 30;
 const SLOT_ENV_IMP_UAVS: u32 = 31;
 const SLOT_ENV_MIP_BASE: u32 = 34;
+const PATCH_RING_SLOTS: u32 = 4;
+const SLOT_PATCH_SRVS_BASE: u32 = 74; // 4-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: patch_meta) -> 74..86
+const SLOT_PATCH_UAVS: u32 = 86;      // u0: lights_buf, u1: lights_ex_buf, u2: light_clips_gpu -> 86..89
 const HEAP_CAPACITY: u32 = 128;
 
+const MAX_PATCH_LIGHTS: u32 = 1024;
 const UPLOAD_CTRL_OFFSET: u64 = 0;
 const UPLOAD_LIGHTS_OFFSET: u64 = 1024;
 const UPLOAD_LIGHTS_EX_OFFSET: u64 = UPLOAD_LIGHTS_OFFSET + (MAX_BAKER_LIGHTS as u64) * 32;
 const UPLOAD_REMAP_C2P_OFFSET: u64 = UPLOAD_LIGHTS_EX_OFFSET + (MAX_BAKER_LIGHTS as u64) * 16;
 const UPLOAD_REMAP_P2C_OFFSET: u64 = UPLOAD_REMAP_C2P_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
-const UPLOAD_SLOT_BYTES: u64 = UPLOAD_REMAP_P2C_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
+const UPLOAD_PATCH_META_OFFSET: u64 = UPLOAD_REMAP_P2C_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
+const UPLOAD_SLOT_BYTES: u64 = UPLOAD_PATCH_META_OFFSET + (MAX_PATCH_LIGHTS as u64) * 32;
 
 fn create_buf(
     device: &ID3D12Device,
@@ -377,6 +383,64 @@ fn create_env_mip_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, Strin
     create_rs(device, &desc, "rtxpt_v2.env_mip_rs")
 }
 
+fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 3, // t0: live_recs, t1: live_cols, t2: patch_meta
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 3, // u0: lights_buf, u1: lights_ex_buf, u2: light_clips_gpu
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 8,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_rs(device, &desc, "rtxpt_v2.patch_lights_rs")
+}
+
 fn create_lb_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let uav_main = [D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
@@ -562,9 +626,11 @@ impl PerResResources {
 pub(crate) struct LightsBaker {
     env_imp_rs: ID3D12RootSignature,
     env_mip_rs: ID3D12RootSignature,
+    patch_lights_rs: ID3D12RootSignature,
     lb_rs: ID3D12RootSignature,
     pso_env_imp: ID3D12PipelineState,
     pso_env_mip: ID3D12PipelineState,
+    pso_patch_lights: ID3D12PipelineState,
     pso_reset_proxy_counters: ID3D12PipelineState,
     pso_reset_past_to_current: ID3D12PipelineState,
     pso_env_subdivide_base: ID3D12PipelineState,
@@ -593,6 +659,8 @@ pub(crate) struct LightsBaker {
     per_res_gen: u64,
     last_depth_ptr: usize,
     last_motion_ptr: usize,
+    last_clips_gpu_ptr: usize,
+    patch_meta_buf: ID3D12Resource,
 
     // Persistent GPU resources (always kept in UNORDERED_ACCESS between UpdateBegin/UpdateEnd,
     // transitioned to NON_PIXEL_SHADER_RESOURCE only while PathTracer samples them).
@@ -646,10 +714,12 @@ impl LightsBaker {
     pub(crate) fn new(device: &ID3D12Device, shader_dir: &Path) -> Result<Self, String> {
         let env_imp_rs = create_env_imp_rs(device)?;
         let env_mip_rs = create_env_mip_rs(device)?;
+        let patch_lights_rs = create_patch_lights_rs(device)?;
         let lb_rs = create_lb_rs(device)?;
 
         let pso_env_imp = load_pso(device, &env_imp_rs, shader_dir, "rtxpt_envmap_importance")?;
         let pso_env_mip = load_pso(device, &env_mip_rs, shader_dir, "rtxpt_v2_env_mip_downsample")?;
+        let pso_patch_lights = load_pso(device, &patch_lights_rs, shader_dir, "rtxpt_v2_patch_local_lights")?;
         let pso_reset_proxy_counters = load_pso(device, &lb_rs, shader_dir, "lb_reset_proxy_counters")?;
         let pso_reset_past_to_current = load_pso(device, &lb_rs, shader_dir, "lb_reset_past_to_current")?;
         let pso_env_subdivide_base = load_pso(device, &lb_rs, shader_dir, "lb_env_subdivide_base")?;
@@ -741,6 +811,14 @@ impl LightsBaker {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.proxy_indices",
         )?;
+        let patch_meta_buf = create_buf(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            u64::from(MAX_PATCH_LIGHTS) * std::mem::size_of::<PatchLocalLightMeta>() as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            "rtxpt_v2.neeat.patch_meta",
+        )?;
 
         let (upload_buf, upload_ptr) = super::resources::upload_buffer(
             device,
@@ -751,9 +829,11 @@ impl LightsBaker {
         let baker = Self {
             env_imp_rs,
             env_mip_rs,
+            patch_lights_rs,
             lb_rs,
             pso_env_imp,
             pso_env_mip,
+            pso_patch_lights,
             pso_reset_proxy_counters,
             pso_reset_past_to_current,
             pso_env_subdivide_base,
@@ -779,6 +859,8 @@ impl LightsBaker {
             per_res_gen: 0,
             last_depth_ptr: 0,
             last_motion_ptr: 0,
+            last_clips_gpu_ptr: 0,
+            patch_meta_buf,
             env_importance_map,
             env_radiance_map,
             env_lookup_map,
@@ -823,6 +905,17 @@ impl LightsBaker {
         self.per_res_gen
     }
 
+    /// Returns the ring-indexed base slot inside `view_heap` where `apply_submit_patch` writes Frame-N
+    /// `t_LiveLightRecs` (`+0`) and `t_LiveLightCols` (`+1`) for `V2PatchLocalLightsCS` (4-frame ring,
+    /// eliminating any CPU-vs-GPU descriptor-in-flight overwrite hazard).
+    pub(crate) fn patch_live_srv_slot(&self, ring: usize) -> u32 {
+        if self.bound_heap_ptr != 0 {
+            self.heap_base_slot + SLOT_PATCH_SRVS_BASE + ((ring as u32) % PATCH_RING_SLOTS) * 3
+        } else {
+            0
+        }
+    }
+
     /// Ensures `LightsBaker`'s 128 persistent descriptors are allocated & populated inside `view_heap`.
     pub(crate) fn ensure_heap_slice(
         &mut self,
@@ -845,6 +938,7 @@ impl LightsBaker {
         self.heap_base_slot = base;
         self.last_depth_ptr = 0;
         self.last_motion_ptr = 0;
+        self.last_clips_gpu_ptr = 0;
         self.write_static_descriptors(device, view_heap);
         if self.per_res.is_some() {
             self.write_per_res_descriptors(device, view_heap);
@@ -1028,6 +1122,47 @@ impl LightsBaker {
             uav_tex(base + 2, &self.env_importance_map, DXGI_FORMAT_R32_FLOAT, mip);
             uav_tex(base + 3, &self.env_radiance_map, DXGI_FORMAT_R16G16B16A16_FLOAT, mip);
         }
+
+        // Stage 6D V2PatchLocalLightsCS descriptors (4-frame ring so `apply_submit_patch` never
+        // overwrites descriptors still in flight on the GPU): t0..t1 default null, t2 = patch_meta_buf,
+        // u0 = lights_buf, u1 = lights_ex_buf (u2 = light_clips_gpu bound lazily).
+        for r in 0..PATCH_RING_SLOTS {
+            let rbase = SLOT_PATCH_SRVS_BASE + r * 3;
+            for off in 0..2 {
+                let null_raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: null SRV descriptor at valid slot.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_raw), self.cpu_handle(view_heap, rbase + off)) };
+            }
+            let pm_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: MAX_PATCH_LIGHTS,
+                        StructureByteStride: std::mem::size_of::<PatchLocalLightMeta>() as u32,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live patch_meta_buf and valid slot.
+            unsafe { device.CreateShaderResourceView(&self.patch_meta_buf, Some(&pm_srv), self.cpu_handle(view_heap, rbase + 2)) };
+        }
+        uav_struct(SLOT_PATCH_UAVS + 0, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
+        uav_struct(SLOT_PATCH_UAVS + 1, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
     }
 
     fn write_per_res_descriptors(&self, device: &ID3D12Device, view_heap: &HostHeap) {
@@ -1280,6 +1415,13 @@ impl LightsBaker {
         analytic_lights: &[PolymorphicLightInfo],
         analytic_lights_ex: &[PolymorphicLightInfoEx],
         analytic_hashes: &[u64],
+        patch_meta: &[PatchLocalLightMeta],
+        eye_world: [f32; 3],
+        light_clips_upload: &ID3D12Resource,
+        light_clips_upload_off: u64,
+        light_clips_count: u32,
+        light_clips_gpu: &ID3D12Resource,
+        frozen_live_lights: Option<(&super::frame_inputs::BufferSlice, &super::frame_inputs::BufferSlice)>,
         frame_index: u64,
     ) -> Result<(), String> {
         if !self.ensure_heap_slice(device, view_heap, view_heap_ptr) {
@@ -1335,10 +1477,18 @@ impl LightsBaker {
             } else {
                 0
             },
-            global_feedback_use_weight: if last_fb_avail { 0.75 } else { 0.0 },
+            // Keep 65% of analytical power in the global sampler (`0.35` feedback blend instead of
+            // `0.75`) so indoor screen-space feedback never crushes the outdoor Sun's global
+            // `selectionPdf` for Bounce-1/2 rays exiting windows & curtains, while local tiles
+            // (`local_to_global_sample_ratio = 0.65`) keep indoor lamps 100% locked on screen!
+            global_feedback_use_weight: if last_fb_avail { 0.35 } else { 0.0 },
             local_to_global_sample_ratio: if last_fb_avail { 0.65 } else { 0.0 },
             tile_buffer_height: pr.tile_dims[1],
-            screen_space_vs_world_space_threshold: 0.3,
+            // Vertex 0 has `rayConeWidth / totalPathLength ~ 0.001 < 0.025` (full NEE-AT local
+            // tile sampling at primary hits), while Bounce 1+ after diffuse scatter jumps to
+            // `0.08..0.60 > 0.025` so Bounce 1+ receives all 5/5 global NEE candidates instead of
+            // wasting 3/5 on Vertex-0's local tile (2.5x lower Bounce-1 variance & zero tile pollution!).
+            screen_space_vs_world_space_threshold: 0.025,
             local_sampling_resolution: pr.tile_dims,
             local_sampling_tile_jitter: self.local_jitter,
             local_sampling_tile_jitter_prev: self.prev_local_jitter,
@@ -1347,10 +1497,11 @@ impl LightsBaker {
             light_cluster_count: 0,
             active_light_cluster_count: 0,
             baker_constants: LightsBakerConstants {
-                // Balance sky environment quads against the `600 m` `kSphere` sun so sky quads are
-                // not starved to 1 global proxy (`selectionPdf = 1/45000`), avoiding WRS weight spikes
-                // and firefly-filter darkening on glossy clearcoat surfaces in `NEE-AT`.
-                distant_vs_local_relative_importance: if env_params.enabled > 0.5 { 0.25 } else { 0.0 },
+                // Scale upstream NVIDIA `baseScale = 0.0002f` for GTA VI's ~25x brighter SI cubemap
+                // luminance (`L * preExp ~ 150` vs Donut's `~5` skybox) so 2,812 sky quads (~1,400 weight),
+                // the `R_eff = 0.5 m` sun (~645), and indoor local lamps (~1,800) share global proxies cleanly
+                // (~67%/31% Sky/Sun outdoors, ~35%/16%/45% Sky/Sun/Local indoors — zero Bounce-2 lamp starvation!).
+                distant_vs_local_relative_importance: if env_params.enabled > 0.5 { 0.000008 } else { 0.0 },
                 env_map_importance_map_mip_count: if env_params.enabled > 0.5 { ENV_IMP_MIPS } else { 0 },
                 env_map_importance_map_resolution: if env_params.enabled > 0.5 { ENV_IMP_DIM } else { 0 },
                 triangle_light_task_count: 0,
@@ -1362,11 +1513,12 @@ impl LightsBaker {
                 debug_draw_tile_lights: 0,
                 update_counter: self.update_counter,
                 debug_draw_frustum: 0,
-                importance_boost_intensity_delta: 12.0,
-                importance_boost_frustum_mul: 8.0,
-                // Boost local indoor lights inside/near the camera frustum (`25 m`) so disoccluded
-                // indoor tiles converge on frame 1 instead of being starved by the 600 m outdoor sun.
-                importance_boost_frustum_fade_distance: 25.0,
+                // Disable both 1-frame intensity-delta spikes AND frustum-plane step boosts
+                // (`importance_boost_frustum_mul = 0.0`) so pitching an interior lamp across the
+                // camera frustum edge never creates a sudden 2x sampling-weight discontinuity!
+                importance_boost_intensity_delta: 0.0,
+                importance_boost_frustum_mul: 0.0,
+                importance_boost_frustum_fade_distance: 10.0,
                 light_cluster_brightness_exponent: 0.5,
                 scene_camera_pos: [0.0, 0.0, 0.0], // camera-relative world space
                 scene_average_contents_distance: 10.0,
@@ -1389,13 +1541,14 @@ impl LightsBaker {
         self.current_ctrl = ctrl;
 
         // Only rebuild the 2,812-node envmap quadtree when `update_env_map` actually refreshed
-        // the sky pyramid, on first frame / after history reset, or when exposure jumped > 5%.
-        // On non-update frames (3/4 steady-state frames), `lights_buf[0..2812]` and `env_lookup_map`
-        // stay intact in VRAM and map 1:1 (`i -> i`) in temporal remap tables!
+        // the sky pyramid, on first frame / after history reset, or when exposure shifted > 35%.
+        // When rebuilding solely for uniform exposure scaling (`!env_updated && was_baked_once`),
+        // the sky quad topology is unchanged so preserve 1:1 `i -> i` temporal remap tables!
+        let was_baked_once = self.env_qt_baked_once;
         let env_scale = env_params.color_multiplier[0];
         let env_scale_changed = self.last_env_qt_scale <= 0.0
-            || (env_scale - self.last_env_qt_scale).abs() > self.last_env_qt_scale * 0.05;
-        let rebuild_env_qt = env_updated || !self.env_qt_baked_once || env_scale_changed;
+            || (env_scale - self.last_env_qt_scale).abs() > self.last_env_qt_scale * 0.35;
+        let rebuild_env_qt = env_updated || !was_baked_once || env_scale_changed;
         if rebuild_env_qt {
             self.env_qt_baked_once = true;
             self.last_env_qt_scale = env_scale;
@@ -1414,8 +1567,8 @@ impl LightsBaker {
         let p2c_len = total_n.max(ctrl.historic_total_light_count as usize).min(MAX_BAKER_LIGHTS as usize).max(1);
         self.p2c_scratch.clear();
         self.p2c_scratch.resize(p2c_len, NEEAT_INVALID_LIGHT_INDEX);
-        if !rebuild_env_qt && last_fb_avail {
-            // Envmap quads were not rebuilt this frame -> exact 1:1 temporal identity `i -> i`.
+        if (!env_updated && was_baked_once) && last_fb_avail {
+            // Sky quad topology is unchanged -> exact 1:1 temporal identity `i -> i`.
             for i in 0..env_n.min(p2c_len) {
                 self.c2p_scratch[i] = i as u32;
                 self.p2c_scratch[i] = i as u32;
@@ -1442,6 +1595,8 @@ impl LightsBaker {
         let env_lights_ex_byte_off = (env_n * std::mem::size_of::<PolymorphicLightInfoEx>()) as u64;
         let c2p_bytes = total_n * 4;
         let p2c_bytes = self.p2c_scratch.len() * 4;
+        let patch_count = patch_meta.len().min(MAX_PATCH_LIGHTS as usize);
+        let patch_bytes = patch_count * std::mem::size_of::<PatchLocalLightMeta>();
         // SAFETY: `upload_ptr` is mapped for `RING_SLOTS * UPLOAD_SLOT_BYTES`; all slices fit strictly inside their sub-ranges.
         unsafe {
             let base = self.upload_ptr.add(slot_base as usize);
@@ -1462,6 +1617,49 @@ impl LightsBaker {
                 base.add(UPLOAD_REMAP_P2C_OFFSET as usize),
                 p2c_bytes,
             );
+            if patch_count > 0 {
+                std::ptr::copy_nonoverlapping(
+                    patch_meta.as_ptr().cast::<u8>(),
+                    base.add(UPLOAD_PATCH_META_OFFSET as usize),
+                    patch_bytes,
+                );
+            }
+        }
+        let patch_srv_slot = SLOT_PATCH_SRVS_BASE + ((frame_index as u32) % PATCH_RING_SLOTS) * 3;
+        // Lazily bind `u2` (`light_clips_gpu`) UAV descriptor when pointer changes.
+        {
+            use windows::core::Interface;
+            let cg_ptr = light_clips_gpu.as_raw() as usize;
+            if cg_ptr != self.last_clips_gpu_ptr {
+                let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: super::resources::MAX_V2_LIGHTS as u32,
+                            StructureByteStride: std::mem::size_of::<RageLightClipData>() as u32,
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: live light_clips_gpu and valid heap slot.
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        light_clips_gpu,
+                        None::<&ID3D12Resource>,
+                        Some(&d),
+                        self.cpu_handle(view_heap, SLOT_PATCH_UAVS + 2),
+                    );
+                }
+                self.last_clips_gpu_ptr = cg_ptr;
+            }
+            if let Some((lr, lc)) = frozen_live_lights {
+                super::execute::write_raw_srv(device, &lr.resource, lr.offset, lr.size, self.cpu_handle(view_heap, patch_srv_slot + 0));
+                super::execute::write_raw_srv(device, &lc.resource, lc.offset, lc.size, self.cpu_handle(view_heap, patch_srv_slot + 1));
+                list.keep(&lr.resource);
+                list.keep(&lc.resource);
+            }
         }
 
         let prefilter_gx = render_size[0].div_ceil(PREPROCESS_BLOCK_INNER);
@@ -1560,6 +1758,57 @@ impl LightsBaker {
                     uav_barrier(&pr.feedback_total_weight),
                     uav_barrier(&pr.feedback_candidates),
                 ]);
+            }
+
+            // Stage 6D: copy CPU-built light clips into DEFAULT VRAM `light_clips_gpu` and run
+            // `V2PatchLocalLightsCS` BEFORE `ComputeWeights` so moving headlights have 0-frame lag!
+            let clips_copy_bytes =
+                u64::from(light_clips_count.max(1)) * (std::mem::size_of::<RageLightClipData>() as u64);
+            if patch_count > 0 {
+                list.list.ResourceBarrier(&[
+                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.patch_meta_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyBufferRegion(light_clips_gpu, 0, light_clips_upload, light_clips_upload_off, clips_copy_bytes);
+                list.list.CopyBufferRegion(&self.patch_meta_buf, 0, &self.upload_buf, slot_base + UPLOAD_PATCH_META_OFFSET, patch_bytes as u64);
+                list.list.ResourceBarrier(&[
+                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&self.patch_meta_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+                let patch_consts: [u32; 8] = [
+                    patch_count as u32,
+                    512,
+                    512,
+                    ENVMAP_QT_TOTAL_NODES,
+                    eye_world[0].to_bits(),
+                    eye_world[1].to_bits(),
+                    eye_world[2].to_bits(),
+                    1u32, // patch light_clips_gpu
+                ];
+                list.list.SetComputeRootSignature(&self.patch_lights_rs);
+                list.list.SetPipelineState(&self.pso_patch_lights);
+                list.list.SetComputeRoot32BitConstants(0, 8, patch_consts.as_ptr().cast(), 0);
+                list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, patch_srv_slot));
+                list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_PATCH_UAVS));
+                list.list.Dispatch((patch_count as u32).div_ceil(64), 1, 1);
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.lights_buf),
+                    uav_barrier(&self.lights_ex_buf),
+                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+                self.bind_lb(list, view_heap);
+            } else {
+                list.list.ResourceBarrier(&[transition(
+                    light_clips_gpu,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyBufferRegion(light_clips_gpu, 0, light_clips_upload, light_clips_upload_off, clips_copy_bytes);
+                list.list.ResourceBarrier(&[transition(
+                    light_clips_gpu,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
             }
 
             if rebuild_env_qt {
@@ -1670,14 +1919,21 @@ impl LightsBaker {
         list.keep(&self.proxy_counters);
         list.keep(&self.proxy_indices);
         list.keep(&self.env_lookup_map);
+        list.keep(&self.patch_meta_buf);
+        list.keep(light_clips_upload);
+        list.keep(light_clips_gpu);
         Ok(())
     }
 
-    /// Discards previous-frame NEE-AT temporal feedback flags on live mode/preset switches.
+    /// Discards previous-frame NEE-AT temporal feedback and forces an immediate envmap re-bake
+    /// on live mode/preset switches.
     pub(crate) fn reset_history(&mut self) {
         self.feedback_filled = false;
         self.last_frame_temporal_avail = false;
         self.env_qt_baked_once = false;
+        self.env_baked_once = false;
+        self.last_env_bake_frame = 0;
+        self.last_env_cube_ptr = 0;
         self.prev_analytic_hashes.clear();
     }
 
@@ -1840,11 +2096,11 @@ pub(crate) fn extract_frustum_planes(vp: &[[f32; 4]; 4]) -> [[f32; 4]; 6] {
 /// Computes a deterministic 64-bit identity hash for a GTA VI world-space local light so NEE-AT
 /// temporal feedback tracks lights stably across frames even as lights enter/leave the frustum.
 pub(crate) fn light_identity_hash(kind: u32, world_pos: [f32; 3], sub_index: u32) -> u64 {
-    // Quantize to 8 cm grid so tiny float jitter in re-anchored camera-relative light records
-    // never breaks frame-to-frame NEE-AT identity matching during camera rotation.
-    let qx = (world_pos[0] * 12.5).round() as i64 as u64;
-    let qy = (world_pos[1] * 12.5).round() as i64 as u64;
-    let qz = (world_pos[2] * 12.5).round() as i64 as u64;
+    // Quantize to 20 cm grid so tiny float jitter during 3rd-person camera orbit/pitch
+    // never flips cell boundaries and breaks frame-to-frame NEE-AT identity matching.
+    let qx = (world_pos[0] * 5.0).round() as i64 as u64;
+    let qy = (world_pos[1] * 5.0).round() as i64 as u64;
+    let qz = (world_pos[2] * 5.0).round() as i64 as u64;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for v in [u64::from(kind), qx, qy, qz, u64::from(sub_index)] {
         h ^= v;

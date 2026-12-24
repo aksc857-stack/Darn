@@ -10,13 +10,13 @@
 //!      every draw that writes to the main HDR scene buffer or renders alpha-blended against depth.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::rage_decode::{
-    RAGE_MAT_CLEARCOAT, RAGE_MAT_CLOTH, RAGE_MAT_EYE_CORNEA, RAGE_MAT_HAIR, RAGE_MAT_PACKED_A4,
-    RAGE_MAT_SKIN, RAGE_MAT_TRANSLUCENT, decode_rage_mat_flags,
+    RAGE_MAT_BLUR_TRANS, RAGE_MAT_CLEARCOAT, RAGE_MAT_CLOTH, RAGE_MAT_EYE_CORNEA, RAGE_MAT_HAIR,
+    RAGE_MAT_HAZE, RAGE_MAT_PACKED_A4, RAGE_MAT_SKIN, RAGE_MAT_TRANSLUCENT, decode_rage_mat_flags,
 };
 
 /// Total `u_ProbeBuffer` size (32 KiB): bytes `0..255` = 1-pixel probe, `256..32767` = audit tables.
@@ -31,9 +31,13 @@ pub(crate) const AUDIT_SECONDARY_SLOTS: usize = 256;
 
 pub(crate) const AUDIT_GLOBALS_BASE: usize = 26880; // 16 dwords = 64B
 
-/// `kRageMatFlags` bits that `RageMaterial.hlsli` fully models physically today.
-pub const FULLY_HANDLED_MAT_FLAGS: u32 = RAGE_MAT_TRANSLUCENT
+/// `kRageMatFlags` bits that `RageMaterial.hlsli` + `StandardBSDF.hlsli` model with exact retail BRDFs.
+pub const FULLY_HANDLED_MAT_FLAGS: u32 = RAGE_MAT_CLEARCOAT
+    | RAGE_MAT_TRANSLUCENT
     | RAGE_MAT_PACKED_A4
+    | RAGE_MAT_HAZE
+    | RAGE_MAT_BLUR_TRANS
+    | RAGE_MAT_CLOTH
     | (1 << 6) // emissive
     | (1 << 12) // dual layer
     | (1 << 15) // wet coat
@@ -43,7 +47,7 @@ pub const FULLY_HANDLED_MAT_FLAGS: u32 = RAGE_MAT_TRANSLUCENT
     | (1 << 9); // special surface / decal
 /// `kRageMatFlags` bits currently approximated into single-lobe `StandardBSDF` (multi-layer / specialized lobes).
 pub const APPROX_LAYER_MAT_FLAGS: u32 =
-    RAGE_MAT_CLEARCOAT | RAGE_MAT_CLOTH | RAGE_MAT_HAIR | RAGE_MAT_EYE_CORNEA | RAGE_MAT_SKIN | (1 << 5);
+    RAGE_MAT_HAIR | RAGE_MAT_EYE_CORNEA | RAGE_MAT_SKIN | (1 << 5);
 /// Union of all accounted bits; any other bit set in `kRageMatFlags[matId]` is flagged as `Unhandled`!
 pub const ACCOUNTED_MAT_FLAGS: u32 = FULLY_HANDLED_MAT_FLAGS | APPROX_LAYER_MAT_FLAGS;
 
@@ -140,6 +144,26 @@ pub struct AuditReport {
 static HDR_COLOR_PTR: AtomicUsize = AtomicUsize::new(0);
 static RECORDING_DRAWS: AtomicBool = AtomicBool::new(false);
 static REPORT_WRITTEN: AtomicBool = AtomicBool::new(false);
+static IPC_AUDIT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static IPC_AUDIT_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Schedules a repeatable on-demand material audit via live control IPC (`audit <out.json>`).
+pub(crate) fn request_audit(out_path: PathBuf) {
+    reset_draws();
+    set_recording_draws(true);
+    *IPC_AUDIT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_path);
+    IPC_AUDIT_BUSY.store(true, Ordering::Release);
+}
+
+/// Consumes a pending IPC audit request on the GPU capture frame.
+pub(crate) fn take_audit_capture_request() -> Option<PathBuf> {
+    IPC_AUDIT_PATH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// True while an on-demand IPC audit is queued or awaiting GPU readback + JSON flush.
+pub(crate) fn is_audit_busy() -> bool {
+    IPC_AUDIT_BUSY.load(Ordering::Acquire)
+}
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct DrawKey {
@@ -423,11 +447,7 @@ pub fn format_report_json(r: &AuditReport) -> String {
     s
 }
 
-/// Logs the audit summary and writes `material_audit.json` once per run.
-pub(crate) fn emit_once(frame_idx: u32, bytes: &[u8], out_path: Option<&Path>) {
-    if REPORT_WRITTEN.swap(true, Ordering::Relaxed) {
-        return;
-    }
+fn write_report(frame_idx: u32, bytes: &[u8], out_path: Option<&Path>) {
     let report = parse_gpu_buffer(frame_idx, bytes);
     let unhandled_primary: Vec<String> = report
         .primary
@@ -461,12 +481,31 @@ pub(crate) fn emit_once(frame_idx: u32, bytes: &[u8], out_path: Option<&Path>) {
             let _ = std::fs::create_dir_all(parent);
         }
         let json = format_report_json(&report);
-        if let Err(e) = std::fs::write(path, json) {
+        let tmp = path.with_extension("json.tmp");
+        let res = std::fs::write(&tmp, &json)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .or_else(|_| std::fs::write(path, &json));
+        if let Err(e) = res {
             tracing::warn!(path = %path.display(), error = %e, "failed to write material_audit.json");
         } else {
             tracing::info!(path = %path.display(), "wrote material_audit.json");
         }
     }
+}
+
+/// Logs the audit summary and writes `material_audit.json` once per run (env-var mode).
+pub(crate) fn emit_once(frame_idx: u32, bytes: &[u8], out_path: Option<&Path>) {
+    if REPORT_WRITTEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    write_report(frame_idx, bytes, out_path);
+}
+
+/// Completes a repeatable on-demand IPC audit request and clears `is_audit_busy()`.
+pub(crate) fn finish_ipc_audit(frame_idx: u32, bytes: &[u8], out_path: &Path) {
+    set_recording_draws(false);
+    write_report(frame_idx, bytes, Some(out_path));
+    IPC_AUDIT_BUSY.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -478,9 +517,9 @@ mod tests {
         let (st0, f0, u0) = classify_primary_mat(0);
         assert_eq!((st0, f0, u0), (MatStatus::Handled, 0, 0));
 
-        // matId 1 = CLEARCOAT (approximated single-lobe)
+        // matId 1 = CLEARCOAT (exact 2-lobe d45b2b89 BRDF -> handled)
         let (st1, _, u1) = classify_primary_mat(1);
-        assert_eq!((st1, u1), (MatStatus::Approx, 0));
+        assert_eq!((st1, u1), (MatStatus::Handled, 0));
 
         // matId 4 = EMISSIVE (64 = 1<<6 -> handled)
         let (st4, _, u4) = classify_primary_mat(4);
@@ -490,13 +529,23 @@ mod tests {
         let (st2, f2, u2) = classify_primary_mat(2);
         assert_eq!((st2, f2, u2), (MatStatus::Handled, 4, 0));
 
-        // matId 21 = EYE_CORNEA (1024) + SSS (32) + ANISO_BASE (2) -> approx multi-layer!
+        // matId 21 = EYE_CORNEA (1024) + SSS (32) + ANISO_BASE (2) -> approx multi-layer
         let (st21, _, u21) = classify_primary_mat(21);
         assert_eq!((st21, u21), (MatStatus::Approx, 0));
 
-        // matId 10 = bit 14 (16384) -> genuinely unhandled flag!
+        // matId 10 = HAZE (1<<14 = 16384 -> exact be640574 dual-lobe haze -> handled!)
         let (st10, f10, u10) = classify_primary_mat(10);
-        assert_eq!((st10, f10, u10), (MatStatus::Unhandled, 16384, 16384));
+        assert_eq!((st10, f10, u10), (MatStatus::Handled, 16384, 0));
+
+        // matId 28 = BLURTRANSMISSION (1<<18 = 262144 -> exact 0e44bcc5 -> handled!)
+        let (st28, f28, u28) = classify_primary_mat(28);
+        assert_eq!((st28, f28, u28), (MatStatus::Handled, 262144, 0));
+
+        // Zero unhandled matIds across all 30 retail GTA VI material IDs!
+        for mat_id in 0..30 {
+            let (st, _, unh) = classify_primary_mat(mat_id);
+            assert_ne!(st, MatStatus::Unhandled, "matId {mat_id} still has unhandled bits {unh:#x}");
+        }
     }
 
     #[test]

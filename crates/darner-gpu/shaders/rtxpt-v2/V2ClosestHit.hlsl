@@ -40,19 +40,78 @@ struct DarnerPolymorphicLight
     {
         PolymorphicLightSample pls = PolymorphicLight::CalcSample(info, uv, surfacePos);
         PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
+        // Analytic GTA VI `kind == 3` Rect lights (`kTriangle`) are NOT emissive meshes in `SceneBVH`:
+        // upstream `TriangleLight::CalcSample` sets `LightSampleableByBSDF = true`, causing MIS
+        // `p_NEE / (p_NEE + bsdfPdf)` to discard 50-99% of close-range/glossy rect illumination AND
+        // brighten whenever `p_NEE` shifts during camera movement!
+        if (lt == PolymorphicLightType::kTriangle)
+            pls.LightSampleableByBSDF = false;
         float3 toLight = pls.Position - surfacePos;
+        float dist2 = dot(toLight, toLight);
         if (lt == PolymorphicLightType::kDirectional
-            || (lt == PolymorphicLightType::kSphere && dot(toLight, toLight) > 62500.0f))
+            || (lt == PolymorphicLightType::kSphere && dist2 > 62500.0f))
         {
             g_DarnerVisLightClipIdx = 0u;
+            RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
             pls.Radiance *= RageEvalCloudShadowCached(surfacePos);
+            if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
+                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), false))
+            {
+                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+            }
+        }
+        else if (lt == PolymorphicLightType::kEnvironmentQuad)
+        {
+            g_DarnerVisLightClipIdx = 0u;
+            RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
+            if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
+                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), true))
+            {
+                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+            }
         }
         else
         {
+            if (lt == PolymorphicLightType::kSphere && info.Extended.IesProfileIndex != 0u)
+            {
+                // Exact retail `d45b2b89:@003778..@003B84` non-RT-shadowed Capsule (`kind == 2`,
+                // e.g. unshadowed under-cabinet fluorescent tube `li=5`): evaluate at closest
+                // point `pClosest` along segment `[-halfLen, +halfLen]` with exact `1/(r_bulb^2 + d2Closest)`.
+                RageLightClipData capCd = t_RageLightClips[info.Extended.IesProfileIndex - 1u];
+                if ((capCd.meta.z & 3u) == 2u
+                    && (capCd.meta.w & 4u) != 0u
+                    && (capCd.ownerKeysBias.w & (1u << 20u)) == 0u)
+                {
+                    float3 capCenter = capCd.lightPosInvRmaxSq.xyz;
+                    float capHalfLen = capCd.barnDoors.x;
+                    float tSeg = clamp(dot(surfacePos - capCenter, capCd.dirFade.xyz), -capHalfLen, capHalfLen);
+                    float3 pClosest = capCenter + capCd.dirFade.xyz * tSeg;
+                    float3 toClosest = pClosest - surfacePos;
+                    float d2Closest = max(dot(toClosest, toClosest), 1e-4f);
+                    float rBulbSq = asfloat(capCd.meta.y);
+                    float rBulb2 = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? rBulbSq : 2.5e-5f;
+                    float rProxy = max(f16tof32(info.Base.Scalars), 1e-4f);
+                    pls.Position = pClosest;
+                    pls.Normal = toClosest * (-rsqrt(d2Closest));
+                    // Exact retail `2561af95:@004b18..@004b3c` Capsule inverse-square `1 / (r_bulb^2 + d2Closest)`
+                    // (ZERO artificial 15 cm softening floor — with exact `L_blend` Cube Gobo restored,
+                    // primary backsplash illumination at `d_wall = 4 cm` matches Stock 1:1!).
+                    pls.Radiance *= (3.14159265f * rProxy * rProxy * pls.SolidAnglePdf) / max(rBulb2 + d2Closest, 1e-4f);
+                    toLight = toClosest;
+                    dist2 = d2Closest;
+                }
+            }
+            float dist = sqrt(max(dist2, 1e-8f));
             RageRecordSampledLightClip(pls.Position, info.Extended.IesProfileIndex);
+            RageSetHairNeeParams(true, 0.0f, info.Extended.IesProfileIndex, dist);
             if (info.Extended.IesProfileIndex != 0u)
             {
-                pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos);
+                pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos, info.Extended.CosConeAngleAndSoftness);
+                if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 0.25f)
+                {
+                    if (RageIsInteriorLocalLightBlocked(surfacePos, toLight / dist, dist, info.Extended.IesProfileIndex))
+                        pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                }
             }
         }
         return pls;

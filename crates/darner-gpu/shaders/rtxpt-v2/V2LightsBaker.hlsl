@@ -46,17 +46,25 @@ struct DarnerLightsBakerPolymorphicLight
     static float GetPower(const PolymorphicLightInfoFull info)
     {
         float p = PolymorphicLight::GetPower(info);
-        if (PolymorphicLight::DecodeType(info) == PolymorphicLightType::kSphere)
+        PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
+        float d2 = dot(info.Base.Center, info.Base.Center);
+        if (lt == PolymorphicLightType::kSphere && d2 > 62500.0f)
         {
-            float d2 = dot(info.Base.Center, info.Base.Center);
-            if (d2 > 62500.0f)
-            {
-                // Normalize the 600 m distant sun sphere from `4*pi*(600 m)^2 * E_sun` to an
-                // effective local room/block radius `R_eff = 2.5 m` (`4*pi*(2.5 m)^2 * E_sun`),
-                // giving the sun ~40-65% global proxies outdoors (clean sun sampling in Reference
-                // and NEE-AT with zero white fireflies) while preserving strong indoor lamp shares.
-                p *= (2.5f * 2.5f) / d2;
-            }
+            // Normalize the 600 m distant sun sphere from `4*pi*(600 m)^2 * E_sun` to an
+            // effective local-scale radius `R_eff = 1.10 m`. Because `LightsBaker::ImportanceBooster`
+            // gives `kEnvironmentQuad` 5x boost and frustum local lamps 9x boost while a 600 m
+            // `kSphere` gets 1x boost, `R_eff = 1.10 m` restores ~25-35% global Sun `selectionPdf`
+            // indoors so Bounce-1 rays outside frosted windows & backlit curtains never suffer
+            // 1/30,000 variance spikes or FireflyFilter color-shift (100% unbiased!).
+            p *= (1.10f * 1.10f) / d2;
+        }
+        else if ((lt == PolymorphicLightType::kSphere || lt == PolymorphicLightType::kTriangle)
+                 && p > 0.0f && d2 < 400.0f)
+        {
+            // Exposure-invariant inverse-square camera-proximity importance weight (`1 + 6/(d^2+1)`):
+            // ensures close-range dim indoor bulbs receive proportional global proxies without
+            // crushing exterior Sun `selectionPdf` (`100% unbiased`).
+            p *= 1.0f + 6.0f / (d2 + 1.0f);
         }
         return p;
     }

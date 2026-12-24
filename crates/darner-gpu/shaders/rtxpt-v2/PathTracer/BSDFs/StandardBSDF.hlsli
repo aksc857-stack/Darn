@@ -5,8 +5,8 @@
 // Ports Rockstar's exact decompiled deferred BRDFs bit-for-bit using unused upper bits 20..31 of
 // `ShadingFlags.packedData` (which survive `RunCompress`/`RunDecompress` in `GBufferHelpers.hlsli`):
 //   - class 0 (`STANDARD`): unmodified upstream `FalcorBSDF`
-//   - class 1 (`HAIR`):     exact 4-LUT Dual-Scattering Chiang/Marschner (`a944b2f732760372.pixel.asm`)
-//                           using live GTA VI LUTs `t39..t42`; `aux4 = hairAO`, `param6 = rawRough`
+//   - class 1 (`HAIR`):     exact 4-LUT Dual-Scattering Chiang/Marschner (`a944b2f732760372` / `e5a6ec7657990b89`)
+//                           using live GTA VI LUTs `t60..t63`; `aux4 = hairAO`, `param6 = rawRough`, `diffTrans = gbuf2.a`
 //   - class 2 (`SKIN`):     exact Dual-Lobe GGX (`rough1 = 1-gbuf1.r`, `rough2 = extra4.g`) + Burley
 //                           backlit HG phase (`01999631eaafe981.pixel.asm`); `aux4 = 1-gbuf2.a`, `param6 = rough2`
 //   - class 3 (`WETCOAT`):  exact two-lobe IOR-1.33 water film (`F0=0.02`, `(1-F_water*wetCoat)` transmission)
@@ -24,22 +24,41 @@
 #include "PathTracer/BSDFs/IBSDF.hlsli"
 #include "PathTracer/BSDFs/BxDF.hlsli"
 
-static const uint DARNER_BSDF_CLASS_STANDARD = 0u;
-static const uint DARNER_BSDF_CLASS_HAIR     = 1u;
-static const uint DARNER_BSDF_CLASS_SKIN     = 2u;
-static const uint DARNER_BSDF_CLASS_WETCOAT  = 3u;
+static const uint DARNER_BSDF_CLASS_STANDARD     = 0u;
+static const uint DARNER_BSDF_CLASS_HAIR         = 1u;
+static const uint DARNER_BSDF_CLASS_SKIN         = 2u;
+static const uint DARNER_BSDF_CLASS_WETCOAT      = 3u;
+static const uint DARNER_BSDF_CLASS_CLEARCOAT    = 4u; // d45b2b89 exact 2-lobe clearcoat (bit 5 of param6 = highIOR 0.08 vs 0.04)
+static const uint DARNER_BSDF_CLASS_SHEEN        = 5u; // 78a7a69c exact Estevez-Kulla Charlie sheen + base GGX + Burley/HG backlit (matId 7/18/19/20)
+static const uint DARNER_BSDF_CLASS_HAZE         = 6u; // be640574 exact dual-lobe metallic/gloss haze (matId 10)
+static const uint DARNER_BSDF_CLASS_BLURTRANS    = 7u; // 0e44bcc5 exact Burley/HG backlit + blurred trans (matId 28)
 
+// Set by `DarnerPolymorphicLight::CalcSample` & `Bridge::traceVisibilityRay` immediately before `bsdf.eval`:
+// `true` for analytic direct lights (Sun / Point / Spot / Rect, `ray.TMax < 25000`), `false` for EnvironmentQuadLight
+// sky dome & indirect bounces so hair uses GTA VI's exact dual-BRDF contract (`e5a6ec76` 4-LUT direct vs `a944b2f7` IBL indirect).
+static bool  g_DarnerNeeIsDirectLight = false;
+// Exact retail `a944b2f7:@002370..@002550, @003E18..@003F34` `detailFade` (`1.0` for close-up RT Sun, `0.0` for local lights
+// without crisp sub-1cm raster shadows) + `@001D30..@001D70, @0038F4..@003EA0` Karis areaNorm & Rect `v100` scale.
+static float g_DarnerNeeHairDetailFade = 1.0f;
+static float g_DarnerNeeHairEmitRadius = 0.0f;
+static float g_DarnerNeeHairMinRoughBoost = 0.0f;
+static float g_DarnerNeeHairRectScale = 1.0f;
+static float g_DarnerNeeHairDist = 1.0f;
+static float g_DarnerNeeTrueRadius = 0.0f;
+
+// `ShadingFlags.packedData` uses bits 0..18 in unmodified upstream RTXPT-v2 (`kTotalHeaderBitsX = 19`).
+// Pack 3-bit `matClass` in bits [19..21], 4-bit `aux01` in [22..25], 6-bit `param6_01` in [26..31].
 inline uint DarnerPackShadingClass(uint packedData, uint matClass, float aux01, float param6_01)
 {
-    uint c2 = matClass & 3u;
+    uint c3 = matClass & 7u;
     uint a4 = min((uint)round(saturate(aux01) * 15.0f), 15u);
     uint r6 = min((uint)round(saturate(param6_01) * 63.0f), 63u);
-    return (packedData & 0x000FFFFFu) | (c2 << 20u) | (a4 << 22u) | (r6 << 26u);
+    return (packedData & 0x0007FFFFu) | (c3 << 19u) | (a4 << 22u) | (r6 << 26u);
 }
 
 inline uint DarnerGetShadingClass(ShadingFlags f)
 {
-    return (f.packedData >> 20u) & 3u;
+    return (f.packedData >> 19u) & 7u;
 }
 
 inline float DarnerGetShadingAux(ShadingFlags f)
@@ -47,18 +66,71 @@ inline float DarnerGetShadingAux(ShadingFlags f)
     return (float)((f.packedData >> 22u) & 15u) * (1.0f / 15.0f);
 }
 
+inline uint DarnerGetShadingParam6Raw(ShadingFlags f)
+{
+    return (f.packedData >> 26u) & 63u;
+}
+
 inline float DarnerGetShadingParam6(ShadingFlags f)
 {
-    return (float)((f.packedData >> 26u) & 63u) * (1.0f / 63.0f);
+    return (float)DarnerGetShadingParam6Raw(f) * (1.0f / 63.0f);
+}
+
+inline bool DarnerIsCoatClass(uint c)
+{
+    return c == DARNER_BSDF_CLASS_WETCOAT
+        || c == DARNER_BSDF_CLASS_CLEARCOAT;
+}
+
+inline float DarnerCoatF0(uint c, uint param6Raw)
+{
+    if (c == DARNER_BSDF_CLASS_CLEARCOAT)
+        return ((param6Raw & 32u) != 0u) ? 0.08f : 0.04f;
+    return 0.025f;
+}
+
+// Exact Estevez & Kulla (2017) Charlie Sheen Lambda (`78a7a69c077ecfdc:000a58..000b84`).
+inline float DarnerCharlieLambdaSum(float xV, float xL, float alphaSheen)
+{
+    float om = 1.0f - saturate(alphaSheen);
+    float r = 1.0f - om * om;
+    float a = 25.3245f + (-3.777199f) * r;
+    float b =  3.32435f +  0.505520f  * r;
+    float c =  0.16801f +  0.030220f  * r;
+    float d = -1.27393f + (-0.703670f) * r;
+    float e = -4.85967f +  0.539130f  * r;
+    float lHalf = a / (1.0f + b * exp2(-c)) + 0.5f * d + e;
+    float sum = 0.0f;
+    [loop]
+    for (uint k = 0u; k < 2u; ++k)
+    {
+        float x = clamp((k == 0u) ? xV : xL, 1e-4f, 1.0f);
+        float xa = (x < 0.5f) ? x : (1.0f - x);
+        float lx = a / (1.0f + b * pow(xa, c)) + d * xa + e;
+        sum += exp((x < 0.5f) ? lx : (2.0f * lHalf - lx));
+    }
+    return sum;
+}
+
+inline float DarnerCharlieDirAlbedo(float nDotV, float sheenRough)
+{
+    float r = clamp(sheenRough, 0.045f, 1.0f);
+    float x = saturate(nDotV);
+    float e0 = saturate(0.07f + 0.28f * r * r);
+    float e1 = saturate(0.95f - 0.37f * r);
+    float p = lerp(4.5f, 1.8f, r);
+    return saturate(lerp(e0, e1, pow(max(1.0f - x, 0.0f), p)));
 }
 
 struct DarnerFalcorBSDF
 {
     FalcorBSDF base;
     uint       darnerClass;
-    float      darnerAux;    // Hair: hairAO; Skin: lobe2Mask (1 - gbuf2.a); WetCoat/Eye: coatW
-    float      darnerParam6; // Hair: rawRough; Skin: rough2 (extra4.g); WetCoat/Eye: r_coat
+    uint       darnerParam6Raw;
+    float      darnerAux;    // Hair: hairAO; Skin: lobe2Mask; WetCoat/CC: coatW; Sheen: clothTrans
+    float      darnerParam6; // Hair: rawRough; Skin: rough2; WetCoat/CC: r_coat; Sheen: sheenRough
     float3     baseAlbedo;   // Linear gbuf0.rgb
+    float3     sheenColor;   // Sheen (`78a7a69c`): direct linear sheen albedo carried via `data.Transmission()`
     float3     nHeadLocal;   // Hair macro head normal `N_head` in local strand frame (default (0,0,1))
     float      skinBackTrans;// Skin backlit ear/nostril thinness transmission (NEE-only, never steals front diffuse or GI!)
 
@@ -77,9 +149,11 @@ struct DarnerFalcorBSDF
     {
         base.__init(shadingFlags, N, V, data, eta);
         darnerClass = DarnerGetShadingClass(shadingFlags);
+        darnerParam6Raw = DarnerGetShadingParam6Raw(shadingFlags);
         darnerAux = DarnerGetShadingAux(shadingFlags);
-        darnerParam6 = DarnerGetShadingParam6(shadingFlags);
+        darnerParam6 = (float)darnerParam6Raw * (1.0f / 63.0f);
         baseAlbedo = (float3)data.Diffuse();
+        sheenColor = (darnerClass == DARNER_BSDF_CLASS_SHEEN) ? (float3)data.Transmission() : float3(0.0f, 0.0f, 0.0f);
         nHeadLocal = inNHeadLocal;
         skinBackTrans = 0.0f;
 
@@ -119,26 +193,74 @@ struct DarnerFalcorBSDF
                 pBaseScale = 1.0f - coatProb;
             }
         }
-        else if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+        else if (DarnerIsCoatClass(darnerClass))
         {
-            // Exact GTA VI `05a8a301c0003780` Two-Lobe Water Film / Standing Puddle & Eye Cornea Coat:
-            // Top coat = dielectric IOR 1.33-1.45 coat (`F0 = 0.025`, `r_coat = darnerParam6`) weighted by `darnerAux`,
-            // while base substrate is attenuated by `T_coat = 1.0 - F_coat * darnerAux`.
-            float wetCoat = darnerAux;
-            if (wetCoat > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u)
+            // Exact GTA VI 2-lobe dielectric coat shared by:
+            //   - `05a8a301` WetCoat / Puddle & `TL_PS_PBR_MATERIAL_EYE` Cornea (`coatF0 = 0.025`)
+            //   - `d45b2b89` Clearcoat (`matId 1/8/11/14/15/16/17/20`, `coatF0 = 0.04` or `0.08`,
+            //     `alphaCoat = max(0.001, coatRough^2)`, `T_coat = 1 - F_coat * coatW`).
+            float coatW = darnerAux;
+            if (coatW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u)
             {
-                float rWet = clamp(darnerParam6, 0.045f, 1.0f);
-                coatSpec.albedo = float3(0.025f, 0.025f, 0.025f);
-                coatSpec.alpha = max(rWet * rWet, kMinGGXAlpha);
+                float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
+                float rawRCoat = (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+                    ? ((float)(darnerParam6Raw & 31u) * (1.0f / 31.0f))
+                    : darnerParam6;
+                float rCoat = clamp(rawRCoat, 0.032f, 1.0f);
+                coatSpec.albedo = cF0.xxx;
+                coatSpec.alpha = max(rCoat * rCoat, 0.001f);
                 coatSpec.activeLobes = activeLobes;
 
                 float nDotV = saturate(dot(N, V));
                 float om = 1.0f - nDotV;
                 float om2 = om * om;
-                float fWaterV = 0.025f + 0.975f * (om2 * om2 * om);
-                float coatWeight = fWaterV * wetCoat;
+                float fCoatV = cF0 + (1.0f - cF0) * (om2 * om2 * om);
+                float coatWeight = fCoatV * coatW;
                 float baseWeight = max(Luminance(baseAlbedo) * (1.0f - coatWeight), 0.05f);
                 float coatProb = clamp(coatWeight / (coatWeight + baseWeight), 0.08f, 0.85f);
+                pCoatSpec = coatProb;
+                pBaseScale = 1.0f - coatProb;
+            }
+        }
+        else if (darnerClass == DARNER_BSDF_CLASS_HAIR)
+        {
+            // Exact retail `a944b2f7 @0FAC..@0FD0`, `@4118..@42E4` Indirect Hair Specular GGX lobe (`coatSpec`):
+            // Keep `coatSpec.albedo = f0Hair` (NOT multiplied by `specAO`!) so Schlick `F90` is attenuated
+            // by `specAO` OUTSIDE `coatSpec.eval` (preventing 5x over-bright grazing grooves when hairAO is low!).
+            // Use energy-proportional `pCoatSpec` (`~0.88` on jet-black Lucia hair, `~0.43` on brown Jason hair)
+            // so 1-spp NEE-AT never wastes 70% of rays on 0.0065 black diffuse!
+            float rawRough = clamp(darnerParam6, 0.045f, 1.0f);
+            float roughIbl = 0.5f * rawRough + 0.5f;
+            float hairAoSqrt = sqrt(saturate(darnerAux));
+            float aRaw = max(0.001f, rawRough * rawRough);
+            float specRoughM = lerp(0.65f * aRaw + 0.55f, 0.16f * aRaw + 1.4f, aRaw);
+            float specAO = (1.4f * hairAoSqrt + 0.3f) * specRoughM;
+            float f0Hair = clamp(base.specularReflection.albedo.r, 0.02f, 0.055f);
+            coatSpec.albedo = f0Hair.xxx;
+            coatSpec.alpha = max(roughIbl * roughIbl, 0.25f);
+            coatSpec.activeLobes = activeLobes;
+
+            float diffE = Luminance(baseAlbedo) * (0.91f * hairAoSqrt + 0.195f);
+            float specE = f0Hair * specAO * 1.35f;
+            float pSpec = clamp(specE / max(diffE + specE, 1e-5f), 0.25f, 0.90f);
+            pCoatSpec = pSpec;
+            pBaseScale = 1.0f - pSpec;
+        }
+        else if (darnerClass == DARNER_BSDF_CLASS_HAZE)
+        {
+            // Exact GTA VI `be640574342f9145` (`TL_PS_PBR_MATERIAL_HAZE`, `matId 10`):
+            // Dual-lobe GGX specular sharing N and F0: `lerp(specSharp(r~0.045), specHaze(roughHaze), hazeWeight)`.
+            float hazeW = darnerAux;
+            float rHaze = clamp(darnerParam6 * 0.2f, 0.032f, 0.2f);
+            if (hazeW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)
+            {
+                float3 specF0 = (float3)data.Specular();
+                base.specularReflection.albedo = specF0 * (1.0f - hazeW);
+                coatSpec.albedo = specF0 * hazeW;
+                coatSpec.alpha = max(rHaze * rHaze, 0.001f);
+                coatSpec.activeLobes = activeLobes;
+
+                float coatProb = clamp(base.pSpecularReflection * hazeW, 0.05f, 0.65f);
                 pCoatSpec = coatProb;
                 pBaseScale = 1.0f - coatProb;
             }
@@ -181,79 +303,146 @@ struct DarnerFalcorBSDF
         return FalcorBSDF::getLobes(data);
     }
 
-    // Energy-conserving, singularity-free analytic Marschner/Chiang Path-Tracer Hair BSDF (`HAIR_MENTAL_MODEL.md`):
-    // Local space: `+X = T_strand` (preserved from `Extra4.rg` Duff-2017 ONB!), `+Y = cross(N_strand, T_strand)`, `+Z = N_strand`.
-    // Incorporates GTA VI's `N_head` macro head shadowing (`a944b2f7 L5645`), crisp white Fresnel grazing `R` rim
-    // (eliminating the ginger-orange crown wash!), and matched 75/25 importance sampling for razor-sharp beards & curls.
-    float4 evalHair(const float3 wi, const float3 wo)
+    // Exact 1:1 GTA VI `a944b2f7 @40E8..@464C` Indirect Hair BRDF (Sky Dome / Room GI / Indirect Bounces):
+    // - Diffuse: `hairGiFactor * hairDiffAO * (1 - specWeight) * baseAlb * (wo.z / PI)`
+    // - Specular: `coatSpec` isotropic rough-GGX (`rough_ibl = 0.5*rawRough + 0.5 >= 0.5`, `F0_hair * specAO`)
+    // Matches Stock GTA VI's exact indirect hair albedo & sheen with ZERO sky-dome white/sandy washout!
+    float4 evalHairIndirect(const float3 wi, const float3 wo)
     {
-        if (abs(wi.z) < kMinCosTheta || abs(wo.z) < kMinCosTheta)
+        if (wi.z < kMinCosTheta || wo.z < kMinCosTheta)
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        float rawRough = clamp(darnerParam6, 0.045f, 1.0f);
+        float smoothness = 1.0f - rawRough;
+        float hairAoSqrt = sqrt(saturate(darnerAux));
+        float sinTheta_o = clamp(wi.x, -0.9999f, 0.9999f);
+        float sinTheta_o2 = saturate(sinTheta_o * sinTheta_o);
+        float cosTheta_o = sqrt(saturate(1.0f - sinTheta_o2));
+
+        float4 lut1 = t_HairLut1_FresnelPath.SampleLevel(s_LinearClampSampler, float2(sinTheta_o2, 0.5f), 0.0f);
+        float F = (lut1.a > 1e-4f) ? lut1.r : 0.0464609563f;
+
+        // Exact `a944b2f7 @4120..@42E4`:
+        float x = 1.0f - 0.5f * ((1.0f - F) + cosTheta_o);
+        float angleAtten = exp2(-7.21347523f * smoothness * x);
+        float hairGiFactor = lerp(K_1_PI, 1.0f, angleAtten);
+        float hairDiffAO = 0.91f * hairAoSqrt + 0.195f;
+        float aRaw = max(0.001f, rawRough * rawRough);
+        float specRoughM = lerp(0.65f * aRaw + 0.55f, 0.16f * aRaw + 1.4f, aRaw);
+        float specAO = (1.4f * hairAoSqrt + 0.3f) * specRoughM;
+
+        // Multiply `specAO` OUTSIDE `coatSpec.eval` so grazing Fresnel `F90` is properly occluded in grooves!
+        float3 spec = specAO * coatSpec.eval(wi, wo);
+        float specWEst = saturate(coatSpec.albedo.r * specAO * 1.15f);
+        float3 diff = (hairGiFactor * hairDiffAO * (1.0f - specWEst)) * baseAlbedo * (wo.z * K_1_PI);
+        return float4(max(diff + spec, 0.0f.xxx), Average(max(spec, 0.0f.xxx)));
+    }
+
+    // Exact 1:1 GTA VI `a944b2f732760372` / `e5a6ec7657990b89` 4-LUT Dual-Scattering Direct Hair BRDF:
+    // Called for direct sun & local lights (`g_DarnerNeeIsDirectLight == true`); sky dome & indirect bounces
+    // use `evalHairIndirect` above, matching GTA VI's exact two-BRDF architecture 1:1!
+    float4 evalHairDirect4Lut(const float3 wi, const float3 wo)
+    {
+        // Exact retail `a944b2f7:@003E18..@003F34` & `e5a6ec76:@0024E4..@0025EC`:
+        // `wWrap = detailFade * gbuf2.a`. On local lights (`detailFade = 0`), `wWrap = 0` so
+        // `macroFactor = 1.5 * saturate(dot(N_head, L)) * saturate(cosPhi + 1.0)` blocks lights
+        // behind the head cleanly; on direct RT Sun (`detailFade = 1`), `wWrap = gbuf2.a`.
+        float wWrap = saturate(g_DarnerNeeHairDetailFade) * base.diffTrans;
+        if (wWrap <= 0.004f && dot(nHeadLocal, wo) <= 1e-4f)
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
         float hairAO = saturate(darnerAux);
-        float rawRough = clamp(darnerParam6, 0.14f, 0.90f);
-        float smoothness = 1.0f - rawRough;
-        float f0Hair = clamp(base.specularReflection.albedo.r, 0.023f, 0.055f);
-        float nHeadDotL = dot(nHeadLocal, wo);
-        float macroAtten = 0.18f + 0.82f * saturate(nHeadDotL);
+        float rawRough = clamp(darnerParam6, 0.045f, 1.0f);
+        // Exact retail `a944b2f7:@000B70, @001D48..@001D6C`: `effRough = lerp(rawRough, 1.0, rec[+0x4C].hi8 / 255.0)`.
+        float effRough = lerp(rawRough, 1.0f, saturate(g_DarnerNeeHairMinRoughBoost));
 
-        // Exact Chiang 2016 Eq. 6 (`beta_n = 0.90`, `K = 0.0478501208`) internal fiber transmittance `T`.
-        float3 l2 = log2(max(1e-4f.xxx, baseAlbedo));
-        float3 T = exp2(-0.0478501208f * (l2 * l2) * 1.35f);
+        float sinTheta_o = clamp(wi.x, -0.9999f, 0.9999f);
+        float sinTheta_o2 = saturate(sinTheta_o * sinTheta_o);
+        float4 lut1 = t_HairLut1_FresnelPath.SampleLevel(s_LinearClampSampler, float2(sinTheta_o2, 0.5f), 0.0f);
+        if (!(lut1.a > 1e-4f))
+            return evalHairIndirect(wi, wo);
 
-        // Grazing/back-lit silhouette white Fresnel `R` rim + tight forward `TT` (matches Stock bright white crown rim!).
-        if (wo.z < 0.0f)
-        {
-            float fwd = pow(saturate(-dot(wi, wo)), 5.0f);
-            float rimGate = smoothstep(-0.45f, 0.05f, nHeadDotL);
-            // White cuticle grazing Fresnel rim dominates silhouette edges; subtle warm `TT` only at tight backlit peak.
-            float3 whiteRim = (0.38f * fwd * rimGate * (0.4f + 0.6f * hairAO) * abs(wo.z) * K_1_PI).xxx;
-            float3 tt = float3(0.0f, 0.0f, 0.0f);
-            if (base.pDiffuseTransmission > 0.0f)
-                tt = (1.0f - f0Hair) * (1.0f - f0Hair) * T * (0.35f * fwd * rimGate) * base.diffuseTransmission.eval(wi, wo);
-            return float4(max(whiteRim + tt, 0.0f.xxx), Average(whiteRim));
-        }
+        // Exact retail `a944b2f7 @09EC..@0A14`: `B_strand = cross(T_strand, N_strand) = -Y` in local frame!
+        float V_N = wi.z;
+        float V_B = -wi.y;
+        float sinTheta_i = clamp(wo.x, -0.9999f, 0.9999f);
+        float cosTheta_i = sqrt(saturate(1.0f - sinTheta_i * sinTheta_i));
+        float L_N = wo.z;
+        float L_B = -wo.y;
+        float sinPhi_o = clamp(V_B * rsqrt(max(1.1920929e-7f, 1.0f - sinTheta_o2)), -1.0f, 1.0f);
+        float cosPhi = clamp((L_N * V_N + L_B * V_B)
+            * rsqrt(max(1.1920929e-7f, (L_N * L_N + L_B * L_B) * (V_N * V_N + V_B * V_B))),
+            -1.0f, 1.0f);
 
-        // Front-hemisphere (`wo.z > 0`):
-        // 1. Exact GTA VI `a944b2f7` L5817-5938 strand-angle diffuse attenuation (`hairGiFactor * hairDiffAO * macroAtten`):
-        float sinTheta_o = clamp(wi.x, -0.999f, 0.999f);
-        float cosTheta_o = sqrt(saturate(1.0f - sinTheta_o * sinTheta_o));
-        float angleAtten = exp2(-7.2134752f * smoothness * (1.0f - 0.5f * ((1.0f - f0Hair) + cosTheta_o)));
-        float hairGiFactor = lerp(K_1_PI, 1.0f, angleAtten);
-        float hairDiffAo = clamp(0.82f * hairAO + 0.14f, 0.14f, 0.96f);
-        float3 diff = (1.0f - f0Hair) * (hairGiFactor * hairDiffAo * macroAtten) * base.diffuseReflection.eval(wi, wo);
+        float F = lut1.r;
+        float L_path = lut1.a;
 
-        // 2. Crisp cuticle-tilted white `R` highlight + tight Chiang `A_TRT` secondary glint around `T_strand` (`+X`).
-        float3 h = normalize(wi + wo);
-        float tDotH = h.x;
-        float tR = tDotH + 0.06f;   // -3.5 deg cuticle tilt (R shifts toward root)
-        float tTRT = tDotH - 0.08f; // +4.5 deg opposite shift (TRT shifts toward tip)
+        // Exact Chiang 2016 Eq. 6 (`0.0478501208 = ln(2) / d(beta_n=0.90)^2`) + live `LUT3` DualScale:
+        float3 l2 = log2(max(1e-7f.xxx, baseAlbedo));
+        float3 T = exp2(-0.0478501208f * (l2 * l2) * L_path);
+        float3 A_TT = (1.0f - F) * (1.0f - F) * T;
+        float3 FT = F * T;
+        float3 A_TRT = FT * A_TT;
+        float3 A_TRRT = (FT * A_TRT) / max(1e-4f.xxx, 1.0f - FT);
 
-        float sR = clamp(rawRough * 0.30f, 0.10f, 0.25f);
-        float sTRT = clamp(rawRough * 0.55f, 0.22f, 0.45f);
-        float mR = exp(-0.5f * (tR * tR) / (sR * sR)) * rcp(2.50662827f * sR);
-        float mTRT = exp(-0.5f * (tTRT * tTRT) / (sTRT * sTRT)) * rcp(2.50662827f * sTRT);
+        float scatterDensity = 0.4f * hairAO + 0.5f;
+        float3 dualScale = float3(
+            t_HairLut3_DualScale.SampleLevel(s_LinearClampSampler, float3(baseAlbedo.r, scatterDensity, rawRough), 0.0f),
+            t_HairLut3_DualScale.SampleLevel(s_LinearClampSampler, float3(baseAlbedo.g, scatterDensity, rawRough), 0.0f),
+            t_HairLut3_DualScale.SampleLevel(s_LinearClampSampler, float3(baseAlbedo.b, scatterDensity, rawRough), 0.0f));
 
-        float2 wiPerp = float2(wi.y, wi.z);
-        float2 woPerp = float2(-wo.y, wo.z);
-        float perpDen = rsqrt(max(1e-6f, dot(wiPerp, wiPerp) * dot(woPerp, woPerp)));
-        float cosAzim = saturate(dot(wiPerp, woPerp) * perpDen);
-        float azimFocus = 0.20f + 0.80f * (cosAzim * cosAzim);
+        // Live `LUT4` Longitudinal M_p (`r0`, `r1`, `r2` with exact Rockstar cuticle tilt baked in):
+        float r0 = effRough;
+        float r1 = 0.5f * r0 + 0.25f;
+        float r2 = 0.5f * r1 + 0.25f;
+        float2 uvM = float2(saturate(0.5f * sinTheta_i + 0.5f), saturate(0.5f * sinTheta_o + 0.5f));
+        float4 M0 = t_HairLut4_LongM.SampleLevel(s_LinearClampSampler, float3(uvM, r0), 0.0f);
+        float4 M1 = t_HairLut4_LongM.SampleLevel(s_LinearClampSampler, float3(uvM, r1), 0.0f);
+        float4 M2 = t_HairLut4_LongM.SampleLevel(s_LinearClampSampler, float3(uvM, r2), 0.0f);
 
-        float om = saturate(1.0f - saturate(dot(wo, h)));
-        float om2 = om * om;
-        // High grazing white Fresnel (`0.55`) delivers Stock's crisp white sunlit crown & curl ribbons!
-        float fresnelR = f0Hair + (0.55f - f0Hair) * (om2 * om2 * om);
-        float specAo = 0.25f + 0.75f * hairAO;
-        float rimSpec = max(wo.z, 0.22f * smoothstep(-0.20f, 0.35f, nHeadDotL));
+        // Live `LUT5` Azimuthal N_p (`30.5/63` & `32.5/63` half-texel seam guard, `cosTheta_i` baked in):
+        float uN = saturate(sinTheta_o2 * abs(sinTheta_o));
+        float wN = saturate(0.5f * sinPhi_o + 0.5f);
+        float tPhi = saturate(0.5f * cosPhi + 0.5f);
+        float3 N_A = t_HairLut5_AzimN.SampleLevel(s_LinearClampSampler, float3(uN, 0.484126985f * tPhi + 0.515873015f, wN), 0.0f).rgb;
+        float3 N_B = t_HairLut5_AzimN.SampleLevel(s_LinearClampSampler, float3(uN, 0.484126985f * tPhi,               wN), 0.0f).rgb;
 
-        float3 specR = (0.55f * fresnelR * mR * azimFocus * specAo * rimSpec * K_1_PI).xxx;
-        // Restrained warm `A_TRT` attenuated by `macroAtten` so shadow side never turns orange!
-        float3 aTrt = f0Hair * (1.0f - f0Hair) * (1.0f - f0Hair) * (T * T);
-        float3 specTRT = aTrt * (0.75f * mTRT * (0.45f + 0.55f * azimFocus) * specAo * macroAtten * wo.z * K_1_PI);
+        float N_R_1   = lerp(N_A.r, K_1_PI * cosTheta_i, 0.333f);
+        float N_R_0   = lerp(N_B.r, N_R_1,               0.333f);
+        float N_TT_1  = N_A.g;
+        float N_TT_0  = lerp(N_B.g, N_A.g,               0.333f);
+        float N_TRT_1 = lerp(N_A.b, cosTheta_i,          0.25f);
+        float N_TRT_0 = lerp(N_B.b, N_TRT_1,             0.25f);
 
-        float3 spec = max(specR + specTRT, 0.0f.xxx);
-        return float4(max(diff, 0.0f.xxx) + spec, Average(spec));
+        float inv2Pi = 0.5f * K_1_PI;
+        float3 S1 = A_TT * scatterDensity;
+        float3 S2 = S1 * S1;
+        float  specR      = (M0.r * F) * N_R_0;
+        float3 order0_col = A_TT * (M0.g * N_TT_0) + A_TRT * (M0.b * N_TRT_0) + A_TRRT * (inv2Pi * M0.a);
+        float3 order1     = F * (M1.r * N_R_1) + A_TT * (M1.g * N_TT_1) + A_TRT * (M1.b * N_TRT_1) + A_TRRT * (inv2Pi * M1.a);
+        float3 order2     = inv2Pi * (F * M2.r + A_TT * M2.g + A_TRT * M2.b + A_TRRT * M2.a + S2 * cosTheta_i);
+        float3 scatterCol = (order0_col + S1 * order1 + S2 * order2) * dualScale;
+
+        // Exact retail `e5a6ec76 @2570..@25EC` & `a944b2f7 @3F00..@3F34` macroFactor + `@0038F4..@003EA0`
+        // Karis `areaNorm` (`v87 = max(0.001, effRough^2)`, `r0Karis = v87 + 0.1`, `angR = f16(rec[+0x4A]) / d`)
+        // & `kind=3` Rect `v100` ratio (`PI / (w58 * Area)`).
+        float ndotlHead = saturate(dot(nHeadLocal, wo));
+        float macroFactor = (1.5f - 0.5f * wWrap) * ((1.0f - wWrap) * ndotlHead * saturate(cosPhi + 1.0f) + wWrap);
+        float v87 = max(0.001f, effRough * effRough);
+        float r0Karis = v87 + 0.1f;
+        float numKaris = 1.001f * r0Karis * r0Karis;
+        float angR = max(g_DarnerNeeHairEmitRadius, 0.0f) / max(g_DarnerNeeHairDist, 0.05f);
+        float areaNorm = g_DarnerNeeHairRectScale * (numKaris / ((0.25f * angR) * (angR + 3.0f * r0Karis) + numKaris));
+        float mf = macroFactor * areaNorm;
+        float3 totalCol = max((specR.xxx + scatterCol) * mf, 0.0f.xxx);
+        return float4(totalCol, max(specR * mf, 0.0f));
+    }
+
+    float4 evalHair(const float3 wi, const float3 wo)
+    {
+        if (g_DarnerNeeIsDirectLight)
+            return evalHairDirect4Lut(wi, wo);
+        return evalHairIndirect(wi, wo);
     }
 
     float4 eval(const float3 wi, const float3 wo)
@@ -262,20 +451,22 @@ struct DarnerFalcorBSDF
         {
             return evalHair(wi, wo);
         }
-        if (darnerClass == DARNER_BSDF_CLASS_SKIN)
+        if (darnerClass == DARNER_BSDF_CLASS_SKIN || (darnerClass == DARNER_BSDF_CLASS_HAZE && pCoatSpec > 0.0f))
         {
             float3 diffuse = 0.0f;
             float3 specular = 0.0f;
-            // Exact `TL_PS_PBR_MATERIAL_SKIN`: 100% full front-hemisphere diffuse (NEVER `(1 - diffTrans)`!)
+            // Exact `TL_PS_PBR_MATERIAL_SKIN` & `TL_PS_PBR_MATERIAL_HAZE` (`be640574`):
+            // Full front diffuse + primary GGX lobe + secondary `coatSpec` GGX lobe.
             if (base.pDiffuseReflection > 0.0f && wo.z > kMinCosTheta)
                 diffuse += (1.0f - base.specTrans) * base.diffuseReflection.eval(wi, wo);
             // Direct backlit Burley transmission (`Extra4.a > 0` on thin ears/nostril rims, `wo.z < 0`):
             if (skinBackTrans > 0.0f && wo.z < -kMinCosTheta)
             {
-                // Exact `01999631` modified Henyey-Greenstein (g = 0.5) backlit SSS phase function.
+                // Exact `01999631 @28A8..@2C60` & `@5670..@5A54`: `baseAlb * tBurley * (0.171820074 * phase) * saturate(-wo.z)`
+                // (NO extra `1/PI` and NO extra `Extra4.a` multiply — `0.171820074` already normalizes the phase!).
                 float vDotL = dot(wi, wo);
-                float phase = 0.171820074f * (0.75f * pow(max(1e-4f, 1.25f + vDotL), -1.5f) + 2.0f);
-                diffuse += (1.0f - base.specTrans) * skinBackTrans * base.diffuseTransmission.eval(wi, wo) * phase;
+                float phase = 0.171820074f * (0.74999994f * pow(max(1e-4f, 1.25f + vDotL), -1.5f) + 2.0f);
+                diffuse += (1.0f - base.specTrans) * base.diffuseTransmission.albedo * (phase * abs(wo.z));
             }
             if (base.pSpecularReflection > 0.0f)
                 specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
@@ -283,40 +474,124 @@ struct DarnerFalcorBSDF
                 specular += (1.0f - base.specTrans) * coatSpec.eval(wi, wo);
             return float4(diffuse + specular, Average(specular));
         }
-        if (darnerClass == DARNER_BSDF_CLASS_WETCOAT && pCoatSpec > 0.0f)
+        if (DarnerIsCoatClass(darnerClass) && pCoatSpec > 0.0f)
         {
             if (min(wi.z, wo.z) < kMinCosTheta)
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
-            // Exact `05a8a301` water-film & `TL_PS_PBR_MATERIAL_EYE` wet cornea Fresnel & under-coat transmission!
+            // Exact `05a8a301` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89` clearcoat Fresnel + transmission!
+            float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
             float3 h = normalize(wi + wo);
             float om = saturate(1.0f - saturate(dot(wo, h)));
             float om2 = om * om;
-            float fWater = 0.025f + 0.975f * (om2 * om2 * om);
-            float tWater = 1.0f - fWater * darnerAux;
+            float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
+            float tCoat = 1.0f - fCoat * darnerAux;
 
             float3 diffuse = 0.0f;
             float3 specular = 0.0f;
             if (base.pDiffuseReflection > 0.0f)
-                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * tWater;
+                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * tCoat;
             if (base.pSpecularReflection > 0.0f)
-                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * tWater;
+                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * tCoat;
             specular += darnerAux * coatSpec.eval(wi, wo);
             return float4(diffuse + specular, Average(specular));
         }
-        return base.eval(wi, wo);
+        if (darnerClass == DARNER_BSDF_CLASS_SHEEN || darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
+        {
+            // Shared exact retail Burley/HG backlit cloth & frosted-transmission evaluator:
+            //   - `SHEEN` (`78a7a69c077ecfdc`, `matId 7/18/19/20`): Estevez-Kulla Charlie sheen +
+            //     `sheenAtten`-conserved base GGX/diffuse + Burley/HG backlit (`wo.z < 0`).
+            //   - `BLURTRANS` (`0e44bcc54eaebe5f`, `matId 28`): front diffuse/GGX + frosted `Extra4.rgb`
+            //     & Burley/HG backlit (`wo.z < 0`).
+            if (wi.z < kMinCosTheta)
+                return float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (wo.z > kMinCosTheta)
+            {
+                float4 baseVal = base.eval(wi, wo);
+                if (darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
+                    return baseVal;
+
+                float sRough = clamp(darnerParam6, 0.045f, 1.0f);
+                float alphaSheen = max(0.001f, sRough * sRough);
+                float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+                float sheenAtten = max(0.0f, 1.0f - maxSheen * DarnerCharlieDirAlbedo(wi.z, sRough));
+
+                float3 specSheen = float3(0.0f, 0.0f, 0.0f);
+                if (maxSheen > 1e-4f)
+                {
+                    float3 h = normalize(wi + wo);
+                    float nDotH = saturate(h.z);
+                    float sin2H = max(1.0f - nDotH * nDotH, 1e-6f);
+                    float invAlpha = 1.0f / alphaSheen;
+                    float dCharlie = (2.0f + invAlpha) * pow(sin2H, 0.5f * invAlpha) * (0.5f * K_1_PI);
+                    float lamSum = DarnerCharlieLambdaSum(wi.z, wo.z, alphaSheen);
+                    float denomC = max(1e-4f, 4.0f * wi.z * wo.z * (1.0f + lamSum));
+                    specSheen = sheenColor * (dCharlie * wo.z / denomC);
+                }
+                return float4(baseVal.rgb * sheenAtten + specSheen, baseVal.a * sheenAtten + Average(specSheen));
+            }
+            if (wo.z < -kMinCosTheta && darnerAux > 0.004f)
+            {
+                float trans = darnerAux;
+                float burleyT = darnerParam6;
+                if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
+                {
+                    float trans2 = saturate(2.0f * trans);
+                    float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
+                    burleyT = 0.25f * u * (u * u + 3.0f);
+                }
+                float g = 0.9f * saturate(2.0f * (trans - 0.5f));
+                float cosTheta = dot(-wi, wo);
+                float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * cosTheta);
+                float phaseHG = (1.0f - 0.9204226f * g) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
+                    return float4(baseAlbedo * (burleyT * K_1_PI * phaseHG * 0.25f * abs(wo.z)), 0.0f);
+                if (base.pDiffuseTransmission > 0.0f)
+                {
+                    float backWeight = saturate(0.35f + 0.65f * burleyT * phaseHG * 0.25f);
+                    return float4((1.0f - base.specTrans) * base.diffuseTransmission.eval(wi, wo) * backWeight, 0.0f);
+                }
+            }
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        float4 v = base.eval(wi, wo);
+        if (g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > 0.05f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
+        {
+            // Exact retail `d45b2b89:@003578..@0035d4` Karis sphere area-light specular energy normalization
+            // for wide `!hasRtShadow` bulbs shrunk to a pinhole `r_proxy` (`li=1`, `0.34m -> 0.015m`):
+            // softens specular peak by `(alpha / (alpha + r/(2*dist)))^2` while conserving 100% of diffuse!
+            float a = max(base.specularReflection.alpha, 0.01f);
+            float aPrime = saturate(a + g_DarnerNeeTrueRadius / max(2.0f * g_DarnerNeeHairDist, 0.05f));
+            float karisScale = (a / aPrime) * (a / aPrime);
+            float3 specVal = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
+            float3 diffVal = v.rgb - specVal;
+            float3 specNorm = specVal * karisScale;
+            return float4(diffVal + specNorm, Average(specNorm));
+        }
+        return v;
+    }
+
+    float2 darnerSheenLobeProbs()
+    {
+        float pTrans = (darnerAux > 0.004f) ? clamp(0.65f * saturate(2.0f * darnerAux), 0.18f, 0.50f) : 0.0f;
+        float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+        float pUni = (maxSheen > 1e-4f) ? (clamp(maxSheen * 0.40f, 0.06f, 0.30f) * (1.0f - pTrans)) : 0.0f;
+        return float2(pTrans, pUni);
     }
 
     float evalPdf(const float3 wi, const float3 wo)
     {
+        const float inv2Pi = 0.5f * K_1_PI;
         if (darnerClass == DARNER_BSDF_CLASS_HAIR)
         {
-            if (wo.z < -kMinCosTheta)
-                return 0.05f * abs(wo.z) * K_1_PI;
-            if (wo.z <= kMinCosTheta)
-                return 0.0f;
-            float pDiff = wo.z * K_1_PI;
-            float pSpec = base.specularReflection.evalPdf(wi, wo);
-            return 0.72f * pDiff + 0.28f * pSpec;
+            // Exact matched unbiased mixture PDF (`0.15` uniform hemisphere + `0.85` cosine/GGX):
+            // 100% matched to `sample()` on `wo.z > 0` for unbiased sky/GI MIS while preventing
+            // `evalHairDirect4Lut / evalPdf` 10,000x grazing fireflies when `wo.z -> 0` or `wo.z < 0`!
+            const float pCyl = 0.15f;
+            if (wo.z > kMinCosTheta)
+                return pCyl * inv2Pi + (1.0f - pCyl) * (pBaseScale * (wo.z * K_1_PI) + pCoatSpec * coatSpec.evalPdf(wi, wo));
+            if (wo.z < -kMinCosTheta && base.diffTrans > 0.004f)
+                return 0.15f * base.diffTrans * inv2Pi;
+            return 0.0f;
         }
         if (darnerClass == DARNER_BSDF_CLASS_SKIN && skinBackTrans > 0.0f && wo.z < -kMinCosTheta)
         {
@@ -324,7 +599,19 @@ struct DarnerFalcorBSDF
             // selects the bright backlit sun behind thin ears/nostrils while keeping near-1.0 NEE MIS!
             return 0.08f * skinBackTrans * abs(wo.z) * K_1_PI;
         }
-        if ((darnerClass == DARNER_BSDF_CLASS_SKIN || darnerClass == DARNER_BSDF_CLASS_WETCOAT) && pCoatSpec > 0.0f)
+        if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
+        {
+            float2 sp = darnerSheenLobeProbs();
+            float pTrans = sp.x;
+            float pUni = sp.y;
+            float pBase = max(1.0f - pTrans - pUni, 1e-5f);
+            if (wo.z < -kMinCosTheta)
+                return (pTrans > 0.0f) ? (pTrans * abs(wo.z) * K_1_PI) : 0.0f;
+            if (wo.z > kMinCosTheta)
+                return pUni * inv2Pi + pBase * base.evalPdf(wi, wo);
+            return 0.0f;
+        }
+        if ((darnerClass == DARNER_BSDF_CLASS_SKIN || DarnerIsCoatClass(darnerClass) || darnerClass == DARNER_BSDF_CLASS_HAZE) && pCoatSpec > 0.0f)
         {
             return pBaseScale * base.evalPdf(wi, wo) + pCoatSpec * coatSpec.evalPdf(wi, wo);
         }
@@ -344,107 +631,135 @@ struct DarnerFalcorBSDF
             return base.sample(wi, wo, pdf, weight, lobe, lobeP, preGeneratedSample);
         }
 
+        const float inv2Pi = 0.5f * K_1_PI;
         if (darnerClass == DARNER_BSDF_CLASS_HAIR)
         {
-            // Matched 72% cosine diffuse + 28% GGX specular importance sampling on hair/beards!
-            // Fixes the catastrophic 1-spp variance bug where `FalcorBSDF` put 85-97% of bounce rays
-            // into isotropic GGX specular on dark brown hair/beards (causing DLSS-RR blotching!).
+            // Unbiased 3-lobe importance sampler (`0.15` uniform hemisphere + `0.85` cosine/coatSpec):
+            // 100% matched to `evalPdf` on `wo.z > 0` for unbiased sky-dome MIS & zero grazing hair fireflies!
             wo = float3(0.0f, 0.0f, 0.0f);
             weight = float3(0.0f, 0.0f, 0.0f);
             pdf = 0.0f;
             lobe = (uint)LobeType::DiffuseReflection;
-            lobeP = 0.72f;
+            lobeP = pBaseScale;
             if (wi.z < kMinCosTheta)
                 return false;
+            const float pCyl = 0.15f;
+            const float pRem = 1.0f - pCyl;
+            const float pDiffCut = pCyl + pRem * pBaseScale;
             float uSel = preGeneratedSample.z;
-            if (uSel < 0.72f)
+            if (uSel < pCyl)
+            {
+                float z = clamp(preGeneratedSample.x, kMinCosTheta, 1.0f);
+                float r = sqrt(max(0.0f, 1.0f - z * z));
+                float phi = 6.283185307f * preGeneratedSample.y;
+                wo = float3(r * cos(phi), r * sin(phi), z);
+                lobe = (uint)LobeType::DiffuseReflection;
+                lobeP = pCyl;
+                pdf = pCyl * inv2Pi + pRem * (pBaseScale * (wo.z * K_1_PI) + pCoatSpec * coatSpec.evalPdf(wi, wo));
+            }
+            else if (uSel < pDiffCut)
             {
                 float dPdf = 0.0f;
                 wo = sample_cosine_hemisphere_concentric(preGeneratedSample.xy, dPdf);
-                if (wo.z < kMinCosTheta)
+                if (wo.z <= kMinCosTheta)
                     return false;
                 lobe = (uint)LobeType::DiffuseReflection;
-                lobeP = 0.72f;
-                pdf = 0.72f * dPdf + 0.28f * base.specularReflection.evalPdf(wi, wo);
+                lobeP = pRem * pBaseScale;
+                pdf = pCyl * inv2Pi + pRem * (pBaseScale * dPdf + pCoatSpec * coatSpec.evalPdf(wi, wo));
             }
             else
             {
                 float3 sSample = preGeneratedSample.xyz;
-                sSample.z = clamp((uSel - 0.72f) * (1.0f / 0.28f), 0.0f, cOneMinusEpsilon);
+                sSample.z = clamp((uSel - pDiffCut) / max(pRem * pCoatSpec, 1e-4f), 0.0f, cOneMinusEpsilon);
                 float sPdf = 0.0f;
                 float3 sWeight = 0.0f;
                 float sLobeP = 0.0f;
-                if (!base.specularReflection.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample) || wo.z < kMinCosTheta)
+                if (!coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample) || wo.z <= kMinCosTheta)
                     return false;
                 lobe = (uint)LobeType::SpecularReflection;
-                lobeP = 0.28f;
-                pdf = 0.72f * (wo.z * K_1_PI) + 0.28f * sPdf;
+                lobeP = pRem * pCoatSpec;
+                pdf = pCyl * inv2Pi + pRem * (pBaseScale * (wo.z * K_1_PI) + pCoatSpec * sPdf);
             }
             if (!(pdf > 1e-5f))
                 return false;
-            float3 fCos = evalHair(wi, wo).rgb;
-            weight = min(fCos / pdf, float3(6.0f, 6.0f, 6.0f));
+            float3 fVal = evalHairIndirect(wi, wo).rgb;
+            weight = min(fVal / pdf, float3(8.0f, 8.0f, 8.0f));
             return all(isfinite(weight));
         }
 
-        // Skin (`class == 2`) & WetCoat (`class == 3`): exact two-lobe mixture sampling across `base` + `coatSpec`.
+        // Skin (`class == 2`), WetCoat (`class == 3`), Clearcoat (`4`), Haze (`6`), and backlit
+        // Sheen/Translucent (`5`): single shared `base.sample` path (zero duplicate inlining!).
         wo = float3(0.0f, 0.0f, 0.0f);
         weight = float3(0.0f, 0.0f, 0.0f);
         pdf = 0.0f;
         lobe = (uint)LobeType::DiffuseReflection;
         lobeP = 0.0f;
 
-        if (pCoatSpec > 0.0f)
+        float2 sp = (darnerClass == DARNER_BSDF_CLASS_SHEEN) ? darnerSheenLobeProbs() : float2(0.0f, 0.0f);
+        float sheenTransP = sp.x;
+        float sheenUniP = sp.y;
+        float uSel = preGeneratedSample.z;
+        if (sheenTransP > 0.0f && uSel < sheenTransP)
         {
-            float uSel = preGeneratedSample.z;
-            if (uSel < pCoatSpec)
-            {
-                float3 sSample = preGeneratedSample.xyz;
-                sSample.z = clamp(uSel / pCoatSpec, 0.0f, cOneMinusEpsilon);
-                float sPdf = 0.0f;
-                float3 sWeight = 0.0f;
-                float sLobeP = 0.0f;
-                bool valid = coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample);
-                if (!valid)
-                    return false;
-                pdf = pCoatSpec * sPdf + pBaseScale * base.evalPdf(wi, wo);
-                lobeP = pCoatSpec * sLobeP;
-                if (!(pdf > 1e-6f))
-                    return false;
-                weight = min(eval(wi, wo).rgb / pdf, float3(16.0f, 16.0f, 16.0f));
-                return all(isfinite(weight));
-            }
-            else
-            {
-#if !RecycleSelectSamples
-                float4 bSample = preGeneratedSample;
-                bSample.z = clamp((uSel - pCoatSpec) / max(pBaseScale, 1e-5f), 0.0f, cOneMinusEpsilon);
-#else
-                float3 bSample = preGeneratedSample;
-                bSample.z = clamp((uSel - pCoatSpec) / max(pBaseScale, 1e-5f), 0.0f, cOneMinusEpsilon);
-#endif
-                float bPdf = 0.0f;
-                float3 bWeight = 0.0f;
-                float bLobeP = 0.0f;
-                bool valid = base.sample(wi, wo, bPdf, bWeight, lobe, bLobeP, bSample);
-                if (!valid)
-                    return false;
-                pdf = pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wi, wo);
-                lobeP = pBaseScale * bLobeP;
-                if (!(pdf > 1e-6f))
-                    return false;
-                weight = min(eval(wi, wo).rgb / pdf, float3(16.0f, 16.0f, 16.0f));
-                return all(isfinite(weight));
-            }
+            float tPdf = 0.0f;
+            wo = sample_cosine_hemisphere_concentric(preGeneratedSample.xy, tPdf);
+            wo.z = -wo.z;
+            if (wo.z > -kMinCosTheta || !(tPdf > 1e-6f))
+                return false;
+            pdf = sheenTransP * tPdf;
+            lobe = (uint)LobeType::DiffuseTransmission;
+            lobeP = sheenTransP;
+        }
+        else if (sheenUniP > 0.0f && uSel < sheenTransP + sheenUniP)
+        {
+            float z = clamp(preGeneratedSample.x, kMinCosTheta, 1.0f);
+            float r = sqrt(max(0.0f, 1.0f - z * z));
+            float phi = 6.283185307f * preGeneratedSample.y;
+            wo = float3(r * cos(phi), r * sin(phi), z);
+            float pBase = max(1.0f - sheenTransP - sheenUniP, 1e-5f);
+            pdf = sheenUniP * inv2Pi + pBase * base.evalPdf(wi, wo);
+            lobe = (uint)LobeType::SpecularReflection;
+            lobeP = sheenUniP;
+        }
+        else if (pCoatSpec > 0.0f && uSel < pCoatSpec)
+        {
+            float3 sSample = preGeneratedSample.xyz;
+            sSample.z = clamp(uSel / pCoatSpec, 0.0f, cOneMinusEpsilon);
+            float sPdf = 0.0f;
+            float3 sWeight = 0.0f;
+            float sLobeP = 0.0f;
+            if (!coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample))
+                return false;
+            pdf = pCoatSpec * sPdf + pBaseScale * base.evalPdf(wi, wo);
+            lobeP = pCoatSpec * sLobeP;
         }
         else
         {
-            bool valid = base.sample(wi, wo, pdf, weight, lobe, lobeP, preGeneratedSample);
-            if (!valid || !(pdf > 1e-6f))
+            float skipP = (sheenTransP + sheenUniP > 0.0f) ? (sheenTransP + sheenUniP) : pCoatSpec;
+            float keepP = max(1.0f - skipP, 1e-5f);
+#if !RecycleSelectSamples
+            float4 bSample = preGeneratedSample;
+            if (skipP > 0.0f)
+                bSample.z = clamp((uSel - skipP) / keepP, 0.0f, cOneMinusEpsilon);
+#else
+            float3 bSample = preGeneratedSample;
+            if (skipP > 0.0f)
+                bSample.z = clamp((uSel - skipP) / keepP, 0.0f, cOneMinusEpsilon);
+#endif
+            float bPdf = 0.0f;
+            float3 bWeight = 0.0f;
+            float bLobeP = 0.0f;
+            if (!base.sample(wi, wo, bPdf, bWeight, lobe, bLobeP, bSample))
                 return false;
-            weight = min(eval(wi, wo).rgb / pdf, float3(16.0f, 16.0f, 16.0f));
-            return all(isfinite(weight));
+            pdf = (pCoatSpec > 0.0f)
+                ? (pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wi, wo))
+                : (sheenUniP * inv2Pi + keepP * bPdf);
+            lobeP = keepP * bLobeP;
         }
+        if (!(pdf > 1e-6f))
+            return false;
+        weight = min(eval(wi, wo).rgb / pdf, float3(16.0f, 16.0f, 16.0f));
+        return all(isfinite(weight));
     }
 
     void evalDeltaLobes(const float3 wi, out DeltaLobe deltaLobes[cMaxDeltaLobes], out int deltaLobeCount, out float nonDeltaPart)
@@ -582,7 +897,10 @@ struct StandardBSDF
 
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
         result.wo = shadingData.FromLocal(woLocal);
-        result.weight = min((bsdf.eval(wiLocal, woLocal).rgb) / result.pdf, float3(16.0f, 16.0f, 16.0f));
+        float3 refEval = (bsdf.darnerClass == DARNER_BSDF_CLASS_HAIR)
+            ? bsdf.evalHairIndirect(wiLocal, woLocal).rgb
+            : bsdf.eval(wiLocal, woLocal).rgb;
+        result.weight = min(refEval / result.pdf, float3(16.0f, 16.0f, 16.0f));
         result.lobe = (uint)(woLocal.z > 0.f ? (uint)LobeType::DiffuseReflection : (uint)LobeType::DiffuseTransmission);
         return true;
     }

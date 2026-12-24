@@ -2,9 +2,10 @@
 # before launching Darner RTXPT v2 interactively, so GTA VI autosaves never pollute restarts.
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015")]
+    [ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch1-sarc0000", "ch1-sarc0001", "ch1-sarc0002", "ch1-sarc0003", "ch1-sarc0004", "ch1-sarc0005", "ch1-sarc0006", "ch1-sarc0007", "ch1-sarc0008", "ch1-sarc0009", "ch1-sarc0010", "ch1-sarc0011", "ch1-sarc0012", "ch1-sarc0013", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015")]
     [string]$Scene,
     [string]$Profile = "neeat",
+    [switch]$NoRrDebug,
     [string[]]$ExtraEnv = @()
 )
 
@@ -20,9 +21,17 @@ $tmpData   = Join-Path $playDir "data"
 $testHome  = Join-Path $gameRoot ".tmp\rtxpt-test-home"
 $cacheDir  = Join-Path $env:LOCALAPPDATA "darner\cache-next"
 if (-not (Test-Path $cacheDir)) { $cacheDir = Join-Path $env:LOCALAPPDATA "darner\cache" }
-$dlssDir   = Join-Path $env:LOCALAPPDATA "darner\nvidia-sdk\Streamline\bin\x64"
-if (-not (Test-Path $dlssDir)) { $dlssDir = Join-Path $gameRoot "nvidia-rt\Streamline\bin\x64" }
+$rrDebugDir = Join-Path $gameRoot ".tmp\dlss-rr-debug"
+$dlssDir    = if (-not $NoRrDebug -and (Test-Path (Join-Path $rrDebugDir "nvngx_dlssd.dll"))) {
+    Write-Host ("Using DLSS-RR DEBUG development DLLs from: {0}" -f $rrDebugDir)
+    $rrDebugDir
+} else {
+    $d = Join-Path $env:LOCALAPPDATA "darner\nvidia-sdk\Streamline\bin\x64"
+    if (-not (Test-Path $d)) { $d = Join-Path $gameRoot "nvidia-rt\Streamline\bin\x64" }
+    $d
+}
 $profSrc   = Join-Path $gameRoot ".tmp\rtxpt-clean-saves\0009000000000001\00000000-0000-0000-0000-00007952987a\SettingsProfileSettings~0b4e25fca06268d0"
+$ch1Saves  = Join-Path $wsRoot "Chapter 1 Missions 1-19\saves"
 $ch2Saves  = Join-Path $wsRoot "Chapter 2 - Can control both characters\saves"
 
 # ALWAYS wipe previous play data so autosaves (e.g. SARC0015) from earlier sessions are never loaded!
@@ -36,18 +45,15 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
 } else {
     $dstSave = Join-Path $tmpData "7952987A\saves"
     New-Item -ItemType Directory -Force -Path (Split-Path $dstSave) | Out-Null
-    $saveSrc = if ($Scene -eq "night-deck") { Join-Path $gameRoot ".tmp\rtxpt-clean-saves" } else { $ch2Saves }
-    $onlyPat = switch ($Scene) {
-        "night-deck"   { "^SARC0015" }
-        "ch2-sarc0000" { "^SARC0000" }
-        "ch2-sarc0001" { "^SARC0001" }
-        "ch2-sarc0002" { "^SARC0002" }
-        "ch2-sarc0003" { "^SARC0003" }
-        "ch2-sarc0004" { "^SARC0004" }
-        "ch2-sarc0005" { "^SARC0005" }
-        "ch2-sarc0006" { "^SARC0006" }
-        "ch2-sarc0015" { "^SARC0015" }
-        default        { "^SARC0003" }
+    $saveSrc = if ($Scene -eq "night-deck") { Join-Path $gameRoot ".tmp\rtxpt-clean-saves" }
+               elseif ($Scene -like "ch1-*") { $ch1Saves }
+               else { $ch2Saves }
+    $onlyPat = if ($Scene -eq "night-deck") {
+        "^SARC0015"
+    } elseif ($Scene -match 'sarc(\d{4})$') {
+        "^SARC$($matches[1])"
+    } else {
+        "^SARC0003"
     }
     Copy-Item -Recurse -Force $saveSrc $dstSave
     Get-ChildItem -Recurse -Directory $tmpData | Where-Object { $_.Name -match '^SARC\d+' -and $_.Name -notmatch $onlyPat } | Remove-Item -Recurse -Force

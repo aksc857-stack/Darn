@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "description": "Hard quantitative PASS/FAIL thresholds and monotonic non-regression baselines for the 8 RTXPT v2 transformation oracles.",
+  "canonical_scenes": [
+    "ch1-sarc0000",
+    "ch1-sarc0001",
+    "ch2-sarc0006",
+    "night-drive"
+  ],
+  "thresholds": {
+    "oracle1_coverage": {
+      "max_unhandled_primary_mats": 0,
+      "max_secondary_fallback_pct": 0.5,
+      "max_hash_overflows": 0
+    },
+    "oracle2_per_matid": {
+      "max_mae_pt_vs_ref": 0.035,
+      "max_mae_ref_vs_stock": 0.085,
+      "max_delta_albedo": 0.015,
+      "max_delta_roughness": 0.020,
+      "max_nan_inf": 0,
+      "min_pixels_per_matid": 256
+    },
+    "oracle3_light_leaks": {
+      "ref_dark_threshold": 0.04,
+      "bleed_ratio_threshold": 2.0,
+      "bleed_abs_bias": 0.015,
+      "max_sharc_bleed_pct": 0.05,
+      "max_direct_leak_pct": 0.15
+    },
+    "oracle4_motion_flicker": {
+      "max_global_delta": 0.018,
+      "max_skin_delta": 0.022,
+      "max_tv_odd_even_delta": 0.020,
+      "max_water_delta": 0.025
+    },
+    "oracle5_headlight_trail": {
+      "max_trail_ratio": 0.03,
+      "max_trail_decay_frames": 1,
+      "max_centroid_offset_px": 12.0
+    },
+    "oracle6_seams_haze_water": {
+      "max_glass_edge_seam": 0.025,
+      "max_haze_floor_delta": 0.015,
+      "max_water_sss_delta_e": 4.0,
+      "max_delta_ev": 0.15,
+      "max_stage3_black_holes": 0
+    },
+    "oracle7_mode_switch": {
+      "max_stock_drift_mae": 0.010,
+      "max_neeat_drift_mae": 0.012,
+      "max_fps_drift_pct": 5.0
+    },
+    "oracle8_perf_and_dxil": {
+      "max_fill_rgs_bytes": 61440,
+      "max_fill_chs_bytes": 220160,
+      "min_fps_ratio_vs_stock": 0.95,
+      "require_dlss_rr_log": true
+    },
+    "oracle9_perceptual_material_parity": {
+      "min_pixels_per_matid": 2000,
+      "max_median_ev_delta": 0.85,
+      "max_kurtosis_ratio": 2.60,
+      "max_chroma_drift": 0.065,
+      "min_png_contrast_ratio": 0.72,
+      "min_png_grad_ratio": 0.65,
+      "max_png_mat_mae": 0.085
+    }
+  },
+  "baselines": {
+    "ch1-sarc0000": {
+      "tag": "arch2a-s11",
+      "stock_fps": 19.12,
+      "neeat_fps": 36.71,
+      "fps_ratio": 1.92,
+      "water_sss_delta_e": 2.523,
+      "delta_ev": 0.1032,
+      "sharc_bleed_pct": 0.0,
+      "direct_leak_pct": 0.0,
+      "stage3_black_holes": 0,
+      "dred_errors": 0
+    },
+    "ch1-sarc0001": {
+      "tag": "arch2a-s11",
+      "stock_fps": 20.67,
+      "neeat_fps": 35.39,
+      "fps_ratio": 1.7121,
+      "delta_ev": 0.0011,
+      "haze_floor_delta": 0.00041,
+      "global_luma_jump": 0.41,
+      "stage3_black_holes": 0,
+      "dred_errors": 0
+    },
+    "car-palms": {
+      "tag": "arch2a-s11",
+      "stock_fps": 23.51,
+      "neeat_fps": 54.12,
+      "fps_ratio": 2.302,
+      "sharc_bleed_pct": 0.0072,
+      "direct_leak_pct": 0.0,
+      "delta_ev": 0.1371,
+      "haze_floor_delta": 0.00469,
+      "stage3_black_holes": 0,
+      "dred_errors": 0
+    },
+    "ch2-sarc0006": {
+      "tag": "arch2a-dred",
+      "stock_fps": 18.98,
+      "neeat_fps": 31.86,
+      "fps_ratio": 1.6786,
+      "sharc_bleed_pct": 0.0,
+      "direct_leak_pct": 0.00315,
+      "glass_edge_seam": 0.00371,
+      "delta_ev": 0.0816,
+      "stage3_black_holes": 0,
+      "dred_errors": 0
+    },
+    "night-deck": {
+      "tag": "arch2a-s11",
+      "stock_fps": 18.51,
+      "neeat_fps": 36.14,
+      "fps_ratio": 1.9525,
+      "worst_mae_pt_vs_ref": 0.0049,
+      "worst_mae_vs_stock": 0.01014,
+      "water_sss_delta_e": 0.436,
+      "glass_edge_seam": 0.0011,
+      "neeat_switch_mae": 0.00665,
+      "stage3_black_holes": 0,
+      "dred_errors": 0
+    }
+  }
+}

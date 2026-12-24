@@ -74,9 +74,58 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+#[derive(Default, Clone, Debug)]
+pub struct Options {
+    pub verbose: bool,
+    pub disasm: bool,
+    pub filter_hash: Option<String>,
+    pub filter_name: Option<String>,
+    pub out: Option<PathBuf>,
+}
+
+fn split_patterns(raw: Option<&str>, strip_hex_prefix: bool) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            if strip_hex_prefix {
+                t.strip_prefix("0x").unwrap_or(&t).to_owned()
+            } else {
+                t
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(96));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        out
+    }
+}
+
+pub fn run(paths: Vec<PathBuf>, opts: Options) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let hash_filters = split_patterns(opts.filter_hash.as_deref(), true);
+    let name_filters = split_patterns(opts.filter_name.as_deref(), false);
+    if let Some(ref out_dir) = opts.out {
+        std::fs::create_dir_all(out_dir)?;
+    }
     let mut t = Totals::default();
+    let mut written_files = 0usize;
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -95,21 +144,50 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             };
             let mut found_here = 0;
             for source in sources(&data) {
+                // Fast pre-filter on SGD5 record name before unpacking/decoding when `--filter-name` is set.
+                let label = source.label();
+                if !name_filters.is_empty() {
+                    let label_lc = label.to_ascii_lowercase();
+                    if !name_filters.iter().any(|pat| label_lc.contains(pat)) {
+                        continue;
+                    }
+                }
                 let Some(bytes) = source.bytes() else {
-                    eprintln!("corrupt record {}{}", path.display(), source.label());
+                    eprintln!("corrupt record {}{}", path.display(), label);
                     continue;
                 };
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                let container_hash = blake3::hash(&bytes).to_hex().as_str()[..16].to_owned();
+                let container_hash_hit = hash_filters.is_empty()
+                    || hash_filters.iter().any(|pat| container_hash.contains(pat));
+
+                let dxil = container.part(FourCC::DXIL);
+                // If `--filter-hash` didn't match the BLAKE3 container hash, check GFX10 FNV-1a code keys
+                // before doing full disassembly so scanning large RPF archives stays fast.
+                let parsed_native = dxil.map(|p| native_programs(p.data));
+                if !container_hash_hit {
+                    let fnv_hit = matches!(
+                        &parsed_native,
+                        Some(Ok(programs))
+                            if programs.iter().any(|n| {
+                                let k = format!("{:016x}", darner_shader::emit::code_key(&n.code));
+                                hash_filters.iter().any(|pat| k.contains(pat))
+                            })
+                    );
+                    if !fnv_hit {
+                        continue;
+                    }
+                }
+
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL);
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
                 // Independent of the bitcode: titles may strip it.
-                let native = match dxil.map(|p| native_programs(p.data)) {
+                let native = match parsed_native {
                     Some(Ok(programs)) if !programs.is_empty() => {
                         t.with_native += 1;
                         let mut list = Vec::new();
@@ -124,12 +202,14 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         let key = format!("{:?} {:#x}", i.encoding, i.opcode);
                                         *t.unnamed.entry(key).or_default() += 1;
                                     }
-                                    if disasm {
+                                    if opts.disasm {
                                         // What a rule that replaces code is keyed by.
                                         listing.push(format!(
-                                            "    code {} B, FNV-1a {:#018x}",
+                                            "    stage {:?}, code {} B, FNV-1a {:#018x}, container_hash {}",
+                                            n.stage,
                                             n.code.len(),
-                                            darner_shader::emit::code_key(&n.code)
+                                            darner_shader::emit::code_key(&n.code),
+                                            container_hash,
                                         ));
                                         listing
                                             .extend(n.layout.iter().map(|p| format!("    {p:?}")));
@@ -166,7 +246,8 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         t.xbop += usize::from(x.xbop);
                         *t.kinds.entry(format!("{:?}", p.kind)).or_default() += 1;
                         format!(
-                            "{:?} sm{}.{} bitcode {} B, xdat {}, xbop {}",
+                            "[{}] {:?} sm{}.{} bitcode {} B, xdat {}, xbop {}",
+                            container_hash,
                             p.kind,
                             p.shader_model.0,
                             p.shader_model.1,
@@ -175,10 +256,25 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                             x.xbop
                         )
                     }
-                    None => "no parsable DXIL program".to_owned(),
+                    None => format!("[{container_hash}] no parsable DXIL program"),
                 } + &native;
-                if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                if let Some(ref out_dir) = opts.out {
+                    let rec_name = match &source {
+                        Source::Packed(r) => r.name.unwrap_or("unnamed"),
+                        Source::Raw { .. } => "raw",
+                    };
+                    let fname = format!("{}_{}.asm", container_hash, sanitize_filename(rec_name));
+                    let out_path = out_dir.join(&fname);
+                    let mut text = format!("; {}{}: {line}\n", path.display(), label);
+                    for l in &listing {
+                        text.push_str(l);
+                        text.push('\n');
+                    }
+                    std::fs::write(&out_path, text)?;
+                    written_files += 1;
+                    println!("wrote {} ({}{})", out_path.display(), path.display(), label);
+                } else if opts.verbose {
+                    println!("{}{}: {line}", path.display(), label);
                     for l in &listing {
                         println!("{l}");
                     }
@@ -186,6 +282,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             }
             t.files_with_shaders += usize::from(found_here > 0);
         }
+    }
+    if opts.out.is_some() {
+        println!("disassembly files      {written_files}");
     }
     println!(
         "containers found       {} (in {} files)",
@@ -233,4 +332,26 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
         None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_filter_patterns_and_sanitizes_filenames() {
+        assert_eq!(
+            split_patterns(Some("0x2561AF95, cad2edef , "), true),
+            vec!["2561af95", "cad2edef"]
+        );
+        assert_eq!(
+            split_patterns(Some("TL_PS_PBR_MATERIAL_HAZE, CS_Transmission"), false),
+            vec!["tl_ps_pbr_material_haze", "cs_transmission"]
+        );
+        assert_eq!(
+            sanitize_filename("water_shading:CS_Transmission/0"),
+            "water_shading_CS_Transmission_0"
+        );
+        assert_eq!(sanitize_filename(""), "unnamed");
+    }
 }

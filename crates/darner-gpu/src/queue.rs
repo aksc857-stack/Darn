@@ -1210,6 +1210,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::rtxpt_v2::commit_pending_profile();
     // An outside tool's pins, patches to the title's code (put in and taken
     // out on this thread), the in-game route's step and screenshot requests
     // (`DARNER_REMOTE`, only with the `bench-remote` feature).

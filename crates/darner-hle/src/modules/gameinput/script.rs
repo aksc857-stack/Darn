@@ -253,12 +253,16 @@ impl Scripted {
         }
     }
 
-    /// The host pad with the script's state on top.
+    /// The host pad with the script's state (and any closed-loop RTXPT v2 camera spin stick) on top.
     fn over(&self, pad: PadState) -> PadState {
-        let [(left_x, left_y), (right_x, right_y)] = [
+        let [(left_x, left_y), (mut right_x, mut right_y)] = [
             self.sticks[0].unwrap_or((pad.left_x, pad.left_y)),
             self.sticks[1].unwrap_or((pad.right_x, pad.right_y)),
         ];
+        if let Some((vx, vy)) = darner_gpu::rtxpt_v2::live_suite::virtual_right_stick() {
+            right_x = vx;
+            right_y = vy;
+        }
         PadState {
             buttons: pad.buttons | self.buttons,
             left_trigger: self.triggers[0].unwrap_or(pad.left_trigger),
@@ -329,18 +333,47 @@ fn process_start() -> Instant {
     }
 }
 
+/// Lightweight passthrough that still honors closed-loop RTXPT v2 virtual right-stick overrides
+/// (`live_suite::virtual_right_stick`) even when `DARNER_INPUT_SCRIPT` is not set.
+struct VirtualStickOnly {
+    host: Box<dyn Source>,
+}
+
+impl Source for VirtualStickOnly {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let host = self.host.pad(slot);
+        if slot != 0 {
+            return host;
+        }
+        if let Some((vx, vy)) = darner_gpu::rtxpt_v2::live_suite::virtual_right_stick() {
+            let mut pad = host.unwrap_or_default();
+            pad.right_x = vx;
+            pad.right_y = vy;
+            return Some(pad);
+        }
+        host
+    }
+    fn keys(&mut self) -> Vec<super::KeyState> {
+        self.host.keys()
+    }
+    fn rumbler(&self) -> super::Rumbler {
+        self.host.rumbler()
+    }
+}
+
 /// The host's input, with the script `DARNER_INPUT_SCRIPT` names played on
-/// slot 0; the host's alone when it is unset, unreadable or has a bad line.
+/// slot 0; wraps with [`VirtualStickOnly`] when unset so closed-loop `spin`
+/// IPC commands work with zero timing scripts.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     let Some(path) = std::env::var_os("DARNER_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
-        return host;
+        return Box::new(VirtualStickOnly { host });
     };
     let path = std::path::PathBuf::from(path);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {
             tracing::warn!(path = %path.display(), %e, "input script: not read, none is played");
-            return host;
+            return Box::new(VirtualStickOnly { host });
         }
     };
     match parse(&text) {
@@ -364,7 +397,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
         }
         Err((line, e)) => {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
-            host
+            Box::new(VirtualStickOnly { host })
         }
     }
 }
