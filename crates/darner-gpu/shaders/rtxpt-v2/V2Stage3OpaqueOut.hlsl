@@ -353,7 +353,10 @@ void V2Stage3OpaqueOutCS(
                     float vDotL = dot(V, sunDir);
                     float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
                     float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
-                    direct = (dAlb * invFrontScale) * (burleyT * 0.318309886f * phaseHG * 0.25f * (-rawNoL) * cs) * sunIrr;
+                    float omV = 1.0f - nDotV;
+                    float omV2 = omV * omV;
+                    float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                    direct = (dAlb * invFrontScale) * (burleyT * 0.318309886f * phaseHG * v65 * (-rawNoL) * cs) * sunIrr;
                 }
             }
         }

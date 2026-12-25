@@ -222,10 +222,10 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         nHeadOut = n;
     }
     float nDotV = dot(n, V);
-    // Two-sided thin translucent foliage (`matId == 5`, `gbuf2.a > 0`): flip back-facing curved
-    // blade normals immediately (`nDotV < 0`) so curved palm fronds never clamp to grazing dark strips!
-    float flipThresh = ((m.matId == 5u) && (gbuf2.a > 0.004f)) ? 0.0f : -0.5f;
-    if (nDotV < flipThresh)
+    // Retail `a9a0b814cd938ec0` keeps `N` unflipped at `dot(N, V) < 0` (`NoV = max(1e-4, abs(NoV))`);
+    // flipping `matId == 5` normals at `0.0f` turned downward-facing grazing leaf undersides into
+    // 4.86x-blue upward sky mirrors! Keep `-0.5f` so only severely inverted normals flip.
+    if (nDotV < -0.5f)
     {
         n = -n;
         nDotV = -nDotV;

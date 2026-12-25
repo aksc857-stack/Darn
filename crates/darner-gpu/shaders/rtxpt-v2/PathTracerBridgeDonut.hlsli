@@ -1268,7 +1268,14 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         if (nearBias > 0.0f)
             curRay.TMax = max(curRay.TMin + 1e-4f, curRay.TMax - nearBias);
     }
-    const uint visMask = RageVisRayMask(ray, isHairReceiver, hasRtShadow);
+    uint visMask = RageVisRayMask(ray, isHairReceiver, hasRtShadow);
+    // Retail `1250dc0656b3c091` Direct Sun raytracer uses mask `0xE5` (excluding `0x10` 3D wind-swayed
+    // foliage blades; trees cast soft shadows via `0x20` shadow cards). Drop `0x10` on outdoor
+    // translucent foliage receivers (`isFoliageReceiver`) for Direct Sun (`!isSkyNee`) so overlapping
+    // palm fronds never cast harsh black leaf-on-leaf cutout shadows onto each other, while non-foliage
+    // receivers (`!isFoliageReceiver`: cars, decks, ground) keep `0x10` for crisp projected palm shadows!
+    if (isFoliageReceiver && isSun && !isSkyNee)
+        visMask &= ~0x10u;
 
 #if RTXPT_SHARC_TRAIN || PATH_TRACER_MODE == PT_DENOISING_LAYERS_FILL
     // Keep up to 3 attempts on secondary bounces (`pathVertexIndex > 1`): opaque hits still

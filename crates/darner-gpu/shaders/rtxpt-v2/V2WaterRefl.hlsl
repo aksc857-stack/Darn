@@ -476,13 +476,147 @@ inline void TraceWaterRadianceSample(
         float fw2 = fw * fw;
         float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
         float3 oReflDir = reflect(R, oWaveN);
-        if (oReflDir.z < 0.01f)
-            oReflDir = normalize(float3(oReflDir.xy, 0.01f));
-        float3 skyRefl = Bridge::HasEnvMap() ? env.Eval(oReflDir, 1.5f) : float3(0.0f, 0.0f, 0.0f);
+        if (oReflDir.z < 0.005f)
+            oReflDir = normalize(float3(oReflDir.xy, 0.005f));
+
+        // True 2nd-bounce path-traced reflection IN the reflected ocean (`glass -> water -> world`):
+        // traces `oReflDir` against Near `SceneBVH` (boats, coastal trees, docks, shorelines) and
+        // `FarSceneBVH` (distant mangrove islands & skyline) before falling back to sky+clouds!
+        float3 waterReflCol = Bridge::HasEnvMap() ? env.Eval(oReflDir, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+        RayDesc wr;
+        wr.Origin = oceanPos + float3(0.0f, 0.0f, 0.05f);
+        wr.Direction = oReflDir;
+        wr.TMin = 0.05f;
+        wr.TMax = 1000.0f;
+        rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xFFu, wr);
+        while (rq.Proceed())
+        {
+            if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                float3 wCandPos = wr.Origin + oReflDir * rq.CandidateTriangleRayT();
+                [branch] if (RageAlphaTestShadow(
+                    rq.CandidateInstanceID(),
+                    rq.CandidateInstanceContributionToHitGroupIndex(),
+                    rq.CandidateGeometryIndex(),
+                    rq.CandidatePrimitiveIndex(),
+                    rq.CandidateTriangleBarycentrics(),
+                    0.25f,
+                    wCandPos))
+                {
+                    rq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            float wHitT = rq.CommittedRayT();
+            float3 wHitPos = wr.Origin + oReflDir * wHitT;
+            uint wInstIdx = rq.CommittedInstanceIndex();
+            uint wInstContrib = rq.CommittedInstanceContributionToHitGroupIndex();
+            uint wGeomIdx = rq.CommittedGeometryIndex();
+            uint wPrimIdx = rq.CommittedPrimitiveIndex();
+            float2 wBary = rq.CommittedTriangleBarycentrics();
+            float3x4 wObjToW = rq.CommittedObjectToWorld3x4();
+
+            float3 wt0 = wHitPos, wt1 = wHitPos, wt2 = wHitPos;
+            float3 wFaceN = -oReflDir;
+            bool wHasVerts = RageLoadTriangleVerticesW(wInstIdx, wGeomIdx, wPrimIdx, wObjToW, wt0, wt1, wt2, wFaceN);
+            if (wHasVerts && dot(wFaceN, -oReflDir) < 0.0f)
+                wFaceN = -wFaceN;
+
+            uint wRouteIdx = RageRouteIndex(wInstContrib, wGeomIdx);
+            float wMip = clamp(log2(max((tOcean + wHitT) * 0.25f, 1.0f)), 1.5f, 6.0f);
+            RageDecodedMaterial wMat;
+            bool wSampled = false;
+            uint wReject = 0u;
+            RageDecodeSecondarySurface(
+                wInstIdx, wGeomIdx, wPrimIdx, wBary, wObjToW, oReflDir,
+                wHasVerts, wt0, wt1, wt2, wFaceN, wRouteIdx, wMip, false,
+                wMat, wSampled, wReject);
+
+            float3 wLit = wMat.emissive;
+            if (Bridge::HasEnvMap())
+            {
+                float3 wHemiDir = normalize(wMat.normalW + float3(0.0f, 0.0f, 0.75f));
+                float3 wZen = env.Eval(float3(0.0f, 0.0f, 1.0f), 2.0f);
+                float3 wDir = env.Eval(wHemiDir, 2.0f);
+                float wZenL = max(dot(wZen, float3(0.2126f, 0.7152f, 0.0722f)), 0.01f);
+                float wDirL = dot(wDir, float3(0.2126f, 0.7152f, 0.0722f));
+                if (wDirL > wZenL * 2.5f)
+                    wDir *= (wZenL * 2.5f) / wDirL;
+                float wHemiVis = saturate(0.5f + 0.5f * wMat.normalW.z);
+                float wCanopyAo = (wMat.translucency > 0.05f) ? 0.42f : 0.70f;
+                wLit += wMat.diffuse * lerp(wZen, wDir, 0.25f) * (wHemiVis * wCanopyAo);
+            }
+            if (sunValid)
+            {
+                float wSunNoL = saturate(dot(wMat.normalW, sunDir));
+                if (wSunNoL > 0.0f)
+                {
+                    float wCloud = RageEvalCloudShadow(wHitPos);
+                    if (wCloud > 0.001f && WaterTraceSunVisibility(wHitPos + wFaceN * 0.04f, sunDir, hasFarTlas))
+                        wLit += (wMat.diffuse * 0.318309886f) * (wSunNoL * wCloud) * sunIrradPreExp;
+                }
+            }
+            float wAir = exp(-max(wHitT - 150.0f, 0.0f) * 0.00022f);
+            waterReflCol = lerp(waterReflCol, wLit, wAir);
+        }
+        else if (hasFarTlas)
+        {
+            RayDesc wfr = wr;
+            wfr.TMin = (tOcean < 80.0f) ? max(100.0f - tOcean, 10.0f) : 0.5f;
+            wfr.TMax = 10000.0f;
+            rq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xFFu, wfr);
+            while (rq.Proceed())
+            {
+                if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                {
+                    float3 wCandPos = wfr.Origin + oReflDir * rq.CandidateTriangleRayT();
+                    [branch] if (RageAlphaTestShadow(
+                        rq.CandidateInstanceID(),
+                        rq.CandidateInstanceContributionToHitGroupIndex(),
+                        rq.CandidateGeometryIndex(),
+                        rq.CandidatePrimitiveIndex(),
+                        rq.CandidateTriangleBarycentrics(),
+                        1.0f,
+                        wCandPos))
+                    {
+                        rq.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
+            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                float wfHitT = rq.CommittedRayT();
+                float3 wfHitPos = wfr.Origin + oReflDir * wfHitT;
+                ShadeFarTlasHit(
+                    rq.CommittedInstanceContributionToHitGroupIndex(),
+                    rq.CommittedGeometryIndex(),
+                    rq.CommittedPrimitiveIndex(),
+                    rq.CommittedTriangleBarycentrics(),
+                    rq.CommittedObjectToWorld3x4(),
+                    oReflDir,
+                    tOcean + wfHitT,
+                    wfHitPos,
+                    env,
+                    sunDir,
+                    sunIrradPreExp,
+                    sunValid,
+                    hasFarTlas,
+                    waterReflCol);
+            }
+        }
+
         float3 deepAmb = Bridge::HasEnvMap()
             ? env.Eval(float3(R.xy, -max(abs(R.z), 0.15f)), 3.0f) * float3(0.18f, 0.36f, 0.42f)
             : float3(0.0f, 0.0f, 0.0f);
-        reflRad = skyRefl * fWater + deepAmb * (1.0f - fWater);
+        reflRad = waterReflCol * fWater + deepAmb * (1.0f - fWater);
+        if (Bridge::HasEnvMap() && tOcean > 200.0f)
+        {
+            float3 horSky = env.Eval(normalize(float3(R.xy, max(abs(R.z), 0.04f))), 3.0f);
+            float oAir = exp(-max(tOcean - 200.0f, 0.0f) * 0.00022f);
+            reflRad = lerp(horSky, reflRad, oAir);
+        }
     }
     else if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
