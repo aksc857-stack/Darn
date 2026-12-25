@@ -476,10 +476,3 @@ $summaryPath = Join-Path $shotDir "summary.json"
 $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -Path $summaryPath -Encoding UTF8
 Write-Host ""
 Write-Host "Summary JSON: $summaryPath"
-
-if (-not $SkipViewerRebuild) {
-    $viewerGen = Join-Path $repoRoot "scripts\build-v2-viewer.ps1"
-    if (Test-Path $viewerGen) {
-        & $viewerGen
-    }
-}

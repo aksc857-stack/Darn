@@ -26,7 +26,6 @@ param(
 $ErrorActionPreference = "Stop"
 $Scenes = @($Scenes | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and $_.Trim().Length -gt 0 } | ForEach-Object { $_.Trim() })
 $captureScript = Join-Path $PSScriptRoot "capture-v2-suite.ps1"
-$viewerScript  = Join-Path $PSScriptRoot "build-v2-viewer.ps1"
 
 $ok = @()
 $failed = @()
@@ -36,9 +35,9 @@ for ($i = 0; $i -lt $Scenes.Count; $i++) {
     Write-Host ("==================== [{0}/{1}] {2} ====================" -f ($i + 1), $Scenes.Count, $sc)
     try {
         if ($FreezeFrame) {
-            & $captureScript -Scene $sc -Tag $Tag -FreezeFrame -SkipViewerRebuild
+            & $captureScript -Scene $sc -Tag $Tag -FreezeFrame
         } else {
-            & $captureScript -Scene $sc -Tag $Tag -SkipViewerRebuild
+            & $captureScript -Scene $sc -Tag $Tag
         }
         $ok += $sc
     } catch {
@@ -49,4 +48,3 @@ for ($i = 0; $i -lt $Scenes.Count; $i++) {
 
 Write-Host ""
 Write-Host ("=== 9-Scene Suite Finished: {0}/{1} succeeded (failed: {2}) ===" -f $ok.Count, $Scenes.Count, ($failed -join ", "))
-& $viewerScript
