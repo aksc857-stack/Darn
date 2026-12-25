@@ -358,7 +358,9 @@ inline bool RageAlphaTestCore(
     float mipLevel,
     bool isShadow,
     bool hasHitPos,
-    float3 hitPos)
+    float3 hitPos,
+    bool allowImpostor = false,
+    bool allowFarCard = false)
 {
     uint routeBase = RageRouteIndex(instanceContribution, geometryIndex) * 116u;
     uint word0 = t_RageRouting.Load(routeBase + 0u);
@@ -367,15 +369,16 @@ inline bool RageAlphaTestCore(
     uint texSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
 
     // Bit 5 (`0x20`) of `routeFlags` (`R[r]+4`) tags GTA VI's 2D projected tree shadow cards
-    // (`1250dc0656b3c091:194`): evaluate exact world-to-UV projection on shadow rays, skip on scatter.
+    // (`1250dc0656b3c091:194`): evaluate exact world-to-UV projection on shadow rays and distant
+    // (> 40 m) glass/water reflections, skip on close-range scatter.
     if ((routeFlags & 0x20u) != 0u)
     {
-        if (!isShadow || !hasHitPos)
+        if ((!isShadow && !allowFarCard) || !hasHitPos)
             return false;
         return RageShadowCardAlphaTest(instanceID, hitPos, rawCutoff);
     }
     if ((routeFlags & 0x110u) != 0u)
-        return isShadow;
+        return isShadow || allowImpostor;
 
     bool hasExplicitCutoff = (rawCutoff > 0.0f && isfinite(rawCutoff));
     // Always skip `0x1000` (MLO interior portal quads) and `0x0800` (`0x0C` synthetic quads)
@@ -451,6 +454,22 @@ inline bool RageAlphaTestShadow(
     return RageAlphaTestCore(instanceID, instanceContribution, geometryIndex, triangleIndex, bary, mipLevel, true, true, hitPos);
 }
 
+// Retail `6d7fe7745ab9c6d8` glass reflection alpha test: accepts `0x110` 3D tree/shrub impostors
+// (shaded cleanly by `RageSampleTreeImpostorAlbedo`) and evaluates `0x20` mid-range coastal tree
+// cards beyond 40 m while keeping close-range (< 40 m) shadow-only cards excluded.
+inline bool RageAlphaTestGlass(
+    uint instanceID,
+    uint instanceContribution,
+    uint geometryIndex,
+    uint triangleIndex,
+    float2 bary,
+    float mipLevel,
+    float3 hitPos,
+    float rayT)
+{
+    return RageAlphaTestCore(instanceID, instanceContribution, geometryIndex, triangleIndex, bary, mipLevel, false, true, hitPos, true, rayT >= 40.0f);
+}
+
 // Fetch exact world-space triangle vertices and geometric normal from Darner's `rt.rs` positions pool.
 inline bool RageLoadTriangleVerticesW(
     uint instanceIndex,
@@ -507,20 +526,38 @@ inline bool RageLoadTriangleFaceNormal(
     return RageLoadTriangleVerticesW(instanceIndex, geometryIndex, triangleIndex, objToWorld, w0, w1, w2, outFaceN);
 }
 
-// Samples GTA VI's octahedral tree-impostor diffuse albedo (`t_RageAttributes[+16]`) weighted by
-// its matching opacity mask (`t_RageAttributes[+48].g`) for 3D crossed-card tree proxies (`routeFlags & 0x130`).
-inline bool RageSampleTreeImpostorAlbedo(
+// Exact retail `billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped` (`7f05ddab771799a9`)
+// 3D tree impostor surface decoder (`routeFlags & 0x130`):
+//   - `t_RageAttributes[+12]`: 3D normal atlas (`rgb*2 - 1`, yaw-rotated by instance `(m00, m10)`)
+//   - `t_RageAttributes[+16]`: `(Cb + 128/255, Cr + 128/255, smoothness, translucency)` (NOT RGB!)
+//   - `t_RageAttributes[+48]`: `(depth, AO/opacity, Y_luma)`
+//   - Fixed 8x8 atlas (`* 0.125`), exact O(1) 12x12 `triangleIndex % 288` UV for `0x10` cross-cards
+//     and quad UV for `0x100` octahedral billboards, decoded via exact linear YCbCr -> RGB!
+inline bool RageSampleTreeImpostorSurface(
     uint instanceIndex,
     uint geometryIndex,
     uint triangleIndex,
     float2 bary,
+    float3x4 objToWorld,
     float3 rayDir,
+    bool isBackFace,
     uint routeBase,
     float mipLevel,
     bool wantDetail,
-    out float3 outAlb)
+    out float3 outAlb,
+    out float3 outNormalW,
+    out bool outHasNormal,
+    out float outRoughness,
+    out float outTranslucency,
+    out float outAo)
 {
     outAlb = float3(0.0f, 0.0f, 0.0f);
+    outNormalW = float3(0.0f, 0.0f, 1.0f);
+    outHasNormal = false;
+    outRoughness = 0.65f;
+    outTranslucency = 0.25f;
+    outAo = 1.0f;
+
     uint heapLim = RageViewHeapLimit();
     if (heapLim <= 1024u)
         return false;
@@ -536,149 +573,169 @@ inline bool RageSampleTreeImpostorAlbedo(
     if (attrBase + 52u > attrBytes)
         return false;
 
-    uint maskSlot = t_RageAttributes.Load(attrBase + 48u) & 0x07FFFFFFu;
-    uint albSlot  = t_RageAttributes.Load(attrBase + 16u) & 0x07FFFFFFu;
-    if (albSlot < 16u || albSlot >= heapLim)
+    uint normSlot   = t_RageAttributes.Load(attrBase + 12u) & 0x07FFFFFFu;
+    uint chromaSlot = t_RageAttributes.Load(attrBase + 16u) & 0x07FFFFFFu;
+    uint lumaSlot   = t_RageAttributes.Load(attrBase + 48u) & 0x07FFFFFFu;
+    if (chromaSlot < 16u || chromaSlot >= heapLim || lumaSlot < 16u || lumaSlot >= heapLim)
         return false;
 
-    uint rawN = (t_RageAttributes.Load(attrBase + 40u) >> 2u) & 0x3Fu;
-    float gridN = (rawN >= 2u && rawN <= 16u) ? (float)rawN : 8.0f;
+    uint r12 = t_RageRouting.Load(routeBase + 12u);
+    float2 localUv = float2(0.5f, 0.45f);
+    uint cellIdx = 0u;
+    float sampleMip = wantDetail ? clamp(mipLevel, 1.0f, 2.0f) : max(mipLevel, 2.5f);
 
-    float3 v = -rayDir;
-    v.z = max(v.z, 0.02f);
-    v /= max(abs(v.x) + abs(v.y) + v.z, 1e-5f);
-    float2 octUv = saturate(float2(v.x + v.y, v.x - v.y) * 0.5f + 0.5f);
-    float2 cell = floor(octUv * (gridN - 0.001f));
-
-    Texture2D<float4> albTex = ResourceDescriptorHeap[NonUniformResourceIndex(albSlot)];
-    if (!wantDetail)
+    if ((routeFlags & 0x100u) != 0u)
     {
-        // Fast 1-tap octahedral cell center sample for diffuse GI bounces & SHaRC Train
-        // (avoids 48-triangle vertex scan + 5-tap atlas+mask loop on indirect diffuse rays!).
-        float2 fastUv = (cell + float2(0.5f, 0.42f)) / gridN;
-        float4 a = albTex.SampleLevel(s_LinearClampSampler, fastUv, max(mipLevel, 2.5f));
-        if (all(isfinite(a.rgb)) && any(a.rgb > 0.01f))
+        // Octahedral billboard quad (`2` triangles): `r12` = cell `0..63`.
+        cellIdx = isBackFace ? ((r12 == 63u) ? 0u : 7u) : (r12 & 63u);
+        sampleMip = wantDetail ? min(mipLevel, 1.0f) : max(mipLevel, 2.5f);
+        if (wantDetail)
         {
-            outAlb = saturate(a.rgb);
-            return true;
-        }
-        float4 coarse = albTex.SampleLevel(s_LinearClampSampler, float2(0.5f, 0.5f), 4.0f);
-        if (all(isfinite(coarse.rgb)) && any(coarse.rgb > 0.01f))
-        {
-            outAlb = saturate(coarse.rgb);
-            return true;
-        }
-        return false;
-    }
-    bool hasMask = (maskSlot >= 16u && maskSlot < heapLim);
-
-    uint offBytes = 0u;
-    t_RtInstanceOffsets.GetDimensions(offBytes);
-    uint instLimit = offBytes >> 2u;
-    if (instLimit > 0u && instanceIndex < instLimit)
-    {
-        uint base = t_RtInstanceOffsets.Load(instanceIndex * 4u);
-        if (base != 0xFFFFFFFFu)
-        {
-            uint geomCount = t_RtPositionsPool.Load(base);
-            if (geometryIndex < geomCount && geomCount <= 65536u)
+            uint offBytes = 0u;
+            t_RtInstanceOffsets.GetDimensions(offBytes);
+            uint instLimit = offBytes >> 2u;
+            if (instLimit > 0u && instanceIndex < instLimit)
             {
-                uint firstTri = t_RtPositionsPool.Load(base + 4u + geometryIndex * 4u);
-                uint nextTri  = t_RtPositionsPool.Load(base + 8u + geometryIndex * 4u);
-                if (nextTri > firstTri && triangleIndex < (nextTri - firstTri))
+                uint base = t_RtInstanceOffsets.Load(instanceIndex * 4u);
+                if (base != 0xFFFFFFFFu)
                 {
-                    uint triOff = base + (geomCount + 2u) * 4u + (firstTri + triangleIndex) * 36u;
-                    float3 p0 = asfloat(t_RtPositionsPool.Load3(triOff + 0u));
-                    float3 p1 = asfloat(t_RtPositionsPool.Load3(triOff + 12u));
-                    float3 p2 = asfloat(t_RtPositionsPool.Load3(triOff + 24u));
-                    float3 cr = cross(p1 - p0, p2 - p0);
-                    float len2 = dot(cr, cr);
-                    if (all(isfinite(cr)) && len2 > 1e-12f)
+                    uint geomCount = t_RtPositionsPool.Load(base);
+                    if (geometryIndex < geomCount && geomCount <= 65536u)
                     {
-                        float3 objN = cr * rsqrt(len2);
-                        float3 objT = cross(float3(0.0f, 0.0f, 1.0f), objN);
-                        float tLen2 = dot(objT, objT);
-                        objT = (tLen2 > 1e-8f) ? (objT * rsqrt(tLen2)) : float3(1.0f, 0.0f, 0.0f);
-                        float uMin = min(dot(p0, objT), min(dot(p1, objT), dot(p2, objT)));
-                        float uMax = max(dot(p0, objT), max(dot(p1, objT), dot(p2, objT)));
-                        float zMin = min(p0.z, min(p1.z, p2.z));
-                        float zMax = max(p0.z, max(p1.z, p2.z));
-                        uint triCount = nextTri - firstTri;
-                        if (triCount > 1u && triCount <= 48u)
+                        uint firstTri = t_RtPositionsPool.Load(base + 4u + geometryIndex * 4u);
+                        uint nextTri  = t_RtPositionsPool.Load(base + 8u + geometryIndex * 4u);
+                        uint triCount = (nextTri > firstTri) ? (nextTri - firstTri) : 0u;
+                        if (triCount > 0u && triangleIndex < triCount && triCount <= 8u)
                         {
-                            uint geomBase = base + (geomCount + 2u) * 4u + firstTri * 36u;
-                            for (uint ti = 0u; ti < triCount; ++ti)
+                            uint triOff = base + (geomCount + 2u) * 4u + (firstTri + triangleIndex) * 36u;
+                            float3 p0 = asfloat(t_RtPositionsPool.Load3(triOff + 0u));
+                            float3 p1 = asfloat(t_RtPositionsPool.Load3(triOff + 12u));
+                            float3 p2 = asfloat(t_RtPositionsPool.Load3(triOff + 24u));
+                            float3 cr = cross(p1 - p0, p2 - p0);
+                            float len2 = dot(cr, cr);
+                            if (all(isfinite(cr)) && len2 > 1e-12f)
                             {
-                                uint o = geomBase + ti * 36u;
-                                float3 q0 = asfloat(t_RtPositionsPool.Load3(o + 0u));
-                                float3 q1 = asfloat(t_RtPositionsPool.Load3(o + 12u));
-                                float3 q2 = asfloat(t_RtPositionsPool.Load3(o + 24u));
-                                float qu0 = dot(q0, objT), qu1 = dot(q1, objT), qu2 = dot(q2, objT);
-                                uMin = min(uMin, min(qu0, min(qu1, qu2)));
-                                uMax = max(uMax, max(qu0, max(qu1, qu2)));
-                                zMin = min(zMin, min(q0.z, min(q1.z, q2.z)));
-                                zMax = max(zMax, max(q0.z, max(q1.z, q2.z)));
+                                float3 objN = cr * rsqrt(len2);
+                                float3 objT = cross(float3(0.0f, 0.0f, 1.0f), objN);
+                                float tLen2 = dot(objT, objT);
+                                objT = (tLen2 > 1e-8f) ? (objT * rsqrt(tLen2)) : float3(1.0f, 0.0f, 0.0f);
+                                float uMin = min(dot(p0, objT), min(dot(p1, objT), dot(p2, objT)));
+                                float uMax = max(dot(p0, objT), max(dot(p1, objT), dot(p2, objT)));
+                                float zMin = min(p0.z, min(p1.z, p2.z));
+                                float zMax = max(p0.z, max(p1.z, p2.z));
+                                uint geomBase = base + (geomCount + 2u) * 4u + firstTri * 36u;
+                                for (uint ti = 0u; ti < triCount; ++ti)
+                                {
+                                    uint o = geomBase + ti * 36u;
+                                    float3 q0 = asfloat(t_RtPositionsPool.Load3(o + 0u));
+                                    float3 q1 = asfloat(t_RtPositionsPool.Load3(o + 12u));
+                                    float3 q2 = asfloat(t_RtPositionsPool.Load3(o + 24u));
+                                    float qu0 = dot(q0, objT), qu1 = dot(q1, objT), qu2 = dot(q2, objT);
+                                    uMin = min(uMin, min(qu0, min(qu1, qu2)));
+                                    uMax = max(uMax, max(qu0, max(qu1, qu2)));
+                                    zMin = min(zMin, min(q0.z, min(q1.z, q2.z)));
+                                    zMax = max(zMax, max(q0.z, max(q1.z, q2.z)));
+                                }
+                                float w0 = 1.0f - bary.x - bary.y;
+                                float3 p = p0 * w0 + p1 * bary.x + p2 * bary.y;
+                                float u = saturate((dot(p, objT) - uMin) / max(uMax - uMin, 1e-4f));
+                                if (isBackFace)
+                                    u = 1.0f - u;
+                                localUv = float2(u, saturate((zMax - p.z) / max(zMax - zMin, 1e-4f)));
                             }
-                        }
-                        float w0 = 1.0f - bary.x - bary.y;
-                        float3 p = p0 * w0 + p1 * bary.x + p2 * bary.y;
-                        float2 localUv = float2(
-                            saturate((dot(p, objT) - uMin) / max(uMax - uMin, 1e-4f)),
-                            saturate((zMax - p.z) / max(zMax - zMin, 1e-4f)));
-                        float2 atlasUv = (cell + lerp(0.04f.xx, 0.96f.xx, localUv)) / gridN;
-                        float4 a = albTex.SampleLevel(s_LinearClampSampler, atlasUv, mipLevel);
-                        float m = 1.0f;
-                        if (hasMask)
-                        {
-                            Texture2D<float4> maskTex = ResourceDescriptorHeap[NonUniformResourceIndex(maskSlot)];
-                            m = maskTex.SampleLevel(s_LinearClampSampler, atlasUv, mipLevel).g;
-                        }
-                        if (all(isfinite(a.rgb)) && m >= 0.20f && any(a.rgb > 0.015f))
-                        {
-                            outAlb = saturate(a.rgb);
-                            return true;
                         }
                     }
                 }
             }
         }
     }
+    else if ((routeFlags & 0x10u) != 0u)
+    {
+        // Exact retail `billboard_nobump:000a50..000e68` O(1) 12x12 subdivided cross-card UV (`288` tris):
+        cellIdx = (r12 == 0u) ? (isBackFace ? 63u : 0u) : (isBackFace ? 56u : 7u);
+        if (wantDetail)
+        {
+            uint triLocal = triangleIndex % 288u;
+            uint quadIdx = triLocal >> 1u;
+            uint triInQuad = triLocal & 1u;
+            uint row = quadIdx / 12u;
+            uint col = quadIdx - row * 12u;
+            float r0 = (float)row * (1.0f / 12.0f);
+            float r1 = (float)(row + 1u) * (1.0f / 12.0f);
+            float c0 = (float)col * (1.0f / 12.0f);
+            float c1 = (float)(col + 1u) * (1.0f / 12.0f);
+            float u0 = r0;
+            float u1 = (triInQuad != 0u) ? r1 : r0;
+            float u2 = r1;
+            float v0 = 1.0f - ((triInQuad != 0u) ? c1 : c0);
+            float v1 = 1.0f - c1;
+            float v2 = 1.0f - c0;
+            if (isBackFace)
+            {
+                u0 = 1.0f - u0;
+                u1 = 1.0f - u1;
+                u2 = 1.0f - u2;
+            }
+            float w0 = 1.0f - bary.x - bary.y;
+            localUv = saturate(float2(
+                u0 * w0 + u1 * bary.x + u2 * bary.y,
+                v0 * w0 + v1 * bary.x + v2 * bary.y));
+        }
+    }
+    else
+    {
+        // `0x20` shadow card fallback: octahedral direction cell on fixed 8x8 atlas.
+        float3 v = -rayDir;
+        v.z = max(v.z, 0.02f);
+        v /= max(abs(v.x) + abs(v.y) + v.z, 1e-5f);
+        float2 octUv = saturate(float2(v.x + v.y, v.x - v.y) * 0.5f + 0.5f);
+        uint cx = min((uint)floor(octUv.x * 7.999f), 7u);
+        uint cy = min((uint)floor(octUv.y * 7.999f), 7u);
+        cellIdx = (cy << 3u) | cx;
+    }
 
-    static const float2 kTaps[5] = {
-        float2(0.50f, 0.35f), float2(0.35f, 0.45f), float2(0.65f, 0.45f),
-        float2(0.50f, 0.60f), float2(0.50f, 0.25f)
-    };
-    float3 sumRgb = 0.0f.xxx;
-    float sumW = 0.0f;
-    [unroll]
-    for (int i = 0; i < 5; ++i)
+    uint cellX = cellIdx & 7u;
+    uint cellY = cellIdx >> 3u;
+    float2 atlasUv = (float2((float)cellX, (float)cellY) + localUv) * 0.125f;
+
+    Texture2D<float4> chromaTex = ResourceDescriptorHeap[NonUniformResourceIndex(chromaSlot)];
+    Texture2D<float4> lumaTex   = ResourceDescriptorHeap[NonUniformResourceIndex(lumaSlot)];
+    float4 tex16 = chromaTex.SampleLevel(s_LinearClampSampler, atlasUv, sampleMip);
+    float4 tex48 = lumaTex.SampleLevel(s_LinearClampSampler, atlasUv, sampleMip);
+    if (!all(isfinite(tex16)) || !all(isfinite(tex48.rgb)))
+        return false;
+
+    // Exact retail YCbCr -> linear RGB (`billboard_nobump:000f48..000fb8` / `001490..001500`):
+    float Cb = tex16.r - 0.5019608f; // -128.0 / 255.0
+    float Cr = tex16.g - 0.5019608f; // -128.0 / 255.0
+    float Y  = tex48.b;
+    outAlb = saturate(float3(
+        Y + 1.400f * Cr,
+        Y - 0.343f * Cb - 0.711f * Cr,
+        Y + 1.765f * Cb));
+    outRoughness = clamp(1.0f - tex16.b, 0.35f, 0.96f);
+    outTranslucency = saturate(tex16.a);
+    outAo = saturate(tex48.g);
+
+    if (wantDetail && normSlot >= 16u && normSlot < heapLim)
     {
-        float2 uv = (cell + kTaps[i]) / gridN;
-        float4 a = albTex.SampleLevel(s_LinearClampSampler, uv, 1.5f);
-        float w = 1.0f;
-        if (hasMask)
+        Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(normSlot)];
+        float3 nObj = normTex.SampleLevel(s_LinearClampSampler, atlasUv, sampleMip).rgb * 2.0f - 1.0f;
+        if (all(isfinite(nObj)) && (abs(nObj.x) + abs(nObj.y) + abs(nObj.z)) > 1e-3f)
         {
-            Texture2D<float4> maskTex = ResourceDescriptorHeap[NonUniformResourceIndex(maskSlot)];
-            w = maskTex.SampleLevel(s_LinearClampSampler, uv, 1.5f).g;
+            nObj = normalize(nObj);
+            float2 yawVec = float2(objToWorld._m00, objToWorld._m10);
+            float yLen2 = dot(yawVec, yawVec);
+            float2 cs = (yLen2 > 1e-8f) ? (yawVec * rsqrt(yLen2)) : float2(1.0f, 0.0f);
+            float3 nW = float3(nObj.x * cs.x - nObj.y * cs.y, nObj.x * cs.y + nObj.y * cs.x, nObj.z);
+            if (all(isfinite(nW)))
+            {
+                outNormalW = nW;
+                outHasNormal = true;
+            }
         }
-        if (all(isfinite(a.rgb)) && w > 0.15f && any(a.rgb > 0.01f))
-        {
-            sumRgb += saturate(a.rgb) * w;
-            sumW += w;
-        }
     }
-    if (sumW > 0.15f)
-    {
-        outAlb = saturate(sumRgb / sumW);
-        return true;
-    }
-    float4 coarse = albTex.SampleLevel(s_LinearClampSampler, float2(0.5f, 0.5f), 4.0f);
-    if (all(isfinite(coarse.rgb)) && any(coarse.rgb > 0.01f))
-    {
-        outAlb = saturate(coarse.rgb);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 #endif // __RAGE_GEOMETRY_V2_HLSLI__

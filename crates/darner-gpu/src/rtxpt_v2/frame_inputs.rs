@@ -135,6 +135,27 @@ impl Stage2MatTables {
     }
 }
 
+/// Live Leonida Keys / world ocean optical parameters & 4 world-space 2D `sigma_s`/`sigma_t`
+/// biome maps captured directly from GTA VI's `5dc3b25986622949` (`CS_TransmissionVolumetrics`).
+#[derive(Clone, Default)]
+pub struct WaterOptics {
+    pub valid: bool,
+    pub near_s: Option<ID3D12Resource>, // *scene + 0x0660 (t155/s[32:39] near sigma_s)
+    pub far_s: Option<ID3D12Resource>,  // *scene + 0x0440 (t136/s[40:47] far  sigma_s)
+    pub near_t: Option<ID3D12Resource>, // *scene + 0x0900 (t157/s[24:31] near sigma_t)
+    pub far_t: Option<ID3D12Resource>,  // *scene + 0x03E0 (t156/s[8:15]  far  sigma_t)
+    pub far_bounds: [f32; 4],           // cb16 (*scene + 0x09C0) [0..16]  = [minX, minY, sizeX, sizeY]
+    pub near_bounds: [f32; 4],          // cb16 (*scene + 0x09C0) [16..32] = [minX, minY, sizeX, sizeY]
+    pub cb14_gpu: Option<BufferSlice>,  // GPU-owned cb14 (*scene + 0x0980, 0x700..0x75C) bound on t41
+    pub scale_s: [f32; 3],              // cb14 (*scene + 0x0980) + 0x730 (CPU fallback only)
+    pub flags: u32,                     // cb14 + 0x73C (&8=useMaps, &40==40=mulScale, &16=overrideLerp)
+    pub scale_t: [f32; 3],              // cb14 + 0x740
+    pub ovr_s: [f32; 3],                // cb14 + 0x700
+    pub ovr_blend: f32,                 // cb14 + 0x70C
+    pub ovr_t: [f32; 3],                // cb14 + 0x710
+    pub g_rgb: [f32; 3],                // cb14 + 0x750
+}
+
 /// Live per-frame GPU textures & buffers captured from GTA VI dispatches.
 #[derive(Clone, Default)]
 pub struct FrameSnapshot {
@@ -144,6 +165,7 @@ pub struct FrameSnapshot {
     pub cloud_shadow: Option<ID3D12Resource>,
     pub aerial_trans_2d: Option<ID3D12Resource>,
     pub water_trans_2d: Option<ID3D12Resource>,
+    pub water_optics: WaterOptics,
     pub cloud_shadow_params: CloudShadowParams,
     pub cloud_base_max: f32,
     pub title_exposure: Option<ID3D12Resource>,
@@ -238,6 +260,10 @@ pub fn note_aerial_trans_2d(tex: ID3D12Resource) {
 
 pub fn note_water_trans_2d(tex: ID3D12Resource) {
     with_state_mut(|s| s.water_trans_2d = Some(tex));
+}
+
+pub fn note_water_optics(optics: WaterOptics) {
+    with_state_mut(|s| s.water_optics = optics);
 }
 
 static CAMERA_EYE: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
@@ -650,7 +676,7 @@ pub(crate) fn probe_stock_avg_lum(list: &crate::host::HostList, avg_lum_handle: 
     st.copies = 1;
 }
 
-const ROUTING_RING_SLOTS: usize = 6;
+const ROUTING_RING_SLOTS: usize = 12;
 const ROUTING_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits >18,000 x 116B records)
 const ATTR_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits >30,800 x 68B attribute records)
 const SHADOW_CARD_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits 65,536 x 32B 2xfloat4 shadow cards)
@@ -659,7 +685,7 @@ struct RoutingSnapshotRing {
     slots: Vec<ID3D12Resource>,
     was_used: Vec<bool>,
     cursor: usize,
-    last_frame: u64,
+    last_list_id: u64,
     last_src_ptr: usize,
     last_src_offset: u64,
     last_slice: Option<BufferSlice>,
@@ -669,7 +695,7 @@ static ROUTING_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
-    last_frame: u64::MAX,
+    last_list_id: u64::MAX,
     last_src_ptr: 0,
     last_src_offset: 0,
     last_slice: None,
@@ -679,7 +705,7 @@ static ATTR_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
-    last_frame: u64::MAX,
+    last_list_id: u64::MAX,
     last_src_ptr: 0,
     last_src_offset: 0,
     last_slice: None,
@@ -689,7 +715,7 @@ static SHADOW_CARDS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapsho
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
-    last_frame: u64::MAX,
+    last_list_id: u64::MAX,
     last_src_ptr: 0,
     last_src_offset: 0,
     last_slice: None,
@@ -699,7 +725,7 @@ static LIVE_LIGHT_RECS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnap
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
-    last_frame: u64::MAX,
+    last_list_id: u64::MAX,
     last_src_ptr: 0,
     last_src_offset: 0,
     last_slice: None,
@@ -709,7 +735,7 @@ static LIVE_LIGHT_COLS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnap
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
-    last_frame: u64::MAX,
+    last_list_id: u64::MAX,
     last_src_ptr: 0,
     last_src_offset: 0,
     last_slice: None,
@@ -1072,13 +1098,14 @@ fn snapshot_buf_ring(
     if copy_len < min_bytes {
         return None;
     }
-    let cur_frame = crate::queue::presented();
+    let list_id = list.id();
     let src_ptr = windows::core::Interface::as_raw(&src.resource) as usize;
     let (dst, was_used) = {
         let mut ring = ring_mtx.lock().unwrap_or_else(|e| e.into_inner());
         // Deduplicate multiple shadow/RT dispatches reading the exact same source buffer slice
-        // within one frame (eliminates up to 16-32 MiB/frame of redundant 2 MiB GPU copies & barriers).
-        if ring.last_frame == cur_frame
+        // ONLY on the exact same `HostList` (`list_id`), eliminating cross-list submission races
+        // where list B skips `CopyBufferRegion` and submits before list A!
+        if ring.last_list_id == list_id
             && ring.last_src_ptr == src_ptr
             && ring.last_src_offset == src.offset
             && let Some(ref prev_slice) = ring.last_slice
@@ -1131,7 +1158,7 @@ fn snapshot_buf_ring(
         let prev = ring.was_used[idx];
         ring.was_used[idx] = true;
         let cloned = ring.slots[idx].clone();
-        ring.last_frame = cur_frame;
+        ring.last_list_id = list_id;
         ring.last_src_ptr = src_ptr;
         ring.last_src_offset = src.offset;
         ring.last_slice = Some(BufferSlice { resource: cloned.clone(), offset: 0, size: copy_len });

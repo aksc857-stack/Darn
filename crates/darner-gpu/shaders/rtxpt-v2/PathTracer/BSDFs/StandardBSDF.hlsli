@@ -563,7 +563,11 @@ struct DarnerFalcorBSDF
                     float trans2 = saturate(2.0f * trans);
                     float backGain = burleyT * phaseHG * v65;
                     if (!g_DarnerNeeIsDirectLight)
+                    {
+                        // Energy-conserving indirect back-hemisphere cap (`front 1 - 0.6*trans2` +
+                        // `back <= 0.6*trans2` => total reflectance <= 1.0, zero frosted-bulb inflation!).
                         backGain = min(backGain, 0.6f * trans2);
+                    }
                     return float4((baseAlbedo * invFrontScale) * (backGain * K_1_PI * abs(wo.z)), 0.0f);
                 }
                 if (base.pDiffuseTransmission > 0.0f)
@@ -593,7 +597,13 @@ struct DarnerFalcorBSDF
 
     float2 darnerSheenLobeProbs()
     {
-        float pTrans = (darnerAux > 0.004f) ? clamp(0.65f * saturate(2.0f * darnerAux), 0.18f, 0.50f) : 0.0f;
+        // Glossy translucent glass/lampshades (`matId == 5`, `alpha < 0.25`) reserve extra lobe
+        // probability for `base` (GGX specular + diffuse) so DLSS-RR receives clean `u_SpecularHitT`
+        // and crisp specular highlights instead of flattening to matte chalk (`evalPdf` matched 1:1!).
+        float glossScale = (base.specularReflection.alpha < 0.25f) ? 0.65f : 1.0f;
+        float pTrans = (darnerAux > 0.004f)
+            ? clamp(0.65f * saturate(2.0f * darnerAux) * glossScale, 0.12f, 0.50f * glossScale)
+            : 0.0f;
         float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
         float pUni = (maxSheen > 1e-4f) ? (clamp(maxSheen * 0.40f, 0.06f, 0.30f) * (1.0f - pTrans)) : 0.0f;
         return float2(pTrans, pUni);

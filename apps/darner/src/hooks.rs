@@ -4126,6 +4126,8 @@ static BVH_USE_PREBUILT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 static BVH_GRID_CELL_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_PROXY_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 static BVH_IMPOSTOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_DYN_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_INTERIOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_MAIN_SCENE_PTR: AtomicUsize = AtomicUsize::new(0);
 static BVH_CONFIG_AT: AtomicUsize = AtomicUsize::new(0);
 static BVH_PREBUILT_ENABLE: AtomicUsize = AtomicUsize::new(0);
@@ -4298,10 +4300,13 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
     if let Some(proxy_flags) = std::env::var("DARNER_BVH_PROXY_FLAGS")
         .ok()
         .and_then(|s| s.trim().parse::<u8>().ok())
-        .or_else(|| unified.then_some(0))
+        .or_else(|| unified.then_some(3))
     {
         BVH_PROXY_FLAGS.store(proxy_flags, Ordering::Release);
-        // SAFETY: offset +0x15A holds tree proxy flags (0 = real 3D tree meshes instead of cross-card impostors).
+        // SAFETY: offset +0x15A holds tree proxy flags (`3 = bit0|bit1` = 3D canopy impostors + 2D cards,
+        // Stock Tier-2 default). Keeping `proxy_flags = 3` with `impostor_cull_deg = 2.5` (vs Stock `10.0`)
+        // keeps near trees (< ~80-115 m) as real HD 3D meshes while restoring 120-220 m mangrove canopies
+        // AND preventing bare-stick Type A trees from evicting coastal rocks in the shared 5 m spatial grid!
         unsafe { cfg.add(0x15A).write(proxy_flags) };
     }
     if let Some(impostor_cull_deg) = parse_bvh_f32_env("DARNER_BVH_IMPOSTOR_DEG", 0.1, 30.0)
@@ -4316,6 +4321,26 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         // SAFETY: offsets +0x00..+0x40 hold the 16 angular cull threshold floats.
         for i in 0..count {
             unsafe { cfg.add(i * 4).cast::<f32>().write(cull_deg) };
+        }
+        BVH_DYN_CULL_DEG_BITS.store(cull_deg.to_bits(), Ordering::Release);
+        if unified {
+            BVH_INTERIOR_CULL_DEG_BITS.store(cull_deg.to_bits(), Ordering::Release);
+        }
+    } else if unified {
+        // Surgical small-prop BVH retention (`0x3261FD0` disassembly):
+        // Keep static outdoor world (`cfg + 0x28` = `1.5 deg`) and `grid_cell_m = 5.0` at vanilla
+        // Stock Tier-2 so outdoor `entity_count` stays flat (~2000, zero CPU wall), while lowering
+        // ONLY interior/MLO prop angular culling (`cfg + 0x3C`, `0.75 -> 0.15 deg`) and dynamic
+        // `0x04` prop culling (`cfg + 0x24`, `1.50 -> 0.35 deg`) so small tabletop props (lighters,
+        // mugs, bottles) enter `SceneBVH` and cast crisp contact shadows!
+        let dyn_cull = parse_bvh_f32_env("DARNER_BVH_DYN_CULL_DEG", 0.01, 5.0).unwrap_or(0.35);
+        let int_cull = parse_bvh_f32_env("DARNER_BVH_INTERIOR_CULL_DEG", 0.01, 5.0).unwrap_or(0.15);
+        BVH_DYN_CULL_DEG_BITS.store(dyn_cull.to_bits(), Ordering::Release);
+        BVH_INTERIOR_CULL_DEG_BITS.store(int_cull.to_bits(), Ordering::Release);
+        // SAFETY: `cfg + 0x24` (index 9) and `cfg + 0x3C` (index 15) are live `f32` cull thresholds.
+        unsafe {
+            cfg.add(0x24).cast::<f32>().write(dyn_cull);
+            cfg.add(0x3C).cast::<f32>().write(int_cull);
         }
     }
     if let Some(lod_scale) = parse_bvh_f32_env("DARNER_BVH_LOD_SCALE", 0.25, 8.0)
@@ -4389,6 +4414,16 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
             cfg.add(0x15A).read(),
         )
     };
+    let (stock_cull_deg, stock_range_m, stock_imp_deg, stock_proxy_flags) = if have_stock_cfg {
+        (
+            f32::from_le_bytes([stock_cfg[0], stock_cfg[1], stock_cfg[2], stock_cfg[3]]),
+            f32::from_le_bytes([stock_cfg[0x74], stock_cfg[0x75], stock_cfg[0x76], stock_cfg[0x77]]),
+            f32::from_le_bytes([stock_cfg[0x150], stock_cfg[0x151], stock_cfg[0x152], stock_cfg[0x153]]),
+            stock_cfg[0x15A],
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0)
+    };
     tracing::info!(
         title_quality = quality,
         applied_tier = effective,
@@ -4401,6 +4436,10 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         prebuilt = prebuilt_cur,
         impostor_cull_deg = imp_cur,
         proxy_flags = proxy_cur,
+        stock_cull_deg,
+        stock_range_m,
+        stock_imp_deg,
+        stock_proxy_flags,
         stock_soft_cap = BVH_STOCK_SOFT_CAP.load(Ordering::Relaxed),
         "hook: main RT scene BVH config applied"
     );
@@ -4522,9 +4561,13 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                     unsafe {
                         std::ptr::copy_nonoverlapping(src.as_ptr(), scene.add(cfg_off), 0x170);
                         // Also sync the render-thread copy at `scene + 0x2B0..0x420` immediately!
+                        let dyn_cull = f32::from_le_bytes([src[0x24], src[0x25], src[0x26], src[0x27]]);
+                        let int_cull = f32::from_le_bytes([src[0x3C], src[0x3D], src[0x3E], src[0x3F]]);
                         let grid = f32::from_le_bytes([src[0x4C], src[0x4D], src[0x4E], src[0x4F]]);
                         let ped_bias = u32::from_le_bytes([src[0xD0], src[0xD1], src[0xD2], src[0xD3]]);
                         let imp_deg = f32::from_le_bytes([src[0x150], src[0x151], src[0x152], src[0x153]]);
+                        scene.add(0x2D4).cast::<f32>().write(dyn_cull);
+                        scene.add(0x2EC).cast::<f32>().write(int_cull);
                         scene.add(0x2FC).cast::<f32>().write(grid);
                         scene.add(0x310).write(src[0x60]);
                         scene.add(0x313).write(src[0x63]);
@@ -4554,6 +4597,14 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                 unsafe {
                     let cap = scene.add(0x98).cast::<u32>().read();
                     let count = scene.add(0x9C).cast::<u32>().read();
+                    let dyn_cull_bits = BVH_DYN_CULL_DEG_BITS.load(Ordering::Relaxed);
+                    if dyn_cull_bits != u32::MAX {
+                        scene.add(0x2D4).cast::<f32>().write(f32::from_bits(dyn_cull_bits));
+                    }
+                    let int_cull_bits = BVH_INTERIOR_CULL_DEG_BITS.load(Ordering::Relaxed);
+                    if int_cull_bits != u32::MAX {
+                        scene.add(0x2EC).cast::<f32>().write(f32::from_bits(int_cull_bits));
+                    }
                     let grid_bits = BVH_GRID_CELL_M_BITS.load(Ordering::Relaxed);
                     if grid_bits != u32::MAX {
                         scene.add(0x2FC).cast::<f32>().write(f32::from_bits(grid_bits));
@@ -4678,7 +4729,10 @@ pub fn bvh_quality(blake3_hex: &str, base: usize) {
         let p = b.near_tree_outer_cull;
         let ped_lod = b.ped_rt_lod_override;
         let mut patches = vec![(base + ped_lod.rva, ped_lod.old, ped_lod.new)];
-        if parse_bvh_bool_env("DARNER_BVH_NEAR_TREE_CULL_OFF").unwrap_or(true) {
+        // Keep vanilla `near_tree_outer_cull` (`0x3264C25 = 77 C6`) by default when `proxy_flags = 3`
+        // so GTA VI's watertight `outerDist` seam hands off cleanly from near HD Type A trees to far
+        // Type B impostors without double-emitting trees or evicting coastal rocks in the 5 m grid!
+        if parse_bvh_bool_env("DARNER_BVH_NEAR_TREE_CULL_OFF").unwrap_or(false) {
             patches.push((base + p.rva, p.old, p.new));
         }
         let _ = BVH_CODE_PATCHES.set(patches);

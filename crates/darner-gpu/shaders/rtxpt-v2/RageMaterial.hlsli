@@ -1113,7 +1113,8 @@ inline void RageDecodeSecondarySurface(
     bool wantDetail,
     out RageDecodedMaterial mat,
     out bool outSampledTex,
-    out uint outRejectMask)
+    out uint outRejectMask,
+    bool isBackFace = false)
 {
     const float3 V = -rayDir;
     const uint routeBase = routeIdx * 116u;
@@ -1129,6 +1130,7 @@ inline void RageDecodeSecondarySurface(
     mat.translucency = 0.0f;
     mat.transmissionColor = mat.diffuse;
     mat.emissive = float3(0.0f, 0.0f, 0.0f);
+    mat.darnerAux = 1.0f;
     outSampledTex = false;
     outRejectMask = 0u;
 
@@ -1402,19 +1404,33 @@ inline void RageDecodeSecondarySurface(
         usedVehPaint = true;
     }
 
-    // 3D crossed-card tree impostor albedo (`t_RageAttributes[+16]` + `[+48]`).
+    // Exact retail `billboard_nobump` 3D tree impostor surface (`t_RageAttributes[+12/+16/+48]`):
+    // YCbCr -> linear RGB albedo, per-texel yaw-rotated normal, smoothness, translucency & AO!
     if (!outSampledTex && (routeFlags & 0x130u) != 0u)
     {
-        float3 treeAlb;
-        if (RageSampleTreeImpostorAlbedo(instanceIndex, geometryIndex, triangleIndex, bary, rayDir, routeBase, min(mipLevel, 3.0f), wantDetail, treeAlb))
+        float3 treeAlb, treeNormalW;
+        bool hasTreeN = false;
+        float treeRough, treeTrans, treeAo;
+        if (RageSampleTreeImpostorSurface(
+            instanceIndex, geometryIndex, triangleIndex, bary, objToWorld, rayDir, isBackFace,
+            routeBase, min(mipLevel, 3.0f), wantDetail,
+            treeAlb, treeNormalW, hasTreeN, treeRough, treeTrans, treeAo))
         {
             mat.diffuse = treeAlb;
-            mat.roughness = 0.65f;
-            mat.translucency = 0.25f;
-            float3 crownN = normalize(float3(-rayDir.x * 0.45f, -rayDir.y * 0.45f, 0.72f));
-            float3 blendedN = normalize(lerp(faceN, crownN, 0.75f));
-            if (all(isfinite(blendedN)) && dot(blendedN, V) > 0.05f)
-                mat.normalW = blendedN;
+            mat.roughness = treeRough;
+            mat.translucency = treeTrans;
+            mat.darnerAux = treeAo;
+            if (hasTreeN)
+            {
+                mat.normalW = treeNormalW;
+            }
+            else
+            {
+                float3 crownN = normalize(float3(-rayDir.x * 0.45f, -rayDir.y * 0.45f, 0.72f));
+                float3 blendedN = normalize(lerp(faceN, crownN, 0.75f));
+                if (all(isfinite(blendedN)) && dot(blendedN, V) > 0.05f)
+                    mat.normalW = blendedN;
+            }
             outSampledTex = true;
         }
     }

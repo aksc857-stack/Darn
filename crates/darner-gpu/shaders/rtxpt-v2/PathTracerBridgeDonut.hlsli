@@ -154,14 +154,16 @@ inline float RageEvalCloudShadow(float3 posW)
 }
 
 // Per-path live GTA VI interior weight (`0` = exterior, `1` = interior, exact `d45b2b89` / `2007e47e`),
-// strict MLO room membership (`g_DarnerPathInMloRoom`: ONLY `t_RageStencil` bit 3 or secondary
-// `roomId != 0`, NEVER `t_RageInteriorMask` which can be > 0.5 on covered outdoor walkways/porches
-// lacking `0x1000` MLO portals!), and camera-relative vertex origin (`b48d48f8:0x2504`).
+// strict MLO room membership (`g_DarnerPathInMloRoom`: sealed MLO room membership for culled-wall
+// sky rejection & interior WRS distant-light culling, NEVER true on covered outdoor walkways/porches),
+// and camera-relative vertex origin (`b48d48f8:0x2504`).
 static float  g_DarnerPathInteriorWeight = 0.0f;
 static bool   g_DarnerPathInMloRoom = false;
 static float3 g_DarnerPathOriginW = float3(0.0f, 0.0f, 0.0f);
 static bool   g_DarnerScatterBlockedInteriorSky = false;
 static bool   g_DarnerLastScatterCrossedPortal = false;
+static bool   g_DarnerCamMloCached = false;
+static bool   g_DarnerCamInMlo = false;
 static bool   g_DarnerCurVertexThinTrans = false;
 static float3 g_DarnerCurVertexN = float3(0.0f, 0.0f, 1.0f);
 
@@ -231,20 +233,6 @@ inline float RageReadPrimaryInteriorWeight(uint2 px)
     return RageReadPrimaryInteriorWeightRaw(px);
 }
 
-// Strict MLO room membership (`b538852f` / `fd8393c7` / `f22a76fc` / `b48d48f8`):
-// ONLY `t_RageStencil` bit 3 — NEVER `t_RageInteriorMask` (covered outdoor walkways/porches have
-// `t_RageInteriorMask > 0.5` for `r18`/`interiorSkyTint` without `0x1000` MLO portal quads!).
-inline bool RageReadPrimaryInMloRoom(uint2 px)
-{
-#if defined(NON_PATH_TRACING_PASS)
-    return false;
-#else
-    if (t_CloudShadowParams[8].y > 0.5f)
-        return ((t_RageStencil[px].g >> 3u) & 1u) != 0u;
-    return false;
-#endif
-}
-
 // Exact retail secondary-hit MLO room id (`t_RageAttributes[attrIdx][+52] & 0x1FFF`).
 inline uint RageReadSecondaryRoomId(uint instanceIndex)
 {
@@ -255,6 +243,153 @@ inline uint RageReadSecondaryRoomId(uint instanceIndex)
     if (attrBase + 56u > attrBytes)
         return 0u;
     return t_RageAttributes.Load(attrBase + 52u) & 0x1FFFu;
+}
+
+// Watertight MLO shell test (`0xCAu` = `0x80|0x40|0x08|0x02`, matching `V2WaterRefl.hlsl:1644`
+// and `f22a76fc` since MLO shells like `ch1-sarc0001`'s beach house carry `InstanceMask = 0x60`
+// with bit `0x40` set and NO `0x80` bit!). Uses `RAY_FLAG_FORCE_NON_OPAQUE` so `Proceed()` skips
+// all `roomId == 0` indoor props, rafters, beams & trim AND `(w0 & 0x5100) != 0` portals/glass/
+// foliage, guaranteeing it always reaches the real `roomId != 0` MLO ceiling or wall with zero
+// texture reads!
+inline bool RageRayHitsMloShell(float3 originW, float3 dir, float maxT)
+{
+    RayDesc cr;
+    cr.Origin = originW;
+    cr.Direction = dir;
+    cr.TMin = 0.01f;
+    cr.TMax = maxT;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
+    cq.TraceRayInline(SceneBVH, RAY_FLAG_FORCE_NON_OPAQUE, 0xCAu, cr);
+    while (cq.Proceed())
+    {
+        uint cRoute = RageRouteIndex(
+            cq.CandidateInstanceContributionToHitGroupIndex(),
+            cq.CandidateGeometryIndex());
+        if ((t_RageRouting.Load(cRoute * 116u) & 0x5100u) == 0u
+            && RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
+        {
+            cq.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+}
+
+// Tests whether 3D point `posW` sits inside a sealed MLO room canopy (`+Z` AND `>= 3/4` 45-degree
+// upward rays hit `roomId != 0` MLO shell geometry). Returns `false` in 1 ray outdoors and `false`
+// under exterior porch roof overhangs/walkways (`ch1-sarc0000`, `ch2-sarc0006`, `Mid_blind` exterior),
+// while returning `true` inside sealed MLO rooms and adjacent interior rooms across `0x1000` archways!
+inline bool RagePointInSealedMloCanopy(float3 posW)
+{
+    if (!RageRayHitsMloShell(posW, float3(0.0f, 0.0f, 1.0f), 16.0f))
+        return false;
+    uint hits = 0u;
+    [loop]
+    for (uint di = 1u; di < 5u; ++di)
+    {
+        float3 d = float3(0.70710678f, 0.0f, 0.70710678f);
+        if (di == 2u) d = float3(-0.70710678f,  0.0f,        0.70710678f);
+        else if (di == 3u) d = float3( 0.0f,   0.70710678f, 0.70710678f);
+        else if (di == 4u) d = float3( 0.0f,  -0.70710678f, 0.70710678f);
+        if (RageRayHitsMloShell(posW, d, 16.0f))
+            hits++;
+    }
+    return (hits >= 3u);
+}
+
+// Frame-uniform warp-coherent sealed MLO room check for `camera.PosW`.
+inline bool RageIsCameraInSealedMloRoom()
+{
+#if defined(NON_PATH_TRACING_PASS)
+    return false;
+#else
+    if (g_DarnerCamMloCached)
+        return g_DarnerCamInMlo;
+    bool inMlo = RagePointInSealedMloCanopy(g_Const.ptConsts.camera.PosW);
+    g_DarnerCamInMlo = inMlo;
+    g_DarnerCamMloCached = true;
+    return inMlo;
+#endif
+}
+
+// Returns true iff segment `a -> b` crosses a `0x1000` MLO interior<->exterior portal quad.
+inline bool RageRayCrossesMloPortal(float3 a, float3 b, out bool blockedOpaque)
+{
+    blockedOpaque = false;
+    float3 delta = b - a;
+    float dist = length(delta);
+    if (!(dist > 0.08f) || !isfinite(dist))
+        return false;
+    RayDesc pr;
+    pr.Origin = a;
+    pr.Direction = delta / dist;
+    pr.TMin = 0.02f;
+    pr.TMax = max(dist - 0.06f, 0.025f);
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pr);
+    bool hitPortal = false;
+    while (pq.Proceed())
+    {
+        if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint cRoute = RageRouteIndex(
+                pq.CandidateInstanceContributionToHitGroupIndex(),
+                pq.CandidateGeometryIndex());
+            if ((t_RageRouting.Load(cRoute * 116u) & 0x1000u) != 0u)
+            {
+                hitPortal = true;
+                pq.Abort();
+                break;
+            }
+        }
+    }
+    blockedOpaque = (pq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+    return hitPortal;
+}
+
+// Strict MLO room membership (`b538852f` / `fd8393c7` / `f22a76fc` / `b48d48f8` / `2007e47e:001400`):
+// 1. `t_RageStencil` bit 3, OR
+// 2. Primary hit `roomId != 0` (`hasInst`), OR
+// 3. Camera is inside a sealed MLO room AND `camera.PosW -> originW` does NOT cross a `0x1000`
+//    window/door portal (covers ceilings, walls, rafters, hanging lampshades, wood floors, and
+//    `roomId == 0` interior props on `ch1-sarc0001` where stencil bit 3 & `interiorW` are 0!), OR
+// 4. Camera-outside-looking-in fallback (`interiorW > 0.5` + `+Z` hits `roomId != 0`).
+inline bool RageReadPrimaryInMloRoom(
+    uint2 px,
+    float interiorW = 0.0f,
+    float3 originW = float3(0.0f, 0.0f, 0.0f),
+    bool hasOrigin = false,
+    uint instanceIndex = 0xFFFFFFFFu)
+{
+#if defined(NON_PATH_TRACING_PASS)
+    return false;
+#else
+    if (t_CloudShadowParams[8].y > 0.5f && (((t_RageStencil[px].g >> 3u) & 1u) != 0u))
+        return true;
+    if (instanceIndex != 0xFFFFFFFFu && RageReadSecondaryRoomId(instanceIndex) != 0u)
+        return true;
+    if (hasOrigin && RageIsCameraInSealedMloRoom())
+    {
+        bool dummyBlocked = false;
+        if (!RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, originW, dummyBlocked))
+            return true;
+        // Crossed a `0x1000` portal: distinguish an interior room-to-room archway (Living Room ->
+        // Kitchen) from an exterior window (outdoor palms/porch) using the 5-ray sealed MLO canopy
+        // test nudged 5 cm toward `camera.PosW` into visible room air!
+        float3 toCam = g_Const.ptConsts.camera.PosW - originW;
+        float toCamLen = length(toCam);
+        float3 probeP = (toCamLen > 0.08f) ? (originW + toCam * (0.05f / toCamLen)) : originW;
+        return RagePointInSealedMloCanopy(probeP);
+    }
+    if (interiorW > 0.5f && hasOrigin)
+    {
+        float3 toCam = g_Const.ptConsts.camera.PosW - originW;
+        float toCamLen = length(toCam);
+        float3 probeP = (toCamLen > 0.08f) ? (originW + toCam * (0.05f / toCamLen)) : originW;
+        if (RageRayHitsMloShell(probeP, float3(0.0f, 0.0f, 1.0f), 14.0f))
+            return true;
+    }
+    return false;
+#endif
 }
 
 // Exact retail secondary-hit `interiorWeight` (`2007e47e:001400, 001a5c..001a84`):
@@ -373,14 +508,17 @@ inline float3 RageEvalLightClipAtten(uint extraIdxPlusOne, float3 surfacePos, ui
         }
     }
 
-    // 1c. Exact retail Spot softened inverse-square (`d45b2b89:@00332c, @003364, @00339c, @003564`:
+    // 1c. Exact retail Point & Spot softened inverse-square (`d45b2b89:@00332c, @003364, @00339c, @003564`:
     //     `1 / (r_bulb^2 + distSq)` vs RTXPT `SphereLight` `1 / distSq`), Spot cone curve
     //     (`d45b2b89:@003484..@003560`), and radial `spot_beam` cylinder mask (`+0x44/+0x5C`).
-    if (kind == 1u)
+    if (kind == 0u || kind == 1u)
     {
         float rBulbSq = asfloat(cd.meta.y);
         if (isfinite(rBulbSq) && rBulbSq > 1e-8f)
             atten *= distSq / (rBulbSq + distSq);
+    }
+    if (kind == 1u)
+    {
         if (conePacked != 0u)
         {
             float cosOuter = f16tof32(conePacked & 0xFFFFu);
@@ -790,21 +928,36 @@ inline bool RageIsPrimaryHairOrigin(float3 origin)
     return false;
 }
 
+// Retail `f22a76fc:002ef4..0040c0` Far-World TLAS (`FarSceneBVH` at `t56`) occlusion check for
+// Near `SceneBVH` misses (`TMin >= 100 m` clears the local building's coarse SLOD shell while
+// blocking horizon-skimming window rays against distant terrain, buildings, bridges & islands!).
+inline bool RageFarTlasOccludesRay(float3 origin, float3 dir, float tMin, float tMax)
+{
+    if ((g_MiniConst.params2.z & 8192u) == 0u)
+        return false;
+    RayDesc fray;
+    fray.Origin = origin;
+    fray.Direction = dir;
+    fray.TMin = tMin;
+    fray.TMax = tMax;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> fq;
+    fq.TraceRayInline(FarSceneBVH, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFAu, fray);
+    fq.Proceed();
+    return (fq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+}
+
 // Evaluates physical shadow transmittance for transparent glass hits (`0.0` = opaque solid shadow):
-// 1. Native GTA VI forward glass/alpha routes (`word0 & 0x4000` or sidecar bit 18 `is_alpha_glass`): `T = 0.88`.
-// 2. World/prop sRGB multi-bit alpha diffuse meshes (sidecar bit 20, e.g. clear glass bottles whose BLAS
-//    triangles are OPAQUE with `rawCutoff == 0` and glass opacity `alpha = 0.251` in `diffuse.a`, while
-//    their opaque paper label has `diffuse.a == 1.0`): samples `diffuse.a` at the exact hit UV and returns
-//    `saturate(1.0 - alpha * 0.55)` for `0.004 < alpha < 0.85` (zero cost on opaque `BC1` world textures).
+// Matches retail `b48d48f8:006a78..0081c4` glass tint/diffuse attenuation (`stk / rS3 = 0.66..0.71`
+// on clear architectural window panes in `ch1-sarc0001`) instead of unattenuated 88-100% pass-through.
 inline float RageGlassShadowTransmittance(uint routeIdx, uint primitiveIndex, float2 bary)
 {
     uint r = routeIdx & 0x3FFFu;
     uint routeBase = r * 116u;
     if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
     {
-        // Decode exact live glass/emissive tint & opacity (`R[+0x5C..+0x63]` fp16x4) instead of
-        // hardcoding 88% transmittance on every `0x4000` mesh: dark smoked/Faraday-mesh appliance
-        // doors (microwave door) block direct room light cleanly while clear windows stay transmissive.
+        // Decode exact live glass/emissive tint & opacity (`R[+0x5C..+0x63]` fp16x4): dark smoked/
+        // Faraday-mesh appliance doors block direct room light cleanly while clear windows apply
+        // realistic architectural transmittance (~0.68x * tintLum, matching GTA VI forward glass).
         uint rg = t_RageRouting.Load(routeBase + 92u);
         uint ba = t_RageRouting.Load(routeBase + 96u);
         float3 gTint = float3(f16tof32(rg & 0xFFFFu), f16tof32(rg >> 16u), f16tof32(ba & 0xFFFFu));
@@ -814,9 +967,10 @@ inline float RageGlassShadowTransmittance(uint routeIdx, uint primitiveIndex, fl
             float tintLum = dot(max(gTint, 0.0f.xxx), float3(0.2126f, 0.7152f, 0.0722f));
             if (gAlpha > 0.45f || (gAlpha > 0.15f && tintLum < 0.25f))
                 return 0.0f;
-            return saturate((1.0f - saturate(gAlpha)) * 0.90f);
+            float tintScale = (tintLum > 0.01f) ? clamp(tintLum, 0.35f, 1.0f) : 1.0f;
+            return saturate((1.0f - saturate(gAlpha)) * 0.70f * tintScale);
         }
-        return 0.88f;
+        return 0.68f;
     }
     // Alpha-tested cutout foliage/cards (`rawCutoff > 0`, e.g. `RB_ALPHA` trees with `rawCutoff = 0.10`)
     // are solid wherever `RageAlphaTestShadow` committed the hit — never apply glass transmittance.
@@ -830,7 +984,7 @@ inline float RageGlassShadowTransmittance(uint routeIdx, uint primitiveIndex, fl
     if (((sc.pbrPacked0 & 1u) == 0u) || sc.diffuseSrvCheck != diffSlot)
         return 0.0f;
     if ((sc.shaderTypeFlags & (1u << 18u)) != 0u)
-        return 0.88f;
+        return 0.68f;
     if ((sc.shaderTypeFlags & (1u << 20u)) != 0u)
         return 0.45f;
     return 0.0f;
@@ -847,70 +1001,57 @@ inline float RageGlassShadowTransmittance(uint routeIdx, uint primitiveIndex, fl
 //   portal check with zero texture reads): immediately returns `false` (unblocked) if the ray
 //   touches any `0x1000` portal quad closer than an opaque wall; returns `true` (blocked) if it
 //   escapes without crossing a portal (`COMMITTED_NOTHING`, culled behind-camera room boundary)
-//   OR hits a provably solid opaque non-glass, non-cutout interior wall/ceiling/floor (`0xCA`).
-// - For Sun (`isSkyQuad == false`): fast opaque-only `0xC0` check (`hitT >= 0.15 m`, solid wall).
+// Distinguishes a true exterior window/door `0x1000` MLO portal from an interior room-to-room
+// archway portal (e.g. Living Room <-> Kitchen): tests 65 cm past the farthest crossed portal
+// with `RagePointInSealedMloCanopy` (`0x8A` non-`roomId==0`-blocked `+Z` + >=3/4 45-deg canopy)
+// so exterior porch overhangs (`Mid_blind`) return `true` (exterior, 100% sunlit!) while interior
+// room-to-room archways return `false` (still inside MLO, zero culled-wall sun/sky leaks!).
+inline bool RagePortalExitsExterior(float3 origin, float3 dir, float lastPortalT)
+{
+    if (!(lastPortalT >= 0.0f))
+        return false;
+    return !RagePointInSealedMloCanopy(origin + dir * (lastPortalT + 0.65f));
+}
+
+// Conservative, 100% unbiased visibility check for outdoor distant lights (BOTH Direct Sun AND
+// EnvironmentQuadLight sky quads) during interior (`g_DarnerPathInMloRoom`) WRS candidate scoring:
+// traces `0xCA` (including `0x08|0x02` GI-only MLO interior shells, no `CULL_NON_OPAQUE`), tracks
+// the farthest `0x1000` portal, and rejects `COMMITTED_NOTHING` unless that portal truly exits
+// outdoors (`RagePortalExitsExterior`). Prevents occluded 95,900-lux outdoor Sun & Sky from
+// leaking through off-screen culled walls/room-to-room archways OR starving indoor lamp/lampshade WRS!
 inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLight, bool isSkyQuad)
 {
-    if (isSkyQuad)
-    {
-        RayDesc qRay;
-        qRay.Origin = surfacePos;
-        qRay.Direction = dirToLight;
-        qRay.TMin = 0.01f;
-        qRay.TMax = 250.0f;
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-        rq.TraceRayInline(SceneBVH, 0u, 0xCAu, qRay);
-        while (rq.Proceed())
-        {
-            if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            {
-                uint candRoute = RageRouteIndex(
-                    rq.CandidateInstanceContributionToHitGroupIndex(),
-                    rq.CandidateGeometryIndex());
-                if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
-                    return false;
-            }
-        }
-        // Matches `traceVisibilityRay`: interior sky ray escaping without crossing a `0x1000`
-        // MLO portal is 100% deterministically rejected as occluded.
-        if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-            return true;
-        float hitT = rq.CommittedRayT();
-        if (hitT < 0.15f)
-            return false;
-        if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
-            return false;
-        uint hitRoute = RageRouteIndex(
-            rq.CommittedInstanceContributionToHitGroupIndex(),
-            rq.CommittedGeometryIndex());
-        uint r = hitRoute & 0x3FFFu;
-        uint routeBase = r * 116u;
-        if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
-            return false;
-        float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
-        if (rawCutoff > 0.0f && isfinite(rawCutoff))
-            return false;
-        uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
-        RageMaterialSidecar sc = t_RageMaterialSidecar[r];
-        if (((sc.pbrPacked0 & 1u) != 0u) && sc.diffuseSrvCheck == diffSlot
-            && (sc.shaderTypeFlags & ((1u << 18u) | (1u << 20u))) != 0u)
-            return false;
-        return true;
-    }
-
     RayDesc qRay;
     qRay.Origin = surfacePos;
     qRay.Direction = dirToLight;
-    qRay.TMin = 0.15f;
+    qRay.TMin = 0.01f;
     qRay.TMax = 250.0f;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
-           | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
-           | RAY_FLAG_CULL_NON_OPAQUE> rq;
-    rq.TraceRayInline(SceneBVH, 0u, 0xC0u, qRay);
-    rq.Proceed();
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+    rq.TraceRayInline(SceneBVH, 0u, 0xCAu, qRay);
+    float lastPortalT = -1.0f;
+    while (rq.Proceed())
+    {
+        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint candRoute = RageRouteIndex(
+                rq.CandidateInstanceContributionToHitGroupIndex(),
+                rq.CandidateGeometryIndex());
+            uint w0 = t_RageRouting.Load(candRoute * 116u);
+            if ((w0 & 0x1000u) != 0u)
+                lastPortalT = max(lastPortalT, rq.CandidateTriangleRayT());
+            else if ((w0 & 0x5100u) == 0u)
+                rq.CommitNonOpaqueTriangleHit();
+        }
+    }
     if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-        return false;
+    {
+        if (!RagePortalExitsExterior(surfacePos, dirToLight, lastPortalT))
+            return true;
+        return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
+    }
     float hitT = rq.CommittedRayT();
+    if (hitT < 0.02f)
+        return false;
     if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
         return false;
     uint hitRoute = RageRouteIndex(
@@ -1035,7 +1176,7 @@ inline uint RageVisRayMask(RayDesc r, bool isHairReceiver, bool hasRtShadow = tr
     //   lamps (`r18` bit 28 == 0) exclude `0x01` (`0xD4`) so 8 mm overlapping 2x2 dithered hair cards never
     //   self-blackout into a 30x salt-and-pepper checkerboard (`ssHairVis` provides crisp vertical grooves!).
     if (r.TMax >= 25000.0f)
-        return 0xFAu;
+        return 0xFEu;
     if (r.TMax <= 250.0f)
     {
         if (isHairReceiver)
@@ -1043,10 +1184,11 @@ inline uint RageVisRayMask(RayDesc r, bool isHairReceiver, bool hasRtShadow = tr
         uint hairBit = (hasRtShadow && RageShadowStochasticRand(r.Origin, 0x1A2B3C4Du) >= 0.35f) ? 1u : 0u;
         return 0xD4u | hairBit;
     }
+    uint mloShellBits = g_DarnerPathInMloRoom ? 0x0Au : 0u;
     if (isHairReceiver)
-        return 0xF5u;
+        return 0xF5u | mloShellBits;
     uint hairBit = (RageShadowStochasticRand(r.Origin, 0x1A2B3C4Du) >= 0.35f) ? 1u : 0u;
-    return 0xF4u | hairBit;
+    return 0xF4u | hairBit | mloShellBits;
 }
 
 // Pure GTA VI shadow ray trace unified with `V2RtxdiPass.hlsl` & `V2RestirPtBridge.hlsli`:
@@ -1184,7 +1326,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 }
             }
         }
-        else if (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f && !RageReadPrimaryInMloRoom(pixelPos))
+        else if (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f && !g_DarnerPathInMloRoom)
         {
             // Wind-swayed outdoor translucent foliage (`matId == 5`): GTA VI's vertex-shader wind
             // displaces rasterized `gbufPosW` 1..15 cm relative to static `SceneBVH` triangles!
@@ -1286,7 +1428,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
 #else
     const uint maxAttempts = isSun ? 4u : 8u;
 #endif
-    bool crossedPortal = false;
+    float lastPortalT = -1.0f;
     [loop]
     for (uint attempt = 0u; attempt < maxAttempts; ++attempt)
     {
@@ -1295,11 +1437,11 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         {
             if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                if (isSkyNee)
+                if (isSun && g_DarnerPathInMloRoom)
                 {
                     uint candRoute = RageRouteIndex(rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex());
                     if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
-                        crossedPortal = true;
+                        lastPortalT = max(lastPortalT, rq.CandidateTriangleRayT());
                 }
                 float3 hitPos = curRay.Origin + curRay.Direction * rq.CandidateTriangleRayT();
                 [branch] if (RageAlphaTestShadow(
@@ -1317,12 +1459,18 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
         if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
-            // Exact retail `f22a76fc` + `b48d48f8`: a sealed MLO room ray (`g_DarnerPathInMloRoom`)
-            // that escapes `SceneBVH` WITHOUT crossing a `0x1000` MLO portal quad is leaking through
-            // a behind-camera culled room boundary — NEVER evaluate outdoor blue sky!
-            // Covered outdoor walkways/porches (`!g_DarnerPathInMloRoom`) keep full sky access.
-            if (isSkyNee && g_DarnerPathInMloRoom && !crossedPortal)
-                return false;
+            // Exact retail `f22a76fc` + `b48d48f8`: a sealed MLO room distant ray (`isSun`: BOTH
+            // Direct Sun AND Sky NEE!) that escapes `SceneBVH` WITHOUT exiting outdoors through a
+            // real exterior `0x1000` portal is occluded; rays that exit outdoors still test
+            // `FarSceneBVH` (`t56`, `TMin >= 100 m`) so distant hills/buildings/islands block horizon sky!
+            if (isSun)
+            {
+                if (g_DarnerPathInMloRoom
+                    && !RagePortalExitsExterior(curRay.Origin, curRay.Direction, lastPortalT))
+                    return false;
+                if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f))
+                    return false;
+            }
             return true;
         }
         if (maxAttempts <= 1u)
@@ -1432,6 +1580,14 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
         return false;
     }
+    if (isSun)
+    {
+        if (g_DarnerPathInMloRoom
+            && !RagePortalExitsExterior(curRay.Origin, curRay.Direction, lastPortalT))
+            return false;
+        if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f))
+            return false;
+    }
     return true;
 }
 
@@ -1444,8 +1600,10 @@ inline float3 RageEvalAnalyticWaterNormal(float2 wxy, float timeSec, float ampSc
     float p2 = wxy.x * 0.91f - wxy.y * 0.63f - t * 2.15f;
     float p3 = wxy.y * 0.54f - wxy.x * 0.27f + t * 1.65f;
     float p4 = wxy.y * 1.18f + wxy.x * 0.74f - t * 2.60f;
-    float sx = (sin(p1) * 0.018f + cos(p2) * 0.010f) * ampScale;
-    float sy = (cos(p3) * 0.018f + sin(p4) * 0.010f) * ampScale;
+    // Match live `water_surface.bin` wave slopes (~+-0.07) so reflected ocean waves show crisp
+    // ripples matching GTA VI's non-reflected ocean instead of a flat mirror sheet.
+    float sx = (sin(p1) * 0.045f + cos(p2) * 0.026f) * ampScale;
+    float sy = (cos(p3) * 0.045f + sin(p4) * 0.026f) * ampScale;
     return normalize(float3(sx, sy, 1.0f));
 }
 
@@ -1663,17 +1821,54 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         if (ipx.x < g_Const.ptConsts.imageWidth && ipx.y < g_Const.ptConsts.imageHeight)
         {
             g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(ipx);
-            g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(ipx);
+            float3 pW = float3(0.0f, 0.0f, 0.0f);
+            bool hasPW = false;
+            if (g_DarnerPathInteriorWeight > 0.5f || RageIsCameraInSealedMloRoom())
+            {
+                float pHwD = abs(t_RageDepth[ipx]);
+                if (pHwD > 0.0f && isfinite(pHwD))
+                {
+                    float2 jit = g_Const.ptConsts.camera.Jitter;
+                    float2 uv = (float2(ipx) + 0.5f.xx + float2(-jit.x, jit.y)) * g_Const.view.viewportSizeInv;
+                    float4 clip = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, pHwD, 1.0f);
+                    float4 world = mul(clip, g_Const.view.matClipToWorldNoOffset);
+                    if (abs(world.w) > 1e-6f && all(isfinite(world.xyz)))
+                    {
+                        pW = world.xyz / world.w;
+                        hasPW = true;
+                    }
+                }
+            }
+            g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(ipx, g_DarnerPathInteriorWeight, pW, hasPW);
+            if (g_DarnerPathInMloRoom)
+                g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, 1.0f);
         }
         g_DarnerLastScatterCrossedPortal = false;
     }
 
-    // Exact retail `f22a76fc` RTGI mask `0xDA` (`0x80|0x40|0x10|0x08|0x02`) on diffuse GI bounces:
-    // includes `0x08|0x02` GI-only MLO interior light-blocker shells and excludes `0x01` strand hair
-    // & `0x04` non-GI proxies (`0x1000` MLO portal quads skipped by `RageAlphaTest`).
-    // Primary & specular reflections keep `0xDF` (`0x01` ON so characters keep hair in mirrors,
-    // `0x08|0x02` ON so indoor reflections stay watertight against blue sky leakage).
-    uint mask = (isPrimary || isSpec || glassSkipMaxT > 0.0f) ? 0xDFu : 0xDAu;
+    // Backlit thin-shell scatter clearance (`matId 5/2/27` lampshades, curtains, bamboo blinds):
+    // read primary G-buffer directly in `RayGen` (DXIL `static` globals do NOT cross `SER_INVOKE_HIT`
+    // from `ClosestHit` back into `RayGen`!), mirroring `traceVisibilityRay` (`0.045 m`) so indirect
+    // backlit transmission rays clear the 5-15 mm back face of thin double-sided frosted lampshades!
+    if (!isPrimary && path.getVertexIndex() == 1 && (g_MiniConst.params2.z & 1u) != 0u)
+    {
+        const uint2 tpx = path.GetPixelPos();
+        if (tpx.x < g_Const.ptConsts.imageWidth && tpx.y < g_Const.ptConsts.imageHeight)
+        {
+            uint tMatId = (uint)round(saturate(t_RageAlbedo[tpx].a) * 255.0f) & 31u;
+            if (RageIsThinTranslucentMat(tMatId) && t_RageSpecular[tpx].a > 0.004f)
+            {
+                float3 tN = RageDecodeGbufOct24Local(t_RageNormals[tpx].gba);
+                if (path.wasScatterTransmission() || dot(ray.Direction, tN) < -0.02f)
+                    ray.TMin = max(ray.TMin, 0.045f);
+            }
+        }
+    }
+
+    // Include `0x04` dynamic props & TVs (`0xDEu`) on diffuse GI bounces so matte tables receive
+    // real live Bink TV emissive bounce (`matId=24` sits on `0x04`) and dynamic props occlude GI!
+    // Primary & specular reflections keep `0xDF` (`0x01` ON for hair in mirrors).
+    uint mask = (isPrimary || isSpec || glassSkipMaxT > 0.0f) ? 0xDFu : 0xDEu;
     // Keep double-sided `RAY_FLAG_NONE` so vertical smoked-glass doors & appliance casings stay
     // 100% watertight on specular bounces; horizontal uncut countertop/tub lids (which also carry
     // `TRIANGLE_CULL_DISABLE` on static MLO instances!) are escaped in software below via
@@ -1704,7 +1899,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     const bool allowUncutLidEscape = (!isPrimary && path.getVertexIndex() == 1
         && g_DarnerUncutLidInstance != 0xFFFFFFFFu);
     const uint maxTries = (glassSkipMaxT > 0.0f) ? 4u : ((passThroughGlassBounce || allowUncutLidEscape) ? 4u : 1u);
-    bool crossedPortal = false;
+    float lastPortalT = -1.0f;
     [loop]
     for (uint gTry = 0u; gTry < maxTries; ++gTry)
     {
@@ -1717,7 +1912,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
                 {
                     uint candRoute = RageRouteIndex(rayQuery.CandidateInstanceContributionToHitGroupIndex(), rayQuery.CandidateGeometryIndex());
                     if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
-                        crossedPortal = true;
+                        lastPortalT = max(lastPortalT, rayQuery.CandidateTriangleRayT());
                 }
                 [branch] if (RageAlphaTest(
                     rayQuery.CandidateInstanceID(),
@@ -1766,6 +1961,12 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         float glassTrans = RageGlassShadowTransmittance(hitRoute, rayQuery.CommittedPrimitiveIndex(), rayQuery.CommittedTriangleBarycentrics());
         if (glassTrans <= (passThroughGlassBounce ? 0.25f : 0.0f))
             break;
+        // On indirect bounces (`passThroughGlassBounce`), apply unbiased stochastic transmittance
+        // matching retail `b48d48f8:006a78..0081c4` (`~68%` transmit, `~32%` reflect off glass pane)
+        // instead of 100% unattenuated pass-through; primary behind-glass skip stays deterministic.
+        if (passThroughGlassBounce && glassSkipMaxT <= 0.0f
+            && RageShadowStochasticRand(ray.Origin + ray.Direction * hitT, 0x3A9C7E1Bu ^ gTry) >= glassTrans)
+            break;
         ray.TMin = hitT + 0.002f;
         if (ray.TMin >= ray.TMax)
             break;
@@ -1813,11 +2014,25 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         }
 #endif
     }
+    bool scatterExitedExterior = (!isPrimary && g_DarnerPathInMloRoom && lastPortalT >= 0.0f)
+        ? RagePortalExitsExterior(ray.Origin, ray.Direction, lastPortalT)
+        : (lastPortalT >= 0.0f);
     g_DarnerScatterBlockedInteriorSky = (!isPrimary
         && rayQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT
         && g_DarnerPathInMloRoom
-        && !crossedPortal);
-    g_DarnerLastScatterCrossedPortal = (!isPrimary && (crossedPortal || path.wasScatterTransmission()));
+        && (!scatterExitedExterior || RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f)));
+    g_DarnerLastScatterCrossedPortal = (!isPrimary && scatterExitedExterior);
+    // Keep `RayGen`'s per-path `g_DarnerPathInMloRoom` synchronized across Bounce 2+ portal exits
+    // (e.g. floor reflection exiting a window portal to an outdoor tree) and camera-outside-looking-in
+    // bounces entering an MLO room!
+    if (!isPrimary && rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        uint hitRoom = RageReadSecondaryRoomId(rayQuery.CommittedInstanceIndex());
+        if (g_DarnerLastScatterCrossedPortal)
+            g_DarnerPathInMloRoom = (hitRoom != 0u);
+        else if (hitRoom != 0u)
+            g_DarnerPathInMloRoom = true;
+    }
 }
 
 bool Bridge::HasEnvMap()

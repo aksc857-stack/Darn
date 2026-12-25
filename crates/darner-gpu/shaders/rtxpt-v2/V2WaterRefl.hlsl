@@ -97,6 +97,114 @@ inline float WaterEnvBRDFApprox2(float f0, float alpha, float nDotV)
     return saturate(bias + scale * f0);
 }
 
+// Exact retail `5dc3b25986622949` (`water_trans.asm:0009fc..001040`) live world-space ocean optical
+// `sigma_s` / `sigma_t` / `g_rgb` evaluator for `V2GlassReflCS` (`t20`=near_s, `t31`=far_s,
+// `t42`=near_t, `t57`=far_t; `t41`=live GPU-owned `cb14`, `cb16` bounds at `t_CloudShadowParams[optBase..+1]`).
+inline void EvalLiveWaterOptics(
+    float2 worldXY,
+    uint optBase,
+    out float3 outSigmaS,
+    out float3 outSigmaT,
+    out float3 outGRgb)
+{
+    float4 farB  = t_CloudShadowParams[optBase + 0u]; // [minX, minY, sizeX, sizeY]
+    float4 nearB = t_CloudShadowParams[optBase + 1u]; // [minX, minY, sizeX, sizeY]
+    float4 scSF  = t_CloudShadowParams[optBase + 2u]; // [scaleS.xyz, asfloat(flags)]
+    float4 scTB  = t_CloudShadowParams[optBase + 3u]; // [scaleT.xyz, ovrBlend]
+    float4 ovSG  = t_CloudShadowParams[optBase + 4u]; // [ovrS.xyz, g.x]
+    float4 ovTG  = t_CloudShadowParams[optBase + 5u]; // [ovrT.xyz, g.y]
+    float4 gTail = t_CloudShadowParams[optBase + 6u]; // [g.z, hasMaps, cb14ShiftBytes, hasCb14Gpu]
+
+    float3 scaleS = scSF.xyz;
+    uint flags = asuint(scSF.w);
+    float3 scaleT = scTB.xyz;
+    float ovrBlend = scTB.w;
+    float3 ovrS = ovSG.xyz;
+    float3 ovrT = ovTG.xyz;
+    float3 gRgb = float3(ovSG.w, ovTG.w, gTail.x);
+    if ((asuint(gTail.w) & 1u) != 0u)
+    {
+        uint cbOff = asuint(gTail.z);
+        uint cbBytes = 0u;
+        t_RageSssProfiles.GetDimensions(cbBytes);
+        if (cbOff + 0x75Cu <= cbBytes)
+        {
+            float4 c700 = asfloat(t_RageSssProfiles.Load4(cbOff + 0x700u));
+            float3 c710 = asfloat(t_RageSssProfiles.Load3(cbOff + 0x710u));
+            uint4  u730 = t_RageSssProfiles.Load4(cbOff + 0x730u);
+            float3 c740 = asfloat(t_RageSssProfiles.Load3(cbOff + 0x740u));
+            float3 c750 = asfloat(t_RageSssProfiles.Load3(cbOff + 0x750u));
+            float3 gScS = asfloat(u730.xyz);
+            if (u730.w <= 0xFFFFu
+                && all(isfinite(gScS)) && all(isfinite(c740)) && all(isfinite(c750))
+                && all(isfinite(c700)) && all(isfinite(c710)))
+            {
+                ovrS = c700.xyz;
+                ovrBlend = c700.w;
+                ovrT = c710;
+                scaleS = gScS;
+                flags = u730.w;
+                scaleT = c740;
+                gRgb = c750;
+            }
+        }
+    }
+
+    bool useMaps = ((flags & 8u) != 0u) && (gTail.y > 0.5f)
+        && abs(farB.z) > 1e-3f && abs(farB.w) > 1e-3f
+        && abs(nearB.z) > 1e-3f && abs(nearB.w) > 1e-3f;
+
+    float3 sigmaS = max(scaleS, 0.0f.xxx);
+    float3 sigmaT = max(scaleT, 0.0f.xxx);
+    if (useMaps)
+    {
+        float2 uvFar = float2((worldXY.x - farB.x) / farB.z, 1.0f - (worldXY.y - farB.y) / farB.w);
+        float2 uvNear = float2((worldXY.x - nearB.x) / nearB.z, 1.0f - (worldXY.y - nearB.y) / nearB.w);
+        float bx = abs(worldXY.x - (nearB.x + 0.5f * nearB.z)) / max(abs(0.5f * nearB.z), 1e-3f);
+        float by = abs(worldXY.y - (nearB.y + 0.5f * nearB.w)) / max(abs(0.5f * nearB.w), 1e-3f);
+        float bt = saturate((max(bx, by) - 0.8f) * 5.0f);
+        float b = bt * bt * (3.0f - 2.0f * bt);
+        float4 nearS = t_RageAlbedo.SampleLevel(s_LinearClampSampler, saturate(uvNear), 0.0f);
+        float4 farS  = t_RageWater.SampleLevel(s_LinearClampSampler, saturate(uvFar), 0.0f);
+        float4 nearT = t_AerialTrans2D.SampleLevel(s_LinearClampSampler, saturate(uvNear), 0.0f);
+        float4 farT  = t_WaterTrans2D.SampleLevel(s_LinearClampSampler, saturate(uvFar), 0.0f);
+        float4 rawS = lerp(nearS, farS, b);
+        float4 rawT = lerp(nearT, farT, b);
+        sigmaS = max(rawS.rgb * rawS.a, 0.0f.xxx);
+        sigmaT = max(rawT.rgb * rawT.a, 0.0f.xxx);
+        if ((flags & 40u) == 40u)
+        {
+            sigmaS *= max(scaleS, 0.0f.xxx);
+            sigmaT *= max(scaleT, 0.0f.xxx);
+        }
+    }
+    if ((flags & 16u) != 0u)
+    {
+        float ob = saturate(ovrBlend);
+        sigmaS = lerp(sigmaS, max(ovrS, 0.0f.xxx), ob);
+        sigmaT = lerp(sigmaT, max(ovrT, 0.0f.xxx), ob);
+    }
+    sigmaT = max(sigmaT, sigmaS);
+    outSigmaS = all(isfinite(sigmaS)) ? sigmaS : float3(0.0f, 0.0f, 0.0f);
+    outSigmaT = all(isfinite(sigmaT)) ? max(sigmaT, 1e-4f.xxx) : float3(0.1f, 0.1f, 0.1f);
+    outGRgb = clamp(gRgb, -0.92f.xxx, 0.92f.xxx);
+}
+
+// Exact retail `5dc3b25986622949` (`water_trans.asm:001274..0015d8`) 3-octave HG water scattering phase.
+inline float3 EvalWaterPhaseHG3(float cosTheta, float3 gRgb)
+{
+    float3 g1 = gRgb;
+    float3 g2 = g1 * 0.5f;
+    float3 g3 = g1 * 0.25f;
+    float3 d1 = max(1.0f + g1 * g1 - 2.0f * g1 * cosTheta, 1e-4f.xxx);
+    float3 d2 = max(1.0f + g2 * g2 - 2.0f * g2 * cosTheta, 1e-4f.xxx);
+    float3 d3 = max(1.0f + g3 * g3 - 2.0f * g3 * cosTheta, 1e-4f.xxx);
+    float3 p1 = (1.0f - g1 * g1) / (d1 * sqrt(d1));
+    float3 p2 = (1.0f - g2 * g2) / (d2 * sqrt(d2));
+    float3 p3 = (1.0f - g3 * g3) / (d3 * sqrt(d3));
+    return p1 * 0.07957747f + p2 * 0.03978874f + p3 * 0.01989437f;
+}
+
 // Fast short-range local sky-visibility occlusion ray for reflected porch/dock/interior hits.
 // When `requirePortal` is true (indoor MLO reflection hits), mirrors `Bridge::traceVisibilityRay`
 // by requiring a `0x1000` MLO interior portal quad before accepting open outdoor sky — preventing
@@ -185,12 +293,12 @@ inline bool WaterTraceLocalLightVisibility(float3 origin, float3 dir, float dist
 }
 
 // Fast exact GTA VI sun shadow visibility ray (`0xF5` = `0xE5 | 0x10`, Near TLAS + Far TLAS up to 4096 m).
-inline bool WaterTraceSunVisibility(float3 origin, float3 sunDir, bool hasFarTlas)
+inline bool WaterTraceSunVisibility(float3 origin, float3 sunDir, bool hasFarTlas, float nearTMin = 0.02f)
 {
     RayDesc sray;
     sray.Origin = origin;
     sray.Direction = sunDir;
-    sray.TMin = 0.02f;
+    sray.TMin = nearTMin;
     sray.TMax = 5000.0f;
 #if DARNER_DXR12_OMM
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> sq;
@@ -406,16 +514,32 @@ inline void TraceWaterRadianceSample(
 #else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
 #endif
-    // Water (`clampHorizon == true`) includes `0x20` impostor/tree cards in `SceneBVH` (`0xFFu`)
-    // so coastal mangrove islands at 100..220 m reflect lush green foliage instead of falling through
-    // to blue sky; close-range glass (`clampHorizon == false`) keeps `0xDFu` to skip shadow-only cards.
-    uint nearMask = clampHorizon ? 0xFFu : 0xDFu;
-    rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, nearMask, ray);
+    // Include `0x20` mid-range coastal rocks/impostors/cards (`0xFFu`) on BOTH water and glass:
+    // retail `6d7fe7745ab9c6d8` never rejects `routeFlags & 0x110` 3D tree/shrub impostor crowns,
+    // while `RageAlphaTestGlass` keeps `< 40 m` close-range shadow-only cards excluded!
+    // Also mirror `6d7fe7745ab9c6d8:1126-1145`: record nearest live BVH water surface (`word0 & 0x0200`)
+    // without stopping the ray so `rq` continues through water to commit underwater sand & rocks!
+    float bvhWaterT = 65504.0f;
+    rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xFFu, ray);
     while (rq.Proceed())
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            float3 cHitPos = ray.Origin + R * rq.CandidateTriangleRayT();
+            float candT = rq.CandidateTriangleRayT();
+            float3 cHitPos = ray.Origin + R * candT;
+            if (!clampHorizon)
+            {
+                uint cRoute = RageRouteIndex(
+                    rq.CandidateInstanceContributionToHitGroupIndex(),
+                    rq.CandidateGeometryIndex());
+                uint cWord0 = t_RageRouting.Load(cRoute * 116u);
+                if ((cWord0 & 0x0200u) != 0u)
+                {
+                    if (candT > 0.05f && candT < bvhWaterT)
+                        bvhWaterT = candT;
+                    continue;
+                }
+            }
             bool passAlpha = clampHorizon
                 ? RageAlphaTestShadow(
                     rq.CandidateInstanceID(),
@@ -425,14 +549,15 @@ inline void TraceWaterRadianceSample(
                     rq.CandidateTriangleBarycentrics(),
                     0.25f,
                     cHitPos)
-                : RageAlphaTest(
+                : RageAlphaTestGlass(
                     rq.CandidateInstanceID(),
                     rq.CandidateInstanceContributionToHitGroupIndex(),
                     rq.CandidateGeometryIndex(),
                     rq.CandidatePrimitiveIndex(),
                     rq.CandidateTriangleBarycentrics(),
                     0.25f,
-                    false);
+                    cHitPos,
+                    candT);
             [branch] if (passAlpha)
             {
                 rq.CommitNonOpaqueTriangleHit();
@@ -443,23 +568,31 @@ inline void TraceWaterRadianceSample(
     EnvMap env = Bridge::CreateEnvMap();
     float3 reflRad = float3(0.0f, 0.0f, 0.0f);
 
-    // For vertical glass reflections (`!clampHorizon`), GTA VI's ocean surface (`Z_world = 0`,
-    // `waterZRel = -eye_world.z`) is NOT inside `SceneBVH`: without an ocean-plane hit test,
-    // downward reflection rays (`R.z < 0`) pierce straight through the ocean and hit the bright
-    // sunlit sandy seabed instead of reflecting blue ocean water + horizon sky! Foreground railings
-    // & posts (`CommittedRayT < tWater`) still occlude the ocean cleanly.
+    // For vertical glass reflections (`!clampHorizon`), prefer GTA VI's live BVH water-surface hit
+    // (`word0 & 0x0200`, accurately covering coastal shelves at Z = +0.14..+0.34 m!) and fall back
+    // to the analytic open-ocean plane (`waterZRel = -eye_world.z`) beyond the Near-TLAS water mesh.
     const bool hasAnalyticOcean = !clampHorizon && ((g_MiniConst.params2.z & 1024u) != 0u);
     const float waterZRel = asfloat(g_MiniConst.params3.x);
     bool hitAnalyticOcean = false;
     float tOcean = 65504.0f;
-    if (hasAnalyticOcean && ray.Origin.z > waterZRel + 0.02f && R.z < -1e-4f)
+    if (hasAnalyticOcean)
     {
-        float tw = (waterZRel - ray.Origin.z) / R.z;
-        bool beforeNearHit = (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT) || (tw < rq.CommittedRayT());
-        if (tw > 0.05f && tw < 4000.0f && beforeNearHit)
+        float candWaterT = 65504.0f;
+        if (bvhWaterT < 4000.0f)
+        {
+            candWaterT = bvhWaterT;
+        }
+        else if (ray.Origin.z > waterZRel + 0.02f && R.z < -1e-4f)
+        {
+            float tw = (waterZRel - ray.Origin.z) / R.z;
+            if (tw > 0.05f && tw < 4000.0f)
+                candWaterT = tw;
+        }
+        bool beforeNearHit = (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT) || (candWaterT < rq.CommittedRayT());
+        if (candWaterT < 4000.0f && beforeNearHit)
         {
             hitAnalyticOcean = true;
-            tOcean = tw;
+            tOcean = candWaterT;
         }
     }
 
@@ -471,17 +604,194 @@ inline void TraceWaterRadianceSample(
         float distFade = saturate(1.0f - tOcean * 0.00035f);
         float3 oWaveN = RageEvalAnalyticWaterNormal(wxy, asfloat(g_MiniConst.params3.w), distFade);
         float3 oV = -R;
-        float oNoV = saturate(dot(oV, oWaveN));
-        float fw = 1.0f - oNoV;
-        float fw2 = fw * fw;
-        float fWater = 0.02f + 0.98f * (fw2 * fw2 * fw);
+        float oNoV = max(dot(oV, oWaveN), 0.01f);
+        // Match GTA VI's non-reflected ocean (`PS_ResolveDeferred_0`, `water_surface.bin` rough 0.13..0.33):
+        // rough `WaterEnvBRDFApprox2` keeps grazing Fresnel ~0.35..0.55 instead of mirror Schlick 0.85..0.95,
+        // letting shallow underwater sunlit sand, rocks & vivid emerald-turquoise Leonida water shine through!
+        float oRough = lerp(0.14f, 0.28f, saturate(tOcean * 0.002f));
+        float fWater = WaterEnvBRDFApprox2(0.02f, oRough * oRough, oNoV);
         float3 oReflDir = reflect(R, oWaveN);
         if (oReflDir.z < 0.005f)
             oReflDir = normalize(float3(oReflDir.xy, 0.005f));
 
-        // True 2nd-bounce path-traced reflection IN the reflected ocean (`glass -> water -> world`):
-        // traces `oReflDir` against Near `SceneBVH` (boats, coastal trees, docks, shorelines) and
-        // `FarSceneBVH` (distant mangrove islands & skyline) before falling back to sky+clouds!
+        // 1. Capture underwater seabed / sunlit sand / submerged coastal rocks using exact Snell
+        //    refraction (`eta = 1/1.333`, bending grazing reflection rays steeply downward into the
+        //    actual submerged bottom beneath `oceanPos` instead of marching 15x too far at -0.04 slope!).
+        //    Fall back to the already-committed unrefracted `rq` hit (with Snell-corrected optical
+        //    path length) when the seabed sits beyond short-range `TMax = 24 m` or near-grazing edge.
+        bool prevHasSeabed = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) && (rq.CommittedRayT() > tOcean);
+        float prevSbT = prevHasSeabed ? rq.CommittedRayT() : 0.0f;
+        uint prevSbInst = prevHasSeabed ? rq.CommittedInstanceIndex() : 0u;
+        uint prevSbContrib = prevHasSeabed ? rq.CommittedInstanceContributionToHitGroupIndex() : 0u;
+        uint prevSbGeom = prevHasSeabed ? rq.CommittedGeometryIndex() : 0u;
+        uint prevSbPrim = prevHasSeabed ? rq.CommittedPrimitiveIndex() : 0u;
+        float2 prevSbBary = prevHasSeabed ? rq.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
+        float3x4 prevSbObjToW = prevHasSeabed ? rq.CommittedObjectToWorld3x4() : (float3x4)0;
+
+        bool hasWaterOptics = ((g_MiniConst.params2.z & 2097152u) != 0u);
+        bool hasSeabed = false;
+        float waterPathLen = 80.0f;
+        float seabedDepth = 12.0f;
+        float3 seabedLit = float3(0.0f, 0.0f, 0.0f);
+        if (hasWaterOptics)
+        {
+            float3 refrN = (dot(oWaveN, -R) > 0.05f && oWaveN.z > 0.5f) ? oWaveN : float3(0.0f, 0.0f, 1.0f);
+            float3 rRefr = refract(R, refrN, 0.75f);
+            if (!all(isfinite(rRefr)) || rRefr.z > -0.25f)
+                rRefr = refract(R, float3(0.0f, 0.0f, 1.0f), 0.75f);
+            if (!all(isfinite(rRefr)) || rRefr.z > -0.25f)
+                rRefr = normalize(float3(R.xy * 0.75f, -0.6614f));
+
+            RayDesc sbr;
+            sbr.Origin = oceanPos - float3(0.0f, 0.0f, 0.02f);
+            sbr.Direction = rRefr;
+            sbr.TMin = 0.02f;
+            sbr.TMax = 24.0f;
+            rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xFFu, sbr);
+            while (rq.Proceed())
+            {
+                if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                {
+                    uint sbCandRoute = RageRouteIndex(
+                        rq.CandidateInstanceContributionToHitGroupIndex(),
+                        rq.CandidateGeometryIndex());
+                    uint sbCandW0 = t_RageRouting.Load(sbCandRoute * 116u);
+                    if ((sbCandW0 & 0x0200u) != 0u)
+                        continue;
+                    float sbCandT = rq.CandidateTriangleRayT();
+                    [branch] if (RageAlphaTestGlass(
+                        rq.CandidateInstanceID(),
+                        rq.CandidateInstanceContributionToHitGroupIndex(),
+                        rq.CandidateGeometryIndex(),
+                        rq.CandidatePrimitiveIndex(),
+                        rq.CandidateTriangleBarycentrics(),
+                        0.25f,
+                        sbr.Origin + rRefr * sbCandT,
+                        tOcean + sbCandT))
+                    {
+                        rq.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
+
+            float3 sbPos = oceanPos;
+            float3 sbRayDir = rRefr;
+            uint sbInst = 0u, sbContrib = 0u, sbGeom = 0u, sbPrim = 0u;
+            float2 sbBary = float2(0.0f, 0.0f);
+            float3x4 sbObjToW = (float3x4)0;
+            float sbFullDist = tOcean;
+            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                hasSeabed = true;
+                float refrT = rq.CommittedRayT();
+                sbPos = sbr.Origin + rRefr * refrT;
+                waterPathLen = max(refrT, 0.05f);
+                seabedDepth = max(oceanPos.z - sbPos.z, 0.03f);
+                sbInst = rq.CommittedInstanceIndex();
+                sbContrib = rq.CommittedInstanceContributionToHitGroupIndex();
+                sbGeom = rq.CommittedGeometryIndex();
+                sbPrim = rq.CommittedPrimitiveIndex();
+                sbBary = rq.CommittedTriangleBarycentrics();
+                sbObjToW = rq.CommittedObjectToWorld3x4();
+                sbFullDist = tOcean + refrT;
+            }
+            else if (prevHasSeabed)
+            {
+                hasSeabed = true;
+                sbPos = ray.Origin + R * prevSbT;
+                seabedDepth = max(oceanPos.z - sbPos.z, 0.05f);
+                // Snell-corrected optical path length (air->water max refraction angle 48.6 deg -> cos >= 0.6614).
+                waterPathLen = max(seabedDepth / max(-rRefr.z, 0.6614f), 0.05f);
+                sbRayDir = R;
+                sbInst = prevSbInst;
+                sbContrib = prevSbContrib;
+                sbGeom = prevSbGeom;
+                sbPrim = prevSbPrim;
+                sbBary = prevSbBary;
+                sbObjToW = prevSbObjToW;
+                sbFullDist = prevSbT;
+            }
+
+            if (hasSeabed)
+            {
+                float3 sbt0 = sbPos, sbt1 = sbPos, sbt2 = sbPos;
+                float3 sbFaceN = float3(0.0f, 0.0f, 1.0f);
+                bool sbHasV = RageLoadTriangleVerticesW(sbInst, sbGeom, sbPrim, sbObjToW, sbt0, sbt1, sbt2, sbFaceN);
+                if (sbHasV && dot(sbFaceN, -sbRayDir) < 0.0f)
+                    sbFaceN = -sbFaceN;
+
+                uint sbRoute = RageRouteIndex(sbContrib, sbGeom);
+                float sbMip = clamp(log2(max(sbFullDist * 0.25f, 1.0f)), 1.0f, 6.0f);
+                RageDecodedMaterial sbMat;
+                bool sbSampled = false;
+                uint sbRej = 0u;
+                RageDecodeSecondarySurface(
+                    sbInst, sbGeom, sbPrim, sbBary, sbObjToW, sbRayDir,
+                    sbHasV, sbt0, sbt1, sbt2, sbFaceN, sbRoute, sbMip, false,
+                    sbMat, sbSampled, sbRej);
+
+                seabedLit = sbMat.emissive;
+                if (Bridge::HasEnvMap())
+                {
+                    float3 sbSky = env.Eval(float3(0.0f, 0.0f, 1.0f), 3.0f);
+                    float sbHemi = saturate(0.5f + 0.5f * sbMat.normalW.z);
+                    seabedLit += sbMat.diffuse * sbSky * (sbHemi * 0.65f);
+                }
+                if (sunValid)
+                {
+                    float sbNoL = saturate(dot(sbMat.normalW, sunDir));
+                    if (sbNoL > 0.0f)
+                    {
+                        float sbCloud = RageEvalCloudShadow(sbPos);
+                        if (sbCloud > 0.001f && WaterTraceSunVisibility(sbPos + sbFaceN * 0.04f, sunDir, hasFarTlas))
+                            seabedLit += (sbMat.diffuse * 0.318309886f) * (sbNoL * sbCloud) * sunIrradPreExp;
+                    }
+                }
+            }
+        }
+
+        // 2. Evaluate exact retail `5dc3b25986622949` Beer-Lambert transmittance + Frostbite/Hillaire
+        //    underwater single-scatter integral from GTA VI's live `cb14`/`cb27` + 4 biome maps!
+        float3 waterTransCol = float3(0.0f, 0.0f, 0.0f);
+        if (hasWaterOptics)
+        {
+            uint optBase = 7u + min(asuint(t_CloudShadowParams[6].x), 128u) * 3u;
+            float3 sigmaS, sigmaT, gRgb;
+            EvalLiveWaterOptics(wxy, optBase, sigmaS, sigmaT, gRgb);
+            float3 T = exp(-sigmaT * waterPathLen);
+            float avgDepth = hasSeabed ? (0.5f * seabedDepth) : 3.5f;
+            float avgSunPath = avgDepth / max(sunDir.z, 0.20f);
+            float3 sunDown = float3(0.0f, 0.0f, 0.0f);
+            if (sunValid)
+            {
+                float wCloud = RageEvalCloudShadow(oceanPos);
+                float3 phaseHG3 = EvalWaterPhaseHG3(dot(R, sunDir), gRgb);
+                sunDown = sunIrradPreExp * (wCloud * phaseHG3) * exp(-sigmaT * avgSunPath);
+            }
+            float3 skyDown = Bridge::HasEnvMap()
+                ? (env.Eval(float3(0.0f, 0.0f, 1.0f), 3.0f) * 0.318309886f * exp(-sigmaT * avgDepth))
+                : float3(0.0f, 0.0f, 0.0f);
+            float3 lInscatter = sigmaS * (sunDown + skyDown) * (1.0f - T) / max(sigmaT, 1e-4f.xxx);
+            if (hasSeabed)
+            {
+                // Attenuate sunlight reaching the seabed through the vertical water column too.
+                float sbSunPath = seabedDepth / max(sunDir.z, 0.20f);
+                float3 sbT = exp(-sigmaT * (waterPathLen + sbSunPath));
+                waterTransCol = seabedLit * sbT + lInscatter;
+            }
+            else
+            {
+                waterTransCol = lInscatter;
+            }
+        }
+        else if (Bridge::HasEnvMap())
+        {
+            waterTransCol = env.Eval(float3(R.xy, -max(abs(R.z), 0.15f)), 3.0f);
+        }
+
+        // 3. True 2nd-bounce path-traced reflection IN the reflected ocean (`glass -> water -> world`):
+        //    traces `oReflDir` against Near `SceneBVH` (boats, coastal trees, docks, shorelines) and
+        //    `FarSceneBVH` (distant mangrove islands & skyline) before falling back to sky+clouds!
         float3 waterReflCol = Bridge::HasEnvMap() ? env.Eval(oReflDir, 1.0f) : float3(0.0f, 0.0f, 0.0f);
         RayDesc wr;
         wr.Origin = oceanPos + float3(0.0f, 0.0f, 0.05f);
@@ -525,14 +835,16 @@ inline void TraceWaterRadianceSample(
                 wFaceN = -wFaceN;
 
             uint wRouteIdx = RageRouteIndex(wInstContrib, wGeomIdx);
+            bool wIsBackFace = !rq.CommittedTriangleFrontFace();
+            bool wIsImpostor = (t_RageRouting.Load(wRouteIdx * 116u + 4u) & 0x110u) != 0u;
             float wMip = clamp(log2(max((tOcean + wHitT) * 0.25f, 1.0f)), 1.5f, 6.0f);
             RageDecodedMaterial wMat;
             bool wSampled = false;
             uint wReject = 0u;
             RageDecodeSecondarySurface(
                 wInstIdx, wGeomIdx, wPrimIdx, wBary, wObjToW, oReflDir,
-                wHasVerts, wt0, wt1, wt2, wFaceN, wRouteIdx, wMip, false,
-                wMat, wSampled, wReject);
+                wHasVerts, wt0, wt1, wt2, wFaceN, wRouteIdx, wMip, true,
+                wMat, wSampled, wReject, wIsBackFace);
 
             float3 wLit = wMat.emissive;
             if (Bridge::HasEnvMap())
@@ -545,20 +857,21 @@ inline void TraceWaterRadianceSample(
                 if (wDirL > wZenL * 2.5f)
                     wDir *= (wZenL * 2.5f) / wDirL;
                 float wHemiVis = saturate(0.5f + 0.5f * wMat.normalW.z);
-                float wCanopyAo = (wMat.translucency > 0.05f) ? 0.42f : 0.70f;
+                float wCanopyAo = wIsImpostor ? lerp(0.35f, 1.0f, saturate(wMat.darnerAux)) : ((wMat.translucency > 0.05f) ? 0.42f : 0.70f);
                 wLit += wMat.diffuse * lerp(wZen, wDir, 0.25f) * (wHemiVis * wCanopyAo);
             }
             if (sunValid)
             {
                 float wSunNoL = saturate(dot(wMat.normalW, sunDir));
-                if (wSunNoL > 0.0f)
+                float wBackNoL = wIsImpostor ? (saturate(dot(-wMat.normalW, sunDir)) * wMat.translucency * 0.5f) : 0.0f;
+                if (wSunNoL > 0.0f || wBackNoL > 0.0f)
                 {
                     float wCloud = RageEvalCloudShadow(wHitPos);
-                    if (wCloud > 0.001f && WaterTraceSunVisibility(wHitPos + wFaceN * 0.04f, sunDir, hasFarTlas))
-                        wLit += (wMat.diffuse * 0.318309886f) * (wSunNoL * wCloud) * sunIrradPreExp;
+                    if (wCloud > 0.001f && WaterTraceSunVisibility(wHitPos + wFaceN * 0.04f, sunDir, hasFarTlas, wIsImpostor ? 2.0f : 0.02f))
+                        wLit += (wMat.diffuse * 0.318309886f) * ((wSunNoL + wBackNoL) * wCloud) * sunIrradPreExp;
                 }
             }
-            float wAir = exp(-max(wHitT - 150.0f, 0.0f) * 0.00022f);
+            float wAir = exp(-max(wHitT - 150.0f, 0.0f) * 0.00035f);
             waterReflCol = lerp(waterReflCol, wLit, wAir);
         }
         else if (hasFarTlas)
@@ -589,6 +902,7 @@ inline void TraceWaterRadianceSample(
             {
                 float wfHitT = rq.CommittedRayT();
                 float3 wfHitPos = wfr.Origin + oReflDir * wfHitT;
+                float3 farHitRad;
                 ShadeFarTlasHit(
                     rq.CommittedInstanceContributionToHitGroupIndex(),
                     rq.CommittedGeometryIndex(),
@@ -603,18 +917,51 @@ inline void TraceWaterRadianceSample(
                     sunIrradPreExp,
                     sunValid,
                     hasFarTlas,
-                    waterReflCol);
+                    farHitRad);
+                // Smooth horizon haze so distant (> 400 m) 2nd-bounce SLOD islands don't form a dark band.
+                float wfAir = exp(-max(tOcean + wfHitT - 300.0f, 0.0f) * 0.00055f);
+                waterReflCol = lerp(waterReflCol, farHitRad, wfAir);
             }
         }
 
-        float3 deepAmb = Bridge::HasEnvMap()
-            ? env.Eval(float3(R.xy, -max(abs(R.z), 0.15f)), 3.0f) * float3(0.18f, 0.36f, 0.42f)
-            : float3(0.0f, 0.0f, 0.0f);
-        reflRad = waterReflCol * fWater + deepAmb * (1.0f - fWater);
+        // 4. Shadowed Beckmann direct sun specular glint on reflected ocean ripples (matching `V2WaterReflCS`).
+        float3 sunGlint = float3(0.0f, 0.0f, 0.0f);
+        if (sunValid && sunDir.z > 0.01f)
+        {
+            float wNoL = dot(oWaveN, sunDir);
+            if (wNoL > 0.0f)
+            {
+                float3 H = normalize(sunDir + oV);
+                float nDotH = saturate(dot(oWaveN, H));
+                float vDotH = saturate(dot(oV, H));
+                float a = max(oRough * oRough, 0.004f);
+                float a2 = a * a;
+                float nDotH2 = max(nDotH * nDotH, 1e-4f);
+                float D = exp((nDotH2 - 1.0f) / (a2 * nDotH2)) / (3.14159265f * a2 * nDotH2 * nDotH2);
+                if (D > 1e-4f)
+                {
+                    float gV = oNoV / max(oNoV * (1.0f - a * 0.5f) + a * 0.5f, 1e-3f);
+                    float gL = wNoL / max(wNoL * (1.0f - a * 0.5f) + a * 0.5f, 1e-3f);
+                    float fh = 1.0f - vDotH;
+                    float fh2 = fh * fh;
+                    float F = 0.02f + 0.98f * (fh2 * fh2 * fh);
+                    float wCloud = RageEvalCloudShadow(oceanPos);
+                    if (wCloud > 0.001f && WaterTraceSunVisibility(oceanPos + float3(0.0f, 0.0f, 0.05f), sunDir, hasFarTlas))
+                    {
+                        sunGlint = sunIrradPreExp * (wCloud * F * D * gV * gL / max(4.0f * oNoV, 1e-3f));
+                        float maxG = max(sunGlint.r, max(sunGlint.g, sunGlint.b));
+                        if (maxG > 80.0f)
+                            sunGlint *= 80.0f / maxG;
+                    }
+                }
+            }
+        }
+
+        reflRad = waterReflCol * fWater + waterTransCol * (1.0f - fWater) + sunGlint;
         if (Bridge::HasEnvMap() && tOcean > 200.0f)
         {
             float3 horSky = env.Eval(normalize(float3(R.xy, max(abs(R.z), 0.04f))), 3.0f);
-            float oAir = exp(-max(tOcean - 200.0f, 0.0f) * 0.00022f);
+            float oAir = exp(-max(tOcean - 200.0f, 0.0f) * 0.00045f);
             reflRad = lerp(horSky, reflRad, oAir);
         }
     }
@@ -639,6 +986,8 @@ inline void TraceWaterRadianceSample(
         }
 
         uint routeIdx = RageRouteIndex(instContrib, geomIdx);
+        bool isBackFace = !rq.CommittedTriangleFrontFace();
+        bool isImpostorHit = (t_RageRouting.Load(routeIdx * 116u + 4u) & 0x110u) != 0u;
         float waterMip = clamp(log2(max(outHitT * 0.25f, 1.0f)), 1.0f, 6.0f);
         RageDecodedMaterial secMat;
         bool sampledTex = false;
@@ -657,10 +1006,11 @@ inline void TraceWaterRadianceSample(
             faceN,
             routeIdx,
             waterMip,
-            false,
+            true,
             secMat,
             sampledTex,
-            rejectMask);
+            rejectMask,
+            isBackFace);
         float3 albedo = secMat.diffuse;
         float3 shadeN = secMat.normalW;
         // Smooth SHaRC blend (`smoothstep(0.12, 0.28, rough)`) instead of a hard binary cliff at
@@ -711,8 +1061,11 @@ inline void TraceWaterRadianceSample(
         if (Bridge::HasEnvMap())
         {
             float3 hemiDir = normalize(shadeN + float3(0.0f, 0.0f, 0.75f));
-            float skyVis = WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, hemiDir, isIndoorHit);
-            if (isIndoorHit && skyVis > 0.5f)
+            // 3D tree impostors (`0x10`/`0x110`) carry baked crown self-occlusion in `tex48.g` (`secMat.darnerAux`):
+            // tracing `WaterTraceSkyOcclusion` from one crossed card immediately hits the sibling perpendicular
+            // card and collapses canopy ambient to pitch-black pockets!
+            float skyVis = isImpostorHit ? 1.0f : WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, hemiDir, isIndoorHit);
+            if (!isImpostorHit && isIndoorHit && skyVis > 0.5f)
                 skyVis = min(skyVis, WaterTraceSkyOcclusion(hitPos + faceN * 0.03f, float3(0.0f, 0.0f, 1.0f), true));
             bool indoorOccluded = (isIndoorHit && skyVis < 0.5f);
             if (!indoorOccluded)
@@ -724,7 +1077,9 @@ inline void TraceWaterRadianceSample(
                 if (dirL > zenL * 2.5f)
                     dirSky *= (zenL * 2.5f) / dirL;
                 float hemiVis = saturate(0.5f + 0.5f * shadeN.z);
-                float canopyAo = (secMat.translucency > 0.05f) ? 0.42f : 0.70f;
+                float canopyAo = isImpostorHit
+                    ? lerp(0.35f, 1.0f, saturate(secMat.darnerAux))
+                    : ((secMat.translucency > 0.05f) ? 0.42f : 0.70f);
                 float3 intTint = float3(1.0f, 1.0f, 1.0f);
                 if (!clampHorizon && hitIntW > 0.01f)
                 {
@@ -738,12 +1093,13 @@ inline void TraceWaterRadianceSample(
         if (sunValid)
         {
             float sunNoL = saturate(dot(shadeN, sunDir));
-            if (sunNoL > 0.0f)
+            float backNoL = isImpostorHit ? (saturate(dot(-shadeN, sunDir)) * secMat.translucency * 0.5f) : 0.0f;
+            if (sunNoL > 0.0f || backNoL > 0.0f)
             {
                 float cloudTrans = RageEvalCloudShadow(hitPos);
-                if (cloudTrans > 0.001f && WaterTraceSunVisibility(hitPos + faceN * 0.02f, sunDir, hasFarTlas))
+                if (cloudTrans > 0.001f && WaterTraceSunVisibility(hitPos + faceN * 0.02f, sunDir, hasFarTlas, isImpostorHit ? 2.0f : 0.02f))
                 {
-                    reflRad += (albedo * 0.318309886f) * (sunNoL * cloudTrans) * sunIrradPreExp;
+                    reflRad += (albedo * 0.318309886f) * ((sunNoL + backNoL) * cloudTrans) * sunIrradPreExp;
                 }
             }
         }

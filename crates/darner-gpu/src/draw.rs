@@ -6415,6 +6415,188 @@ impl State {
             }
         }
 
+        // 3d. Live water volumetric scattering/absorption optical tables (`6871d6e4b3ac9a10` /
+        //     `a10179ab7eda0dc3` / `5dc3b25986622949` `water_shading:CS_TransmissionVolumetrics*`):
+        //     capture the 4 world-space 2D ocean `sigma_s`/`sigma_t` biome maps
+        //     (`*scene + 0x0660 / 0x0440 / 0x0900 / 0x03E0`) plus live `cb27` (`*scene + 0x09C0`,
+        //     near/far world XY bounds) and `cb14` (`*scene + 0x0980`, `+0x700..+0x75C`
+        //     `scale_s/scale_t/flags/ovr/g_rgb`) so `V2GlassReflCS` renders exact retail transparent
+        //     coastal water & underwater seabed/rocks with zero guessed constants!
+        //     NOTE: do NOT return early on `6871d6e4b3ac9a10`/`a10179ab7eda0dc3` because section 6
+        //     below also captures frame-0 sun/cloud state from those dispatches!
+        if matches!(
+            hash,
+            "6871d6e4b3ac9a10"
+                | "a10179ab7eda0dc3"
+                | "5dc3b25986622949"
+                | "6f225b641c5b0708"
+                | "c7fd991b910dc7fe"
+        ) {
+            if let [Root::Table(scene), ..] = self.roots_ref(true).as_slice() {
+                let scene = *scene;
+                let tex_at = |off: u64| -> Option<ID3D12Resource> {
+                    let view = scene.checked_add(off).and_then(crate::descriptor::view)?;
+                    match &view {
+                        View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => {
+                            crate::resource::host_resource(*r as This)
+                                .cloned()
+                                .or_else(|| crate::resource::host_copy(*r as This).map(|t| t.texture.clone()))
+                        }
+                        View::Placed(false, _, _) => {
+                            if let Ok((hosted, _)) = crate::texevents::lookup(&view)
+                                && hosted.ready()
+                                && let Some(tex) = hosted.made()
+                            {
+                                return Some(tex.clone());
+                            }
+                            if let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view)
+                                && r != 0
+                            {
+                                return crate::resource::host_resource(r as This)
+                                    .cloned()
+                                    .or_else(|| crate::resource::host_copy(r as This).map(|t| t.texture.clone()));
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                let read_cb = |slot_off: u64, byte_off: u64, dst: &mut [u8]| -> bool {
+                    let Some(view) = crate::descriptor::view(scene + slot_off) else {
+                        return false;
+                    };
+                    let (addr, sz) = match view {
+                        View::Constant(a, s) => (a, u64::from(s)),
+                        _ => match crate::descriptor::host::buffer_copy(&view) {
+                            Some((_, a, s)) => (a, s),
+                            None => return false,
+                        },
+                    };
+                    if sz < byte_off + dst.len() as u64 {
+                        return false;
+                    }
+                    crate::host::read_into((addr + byte_off) as *const u8, dst)
+                };
+                let mut cb14_gpu: Option<crate::rtxpt_v2::frame_inputs::BufferSlice> = None;
+                let mut cb14_raw = [0u8; 0x5C];
+                let mut has_cb14_cpu = false;
+                if let Some(View::Constant(addr, sz)) = crate::descriptor::view(scene + 0x0980)
+                    && u64::from(sz) >= 0x75C
+                {
+                    if let Some(found) = crate::shadow::find(addr, 0x75C)
+                        && let Some(offset) = found.offset_in(addr)
+                        && offset.is_multiple_of(4)
+                        && found.left(addr) >= 0x75C
+                    {
+                        let avail = found.left(addr).min(u64::from(sz));
+                        found.refresh(list, addr, avail, Ask::sized(Who::TableCbv, avail));
+                        cb14_gpu = Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                            resource: found.buffer.clone(),
+                            offset,
+                            size: avail,
+                        });
+                    } else {
+                        has_cb14_cpu = crate::host::read_into((addr + 0x700) as *const u8, &mut cb14_raw);
+                    }
+                }
+                let mut cb16_raw = [0u8; 32];
+                if cb14_gpu.is_some() || has_cb14_cpu {
+                    let f32_at = |buf: &[u8], off: usize| -> f32 {
+                        f32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+                    };
+                    let u32_at = |buf: &[u8], off: usize| -> u32 {
+                        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+                    };
+                    let has_cb16 = read_cb(0x09C0, 0, &mut cb16_raw);
+                    let far_bounds = if has_cb16 {
+                        [f32_at(&cb16_raw, 0), f32_at(&cb16_raw, 4), f32_at(&cb16_raw, 8), f32_at(&cb16_raw, 12)]
+                    } else {
+                        [0.0; 4]
+                    };
+                    let near_bounds = if has_cb16 {
+                        [f32_at(&cb16_raw, 16), f32_at(&cb16_raw, 20), f32_at(&cb16_raw, 24), f32_at(&cb16_raw, 28)]
+                    } else {
+                        [0.0; 4]
+                    };
+                    let near_s = tex_at(0x0660);
+                    let far_s = tex_at(0x0440);
+                    let near_t = tex_at(0x0900);
+                    let far_t = tex_at(0x03E0);
+                    let has_maps = near_s.is_some()
+                        && far_s.is_some()
+                        && near_t.is_some()
+                        && far_t.is_some();
+                    let raw_flags = u32_at(&cb14_raw, 0x3C);
+                    let raw_sc_s = [f32_at(&cb14_raw, 0x30), f32_at(&cb14_raw, 0x34), f32_at(&cb14_raw, 0x38)];
+                    let raw_sc_t = [f32_at(&cb14_raw, 0x40), f32_at(&cb14_raw, 0x44), f32_at(&cb14_raw, 0x48)];
+                    let raw_ovr_s = [f32_at(&cb14_raw, 0x00), f32_at(&cb14_raw, 0x04), f32_at(&cb14_raw, 0x08)];
+                    let raw_ovr_t = [f32_at(&cb14_raw, 0x10), f32_at(&cb14_raw, 0x14), f32_at(&cb14_raw, 0x18)];
+                    let raw_g = [f32_at(&cb14_raw, 0x50), f32_at(&cb14_raw, 0x54), f32_at(&cb14_raw, 0x58)];
+                    // Validate finite CPU optical params only when `cb14` is CPU-owned (otherwise
+                    // `cb14_gpu` is bound zero-copy on GPU slot `t41` without touching stale CPU RAM!).
+                    let cb14_sane = has_cb14_cpu
+                        && raw_flags <= 0xFFFF
+                        && raw_sc_s.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+                        && raw_sc_t.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+                        && raw_g.iter().all(|v| v.is_finite() && v.abs() <= 1.0);
+                    let has_cb14_gpu = cb14_gpu.is_some();
+                    let optics = crate::rtxpt_v2::frame_inputs::WaterOptics {
+                        valid: has_maps && has_cb16,
+                        near_s,
+                        far_s,
+                        near_t,
+                        far_t,
+                        far_bounds,
+                        near_bounds,
+                        cb14_gpu,
+                        scale_s: if cb14_sane { raw_sc_s } else { [1.0, 1.0, 1.0] },
+                        flags: if cb14_sane { raw_flags } else { 8u32 },
+                        scale_t: if cb14_sane { raw_sc_t } else { [1.0, 1.0, 1.0] },
+                        ovr_s: if cb14_sane { raw_ovr_s } else { [0.0; 3] },
+                        ovr_blend: if cb14_sane { f32_at(&cb14_raw, 0x0C) } else { 0.0 },
+                        ovr_t: if cb14_sane { raw_ovr_t } else { [0.0; 3] },
+                        g_rgb: if cb14_sane { raw_g } else { [0.65, 0.65, 0.65] },
+                    };
+                    if has_maps {
+                        static ONCE_WATER_OPT: std::sync::Once = std::sync::Once::new();
+                        ONCE_WATER_OPT.call_once(|| {
+                            tracing::info!(
+                                hash,
+                                has_cb14_gpu,
+                                cb14_sane,
+                                raw_flags,
+                                flags = optics.flags,
+                                scale_s = ?optics.scale_s,
+                                scale_t = ?optics.scale_t,
+                                ovr_s = ?optics.ovr_s,
+                                ovr_t = ?optics.ovr_t,
+                                ovr_blend = optics.ovr_blend,
+                                g_rgb = ?optics.g_rgb,
+                                near_bounds = ?optics.near_bounds,
+                                far_bounds = ?optics.far_bounds,
+                                has_maps,
+                                "RTXPT v2 captured live water optical tables (cb14/cb27 + 4 biome maps)"
+                            );
+                        });
+                    }
+                    crate::rtxpt_v2::frame_inputs::note_water_optics(optics);
+                } else {
+                    static ONCE_WATER_OPT_MISS: std::sync::Once = std::sync::Once::new();
+                    ONCE_WATER_OPT_MISS.call_once(|| {
+                        let v14 = crate::descriptor::view(scene + 0x0980);
+                        tracing::warn!(
+                            hash,
+                            cb14_view = ?v14,
+                            "RTXPT v2 failed to read cb14 (+0x0980) water optical tables"
+                        );
+                    });
+                }
+            }
+            if !matches!(hash, "6871d6e4b3ac9a10" | "a10179ab7eda0dc3") {
+                return;
+            }
+        }
+
         // 3c. Live water transmission composite (`cad2edef5ecea3ba`):
         //     capture live half-res 2D raymarched underwater transmittance `t426` (`roots[1] + 24*4` = `0x0060`)
         //     so `V2SkyHandoff.hlsl` composites path-traced seabed using exact retail `ptSeabed * T_water * (1 - F) * T_aerial`.
@@ -6856,8 +7038,14 @@ impl State {
         }
 
         // 4a. Opaque RT sun shadow tracers (`17829ac71aab4e8d`, `a1b20bc47e3c9597`, `afeea48bbb9913ad`,
-        //     `e8c962358d862e3f`, etc.): bind GTA VI's 68B `t_RageAttributes` at `roots[0] + 1*32` and
-        //     32B 2D projected tree shadow-card matrices `t_RageShadowCards` at `roots[0] + 21*32`.
+        //     `e8c962358d862e3f`, `881646f629ed5b13`, `b1e1f8b58b12a8bb`): verified across all 6
+        //     decompiled shaders to bind 68B `t_RageAttributes` at `roots[0] + 1*32`, 32B 2D projected
+        //     tree shadow-card matrices `t_RageShadowCards` at `roots[0] + 21*32`, and dual sun-cone
+        //     CBV at `roots[0] + 70*32`.
+        //     CRITICAL: Do NOT include V-buffer reflection tracers (`08e50a38`, `8e5d070d`, `41d94341`)
+        //     here — their `*scene + 21*32` is NOT `t_RageShadowCards` (and `+20*32` is an f16 voxel
+        //     grid, not `t_RageSssProfiles`), so including them clobbered `SUBMITTED.shadow_cards` on
+        //     interleaved compute submits and caused whole-world binary ON/OFF tree-shadow popping!
         let is_opaque_shadow_card_tracer = matches!(
             hash,
             "17829ac71aab4e8d"
@@ -6866,9 +7054,6 @@ impl State {
                 | "e8c962358d862e3f"
                 | "881646f629ed5b13"
                 | "b1e1f8b58b12a8bb"
-                | "08e50a381bf0a55d"
-                | "8e5d070d8d4793ea"
-                | "41d9434155880e8a"
         );
         if is_opaque_shadow_card_tracer
             && let [Root::Table(scene), ..] = self.roots_ref(true).as_slice()
@@ -6888,11 +7073,12 @@ impl State {
                     size: avail,
                 })
             };
-            let attrs = buf_at(*scene + 32);
-            let shadow_cards = buf_at(*scene + 21 * 32);
+            let attrs = buf_at(*scene + 32)
+                .filter(|b| b.size >= 68 && b.size.is_multiple_of(68));
+            let shadow_cards = buf_at(*scene + 21 * 32)
+                .filter(|b| b.size >= 32 * 1024 && b.size.is_multiple_of(32));
             let studio_ped_mat = buf_at(*scene + 22 * 32)
                 .filter(|b| b.size >= 3840 && b.size.is_multiple_of(3840));
-            let sss_profiles = buf_at(*scene + 20 * 32).filter(|b| b.size >= 48);
             if let Some(ref a) = attrs {
                 crate::rtxpt_v2::frame_inputs::snapshot_attributes(list, a);
             }
@@ -6901,9 +7087,6 @@ impl State {
             }
             if let Some(ref spm) = studio_ped_mat {
                 crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm.clone());
-            }
-            if let Some(ref sp) = sss_profiles {
-                crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp.clone());
             }
             // Capture GTA VI's live dual sun-cone CBV (`*scene + 70*32`: `cb[11]` world cone +
             // `cb[12]` wider dedicated ped sun cone) — verified identical on `a1b20bc47e3c9597`
@@ -6950,6 +7133,38 @@ impl State {
                     "RTXPT v2 first observed opaque RT shadow-card, StudioPed & sun-cone capture"
                 );
             });
+            return;
+        }
+
+        // 4b. V-buffer reflection tracers (`08e50a38`, `8e5d070d`, `41d94341`): share `6d7fe774`'s
+        //     descriptor table (`+1*32` = `t_RageAttributes`, `+22*32` = `StudioPed`); NEVER read
+        //     `+20*32`, `+21*32`, or `+70*32` from these!
+        if matches!(hash, "08e50a381bf0a55d" | "8e5d070d8d4793ea" | "41d9434155880e8a")
+            && let [Root::Table(scene), ..] = self.roots_ref(true).as_slice()
+        {
+            let buf_at = |handle: u64| -> Option<crate::rtxpt_v2::frame_inputs::BufferSlice> {
+                let view = crate::descriptor::view(handle)?;
+                let (found, address, size) = crate::descriptor::host::buffer_copy(&view)?;
+                let offset = found.offset_in(address)?;
+                let avail = found.left(address).min(size);
+                if avail == 0 || !offset.is_multiple_of(4) {
+                    return None;
+                }
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                Some(crate::rtxpt_v2::frame_inputs::BufferSlice {
+                    resource: found.buffer.clone(),
+                    offset,
+                    size: avail,
+                })
+            };
+            if let Some(a) = buf_at(*scene + 32).filter(|b| b.size >= 68 && b.size.is_multiple_of(68)) {
+                crate::rtxpt_v2::frame_inputs::snapshot_attributes(list, &a);
+            }
+            if let Some(spm) = buf_at(*scene + 22 * 32)
+                .filter(|b| b.size >= 3840 && b.size.is_multiple_of(3840))
+            {
+                crate::rtxpt_v2::frame_inputs::note_studio_ped_mat(list, spm);
+            }
             return;
         }
 
@@ -7005,25 +7220,15 @@ impl State {
             // Exact `1250dc0656b3c091.compute.hlsl:229-266` (`site0_commits`) shadow-card buffers:
             // `*scene + 1*32` = 68B `t_RageAttributes` (`+48` texSlot, `+60` hi16 base card idx),
             // `*scene + 21*32` = 32B `t_RageShadowCards` (2 x float4 world-to-UV projection rows).
-            let attrs = buf_at(*scene + 32);
-            let shadow_cards = buf_at(*scene + 21 * 32);
-            let sss_profiles = buf_at(*scene + 20 * 32).filter(|b| b.size >= 48);
+            let attrs = buf_at(*scene + 32)
+                .filter(|b| b.size >= 68 && b.size.is_multiple_of(68));
+            let shadow_cards = buf_at(*scene + 21 * 32)
+                .filter(|b| b.size >= 32 * 1024 && b.size.is_multiple_of(32));
             if let Some(ref a) = attrs {
                 crate::rtxpt_v2::frame_inputs::snapshot_attributes(list, a);
             }
             if let Some(ref sc) = shadow_cards {
                 crate::rtxpt_v2::frame_inputs::snapshot_shadow_cards(list, sc);
-            }
-            if let Some(ref sp) = sss_profiles {
-                static ONCE_SSS_PROF: std::sync::Once = std::sync::Once::new();
-                ONCE_SSS_PROF.call_once(|| {
-                    tracing::info!(
-                        hash,
-                        sss_profile_bytes = sp.size,
-                        "RTXPT v2 captured live 48B Skin SSS profile buffer (*scene + 20*32)"
-                    );
-                });
-                crate::rtxpt_v2::frame_inputs::note_sss_profiles(list, sp.clone());
             }
             let mut s15 = buf_at(*table + 15 * 32);
             let mut s15_cpu: Option<[u8; 48]> = None;

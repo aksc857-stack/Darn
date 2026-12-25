@@ -649,7 +649,8 @@ PathTracer::Surface Bridge::loadSurface(
 #endif
             mat,
             sampledTex,
-            rejectMask);
+            rejectMask,
+            !frontFacing);
 #if DARNER_ENABLE_FORENSIC_PROBE
         if (enableMatAudit)
         {
@@ -719,25 +720,42 @@ PathTracer::Surface Bridge::loadSurface(
     // Update per-path GTA VI interior weight, strict MLO room membership, and origin for
     // `Bridge::CreateEnvMap()` (`s0[+0x148]` interior sky tint & `s48[+0x71C..+0x728]` sky scale),
     // `flags_r18` bits 20/21 light gating, and culled-MLO-wall sky rejection.
+    // NOTE: DXIL `static` globals reset on every `[shader("closesthit")]` entry across
+    // `SER_INVOKE_HIT`, so Bounce 2+ (`!usedGBuffer`) MUST resolve `secInMlo` directly from
+    // `SceneBVH` instead of relying on stale `static` carry-over from `RayGen`!
     if (usedGBuffer && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
         g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
-        g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(pixelPos);
+        g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(pixelPos, g_DarnerPathInteriorWeight, posW, true, instanceIndex);
+        if (g_DarnerPathInMloRoom)
+            g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, 1.0f);
     }
     else if (!hitAnalyticWater)
     {
         float secIw = RageReadSecondaryInteriorWeight(instanceIndex);
         bool secInMlo = (RageReadSecondaryRoomId(instanceIndex) != 0u);
-        // Keep interior / MLO room status sticky across indoor props/furniture legs/floor cables
-        // (`roomId == 0`) unless the scatter ray crossed a `0x1000` MLO portal quad or window!
-        if (g_DarnerPathInteriorWeight > 0.5f && !g_DarnerLastScatterCrossedPortal)
-            g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, secIw);
-        else
-            g_DarnerPathInteriorWeight = secIw;
-        if (g_DarnerPathInMloRoom && !g_DarnerLastScatterCrossedPortal)
-            g_DarnerPathInMloRoom = true;
-        else
-            g_DarnerPathInMloRoom = secInMlo;
+        if (!secInMlo && RageIsCameraInSealedMloRoom())
+        {
+            // Camera is inside a sealed MLO room: nudge 5 cm back along `-rayDir` into incoming
+            // room air (5 cm below ceilings/rafters, 5 cm above floors, 5 cm in front of walls)
+            // and test `0x8A` non-`roomId==0`-blocked MLO canopy! Catches every `roomId == 0`
+            // interior prop, cabinet, rafter, lampshade & kitchen surface behind archways while
+            // keeping outdoor palms/ocean seen through windows strictly `false`!
+            float3 probeP = posW - rayDir * min(hitT * 0.5f, 0.05f);
+            if (RagePointInSealedMloCanopy(probeP))
+            {
+                secInMlo = true;
+            }
+            else
+            {
+                bool blockedWall = false;
+                bool crossedP = RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, probeP, blockedWall);
+                if (!crossedP && !blockedWall)
+                    secInMlo = true;
+            }
+        }
+        g_DarnerPathInMloRoom = secInMlo;
+        g_DarnerPathInteriorWeight = secInMlo ? max(secIw, 1.0f) : secIw;
     }
     else
     {

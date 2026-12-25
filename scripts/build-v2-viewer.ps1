@@ -23,20 +23,29 @@ if ($ResetFeedback -or -not (Test-Path $feedbackPath)) {
     if (Test-Path $feedbackMd) { Remove-Item -Force $feedbackMd }
 }
 
-# Collect ONLY fresh v2 suite runs matching RunTag (or all v2 runs that include v2 summary metadata)
+# Collect fresh v2 suite runs (`rtxpt-v2-suite-*`) AND oracle runs (`rtxpt-oracle-*`)
 $suiteDirs = @()
 if (-not [string]::IsNullOrWhiteSpace($RunTag)) {
-    $d = Join-Path $TmpRoot "rtxpt-v2-suite-$RunTag"
-    if (Test-Path $d) { $suiteDirs += Get-Item $d }
+    foreach ($prefix in @("rtxpt-v2-suite-", "rtxpt-oracle-")) {
+        $d = Join-Path $TmpRoot ($prefix + $RunTag)
+        if (Test-Path $d) { $suiteDirs += Get-Item $d }
+    }
 } else {
-    $suiteDirs = @(Get-ChildItem -Path $TmpRoot -Directory -Filter "rtxpt-v2-suite-*" | Sort-Object LastWriteTime -Descending)
+    $suiteDirs = @(
+        Get-ChildItem -Path $TmpRoot -Directory | Where-Object {
+            $_.Name -like "rtxpt-v2-suite-*" -or $_.Name -like "rtxpt-oracle-*"
+        } | Sort-Object LastWriteTime -Descending
+    )
 }
 
 $runs = @()
 foreach ($dir in $suiteDirs) {
-    $tag = $dir.Name -replace '^rtxpt-v2-suite-', ''
-    $sceneSummaries = @(Get-ChildItem -Path $dir.FullName -Directory | ForEach-Object {
+    $isOracle = $dir.Name -like "rtxpt-oracle-*"
+    $tag = $dir.Name -replace '^rtxpt-(v2-suite|oracle)-', ''
+    if ($isOracle) { $tag = "oracle-$tag" }
+    $sceneSummaries = @(Get-ChildItem -Path $dir.FullName -Directory | Where-Object { $_.Name -notlike "data-*" } | ForEach-Object {
         $sp = Join-Path $_.FullName "summary.json"
+        $op = Join-Path $_.FullName "oracle_report.json"
         if (Test-Path $sp) {
             try {
                 $s = Get-Content -Raw -Path $sp | ConvertFrom-Json
@@ -75,6 +84,65 @@ foreach ($dir in $suiteDirs) {
                     dlss_rr_recorded = [bool]$s.dlss_rr_recorded
                     rebar_active = [bool]$s.rebar_active
                     rebar_way = if ($s.rebar_way) { $s.rebar_way } else { "unknown" }
+                    stages = $stages
+                }
+            } catch { $null }
+        } elseif ((Test-Path (Join-Path $_.FullName "shot_neeat.png")) -or (Test-Path (Join-Path $_.FullName "shot_stock.png"))) {
+            try {
+                $relPrefix = "/$($dir.Name)/$($_.Name)/"
+                $stockFps = 0.0; $neeatFps = 0.0; $maeRef = $null; $flkAbs = $null; $flkP95 = $null; $dlssRr = $true
+                if (Test-Path $op) {
+                    $rep = Get-Content -Raw -Path $op | ConvertFrom-Json
+                    foreach ($o in $rep.oracles) {
+                        if ($o.oracle -eq "oracle8_perf_and_dxil") {
+                            $stockFps = [double]$o.metrics.stock_fps
+                            $neeatFps = [double]$o.metrics.neeat_fps
+                            $dlssRr = [bool]$o.metrics.dlss_rr_active
+                        } elseif ($o.oracle -eq "oracle2_per_matid") {
+                            $maeRef = [double]$o.metrics.worst_mae_pt_vs_ref
+                        } elseif ($o.oracle -eq "oracle4_flicker") {
+                            $flkAbs = [double]$o.metrics.worst_mean_abs_d
+                            $flkP95 = [double]$o.metrics.worst_p95
+                        }
+                    }
+                }
+                $stages = @()
+                foreach ($pair in @(
+                    @{ p = "stock";     f = "shot_stock.png";     fps = $stockFps; mae = $null;   fa = $null;   fp = $null },
+                    @{ p = "neeat";     f = "shot_neeat.png";     fps = $neeatFps; mae = $maeRef; fa = $flkAbs; fp = $flkP95 },
+                    @{ p = "reference"; f = "shot_reference.png"; fps = 0.0;       mae = 0.0;     fa = $null;   fp = $null }
+                )) {
+                    if (Test-Path (Join-Path $_.FullName $pair.f)) {
+                        $avgMs = if ($pair.fps -gt 0.1) { [math]::Round(1000.0 / $pair.fps, 2) } else { $null }
+                        $stages += [PSCustomObject]@{
+                            profile = $pair.p
+                            fps = if ($pair.fps -gt 0.1) { [math]::Round($pair.fps, 2) } else { $null }
+                            avg_frame_ms = $avgMs
+                            mean_luma = $null
+                            delta_luma_vs_ref = $null
+                            mae_vs_ref = $pair.mae
+                            rmse_vs_ref = $null
+                            flicker_worst_abs_d = $pair.fa
+                            flicker_p95 = $pair.fp
+                            flicker_pct_ge15 = $null
+                            final_url = $relPrefix + $pair.f
+                            flicker_url = ""
+                            diff_ref_url = ""
+                            diff_stock_url = ""
+                        }
+                    }
+                }
+                if ($stages.Count -eq 0) { return $null }
+                [PSCustomObject]@{
+                    scene = $_.Name
+                    captured_at = $_.LastWriteTime.ToString("yyyy-MM-ddTHH:mm:ssK")
+                    render = "1920x1088"
+                    upscale = "3840x2160"
+                    ref_burst_spp = 64
+                    frozen_frame = $false
+                    dlss_rr_recorded = $dlssRr
+                    rebar_active = $true
+                    rebar_way = "oracle"
                     stages = $stages
                 }
             } catch { $null }

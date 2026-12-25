@@ -1196,13 +1196,14 @@ fn build_analytic_lights_into(
             0.035
         };
         let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_default };
-        // Retail `07c93bfb` / `bc76c37f`: lights with `r18` bit 28 == 0 (`!has_rt_shadow`, e.g.
-        // under-cabinet spot `li=1` 3.8 cm under the cabinet & unshadowed tube `li=5`) use pinhole
-        // raster shadows or are unshadowed, NEVER a wide `rec[+0x80]` RT penumbra sphere that pokes
-        // into the cabinet underside and self-occludes! Keep a tight 1.5 cm proxy on normal bulbs
-        // while expanding up to 3.5 cm on very bright bulbs (`li=0`, `col ~ 2357`) so radiance
-        // never hits the 50,000 clamp and `scale` conserves 100% of physical flux (`w58 * r_raw^2`).
-        let r_proxy = if !has_rt_shadow && pl.kind != 3 {
+        // Retail `07c93bfb` / `bc76c37f`: raster-shadowed lights (`!has_rt_shadow` with an active
+        // raster shadow slot, e.g. under-cabinet spot `li=1` 3.8 cm under a cabinet) use a tight
+        // 1.5-3.5 cm proxy so the penumbra sphere doesn't poke into the cabinet underside and
+        // self-occlude! Unshadowed Point fill lights (`pl.kind == 0 && raster_shadow_idx == 0x1FF`,
+        // e.g. soft TV ambient bounce light on `ch1-sarc0001`) keep GTA VI's real soft `r_default`
+        // radius so they cast soft area shadows instead of razor-sharp pinhole shadows!
+        let is_unshadowed_point_fill = pl.kind == 0 && (pl.shadow_strength == 0 || pl.raster_shadow_idx == 0x1FF);
+        let r_proxy = if !has_rt_shadow && pl.kind != 3 && !is_unshadowed_point_fill {
             let max_col = pl.color_intensity[0]
                 .max(pl.color_intensity[1])
                 .max(pl.color_intensity[2])
@@ -1624,13 +1625,14 @@ fn build_lights(
             0.035
         };
         let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 { pl.raw_radius } else { r_default };
-        // Retail `07c93bfb` / `bc76c37f`: lights with `r18` bit 28 == 0 (`!has_rt_shadow`, e.g.
-        // under-cabinet spot `li=1` 3.8 cm under the cabinet & unshadowed tube `li=5`) use pinhole
-        // raster shadows or are unshadowed, NEVER a wide `rec[+0x80]` RT penumbra sphere that pokes
-        // into the cabinet underside and self-occludes! Keep a tight 1.5 cm proxy on normal bulbs
-        // while expanding up to 3.5 cm on very bright bulbs (`li=0`, `col ~ 2357`) so radiance
-        // never hits the 50,000 clamp and `scale` conserves 100% of physical flux (`w58 * r_raw^2`).
-        let r_proxy = if !has_rt_shadow && pl.kind != 3 {
+        // Retail `07c93bfb` / `bc76c37f`: raster-shadowed lights (`!has_rt_shadow` with an active
+        // raster shadow slot, e.g. under-cabinet spot `li=1` 3.8 cm under a cabinet) use a tight
+        // 1.5-3.5 cm proxy so the penumbra sphere doesn't poke into the cabinet underside and
+        // self-occlude! Unshadowed Point fill lights (`pl.kind == 0 && raster_shadow_idx == 0x1FF`,
+        // e.g. soft TV ambient bounce light on `ch1-sarc0001`) keep GTA VI's real soft `r_default`
+        // radius so they cast soft area shadows instead of razor-sharp pinhole shadows!
+        let is_unshadowed_point_fill = pl.kind == 0 && (pl.shadow_strength == 0 || pl.raster_shadow_idx == 0x1FF);
+        let r_proxy = if !has_rt_shadow && pl.kind != 3 && !is_unshadowed_point_fill {
             let max_col = pl.color_intensity[0]
                 .max(pl.color_intensity[1])
                 .max(pl.color_intensity[2])
@@ -6189,6 +6191,35 @@ pub(crate) fn record_glass_reflections(
         packed_lights += 1;
     }
     gparams[header_idx] = f32::from_bits(packed_lights);
+    // Append live `5dc3b25986622949` ocean optical parameters (`cb27` near/far bounds + `cb14`
+    // `scale_s/scale_t/flags/ovr/g_rgb`, 7x float4) right after the packed glass lights so
+    // `V2GlassReflCS` evaluates exact retail underwater seabed transparency & Leonida scattering!
+    let wo = &snap.water_optics;
+    let has_water_optics = wo.valid;
+    let has_water_opt_maps = wo.valid
+        && wo.near_s.is_some()
+        && wo.far_s.is_some()
+        && wo.near_t.is_some()
+        && wo.far_t.is_some();
+    let cb14_gpu_shift_bytes: u32 = wo
+        .cb14_gpu
+        .as_ref()
+        .map_or(0, |b| (b.offset & 15) as u32);
+    let has_cb14_gpu: u32 = u32::from(wo.cb14_gpu.is_some());
+    if has_water_optics {
+        gparams.extend_from_slice(&[
+            wo.far_bounds[0], wo.far_bounds[1], wo.far_bounds[2], wo.far_bounds[3],
+            wo.near_bounds[0], wo.near_bounds[1], wo.near_bounds[2], wo.near_bounds[3],
+            wo.scale_s[0], wo.scale_s[1], wo.scale_s[2], f32::from_bits(wo.flags),
+            wo.scale_t[0], wo.scale_t[1], wo.scale_t[2], wo.ovr_blend,
+            wo.ovr_s[0], wo.ovr_s[1], wo.ovr_s[2], wo.g_rgb[0],
+            wo.ovr_t[0], wo.ovr_t[1], wo.ovr_t[2], wo.g_rgb[1],
+            wo.g_rgb[2],
+            if has_water_opt_maps { 1.0 } else { 0.0 },
+            f32::from_bits(cb14_gpu_shift_bytes),
+            f32::from_bits(has_cb14_gpu),
+        ]);
+    }
     let (cloud_params_off, cloud_params_count) = engine.persistent.write_glass_cloud_params(ring, gparams);
 
     let carry_sharc = engine.stage3_carry.as_ref().map(|c| c.sharc);
@@ -6391,7 +6422,21 @@ pub(crate) fn record_glass_reflections(
         16,
         slot_cpu(30),
     );
-    write_null_tex2d_srv(device, slot_cpu(31));
+    // Bind GTA VI's 4 live world-space `5dc3b25986622949` ocean optical biome maps onto
+    // `V2GlassReflCS`'s unused `Texture2D<float4>` slots (`t20` near_s, `t31` far_s,
+    // `t42` near_t, `t57` far_t) so reflected shallow water renders exact retail seabed refraction!
+    let bind_opt_map = |opt: &Option<ID3D12Resource>, slot: u32| {
+        if let Some(tex) = opt {
+            // SAFETY: live D3D12 texture descriptor query.
+            let fmt = concrete_srv_format(unsafe { tex.GetDesc().Format });
+            write_tex2d_srv(device, tex, fmt, slot_cpu(slot));
+            list.keep(tex);
+        } else {
+            write_null_tex2d_srv(device, slot_cpu(slot));
+        }
+    };
+    bind_opt_map(&wo.near_s, 20);
+    bind_opt_map(&wo.far_s, 31);
     write_tex2d_srv(device, &glass_layer, DXGI_FORMAT_R32G32_UINT, slot_cpu(35));
     list.keep(&glass_layer);
     if let Some(ref ett) = snap.entity_tint_table {
@@ -6406,8 +6451,14 @@ pub(crate) fn record_glass_reflections(
     } else {
         write_null_raw_srv(device, slot_cpu(40));
     }
-    write_null_raw_srv(device, slot_cpu(41));
-    write_null_tex2d_srv(device, slot_cpu(42));
+    if let Some(ref cb14) = wo.cb14_gpu {
+        let _ = write_raw_srv_aligned(device, &cb14.resource, cb14.offset, cb14.size, slot_cpu(41));
+        list.keep(&cb14.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(41));
+    }
+    bind_opt_map(&wo.near_t, 42);
+    bind_opt_map(&wo.far_t, mat_off + 8);
     {
         let mt = &snap.stage2_mat_tables;
         for (idx, opt) in [
@@ -6516,7 +6567,8 @@ pub(crate) fn record_glass_reflections(
         | (u32::from(carry_int_mask.is_some()) << 17)
         | (u32::from(carry_stencil.is_some()) << 18)
         | (u32::from(has_glass_sharc) << 19)
-        | (u32::from(has_glass_refl_hist && glass_hist_pair.is_some()) << 20);
+        | (u32::from(has_glass_refl_hist && glass_hist_pair.is_some()) << 20)
+        | (u32::from(has_water_optics) << 21);
     let mini: [u32; 16] = [
         0, mat_strides[0], mat_strides[1], mat_strides[2],
         exp_ratio.to_bits(), 0, 0, 0,
