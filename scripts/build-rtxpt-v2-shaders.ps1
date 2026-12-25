@@ -48,8 +48,10 @@ if ([string]::IsNullOrWhiteSpace($RtxptDir)) {
         $RtxptDir = (Resolve-Path $env:DARNER_RTXPT_V2_DIR).Path
     } elseif (Test-Path (Join-Path $repoRoot "..\RTXPT-v2")) {
         $RtxptDir = (Resolve-Path (Join-Path $repoRoot "..\RTXPT-v2")).Path
+    } elseif (Test-Path (Join-Path $repoRoot "..\RTXPT")) {
+        $RtxptDir = (Resolve-Path (Join-Path $repoRoot "..\RTXPT")).Path
     } else {
-        throw "RTXPT-v2 directory not found. Place unmodified RTXPT-v2 next to Darner-rtxpt-v2."
+        throw "NVIDIA RTXPT v1.9.0 directory not found. Clone https://github.com/NVIDIA-RTX/RTXPT (tag v.1.9.0, --recursive) to ..\RTXPT (or ..\RTXPT-v2) or set DARNER_RTXPT_V2_DIR."
     }
 }
 
@@ -192,7 +194,11 @@ $rtxdiSrc  = Join-Path $bridgeDir "V2RtxdiPass.hlsl"
 $ptSrc     = Join-Path $bridgeDir "V2RestirPtPass.hlsl"
 $lbSrc     = Join-Path $RtxptDir "Rtxpt\Shaders\Libraries\LightsBaker\LightsBaker.hlsl"
 $lbWrapSrc = Join-Path $bridgeDir "V2LightsBaker.hlsl"
-$rtxptV1Dir = Join-Path (Split-Path $RtxptDir -Parent) "RTXPT"
+$rtxptV1Dir = if (Test-Path (Join-Path $RtxptDir "External\Rtxdi\Include")) {
+    $RtxptDir
+} else {
+    Join-Path (Split-Path $RtxptDir -Parent) "RTXPT"
+}
 $rtxdiIncludes = @(
     "-I", (Join-Path $rtxptV1Dir "Rtxpt"),
     "-I", (Join-Path $rtxptV1Dir "External\Rtxdi\Include"),

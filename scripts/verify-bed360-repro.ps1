@@ -129,7 +129,7 @@ $proc.BeginErrorReadLine()
 try {
     $seq = 1
     # 1. Boot & face kitchen/microwave (+120 deg)
-    $null = Send-Batch -Proc $proc -Seq $seq -Sec 240 -Lines @(
+    $null = Send-Batch -Proc $proc -Seq $seq -Sec 420 -Lines @(
         "profile neeat",
         "wait $IntroSettleFrames",
         "spin 120 0 - 0.85",
@@ -193,7 +193,8 @@ try {
     $null = Send-Batch -Proc $proc -Seq $seq -Lines @(
         "profile stock",
         "wait 35",
-        "shot $(Join-Path $workDir 'kitchen_after_bed_stock.png')"
+        "shot $(Join-Path $workDir 'kitchen_after_bed_stock.png')",
+        "wait 4"
     )
     Write-Host "[verify-bed360-repro] COMPLETE -> $workDir"
 } finally {

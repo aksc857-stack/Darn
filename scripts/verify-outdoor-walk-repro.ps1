@@ -165,7 +165,8 @@ try {
         "wait 40",
         "spin 360 12 $(Join-Path $workDir 'out_360_stock') 0.75",
         "wait 10",
-        "flicker 8 $(Join-Path $workDir 'out_postwalk_stock')"
+        "flicker 8 $(Join-Path $workDir 'out_postwalk_stock')",
+        "wait 4"
     )
     Write-Host "[verify-outdoor-walk-repro] COMPLETE -> $workDir"
 } finally {
