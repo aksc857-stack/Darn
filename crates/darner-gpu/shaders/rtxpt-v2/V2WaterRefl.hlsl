@@ -220,7 +220,9 @@ inline bool WaterTraceSunVisibility(float3 origin, float3 sunDir, bool hasFarTla
         return false;
     if (hasFarTlas)
     {
-        sray.TMin = 0.05f;
+        // Near `SceneBVH` already covers 0..150 m with full HD geometry; start `FarSceneBVH` at
+        // 120 m so coarse SLOD building boxes never shadow nearby reflected trees/porches!
+        sray.TMin = 120.0f;
         sray.TMax = 4096.0f;
         sq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
         while (sq.Proceed())
@@ -566,10 +568,12 @@ inline void TraceWaterRadianceSample(
 
         // Shade reflected geometry with portal-aware sky-visibility-occluded hemisphere ambient,
         // shadowed direct sun, and active persisted local + distant LOD lights.
-        // Separate strict MLO room membership (`roomId != 0 || glassInMlo`) for portal-only sky
-        // rejection from `hitIntW` (`t_RageInteriorMask` + `stencilBit3`) for `r18` lights & tint.
-        float hitIntW = !clampHorizon ? max(RageReadSecondaryInteriorWeight(instIdx), glassIntW) : 0.0f;
-        bool isIndoorHit = (!clampHorizon && ((RageReadSecondaryRoomId(instIdx) != 0u) || glassInMlo));
+        // Whether a REFLECTED hit is indoors depends strictly on the hit instance (`roomId != 0`),
+        // NEVER on the reflecting glass pane (otherwise outdoor trees reflected in an MLO glass
+        // door lose 100% of sky ambient and turn into pitch-black silhouettes!).
+        uint hitRoomId = !clampHorizon ? RageReadSecondaryRoomId(instIdx) : 0u;
+        float hitIntW = !clampHorizon ? max(RageReadSecondaryInteriorWeight(instIdx), (hitRoomId != 0u) ? glassIntW : 0.0f) : 0.0f;
+        bool isIndoorHit = (!clampHorizon && (hitRoomId != 0u));
         if (Bridge::HasEnvMap())
         {
             float3 hemiDir = normalize(shadeN + float3(0.0f, 0.0f, 0.75f));
@@ -677,7 +681,10 @@ inline void TraceWaterRadianceSample(
         if (hasFarTlas)
         {
             RayDesc fray = ray;
-            fray.TMin = 0.05f;
+            // On vertical glass (`!clampHorizon`), the pane's own building has a coarse SLOD box
+            // in `FarSceneBVH` (~11 cm outside the HD glass door on `ch1-sarc0000`!). Near `SceneBVH`
+            // already covers 0..150 m in full HD, so start glass `FarSceneBVH` continuation at 100 m!
+            fray.TMin = clampHorizon ? 0.05f : 100.0f;
             fray.TMax = 10000.0f;
             rq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xFFu, fray);
             while (rq.Proceed())
@@ -745,11 +752,11 @@ inline void TraceWaterRadianceSample(
                             skyRad *= gt;
                     }
                 }
-                else
+                else if (glassIntW > 0.01f)
                 {
                     float3 gt = t_CloudShadowParams[6].yzw;
-                    if (any(gt > 1e-4f) && (glassIntW > 0.01f || WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), float3(0.0f, 0.0f, 1.0f), false) < 0.5f))
-                        skyRad *= lerp(float3(1.0f, 1.0f, 1.0f), gt, max(glassIntW, 0.5f));
+                    if (any(gt > 1e-4f))
+                        skyRad *= lerp(float3(1.0f, 1.0f, 1.0f), gt, glassIntW);
                 }
             }
         }
@@ -1133,6 +1140,104 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     u_WaterHitTOut[px] = minHitT;
 }
 
+// Determines whether the camera-facing reflective side of a forward glass pane is genuinely
+// enclosed inside a sealed MLO room (e.g. indoor microwave/terrarium/clock) vs outdoors under
+// an exterior roof overhang/eave/porch looking into an MLO (e.g. `ch1-sarc0000` sliding glass door).
+inline bool GlassRayHitsMloShell(float3 originW, float3 dir, float maxT)
+{
+    RayDesc uray;
+    uray.Origin = originW;
+    uray.Direction = dir;
+    uray.TMin = 0.05f;
+    uray.TMax = maxT;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> uq;
+    uq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, uray);
+    while (uq.Proceed())
+    {
+        if (uq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint candRoute = RageRouteIndex(
+                uq.CandidateInstanceContributionToHitGroupIndex(),
+                uq.CandidateGeometryIndex());
+            if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) == 0u)
+            {
+                [branch] if (RageAlphaTest(
+                    uq.CandidateInstanceID(),
+                    uq.CandidateInstanceContributionToHitGroupIndex(),
+                    uq.CandidateGeometryIndex(),
+                    uq.CandidatePrimitiveIndex(),
+                    uq.CandidateTriangleBarycentrics(),
+                    0.25f,
+                    false))
+                {
+                    uq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+    }
+    return (uq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        && (RageReadSecondaryRoomId(uq.CommittedInstanceIndex()) != 0u);
+}
+
+inline bool GlassOriginIsInSealedMloRoom(float3 originW)
+{
+    if (!GlassRayHitsMloShell(originW, float3(0.0f, 0.0f, 1.0f), 16.0f))
+        return false;
+    // A single vertical `+Z` ray cannot distinguish a sealed MLO room from an outdoor covered
+    // porch/walkway overhang (`ch1-sarc0000`, `ch2-sarc0006`). Require >= 3 of 4 45-degree upward
+    // canopy rays to also hit MLO ceiling/upper-wall geometry (`roomId != 0`): constant across
+    // all screen pixels (100% coherent warp trace) — 4/4 inside sealed rooms, <= 2/4 on open porches!
+    uint hits = 0u;
+    if (GlassRayHitsMloShell(originW, float3( 0.70710678f,  0.0f, 0.70710678f), 16.0f)) hits++;
+    if (GlassRayHitsMloShell(originW, float3(-0.70710678f,  0.0f, 0.70710678f), 16.0f)) hits++;
+    if (GlassRayHitsMloShell(originW, float3( 0.0f,  0.70710678f, 0.70710678f), 16.0f)) hits++;
+    if (GlassRayHitsMloShell(originW, float3( 0.0f, -0.70710678f, 0.70710678f), 16.0f)) hits++;
+    return hits >= 3u;
+}
+
+inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN)
+{
+    if (!GlassOriginIsInSealedMloRoom(g_Const.ptConsts.camera.PosW))
+        return false;
+    // Also verify the reflective `+glassN` side of the pane sits under an MLO ceiling (skipping
+    // `0x1000` MLO portal quads & `0x4000` glass panes so double-glazed doors don't self-stop).
+    RayDesc fray;
+    fray.Origin = glassPosW + glassN * 0.08f;
+    fray.Direction = glassN;
+    fray.TMin = 0.0f;
+    fray.TMax = 6.0f;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> fq;
+    fq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xC8u, fray);
+    while (fq.Proceed())
+    {
+        if (fq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint candRoute = RageRouteIndex(
+                fq.CandidateInstanceContributionToHitGroupIndex(),
+                fq.CandidateGeometryIndex());
+            uint w0 = t_RageRouting.Load(candRoute * 116u);
+            if ((w0 & 0x5000u) == 0u)
+            {
+                [branch] if (RageAlphaTest(
+                    fq.CandidateInstanceID(),
+                    fq.CandidateInstanceContributionToHitGroupIndex(),
+                    fq.CandidateGeometryIndex(),
+                    fq.CandidatePrimitiveIndex(),
+                    fq.CandidateTriangleBarycentrics(),
+                    0.25f,
+                    false))
+                {
+                    fq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+    }
+    float stepD = (fq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        ? max(0.08f, fq.CommittedRayT() - 0.15f)
+        : 6.0f;
+    return GlassRayHitsMloShell(glassPosW + glassN * stepD, float3(0.0f, 0.0f, 1.0f), 16.0f);
+}
+
 // RTXPT v2 Native Path-Traced Forward Glass Reflection Pass (`V2GlassReflCS`).
 // Replaces GTA VI's retired `1069ceb574bc92ca` (`sr_denoising:CS_TemporalResolveAlpha`) under
 // Arch 2A, tracing DXR 1.2 OMM path-traced reflections (`SceneBVH` + `FarSceneBVH` + local lights +
@@ -1195,10 +1300,11 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     bool isRefMode = (flags & 16u) != 0u;
     bool hasFarTlas = (flags & 8192u) != 0u;
     bool hasGlassHist = !isRefMode && ((flags & 1048576u) != 0u);
-    bool glassInMlo = ((flags & 262144u) != 0u) && ((t_RageStencil[px].g & 8u) != 0u);
+    // NEVER read behind-glass opaque `t_RageStencil[px]` / `t_RageInteriorMask[px]` to classify
+    // exterior-facing MLO windows (on `ch1-sarc0000` the indoor room behind the sliding glass door
+    // has stencil bit 3 = 1, and an exterior roof eave hangs right above the door frame!).
+    bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, glassN);
     float glassIntW = glassInMlo ? 1.0f : 0.0f;
-    if ((flags & 131072u) != 0u)
-        glassIntW = max(glassIntW, saturate(t_RageInteriorMask[px].r));
     // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
     // Golden-Ratio sequence so DLSS-RR + our glass temporal EMA converge smoothly over frames.
     uint spp = isRefMode ? 8u : ((glassRough > 0.06f) ? 4u : 1u);

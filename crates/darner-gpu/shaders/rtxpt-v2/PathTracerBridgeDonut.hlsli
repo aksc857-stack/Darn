@@ -1061,17 +1061,12 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
     const bool isSkyNee = (ray.TMax >= 25000.0f);
     RageSetHairNeeParams(!isSkyNee, (isSun && !isSkyNee) ? 1.0f : 0.0f, 0u, ray.TMax);
     bool isHairReceiver = false;
-    bool isVegReceiver = false;
+    bool isFoliageReceiver = false;
     ray.TMin = max(ray.TMin, 0.0f);
     if ((pathVertexIndex == 1 || pathVertexIndex == 2) && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
         float4 pG0 = t_RageAlbedo[pixelPos];
         uint pMatId = (uint)round(saturate(pG0.a) * 255.0f) & 31u;
-        // Outdoor thin-leaf foliage (`matId == 5`, non-interior, specular-alpha transmissive leaf,
-        // including olive/yellow/autumn leaves — never `matId 2` brushed metal or indoor curtains!).
-        bool isFoliage5 = (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f
-            && (1.0f - saturate(t_RageNormals[pixelPos].r)) < 0.88f
-            && RageReadPrimaryInteriorWeight(pixelPos) < 0.5f);
         if (pMatId == 6u && pathVertexIndex == 1)
         {
             isHairReceiver = true;
@@ -1189,18 +1184,23 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 }
             }
         }
-        else if (isFoliage5)
+        else if (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f && !RageReadPrimaryInMloRoom(pixelPos))
         {
-            isVegReceiver = true;
+            // Wind-swayed outdoor translucent foliage (`matId == 5`): GTA VI's vertex-shader wind
+            // displaces rasterized `gbufPosW` 1..15 cm relative to static `SceneBVH` triangles!
+            // Clear BOTH front-lit and backlit sun/sky rays past local blade displacement (`8 cm`)
+            // and skip immediate `< 22 cm` `0x10` self-blade hits below while preserving crisp cast
+            // shadows from trunks, buildings, and neighboring fronds (`>= 22 cm`, zero stochastic noise!).
+            isFoliageReceiver = true;
             if (ray.TMax > 250.0f)
-                ray.TMin = max(ray.TMin, 0.055f);
+                ray.TMin = max(ray.TMin, 0.08f);
         }
         else if (RageIsThinTranslucentMat(pMatId) && (pMatId == 28u || t_RageSpecular[pixelPos].a > 0.004f))
         {
-            // Back-side transmission shadow ray through thin translucent cloth/blinds/curtains
+            // Back-side transmission shadow ray through thin translucent foliage/cloth/blinds/curtains
             // (including vertical blinds behind primary glass at `pathVertexIndex == 2`):
-            // clear the camera-side `snapPush` + thin slat/fabric thickness so back-lit blinds
-            // and curtains never self-occlude at 3-5 mm against their own BVH triangles!
+            // clear the camera-side `snapPush` + thin leaf/slat thickness ONLY on back-hemisphere
+            // rays (`dot(ray.Direction, pN) < -0.02f`), keeping front-lit leaf shadows 100% crisp!
             float3 pN = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
             float3 camV = -normalize(ray.Origin - g_Const.ptConsts.camera.PosW);
             if (dot(pN, camV) < 0.0f)
@@ -1336,14 +1336,14 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             bool skipBit13 = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
-            bool skipThinLeaf = false;
-            if (isVegReceiver && !skipBit13 && !skipGlass)
+            bool skipFoliageSelf = false;
+            if (isFoliageReceiver && !skipBit13 && !skipGlass && hitT < 0.22f)
             {
                 uint hitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
                 if ((hitMask & 0x10u) != 0u)
-                    skipThinLeaf = (RageShadowStochasticRand(ray.Origin, 0x3D91C47Bu ^ attempt) < 0.42f);
+                    skipFoliageSelf = true;
             }
-            skipHit = skipBit13 || skipGlass || skipThinLeaf;
+            skipHit = skipBit13 || skipGlass || skipFoliageSelf;
         }
         else
         {

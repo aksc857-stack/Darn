@@ -21,25 +21,30 @@ void main(uint3 tid : SV_DispatchThreadID)
         return;
 
     uint2 px = tid.xy;
-    float3 cur = u_OutputColor[px].rgb;
+    float4 cur4 = u_OutputColor[px];
+    bool isOpaquePrimaryMiss = (cur4.a < 0.5f);
+    float3 cur = cur4.rgb;
     if (!all(isfinite(cur)))
         cur = float3(0.0f, 0.0f, 0.0f);
     cur = max(cur, 0.0f.xxx);
 
-    float3 mean;
-    if (g_AccumCount == 0u)
+    float4 prev4 = (g_AccumCount == 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : u_RefAccum[px];
+    if (!all(isfinite(prev4)))
+        prev4 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float prevCnt = max(prev4.a, 0.0f);
+
+    if (isOpaquePrimaryMiss)
     {
-        mean = cur;
-    }
-    else
-    {
-        float3 prev = u_RefAccum[px].rgb;
-        if (!all(isfinite(prev)))
-            prev = cur;
-        float invN = rcp(float(g_AccumCount + 1u));
-        mean = prev + (cur - prev) * invN;
+        // Skip raw `HandleMiss` sky samples on opaque wind-swayed foreground pixels: keep the
+        // clean accumulated surface mean intact (or 0 if no hit has landed yet).
+        u_RefAccum[px] = float4(prev4.rgb, prevCnt);
+        u_OutputColor[px] = float4(clamp(prev4.rgb, 0.0f.xxx, 65000.0f.xxx), 1.0f);
+        return;
     }
 
-    u_RefAccum[px] = float4(mean, float(g_AccumCount + 1u));
+    float newCnt = prevCnt + 1.0f;
+    float3 mean = (prevCnt < 0.5f) ? cur : (prev4.rgb + (cur - prev4.rgb) * rcp(newCnt));
+
+    u_RefAccum[px] = float4(mean, newCnt);
     u_OutputColor[px] = float4(clamp(mean, 0.0f.xxx, 65000.0f.xxx), 1.0f);
 }

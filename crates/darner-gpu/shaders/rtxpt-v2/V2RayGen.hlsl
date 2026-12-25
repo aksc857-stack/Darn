@@ -153,7 +153,7 @@ namespace Bridge
 #define EnvMap DarnerMissEnvMap
 #define CreateEnvMap() CreateEnvMapWrapped()
 
-#if PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL && !RTXPT_SHARC_TRAIN
+#if (PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL || PATH_TRACER_MODE==PT_REFERENCE) && !RTXPT_SHARC_TRAIN
 // Deterministic split-glass layer tracing for `PT_DENOISING_LAYERS_FILL` (`NEE-AT` & `ReSTIR DI/GI`,
 // zero edits to `RTXPT-v2/`): when `BuildDenoisingLayers` split a pure delta glass pane (`plane 0`,
 // zero non-delta diffuse/specular energy) into `plane 1` (transmission) and `plane 2` (Fresnel
@@ -162,11 +162,41 @@ namespace Bridge
 // glass doors. Tracing `plane 1` (`thp = T_glass`) and `plane 2` (`thp = F_glass`) deterministically
 // is 100% unbiased (`T * L_trans + F * L_refl`), eliminates 25x-70x MC variance spikes, and adds
 // zero work on the ~98% of non-split pixels.
+// For `PT_REFERENCE`, wrapping `RayGen_DarnerV2` flags opaque primary BVH misses (e.g. wind-swayed
+// foliage where `t_RageDepth > 0` but `u_Depth <= 0`) with `alpha = 0` so `V2RefAccum` never
+// contaminates the surface mean with raw `HandleMiss` cubemap sky.
 #undef RAYGEN_ENTRY
-#define RAYGEN_ENTRY DarnerFillOrigRayGen
+#define RAYGEN_ENTRY DarnerOrigRayGen
 #endif
 
 #include "PathTracerSample.hlsl"
+
+#if PATH_TRACER_MODE==PT_REFERENCE && !RTXPT_SHARC_TRAIN
+[shader("raygeneration")]
+void RayGen_DarnerV2()
+{
+    uint2 pixelPos = DispatchRaysIndex().xy;
+    PathState path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+    PathTracer::SetupPathPrimaryRay(path, Bridge::computeCameraRay(pixelPos));
+
+    PathTracer::WorkingContext workingContext = Bridge::GetWorkingContext();
+    PathTracer::StartPixel(path, workingContext);
+
+    float2 tMinMax = float2(0.0f, kMaxRayTravel);
+    while (path.isActive())
+    {
+        nextHit(path, tMinMax, workingContext);
+        postProcessHit(path, workingContext);
+    }
+
+    PathTracer::CommitPixel(path, workingContext);
+
+    // Flag opaque primary BVH misses (e.g. wind-swayed foreground palm blades) with alpha=0
+    // so `V2RefAccum.hlsl` skips raw `HandleMiss` sky instead of blending cyan sky into the leaf.
+    if (u_Depth[pixelPos] <= 0.0f && abs(t_RageDepth[pixelPos]) > 0.0f)
+        u_OutputColor[pixelPos] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+#endif
 
 #if PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL && !RTXPT_SHARC_TRAIN
 [shader("raygeneration")]

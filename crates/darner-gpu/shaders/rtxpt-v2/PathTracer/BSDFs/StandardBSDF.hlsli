@@ -533,18 +533,25 @@ struct DarnerFalcorBSDF
             {
                 float trans = darnerAux;
                 float burleyT = darnerParam6;
+                float invFrontScale = 1.0f;
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
                     float trans2 = saturate(2.0f * trans);
                     float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
                     burleyT = 0.25f * u * (u * u + 3.0f);
+                    // Retail `a9a0b814cd938ec0` applies `frontDiffScale = 1 - 0.6*saturate(2*trans)`
+                    // ONLY to front diffuse (`wo.z > 0`); recover unscaled linear albedo on backlit!
+                    invFrontScale = 1.0f / max(1.0f - 0.6f * trans2, 0.4f);
                 }
-                float g = 0.9f * saturate(2.0f * (trans - 0.5f));
-                float cosTheta = dot(-wi, wo);
-                float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * cosTheta);
-                float phaseHG = (1.0f - 0.9204226f * g) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                // Exact retail `a9a0b814cd938ec0 @001fc4..@002130`: `vDotL = dot(wi, wo)` (`-1` when
+                // sun is directly behind the leaf -> forward-scattering peak `(1 - g)^2`).
+                float gNorm = saturate(2.0f * (trans - 0.5f));
+                float g = 0.9f * gNorm;
+                float vDotL = dot(wi, wo);
+                float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
+                float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
-                    return float4(baseAlbedo * (burleyT * K_1_PI * phaseHG * 0.25f * abs(wo.z)), 0.0f);
+                    return float4((baseAlbedo * invFrontScale) * (burleyT * K_1_PI * phaseHG * 0.25f * abs(wo.z)), 0.0f);
                 if (base.pDiffuseTransmission > 0.0f)
                 {
                     float backWeight = saturate(0.35f + 0.65f * burleyT * phaseHG * 0.25f);
@@ -871,7 +878,14 @@ struct StandardBSDF
 
     uint getLobes(const ShadingData shadingData)
     {
-        return FalcorBSDF::getLobes(data);
+        uint lobes = FalcorBSDF::getLobes(data);
+        uint cls = DarnerGetShadingClass(shadingData.shadingFlags);
+        if ((cls == DARNER_BSDF_CLASS_SHEEN || cls == DARNER_BSDF_CLASS_SKIN)
+            && DarnerGetShadingAux(shadingData.shadingFlags) > 0.004f)
+        {
+            lobes |= (uint)LobeType::DiffuseTransmission;
+        }
+        return lobes;
     }
 
     bool sampleReference(const ShadingData shadingData, const float4 preGeneratedSamples, out BSDFSample result)

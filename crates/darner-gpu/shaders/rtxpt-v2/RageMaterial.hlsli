@@ -222,7 +222,10 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         nHeadOut = n;
     }
     float nDotV = dot(n, V);
-    if (nDotV < -0.5f)
+    // Two-sided thin translucent foliage (`matId == 5`, `gbuf2.a > 0`): flip back-facing curved
+    // blade normals immediately (`nDotV < 0`) so curved palm fronds never clamp to grazing dark strips!
+    float flipThresh = ((m.matId == 5u) && (gbuf2.a > 0.004f)) ? 0.0f : -0.5f;
+    if (nDotV < flipThresh)
     {
         n = -n;
         nDotV = -nDotV;
@@ -585,28 +588,16 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         m.darnerParam6 = clamp(rWet, 0.045f, 1.0f);
     }
 
-    // Physical thin-surface transmission color (chlorophyll foliage & translucent curtains/plastics).
-    // NOTE: `Extra3.ba` is 16-bit Entity ID (NEVER sky visibility!), so separate waxy outdoor palm
-    // fronds (`matId 5`, `rawRough < 0.85` + green chlorophyll chroma) from matte indoor green curtains
-    // (`rawRough >= 0.90`, `ch2-sarc0001`) using physical roughness + pigment directly.
+    // Unified exact retail `a9a0b814cd938ec0` (`TL_PS_PBR_MATERIAL_TRANSLUCENCY`) Burley thin-sheet +
+    // Henyey-Greenstein backlit BRDF across ALL `matId == 5` surfaces (palm fronds, mangrove islands,
+    // bamboo blinds, curtains, lampshades — ZERO fake `isVegTrans` roughness/green-chroma cliff!),
+    // `matId 27` (`a36c8b6617d1f517`), and optional `GBuf2.a` translucency on `matId 2/3/11/12`.
+    // `frontDiffScale = 1 - 0.6 * saturate(2 * trans)` attenuates FRONT diffuse & DLSS-RR albedo,
+    // while `StandardBSDF.hlsli` recovers unscaled linear albedo on `wo.z < 0` backlit transmission!
     float3 transCol = (isHair || isSkin || isBlurTrans || isCloth) ? m.transmissionColor : baseAlb;
-    bool isVegTrans = isVeg
-        || (m.matId == 5u && trans > 0.004f && rawRough < 0.85f
-            && baseAlb.g > baseAlb.r * 1.10f && baseAlb.g > baseAlb.b * 1.35f);
-    if (isVegTrans)
-    {
-        if (trans > 0.004f)
-            trans = clamp(trans * 0.92f, 0.42f, 0.62f);
-        else
-            trans = 0.38f;
-        transCol = saturate(pow(max(baseAlb, 0.005f.xxx), 0.60f.xxx) * float3(1.22f, 1.25f, 0.62f));
-    }
-    else if ((m.matId == 5u || m.matId == 27u || m.matId == 2u || m.matId == 3u || m.matId == 11u || m.matId == 12u)
+    if ((m.matId == 5u || m.matId == 27u || m.matId == 2u || m.matId == 3u || m.matId == 11u || m.matId == 12u)
         && trans > 0.004f && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
     {
-        // Exact retail Burley thin-sheet + Henyey-Greenstein backlit BRDF shared by `matId 5`
-        // (`a9a0b814cd938ec0`), `matId 27` (`a36c8b6617d1f517` terrain trans), and optional `GBuf2.a`
-        // translucency on `matId 2/3/11/12` (`frontDiffScale = 1 - 0.6 * saturate(2 * trans)`).
         float drynessT = (m.matId == 5u) ? 1.0f : (1.0f - saturate(extra3.g));
         float mat5Trans = saturate(trans * drynessT * (1.0f - metal));
         if (mat5Trans > 0.004f)

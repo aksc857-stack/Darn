@@ -36,13 +36,13 @@ inline bool Stage3ReconstructPosW(uint2 px, float depthVal, out float3 outPosW, 
     return all(isfinite(outPosW)) && isfinite(outDist) && outDist > 1e-3f;
 }
 
-inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float3 sunDir, bool hasFarTlas)
+inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float3 sunDir, bool hasFarTlas, float minTMin = 0.04f)
 {
     float3 origin = posW + N * clamp(distLen * 0.0008f, 0.05f, 2.5f);
     RayDesc sray;
     sray.Origin = origin;
     sray.Direction = sunDir;
-    sray.TMin = 0.04f;
+    sray.TMin = minTMin;
     sray.TMax = 520.0f;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
     sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
@@ -312,11 +312,13 @@ void V2Stage3OpaqueOutCS(
         if (hasPos && sunLen2 > 0.25f && any(sunIrr > 0.0f))
         {
             sunDir *= rsqrt(sunLen2);
-            float nDotL = saturate(dot(N, sunDir));
+            float rawNoL = dot(N, sunDir);
+            float nDotL = saturate(rawNoL);
+            float sunMinT = (distLen < 40.0f && mat.matId == 5u) ? 0.15f : 0.04f;
             if (nDotL > 0.0f)
             {
                 float cs = RageEvalCloudShadow(distPosW);
-                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas))
+                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas, sunMinT))
                 {
                     float3 brdf = Stage3EvalDirectBRDF(dAlb, sAlb, mat.roughness, N, V, sunDir);
                     if (coatW > 0.02f)
@@ -332,6 +334,26 @@ void V2Stage3OpaqueOutCS(
                         }
                     }
                     direct = brdf * sunIrr * (nDotL * cs);
+                }
+            }
+            else if (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f)
+            {
+                // Exact retail `a9a0b814cd938ec0` backlit Burley + Henyey-Greenstein sun transmission
+                // on distant `matId == 5` mangrove foliage (`NoL < 0` facing away from sun).
+                float cs = RageEvalCloudShadow(distPosW);
+                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, -N, distLen, sunDir, hasFarTlas, sunMinT))
+                {
+                    float tr = mat.darnerAux;
+                    float tr2 = saturate(2.0f * tr);
+                    float u = exp2((0.09137069f * tr2 * tr2 - 0.09617967f) / max(1e-4f, 0.2f * tr));
+                    float burleyT = 0.25f * u * (u * u + 3.0f);
+                    float invFrontScale = 1.0f / max(1.0f - 0.6f * tr2, 0.4f);
+                    float gNorm = saturate(2.0f * (tr - 0.5f));
+                    float g = 0.9f * gNorm;
+                    float vDotL = dot(V, sunDir);
+                    float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
+                    float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                    direct = (dAlb * invFrontScale) * (burleyT * 0.318309886f * phaseHG * 0.25f * (-rawNoL) * cs) * sunIrr;
                 }
             }
         }
