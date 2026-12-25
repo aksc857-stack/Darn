@@ -345,6 +345,7 @@ inline void TraceWaterRadianceSample(
     bool hasFarTlas,
     bool clampHorizon,
     float glassIntW,
+    bool glassInMlo,
     out float3 outRadiance,
     out float outHitT)
 {
@@ -565,8 +566,10 @@ inline void TraceWaterRadianceSample(
 
         // Shade reflected geometry with portal-aware sky-visibility-occluded hemisphere ambient,
         // shadowed direct sun, and active persisted local + distant LOD lights.
+        // Separate strict MLO room membership (`roomId != 0 || glassInMlo`) for portal-only sky
+        // rejection from `hitIntW` (`t_RageInteriorMask` + `stencilBit3`) for `r18` lights & tint.
         float hitIntW = !clampHorizon ? max(RageReadSecondaryInteriorWeight(instIdx), glassIntW) : 0.0f;
-        bool isIndoorHit = (!clampHorizon && hitIntW > 0.5f);
+        bool isIndoorHit = (!clampHorizon && ((RageReadSecondaryRoomId(instIdx) != 0u) || glassInMlo));
         if (Bridge::HasEnvMap())
         {
             float3 hemiDir = normalize(shadeN + float3(0.0f, 0.0f, 0.75f));
@@ -613,7 +616,21 @@ inline void TraceWaterRadianceSample(
         {
             uint base = 7u + li * 3u;
             float4 lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
-            float3 toL = lw0.xyz - hitPos;
+            float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*(r18Gate | noShadow<<2 | isCapsule<<3)
+            float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (or capsule axis), w = invConeDelta (or capsule halfLen)
+            float gateF = floor((lw1.w + 2.0f) * 0.1f);
+            uint packedGate = (gateF > 0.5f) ? (uint)gateF : 0u;
+            uint r18Gate = packedGate & 3u;
+            bool skipShadow = (packedGate & 4u) != 0u;
+            bool isCapsule = (packedGate & 8u) != 0u;
+            float cosOuter = lw1.w - float(packedGate) * 10.0f;
+            float3 lightPos = lw0.xyz;
+            if (isCapsule && lw2.w > 1e-4f)
+            {
+                float tSeg = clamp(dot(hitPos - lw0.xyz, lw2.xyz), -lw2.w, lw2.w);
+                lightPos = lw0.xyz + lw2.xyz * tSeg;
+            }
+            float3 toL = lightPos - hitPos;
             float dist2 = dot(toL, toL);
             float x = dist2 * lw0.w;
             if (x >= 1.0f || !(dist2 > 1e-4f))
@@ -623,13 +640,6 @@ inline void TraceWaterRadianceSample(
             float NoL = saturate(dot(shadeN, L));
             if (NoL <= 0.0f)
                 continue;
-            float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*(r18Gate | noShadow<<2)
-            float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (0 = point), w = invConeDelta
-            float gateF = floor((lw1.w + 2.0f) * 0.1f);
-            uint packedGate = (gateF > 0.5f) ? (uint)gateF : 0u;
-            uint r18Gate = packedGate & 3u;
-            bool skipShadow = (packedGate & 4u) != 0u;
-            float cosOuter = lw1.w - float(packedGate) * 10.0f;
             float intGate = 1.0f;
             if (!clampHorizon && r18Gate != 0u)
             {
@@ -639,7 +649,7 @@ inline void TraceWaterRadianceSample(
                     continue;
             }
             float coneAtten = 1.0f;
-            if (any(lw2.xyz != 0.0f))
+            if (!isCapsule && any(lw2.xyz != 0.0f))
             {
                 float cosTheta = dot(-L, lw2.xyz);
                 float tCone = saturate((cosTheta - cosOuter) * lw2.w);
@@ -720,10 +730,10 @@ inline void TraceWaterRadianceSample(
             skyRad = env.Eval(R, envMip);
             if (!clampHorizon)
             {
-                // Retail `06bb6e72:0x3b0c` + `f22a76fc`: on indoor glass (`glassIntW > 0.5`), if the
-                // reflection ray misses a behind-camera culled room wall without crossing a `0x1000`
-                // MLO portal, suppress bright blue outdoor sky completely instead of strobing daylight!
-                if (glassIntW > 0.5f)
+                // Exact retail `06bb6e72:0x3b0c` + `f22a76fc`: ONLY on sealed MLO room glass (`glassInMlo`,
+                // stencil bit 3), reject reflection rays escaping culled room walls without crossing a
+                // `0x1000` MLO portal; covered outdoor walkways/porches (`!glassInMlo`) keep sky!
+                if (glassInMlo)
                 {
                     float skyVisUp = WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), R, true);
                     if (skyVisUp < 0.5f)
@@ -738,8 +748,8 @@ inline void TraceWaterRadianceSample(
                 else
                 {
                     float3 gt = t_CloudShadowParams[6].yzw;
-                    if (any(gt > 1e-4f) && WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), float3(0.0f, 0.0f, 1.0f), false) < 0.5f)
-                        skyRad *= gt;
+                    if (any(gt > 1e-4f) && (glassIntW > 0.01f || WaterTraceSkyOcclusion(waterPosW + float3(0.0f, 0.0f, 0.05f), float3(0.0f, 0.0f, 1.0f), false) < 0.5f))
+                        skyRad *= lerp(float3(1.0f, 1.0f, 1.0f), gt, max(glassIntW, 0.5f));
                 }
             }
         }
@@ -1038,7 +1048,7 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float sampleHitT;
         TraceWaterRadianceSample(
             waterPosW, waterDepth, waveN, V, rough, float2(u1, u2),
-            sunDir, sunIrradPreExp, sunValid, hasFarTlas, true, 0.0f,
+            sunDir, sunIrradPreExp, sunValid, hasFarTlas, true, 0.0f, false,
             sampleRad, sampleHitT);
         reflSum += sampleRad;
         minHitT = min(minHitT, sampleHitT);
@@ -1142,6 +1152,8 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         u_WaterReflRgb9e5[px] = 0u;
         u_WaterHitTOut[px] = 0.0f;
+        u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u_GlassDepthHistOut[px] = 0.0f;
         return;
     }
 
@@ -1151,6 +1163,8 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         u_WaterReflRgb9e5[px] = 0u;
         u_WaterHitTOut[px] = 0.0f;
+        u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u_GlassDepthHistOut[px] = 0.0f;
         return;
     }
 
@@ -1180,14 +1194,13 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint flags = g_MiniConst.params2.z;
     bool isRefMode = (flags & 16u) != 0u;
     bool hasFarTlas = (flags & 8192u) != 0u;
-    float glassIntW = 0.0f;
+    bool hasGlassHist = !isRefMode && ((flags & 1048576u) != 0u);
+    bool glassInMlo = ((flags & 262144u) != 0u) && ((t_RageStencil[px].g & 8u) != 0u);
+    float glassIntW = glassInMlo ? 1.0f : 0.0f;
     if ((flags & 131072u) != 0u)
-        glassIntW = saturate(t_RageInteriorMask[px]);
-    if (glassIntW <= 0.01f && (flags & 262144u) != 0u)
-        glassIntW = ((t_RageStencil[px].g & 8u) != 0u) ? 1.0f : 0.0f;
+        glassIntW = max(glassIntW, saturate(t_RageInteriorMask[px].r));
     // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
-    // Golden-Ratio sequence so DLSS-RR converges smoothly over frames instead of boiling a fixed
-    // screen-locked spatial hash, while smooth mirror glass (`<= 0.06`) stays 1 spp.
+    // Golden-Ratio sequence so DLSS-RR + our glass temporal EMA converge smoothly over frames.
     uint spp = isRefMode ? 8u : ((glassRough > 0.06f) ? 4u : 1u);
     uint frameIdx = g_Const.ptConsts.frameIndex;
     float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
@@ -1205,7 +1218,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float sHitT;
         TraceWaterRadianceSample(
             glassPosW, glassDepth, glassN, V, glassRough, float2(u1, u2),
-            sunDir, sunIrradPreExp, sunValid, hasFarTlas, false, glassIntW,
+            sunDir, sunIrradPreExp, sunValid, hasFarTlas, false, glassIntW, glassInMlo,
             sRad, sHitT);
         reflSum += sRad;
         if (isfinite(sHitT) && sHitT > 1e-3f && sHitT < 65000.0f)
@@ -1221,6 +1234,49 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (maxC > ffCap)
         sampleRad *= ffCap / maxC;
 
+    // Ping-pong depth- and roughness-validated temporal EMA for forward glass reflections
+    // (`t28` = `prev_glass_refl_hist`, `t32` = `prev_glass_depth_hist`, `u60` = curr refl hist,
+    // `u66` = curr depth hist): eliminates boiling on frosted/rough windows & microwave doors!
+    if (hasGlassHist)
+    {
+        float4 prevClip = mul(float4(glassPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        if (prevClip.w > 1e-4f)
+        {
+            float3 prevNdc = prevClip.xyz / prevClip.w;
+            float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
+            if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
+            {
+                uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
+                uint2 prevPx = min(uint2(prevUv * g_Const.view.viewportSize), maxPx);
+                float prevD = t_RageWaterDepth[prevPx];
+                float4 prevHist = t_RageStockColor[prevPx];
+                float expRatio = asfloat(g_MiniConst.params1.x);
+                if (!isfinite(expRatio) || expRatio <= 1e-4f || expRatio > 1e4f)
+                    expRatio = 1.0f;
+                if (prevD > 0.0f && isfinite(prevD)
+                    && abs(prevD - prevNdc.z) <= max(prevD * 0.03f, 1e-5f)
+                    && all(isfinite(prevHist))
+                    && abs(prevHist.a - glassRough) < 0.15f)
+                {
+                    float3 prevRad = max(prevHist.rgb * expRatio, 0.0f.xxx);
+                    float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float curLum = dot(sampleRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float softCap = max(prevLum * 6.0f + 0.5f, 8.0f);
+                    if (curLum > softCap)
+                        sampleRad *= softCap / max(curLum, 1e-5f);
+                    float2 pxMove = abs(float2(prevPx) - float2(px));
+                    bool moving = (pxMove.x + pxMove.y) > 0.75f;
+                    float alpha = (glassRough > 0.06f)
+                        ? (moving ? 0.22f : 0.10f)
+                        : (moving ? 0.40f : 0.18f);
+                    sampleRad = lerp(prevRad, sampleRad, alpha);
+                }
+            }
+        }
+    }
+
+    u_SecondarySurfacePositionNormal[px] = float4(sampleRad, glassRough);
+    u_GlassDepthHistOut[px] = glassDepth;
     u_WaterReflRgb9e5[px] = EncodeRageRgb9e5(sampleRad);
     u_WaterHitTOut[px] = (hitTCnt > 0.0f) ? (hitTSum / hitTCnt) : 65504.0f;
 }

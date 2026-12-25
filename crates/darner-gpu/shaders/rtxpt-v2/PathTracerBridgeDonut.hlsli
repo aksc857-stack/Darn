@@ -153,9 +153,12 @@ inline float RageEvalCloudShadow(float3 posW)
     return lerp(trans, fallback, edgeFade);
 }
 
-// Per-path live GTA VI interior weight (`0` = exterior, `1` = interior, exact `d45b2b89` / `2007e47e`)
-// and camera-relative vertex origin (`b48d48f8:0x2504` distance-dependent `s48` sky scale).
+// Per-path live GTA VI interior weight (`0` = exterior, `1` = interior, exact `d45b2b89` / `2007e47e`),
+// strict MLO room membership (`g_DarnerPathInMloRoom`: ONLY `t_RageStencil` bit 3 or secondary
+// `roomId != 0`, NEVER `t_RageInteriorMask` which can be > 0.5 on covered outdoor walkways/porches
+// lacking `0x1000` MLO portals!), and camera-relative vertex origin (`b48d48f8:0x2504`).
 static float  g_DarnerPathInteriorWeight = 0.0f;
+static bool   g_DarnerPathInMloRoom = false;
 static float3 g_DarnerPathOriginW = float3(0.0f, 0.0f, 0.0f);
 static bool   g_DarnerScatterBlockedInteriorSky = false;
 static bool   g_DarnerLastScatterCrossedPortal = false;
@@ -226,6 +229,32 @@ inline float RageReadPrimaryInteriorWeightRaw(uint2 px)
 inline float RageReadPrimaryInteriorWeight(uint2 px)
 {
     return RageReadPrimaryInteriorWeightRaw(px);
+}
+
+// Strict MLO room membership (`b538852f` / `fd8393c7` / `f22a76fc` / `b48d48f8`):
+// ONLY `t_RageStencil` bit 3 — NEVER `t_RageInteriorMask` (covered outdoor walkways/porches have
+// `t_RageInteriorMask > 0.5` for `r18`/`interiorSkyTint` without `0x1000` MLO portal quads!).
+inline bool RageReadPrimaryInMloRoom(uint2 px)
+{
+#if defined(NON_PATH_TRACING_PASS)
+    return false;
+#else
+    if (t_CloudShadowParams[8].y > 0.5f)
+        return ((t_RageStencil[px].g >> 3u) & 1u) != 0u;
+    return false;
+#endif
+}
+
+// Exact retail secondary-hit MLO room id (`t_RageAttributes[attrIdx][+52] & 0x1FFF`).
+inline uint RageReadSecondaryRoomId(uint instanceIndex)
+{
+    uint attrBytes = 0u;
+    t_RageAttributes.GetDimensions(attrBytes);
+    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+    uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
+    if (attrBase + 56u > attrBytes)
+        return 0u;
+    return t_RageAttributes.Load(attrBase + 52u) & 0x1FFFu;
 }
 
 // Exact retail secondary-hit `interiorWeight` (`2007e47e:001400, 001a5c..001a84`):
@@ -1281,10 +1310,11 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
         if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
-            // Exact retail `f22a76fc` + `b48d48f8`: an interior ray (`interiorWeight > 0.5`) that
-            // escapes `SceneBVH` WITHOUT crossing a `0x1000` MLO interior portal quad is leaking
-            // through a behind-camera culled room boundary — NEVER evaluate outdoor blue sky!
-            if (isSkyNee && g_DarnerPathInteriorWeight > 0.5f && !crossedPortal)
+            // Exact retail `f22a76fc` + `b48d48f8`: a sealed MLO room ray (`g_DarnerPathInMloRoom`)
+            // that escapes `SceneBVH` WITHOUT crossing a `0x1000` MLO portal quad is leaking through
+            // a behind-camera culled room boundary — NEVER evaluate outdoor blue sky!
+            // Covered outdoor walkways/porches (`!g_DarnerPathInMloRoom`) keep full sky access.
+            if (isSkyNee && g_DarnerPathInMloRoom && !crossedPortal)
                 return false;
             return true;
         }
@@ -1624,7 +1654,10 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     {
         const uint2 ipx = path.GetPixelPos();
         if (ipx.x < g_Const.ptConsts.imageWidth && ipx.y < g_Const.ptConsts.imageHeight)
+        {
             g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(ipx);
+            g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(ipx);
+        }
         g_DarnerLastScatterCrossedPortal = false;
     }
 
@@ -1775,7 +1808,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     }
     g_DarnerScatterBlockedInteriorSky = (!isPrimary
         && rayQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT
-        && g_DarnerPathInteriorWeight > 0.5f
+        && g_DarnerPathInMloRoom
         && !crossedPortal);
     g_DarnerLastScatterCrossedPortal = (!isPrimary && (crossedPortal || path.wasScatterTransmission()));
 }

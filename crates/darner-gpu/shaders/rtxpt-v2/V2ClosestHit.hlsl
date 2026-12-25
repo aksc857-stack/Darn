@@ -54,7 +54,7 @@ struct DarnerPolymorphicLight
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
             pls.Radiance *= RageEvalCloudShadowCached(surfacePos);
-            if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
+            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
                 && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), false))
             {
                 pls.Radiance = float3(0.0f, 0.0f, 0.0f);
@@ -64,7 +64,7 @@ struct DarnerPolymorphicLight
         {
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
-            if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
+            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
                 && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), true))
             {
                 pls.Radiance = float3(0.0f, 0.0f, 0.0f);
@@ -107,7 +107,7 @@ struct DarnerPolymorphicLight
             if (info.Extended.IesProfileIndex != 0u)
             {
                 pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos, info.Extended.CosConeAngleAndSoftness);
-                if (g_DarnerPathInteriorWeight > 0.5f && any(pls.Radiance > 0.0f) && dist2 > 0.25f)
+                if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 0.25f)
                 {
                     if (RageIsInteriorLocalLightBlocked(surfacePos, toLight / dist, dist, info.Extended.IesProfileIndex))
                         pls.Radiance = float3(0.0f, 0.0f, 0.0f);

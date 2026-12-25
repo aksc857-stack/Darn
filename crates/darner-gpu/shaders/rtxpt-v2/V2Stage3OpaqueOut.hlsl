@@ -36,6 +36,101 @@ inline bool Stage3ReconstructPosW(uint2 px, float depthVal, out float3 outPosW, 
     return all(isfinite(outPosW)) && isfinite(outDist) && outDist > 1e-3f;
 }
 
+inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float3 sunDir, bool hasFarTlas)
+{
+    float3 origin = posW + N * clamp(distLen * 0.0008f, 0.05f, 2.5f);
+    RayDesc sray;
+    sray.Origin = origin;
+    sray.Direction = sunDir;
+    sray.TMin = 0.04f;
+    sray.TMax = 520.0f;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
+    sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
+    while (sq.Proceed())
+    {
+        if (sq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            float3 hitPos = sray.Origin + sray.Direction * sq.CandidateTriangleRayT();
+            [branch] if (RageAlphaTestShadow(
+                sq.CandidateInstanceID(),
+                sq.CandidateInstanceContributionToHitGroupIndex(),
+                sq.CandidateGeometryIndex(),
+                sq.CandidatePrimitiveIndex(),
+                sq.CandidateTriangleBarycentrics(),
+                0.25f,
+                hitPos))
+            {
+                sq.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return false;
+    if (hasFarTlas)
+    {
+        // Distance-scaled TMin avoids SLOD terrain/building self-shadowing while still catching
+        // real mountain, bridge, skyscraper, and island shadows across the 4 km FarSceneBVH.
+        sray.TMin = clamp(distLen * 0.0015f, 0.15f, 3.0f);
+        sray.TMax = 4096.0f;
+        sq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
+        while (sq.Proceed())
+        {
+            if (sq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                float3 hitPos = sray.Origin + sray.Direction * sq.CandidateTriangleRayT();
+                [branch] if (RageAlphaTestShadow(
+                    sq.CandidateInstanceID(),
+                    sq.CandidateInstanceContributionToHitGroupIndex(),
+                    sq.CandidateGeometryIndex(),
+                    sq.CandidatePrimitiveIndex(),
+                    sq.CandidateTriangleBarycentrics(),
+                    0.5f,
+                    hitPos))
+                {
+                    sq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            return false;
+    }
+    return true;
+}
+
+inline float3 Stage3EnvBRDFApprox2(float3 f0, float rough, float nDotV)
+{
+    const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+    const float4 c1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
+    float4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28f * nDotV)) * r.x + r.y;
+    float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
+    return saturate(f0 * ab.x + ab.y);
+}
+
+inline float3 Stage3EvalDirectBRDF(float3 dAlb, float3 sAlb, float rough, float3 N, float3 V, float3 L)
+{
+    float nDotV = max(dot(N, V), 1e-4f);
+    float nDotL = saturate(dot(N, L));
+    if (nDotL <= 0.0f)
+        return float3(0.0f, 0.0f, 0.0f);
+    float3 H = normalize(L + V);
+    float nDotH = saturate(dot(N, H));
+    float vDotH = saturate(dot(V, H));
+    float a = max(rough * rough, 0.002f);
+    float a2 = a * a;
+    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
+    float D = a2 / max(3.14159265f * denom * denom, 1e-6f);
+    float visV = nDotL * sqrt(nDotV * nDotV * (1.0f - a2) + a2);
+    float visL = nDotV * sqrt(nDotL * nDotL * (1.0f - a2) + a2);
+    float Vis = 0.5f / max(visV + visL, 1e-5f);
+    float f = 1.0f - vDotH;
+    float f2 = f * f;
+    float3 F = sAlb + (1.0f - sAlb) * (f2 * f2 * f);
+    float3 diff = dAlb * (1.0f - F) * 0.318309886f;
+    float3 spec = F * (D * Vis);
+    return diff + spec;
+}
+
 groupshared float gs_Stage3LumSum[64];
 groupshared float gs_Stage3LumCnt[64];
 
@@ -155,8 +250,10 @@ void V2Stage3OpaqueOutCS(
     else
     {
         // Distant opaque surface beyond ~220 m Near TLAS (`hwDepth > 0 && ptDepth == 0`):
-        // shade un-fogged direct sun + cloud shadow + sky IBL + emissive; GTA VI Stage 4+
-        // (`57724872`) applies exact live volumetric aerial perspective onto `primary_color`!
+        // shade un-fogged direct sun with real Near+Far TLAS shadow trace (`FarSceneBVH`) +
+        // live cloud shadow + 128 distant LOD lights (`t_CloudShadowParams[9..]`) + exact `s48`
+        // sky scale + energy-conserving mip-5 HDR sky IBL + clearcoat/wetcoat + emissive.
+        // GTA VI Stage 4+ (`57724872`) applies exact live volumetric aerial perspective natively!
         Ray camRay = Bridge::computeCameraRay(px);
         float4 extra3 = t_RageExtra3[px];
         RageDecodedMaterial mat = RageDecodeGBufferMaterial(
@@ -175,12 +272,42 @@ void V2Stage3OpaqueOutCS(
         bool hasPos = Stage3ReconstructPosW(px, hwDepth, distPosW, distLen);
         float3 N = mat.normalW;
         float3 V = -camRay.dir;
+        float nDotV = max(dot(N, V), 1e-4f);
+        bool hasFarTlas = (flags & 8192u) != 0u;
+
+        // Exact retail `s48[+0x71C/+0x720/+0x728]` sky distance & global scale (`NON_PATH_TRACING_PASS`
+        // bypasses `RageEffectiveEnvMapParams`, so apply it here for 1:1 parity across the 220 m seam).
+        float nearScale = t_CloudShadowParams[6].w;
+        float skyGlobalScale = t_CloudShadowParams[7].w;
+        float fadeDist = t_CloudShadowParams[8].x;
+        float distT = (fadeDist > 1e-3f) ? saturate(distLen / fadeDist) : 1.0f;
+        float s48Scale = lerp(nearScale, 1.0f, distT) * max(skyGlobalScale, 0.0f);
+
+        // Optional Clearcoat / Wetcoat parity on distant wet roads, roofs, and cars.
+        float coatW = 0.0f;
+        float coatRough = mat.roughness;
+        float coatF0 = 0.04f;
+        float3 coatN = N;
+        if (mat.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT && mat.darnerAux > 0.02f)
+        {
+            uint cp6 = (uint)round(saturate(mat.darnerParam6) * 63.0f);
+            coatW = mat.darnerAux;
+            coatRough = max((float)(cp6 & 31u) * (1.0f / 31.0f), 0.04f);
+            coatF0 = ((cp6 & 32u) != 0u) ? 0.08f : 0.04f;
+            coatN = N;
+        }
+        else if (mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT && mat.darnerAux > 0.02f)
+        {
+            coatW = mat.darnerAux;
+            coatRough = clamp(mat.darnerParam6, 0.045f, 1.0f);
+            coatF0 = 0.02f;
+            float4 g5w = t_RageWetness[px];
+            coatN = any(g5w.rgb > 1e-4f) ? RageDecodeOct24(g5w.rgb) : N;
+        }
+
         float3 sunDir = t_CloudShadowParams[4].xyz;
         float3 sunIrr = t_CloudShadowParams[5].xyz;
         float sunLen2 = dot(sunDir, sunDir);
-        bool isDistVeg = (mat.matId == 2u || mat.matId == 5u || mat.matId == 27u);
-        float canopyAo = isDistVeg ? 0.22f : 0.65f;
-
         float3 direct = float3(0.0f, 0.0f, 0.0f);
         if (hasPos && sunLen2 > 0.25f && any(sunIrr > 0.0f))
         {
@@ -189,45 +316,113 @@ void V2Stage3OpaqueOutCS(
             if (nDotL > 0.0f)
             {
                 float cs = RageEvalCloudShadow(distPosW);
-                float lowSun = smoothstep(0.35f, 0.05f, sunDir.z);
-                float backlit = saturate(dot(camRay.dir, sunDir));
-                float backlitOcc = lerp(1.0f, 0.08f, backlit * lowSun);
-                float distantSelfOcc = backlitOcc * canopyAo * lerp(0.55f, 1.0f, saturate(0.5f + 0.5f * N.z));
-                float3 diffTerm = dAlb * 0.318309886f;
-                float3 H = normalize(sunDir + V);
-                float nDotH = saturate(dot(N, H));
-                float a = max(mat.roughness * mat.roughness, 0.04f);
-                float a2 = a * a;
-                float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
-                float D = a2 / max(3.14159265f * denom * denom, 1e-5f);
-                float3 specTerm = sAlb * (D * 0.25f);
-                direct = (diffTerm + specTerm) * sunIrr * (nDotL * cs * distantSelfOcc);
+                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas))
+                {
+                    float3 brdf = Stage3EvalDirectBRDF(dAlb, sAlb, mat.roughness, N, V, sunDir);
+                    if (coatW > 0.02f)
+                    {
+                        float cNoL = saturate(dot(coatN, sunDir));
+                        if (cNoL > 0.0f)
+                        {
+                            float3 cBrdf = Stage3EvalDirectBRDF(0.0f.xxx, coatF0.xxx, coatRough, coatN, V, sunDir);
+                            float fc = 1.0f - max(dot(coatN, V), 0.0f);
+                            float fc2 = fc * fc;
+                            float coatF = coatF0 + (1.0f - coatF0) * (fc2 * fc2 * fc);
+                            brdf = brdf * (1.0f - coatF * coatW) + cBrdf * (coatW * (cNoL / max(nDotL, 1e-4f)));
+                        }
+                    }
+                    direct = brdf * sunIrr * (nDotL * cs);
+                }
             }
         }
+
+        // Distant LOD & far local lights packed at `t_CloudShadowParams[9..]` (up to 128 lights,
+        // 3x float4 each, exact layout matching `V2WaterRefl.hlsl`) so night skylines, harbor piers,
+        // bridges, and distant highways light up identically across the 220 m Near-TLAS boundary!
+        if (hasPos)
+        {
+            uint distLightCount = min(asuint(t_CloudShadowParams[8].w), 128u);
+            [loop]
+            for (uint li = 0u; li < distLightCount; ++li)
+            {
+                uint base = 9u + li * 3u;
+                float4 lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
+                float3 toL = lw0.xyz - distPosW;
+                float dist2 = dot(toL, toL);
+                float x = dist2 * lw0.w;
+                if (x >= 1.0f || !(dist2 > 1e-4f))
+                    continue;
+                float invDist = rsqrt(dist2);
+                float3 L = toL * invDist;
+                float nDotL = saturate(dot(N, L));
+                if (nDotL <= 0.0f)
+                    continue;
+                float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colIntPreExp, w = cosOuter
+                float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (0=point), w = invConeDelta
+                float coneAtten = 1.0f;
+                if (any(lw2.xyz != 0.0f))
+                {
+                    float cosTheta = dot(-L, lw2.xyz);
+                    float tCone = saturate((cosTheta - lw1.w) * lw2.w);
+                    coneAtten = tCone * tCone * (3.0f - 2.0f * tCone);
+                    if (coneAtten <= 0.0f)
+                        continue;
+                }
+                float w = 1.0f - x * x;
+                float atten = (w * w * coneAtten) / max(dist2, 0.04f);
+                direct += Stage3EvalDirectBRDF(dAlb, sAlb, mat.roughness, N, V, L) * lw1.rgb * (nDotL * atten);
+            }
+        }
+
         float3 skyDiff = float3(0.0f, 0.0f, 0.0f);
         float3 skySpec = float3(0.0f, 0.0f, 0.0f);
         if (Bridge::HasEnvMap())
         {
             EnvMap env = Bridge::CreateEnvMap();
+            float3 envBrdf = Stage3EnvBRDFApprox2(sAlb, mat.roughness, nDotV);
             float3 hemiDir = normalize(float3(N.xy * 0.65f, max(N.z, 0.15f)));
+            float3 zenSky = env.Eval(float3(0.0f, 0.0f, 1.0f), 5.0f);
+            float3 dirSky = env.Eval(hemiDir, 5.0f);
+            float zenL = max(dot(zenSky, float3(0.2126f, 0.7152f, 0.0722f)), 0.01f);
+            float dirL = dot(dirSky, float3(0.2126f, 0.7152f, 0.0722f));
+            if (dirL > zenL * 2.5f)
+                dirSky *= (zenL * 2.5f) / dirL;
+            float3 hemiSky = lerp(zenSky, dirSky, 0.55f);
             float hemiVis = saturate(0.5f + 0.5f * N.z);
-            skyDiff = env.Eval(hemiDir, 3.0f) * dAlb * (0.28f * canopyAo * hemiVis);
+            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * s48Scale);
             float3 reflDir = reflect(camRay.dir, N);
             if (reflDir.z < 0.02f)
                 reflDir = normalize(float3(reflDir.xy, 0.02f));
-            skySpec = env.Eval(reflDir, clamp(mat.roughness * 4.0f, 0.5f, 4.0f)) * sAlb * saturate(1.0f - mat.roughness);
+            skySpec = env.Eval(reflDir, clamp(mat.roughness * 5.0f, 0.0f, 5.0f)) * envBrdf * s48Scale;
+            if (coatW > 0.02f)
+            {
+                float cNoV = max(dot(coatN, V), 1e-4f);
+                float3 coatEnvBrdf = Stage3EnvBRDFApprox2(coatF0.xxx, coatRough, cNoV) * coatW;
+                float3 cRefl = reflect(camRay.dir, coatN);
+                if (cRefl.z < 0.02f)
+                    cRefl = normalize(float3(cRefl.xy, 0.02f));
+                float3 coatSky = env.Eval(cRefl, clamp(coatRough * 5.0f, 0.0f, 5.0f)) * coatEnvBrdf * s48Scale;
+                skyDiff *= (1.0f - coatEnvBrdf);
+                skySpec = skySpec * (1.0f - coatEnvBrdf) + coatSky;
+            }
         }
         outCol = direct + skyDiff + skySpec + mat.emissive;
         if (!all(isfinite(outCol)))
             outCol = float3(0.0f, 0.0f, 0.0f);
         outCol = clamp(outCol, 0.0f.xxx, clampLimit.xxx);
 
-        // Populate DLSS-RR guides for distant opaque pixels so Stage 9 Finalize leaves them ready.
+        // Populate DLSS-RR guides for distant opaque pixels (with clearcoat/wetcoat guide parity).
+        float rrRough = (coatW > 0.02f) ? lerp(mat.roughness, min(mat.roughness, coatRough), coatW) : mat.roughness;
+        if (coatW > 0.02f)
+        {
+            float cAdd = coatF0 * coatW;
+            sAlb = saturate(max(sAlb, sAlb * (1.0f - cAdd) + cAdd.xxx));
+        }
         u_OutputColor[px] = float4(outCol, 1.0f);
         u_Depth[px] = hwDepth;
         u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
         u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
-        u_RRNormalsAndRoughness[px] = float4(mat.normalW, mat.roughness);
+        u_RRNormalsAndRoughness[px] = float4(mat.normalW, rrRough);
         u_RRSpecMotionVectors[px] = Bridge::computeMotionVector(distPosW, distPosW).xy;
         u_SpecularHitT[px] = 0.0f;
         u_RRSssGuide[px] = 0.0f;

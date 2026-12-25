@@ -115,6 +115,7 @@ RWByteAddressBuffer             u_ProbeBuffer       : register(u62);
 RWTexture2D<uint>               u_WaterReflRgb9e5   : register(u63);
 RWTexture2D<float>              u_WaterHitTOut      : register(u64);
 RWTexture2D<float4>             u_NativeHdrSync     : register(u65);
+RWTexture2D<float>              u_GlassDepthHistOut : register(u66);
 // DLSS Ray Reconstruction Screen-Space Subsurface Scattering Guide (`R16_FLOAT` luminance delta, `u74`).
 RWTexture2D<float>              u_RRSssGuide        : register(u74);
 

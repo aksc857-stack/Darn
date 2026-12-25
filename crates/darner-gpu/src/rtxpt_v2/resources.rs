@@ -28,6 +28,8 @@ pub(crate) struct FrameResources {
     pub specular_hitt: ID3D12Resource,
     pub water_hit_t: ID3D12Resource,
     pub glass_hit_t: ID3D12Resource,
+    pub glass_refl_hist: [ID3D12Resource; 2],
+    pub glass_depth_hist: [ID3D12Resource; 2],
     pub glass_trans_hist: [ID3D12Resource; 2],
     pub scratch_float1: ID3D12Resource,
     // Denoising layers (`u40`, `u42`, `u44`)
@@ -241,6 +243,50 @@ impl FrameResources {
                 uav,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )?,
+            glass_refl_hist: [
+                committed_tex2d(
+                    device,
+                    w,
+                    h,
+                    1,
+                    1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    uav,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )?,
+                committed_tex2d(
+                    device,
+                    w,
+                    h,
+                    1,
+                    1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    uav,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )?,
+            ],
+            glass_depth_hist: [
+                committed_tex2d(
+                    device,
+                    w,
+                    h,
+                    1,
+                    1,
+                    DXGI_FORMAT_R32_FLOAT,
+                    uav,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )?,
+                committed_tex2d(
+                    device,
+                    w,
+                    h,
+                    1,
+                    1,
+                    DXGI_FORMAT_R32_FLOAT,
+                    uav,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )?,
+            ],
             glass_trans_hist: [
                 committed_tex2d(
                     device,
@@ -303,7 +349,7 @@ impl PersistentResources {
         let cb_total = CB_SLOT_STRIDE * (RING_SLOTS * 2) as u64;
         let (sample_cb, sample_cb_ptr) = upload_buffer(device, cb_total, "rtxpt_v2.sample_cb")?;
         let (cloud_params_buf, cloud_params_ptr) =
-            upload_buffer(device, 144 * RING_SLOTS as u64, "rtxpt_v2.cloud_params")?;
+            upload_buffer(device, 8192 * RING_SLOTS as u64, "rtxpt_v2.cloud_params")?;
         let light_clips_stride = (MAX_V2_LIGHTS * std::mem::size_of::<super::abi::RageLightClipData>()) as u64;
         let (light_clips_buf, light_clips_ptr) = upload_buffer(
             device,
@@ -624,18 +670,20 @@ impl PersistentResources {
         (off, (count_f32 / 4).max(6) as u32)
     }
 
-    pub(crate) fn write_cloud_params(&self, ring: usize, params: &[f32; 36]) -> u64 {
+    pub(crate) fn write_cloud_params(&self, ring: usize, data: &[f32]) -> (u64, u32) {
         let slot = ring % RING_SLOTS;
-        let off = (slot as u64) * 144;
-        // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 144` bytes.
+        let off = (slot as u64) * 8192;
+        let max_floats = 8192 / std::mem::size_of::<f32>();
+        let count_f32 = data.len().min(max_floats);
+        // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 8192` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                params.as_ptr().cast::<u8>(),
+                data.as_ptr().cast::<u8>(),
                 self.cloud_params_ptr.add(off as usize),
-                144,
+                count_f32 * std::mem::size_of::<f32>(),
             );
         }
-        off
+        (off, (count_f32 / 4).max(9) as u32)
     }
 
     pub(crate) fn write_light_clips(&self, ring: usize, clips: &[super::abi::RageLightClipData]) -> (u64, u32) {
@@ -673,6 +721,7 @@ mod tests {
         for slot in 0..RING_SLOTS as u64 {
             assert_eq!((slot * clip_stride) % (std::mem::size_of::<super::super::abi::RageLightClipData>() as u64), 0);
             assert_eq!((slot * 112) % 16, 0);
+            assert_eq!((slot * 8192) % 16, 0);
         }
     }
 }

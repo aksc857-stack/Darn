@@ -294,6 +294,8 @@ struct AnalyticLightScratch {
     lod_cands: Vec<(f32, [f32; 3], usize)>,
     water_params: Vec<f32>,
     water_lights: Vec<(f32, [f32; 12])>,
+    distant_cloud_params: Vec<f32>,
+    distant_cands: Vec<(f32, [f32; 12])>,
     // Stable `(owner_key52, owner_key53, kind, coarse_cell)` -> world pos tracker to detect moving
     // vehicle/dynamic lights without cross-colliding multiple static bulbs sharing one MLO owner.
     prev_owner_pos: std::collections::HashMap<(u32, u32, u8, i32, i32, i32), [f32; 3]>,
@@ -320,6 +322,8 @@ impl Default for AnalyticLightScratch {
             lod_cands: Vec::with_capacity(1024),
             water_params: Vec::with_capacity(28 + 128 * 12),
             water_lights: Vec::with_capacity(256),
+            distant_cloud_params: Vec::with_capacity(36 + 128 * 12),
+            distant_cands: Vec::with_capacity(256),
             prev_owner_pos: std::collections::HashMap::with_capacity(128),
             cur_owner_pos: std::collections::HashMap::with_capacity(128),
             owner_counts: std::collections::HashMap::with_capacity(64),
@@ -328,6 +332,147 @@ impl Default for AnalyticLightScratch {
             persisted_tick: 0,
             moving_lights_active: false,
         }
+    }
+}
+
+/// Computes `live_compute_eye - stage3_eye_world` to re-anchor camera-relative `t_LiveLightRecs`
+/// inside `V2PatchLocalLightsCS` across Compute vs Stage-3 frame boundaries (clamped `< 50 m`).
+#[inline]
+fn compute_live_eye_delta(live_compute_eye: Option<[f32; 3]>, stage3_eye_world: [f32; 3]) -> [f32; 3] {
+    live_compute_eye.map_or([0.0; 3], |ce| {
+        let d = [
+            ce[0] - stage3_eye_world[0],
+            ce[1] - stage3_eye_world[1],
+            ce[2] - stage3_eye_world[2],
+        ];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if d2.is_finite() && d2 < 2500.0 { d } else { [0.0; 3] }
+    })
+}
+
+/// Packs `V2GlassReflCS` light gate bits: `[0..1] r18 interior/exterior`, `bit 2 = noShadow`, `bit 3 = isCapsule`.
+#[inline]
+fn pack_glass_light_gate(flags_r18: u32, no_shadow: bool, is_capsule: bool) -> u32 {
+    ((flags_r18 >> 20) & 3) | (u32::from(no_shadow) << 2) | (u32::from(is_capsule) << 3)
+}
+
+/// Packs `t_CloudShadowParams[0..8]` header plus up to 128 distant LOD (`120..4096 m`) & far local
+/// (`> 100 m`) lights at `[9..]` (3 x float4 each, count in `asuint([8].w)`) for `V2Stage3OpaqueOutCS`.
+fn pack_distant_opaque_cloud_params(
+    out: &mut Vec<f32>,
+    cands: &mut Vec<(f32, [f32; 12])>,
+    header_36: &[f32; 36],
+    snap: &FrameSnapshot,
+    eye_world: [f32; 3],
+    pre_exp: f32,
+) {
+    out.clear();
+    out.extend_from_slice(header_36);
+    cands.clear();
+    let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
+    let loc_shift = snap.local_lights_copy_eye.and_then(|ce| {
+        let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
+        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+        (s2.is_finite() && s2 < 2500.0).then_some(s)
+    });
+    let lod_shift = snap.lod_lights_copy_eye.and_then(|ce| {
+        let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
+        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+        (s2.is_finite() && s2 < 2500.0).then_some(s)
+    });
+    for pl in &snap.local_lights {
+        if (pl.flags_r18 & 0x0002_0000) != 0 {
+            continue;
+        }
+        let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
+        let is_world = eye_len2 > 250_000.0 && {
+            let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
+        };
+        let pos = if is_world {
+            [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
+        } else if let Some(sh) = loc_shift {
+            [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
+        } else {
+            pl.pos_raw
+        };
+        let d2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if !d2.is_finite() || d2 < 100.0 * 100.0 || d2 > 4096.0 * 4096.0 {
+            continue;
+        }
+        let r_max = pl.r_max.clamp(1.0, 500.0);
+        let inv_rmax_sq = 1.0 / (r_max * r_max);
+        let col = pl.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
+        let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
+        if lum <= 1e-4 {
+            continue;
+        }
+        let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
+            let co = pl.outer_cos.clamp(-0.99, 0.995);
+            let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
+            (pl.dir, co, 1.0 / (ci - co).max(1e-3))
+        } else {
+            ([0.0, 0.0, 0.0], -1.0, 0.0)
+        };
+        let score = (lum * r_max) / (d2 + 1000.0);
+        cands.push((
+            score,
+            [
+                pos[0], pos[1], pos[2], inv_rmax_sq,
+                col[0], col[1], col[2], cos_o,
+                dir[0], dir[1], dir[2], inv_cd,
+            ],
+        ));
+    }
+    for ll in &snap.lod_lights {
+        let raw_d2 = ll.pos_raw[0] * ll.pos_raw[0] + ll.pos_raw[1] * ll.pos_raw[1] + ll.pos_raw[2] * ll.pos_raw[2];
+        let is_world = eye_len2 > 250_000.0 && {
+            let d = [ll.pos_raw[0] - eye_world[0], ll.pos_raw[1] - eye_world[1], ll.pos_raw[2] - eye_world[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
+        };
+        let pos = if is_world {
+            [ll.pos_raw[0] - eye_world[0], ll.pos_raw[1] - eye_world[1], ll.pos_raw[2] - eye_world[2]]
+        } else if let Some(sh) = lod_shift {
+            [ll.pos_raw[0] + sh[0], ll.pos_raw[1] + sh[1], ll.pos_raw[2] + sh[2]]
+        } else {
+            ll.pos_raw
+        };
+        let d2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if !d2.is_finite() || d2 < 120.0 * 120.0 || d2 > 4096.0 * 4096.0 {
+            continue;
+        }
+        let range = ll.range.clamp(1.0, 500.0);
+        let inv_rmax_sq = 1.0 / (range * range);
+        let col = ll.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
+        let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
+        if lum <= 1e-4 {
+            continue;
+        }
+        let (dir, cos_o, inv_cd) = if ll.is_spot {
+            let co = ll.cos_outer.clamp(-0.99, 0.995);
+            let ci = ll.cos_inner.clamp(co + 1e-3, 1.0);
+            (ll.dir, co, 1.0 / (ci - co).max(1e-3))
+        } else {
+            ([0.0, 0.0, 0.0], -1.0, 0.0)
+        };
+        let score = (lum * range) / (d2 + 1000.0);
+        cands.push((
+            score,
+            [
+                pos[0], pos[1], pos[2], inv_rmax_sq,
+                col[0], col[1], col[2], cos_o,
+                dir[0], dir[1], dir[2], inv_cd,
+            ],
+        ));
+    }
+    if cands.len() > 128 {
+        cands.select_nth_unstable_by(128, |a, b| b.0.total_cmp(&a.0));
+        cands.truncate(128);
+    }
+    let count = cands.len().min(128) as u32;
+    out[35] = f32::from_bits(count);
+    for (_, packed) in cands.iter().take(count as usize) {
+        out.extend_from_slice(packed);
     }
 }
 
@@ -383,6 +528,12 @@ struct Engine {
     glass_ring_view_heap_ptr: usize,
     glass_ring_base_slots: [u32; RING_SLOTS],
     glass_ring_static_init: [bool; RING_SLOTS],
+    glass_refl_prev_view: Option<SimpleViewConstants>,
+    glass_refl_prev_eye: [f32; 3],
+    glass_refl_hist_ping: bool,
+    glass_refl_hist_valid: bool,
+    glass_refl_prev_pre_exp: f32,
+    glass_refl_last_frame: u64,
     glass_trans_ring_view_heap_ptr: usize,
     glass_trans_ring_base: u32,
     glass_trans_ring_idx: u32,
@@ -2142,6 +2293,12 @@ fn run_frame_inner(
                 glass_ring_view_heap_ptr: 0,
                 glass_ring_base_slots: [0; RING_SLOTS],
                 glass_ring_static_init: [false; RING_SLOTS],
+                glass_refl_prev_view: None,
+                glass_refl_prev_eye: [0.0; 3],
+                glass_refl_hist_ping: false,
+                glass_refl_hist_valid: false,
+                glass_refl_prev_pre_exp: 1.0,
+                glass_refl_last_frame: u64::MAX,
                 glass_trans_ring_view_heap_ptr: 0,
                 glass_trans_ring_base: 0,
                 glass_trans_ring_idx: 0,
@@ -2503,6 +2660,9 @@ fn run_frame_inner(
         engine.prev_view = None;
         engine.prev_cam_data = None;
         engine.glass_trans_hist_valid = false;
+        engine.glass_refl_hist_valid = false;
+        engine.glass_refl_prev_view = None;
+        engine.glass_refl_last_frame = u64::MAX;
         engine.light_scratch.persisted_local_lights.clear();
         engine.lights_baker.reset_history();
         tracing::info!(
@@ -2644,6 +2804,7 @@ fn run_frame_inner(
             } else {
                 None
             };
+            let live_eye_delta = compute_live_eye_delta(snap.live_light_compute_eye, eye_world);
             if let Err(e) = engine.lights_baker.update_begin(
                 list,
                 device,
@@ -2659,6 +2820,7 @@ fn run_frame_inner(
                 &engine.light_scratch.hashes,
                 &engine.light_scratch.patch_meta,
                 eye_world,
+                live_eye_delta,
                 &engine.persistent.light_clips_buf,
                 light_clips_off,
                 light_clips_count,
@@ -2823,7 +2985,17 @@ fn run_frame_inner(
             sky_fade_dist, if has_stencil_srv { 1.0 } else { 0.0 }, if has_interior_mask_srv { 1.0 } else { 0.0 }, 0.0,
         ]
     };
-    let cloud_params_off = engine.persistent.write_cloud_params(ring, &cloud_params_raw);
+    pack_distant_opaque_cloud_params(
+        &mut engine.light_scratch.distant_cloud_params,
+        &mut engine.light_scratch.distant_cands,
+        &cloud_params_raw,
+        &snap,
+        eye_world,
+        pre_exp,
+    );
+    let (cloud_params_off, _cloud_params_count) = engine
+        .persistent
+        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params);
 
     let sharc_hash_slot = base_slot + OFF_SHARC_BINDLESS;
     let sharc_accum_slot = base_slot + OFF_SHARC_BINDLESS + 1;
@@ -3131,12 +3303,12 @@ fn run_frame_inner(
             DXGI_FORMAT_R32_FLOAT,
             slot_cpu(OFF_SRV + 19),
         );
-        // t30: cloud params + sun/ped-cone buffer at this ring slot's fixed offset (7 x float4 = 112B)
+        // t30: cloud params + sun/ped-cone + up to 128 distant LOD lights at this ring slot's 8192B offset (512 x float4)
         write_struct_srv(
             device,
             &engine.persistent.cloud_params_buf,
-            (ring as u64) * 144,
-            9,
+            (ring as u64) * 8192,
+            512,
             16,
             slot_cpu(OFF_SRV + 30),
         );
@@ -3180,6 +3352,8 @@ fn run_frame_inner(
         }
         write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_PROBE + 3));
         write_null_uav_tex2d(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_UAV_PROBE + 4));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_PROBE + 5));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_PROBE + 6));
         for i in 0..super::root_sig::UAV_RR_GUIDES_COUNT {
             write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + i));
         }
@@ -5158,6 +5332,12 @@ pub(crate) fn record_water_reflections(
                 glass_ring_view_heap_ptr: 0,
                 glass_ring_base_slots: [0; RING_SLOTS],
                 glass_ring_static_init: [false; RING_SLOTS],
+                glass_refl_prev_view: None,
+                glass_refl_prev_eye: [0.0; 3],
+                glass_refl_hist_ping: false,
+                glass_refl_hist_valid: false,
+                glass_refl_prev_pre_exp: 1.0,
+                glass_refl_last_frame: u64::MAX,
                 glass_trans_ring_view_heap_ptr: 0,
                 glass_trans_ring_base: 0,
                 glass_trans_ring_idx: 0,
@@ -5552,6 +5732,7 @@ pub(crate) fn record_water_reflections(
             }
         }
         write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(uav_off + 5));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(uav_off + 6));
         engine.water_ring_static_init[ring] = true;
     }
     write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(0));
@@ -5982,10 +6163,14 @@ pub(crate) fn record_glass_reflections(
             (pl.color_intensity[2] * pre_exp).clamp(0.0, 50_000.0),
         ];
         if col[0] + col[1] + col[2] < 1e-4 { continue; }
+        let is_capsule = pl.kind == 2 && pl.shadow_hi > 0.01;
         let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
             let co = pl.outer_cos.clamp(-0.99, 0.995);
             let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
             (pl.dir, co, 1.0 / (ci - co).max(1e-3))
+        } else if is_capsule {
+            // Capsule tube (`kind == 2`): `lw2.xyz = unit axis`, `lw2.w = halfLen`.
+            (pl.dir, -1.0, 0.5 * pl.shadow_hi)
         } else if pl.kind == 3 {
             // One-sided Rect area light (`li=6`/`li=9` window portals): emit strictly into `+pl.dir`
             // forward hemisphere instead of 360-degree omnidirectional point light!
@@ -5995,7 +6180,7 @@ pub(crate) fn record_glass_reflections(
         };
         let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
         let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
-        let r18_gate = (((pl.flags_r18 >> 20) & 3) | (u32::from(no_shadow) << 2)) as f32;
+        let r18_gate = pack_glass_light_gate(pl.flags_r18, no_shadow, is_capsule) as f32;
         gparams.extend_from_slice(&[
             pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
             col[0], col[1], col[2], cos_o + r18_gate * 10.0,
@@ -6011,9 +6196,50 @@ pub(crate) fn record_glass_reflections(
     let carry_stencil = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_stencil.clone());
     let carry_int_mask = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_interior_mask.clone());
 
+    // Dedicated ping-pong temporal EMA state for `V2GlassReflCS`: guard flips on `cur_frame`
+    // so GTA VI's dual `[80, 88]` alpha-resolve calls on the same frame share identical history!
+    let cur_frame = crate::queue::presented();
+    let new_glass_frame = cur_frame != engine.glass_refl_last_frame;
+    if new_glass_frame && engine.glass_refl_hist_valid {
+        engine.glass_refl_hist_ping = !engine.glass_refl_hist_ping;
+    }
+    let prev_hist_idx = usize::from(engine.glass_refl_hist_ping);
+    let curr_hist_idx = 1 - prev_hist_idx;
+    let has_glass_refl_hist = engine.glass_refl_hist_valid
+        && engine.glass_refl_prev_view.is_some()
+        && mode != Mode::Reference;
+    let exp_ratio = if has_glass_refl_hist && engine.glass_refl_prev_pre_exp > 1e-6 {
+        (pre_exp / engine.glass_refl_prev_pre_exp).clamp(0.05, 20.0)
+    } else {
+        1.0
+    };
+    let mut prev_glass_view = cur_view;
+    if has_glass_refl_hist && let Some(pv) = engine.glass_refl_prev_view {
+        let gdelta = [
+            eye_world[0] - engine.glass_refl_prev_eye[0],
+            eye_world[1] - engine.glass_refl_prev_eye[1],
+            eye_world[2] - engine.glass_refl_prev_eye[2],
+        ];
+        let mut shifted = pv;
+        shifted.mat_world_to_view = shift_world_to_view(&pv.mat_world_to_view, gdelta);
+        shifted.mat_world_to_clip = mat_mul(&shifted.mat_world_to_view, &shifted.mat_view_to_clip);
+        let mut prev_proj_no_jit = shifted.mat_view_to_clip;
+        prev_proj_no_jit[2][0] = 0.0;
+        prev_proj_no_jit[2][1] = 0.0;
+        shifted.mat_world_to_clip_no_offset = mat_mul(&shifted.mat_world_to_view, &prev_proj_no_jit);
+        prev_glass_view = shifted;
+    }
+    if new_glass_frame {
+        engine.glass_refl_prev_view = Some(cur_view);
+        engine.glass_refl_prev_eye = eye_world;
+        engine.glass_refl_prev_pre_exp = pre_exp;
+        engine.glass_refl_hist_valid = true;
+        engine.glass_refl_last_frame = cur_frame;
+    }
+
     let mut cb = SampleConstants {
         view: cur_view,
-        previous_view: cur_view,
+        previous_view: prev_glass_view,
         env_map_scene_params: EnvMapSceneParams {
             transform: sky_xform,
             inv_transform: sky_xform,
@@ -6132,7 +6358,23 @@ pub(crate) fn record_glass_reflections(
     write_cube_srv(device, cube, slot_cpu(10));
     list.keep(cube);
     write_null_tex2d_srv(device, slot_cpu(23));
-    write_null_tex2d_srv(device, slot_cpu(28));
+    let glass_hist_pair = engine.frame_res.as_ref().filter(|fr| fr.size == render).map(|fr| {
+        (
+            fr.glass_refl_hist[prev_hist_idx].clone(),
+            fr.glass_depth_hist[prev_hist_idx].clone(),
+            fr.glass_refl_hist[curr_hist_idx].clone(),
+            fr.glass_depth_hist[curr_hist_idx].clone(),
+        )
+    });
+    if let Some((ref prev_r, ref prev_d, _, _)) = glass_hist_pair {
+        write_tex2d_srv(device, prev_r, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(28));
+        write_tex2d_srv(device, prev_d, DXGI_FORMAT_R32_FLOAT, slot_cpu(32));
+        list.keep(prev_r);
+        list.keep(prev_d);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(28));
+        write_null_tex2d_srv(device, slot_cpu(32));
+    }
     if let Some(ref cs_tex) = snap.cloud_shadow {
         // SAFETY: live texture.
         let fmt = concrete_srv_format(unsafe { cs_tex.GetDesc().Format });
@@ -6150,7 +6392,6 @@ pub(crate) fn record_glass_reflections(
         slot_cpu(30),
     );
     write_null_tex2d_srv(device, slot_cpu(31));
-    write_null_tex2d_srv(device, slot_cpu(32));
     write_tex2d_srv(device, &glass_layer, DXGI_FORMAT_R32G32_UINT, slot_cpu(35));
     list.keep(&glass_layer);
     if let Some(ref ett) = snap.entity_tint_table {
@@ -6236,6 +6477,15 @@ pub(crate) fn record_glass_reflections(
         });
     }
 
+    if let Some((_, _, ref curr_r, ref curr_d)) = glass_hist_pair {
+        write_tex2d_uav(device, curr_r, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(uav_off + 0));
+        write_tex2d_uav(device, curr_d, DXGI_FORMAT_R32_FLOAT, slot_cpu(uav_off + 6));
+        list.keep(curr_r);
+        list.keep(curr_d);
+    } else {
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(uav_off + 0));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(uav_off + 6));
+    }
     write_tex2d_uav(device, glass_refl_uav, DXGI_FORMAT_R32_UINT, slot_cpu(uav_off + 3));
     let glass_hit_t_res = engine
         .frame_res
@@ -6265,10 +6515,11 @@ pub(crate) fn record_glass_reflections(
         | (u32::from(has_far_tlas) << 13)
         | (u32::from(carry_int_mask.is_some()) << 17)
         | (u32::from(carry_stencil.is_some()) << 18)
-        | (u32::from(has_glass_sharc) << 19);
+        | (u32::from(has_glass_sharc) << 19)
+        | (u32::from(has_glass_refl_hist && glass_hist_pair.is_some()) << 20);
     let mini: [u32; 16] = [
         0, mat_strides[0], mat_strides[1], mat_strides[2],
-        0, 0, 0, 0,
+        exp_ratio.to_bits(), 0, 0, 0,
         view_heap.count(), inst_offset_count, bridge_flags, 0,
         (-eye_world[2]).to_bits(), eye_world[0].to_bits(), eye_world[1].to_bits(), water_sec.to_bits(),
     ];
@@ -6277,12 +6528,28 @@ pub(crate) fn record_glass_reflections(
     list.keep(glass_refl_uav);
     // SAFETY: open command list, live resources, valid heap and pipeline.
     unsafe {
+        let mut pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(3);
         if let Some(ref ght) = glass_hit_t_res {
-            list.list.ResourceBarrier(&[transition(
+            pre_barriers.push(transition(
                 ght,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            ));
+        }
+        if let Some((_, _, ref curr_r, ref curr_d)) = glass_hist_pair {
+            pre_barriers.push(transition(
+                curr_r,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            pre_barriers.push(transition(
+                curr_d,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        if !pre_barriers.is_empty() {
+            list.list.ResourceBarrier(&pre_barriers);
         }
         list.list.SetDescriptorHeaps(&[Some(view_heap.heap.clone())]);
         list.list.SetComputeRootSignature(&engine.pipelines.global_rs);
@@ -6293,18 +6560,28 @@ pub(crate) fn record_glass_reflections(
         list.list.SetComputeRootDescriptorTable(RP_MAT_TABLES, view_heap.gpu_handle(base_slot + mat_off));
         list.list.SetPipelineState(&engine.pipelines.glass_refl);
         list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+        let mut post_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(4);
+        post_barriers.push(uav_barrier(glass_refl_uav));
         if let Some(ref ght) = glass_hit_t_res {
-            list.list.ResourceBarrier(&[
-                uav_barrier(glass_refl_uav),
-                transition(
-                    ght,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                ),
-            ]);
-        } else {
-            list.list.ResourceBarrier(&[uav_barrier(glass_refl_uav)]);
+            post_barriers.push(transition(
+                ght,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
         }
+        if let Some((_, _, ref curr_r, ref curr_d)) = glass_hist_pair {
+            post_barriers.push(transition(
+                curr_r,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+            post_barriers.push(transition(
+                curr_d,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+        }
+        list.list.ResourceBarrier(&post_barriers);
     }
     list.hold(Box::new(tlas));
     true
@@ -7046,5 +7323,55 @@ mod tests {
             scratch.hashes[0], hash_lamp_a_both,
             "frustum-culling a sibling MLO lamp must NOT toggle owner_shared and wipe NEE-AT p2c history"
         );
+    }
+
+    #[test]
+    fn compute_live_eye_delta_clamps_teleports_and_preserves_walk_shift() {
+        let d = compute_live_eye_delta(Some([100.4, 200.2, 12.0]), [100.0, 200.0, 12.0]);
+        assert!((d[0] - 0.4).abs() < 1e-5 && (d[1] - 0.2).abs() < 1e-5 && d[2].abs() < 1e-5);
+        // Teleport > 50 m must safely zero out instead of displacing lights off-map.
+        assert_eq!(compute_live_eye_delta(Some([500.0, 200.0, 12.0]), [100.0, 200.0, 12.0]), [0.0; 3]);
+        assert_eq!(compute_live_eye_delta(None, [100.0, 200.0, 12.0]), [0.0; 3]);
+    }
+
+    #[test]
+    fn glass_light_gate_packs_r18_noshadow_and_capsule_bits() {
+        assert_eq!(pack_glass_light_gate(1 << 20, false, false), 1);
+        assert_eq!(pack_glass_light_gate(1 << 21, true, false), 2 | 4);
+        assert_eq!(pack_glass_light_gate(1 << 20, true, true), 1 | 4 | 8);
+    }
+
+    #[test]
+    fn distant_opaque_cloud_params_packs_lod_lights_and_count_in_slot8w() {
+        let mut out = Vec::new();
+        let mut cands = Vec::new();
+        let hdr = [0.0_f32; 36];
+        let mut snap = FrameSnapshot::default();
+        snap.lod_lights.push(super::super::rage_decode::RageLodLight {
+            pos_raw: [320.0, 150.0, 18.0],
+            color_intensity: [800.0, 600.0, 300.0],
+            dir: [0.0, 0.0, -1.0],
+            range: 85.0,
+            cos_outer: -1.0,
+            cos_inner: -1.0,
+            is_spot: false,
+            ..Default::default()
+        });
+        // Too-close LOD light (< 120 m) is skipped so only distant >120 m lights populate [9..].
+        snap.lod_lights.push(super::super::rage_decode::RageLodLight {
+            pos_raw: [40.0, 10.0, 2.0],
+            color_intensity: [500.0, 500.0, 500.0],
+            dir: [0.0, 0.0, -1.0],
+            range: 20.0,
+            cos_outer: -1.0,
+            cos_inner: -1.0,
+            is_spot: false,
+            ..Default::default()
+        });
+        pack_distant_opaque_cloud_params(&mut out, &mut cands, &hdr, &snap, [0.0; 3], 0.05);
+        assert_eq!(out[35].to_bits(), 1, "slot [8].w must carry exact packed distant light count");
+        assert_eq!(out.len(), 36 + 12);
+        assert!((out[36] - 320.0).abs() < 1e-4);
+        assert!((out[40] - 40.0).abs() < 1e-4); // 800 * 0.05 pre_exp
     }
 }

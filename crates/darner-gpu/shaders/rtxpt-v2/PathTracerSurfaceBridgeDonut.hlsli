@@ -716,25 +716,33 @@ PathTracer::Surface Bridge::loadSurface(
         }
     }
 
-    // Update per-path GTA VI interior weight & origin for `Bridge::CreateEnvMap()` (`s0[+0x148]`
-    // interior sky tint & `s48[+0x71C..+0x728]` sky scale) and `flags_r18` bits 20/21 light gating.
+    // Update per-path GTA VI interior weight, strict MLO room membership, and origin for
+    // `Bridge::CreateEnvMap()` (`s0[+0x148]` interior sky tint & `s48[+0x71C..+0x728]` sky scale),
+    // `flags_r18` bits 20/21 light gating, and culled-MLO-wall sky rejection.
     if (usedGBuffer && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
         g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
+        g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(pixelPos);
     }
     else if (!hitAnalyticWater)
     {
         float secIw = RageReadSecondaryInteriorWeight(instanceIndex);
-        // Keep interior status sticky across indoor props/furniture legs/floor cables (`roomId == 0`)
-        // unless the scatter ray actually crossed a `0x1000` MLO portal quad or transmitted out a window!
+        bool secInMlo = (RageReadSecondaryRoomId(instanceIndex) != 0u);
+        // Keep interior / MLO room status sticky across indoor props/furniture legs/floor cables
+        // (`roomId == 0`) unless the scatter ray crossed a `0x1000` MLO portal quad or window!
         if (g_DarnerPathInteriorWeight > 0.5f && !g_DarnerLastScatterCrossedPortal)
             g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, secIw);
         else
             g_DarnerPathInteriorWeight = secIw;
+        if (g_DarnerPathInMloRoom && !g_DarnerLastScatterCrossedPortal)
+            g_DarnerPathInMloRoom = true;
+        else
+            g_DarnerPathInMloRoom = secInMlo;
     }
     else
     {
         g_DarnerPathInteriorWeight = 0.0f;
+        g_DarnerPathInMloRoom = false;
     }
     g_DarnerPathOriginW = posW;
     g_DarnerScatterBlockedInteriorSky = false;

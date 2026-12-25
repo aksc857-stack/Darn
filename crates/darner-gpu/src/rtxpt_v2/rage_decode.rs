@@ -834,7 +834,7 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
 }
 
 /// One decoded 92-byte distant LOD light (`b0f711280e298008` `roots[1] + 0`, stride `0x5C`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RageLodLight {
     pub pos_raw: [f32; 3],
     pub range: f32,

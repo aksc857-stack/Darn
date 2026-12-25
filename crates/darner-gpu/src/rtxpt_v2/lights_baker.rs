@@ -405,7 +405,7 @@ fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, 
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 8,
+                    Num32BitValues: 12,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1417,6 +1417,7 @@ impl LightsBaker {
         analytic_hashes: &[u64],
         patch_meta: &[PatchLocalLightMeta],
         eye_world: [f32; 3],
+        live_eye_delta: [f32; 3],
         light_clips_upload: &ID3D12Resource,
         light_clips_upload_off: u64,
         light_clips_count: u32,
@@ -1775,7 +1776,7 @@ impl LightsBaker {
                     transition(light_clips_gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     transition(&self.patch_meta_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 ]);
-                let patch_consts: [u32; 8] = [
+                let patch_consts: [u32; 12] = [
                     patch_count as u32,
                     512,
                     512,
@@ -1784,10 +1785,14 @@ impl LightsBaker {
                     eye_world[1].to_bits(),
                     eye_world[2].to_bits(),
                     1u32, // patch light_clips_gpu
+                    live_eye_delta[0].to_bits(),
+                    live_eye_delta[1].to_bits(),
+                    live_eye_delta[2].to_bits(),
+                    0u32,
                 ];
                 list.list.SetComputeRootSignature(&self.patch_lights_rs);
                 list.list.SetPipelineState(&self.pso_patch_lights);
-                list.list.SetComputeRoot32BitConstants(0, 8, patch_consts.as_ptr().cast(), 0);
+                list.list.SetComputeRoot32BitConstants(0, 12, patch_consts.as_ptr().cast(), 0);
                 list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, patch_srv_slot));
                 list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_PATCH_UAVS));
                 list.list.Dispatch((patch_count as u32).div_ceil(64), 1, 1);

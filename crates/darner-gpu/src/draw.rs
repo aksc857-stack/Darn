@@ -6794,6 +6794,29 @@ impl State {
             let (cols, cols_cpu, cols_owned) = buf_at_with_cpu(*scene + 63 * 32, 8 * 1024);
             let recs = recs.filter(|b| b.size >= 32 * 1024);
             let cols = cols.filter(|b| b.size >= 1024);
+            // Exact Compute camera eye from `2561af9577c47289`'s own Camera/View CBV (`*table + 16*32`,
+            // `cb0[+0xC0..+0xCC] = -eye_world`), eliminating cross-thread `presented()+1` eye skew!
+            let mut compute_eye: Option<[f32; 3]> = None;
+            if let Some(View::Constant(address, size)) = crate::descriptor::view(*table + 16 * 32)
+                && u64::from(size) >= 204
+            {
+                let mut neg_eye_bytes = [0u8; 12];
+                if crate::host::read_into((address + 192) as *const u8, &mut neg_eye_bytes) {
+                    let ex = -f32::from_le_bytes(neg_eye_bytes[0..4].try_into().unwrap());
+                    let ey = -f32::from_le_bytes(neg_eye_bytes[4..8].try_into().unwrap());
+                    let ez = -f32::from_le_bytes(neg_eye_bytes[8..12].try_into().unwrap());
+                    if ex.is_finite()
+                        && ey.is_finite()
+                        && ez.is_finite()
+                        && (ex.abs() + ey.abs() + ez.abs()) > 1e-4
+                        && ex.abs() < 1e6
+                        && ey.abs() < 1e6
+                        && ez.abs() < 1e6
+                    {
+                        compute_eye = Some([ex, ey, ez]);
+                    }
+                }
+            }
             static ONCE_2561: std::sync::Once = std::sync::Once::new();
             ONCE_2561.call_once(|| {
                 tracing::info!(
@@ -6804,6 +6827,8 @@ impl State {
                     s48_size = s48.as_ref().map_or(0, |b| b.size),
                     has_s61 = s61.is_some(),
                     has_s15 = s15.is_some() || s15_cpu.is_some(),
+                    has_compute_eye = compute_eye.is_some(),
+                    compute_eye = ?compute_eye,
                     recs_owned,
                     cols_owned,
                     has_sync_lights = recs_cpu.is_some() && cols_cpu.is_some(),
@@ -6825,6 +6850,7 @@ impl State {
                 cols.as_ref(),
                 sync_lights,
                 st.as_ref(),
+                compute_eye,
             );
             return;
         }
@@ -7079,6 +7105,7 @@ impl State {
                 None,
                 None,
                 None,
+                None,
             );
             return;
         }
@@ -7126,6 +7153,7 @@ impl State {
                     s0.as_ref(),
                     s48.as_ref(),
                     s61.as_ref(),
+                    None,
                     None,
                     None,
                     None,

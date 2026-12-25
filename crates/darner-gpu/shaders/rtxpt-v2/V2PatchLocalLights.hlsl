@@ -17,6 +17,10 @@ cbuffer PatchLocalLightsConstants : register(b0)
     float g_EyeWorldY;
     float g_EyeWorldZ;
     uint g_Flags; // bit 0 = patch light_clips_gpu
+    float g_EyeDeltaX; // live_compute_eye - stage3_eye_world (re-anchors camera-relative `t_LiveLightRecs`)
+    float g_EyeDeltaY;
+    float g_EyeDeltaZ;
+    uint g_Pad;
 };
 
 struct PatchLocalLightMeta
@@ -121,7 +125,7 @@ inline uint PackHalf2(float x, float y)
     return (f32tof16(x) & 0xFFFFu) | ((f32tof16(y) & 0xFFFFu) << 16u);
 }
 
-inline float3 ToCamRelative(float3 posRaw, float3 eyeWorld, float eyeLen2)
+inline float3 ToCamRelative(float3 posRaw, float3 eyeWorld, float eyeLen2, float3 eyeDelta)
 {
     if (eyeLen2 > 250000.0f)
     {
@@ -130,7 +134,17 @@ inline float3 ToCamRelative(float3 posRaw, float3 eyeWorld, float eyeLen2)
         if (dot(d, d) < rawD2)
             return d;
     }
-    return posRaw;
+    return posRaw + eyeDelta;
+}
+
+inline float3 ReadRecDir(uint slot)
+{
+    // Exact 512B record layout: `+0x14` = `r14` (fp16x2 dir.xy), `+0x18` = `r18` (lo16 = fp16 dir.z).
+    uint2 dWords = t_LiveLightRecs.Load2(slot * 512u + 0x14u);
+    return float3(
+        f16tof32(dWords.x & 0xFFFFu),
+        f16tof32(dWords.x >> 16u),
+        f16tof32(dWords.y & 0xFFFFu));
 }
 
 inline bool ReadRecIdentity(uint slot, out uint outKind, out uint outKey52, out uint outKey53, out float3 outPosRaw)
@@ -183,6 +197,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint lightIdx = g_EnvLightOffset + m.analyticIdx;
     bool hasClip = (m.clipIdx != 0xFFFFFFFFu) && ((g_Flags & 1u) != 0u);
     float3 eyeWorld = float3(g_EyeWorldX, g_EyeWorldY, g_EyeWorldZ);
+    float3 eyeDelta = float3(g_EyeDeltaX, g_EyeDeltaY, g_EyeDeltaZ);
     float eyeLen2 = dot(eyeWorld, eyeWorld);
 
     float3 oldRefPos = hasClip ? u_LightClipsBuf[m.clipIdx].lightPosInvRmaxSq.xyz : u_LightsBuf[lightIdx].center;
@@ -207,12 +222,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
             bool ownerOk = !hasStableOwner || (k52 == m.ownerKey52 && k53 == m.ownerKey53);
             if (ownerOk)
             {
-                float3 pRel = ToCamRelative(pr, eyeWorld, eyeLen2);
+                float3 pRel = ToCamRelative(pr, eyeWorld, eyeLen2, eyeDelta);
                 float3 dp = pRel - oldRefPos;
                 bool dirOk = true;
                 if (checkDir)
                 {
-                    float3 liveDir = asfloat(t_LiveLightRecs.Load3(srcSlot * 512u + 16u));
+                    float3 liveDir = ReadRecDir(srcSlot);
                     float dl2 = dot(liveDir, liveDir);
                     if (all(isfinite(liveDir)) && dl2 > 1e-4f)
                         dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
@@ -241,7 +256,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 && rk == mKind
                 && (!hasStableOwner || (k52 == m.ownerKey52 && k53 == m.ownerKey53)))
             {
-                float3 pRel = ToCamRelative(pr, eyeWorld, eyeLen2);
+                float3 pRel = ToCamRelative(pr, eyeWorld, eyeLen2, eyeDelta);
                 float3 dp = pRel - oldRefPos;
                 float d2 = dot(dp, dp);
                 if (d2 < bestD2)
@@ -249,7 +264,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     bool dirOk = true;
                     if (checkDir)
                     {
-                        float3 liveDir = asfloat(t_LiveLightRecs.Load3(s * 512u + 16u));
+                        float3 liveDir = ReadRecDir(s);
                         float dl2 = dot(liveDir, liveDir);
                         if (all(isfinite(liveDir)) && dl2 > 1e-4f)
                             dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;

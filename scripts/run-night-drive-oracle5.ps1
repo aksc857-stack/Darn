@@ -86,7 +86,7 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
 
 $settingsDir = Join-Path $tmpData "7952987A"
 New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
-"reflection_quality = ultra" | Set-Content -Path (Join-Path $settingsDir "settings.ini") -Encoding ASCII
+# Do NOT distort Stock with `reflection_quality = ultra` in A/B comparisons!
 
 $ctrlPath = Join-Path $workDir "ctrl.txt"
 $ackPath  = Join-Path $workDir "ctrl.ack.json"
@@ -102,6 +102,7 @@ $psi.CreateNoWindow = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 
+$psi.EnvironmentVariables["DARNER_ENGINE"] = "classic"
 $psi.EnvironmentVariables["DARNER_HOME"] = $testHome
 $psi.EnvironmentVariables["DARNER_DATA_DIR"] = $tmpData
 if (Test-Path $cacheDir) { $psi.EnvironmentVariables["DARNER_CACHE_DIR"] = $cacheDir }

@@ -157,6 +157,8 @@ pub struct FrameSnapshot {
     pub sss_profiles: Option<BufferSlice>,
     pub live_light_recs: Option<BufferSlice>,
     pub live_light_cols: Option<BufferSlice>,
+    /// Exact camera eye (`-cb0[+0xC0..+0xCC]`) from the `2561af95` Compute dispatch that built `live_light_recs`.
+    pub live_light_compute_eye: Option<[f32; 3]>,
     pub stage2_mat_tables: Stage2MatTables,
     pub near_tlas: Option<TlasSnapshot>,
     pub far_tlas_va: u64,
@@ -730,6 +732,7 @@ pub(crate) struct RtxptV2ListBindings {
     pub sss_profiles: Option<BufferSlice>,
     pub live_light_recs: Option<BufferSlice>,
     pub live_light_cols: Option<BufferSlice>,
+    pub live_light_compute_eye: Option<[f32; 3]>,
     pub stage2_mat_tables: Stage2MatTables,
     pub sky_cube: Option<ID3D12Resource>,
     pub cloud_shadow: Option<ID3D12Resource>,
@@ -762,6 +765,7 @@ struct SubmittedBindings {
     sss_profiles: Option<BufferSlice>,
     live_light_recs: Option<BufferSlice>,
     live_light_cols: Option<BufferSlice>,
+    live_light_compute_eye: Option<[f32; 3]>,
     stage2_mat_tables: Stage2MatTables,
     sky_cube: Option<ID3D12Resource>,
     cloud_shadow: Option<ID3D12Resource>,
@@ -823,6 +827,9 @@ pub(crate) fn submitted_bindings(b: RtxptV2ListBindings) {
     }
     if let Some(lc) = b.live_light_cols {
         s.live_light_cols = Some(lc);
+    }
+    if let Some(ce) = b.live_light_compute_eye {
+        s.live_light_compute_eye = Some(ce);
     }
     s.stage2_mat_tables.merge_from(&b.stage2_mat_tables);
     if let Some(sky) = b.sky_cube {
@@ -1454,8 +1461,14 @@ const SUN_LUT_STRIDE: u64 = 4096;
 const CLOUD_PROBE_STRIDE: u64 = 1536; // 5 rows x 256B = 1280B (aligned)
 const EXP_PKT_STRIDE: u64 = 256;
 
-static RING_LIGHT_RECS: Mutex<ReadbackRing> =
-    Mutex::new(ReadbackRing::new("rtxpt_v2 light recs rb", LIGHT_RECS_STRIDE));
+struct LightRecsRing {
+    rb: ReadbackRing,
+    slot_eyes: [Option<[f32; 3]>; RING_SLOTS],
+}
+static RING_LIGHT_RECS: Mutex<LightRecsRing> = Mutex::new(LightRecsRing {
+    rb: ReadbackRing::new("rtxpt_v2 light recs rb", LIGHT_RECS_STRIDE),
+    slot_eyes: [None; RING_SLOTS],
+});
 static RING_LIGHT_COLS: Mutex<ReadbackRing> =
     Mutex::new(ReadbackRing::new("rtxpt_v2 light cols rb", LIGHT_COLS_STRIDE));
 struct LodCfgRing {
@@ -2044,6 +2057,7 @@ pub(crate) fn capture_lighting_buffers(
     light_cols: Option<&BufferSlice>,
     sync_lights_cpu: Option<(&[u8], &[u8])>,
     shadow_tbl: Option<&BufferSlice>,
+    compute_eye: Option<[f32; 3]>,
 ) {
     if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
         return;
@@ -2116,7 +2130,7 @@ pub(crate) fn capture_lighting_buffers(
     }
     if cloud_s15.is_some_and(|b| b.size >= 576) || cloud_s15_cpu.is_some() {
         let frame = crate::queue::presented() + 1;
-        let eye = latest_camera_eye();
+        let eye = compute_eye.unwrap_or_else(latest_camera_eye);
         let mut ring = RING_CLOUD_MAT.lock().unwrap_or_else(|e| e.into_inner());
         if ring.rb.last_copy_frame != frame {
             let slot = (frame as usize) % RING_SLOTS;
@@ -2146,8 +2160,10 @@ pub(crate) fn capture_lighting_buffers(
         let frame = crate::queue::presented() + 1;
         let parsed = parse_rage_512b_lights(recs_cpu, cols_cpu);
         if !parsed.is_empty() {
-            let eye_now = latest_camera_eye();
-            let copy_eye = (eye_now.iter().any(|&v| v.abs() > 1e-4)).then_some(eye_now);
+            let copy_eye = compute_eye.or_else(|| {
+                let eye_now = latest_camera_eye();
+                (eye_now.iter().any(|&v| v.abs() > 1e-4)).then_some(eye_now)
+            });
             let dumping = super::dump_dir().is_some();
             let raw = dumping.then(|| (recs_cpu.to_vec(), cols_cpu.to_vec()));
             {
@@ -2178,17 +2194,27 @@ pub(crate) fn capture_lighting_buffers(
             list.note_rtxpt_v2_bindings(|b| {
                 b.live_light_recs = Some(lr.clone());
                 b.live_light_cols = Some(lc.clone());
+                b.live_light_compute_eye = compute_eye;
             });
             with_state_mut(|s| {
                 s.live_light_recs = Some(lr);
                 s.live_light_cols = Some(lc);
+                if compute_eye.is_some() {
+                    s.live_light_compute_eye = compute_eye;
+                }
             });
         }
         if !synced_n {
-            RING_LIGHT_RECS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .copy_from(list, r, LIGHT_RECS_STRIDE);
+            let frame = crate::queue::presented() + 1;
+            let slot = (frame as usize) % RING_SLOTS;
+            {
+                let mut r_ring = RING_LIGHT_RECS.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_copy = r_ring.rb.last_copy_frame;
+                r_ring.rb.copy_from(list, r, LIGHT_RECS_STRIDE);
+                if r_ring.rb.last_copy_frame != prev_copy {
+                    r_ring.slot_eyes[slot] = compute_eye;
+                }
+            }
             RING_LIGHT_COLS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2524,15 +2550,16 @@ pub fn poll_readbacks() {
     } else {
         let mut r_rec = RING_LIGHT_RECS.lock().unwrap_or_else(|e| e.into_inner());
         let mut r_col = RING_LIGHT_COLS.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some((sr, fr)), Some((sc, fc))) = (r_rec.latest_ready_slot(now), r_col.latest_ready_slot(now)) {
-            if fr != r_rec.last_polled_frame || fc != r_col.last_polled_frame {
-                r_rec.last_polled_frame = fr;
+        if let (Some((sr, fr)), Some((sc, fc))) = (r_rec.rb.latest_ready_slot(now), r_col.latest_ready_slot(now)) {
+            if fr != r_rec.rb.last_polled_frame || fc != r_col.last_polled_frame {
+                r_rec.rb.last_polled_frame = fr;
                 r_col.last_polled_frame = fc;
-                let recs = r_rec.slot_slice(sr);
+                let recs = r_rec.rb.slot_slice(sr);
                 let cols = r_col.slot_slice(sc);
                 let parsed = parse_rage_512b_lights(recs, cols);
                 let raw = dumping.then(|| (recs.to_vec(), cols.to_vec()));
-                Some((parsed, frame_eye_for(fr), raw))
+                let copy_eye = r_rec.slot_eyes[sr].or_else(|| frame_eye_for(fr));
+                Some((parsed, copy_eye, raw))
             } else {
                 None
             }
