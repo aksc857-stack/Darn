@@ -143,6 +143,8 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title's image wherever its look is watched, whoever turns the camera: the mouse here ([`BASE`] as well), a pad alone, or TrueKeys.
+static WATCHED: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -158,7 +160,44 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+/// When it last ran and did not leave the camera alone, whoever turns it ([`looked`]).
+static LOOKED_US: AtomicU64 = AtomicU64::new(0);
+static LATCH: std::sync::Mutex<(usize, u64, u32, [f32; 2])> = std::sync::Mutex::new(NOTHING);
+const NOTHING: (usize, u64, u32, [f32; 2]) = (0, 0, 0, [0.0; 2]);
+/// Counts taken and not handed out yet ([`smoothed`]).
+static PENDING: std::sync::Mutex<[f32; 2]> = std::sync::Mutex::new([0.0; 2]);
+/// `DARNER_MOUSE_CAMERA_SMOOTH_MS` (0 to 50; 0, off, by itself): over so long a turn is spread, for a mouse that tells of itself less often
+/// than the game draws. Nothing is lost.
+static SMOOTH_MS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| number("DARNER_MOUSE_CAMERA_SMOOTH_MS").map_or(0.0, |n| n.clamp(0.0, 50.0)));
+/// `DARNER_ADS_SENS` (0.1 to 2; 1 by itself): how fast the mouse turns the camera while a weapon is aimed on foot, by how fast it does otherwise.
+static AIMED: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| number("DARNER_ADS_SENS").map_or(1.0, |n| n.clamp(0.1, 2.0)));
+/// A weapon is aimed on foot now.
+static AIMING: AtomicBool = AtomicBool::new(false);
+
+fn number(name: &str) -> Option<f32> {
+    std::env::var(name).ok()?.trim().parse().ok().filter(|n: &f32| n.is_finite())
+}
+
+/// `weapon`: is there one in the player's hands? Asked only if it counts.
+pub(crate) fn set_aiming(on: bool, weapon: impl FnOnce() -> bool) {
+    AIMING.store(on && *AIMED != 1.0 && weapon(), Ordering::Relaxed);
+}
+
+/// The share of what is `pending` and has come now to hand out `elapsed` µs after the last.
+fn smoothed(pending: &mut [f32; 2], came: [i32; 2], elapsed: u64, over_ms: f32) -> [f32; 2] {
+    let share = if over_ms > 0.0 { 1.0 - (-(elapsed as f32) / (over_ms * 1000.0)).exp() } else { 1.0 };
+    let mut out = [0.0; 2];
+    for ((pending, came), out) in pending.iter_mut().zip(came).zip(&mut out) {
+        *pending += came as f32;
+        *out = *pending * share;
+        *pending -= *out;
+        // (The last hundredth of a count.)
+        if pending.abs() < 0.01 {
+            *pending = 0.0;
+        }
+    }
+    out
+}
 /// The window raw input was registered for (fallback path when dedicated raw thread is off).
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// True while the dedicated `HWND_MESSAGE` raw-input thread has registered mouse
@@ -191,18 +230,56 @@ pub fn installed() -> bool {
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and its
-/// `NativeAim` not off.
+/// `NativeAim` not off. Otherwise it only watches: Frame Warp has to know when
+/// the player looks, with a pad too. (TrueKeys has a hook of its own, which
+/// tells: [`looked`].)
 ///
 /// # Safety
 /// As [`install`].
 pub(super) unsafe fn install_asked(base: usize) {
-    let Some(aim) = crate::mnk::aim_settings() else { return };
-    if !aim.native {
+    let aim = crate::mnk::aim_settings();
+    if aim.as_ref().is_some_and(|aim| !aim.native) {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
     }
+    let Some(aim) = aim.filter(|aim| aim.native) else {
+        if !crate::truekeys::on() {
+            // SAFETY: the caller's promise.
+            unsafe { watch(base) };
+        }
+        return;
+    };
     // SAFETY: the caller's promise.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+}
+
+/// The look hook that changes nothing: the mouse stays where it is.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn watch(base: usize) {
+    // SAFETY: the caller's promise.
+    match unsafe { hook(base) } {
+        Ok(()) => tracing::info!("camera: the title's look is watched, and not changed"),
+        Err(e) => tracing::warn!("camera: the title's look is not watched, so Frame Warp has nothing to turn: {e}"),
+    }
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook(base: usize) -> Result<(), String> {
+    let stub = callhook::after_stub(look_returned).map_err(|e| format!("its return stub was not made: {e}"))?;
+    AFTER.store(stub, Ordering::Relaxed);
+    WATCHED.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) }.map_err(|e| {
+        WATCHED.store(0, Ordering::Release);
+        format!("the look's entry is not the code expected: {e}")
+    })
+}
+
+/// Somebody else's hook (TrueKeys') tells of the look in the title at `base` ([`looked`]).
+pub(crate) fn watched_elsewhere(base: usize) {
+    WATCHED.store(base, Ordering::Release);
 }
 
 /// Installs the look hook: `base` the title's image;
@@ -215,17 +292,9 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
-    let stub = match callhook::after_stub(look_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!("mouse aiming: not in, its return stub was not made: {e}");
-            return;
-        }
-    };
-    AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
-    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+    // SAFETY: the caller's promise.
+    match unsafe { hook(base) } {
         Ok(()) => {
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
@@ -241,7 +310,7 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
-            tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
+            tracing::warn!("mouse aiming: not in, {e}");
         }
     }
 }
@@ -257,12 +326,11 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: the stub's return-address slot.
-    unsafe { *slot = ret };
+/// The title's look ran on `block`: whether it left this one alone, and whether it left all of them alone in this tick.
+///
+/// # Safety
+/// `block` is a live `LookInputBlock` the look just filled.
+pub(crate) unsafe fn looked(block: u64, now_ms: u32) -> (bool, bool) {
     // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
@@ -276,13 +344,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
-    let base = BASE.load(Ordering::Relaxed);
-    // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
-    let now_ms = if base != 0 {
-        unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
-    } else {
-        0
-    };
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts.
     let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -292,6 +353,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
+    if !block_locked {
+        LOOKED_US.store(now_us(), Ordering::Relaxed);
+    }
+    (block_locked, locked)
+}
+
+unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the stub's return-address slot.
+    unsafe { *slot = ret };
+    let base = WATCHED.load(Ordering::Relaxed);
+    // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
+    let now_ms = if base != 0 { unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() } } else { 0 };
+    // SAFETY: the live `LookInputBlock` the look just filled.
+    let (block_locked, locked) = unsafe { looked(block, now_ms) };
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     if block_locked {
         if locked {
             discard_raw();
@@ -299,7 +380,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
 
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * if AIMING.load(Ordering::Relaxed) { *AIMED } else { 1.0 };
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
@@ -307,11 +388,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
-    let (dx, dy) = take_delta(block as usize, now_ms);
+    let [dx, dy] = take_delta(block as usize, now_ms);
     if let Some(told) = crate::aim::told() {
         (told.taken)([sens * sx, if inv_y { sens } else { -sens } * sy]);
     }
-    if dx == 0 && dy == 0 {
+    if dx == 0.0 && dy == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -319,8 +400,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if inv_y { dy } else { -dy } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -385,7 +466,7 @@ impl TickLock {
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
+fn take_delta(block: usize, engine_ms: u32) -> [f32; 2] {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !CAPTURED.load(Ordering::Relaxed)
@@ -394,19 +475,21 @@ fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
         || radial_wheel_active()
     {
         discard_raw();
-        return (0, 0);
+        return [0.0; 2];
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
+    let (last_block, last_us, last_ms, last_turn) = *latch;
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
-        return (last_dx, last_dy);
+        return last_turn;
     }
     let Some((dx, dy)) = RAW_DELTA.take(last, now) else {
-        *latch = (0, 0, 0, 0, 0);
-        return (0, 0);
+        *latch = NOTHING;
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 2];
+        return [0.0; 2];
     };
-    *latch = (block, now, engine_ms, dx, dy);
-    (dx, dy)
+    let turn = smoothed(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()), [dx, dy], now.saturating_sub(last), *SMOOTH_MS);
+    *latch = (block, now, engine_ms, turn);
+    turn
 }
 
 /// Temporarily yields 1:1 mouse camera look to the analog right stick
@@ -447,7 +530,8 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
 
 fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    *latch = (0, 0, 0, 0, 0);
+    *latch = NOTHING;
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 2];
     RAW_DELTA.clear();
     drop(latch);
     if let Some(told) = crate::aim::told() {
@@ -457,7 +541,7 @@ fn discard_raw() {
 
 /// The game asked for its camera's look a moment ago, and did not leave it off.
 pub(crate) fn looks_now() -> bool {
-    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    let last = LOOKED_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) < MINIGAME_LOCK_US && !LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed)
 }
 
@@ -909,7 +993,16 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    wheel_at(BASE.load(Ordering::Acquire))
+}
+
+/// The same wherever the look is watched.
+pub(crate) fn wheel_shows() -> bool {
+    wheel_at(WATCHED.load(Ordering::Acquire))
+}
+
+/// `base`: the title's image, or nought.
+pub(crate) fn wheel_at(base: usize) -> bool {
     if base == 0 || map_active() {
         return false;
     }
@@ -986,10 +1079,19 @@ pub fn menu_or_paused() -> Option<&'static str> {
     if base == 0 {
         return None;
     }
-    if map_active() {
+    // SAFETY: `BASE` is the title's image.
+    unsafe { screen_shown(base) }
+}
+
+/// The screen of the title's that is there in place of the world, if any; its map also when TrueKeys has it.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub(crate) unsafe fn screen_shown(base: usize) -> Option<&'static str> {
+    if crate::menumouse::map_open() {
         return Some("map");
     }
-    // SAFETY: `BASE` is the title's image.
+    // SAFETY: the caller's promise.
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0 {
@@ -1872,6 +1974,28 @@ unsafe fn install_menus(base: usize) {
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
+    /// Without a mouse of ours too ([`super::BASE`] stays nought): a pad alone, or TrueKeys.
+    #[test]
+    fn a_look_that_is_only_watched_says_that_the_player_looks() {
+        if !crate::alone(concat!(module_path!(), "::a_look_that_is_only_watched_says_that_the_player_looks"), &[]) {
+            return;
+        }
+        let mut block = [0u32; 0x100];
+        for at in [0x20, 0x24, 0x30, 0x34] {
+            block[at / 4] = 1.0f32.to_bits();
+        }
+        let look = |block: &[u32; 0x100], ms| unsafe { super::looked(block.as_ptr() as u64, ms) };
+        // The game leaves the camera alone.
+        look(&block, 10);
+        assert!(!crate::aim::looks());
+        block[0x34c / 4] = 1;
+        assert_eq!(look(&block, 20), (false, false));
+        assert!(crate::aim::looks() && !super::installed());
+        // For as long as it is asked for.
+        std::thread::sleep(std::time::Duration::from_micros(super::MINIGAME_LOCK_US + 20_000));
+        assert!(!crate::aim::looks());
+    }
+
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {
         let motion = super::LookMotion::new();
@@ -1885,6 +2009,17 @@ mod tests {
             assert_eq!(motion.take(now, now + 1), Some((0, 0)));
             last = now;
         }
+    }
+
+    #[test]
+    fn a_spread_turn_is_whole_in_the_end_and_without_that_there_at_once() {
+        let mut pending = [0.0; 2];
+        assert_eq!(super::smoothed(&mut pending, [16, -3], 7_000, 0.0), [16.0, -3.0]);
+        assert_eq!(pending, [0.0; 2]);
+        let first = super::smoothed(&mut pending, [16, 0], 7_000, 8.0)[0];
+        assert!(first > 0.0 && first < 16.0, "{first}");
+        let all = first + (0..40).map(|_| super::smoothed(&mut pending, [0, 0], 7_000, 8.0)[0]).sum::<f32>();
+        assert!((all - 16.0).abs() < 0.02 && pending == [0.0; 2], "{all}");
     }
 
     #[test]

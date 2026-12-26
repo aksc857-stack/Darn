@@ -446,6 +446,22 @@ pub struct CopyBack {
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
+/// The reflections' two lists of tiles (`darner-pc` `engine/reflection_tiles.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality, each from the object its slot holds.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`darner_hle::rainrange`): where the layer copies it and the two reads
@@ -657,6 +673,10 @@ pub struct MipCounts {
 /// changes take.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsManager {
+    /// No-argument initializer that resets the first four world LOD floats.
+    pub lod_init: Function,
+    /// First float only. The settings apply stores block +0x524 (`object_detail_distance`) here.
+    pub world_lod: usize,
     /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
     /// block (0x6F8 bytes) over the manager's current one and applies it. The
     /// only writer of the current block: the boot preset, the pending and the
@@ -1440,6 +1460,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub reflection_tiles: Option<ReflectionTiles>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1961,6 +1982,14 @@ const HOOKS: &[Hooks] = &[Hooks {
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
     settings: Some(SettingsManager {
+        // World scale identified by ToLIManl/VIctory-Hydra, Stage 14 (VODKA 95f17e2f).
+        // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
+        lod_init: Function {
+            rva: 0x1DF_5040,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
+            rip_relative: &[9],
+        },
+        world_lod: 0x0A15_E200,
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
@@ -2206,6 +2235,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+    }),
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.

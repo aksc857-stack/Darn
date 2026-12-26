@@ -64,6 +64,8 @@ struct State {
     output: Option<(u32, u32)>,
     /// What of the engine's own the player changed, and the engine has not heard of.
     changed: Vec<&'static str>,
+    /// Last `object_detail_distance` written into a settings block, restored if world LOD init resets it to `1.0`.
+    applied_lod: Option<f32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -263,12 +265,23 @@ pub fn load(path: PathBuf) {
     darner_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    if watched_start(&path) {
+        crate::render::watch_the_card();
+        tracing::info!("the card was lost lately: this start writes down what it is at, which costs a little speed (DARNER_D3D12_DRED=0: not)");
+    }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
-    *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
+    *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new(), applied_lod: None });
+}
+
+/// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
+/// game. Writes nothing.
+pub fn of_the_card(path: &Path) {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    options(path, &file::File::parse(&text)).iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
 }
 
 /// What the player should know of the file.
@@ -283,14 +296,39 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
-/// The card's device is gone, and this option, which is on, may be why: the next start turns it off. (The program ends now.)
+/// The card's device is gone, and this option, which is on or raised, may be why: the next start turns it off, or has it at its default where it has no
+/// "off". (The program ends now.)
 pub(crate) fn off_after_loss(key: &str) {
     // (Whoever has the settings now may never give them back.)
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
     match std::fs::write(&path, key) {
-        Ok(()) => tracing::warn!("settings: the card was lost with {key} on: the next start turns it off"),
+        Ok(()) => tracing::warn!("settings: the card was lost with {key} on or raised: the next start is without it"),
         Err(e) => tracing::warn!("settings: the card was lost with {key} on, which the next start does not know: {e}"),
     }
+}
+
+/// Beside the settings: how many starts are still to write down what the card is at.
+fn watch(path: &Path) -> PathBuf {
+    path.with_file_name("watch-the-card.txt")
+}
+
+/// The card's device is gone: the next starts write down what it is at. (The program ends now.)
+pub(crate) fn watch_next_starts() {
+    /// A card that is lost once in a while is not lost in the very next start.
+    const STARTS: &str = "3";
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
+    if let Err(e) = std::fs::write(&path, STARTS) {
+        tracing::warn!("settings: the next starts do not know that the card was lost: {e}");
+    }
+}
+
+/// Whether this start is one of those, and one less is to come.
+fn watched_start(path: &Path) -> bool {
+    let path = watch(path);
+    let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
+    let kept = if left > 1 { std::fs::write(&path, (left - 1).to_string()) } else { std::fs::remove_file(&path) };
+    // (If the count can't go down, no start is one: it would never end.)
+    left > 0 && kept.is_ok()
 }
 
 /// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
@@ -300,11 +338,19 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
         tracing::warn!("settings: {} stays: {e}", loss(path).display());
     }
     let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
-    o.pick = choice(o.def, "off")?;
-    let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
+    let (to, said) = match choice(o.def, "off") {
+        Some(off) => {
+            o.pick = off;
+            ("off", format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label))
+        }
+        None => {
+            o.pick = None;
+            ("default", format!("{} is back at its default: the graphics card stopped with it raised in the last run. You can raise it again here.", o.def.label))
+        }
+    };
     tracing::warn!("settings: {said}");
-    if let Err(e) = keep(path, o.def, "off") {
-        tracing::warn!("settings: {} = off is not kept: {e}", o.def.key);
+    if let Err(e) = keep(path, o.def, to) {
+        tracing::warn!("settings: {} = {to} is not kept: {e}", o.def.key);
     }
     Some((o.def.key, said))
 }
@@ -315,16 +361,17 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
 fn tell(o: &Opt) {
     let value = o.value();
     match o.def.target {
-        // (The engine counts its time by the field; how long a frame really takes is the renderer's.)
-        Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(value.map(|v| v.round() as u32)),
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
+        Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
+        Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),
+        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
@@ -345,6 +392,7 @@ fn tell(o: &Opt) {
         Target::UpscalerScale => crate::render::upscaler::ask_part(value),
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
+        Target::RrRaw => crate::render::rr::ask_raw(value == Some(1.0)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
         Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
         Target::Sharpening => crate::render::sharpen::ask(value),
@@ -647,6 +695,9 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
+            if o.def.key == "object_detail_distance" {
+                s.applied_lod = Some(now.unwrap_or(was) as f32);
+            }
         }
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
@@ -659,6 +710,16 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         }
     }
     first.then(|| ours.join(", "))
+}
+
+/// The most frames a second in these settings.
+///
+/// # Safety
+/// As for [`applying`].
+unsafe fn rate(block: Block) -> Option<u32> {
+    let def = SETTINGS.iter().find(|def| def.key == "frame_rate")?;
+    // SAFETY: by contract.
+    unsafe { block.has(def.target) }.map(|v| v as u32)
 }
 
 /// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
@@ -684,12 +745,49 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
 
 static BASE: OnceLock<usize> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static LOD_INIT: AtomicUsize = AtomicUsize::new(0);
+static WORLD_LOD: AtomicUsize = AtomicUsize::new(0);
+static CHECK_DRAW: AtomicBool = AtomicBool::new(false);
+
+/// Restores `world` from `1.0` back to the last applied `object_detail_distance` when owned by saved/live settings.
+fn restore_world_lod(s: &State, world: &mut f32) -> Option<f32> {
+    let owned = s.opts.iter().any(|o| matches!(o.def.key, "draw_distance" | "object_detail_distance") && o.value().is_some());
+    let lod = s.applied_lod?;
+    if owned && *world == 1.0 && lod != 1.0 && lod > 0.0 && lod <= 4.0 {
+        *world = lod;
+        Some(lod)
+    } else {
+        None
+    }
+}
+
+/// Hooks the title's world LOD initializer (`0x1DF5040`) so a saved `draw_distance` / `object_detail_distance`
+/// is not silently reset to `1.0` when the world finishes initializing.
+extern "system" fn lod_init() {
+    // SAFETY: the checked initializer takes no arguments.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(LOD_INIT.load(Acquire)) };
+    original();
+    let at = WORLD_LOD.load(Acquire);
+    if at != 0 {
+        let restored = state().as_ref().and_then(|s| {
+            // SAFETY: hash-checked aligned float owned by this initializer on the startup thread.
+            unsafe { restore_world_lod(s, &mut *(at as *mut f32)) }
+        });
+        if let Some(v) = restored {
+            tracing::info!("settings: restored object_detail_distance = {v} after world LOD initialization");
+        }
+        CHECK_DRAW.store(true, Release);
+    }
+}
 
 extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
     let told = state().as_mut().map(|s| {
         let given = s.opts.iter().any(|o| o.def.at_launch() && o.value().is_some());
         // SAFETY: the engine's settings, which it is about to copy.
-        let said = unsafe { applying(s, Block(block)) };
+        let (said, rate) = unsafe { (applying(s, Block(block)), rate(Block(block))) };
+        // (How long a frame takes is the renderer's. The engine counts its time by this field from now on, and not from when the player chose: before
+        // the world is there that can be long ago, and with more frames than the field says its time would run too fast.)
+        crate::render::frames::limit(rate);
         (said, s.output.filter(|_| !given))
     });
     if let Some((Some(said), output)) = told {
@@ -746,6 +844,9 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
         let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
+        if key == "object_detail_distance" {
+            s.applied_lod = Some(v as f32);
+        }
         given.push(format!("{key} = {}", o.text(v)));
     }
     given.join(", ")
@@ -754,6 +855,20 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
+    engine::finer::frame();
+    crate::system::frame();
+    if CHECK_DRAW.swap(false, AcqRel) {
+        let at = WORLD_LOD.load(Acquire);
+        if at != 0 {
+            let restored = state().as_ref().and_then(|s| {
+                // SAFETY: hash-checked world LOD float in the loaded title image.
+                unsafe { restore_world_lod(s, &mut *(at as *mut f32)) }
+            });
+            if let Some(v) = restored {
+                tracing::info!("settings: restored object_detail_distance = {v} on frame check");
+            }
+        }
+    }
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
         && settled(
@@ -827,6 +942,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             if let Some(why) = why {
                 tracing::warn!("settings: {why}: it is {w}x{h}");
             }
+        }
+        WORLD_LOD.store(base + manager.world_lod, Release);
+        if let Err(e) = darner_loader::detour(base + manager.lod_init.rva, manager.lod_init.entry, manager.lod_init.rip_relative, lod_init as *const () as usize, &LOD_INIT) {
+            tracing::warn!("settings: world LOD initialization hook unavailable at +{:#x}: {e}", manager.lod_init.rva);
         }
         let ours = [(f, apply as *const () as usize, &ORIGINAL), (&manager.needs_update, asked as *const () as usize, &ASKED)];
         for (f, ours, original) in ours {
@@ -910,6 +1029,24 @@ mod tests {
         }
     }
 
+    /// Else a card that has such memory by NVIDIA's driver alone is refused where the pipelines are made, and every one is made in the game.
+    #[test]
+    fn who_only_compiles_hears_of_the_cards_memory_and_writes_nothing() {
+        let folder = std::env::temp_dir().join(format!("hustler-compiles-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        for (text, on) in [("[picture]\nnvapi_cvv = on\n", true), ("nvapi_cvv = off\n", false), ("nvapi_cvv = on\n", true), ("frame_rate = 60\n", false)] {
+            std::fs::write(&path, text).unwrap();
+            of_the_card(&path);
+            assert_eq!(crate::render::cvv::asked(), on, "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_file(&path).unwrap();
+        of_the_card(&path);
+        assert!(!path.exists() && !crate::render::cvv::asked());
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
     #[test]
     fn the_log_names_what_cannot_be_done_yet() {
         let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
@@ -941,7 +1078,7 @@ mod tests {
         // The names from before.
         let mut all = opts("lod_scale = 2\ndraw_scale = 50%\n");
         assert_eq!((opt(&mut all, "object_detail_distance").value(), opt(&mut all, "draw_distance").value()), (Some(2.0), Some(0.5)));
-        assert!(!anothers_key("who"));
+        assert!(!anothers_key("who") && anothers_key("language"));
     }
 
     #[test]
@@ -1005,12 +1142,13 @@ mod tests {
                 b.put(0x638, Kind::Bool, 0.0);
             };
             fill();
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new(), applied_lod: None };
             opt(&mut s.opts, "draw_distance").env = Some(0.5);
             let said = applying(&mut s, b).unwrap();
             assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
             let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} {b}");
             near(b.get(rate.0, rate.1), 60.0);
+            assert_eq!(super::rate(b), Some(60));
             near(b.get(lod.0, lod.1), 0.5);
             near(b.get(grass.0, grass.1), 0.25);
             near(b.get(small.0, small.1), 1.25);
@@ -1023,7 +1161,7 @@ mod tests {
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
             // As large as the interface's picture: it needs none.
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
@@ -1053,7 +1191,7 @@ mod tests {
         put("frame_rate", 30.0);
         put("object_detail_distance", 1.0);
         put("small_cull_threshold", 1.0);
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new() };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new(), applied_lod: None };
         // SAFETY: as above.
         let turn = |s: &mut State| unsafe { changing(s, block) };
         // (What the engine had by itself is known from its first settings.)
@@ -1069,6 +1207,9 @@ mod tests {
         };
         pick(&mut s, "frame_rate", "default");
         assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
+        // (Nothing chosen is a limit too: the engine's own.)
+        // SAFETY: as above.
+        assert_eq!(unsafe { rate(block) }, Some(30));
         // How far things are drawn is three fields, except what the player has set by itself.
         pick(&mut s, "draw_distance", "50%");
         pick(&mut s, "small_cull_threshold", "4");
@@ -1103,6 +1244,20 @@ mod tests {
     }
 
     #[test]
+    fn the_starts_after_a_lost_card_are_watched_and_then_no_more() {
+        let at = std::env::temp_dir().join(format!("hustler-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        assert!(!watched_start(&path));
+        std::fs::write(watch(&path), "3").unwrap();
+        assert_eq!([(); 5].map(|_| watched_start(&path)), [true, true, true, false, false]);
+        assert!(!watch(&path).exists());
+        std::fs::write(watch(&path), "what").unwrap();
+        assert!(!watched_start(&path));
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
     fn what_the_card_was_lost_with_is_off_at_the_next_start_and_only_then() {
         let at = std::env::temp_dir().join(format!("hustler-lost-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
@@ -1122,6 +1277,19 @@ mod tests {
         keep(&path, SETTINGS.iter().find(|d| d.key == "neural_rendering").unwrap(), "on").unwrap();
         assert_eq!(start(), (None, Some(1.0)));
         assert!(std::fs::read_to_string(&path).unwrap().contains("vignette = on"));
+        // One without an "off" goes back to its default; at its default it stays, and nothing is said.
+        std::fs::write(&path, "rt_local_shadows = ultra\nvignette = on\n").unwrap();
+        let start = || {
+            std::fs::write(loss(&path), "rt_local_shadows").unwrap();
+            let mut opts = options(&path, &file::File::parse(&std::fs::read_to_string(&path).unwrap()));
+            let off = without_what_lost_the_card(&path, &mut opts);
+            (off, opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
+        };
+        let (off, value) = start();
+        assert!(off.is_some_and(|(key, said)| key == "rt_local_shadows" && said.contains("back at its default")) && value.is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("rt_local_shadows = default") && text.contains("vignette = on"), "{text}");
+        assert_eq!(start(), (None, None));
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -1133,5 +1301,54 @@ mod tests {
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
         assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+    }
+
+    #[test]
+    fn world_lod_restores_saved_draw_distance_and_tracks_live_edits() {
+        let mut raw = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = Block(raw.as_mut_ptr().cast());
+        let lod_target = setting("object_detail_distance").target;
+        // SAFETY: `raw` is a full-sized aligned settings block.
+        unsafe { block.takes(lod_target, 1.0) };
+
+        // 1. Default draw_distance leaves world_lod untouched.
+        let mut s_def = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = default\n"), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe { applying(&mut s_def, block) };
+        let mut world = 1.0f32;
+        assert_eq!(restore_world_lod(&s_def, &mut world), None);
+        assert_eq!(world, 1.0);
+
+        // 2. Saved draw_distance = 60% restores world_lod when reset to 1.0 by world LOD init.
+        // SAFETY: as above.
+        unsafe { block.takes(lod_target, 1.0) };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = 60%\n"), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe { applying(&mut s, block) };
+        assert_eq!(s.applied_lod, Some(0.6));
+        world = 1.0;
+        assert_eq!(restore_world_lod(&s, &mut world), Some(0.6));
+        assert_eq!(world, 0.6);
+        // Second call when already restored (not 1.0) is a no-op.
+        assert_eq!(restore_world_lod(&s, &mut world), None);
+
+        // 3. Sequence: live F1 edit to 80% updates applied_lod; releasing to default stops overriding.
+        let pick_80 = choice(setting("draw_distance"), "80%").unwrap();
+        opt(&mut s.opts, "draw_distance").pick = pick_80;
+        s.changed.push("draw_distance");
+        // SAFETY: as above.
+        unsafe { changing(&mut s, block) };
+        assert_eq!(s.applied_lod, Some(0.8));
+        world = 1.0;
+        assert_eq!(restore_world_lod(&s, &mut world), Some(0.8));
+        assert_eq!(world, 0.8);
+
+        opt(&mut s.opts, "draw_distance").pick = None;
+        s.changed.push("draw_distance");
+        // SAFETY: as above.
+        unsafe { changing(&mut s, block) };
+        world = 1.0;
+        assert_eq!(restore_world_lod(&s, &mut world), None);
+        assert_eq!(world, 1.0);
     }
 }

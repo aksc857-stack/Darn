@@ -55,8 +55,13 @@ struct Choice {
     part: u32,
 }
 
-/// How much is drawn if nothing is said.
+/// How much is drawn if nothing is said. (F1 names it in `Target::layer_default`.)
 const PART: f32 = 2.0 / 3.0;
+
+pub(crate) fn part_unsaid() -> f64 {
+    f64::from(PART)
+}
+
 const NOTHING: u32 = u32::MAX;
 /// The number of the choice in the settings.
 static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
@@ -120,6 +125,11 @@ pub(crate) fn own_part() -> u32 {
     if taken.who == Who::Own { taken.part } else { crate::scale::wished() }
 }
 
+/// How much of the output's width and height is drawn now, whoever makes it as large as that. (All of it before the engine has asked.)
+pub(crate) fn drawn_part() -> f32 {
+    (*held(&TAKEN)).map_or(1.0, |taken| f32::from_bits(taken.part))
+}
+
 /// Who does it now.
 pub(crate) fn who() -> Who {
     taken().who
@@ -129,6 +139,11 @@ pub(crate) fn who() -> Who {
 pub(super) fn is_dlss() -> bool {
     let taken = *held(&TAKEN);
     taken.unwrap_or_else(asked).who == Who::Dlss
+}
+
+/// The engine makes its picture as large as the screen by itself. (Not before it has asked.)
+pub(super) fn is_own() -> bool {
+    (*held(&TAKEN)).is_some_and(|taken| taken.who == Who::Own)
 }
 
 /// Which one in the place of the engine's own it has, and the size it draws in for a picture so large (none: its own, or nobody has asked yet).

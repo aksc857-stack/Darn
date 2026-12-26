@@ -10,6 +10,7 @@ use darner_game::hooks::{Function, Hooks};
 pub mod budget;
 pub mod crowds;
 pub mod cutscene_bars;
+pub mod finer;
 pub mod effects;
 pub mod first_person;
 mod instance_list;
@@ -20,6 +21,7 @@ mod rain_range;
 mod ranges;
 mod record_guard;
 mod record_room;
+mod reflection_tiles;
 pub mod shapes;
 mod small;
 mod tables;
@@ -90,9 +92,12 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
+        reflection_tiles::install(base, hooks)?;
         weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { finer::install(base) };
     // (Ends of the game players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);

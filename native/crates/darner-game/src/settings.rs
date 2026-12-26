@@ -46,6 +46,8 @@ pub enum Target {
     Sharpening,
     /// How much brighter or darker the finished picture is under the interface, in EV: -2 to 2.
     Exposure,
+    /// How warm the finished picture is under the interface: -1 (blue) to 1 (yellow).
+    Warmth,
     /// Where the radar lies on a picture wider than the interface: 0 in the interface's corner, 1 in the picture's.
     HudPlacement,
     /// How large the radar is: 0.5 to 1.5 of its usual size.
@@ -61,6 +63,8 @@ pub enum Target {
     DlssPreset,
     /// Ray Reconstruction's (4 D, 5 E); not chosen: the library's own choice.
     RrPreset,
+    /// The raw forms of the programs behind the reflections, for Ray Reconstruction: 0 off, 1 on.
+    RrRaw,
     /// The player's own build of FSR 4's upscaler in the place of AMD's: 0 off, 1 on.
     Fsr4Int8,
     /// DLSS 5 neural rendering on the finished picture
@@ -74,6 +78,10 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`darner_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Fewer of the title's frames where the finished ones, generated ones too, would be more than the screen shows: 0 off, 1 on.
+    UnderScreen,
+    /// Textures loaded for the screen's size and at every speed: 0 as the engine does it, 1 so.
+    SharperTextures,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`darner_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -132,7 +140,7 @@ pub enum Ours {
     PauseIdle,
     /// The title's render and recording threads stand as high as its job threads.
     RecordSide,
-    /// Films before the world: 0 all play, 1 those that play once are left out, 2 the others as well.
+    /// Films before the world: 0 all play, 1 the first of a run is left out, 2 those that begin again as well.
     SkipIntro,
     /// The start screen is answered for the player.
     SkipStart,
@@ -165,11 +173,13 @@ impl Target {
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Warmth => Some("0%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("m, k at native"),
             Target::RrPreset => Some("auto"),
+            Target::RrRaw => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -180,6 +190,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             // (No other generator is in this program.)
             Target::FrameGenerator => Some("dlss"),
+            Target::UnderScreen | Target::SharperTextures => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -208,6 +219,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::Warmth
             | Target::HudPlacement
             | Target::HudScale
             | Target::NvapiCvv
@@ -215,11 +227,14 @@ impl Target {
             | Target::RayReconstruction
             | Target::DlssPreset
             | Target::RrPreset
+            | Target::RrRaw
             | Target::Fsr4Int8
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::UnderScreen
+            | Target::SharperTextures
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -607,10 +622,10 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 }
 
 /// Keys other programs that share the file keep there, which this one has nothing for: they stay as they are, and nobody is warned of them.
-/// (`bind_` and `macro_`: buttons of the pad.)
+/// (`language`: that of the menu, which ours keeps in a file of its own. `bind_` and `macro_`: buttons of the pad.)
 pub fn anothers_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    ["pipeline_cache_dir", "keep_graphics_pipelines"].contains(&key.as_str())
+    ["language", "pipeline_cache_dir", "keep_graphics_pipelines"].contains(&key.as_str())
         || key.starts_with("bind_")
         || key.starts_with("macro_")
 }
@@ -651,9 +666,11 @@ pub const SETTINGS: &[Setting] = &[
             c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -780,6 +797,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("DARNER_RR_PRESET"),
     },
     Setting {
+        key: "rr_raw",
+        page: Page::Picture,
+        label: "Raw reflections (Beer RR)",
+        about: "Ray Reconstruction gets every reflection ray of a frame as it is, each with random numbers of its own. Costs frames.",
+        target: Target::RrRaw,
+        choices: SWITCH,
+        when: When::Start("its programs are made before the game begins"),
+        env: Some("DARNER_RR_RAW"),
+    },
+    Setting {
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model",
@@ -840,6 +867,34 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("DARNER_HUD_SCALE"),
     },
     Setting {
+        key: "color_temperature",
+        page: Page::Picture,
+        label: "Color temperature",
+        about: "Makes the finished picture cooler (below 0: less yellow, more blue) or warmer, not the interface over it.",
+        target: Target::Warmth,
+        choices: &[
+            c("-100%", -1.0),
+            c("-80%", -0.8),
+            c("-60%", -0.6),
+            c("-50%", -0.5),
+            c("-40%", -0.4),
+            c("-30%", -0.3),
+            c("-20%", -0.2),
+            c("-10%", -0.1),
+            c("0%", 0.0),
+            c("+10%", 0.1),
+            c("+20%", 0.2),
+            c("+30%", 0.3),
+            c("+40%", 0.4),
+            c("+50%", 0.5),
+            c("+60%", 0.6),
+            c("+80%", 0.8),
+            c("+100%", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",
@@ -867,7 +922,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x with DLSS where the card can; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x with DLSS where the card can; FSR is 2x). Needs DLSS or FSR as the upscaler.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -877,11 +932,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside hustler.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker) or AMD FSR (2x on any card). XeSS is not in this program: it makes none.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("DARNER_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "stay_under_screen",
+        page: Page::Picture,
+        label: "Stay under the screen's rate",
+        about: "Holds the game back so that the finished frames, generated ones too, stay just under what the screen shows. Never under 30 real ones.",
+        target: Target::UnderScreen,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "reflex",
@@ -917,11 +982,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "For an NVIDIA card with Resizable BAR where Windows has no memory of the card the processor writes (RTX 20, or Windows before 11 24H2): NVIDIA's driver gives it. Changes nothing where Windows has it.",
+        about: "For an NVIDIA card with Resizable BAR where Windows has no memory of the card the processor writes (RTX 20, or Windows before 11 24H2): NVIDIA's driver gives it, which is faster than without. Changes nothing where Windows has it.",
         target: Target::NvapiCvv,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the card's memory is taken once, at the start"),
         env: Some("DARNER_CVV"),
+    },
+    Setting {
+        key: "sharper_textures",
+        page: Page::Picture,
+        label: "Sharper textures",
+        about: "Loads textures for the size of the screen, not of the smaller picture an upscaler starts from, and no longer holds them back at high speed. Takes more memory on the card.",
+        target: Target::SharperTextures,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "texture_detail",
@@ -1396,7 +1471,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title makes the scene they are traced in once, at start")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -1603,7 +1678,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || [(3440, 1440), (5120, 1440)].contains(&(w, h)), "{w}x{h}");
+                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440)].contains(&(w, h)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1611,6 +1686,8 @@ mod tests {
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
         assert_eq!(ui_plane(3840, 2400), (3878, 2424));
         assert_eq!(ui_plane(5120, 2160), (5171, 2182));
+        assert_eq!(ui_plane(3840, 1600), (5184, 2160));
+        assert_eq!(ui_plane(2560, 1080), (5120, 2160));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
@@ -1683,6 +1760,15 @@ mod tests {
             if let Some(env) = s.env {
                 assert!(SETTINGS[n + 1..].iter().all(|o| o.env != Some(env)), "{env}");
             }
+        }
+    }
+
+    /// A change of either while the game runs ended it for players.
+    #[test]
+    fn what_the_game_makes_once_waits_for_the_next_start() {
+        for key in ["reflection_quality", "rt_local_shadows"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.when, When::Start(_)), "{key}");
         }
     }
 

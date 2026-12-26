@@ -12,12 +12,16 @@ pub mod actions;
 pub mod aim;
 mod chord_gate;
 mod controls_ini;
+pub mod dualsense;
 mod engine;
+mod engine_haptics;
 mod feedback;
 pub mod flight;
 mod frame;
 mod generic;
+mod endpoint;
 mod haptics;
+mod speaker;
 pub mod hotkeys;
 pub mod impulse;
 mod joined;
@@ -28,6 +32,7 @@ mod menumouse;
 pub mod mnk;
 mod mouselook;
 mod native_actions;
+mod options;
 pub mod pad;
 pub mod pads;
 pub mod pad_bindings;
@@ -36,10 +41,12 @@ mod pointer;
 #[cfg(test)]
 mod program_tests;
 mod prompts;
+mod ps5_rumble;
 mod ps5_trigger;
 mod rumble;
 mod script;
 mod sdl;
+mod seat;
 mod stadia;
 pub mod strength;
 mod touchpad;
@@ -54,11 +61,9 @@ use std::sync::{Once, OnceLock};
 
 use darner_loader::LoadedImage;
 
-use feedback::Feedback;
+use feedback::{Feedback, Motors};
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
-pub use haptics::set_gain_db as set_haptics_gain_db;
-pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 
 /// The one build of the game that this is made for (BLAKE3).
@@ -129,6 +134,10 @@ pub fn last_pad_used() -> Option<bool> {
 
 static HOST: OnceLock<Host> = OnceLock::new();
 
+fn lock<T>(what: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn controls_ready() -> bool {
     HOST.get().is_some_and(|host| (host.controls_ready)())
 }
@@ -183,6 +192,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     strength::sync(|key| darners.get(key).cloned());
     strength::bind(|key| darners.get(key).cloned());
     ways::sync(|key| darners.get(key).cloned());
+    dualsense::begin();
     actions::bind(|key| darners.get(key).cloned());
     pads::start(darners.get("pad_buttons").map(String::as_str));
     impulse::start();
@@ -195,7 +205,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
             prompts::install(&image);
         }
         playstation::install_hook(base, image.info().size_of_image as usize);
-        haptics::install(base);
+        haptics::install(base, image.info().size_of_image as usize);
         mouselook::install_asked(base);
         if !truekeys::on() {
             linearlook::install(base, image.info().size_of_image as usize);

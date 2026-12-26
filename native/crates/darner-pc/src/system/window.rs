@@ -8,9 +8,12 @@ use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
+};
+use windows_sys::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, GCS_RESULTSTR, IACE_DEFAULT, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -82,6 +85,55 @@ pub(crate) fn covers(whole: bool) {
 /// A message of ours: it is to be as [`covers`] says.
 const COVERS: u32 = WM_APP + 0x850;
 
+/// Text is typed into a panel from now on, or no longer: only then does the player's input method (Chinese, Japanese, Korean) get the keys.
+pub(crate) fn takes_text(does: bool) {
+    if let Some(window) = ours() {
+        // (Its own thread changes it.)
+        // SAFETY: as in [`covers`].
+        unsafe { PostMessageA(window, TAKES_TEXT, does.into(), 0) };
+    }
+}
+
+/// A message of ours: as [`takes_text`] says.
+const TAKES_TEXT: u32 = WM_APP + 0x851;
+
+/// Gives a window of this thread the input method or takes it away. With it every letter comes as "in the making" and not as its key, and its list
+/// of words opens over the game.
+fn input_method(window: HWND, on: bool) {
+    // SAFETY: a window of this thread, and what Windows has for it, which is let go again.
+    unsafe {
+        ImmAssociateContextEx(window, std::ptr::null_mut(), if on { IACE_DEFAULT } else { 0 });
+        let context = ImmGetContext(window);
+        if on && !context.is_null() {
+            // (What is being written stands in the picture and not in its corner.)
+            let mut inside = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(window, &mut inside);
+            let at = POINT { x: inside.right / 3, y: inside.bottom / 8 };
+            ImmSetCompositionWindow(context, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, rcArea: inside });
+        }
+        if !context.is_null() {
+            ImmReleaseContext(window, context);
+        }
+    }
+}
+
+/// The words the input method has finished. (Asked for as they are: the window's own letters are those of one language.)
+fn finished(window: HWND) -> Option<String> {
+    // SAFETY: as in [`input_method`]; the letters go into a buffer of the size that is told.
+    unsafe {
+        let context = ImmGetContext(window);
+        if context.is_null() {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0).clamp(0, 4096) as u32;
+        let mut letters = vec![0u16; bytes as usize / 2];
+        let got = ImmGetCompositionStringW(context, GCS_RESULTSTR, letters.as_mut_ptr().cast(), letters.len() as u32 * 2);
+        ImmReleaseContext(window, context);
+        letters.truncate(got.max(0) as usize / 2);
+        Some(String::from_utf16_lossy(&letters)).filter(|text| !text.is_empty())
+    }
+}
+
 /// Presses a key and lets it go, the way Windows tells the window of it. (For scenes.)
 pub(crate) fn press(vk: u8) {
     const GONE_UP: isize = 0b11 << 30;
@@ -120,6 +172,40 @@ fn place(picture: [i32; 2], work: &RECT, frame: [i32; 2]) -> RECT {
     let [w, h] = [inside[0] + frame[0], inside[1] + frame[1]];
     let (left, top) = (work.left + (room[0] - w) / 2, work.top + (room[1] - h) / 2);
     RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// The place `to` that somebody pulls the window to by its `edge` (`WMSZ_`), with the inside in the shape of the pictures: black beside them is
+/// for nobody, and Streamline makes no pictures where there is some.
+fn in_shape(to: &RECT, edge: u32, picture: [i32; 2], frame: [i32; 2]) -> RECT {
+    let [w, h] = picture.map(|n| i64::from(n.max(1)));
+    let [across, down] = [size(to)[0] - frame[0], size(to)[1] - frame[1]].map(|n| i64::from(n.max(1)));
+    // (An edge says one of the two; a corner takes the larger one.)
+    let by_width = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => true,
+        WMSZ_TOP | WMSZ_BOTTOM => false,
+        _ => across * h >= down * w,
+    };
+    let [across, down] = if by_width { [across, (across * h / w).max(1)] } else { [(down * w / h).max(1), down] };
+    let [across, down] = [across as i32 + frame[0], down as i32 + frame[1]];
+    let mut r = *to;
+    match edge {
+        WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => r.left = r.right - across,
+        _ => r.right = r.left + across,
+    }
+    match edge {
+        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => r.top = r.bottom - down,
+        _ => r.bottom = r.top + down,
+    }
+    r
+}
+
+/// What the edges and the title of the window take, as it is now.
+fn frame_of(window: HWND) -> Option<[i32; 2]> {
+    let nothing = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let (mut all, mut inside) = (nothing, nothing);
+    // SAFETY: plain questions about the game's window.
+    let known = unsafe { GetWindowRect(window, &mut all) != 0 && GetClientRect(window, &mut inside) != 0 };
+    known.then(|| [size(&all)[0] - size(&inside)[0], size(&all)[1] - size(&inside)[1]])
 }
 
 /// A screen: all of it, and what the taskbar leaves of it.
@@ -183,6 +269,7 @@ fn says_screen(window: HWND) {
         (known.then_some(info), mode, at, GetSystemMetrics(SM_CMONITORS))
     };
     let Some(info) = known else { return };
+    crate::render::frames::screen_shows(mode.dmDisplayFrequency);
     /// (Windows' own name for it.)
     const MAIN: u32 = 1;
     let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
@@ -267,6 +354,7 @@ extern "system" fn create(
         WINDOW.store(window as isize, Release);
         super::comfort::dress(window);
         super::iconed(window);
+        input_method(window, false);
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
         says_screen(window);
     }
@@ -351,6 +439,17 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         }
         return Some(0);
     }
+    if message == TAKES_TEXT {
+        input_method(window, wparam != 0);
+        return Some(0);
+    }
+    // (Windows then sends the same once more letter by letter, which goes nowhere.)
+    if message == WM_IME_COMPOSITION
+        && lparam as u32 & GCS_RESULTSTR != 0
+        && let Some(text) = finished(window)
+    {
+        crate::panels::typed(text);
+    }
     crate::panels::pointer(window, message, wparam, lparam);
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
@@ -381,6 +480,13 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
                 cover(window, SWP_NOACTIVATE);
                 says_screen(window);
             }
+        }
+        WM_SIZING if !whole && lparam != 0 && !crate::render::stretches() && !picture().contains(&0) => {
+            let frame = frame_of(window)?;
+            // SAFETY: Windows sends the place it proposes along, to be changed.
+            let to = unsafe { &mut *(lparam as *mut RECT) };
+            *to = in_shape(to, wparam as u32, picture(), frame);
+            return Some(1);
         }
         // Windows holds this thread for as long as somebody moves an ordinary window or pulls at its edge. Meanwhile it says that it goes on.
         // SAFETY: plain calls for the game's window, on its own thread.
@@ -457,10 +563,56 @@ mod tests {
     }
 
     #[test]
+    fn a_window_pulled_at_an_edge_keeps_the_shape_of_the_picture() {
+        let of = |edge, l, t, r, b| {
+            let r = in_shape(&rect(l, t, r, b), edge, [2560, 1440], [16, 40]);
+            [r.left, r.top, r.right, r.bottom]
+        };
+        // An edge says one length, the other follows; the other sides stay.
+        assert_eq!(of(WMSZ_RIGHT, 100, 100, 1396, 500), [100, 100, 1396, 860]);
+        assert_eq!(of(WMSZ_LEFT, 100, 100, 1396, 500), [100, 100, 1396, 860]);
+        assert_eq!(of(WMSZ_BOTTOM, 100, 100, 500, 860), [100, 100, 1396, 860]);
+        assert_eq!(of(WMSZ_TOP, 100, 100, 500, 860), [100, 100, 1396, 860]);
+        // A corner: the larger one, and the corner across stays.
+        assert_eq!(of(WMSZ_BOTTOMRIGHT, 100, 100, 1396, 500), [100, 100, 1396, 860]);
+        assert_eq!(of(WMSZ_TOPLEFT, 100, 100, 1396, 500), [100, -260, 1396, 500]);
+        // Pulled to nothing.
+        let r = in_shape(&rect(0, 0, 10, 10), WMSZ_BOTTOMRIGHT, [2560, 1440], [16, 40]);
+        assert!(size(&r)[0] > 16 && size(&r)[1] > 40);
+    }
+
+    #[test]
     fn a_place_no_screen_shows_is_none_to_go_back_to() {
         let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
+    }
+
+    #[test]
+    fn the_input_method_is_there_only_while_text_is_typed() {
+        // SAFETY: a window of this thread, never shown, of a kind Windows has itself.
+        let window = unsafe {
+            let none = std::ptr::null_mut();
+            CreateWindowExA(0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), WS_POPUP, 0, 0, 640, 360, none, none, none, std::ptr::null())
+        };
+        assert!(!window.is_null());
+        let has = || {
+            // SAFETY: as above.
+            unsafe {
+                let context = ImmGetContext(window);
+                !context.is_null() && ImmReleaseContext(window, context) != 0
+            }
+        };
+        let at_first = has();
+        input_method(window, false);
+        assert!(!has());
+        assert_eq!(finished(window), None);
+        input_method(window, true);
+        // (A session without a desktop may have none to give.)
+        assert_eq!(has(), at_first);
+        assert_eq!(finished(window), None, "nothing was written");
+        // SAFETY: as above.
+        unsafe { DestroyWindow(window) };
     }
 
     #[test]

@@ -24,11 +24,13 @@ pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
 mod cached;
+mod carry;
 pub(crate) mod canvas;
 mod card;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;
+pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
 mod driver_profile;
@@ -57,6 +59,7 @@ pub(crate) mod engine;
 mod fast;
 mod field;
 pub(crate) mod figures;
+mod filling;
 mod finished;
 pub mod generate;
 mod given_back;
@@ -71,11 +74,14 @@ mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
+mod lead;
+mod lend;
 pub(crate) mod light;
 mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod limit;
 pub(crate) mod mapper;
+mod meanwhile;
 mod met;
 mod objects;
 mod on256;
@@ -93,12 +99,14 @@ pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
+pub(crate) mod promise;
 pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
 pub(crate) mod reflex;
 pub(crate) mod records;
+pub(crate) mod renewed;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
@@ -107,7 +115,9 @@ pub(crate) mod slow;
 pub(crate) mod space;
 mod start;
 mod stock;
+mod strangers;
 pub(crate) mod streamline;
+mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
@@ -115,6 +125,7 @@ pub mod upscaler;
 mod tokens;
 mod trial;
 mod usual;
+mod tick;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
@@ -140,7 +151,7 @@ pub(crate) fn choose_card(which: Option<usize>) {
     card::choose(which);
 }
 
-pub(crate) use canvas::meant_for;
+pub(crate) use canvas::{meant_for, stretches};
 pub(crate) use prepare::{ANEW, begins_again, set_threads as set_compile_threads};
 
 /// How far the engine's bars above and below its scenes are in is known from here on.
@@ -184,6 +195,11 @@ pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
 
+/// How far the card has come with what it was given, for a game that stands still.
+pub(crate) fn how_far() -> String {
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into())
+}
+
 /// How many bytes of memory the card has (0: there is no card yet).
 pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
@@ -194,6 +210,11 @@ pub(crate) fn card_memory_to_be() -> u64 {
     card::memory_of_the_first()
 }
 
+/// The card runs programs that trace rays (`true` while none is chosen).
+pub(crate) fn card_traces() -> bool {
+    card::traces()
+}
+
 /// The graphics cards of this PC by name, the fastest first.
 pub(crate) fn card_names() -> Vec<String> {
     card::names()
@@ -202,6 +223,14 @@ pub(crate) fn card_names() -> Vec<String> {
 /// What the game has of the card's memory, and what it may have.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
+}
+
+/// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.
+/// And whether the PC has memory to spare besides.
+pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
+    let [used, room] = card::memory_used()?;
+    let later = handles::files().map_or(0, |files| files.kept_for_later());
+    Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
 }
 
 /// The card's name.

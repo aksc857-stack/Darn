@@ -105,7 +105,7 @@ pub(super) fn card_is(device: &windows::Win32::Graphics::Direct3D12::ID3D12Devic
     ARCH.store(kind.to_u8(), Ordering::Release);
 }
 
-fn arch() -> Arch {
+pub(super) fn arch() -> Arch {
     Arch::from_u8(ARCH.load(Ordering::Acquire)).unwrap_or(Arch::Other)
 }
 
@@ -613,6 +613,11 @@ fn most_with(native: u32, patched: Option<u32>) -> u32 {
     patched.map_or(native, |most| native.max(most)).clamp(1, super::generate::MOST)
 }
 
+/// The card is one it is for, and this start did not ask for it.
+pub(super) fn is_left_off() -> bool {
+    arch() == Arch::Ada && !enabled()
+}
+
 /// What became of it, for the menu's row.
 pub(crate) fn status() -> &'static str {
     if arch() == Arch::AmpereTuring && crate::mods::unlocker_loaded() {
@@ -880,7 +885,7 @@ mod tests {
     fn a_card_makes_more_only_once_its_check_is_stepped_over() {
         assert_eq!([(1, None), (3, None), (0, None)].map(|(native, patched)| most_with(native, patched)), [1, 3, 1]);
         // (More than the settings offer is no use.)
-        assert_eq!([(1, Some(3)), (1, Some(5))].map(|(native, patched)| most_with(native, patched)), [3, super::super::generate::MOST]);
+        assert_eq!([(1, Some(3)), (1, Some(5))].map(|(native, patched)| most_with(native, patched)), [3, 5]);
     }
 
     #[test]

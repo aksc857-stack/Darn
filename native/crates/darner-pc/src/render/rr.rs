@@ -28,10 +28,22 @@ use crate::title::get;
 mod energy;
 mod filters;
 mod glass;
+mod light;
 mod motion;
 mod objects;
 mod own;
+mod skin;
 mod water;
+
+/// Whether a draw with this program for its pixels lays the light under skin over the picture.
+pub(super) fn scatters(pixel: Option<u64>) -> bool {
+    skin::scatters(pixel)
+}
+
+pub(super) use skin::guide as skin;
+/// One test at a time has the picture that is measured.
+#[cfg(test)]
+pub(super) static MEASURES: Mutex<()> = Mutex::new(());
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -43,6 +55,45 @@ pub(crate) fn ask(on: bool) {
         // (How it went the last time it was on says nothing of this time.)
         *held(&LAST) = None;
         filters::used();
+    }
+}
+
+/// Raw reflections are wanted: their programs' raw forms, and the picture cleaned for the library (`light`).
+static RAW: AtomicBool = AtomicBool::new(false);
+/// The raw forms are there ([`super::pack::Pack::with_raw`]).
+static RAW_THERE: AtomicBool = AtomicBool::new(false);
+
+/// The player wants raw reflections, or not.
+pub(crate) fn ask_raw(on: bool) {
+    if RAW.swap(on, Relaxed) != on {
+        tracing::info!("Ray Reconstruction: raw reflections are {}", if on { "wanted" } else { "off" });
+    }
+}
+
+pub(super) fn raw_is_there(there: bool) {
+    RAW_THERE.store(there, Relaxed);
+    if RAW.load(Relaxed) {
+        tracing::info!("Ray Reconstruction: the raw forms of the programs behind the reflections are {}", if there { "there" } else { "not there: only the picture is cleaned" });
+    }
+}
+
+/// Whether the dispatches behind the reflections take their raw forms: the player wants them, and nothing of the engine's smooths what they make.
+#[inline]
+pub(super) fn raw() -> bool {
+    RAW.load(Relaxed) && filters::raw()
+}
+
+/// What becomes of the raw reflections now, for the menu.
+pub(crate) fn raw_status() -> String {
+    raw_said(RAW.load(Relaxed), RAW_THERE.load(Relaxed), filters::raw()).into()
+}
+
+fn raw_said(asked: bool, there: bool, unfiltered: bool) -> &'static str {
+    match (asked, there, unfiltered) {
+        (false, ..) => "Raw reflections are off",
+        (true, _, false) => "Raw reflections: on, but Ray Reconstruction does not make the pictures",
+        (true, false, true) => "Raw reflections: only the picture is cleaned; their programs are not there (the log of the start says why)",
+        (true, true, true) => "Raw reflections: on",
     }
 }
 
@@ -519,7 +570,7 @@ fn without(why: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
     if said.len() < 20 && !said.iter().any(|s| s == why) {
-        tracing::warn!("Ray Reconstruction: a picture without it, made by DLSS alone: {why}");
+        tracing::warn!("Ray Reconstruction: a picture without it: {why}");
         said.push(why.to_owned());
     }
 }
@@ -653,6 +704,21 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let guides = guides.clone();
     let motion = if far.is_some() && found.exact { moves(device, list, found, render, before, &guides, behind_glass.as_ref(), all).unwrap_or_else(|why| lacks("how mirrored things move", &why)) } else { None };
     Ok((guides, motion))
+}
+
+/// Records what makes the picture without values no light has, and the mask of the points whose earlier frames count for little, for raw
+/// reflections. `None`: the library gets the engine's picture.
+pub(super) fn light(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: &Tex, mask: Option<&Tex>, render: [u32; 2]) -> Option<[ID3D12Resource; 2]> {
+    let as_it_is = |t: &Tex| t.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32)));
+    let Some(format) = as_it_is(color) else { return lacks("a clean picture", "the picture cannot be read") };
+    let mask = mask.and_then(|m| Some((&m.resource, as_it_is(m)?)));
+    match light::record(device, list, (&color.resource, format), mask, render) {
+        Ok(made) => {
+            has("a clean picture");
+            Some(made)
+        }
+        Err(why) => lacks("a clean picture", &why),
+    }
 }
 
 /// The last of them, behind the others.

@@ -70,8 +70,30 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
+    for _ in 1..super::super::field::FRAMES {
+        r.frame();
+        assert_eq!(place(b), UNKEPT, "a list of instances on its way still finds it");
+    }
+    r.frame();
     assert_eq!(place(b), NOWHERE);
+    // Pieces of the engine's stretch are dealt out again when it likes. One built at the same place meanwhile stays; one that lies over another
+    // ends it at once.
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    assert!(r.piece(stretch, 1024));
+    r.built(stretch, is, 0, false);
+    r.given_back(stretch, "");
+    assert!(r.piece(stretch, 1024));
+    assert_eq!(place(stretch), UNKEPT);
+    r.built(stretch, is, 0, false);
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(place(stretch), UNKEPT, "the new one's");
+    r.piece(stretch + 1024, 1024);
+    r.built(stretch + 1024, is, 0, false);
+    r.given_back(stretch + 1024, "");
+    assert!(r.piece(stretch + 1536, 1024));
+    assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
 }
 
@@ -233,6 +255,26 @@ fn small_corners_come_out_where_they_were() {
     let bytes: Vec<u8> = head.iter().chain(&[0u32, 0]).flat_map(|w| w.to_le_bytes()).collect();
     let got = run(&gpu, &r, Program::Corners, &bytes, &[1, 0, bytes.len() as u32, 8, 0], 1, 3);
     assert!(got.iter().all(|&w| f32::from_bits(w).is_nan()), "{got:x?}");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A card that builds structures but traces from no ordinary program (DXR 1.0), and one with no ray tracing at all: the engine gets memory for the
+/// structures it insists on, nothing is built, and there is an address for "no scene".
+#[test]
+fn a_card_without_rays_has_room_for_what_nobody_builds() {
+    let Some(gpu) = Gpu::get() else { return };
+    for tier in [0, D3D12_RAYTRACING_TIER_1_0.0] {
+        let r = Rays::on_a_card(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), tier, None).expect("the books of it");
+        assert!(!r.on(), "tier {tier}");
+        assert!(r.nothing % ALIGN == 0 && r.least > 0 && r.nothing != 0);
+        let at = r.take(1000).unwrap();
+        assert!(r.holds(at) && at != r.nothing && r.at(at) == Some((1000, None)));
+        let all = [triangles([0, 6], [0, 3], 0, 0x1000, 12)];
+        let sizes = r.sizes(&Inputs::new(BOTTOM, 0, 1, 0), &all);
+        assert!(sizes[0] > 0 && (tier != 0 || sizes == [NOBODY; 3]), "tier {tier}: {sizes:?}");
+        assert!(r.given_back(at, ""));
+    }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

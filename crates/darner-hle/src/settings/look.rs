@@ -415,8 +415,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // every tab ([`entries`]), not here.
         &[
             ("look.section.menu", &["*see", "*text", "+menu_layout", "+menu_graphs"]),
-            ("look.section.folders", &["*home_folder", "*cache_folder"]),
-            ("look.section.shaders", &["+preload_workers", "+engine"]),
+            ("look.section.folders", &["*home_folder", "*cache_folder", "*zip_logs"]),
+            ("look.section.shaders", &["+preload_workers"]),
         ],
     ),
     // Darner's last tab (`super::advanced`), its rows in Darner's order.
@@ -1167,9 +1167,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"rtxpt_v2_mode"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
-                        |"menu_layout"|"menu_graphs"
-                        // Which way the title starts: the way back from one that does not work here.
-                        |"engine"),
+                        |"menu_layout"|"menu_graphs"),
                     Item::Neural(_)=>true,
                     Item::Heap=>false,
                     _=>true,
@@ -1361,6 +1359,8 @@ fn tools_item(key: &str) -> Option<Item> {
     Some(match key {
         "*home_folder" => Item::Folder(false),
         "*cache_folder" => Item::Folder(true),
+        // (On the bar too, which the simple view has not and the search does not look at.)
+        "*zip_logs" => Item::ZipLogs,
         _ => return None,
     })
 }
@@ -4314,7 +4314,7 @@ mod tests {
     }
 
     /// Each of the fifteen old buttons is still reached from the bar: on a place of its own
-    /// (zip, close, save) or as an entry of a menu, and no action is left in a tab's rows.
+    /// (zip, close, save) or as an entry of a menu, and no action but the logs' zip is left in a tab's rows.
     /// It walks every place of the bar, so a menu added to [`BAR_MENUS`] is covered too.
     #[test]
     fn every_old_button_is_reached_from_the_bar() {
@@ -4364,7 +4364,8 @@ mod tests {
         assert_eq!(rows(&controls)[..2], [Item::ImportControls, Item::ExportControls], "first on the Controls page");
         for tab in tabs(&s) {
             for item in rows(&tab) {
-                assert!(!old.contains(&item), "{item:?} is still a row of {}", tab.name);
+                // (The zip is a row on purpose: the simple view has no place for it on its bar, and the search finds rows only.)
+                assert!(item == Item::ZipLogs || !old.contains(&item), "{item:?} is still a row of {}", tab.name);
             }
         }
         // The Profile menu: every profile, the one playing dotted, then ADD PROFILE.
@@ -4721,17 +4722,6 @@ mod tests {
         assert!(!s.menu.look.footer_menu);
     }
 
-    /// The way back to the console's program is on a page without Expert mode and without a search.
-    #[test]
-    fn how_the_title_starts_is_shown_without_expert() {
-        let mut s = state();
-        s.menu.look.expert = false;
-        let shown = tabs(&s).iter().filter(|t| t.name == "look.tab.advanced").flat_map(rows).any(
-            |i| matches!(i, Item::Start(n) if super::super::extra::STARTS[n].key == "engine"),
-        );
-        assert!(shown);
-    }
-
     #[test]
     fn simple_and_expert_share_settings_and_search() {
         let mut s = state();
@@ -4743,6 +4733,13 @@ mod tests {
         let full = tabs(&s);
         assert!(full.iter().any(|p| p.name == "look.tab.effects"));
         assert!(full.iter().flat_map(rows).count()>simple.iter().flat_map(rows).count());
+        // The zip of the logs is asked of everybody with a problem: a row in both views, and found.
+        for view in [&simple, &full] {
+            assert!(view.iter().flat_map(rows).any(|i| i == Item::ZipLogs));
+        }
+        s.menu.look.search = Some("zip logs".into());
+        assert!(tabs(&s).iter().find(|p| p.name == SEARCH).is_some_and(|p| rows(p).contains(&Item::ZipLogs)));
+        s.menu.look.search = None;
         click(&mut s,dmenu::Hit::Expert);
         click(&mut s,dmenu::Hit::Search);
         let visible: Vec<_> = tabs(&s).iter().flat_map(rows).collect();

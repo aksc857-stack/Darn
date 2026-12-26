@@ -373,6 +373,9 @@ const READS: &str = "
         o.Store(60, raw_alone.Load((w[1].x >> 2 * (15 - 3) & 3) * 4 + 4));
         o.Store(64, raw_among.Load((w[1].x >> 2 * (15 - 5) & 3) * 4 + 4));
         o.Store(68, asuint(third[1].x));
+#ifdef OWN_VIEW
+        o.Store(72, raw(entry(w[0].y, 8), 0));
+#endif
     }";
 
 /// Persistent views of the tests: bytes with their shift, numbers, constants.
@@ -392,10 +395,19 @@ fn persistent(d: &Desk) {
 
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
+/// Its arguments and what its shaders read come from a dispatch without a barrier of the engine's between them.
+#[test]
+fn only_the_far_windows_wait_unasked() {
+    let indirect = Work::Indirect { kind: 0, address: HIGH };
+    assert!(waits_for_windows(Some(0xa09d_cf11_2c93_45a7), indirect));
+    assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a7), Work::Vertices { count: 3, instances: 1, first: 0 }));
+    assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a6), indirect) && !waits_for_windows(None, indirect));
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {
-        let Some(code) = compiled("cs_6_6", &format!("#define raw {raw}\n{FINDS}{READS}")) else { return };
+        let Some(code) = compiled("cs_6_6", &format!("#define raw {raw}\n#define OWN_VIEW\n{FINDS}{READS}")) else { return };
         if !reads(raw, flags, code) {
             return;
         }
@@ -433,8 +445,23 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     d.write(HIGH + 0x500, &[0, 0, 0, 210, 211]);
     d.write(HIGH + 0x1000, &[200, 201]);
     d.write(HIGH + 0x1100, &[220, 221, 222]);
+    // A view of a draw's own buffer, with no short address (its memory is shown in place): its cell decodes it, and the
+    // table's word must use that decoding rather than decode the record again.
+    crate::system::pieces::open_with(&d.gpu.device).expect("pieces of memory");
+    let piece = crate::system::pieces::new(1 << 20, 0).expect("a piece of memory") as u64;
+    let transient_at = piece + 0x100;
+    // SAFETY: the piece is ours and is large enough.
+    unsafe { std::ptr::copy_nonoverlapping([111u32, 222, 333].as_ptr().cast::<u8>(), transient_at as *mut u8, 12) };
+    d.r.space.show(transient_at, 12, Wants::Always("a test's own view")).expect("shown");
+    assert!(d.r.space.is_shown(transient_at));
+    assert!(d.r.space.short(transient_at, 12).is_none(), "the view should need a slot of the ring");
+    let own_record = d.m.of(
+        super::super::records::of_object(false, Name::of(api::buffer(transient_at, 12)), None, super::super::records::NOWHERE)
+            .expect("a record of the view"),
+    );
+    d.bind(0, 8, own_record);
     // The first table is put together for the draw, the second is a run of persistent records from number 20 on.
-    let a = d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
+    let a = d.layout(9, &[(3, 1), (4, 3), (5, 2), (6, 7), (8, 8)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
     let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
     let program = d.m.take(0x130);
     [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
@@ -459,11 +486,13 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     d.set(shader, HIGH + 0x204);
     d.set(unordered, RESULTS);
 
+    let transient_before = d.r.views.transient_count();
     // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     // (Nothing is bound to the slot of entry 6, and the engine has no null for it here: zero.)
-    let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits()];
+    let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits(), 111];
     assert_eq!(d.results(want.len()), want);
+    assert_eq!(d.r.views.transient_count(), transient_before, "a cell's decoded view is reused by the table's word");
     assert_eq!((d.ran.lock().unwrap().tokens.len(), d.count(|c| &c.lists), d.count(|c| &c.dispatches)), (1, 1, 1));
 
     // The same again: nothing is put together anew but what a new list has to have.
@@ -516,8 +545,11 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let mut lines: Vec<&str> = list.lines().collect();
     // (First the lists in the order they ran in: each dispatch had one to itself.)
     let ran = lines.remove(0).strip_prefix("RAN ").unwrap();
+    // (What tests beside this one did meanwhile is in it as well.)
+    lines.retain(|l| l.contains(&format!("dispatch at {:#x}", HIGH + 0x2000)) || l.contains(&format!("dispatch at {:#x}", HIGH + 0x200c)));
     assert_eq!(lines.len(), 2, "{list}");
-    assert_eq!(ran, lines.iter().map(|l| l.split('.').next().unwrap()).collect::<Vec<_>>().join(" "));
+    let ours: Vec<&str> = lines.iter().map(|l| l.split('.').next().unwrap()).collect();
+    assert_eq!(ran.split(' ').filter(|n| ours.contains(n)).collect::<Vec<_>>(), ours);
     let bytes = d.r.bytes_at(HIGH + 0x2000, 24);
     assert!(bytes.starts_with("     0: 00000000 00000001 00000001 00000001 | 0.000000e0 1.4") && bytes.lines().count() == 2, "{bytes}");
     for (line, end) in lines.iter().zip([format!("dispatch at {:#x}", HIGH + 0x2000), format!("dispatch at {:#x}", HIGH + 0x200c)]) {
@@ -583,6 +615,120 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     true
 }
 
+/// The same program finds its two tables at each other's slots in the same list, though neither table is another one: what was put together
+/// for the first call must not answer for the second.
+#[test]
+fn tables_that_change_places_show_what_they_hold_now() {
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![
+            [0, u32::from(CONSTANTS), FROM_CONSTANTS, 2],
+            [1, u32::from(TABLE_A), TABLE, 0],
+            [2, u32::from(TABLE_B), TABLE, 0],
+            [4, 0, SHIFTS, 0],
+            [5, u32::from(CONSTANTS), FROM_CONSTANTS, 0],
+        ],
+        roots: [vec![128], vec![ROOT_SRV, 252, 253, 128], vec![ROOT_UAV]],
+        slot_views: vec![[u32::from(TABLE_A), 5], [u32::from(TABLE_B), 2]],
+        cbvs: vec![[128, u32::from(TABLE_A), 4]],
+        raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
+        srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
+        bundle: 2,
+        ..Data::default()
+    };
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("tables-change-places", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    persistent(&d);
+    d.write(HIGH + 0x100, &[0, 70, 71, 72, 73]);
+    d.write(HIGH + 0x200, &[0, 0, 80, 81, 82]);
+    d.write(HIGH + 0x300, &[0, 0.5f32.to_bits(), 0, 0, 9.25f32.to_bits(), 0, 0, 0]);
+    d.write(HIGH + 0x400, &[0, 0, 10.5f32.to_bits(), 0, 0, 0, 0, 0]);
+    d.write(HIGH + 0x500, &[0, 0, 0, 210, 211]);
+    d.write(HIGH + 0x1000, &[200, 201]);
+    d.write(HIGH + 0x1100, &[220, 221, 222]);
+    let a = d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
+    let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, a);
+    put(program + 0xe8 + 24, b);
+    put(program + 0x10e, [CONSTANTS, 4]);
+    put(program + 0x110, [ROOT_SRV, 1]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    [(3, 7), (4, 8), (5, 9), (6, 10)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.arena_words(0x40, &[11, 12, 13, 14]);
+    d.arena_words(0x100, &[0, 0, 0, 42]);
+    d.arena_words(0x200, &[0, 0, 0, 0, 0, 52]);
+    d.constants(1, ARENA + 0x40, 16);
+    d.constants(2, d.arena as u64 + 0x100, 16);
+    d.constants(9, ARENA + 0x200, 64);
+    let (ready, constants, shader, unordered) = Pipe::Compute.values();
+    d.set(ready + 24, d.record(20) as u64 + 0x7000_0000_0000);
+    d.set(constants, [1u32, 2, 1234, 4]);
+    d.set(shader, HIGH + 0x204);
+    d.set(unordered, RESULTS);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe {
+        d.rec.dispatch([1, 1, 1], None);
+        // Swap which root slot (0/1) names table a and table b. Layouts, ready tables and their stamps stay the same.
+        put(program + 0x108 + 2, TABLE_B);
+        put(program + 0x108 + 3, TABLE_A);
+        d.rec.tracker.memory();
+        d.rec.dispatch([1, 1, 1], None);
+    }
+    let same_list = d.results(18);
+    // SAFETY: as above; a fresh list resolves the swapped mapping without any cached run.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    let fresh_list = d.results(18);
+    assert_eq!(same_list, fresh_list, "a list goes on with what a new one would show");
+    d.rec.segment();
+    d.r.frame();
+}
+
+#[test]
+fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
+    let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1,1,1)] void main() { o.Store(0, 0); }") else { return };
+    let data = Data::of(COMPUTE).written();
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("words", &[(0xc0de, 3, 0, data, code)], &[object]) else { return };
+    crate::system::pieces::open_with(&d.gpu.device).expect("pieces of memory");
+    let piece = crate::system::pieces::new(1 << 20, 0).expect("a piece of memory") as u64;
+    let shown = |d: &mut Desk, at: u64, bytes: [u32; 3]| {
+        // SAFETY: the piece is ours and is large enough.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), at as *mut u8, 12) };
+        d.r.space.show(at, 12, Wants::Always("a test's own view")).expect("shown");
+        assert!(d.r.space.short(at, 12).is_none(), "no short address");
+        d.m.of(
+            super::super::records::of_object(false, Name::of(api::buffer(at, 12)), None, super::super::records::NOWHERE)
+                .expect("a record of the view"),
+        )
+    };
+    let first = shown(&mut d, piece + 0x100, [111, 222, 333]) as u64;
+    let second = shown(&mut d, piece + 0x200, [444, 555, 666]) as u64;
+    // A table put together for the draw, with no numbered or halved entries: `words` takes its plain loop.
+    d.rec.tables[1][0] = Table { run: NONE, cells: vec![Cell { record: first, known: false, ..EMPTY }], stamp: 1, ..Default::default() };
+    let plan = Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 };
+    let before = d.r.views.transient_count();
+    // SAFETY: the table and plan are ours, and the recorder records on this thread.
+    let _at = unsafe { d.rec.words(1, 0, 0, false, &plan, 0, &[]) };
+    assert_ne!(d.rec.tables[1][0].cells[0].slot, NONE);
+    assert_eq!(d.r.views.transient_count(), before, "the cell's decoded view is reused by the plain table word");
+    // A view decoded for another record must not be taken for this one.
+    let v = match unsafe { d.r.views.raw_view(first) } {
+        RawView::Buffer(v) => v,
+        RawView::None | RawView::Other => panic!("the record is a buffer view"),
+    };
+    d.rec.last_view = Some((first, v));
+    let cell = Cell { record: second, slot: NONE, short: 0, va: 0, known: true };
+    // SAFETY: this cell's record is valid and the recorder records on this thread.
+    let slot = unsafe { d.rec.slot_of_cell(1, 0, 0, cell) };
+    assert_ne!(slot, NONE);
+    assert_eq!(d.r.views.transient_count(), before + 1, "a stale view is not reused");
+}
+
 const PLACES: &str = "
     cbuffer W : register(b0) { uint4 w[1]; };
     struct I { float2 at : POSITION; float4 colour : COLOR; };
@@ -639,6 +785,7 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
 #[test]
 fn draws_of_every_kind_make_the_picture_they_should() {
+    let _one = crate::render::rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
     let quad = format!("#define QUAD\n{FINDS}{COLOURS}");
     let sources = [("vs_6_0", PLACES), ("ps_6_6", &format!("{FINDS}{COLOURS}")), ("ps_6_6", &quad), ("ps_6_0", SHOWS_DEPTH), ("cs_6_0", READS_PICTURE), ("cs_6_0", WRITES_PICTURE)];
     let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
@@ -748,6 +895,10 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.set(at::PIPELINE, pipelines[0]);
         d.set(at::TOPOLOGY, engine::RECTANGLES);
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 0 });
+        // (Before this one and the next three the light under skin is measured, as if the draws of it had just ended: each begins a list of its own
+        // in its midst, and draws the same.)
+        let skin = |d: &mut Desk| d.rec.skin_was_drawn();
+        skin(&mut d);
         // The left half green, by four.
         d.set(at::PIPELINE, pipelines[1]);
         d.set(at::TOPOLOGY, engine::QUADS);
@@ -757,16 +908,19 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.set(at::TOPOLOGY, 4u8);
         d.raise(engine::PIPELINE);
         rows(&d, 0, 2);
+        skin(&mut d);
         d.rec.draw(Work::Indices { count: 3, instances: 1, first: 0, base: 0 });
         // Two rows with other constants, by arguments of the card's.
         d.write(HIGH + 0x600, &[3, 1, 7, 0]);
         d.constants(1, ARENA + 0x80, 16);
         d.raise(engine::table_bits(0));
         rows(&d, 6, 8);
+        skin(&mut d);
         d.rec.draw(Work::Indirect { kind: 0, address: HIGH + 0x600 });
         // In two more only the second pixel of each four.
         d.set(at::QUAD_MASK, 0xffff_0000u64);
         rows(&d, 4, 6);
+        skin(&mut d);
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 7 });
         // None of them: nothing to draw.
         d.set(at::QUAD_MASK, 0u64);

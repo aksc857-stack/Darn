@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use crate::keys::{self, Keys};
 use crate::menumouse::UiMode;
 use crate::mouselook::Phone;
-use crate::native_actions::{PadLayout, StickContext};
+use crate::native_actions::{PadLayout, StickContext, TriggerContext};
 use crate::pad::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
@@ -1964,6 +1964,8 @@ fn hides_cursor() -> bool {
 enum TriggerMode {
     #[default]
     Off,
+    /// A click is a whole press at once, but light holds and their trim keys count.
+    Digital,
     Scripted,
     // RightStickMouse already routes vehicle controls as on foot. Keep the
     // actual seat here so changing seats starts a fresh pair of holds.
@@ -1971,16 +1973,23 @@ enum TriggerMode {
 }
 
 impl TriggerMode {
-    fn select(available: bool, seat: Seat, paired: bool, manual: bool) -> Self {
+    fn select(available: bool, seat: Seat, context: TriggerContext, manual: bool) -> Self {
         if !available {
             Self::Off
-        } else if seat == Seat::None && paired {
+        } else if seat == Seat::None && context == TriggerContext::Drill {
             Self::Scripted
+        } else if seat == Seat::None && context == TriggerContext::Digital {
+            Self::Digital
         } else if manual {
             Self::Manual(seat)
         } else {
             Self::Off
         }
+    }
+
+    /// The game asks for both triggers, by their own names.
+    fn paired(self) -> bool {
+        matches!(self, Self::Digital | Self::Scripted)
     }
 
     /// None releases this side. Some(0) holds its exact pressure.
@@ -2019,7 +2028,7 @@ impl AnalogTriggers {
             self.level = [0.0; 2];
             self.last = None;
         }
-        if mode != TriggerMode::Scripted {
+        if !mode.paired() {
             // A trigger still down when the drill finishes must be released
             // before it can become a full digital press in the world.
             for (over, down) in self.held_over.iter_mut().zip(held) {
@@ -2691,8 +2700,10 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         context == StickContext::Radio,
     );
     let positional_stick = pos_mode != 0;
-    crate::mouselook::set_stick_routed(native_eligible && positional_stick);
-    let native = native_eligible && !positional_stick;
+    let mouse_flies = native_eligible && !positional_stick && !phone_up && actual_seat == Seat::AircraftPilot && *FLIGHT_MOUSE;
+    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || mouse_flies));
+    crate::mouselook::set_aiming(aiming && in_world && !phone_up && actual_seat == Seat::None, || !crate::vehicle::unarmed());
+    let native = native_eligible && !positional_stick && !mouse_flies;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
         m.velocity = [0.0; 2];
@@ -2701,6 +2712,13 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.pos_mode = 0;
         m.centered = false;
         m.last = Some(now);
+    } else if mouse_flies {
+        (m.pos_stick, m.pos_mode, m.centered) = ([0.0; 2], 0, false);
+        if elapsed >= Duration::from_millis(8) {
+            let [dx, dy] = crate::mouselook::take_stick_delta();
+            m.update_look([dx, if b.aim.invert_y { -dy } else { dy }], now, elapsed, b.sensitivity);
+            m.last = Some(now);
+        }
     } else if positional_stick {
         if m.pos_mode != pos_mode {
             m.pos_stick = [0.0; 2];
@@ -2756,12 +2774,12 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio,
         actual_seat,
-        foot_gameplay && crate::native_actions::minigame_triggers_active(),
+        if foot_gameplay { crate::native_actions::trigger_context() } else { TriggerContext::Idle },
         rs_mouse_held,
     );
-    let analog = mode == TriggerMode::Scripted;
+    let paired = mode.paired();
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
-    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
+    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !paired;
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
@@ -2787,7 +2805,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         darner_game::prompts::KeyCapLayout::default()
     };
     caps.show();
-    if gameplay && !analog {
+    if gameplay && !paired {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     let mut pad = eval_pad(
@@ -2801,11 +2819,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         ui,
         ui_pad,
         sprint_buttons,
-        if drags_left { [0.0; 2] } else { m.stick },
+        if drags_left || mouse_flies { [0.0; 2] } else { m.stick },
         gameplay_controls,
     );
     if drags_left {
         [pad.left_x, pad.left_y] = m.stick;
+    }
+    if mouse_flies {
+        [pad.left_x, pad.left_y] = with_keys(m.stick, [pad.left_x, pad.left_y]);
     }
     pad = took.over(pad);
     pad.buttons |= phone_pad.buttons | radio_buttons;
@@ -2814,6 +2835,15 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         slowed_in_menus(&mut pad, key_stick_menu());
     }
     Some(m.triggers.finish(pad, on_foot && !unlocked))
+}
+
+/// `DARNER_FLIGHT_MOUSE=1`: in the pilot's seat the mouse tilts the aircraft (the left stick) and leaves the camera alone.
+static FLIGHT_MOUSE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("DARNER_FLIGHT_MOUSE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")));
+
+/// Of the mouse and the keys on the same stick the one that pushes harder counts, each way by itself.
+fn with_keys(mouse: [f32; 2], keys: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| if mouse[i].abs() > keys[i].abs() { mouse[i] } else { keys[i] })
 }
 
 /// A frame has Shift, Ctrl and Alt by side only (`0xA0`..=`0xA5`).
@@ -3544,15 +3574,28 @@ mod tests {
         available: bool,
         vks: &[u8],
     ) -> Sample {
+        let context = if paired { TriggerContext::Drill } else { TriggerContext::Idle };
+        sample_triggers(mouse, b, now, actual_seat, context, available, vks)
+    }
+
+    fn sample_triggers(
+        mouse: &mut Mouse,
+        b: &Bindings,
+        now: Instant,
+        actual_seat: Seat,
+        context: TriggerContext,
+        available: bool,
+        vks: &[u8],
+    ) -> Sample {
         let keys = ks(vks);
         let held = |vk| key_held(keys, vk);
         let manual = manual_stick_held(b, false, held);
         let seat = control_seat(actual_seat, true, manual, StickContext::Idle);
-        let mode = TriggerMode::select(available, actual_seat, paired, manual);
+        let mode = TriggerMode::select(available, actual_seat, context, manual);
         let down = [0, 1].map(|i| b.axes[i].iter().copied().any(&held));
         mouse.triggers.step(now, mode, down, mode.trim(b, held));
         let mut controls = GameplayControls::default();
-        if mode != TriggerMode::Scripted {
+        if !mode.paired() {
             controls.blocked_triggers = mouse.triggers.held_over;
         }
         let pad = eval_pad(
@@ -3560,6 +3603,36 @@ mod tests {
         );
         // Exercise the final retention guard even if the caller would enable it.
         mouse.triggers.finish(pad, true)
+    }
+
+    #[test]
+    fn workout_clicks_press_and_release_independently_without_a_ramp_or_retained_taps() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let mut mouse = Mouse::default();
+        let at = Instant::now();
+        let mut press = |ms, keys: &[u8]| {
+            let sample = sample_triggers(
+                &mut mouse, &b, at + Duration::from_millis(ms), Seat::None, TriggerContext::Digital, true, keys,
+            );
+            assert!(!sample.retain_taps);
+            [sample.pad.left_trigger, sample.pad.right_trigger]
+        };
+        assert_eq!(press(0, &[1]), [0.0, 1.0]);
+        assert_eq!(press(1, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(2, &[2]), [1.0, 0.0]);
+        assert_eq!(press(3, &[1]), [0.0, 1.0]);
+        assert_eq!(press(4, &[]), [0.0; 2]);
+        assert_eq!(press(5, b"UO"), [0.5; 2]);
+        assert_eq!(press(105, &[b'U', b'O', b'8', 1]), [0.625, 1.0]);
+        assert_eq!(press(106, &[]), [0.0; 2]);
+        assert_eq!(press(107, &[1]), [0.0, 1.0]);
+        // Carrying a held mouse button out of a workout must not fire in the world.
+        let mut world = |ms, keys: &[u8]| {
+            trigger_sample(&mut mouse, &b, at + Duration::from_millis(ms), false, keys)
+        };
+        assert_eq!(world(108, &[1, 2]), [1.0, 0.0]);
+        assert_eq!(world(109, &[]), [0.0; 2]);
+        assert_eq!(world(110, &[1]), [0.0, 1.0]);
     }
 
     #[test]

@@ -97,6 +97,10 @@ mod numpad_tests {
 #[cfg(not(test))]
 pub use game::*;
 
+/// Whom to tell what turns the camera.
+#[cfg(not(test))]
+pub use host::darner as darner_camera;
+
 /// What Darner's own function for the pads calls in the place of the game's writers.
 #[cfg(not(test))]
 pub mod darner_pad {
@@ -127,6 +131,12 @@ pub mod darner_pad {
     pub fn map_zoom(notches: f32) {
         crate::worldmap::reset_cursor();
         crate::worldmap::zoom(notches);
+    }
+
+    /// The program presses a button for the player, and writes it itself: from the next step on the controller is the device in use, until a
+    /// key or the mouse is. (While the keys are, no action is on a controller's button, and the press would do nothing.)
+    pub fn pressed_for_the_player() {
+        hooks::host_presses();
     }
 
     /// The buttons (by the game's numbers), then both triggers.
@@ -192,7 +202,14 @@ mod game {
         buf: String,
         t0: u64,
         mode: LogMode,
+        /// (Darner: how many lines of [`TOLD`] its log has had.)
+        told: u32,
     }
+
+    /// (Darner: its log has these lines with `log = off` too, the first [`TOLD_MOST`] of them: which device the player uses, where the player is,
+    /// and what a mapping outside the action table was put on. Without them no log says why a button did nothing.)
+    const TOLD: [&str; 5] = ["DEVICE ", "WORLD ", "STATE ", "DPADMAP ", "RADIOMAP "];
+    const TOLD_MOST: u32 = 160;
 
     #[derive(Clone, Copy, PartialEq)]
     enum LogMode {
@@ -206,7 +223,7 @@ mod game {
 
     impl Log {
         fn open() -> Log {
-            Log { file: None, buf: String::new(), t0: sys::now_ms(), mode: LogMode::Waiting }
+            Log { file: None, buf: String::new(), t0: sys::now_ms(), mode: LogMode::Waiting, told: 0 }
         }
         /// `log = on` / `off` from truekeys.ini (read again on every change, so it can be switched
         /// while the game runs).
@@ -230,6 +247,10 @@ mod game {
             }
         }
         fn line(&mut self, s: &str) {
+            if self.mode != LogMode::Waiting && self.told < TOLD_MOST && TOLD.iter().any(|what| s.starts_with(what)) {
+                self.told += 1;
+                host::darner::says(s);
+            }
             if self.mode == LogMode::Off || (self.mode == LogMode::Waiting && self.buf.len() > LOG_WAIT_MAX) {
                 return;
             }
@@ -618,6 +639,8 @@ mod game {
         pool_watch_ms: u64,
         wheel_next: u64,
         last: BTreeMap<usize, f32>,
+        /// A screen of the game's own, and a dialog of its, over the game.
+        screen: [bool; 2],
         state: &'static str,
         kind: u8,
         installed: hooks::Installed,
@@ -1238,6 +1261,8 @@ mod game {
                                 }
                                 let mark: unsafe extern "system" fn(usize) = core::mem::transmute(base + 0x01BA_5250);
                                 mark(base + 0x0AB7_7B90);
+                                // (Darner: its listeners are filed by the sources it had.)
+                                k.relisten = relisten(base);
                                 what = alloc::format!("rebound to {} (native)", config::key_name(key));
                             }
                         }
@@ -1451,8 +1476,7 @@ mod game {
                     crate::srclookup::set_paused(k.lists_pad);
                     changed = true;
                     // The game's listeners are filed by source: it files them again.
-                    ((base_now + LISTENERS_STALE) as *mut u8).write(1);
-                    k.relisten = RELISTEN_FRAMES;
+                    k.relisten = relisten(base_now);
                     let l = alloc::format!(
                         "DEVICE {} binding lists hold their {}",
                         k.own_lists.len(),
@@ -1679,6 +1703,10 @@ mod game {
                 if changed {
                     let mark: unsafe extern "system" fn(usize) = core::mem::transmute(base_now + MARK_ROUTING_DIRTY);
                     mark(base_now + MAPPER);
+                    // Darner: the game files its listeners again here too, not only where the device in use changes. A control scheme picked in
+                    // the game's menu has it make all mappings anew, with a controller's sources; they get their keys again above, and a menu's
+                    // prompt filed before that stayed behind as it went (a crash at 0x1406F9B34).
+                    k.relisten = relisten(base_now);
                     let l = alloc::format!(
                         "KEYBIND {fresh} actions bound to keys, {again} bound again after the game rebuilt them; routing marked for rebuild"
                     );
@@ -1872,6 +1900,23 @@ mod game {
     /// Frames the byte is set for after a change of sources, at most.
     const RELISTEN_FRAMES: u8 = 30;
 
+    /// Whether the registry of input listeners reads that byte where the supported build does.
+    /// SAFETY: the game image is mapped at `base`.
+    unsafe fn listeners_known(base: usize) -> bool {
+        core::slice::from_raw_parts((base + LISTENERS_STALE_READ.0) as *const u8, 7) == LISTENERS_STALE_READ.1
+    }
+
+    /// The binding lists changed their sources: the game files its input listeners again, now and for as many frames as this says
+    /// ([`Controls::relisten`]), at most until the routing is rebuilt.
+    /// SAFETY: the game image is mapped at `base`, on the game's own thread.
+    unsafe fn relisten(base: usize) -> u8 {
+        if !listeners_known(base) {
+            return 0;
+        }
+        ((base + LISTENERS_STALE) as *mut u8).write(1);
+        RELISTEN_FRAMES
+    }
+
     /// The per-frame step: keys, state, actions, mouse.
     fn tick(k: &mut Controls) {
         let base = host::hooks::game_base();
@@ -1955,6 +2000,7 @@ mod game {
         // mod's own presses. Only where this step runs after the game's input update: the binding
         // lists then change between two updates, never inside one.
         let pad_seen = hooks::take_host_pad_seen();
+        let host_presses = hooks::take_host_presses();
         let moved = camera::take_moved();
         let spare = |c: usize| (0x7C..=0x87).contains(&c);
         let keys_down = wheel != 0
@@ -1965,13 +2011,13 @@ mod game {
         let auto_ok = k.installed.pad
             && k.installed.input
             && auto
-            && unsafe { core::slice::from_raw_parts((base + LISTENERS_STALE_READ.0) as *const u8, 7) } == LISTENERS_STALE_READ.1;
+            && unsafe { listeners_known(base) };
         if auto && !auto_ok && !k.auto_warned {
             k.auto_warned = true;
             k.log.line("DEVICE host_pad = auto needs the pad hooks, the input update hook and the supported build's listener registry, which are not all there: the host's pad is ignored");
         }
         let switched = if auto && auto_ok {
-            k.device.step(now, keys_down, moved, pad_seen && focus.is_some())
+            k.device.step(now, keys_down, moved, pad_seen && focus.is_some() || host_presses)
         } else {
             k.device.reset()
         };
@@ -2013,7 +2059,12 @@ mod game {
         // State.
         // SAFETY: the supported image is mapped at `base`; plain reads of the game's player data.
         let (own_pad, in_vehicle, driver, kind) = unsafe { play_state(base) };
-        let state = state_name(&k.cfg, own_pad, in_vehicle, driver, kind);
+        let screen = crate::menu::screen_flags(base);
+        let state = state_name(&k.cfg, own_pad && screen == [false; 2], in_vehicle, driver, kind);
+        if own_pad && screen != k.screen {
+            k.log.line(&alloc::format!("SCREEN over the game: its own {}, a dialog {}", screen[0], screen[1]));
+        }
+        k.screen = screen;
         // The trigger pressure note, once per load into the world.
         // SAFETY: as above.
         let world = unsafe { !((base + LOCAL_PLAYER) as *const *const u8).read().is_null() };
@@ -3964,6 +4015,7 @@ mod game {
                 pool_watch_ms: 0,
                 wheel_next: 0,
                 last: BTreeMap::new(),
+                screen: [false; 2],
                 state: "",
                 kind: 0,
                 installed,
@@ -4180,6 +4232,11 @@ mod game {
         pub fn layer_on(name: &str) -> bool {
             let h = name_hash(name);
             LAYERS.iter().any(|s| s.load(Ordering::Relaxed) == h)
+        }
+
+        /// Whether a screen of the game's own or a dialog has the keys ([`crate::menu::screen_or_dialog`]).
+        pub fn screen_or_dialog(base: usize) -> bool {
+            crate::menu::screen_or_dialog(base)
         }
 
         /// Whether the game read the pool cue's aim within about two seconds. Its prompts are built

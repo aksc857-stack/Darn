@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::{Interface, w};
 
+use super::card::Radeon;
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
@@ -317,6 +318,8 @@ pub(crate) struct Rays {
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
+    /// Given back, but still a structure for the card: since which frame, where, and its bytes. (Locked after `taken`, never before it.)
+    fading: Mutex<Vec<(u64, u64, u64)>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -325,10 +328,14 @@ pub(crate) struct Rays {
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
     pub(super) least: u64,
+    /// The card can build structures at all.
+    builds: bool,
     /// Structures are built (else rays hit nothing: [`super::light::rays`]).
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
+    radeon: Option<Radeon>,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -417,12 +424,12 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        // SAFETY: a plain query into our own structure.
-        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) }.map_err(err("options 5"))?;
-        if options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
-            return Err("this card traces no rays out of ordinary programs (DXR 1.1), which the game's light needs".into());
-        }
+        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon())
+    }
+
+    /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built.
+    fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>) -> Result<Rays, String> {
+        let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
         let (queue, signature, programs) = unsafe {
@@ -442,25 +449,29 @@ impl Rays {
             };
             (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
         };
-        let structures = Field::new(device, mapper, SPAN, true)?;
+        let structures = Field::new(device, mapper, SPAN, builds)?;
         let pool = Field::new(device, mapper, POOL, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
-        let least = ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0];
-        let nothing = empty(device, &own, &queue, &structures, mapper)?;
+        let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
+        // (Without builds an address with memory behind it, which no program looks at.)
+        let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         Ok(Rays {
             device: own,
             nothing,
             least,
-            on: super::light::rays(),
+            on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
+            builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            radeon,
             structures,
             pool,
             places,
             taken: Mutex::default(),
+            fading: Mutex::default(),
             dealt: Mutex::default(),
             signature,
             programs,
@@ -476,6 +487,19 @@ impl Rays {
         self.on
     }
 
+    /// Whether a structure built with the flags `was` may be brought up to date with `now`, by its card. On AMD's a structure of instances is built
+    /// anew instead (the update can stop the card for good), and any other whose smaller copy is wanted now and was not then, or the other way
+    /// round. (From VODKA, GPL-3.0-or-later: VGLALALA and iceboerg00.)
+    pub(super) fn may_be_updated(&self, top: bool, was: u32, now: u32) -> bool {
+        self.radeon.is_none() || !top && (was ^ now) & ALLOW_COMPACTION == 0
+    }
+
+    /// So many builds run beside each other at the most, if there is a limit. RX 6000 cards are lost in long rows of them; there nothing of ours runs
+    /// beside them either. (VODKA's, too.)
+    pub(super) fn at_once(&self) -> Option<usize> {
+        (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+    }
+
     /// The flags a structure built with `flags` is brought up to date with.
     pub(super) fn again(&self, flags: u32) -> u32 {
         flags & !self.not_again | PERFORM_UPDATE
@@ -487,6 +511,10 @@ impl Rays {
 
     fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
         self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fading(&self) -> MutexGuard<'_, Vec<(u64, u64, u64)>> {
+        self.fading.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -509,6 +537,9 @@ impl Rays {
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
+        if !self.builds {
+            return [NOBODY; 3];
+        }
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
@@ -566,6 +597,14 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
+        // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built.)
+        self.fading().retain(|&(_, from, len)| {
+            let over = from != at && from < at + bytes && at < from + len;
+            if over {
+                self.places.put((from / ALIGN) as u32, NOWHERE);
+            }
+            !over
+        });
         let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
@@ -617,8 +656,13 @@ impl Rays {
 
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
-        // (From here on no structure of instances is built with it.)
-        self.places.put((at / ALIGN) as u32, NOWHERE);
+        // The list of places keeps it until its memory goes ([`Rays::frame`]): the card reads that list when it builds, and may be two frames behind.
+        // The engine gives a structure back a frame or two after its last use. (Until 12-24 it was struck out at once, and what it belonged to was
+        // missing from reflections for a frame.)
+        let mut fading = self.fading();
+        fading.retain(|f| f.1 != at);
+        fading.push((now, at, t.len));
+        drop(fading);
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
@@ -697,6 +741,17 @@ impl Rays {
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        // (Before the memory is anybody's again. Where something was built since, the entry is that one's.)
+        {
+            let taken = self.taken();
+            self.fading().retain(|&(since, at, _)| {
+                let stays = since + super::field::FRAMES > now;
+                if !stays && taken.get(&at).is_none_or(|t| t.built.is_none()) {
+                    self.places.put((at / ALIGN) as u32, NOWHERE);
+                }
+                stays
+            });
+        }
         self.structures.frame(now);
         self.pool.frame(now);
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
@@ -768,6 +823,9 @@ fn of_nvidia(device: &ID3D12Device) -> bool {
         CreateDXGIFactory1().and_then(of).is_ok_and(|d| d.VendorId == 0x10DE)
     }
 }
+
+/// What a structure takes on a card that builds none: the engine keeps memory for it, and nobody ever fills or reads it.
+const NOBODY: u64 = 1024;
 
 /// Builds a structure without instances, and waits for it: its address.
 fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper) -> Result<u64, String> {

@@ -164,6 +164,7 @@ fn set_up() -> Result<Option<usize>, String> {
     };
     if let Some(threads) = render::only_compiles() {
         system::somebody_waits();
+        settings::of_the_card(&at.data.join("settings.ini"));
         render::card()?;
         return render::compile_everything(&places, threads).map(|()| None);
     }
@@ -175,9 +176,9 @@ fn set_up() -> Result<Option<usize>, String> {
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
-    // (Mods know the game by its size: ours would be another one's to them.)
-    if !system::program::shows_the_originals_size(own.info.size_of_image) {
-        tracing::warn!("mods: the program shows its own size, not the original's: mods that look for that do nothing");
+    // (Mods know the game by its size and its sections: ours would be another one's to them.)
+    if !system::program::shows_the_original(&own.info) {
+        tracing::warn!("mods: the program shows its own size or sections, not the original's: mods that look for those do nothing");
     }
     // (Others' changes go into the program as it is, before ours.)
     mods::load_mods();
@@ -214,6 +215,8 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Only with `DARNER_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;
+        #[cfg(feature = "bench-remote")]
+        crate::bench_remote::begins(base, image.info().size_of_image as usize);
         darner_input::install(base, host)?;
         achievements::tell_of_steps();
         scripthook::install(title::BUILD, base);
@@ -242,6 +245,17 @@ fn crashes(at: &Folders, base: usize) {
     // (A mission's script that calls on something already gone.)
     let on = darner_loader::answer_gone_objects(base);
     tracing::info!("a script's call on an object that is gone is {}", if on { "answered (DARNER_SCRIPT_NULL=0: not)" } else { "left to crash" });
+    // (A mission's script that lets go of what it never had, and a search that finds no model.)
+    let on = darner_loader::guard_scripts(base);
+    tracing::info!("a script's clean-up and a search without their data are {}", if on { "answered (DARNER_SCRIPT_NULL=0: not)" } else { "left to crash" });
+    // (A frame so long that its jobs find the ones before still at work.)
+    if !darner_loader::wait_for_contexts(base) {
+        tracing::warn!("jobs that find no context free are left to crash: another program");
+    }
+    // (A thread that asks for a frame's memory before another has set its pools up: a few starts in a hundred.)
+    if !darner_loader::wait_for_pools(base) {
+        tracing::warn!("a frame pool asked before it is set up is left to crash: another program");
+    }
     // An end the C library brings about (a library's own check that failed, an exception nobody took) passes every handler of crashes by.
     extern "C" fn aborted(_: i32) {
         let mut callers = [std::ptr::null_mut(); 40];

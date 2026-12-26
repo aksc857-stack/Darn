@@ -21,53 +21,30 @@ use anyhow::Result;
 use darner_hle::profiles::{self, Profile};
 use std::path::PathBuf;
 
-/// The storage folder the title gets and, when it is a profile's own, the shared data folder
-/// (`darner_hle::runtime::Title::shared`): `storage` unchanged for the first profile.
-pub(crate) fn storage_for(storage: PathBuf) -> Result<(PathBuf, Option<PathBuf>)> {
-    let Some(data) = storage.parent().map(std::path::Path::to_path_buf) else {
-        return Ok((storage, None));
+/// Asks who plays, where there is a choice, before the game's program is started: that takes the player from `DARNER_PROFILE` and asks nobody
+/// itself. `false`: the player closed the choice and does not want to play.
+#[cfg(windows)]
+pub(crate) fn before_play(data: &std::path::Path) -> bool {
+    let all = profiles::load(data);
+    if !asks(&all, std::env::var("DARNER_PROFILE").ok().as_deref()) {
+        return true;
+    }
+    // (The screen goes when somebody is chosen: nothing of this process draws over it.)
+    let _screen = LaunchGuard;
+    let Some(profile) = window::launch(data, all) else {
+        println!("profile        none chosen: quitting");
+        return false;
     };
-    let all = profiles::load(&data);
-    let asked = std::env::var("DARNER_PROFILE").ok();
-    // F1's benchmark (`darner_hle::optimise`): the hidden Benchmark profile plays only with a job,
-    // and a job found at any other start is a run that was cut off (the settings go back).
-    let benchmark = darner_hle::optimise::at_start(&data, asked.as_deref());
-    let named = asked
-        .as_deref()
-        .and_then(|id| all.iter().find(|p| p.id == id.trim()).cloned());
-    let profile = match named {
-        _ if benchmark => profiles::benchmark(),
-        None if asked
-            .as_deref()
-            .is_some_and(|a| a.trim() == profiles::BENCHMARK) =>
-        {
-            all[0].clone()
-        }
-        Some(profile) => profile,
-        None if all.len() > 1 => match window::launch(&data, all) {
-            Some(profile) => profile,
-            None => {
-                println!("profile        none chosen: quitting");
-                std::process::exit(0);
-            }
-        },
-        None => all[0].clone(),
-    };
-    // A restart from F1 plays on as the same profile.
-    // SAFETY: set before the title and its threads start, like the menu's other variables.
+    println!("profile        {} ({})", profile.name, profile.id);
+    // SAFETY: the start's own thread, before the game's program is started with this environment.
     unsafe { std::env::set_var("DARNER_PROFILE", &profile.id) };
-    if profiles::load(&data).len() > 1 || benchmark {
-        println!("profile        {} ({})", profile.name, profile.id);
-    }
-    let own = profile.id != profiles::MAIN;
-    let folder = profiles::folder(&data, &profile.id);
-    profiles::set_active(&data, profile);
-    if !own {
-        return Ok((storage, None));
-    }
-    let storage = folder.join("storage");
-    std::fs::create_dir_all(&storage)?;
-    Ok((storage, Some(data)))
+    true
+}
+
+/// Whether the player is asked: there is a choice, and nobody made it (`asked`: `DARNER_PROFILE`).
+fn asks(all: &[Profile], asked: Option<&str>) -> bool {
+    let known = |id: &str| id == profiles::BENCHMARK || all.iter().any(|p| p.id == id);
+    all.len() > 1 && !asked.is_some_and(|id| known(id.trim()))
 }
 
 /// `darner profiles <data>`: the choice alone, for trying the screen.
@@ -1518,6 +1495,16 @@ mod tests {
             },
             data,
         )
+    }
+
+    #[test]
+    fn a_native_start_asks_who_plays_unless_that_is_known() {
+        let (s, data) = state(&["a", "b"]);
+        for (asked, asks_who) in [(None, true), (Some(""), true), (Some("p7"), true), (Some("p2"), false), (Some(" main "), false), (Some("benchmark"), false)] {
+            assert_eq!(asks(&s.profiles, asked), asks_who, "{asked:?}");
+        }
+        assert!(!asks(&s.profiles[..1], None), "nobody to choose from");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

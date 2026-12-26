@@ -4,9 +4,9 @@ Made from Darner's source (`settings/look.rs`, `extra.rs`, `menu.rs`, `neural.rs
 
 The last column is the plan from before the menu was merged. Which rows are dim now, and what they say, is in `crates/darner-pc/src/panels/f1/base/ready.rs` (`not_ready`).
 
-Without Expert, tabs are joined: Picture (with Screen effects, Lighting, Shadows, Frame generation, Memory), Display (with Stats panel), Advanced (with Tools), and rows for experts are hidden; the search finds all.
+Without Expert, tabs are joined: Picture (with Screen effects, Lighting, Shadows, Frame generation, Memory), Display (with Stats panel), Advanced (with Tools), and rows for experts are hidden; the search finds all. (FRAME GEN TYPE is hidden only as long as nobody chose there.) It takes words from an input method too, in the language shown or in English.
 
-Rows in this list by state (QUICK counts twice): nat-ext 2, nat-f3 16, nat-fg 6, nat-hud 5, nat-keys 15, nat-menu 45, nat-nr 9, nothing to do 2, nobody 95, works 141.
+Rows in this list by state (QUICK counts twice): nat-ext 2, nat-f3 16, nat-hud 5, nat-keys 15, nat-menu 45, nat-nr 9, nothing to do 4, nobody 95, works 145.
 
 ## Quick
 
@@ -21,7 +21,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Frame rate cap | `frame_rate` | works |
 | Upscaler | `upscaler` | works |
 | DLSS/FSR4 | `upscaler_mode` | works |
-| Frame generation | `frame_generation` | nat-fg |
+| Frame generation | `frame_generation` | works |
 | Ray tracing | menu `ray_tracing` | works |
 | NVIDIA Reflex | `reflex` | works |
 
@@ -32,14 +32,13 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu |
-| Performance preset | menu `graphics_preset` | nat-menu |
 
 ### Output
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Resolution | `resolution` | works |
-| Console | `console` | works, from the next start (`DARNER_CONSOLE`). With no choice made a card of 8 GB or less is a Series S, any other a Series X |
+| Console | `console` | works, from the next start (`DARNER_CONSOLE`; `darner run … --console` goes before it). With no choice made a card of 8 GB or less is a Series S, any other a Series X |
 | Aspect ratio | menu `aspect_ratio` | works, from the next start: 2304x1440, 3440x1440, 5120x1440 or 1920x1440 in place of 2560x1440 (`engine/shapes.rs`) |
 | Supersampling | menu `supersampling` | works, from the next start: 3840x2160 (2560x1440 on Series S) brought down to the Resolution, or nothing, as in Darner (`settings/shape.rs`) |
 | Stretch to the window | menu `stretch` | works |
@@ -85,6 +84,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Ray tracing | menu `ray_tracing` | works |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
+| Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it makes `render.raw.pack` (the raw forms of five programs), beside `render.pack`, which stays as it is |
 | Reflection quality | `reflection_quality` | works |
 | RT build (hardware) | menu `hw_rt_host` | works (one choice: there is one way) |
 | RT hit triangles (HW) | menu `hw_rt_positions` | works (one choice: there is one way) |
@@ -171,6 +171,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Light estimate | menu `light_estimate` | works |
 | Gray shadow lift | menu `shadow_lift` | works |
 | Exposure | `exposure` | works |
+| Color temperature | `color_temperature` | works; not in Classic |
 | Gamma | `gamma` | works |
 | Neutral probe light | menu `neutral_probe` | works |
 | Reflection estimate | menu `reflection_estimate` | works |
@@ -233,7 +234,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Video memory limit | menu `card_budget` | works (`rows::set`, at once): `DARNER_CARD_BUDGET_MB`, `render/limit.rs`. Without a value: what Windows gives |
 | Streaming budget | menu `stream_budget` | nat-menu (the native program reads `DARNER_STREAM_BUDGET_MB` at its start; the row has to hand it over) |
 | NVIDIA shader heap | NVIDIA driver profile | can be read (`rows::shader_heap`); every start asks the driver for 1 GiB if it is less (`render/driver_profile.rs`). A row that writes it is open |
-| REBAR MEMORY | menu `rebar` | always so, nothing to change: the renderer writes into the card's memory directly and has no other way |
+| REBAR MEMORY | menu `rebar` | nothing to change: the renderer writes into the card's memory directly where it can, and copies what it writes there where it cannot |
 | REVERSE REBAR | menu `rrb` | works (`rows::set`, at once): `DARNER_RRB`. Textures of the files the card has no room for lie in the PC's memory |
 | NVAPI CPU-Visible VRAM (CVV) | `nvapi_cvv` | nobody |
 | NVIDIA shader heap | NVIDIA driver profile | nobody |
@@ -255,6 +256,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Texture quality | `texture_detail` | works |
+| Sharper textures | `sharper_textures` | works; not in Classic |
 | Texture pass budget | menu `texture_pass_budget` | nothing to change: there is no pass over the textures once a frame; a thread of their own brings them |
 
 ### PC memory (RAM)
@@ -302,12 +304,13 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Frame generation | `frame_generation` | nat-fg |
-| FRAME GEN TYPE | `frame_generator` | nat-fg |
-| Frame generation pacing | menu `fg_backend` | works from the next start on (`begin::rows`): `DARNER_FG_BACKEND`, `render/streamline.rs` |
+| Frame generation | `frame_generation` | works: DLSS up to 6x where the card makes so many, FSR 2x |
+| FRAME GEN TYPE | `frame_generator` | works: `dlss` and `fsr`; `xess` makes none, and the row says so |
+| Stay under the screen's rate | `stay_under_screen` | works; not in Classic |
+| Frame generation pacing | menu `fg_backend` | works from the next start on (`begin::rows`): `DARNER_FG_BACKEND`, `render/streamline.rs`; with `fsr` always our own |
 | FSR 4 INT8 MODEL | menu `fsr4_int8` | works |
-| Frame gen paused in cutscenes | menu `cutscene_gate` | nat-fg (to be asked) |
-| FRAME GEN PAUSED IN MOVIES | menu `movie_gate` | nat-fg (to be asked) |
+| Frame gen paused in cutscenes | menu `cutscene_gate` | works |
+| FRAME GEN PAUSED IN MOVIES | menu `movie_gate` | nothing to do: always so |
 
 ### Compatibility mods
 
@@ -483,16 +486,40 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | --- | --- | --- |
 | BUTTON PROMPTS | menu `prompts` | works (bindings.ini, next start) |
 | PlayStation pads | menu `dualsense` | nat-menu (the native program reads `DARNER_DUALSENSE` at its start; the row has to hand it over) |
-| ADAPTIVE TRIGGERS | menu `ds_triggers` | nat-menu (the native program reads `DARNER_DS_TRIGGERS` at its start; the row has to hand it over) |
-| TRIGGER STRENGTH | menu `ds_trigger_strength` | nat-menu (the native program reads `DARNER_DS_TRIGGER_STRENGTH` at its start; the row has to hand it over) |
-| L2 TRIGGER STRENGTH | menu `ds_trigger_strength_left` | nobody |
-| R2 TRIGGER STRENGTH | menu `ds_trigger_strength_right` | nobody |
-| DualSense light bar | menu `ds_lightbar` | nat-menu (the native program reads `DARNER_DS_LIGHTBAR` at its start; the row has to hand it over) |
-| DUALSENSE HAPTICS | menu `ds_haptics` | nat-menu (the native program reads `DARNER_DS_HAPTICS` at its start; the row has to hand it over) |
-| DualSense haptics gain | menu `haptics_gain` | nat-menu (the native program reads `DARNER_HAPTICS_GAIN_DB` at its start; the row has to hand it over) |
+| Controller connection | menu `ds_link` | works at once (`darner-input/src/dualsense.rs`) |
 | Other controllers | menu `generic_pads` | nobody |
 | Map controller buttons | controls.ini | nobody |
 | Stadia controller | menu `hid_pads` | nobody |
+
+### DualSense
+
+| Row | Setting key | Native program |
+| --- | --- | --- |
+| Adaptive triggers | menu `ds_triggers` | works (`DARNER_DS_TRIGGERS`, handed over at the start) |
+| DualSense haptics | menu `ds_haptics` | works at once while the mixer hook is in place, else at the next start |
+| Haptics boost | menu `ds_haptics_boost` | works at once (`darner-input/src/dualsense.rs`) |
+| Trigger strength | menu `ds_trigger_strength` | works at once (`darner-input/src/dualsense.rs`) |
+| Aim, shoot, brake and gas trigger | menu `ds_aim_trigger` `ds_shoot_trigger` `ds_brake_trigger` `ds_gas_trigger` | works at once (`darner-input/src/dualsense.rs`) |
+| Steady trigger resistance | menu `ds_stiffness` | works at once (`darner-input/src/dualsense.rs`) |
+| Controller speaker | menu `ds_speaker` | works at once (`darner-input/src/dualsense.rs`) |
+| Controller speaker volume | menu `ds_speaker_volume` | works at once (`darner-input/src/dualsense.rs`) |
+| Phone and GPS on the controller | menu `ds_phone` | works at once (`darner-input/src/dualsense.rs`) |
+| Police radio on the controller | menu `ds_police_radio` | works at once (`darner-input/src/dualsense.rs`) |
+| Mute button | menu `ds_mute_button` | works at once (`darner-input/src/dualsense.rs`) |
+| DualSense light bar | menu `ds_lightbar` | works at once (`darner-input/src/dualsense.rs`) |
+| Light bar: first and second character | menu `ds_lightbar_first` `ds_lightbar_second` | works at once (`darner-input/src/dualsense.rs`) |
+| Police lights on the light bar | menu `ds_police_lights` | works at once (`darner-input/src/dualsense.rs`) |
+| Wanted stars on the player lights | menu `ds_wanted_stars` | works at once (`darner-input/src/dualsense.rs`) |
+
+### Touchpad
+
+| Row | Setting key | Native program |
+| --- | --- | --- |
+| Touchpad | menu `ds_touchpad` | works at once (`darner-input/src/dualsense.rs`) |
+| Touchpad sensitivity | menu `ds_touch_speed` | works at once (`darner-input/src/dualsense.rs`) |
+| Invert the map on the touchpad | menu `ds_touch_invert` | works at once (`darner-input/src/dualsense.rs`) |
+| Swipe up, down, left, right | menu `ds_swipe_up` `ds_swipe_down` `ds_swipe_left` `ds_swipe_right` | works at once (`darner-input/src/dualsense.rs`) |
+| Swipe and hold | menu `ds_swipe_up_hold` `ds_swipe_down_hold` `ds_swipe_left_hold` `ds_swipe_right_hold` | works at once (`darner-input/src/dualsense.rs`) |
 
 ### Vibration
 
@@ -623,7 +650,7 @@ Needs `darner-coop`, `darner-mp` in the native program. Settings: `online\menyoo
 | Save data: import a save (list), export the save | data folder | works (`src/player/`) |
 | Shaders: preload and restart | `look.preload` | works: looks for what is missing at the next start |
 | Shaders: clear and restart | `look.clear_shaders` | works: compiled pipelines only |
-| Zip logs for a bug report | `darner zip-logs` | works |
+| Zip logs for a bug report | `darner zip-logs` | works; on the bar, and a row under Folders in both views |
 | Close |  | nat-menu |
 | Save changes |  | nat-menu |
 | Save and restart, save and close the game |  | works |
