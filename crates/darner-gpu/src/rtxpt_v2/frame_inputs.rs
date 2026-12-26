@@ -222,6 +222,12 @@ pub struct FrameSnapshot {
     pub raw_lights_512b: Vec<u8>,
     pub raw_colors_16b: Vec<u8>,
     pub raw_shadow_table_136b: Vec<u8>,
+    /// Live GTA VI `*scene + 0x2C0` global deferred material tuning CBV (`017e20bf`/`c486b5b0`):
+    /// `[+0x124]` `g_RetroRoughness`, `[+0x12C]` `g_RetroIntensity`, `[+0x144]` `g_IridThicknessFade`.
+    pub mat_tuning_retro_rough: f32,
+    pub mat_tuning_retro_intensity: f32,
+    pub mat_tuning_irid_fade: f32,
+    pub has_mat_tuning: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1296,6 +1302,50 @@ pub(crate) fn note_sss_profiles(list: &crate::host::HostList, slice: BufferSlice
     list.keep(&slice.resource);
     list.note_rtxpt_v2_bindings(|b| b.sss_profiles = Some(slice.clone()));
     with_state_mut(|s| s.sss_profiles = Some(slice));
+}
+
+/// Captures live global deferred material tuning constants from `*scene + 0x2C0`
+/// (`+0x124` `g_RetroRoughness`, `+0x12C` `g_RetroIntensity`, `+0x144` `g_IridThicknessFade`).
+pub(crate) fn note_mat_tuning_cbv(retro_rough: f32, retro_intensity: f32, irid_fade: f32) {
+    if super::freeze::is_frozen() {
+        return;
+    }
+    static ONCE_RAW: std::sync::Once = std::sync::Once::new();
+    ONCE_RAW.call_once(|| {
+        tracing::info!(
+            retro_rough,
+            retro_intensity,
+            irid_fade,
+            "RTXPT v2 read raw *scene+0x2C0 retroreflection & iridescence tuning CBV"
+        );
+    });
+    if !retro_rough.is_finite()
+        || !retro_intensity.is_finite()
+        || !irid_fade.is_finite()
+        || retro_rough < 0.0
+        || retro_rough > 4.0
+        || retro_intensity < 0.0
+        || retro_intensity > 64.0
+        || irid_fade < 0.0
+        || irid_fade > 4.0
+    {
+        return;
+    }
+    static ONCE_LOG: std::sync::Once = std::sync::Once::new();
+    ONCE_LOG.call_once(|| {
+        tracing::info!(
+            retro_rough,
+            retro_intensity,
+            irid_fade,
+            "RTXPT v2 captured live *scene+0x2C0 retroreflection & iridescence tuning CBV"
+        );
+    });
+    with_state_mut(|s| {
+        s.mat_tuning_retro_rough = retro_rough.clamp(0.001, 1.0);
+        s.mat_tuning_retro_intensity = retro_intensity;
+        s.mat_tuning_irid_fade = irid_fade;
+        s.has_mat_tuning = true;
+    });
 }
 
 /// Notes GTA VI's unified Stage-2 RT material resolve live GPU tables captured zero-copy from `*scene`.

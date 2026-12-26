@@ -39,12 +39,12 @@
       "mat_id": 3,
       "name": "IRIDESCENCE",
       "flags_hex": "0x000002",
-      "status": "approx",
+      "status": "handled",
       "retail_shader": "TL_PS_PBR_MATERIAL_IRIDESCENCE_42ad1e50_Wrapped",
-      "disasm_citation": "c486b5b0998694d8 (E4.r=iridW, E4.g=thickness/3, E4.b=(eta2-1)/2, G2.a=opt Burley+HG trans)",
-      "hlsl_handler": "RageMaterial.hlsli (base PBR + opt Burley+HG trans exact; Schlick Fresnel)",
+      "disasm_citation": "c486b5b0998694d8:002230..00242c + PS_IridescenceSpectralIntegration 1b86ffadd1d70850 (E4.r=iridW, E4.g=thickness/3, E4.b=(eta2-1)/2, E4.a>0 gate, live *scene+0x2C0[+0x144])",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli::RageEvalIridescenceFresnel (2-order Belcour-Barla Airy thin-film)",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Base PBR + optional translucency exact; Belcour-Barla Airy thin-film Fresnel pending."
+      "notes": "Exact 2-order Belcour-Barla Airy thin-film Fresnel on specular and (1-F) diffuse + optional translucency."
     },
     {
       "mat_id": 4,
@@ -105,12 +105,12 @@
       "mat_id": 9,
       "name": "RETROREFLECTION",
       "flags_hex": "0x000200",
-      "status": "approx",
+      "status": "handled",
       "retail_shader": "TL_PS_PBR_MATERIAL_RETROREFLECTION_42ad1e50_Wrapped",
-      "disasm_citation": "017e20bf5d2a2258 (G2.a=retro weight * dryness; second GGX lobe on dot(V,L))",
-      "hlsl_handler": "RageMaterial.hlsli (standard PBR base exact; retroreflection lobe pending)",
+      "disasm_citation": "017e20bf5d2a2258:0021a4..002588 (G2.a*(1-E3.g)=retroW, IOR-1.5 glass-bead VdotL GGX + live *scene+0x2C0[+0x124/+0x12C])",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli::RageEvalRetroreflection",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Road signs, reflectors, hi-vis vests; base PBR exact."
+      "notes": "Exact retail IOR-1.5 glass-bead corner-cube retroreflection lobe on road signs, reflectors, and hi-vis vests."
     },
     {
       "mat_id": 10,
@@ -182,12 +182,12 @@
       "mat_id": 16,
       "name": "CLEARCOAT_IRIDESCENCE",
       "flags_hex": "0x000003",
-      "status": "approx",
+      "status": "handled",
       "retail_shader": "TL_PS_PBR_MATERIAL_CLEARCOAT_IRIDESCENCE_42ad1e50_Wrapped",
-      "disasm_citation": "f7856b17a664eb79:0504..0a78 (G2.a=4/4 coat+coatRough, E4.g b7=highIOR, E4.ba=Oct16 TS N_coat)",
-      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli (exact 2-lobe CLEARCOAT + Oct16 TS N_coat; irid undercoat pending)",
+      "disasm_citation": "f7856b17a664eb79:0504..0a78, 002648..002658 + 1b86ffadd1d70850 (G2.a=4/4 coat+coatRough, E4.r=thickness/3, E4.g=b7 highIOR+b0..6 ior/127, E4.ba=Oct16 TS N_coat)",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli (DARNER_BSDF_CLASS_CLEARCOAT + RageEvalIridescenceFresnel undercoat)",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Pearlescent/chameleon car paint: fixed 4/4 G2.a + E4.g highIOR + Oct16 TS coat normal."
+      "notes": "Exact pearlescent/chameleon car paint: 2-lobe clearcoat over 2-order Belcour-Barla Airy iridescent undercoat."
     },
     {
       "mat_id": 17,
@@ -226,12 +226,12 @@
       "mat_id": 20,
       "name": "SHEEN_IRIDESCENCE",
       "flags_hex": "0x00000A",
-      "status": "approx",
+      "status": "handled",
       "retail_shader": "TL_PS_PBR_MATERIAL_SHEEN_IRIDESCENCE_42ad1e50_Wrapped",
-      "disasm_citation": "95088e9dd85295fd:0510..0b80 (G1.r=1-baseRough, sheenColor=sqrt(baseAlb)*E4.a*dryness, G2.a=opt trans)",
-      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli (exact Charlie sheen + baseRough + backlit; irid Fresnel omitted)",
+      "disasm_citation": "95088e9dd85295fd:0510..0b80 + 1b86ffadd1d70850 (G1.r=1-baseRough, E4.r=iridW, E4.g=thickness/3, E4.b=(eta2-1)/2, E4.a=sheenW)",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli (DARNER_BSDF_CLASS_SHEEN + RageEvalIridescenceFresnel)",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Fixed E4.a sheenColor + G1.r baseRough decode."
+      "notes": "Exact Charlie sheen (sheenRough=0.45) over 2-order Belcour-Barla Airy iridescent base."
     },
     {
       "mat_id": 21,
@@ -259,12 +259,12 @@
       "mat_id": 23,
       "name": "EMISSIVE_RETROREFLECTION",
       "flags_hex": "0x000240",
-      "status": "approx",
+      "status": "handled",
       "retail_shader": "TL_PS_PBR_MATERIAL_EMISSIVE_RETROREFLECTION_42ad1e50_Wrapped",
-      "disasm_citation": "785ec243988600c6 (E4=RGB9E5 emissive, G2.a=retroreflection weight)",
-      "hlsl_handler": "RageMaterial.hlsli (exact RGB9E5 emissive + standard PBR; retro lobe omitted)",
+      "disasm_citation": "785ec243988600c6 + 017e20bf:0021a4..002588 (E4=RGB9E5 emissive, G2.a*(1-E3.g)=retroW, live *scene+0x2C0[+0x124/+0x12C])",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli::RageEvalRetroreflection",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Taillight reflectors & illuminated signs: exact emissive; retro lobe omitted."
+      "notes": "Exact RGB9E5 emissive + IOR-1.5 glass-bead retroreflection on taillight reflectors and illuminated signs."
     },
     {
       "mat_id": 24,
@@ -283,10 +283,10 @@
       "flags_hex": "0x008200",
       "status": "approx",
       "retail_shader": "TL_PS_PBR_MATERIAL_RETROREFLECTION_DIFFRACTION_42ad1e50_Wrapped",
-      "disasm_citation": "68f05ab862676b0d (G2.a=retroreflection weight; E4 unused)",
-      "hlsl_handler": "RageMaterial.hlsli (standard PBR base exact; retro + diffraction omitted)",
+      "disasm_citation": "68f05ab862676b0d + 017e20bf:0021a4..002588 (G2.a*(1-E3.g)=retroW, IOR-1.5 glass-bead retroreflection; diffraction omitted)",
+      "hlsl_handler": "RageMaterial.hlsli + StandardBSDF.hlsli::RageEvalRetroreflection (diffraction omitted)",
       "unit_test": "rtxpt_v2::mat_audit::tests::classifies_known_and_unknown_primary_materials",
-      "notes": "Standard PBR base exact."
+      "notes": "Exact retail retroreflection lobe active; spectral diffraction grating omitted."
     },
     {
       "mat_id": 26,

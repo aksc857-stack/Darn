@@ -750,10 +750,10 @@ impl PersistentResources {
         (off, (count_f32 / 4).max(6) as u32)
     }
 
-    pub(crate) fn write_cloud_params(&self, ring: usize, data: &[f32]) -> (u64, u32) {
+    pub(crate) fn write_cloud_params(&self, ring: usize, data: &[f32], mat_tuning: [f32; 4]) -> (u64, u32) {
         let slot = ring % RING_SLOTS;
         let off = (slot as u64) * 8192;
-        let max_floats = 8192 / std::mem::size_of::<f32>();
+        let max_floats = (8192 - 16) / std::mem::size_of::<f32>(); // reserve slot [511] (16B) for *scene+0x2C0 mat tuning
         let count_f32 = data.len().min(max_floats);
         // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 8192` bytes.
         unsafe {
@@ -761,6 +761,11 @@ impl PersistentResources {
                 data.as_ptr().cast::<u8>(),
                 self.cloud_params_ptr.add(off as usize),
                 count_f32 * std::mem::size_of::<f32>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                mat_tuning.as_ptr().cast::<u8>(),
+                self.cloud_params_ptr.add((off as usize) + 511 * 16),
+                16,
             );
         }
         (off, (count_f32 / 4).max(9) as u32)

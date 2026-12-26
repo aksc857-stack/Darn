@@ -3129,9 +3129,19 @@ fn run_frame_inner(
         eye_world,
         pre_exp,
     );
+    let mat_tuning = if snap.has_mat_tuning {
+        [
+            snap.mat_tuning_retro_rough,
+            snap.mat_tuning_retro_intensity,
+            snap.mat_tuning_irid_fade,
+            1.0,
+        ]
+    } else {
+        [0.15, 1.0, 0.05, 0.0]
+    };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
-        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params);
+        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params, mat_tuning);
 
     let sharc_hash_slot = base_slot + OFF_SHARC_BINDLESS;
     let sharc_accum_slot = base_slot + OFF_SHARC_BINDLESS + 1;

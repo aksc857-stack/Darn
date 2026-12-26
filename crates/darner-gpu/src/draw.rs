@@ -9857,6 +9857,33 @@ impl State {
                     );
                 }
             }
+            // Capture live `*scene + 0x2C0` deferred material tuning CBV (`+0x124` retro roughness,
+            // `+0x12C` retro intensity, `+0x144` iridescence thickness fade).
+            if let Some(view) = crate::descriptor::view(*scene + 0x2C0) {
+                let resolved = match view {
+                    View::Constant(a, s) => Some((a, u64::from(s))),
+                    _ => crate::descriptor::host::buffer_copy(&view).map(|(_, a, s)| (a, s)),
+                };
+                if let Some((cb_addr, cb_size)) = resolved
+                    && cb_size >= 0x148
+                {
+                    let mut tuning = [0u8; 36];
+                    if crate::host::read_into((cb_addr + 0x124) as *const u8, &mut tuning) {
+                        let r_rough = f32::from_le_bytes([tuning[0], tuning[1], tuning[2], tuning[3]]);
+                        let r_int = f32::from_le_bytes([tuning[8], tuning[9], tuning[10], tuning[11]]);
+                        let irid_fade = f32::from_le_bytes([tuning[32], tuning[33], tuning[34], tuning[35]]);
+                        crate::rtxpt_v2::frame_inputs::note_mat_tuning_cbv(r_rough, r_int, irid_fade);
+                    }
+                } else {
+                    static ONCE_MISS: std::sync::Once = std::sync::Once::new();
+                    ONCE_MISS.call_once(|| {
+                        tracing::info!(
+                            ?resolved,
+                            "RTXPT v2 *scene+0x2C0 descriptor present but did not resolve >= 0x148 bytes"
+                        );
+                    });
+                }
+            }
         }
         // Validate `primary_color` (`targets[0]`), camera CBV (`roots[1] + 96*4`), and `*scene`
         // G-buffer + Depth descriptors, then match `(color_title, depth_title, cam_bytes)` against

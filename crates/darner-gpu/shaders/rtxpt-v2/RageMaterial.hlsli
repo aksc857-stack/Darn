@@ -167,6 +167,17 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     bool isHaze      = (m.matFlags & RAGE_MAT_HAZE) != 0u;
     bool isBlurTrans = (m.matFlags & RAGE_MAT_BLUR_TRANS) != 0u;
     bool isEmissive  = ((m.matFlags & RAGE_MAT_EMISSIVE) != 0u) && !isClearcoat;
+    bool isRetro     = (m.matId == 9u || m.matId == 23u || m.matId == 25u);
+    // Live `*scene + 0x2C0` iridescence thickness fade (`+0x144`), packed at `t_CloudShadowParams[511].z`.
+    uint csCount = 0u, csStride = 0u;
+    t_CloudShadowParams.GetDimensions(csCount, csStride);
+    float iridFade = 0.05f;
+    if (csCount >= 512u)
+    {
+        float4 mt = t_CloudShadowParams[511u];
+        if (mt.w > 0.5f && isfinite(mt.z) && mt.z > 1e-5f && mt.z <= 1.0f)
+            iridFade = mt.z;
+    }
     // Retail `Game\shaders.rpf` audit: `matId 2` is `ANISOTROPY` (brushed metal) and `matId 27` is
     // `TERRAIN_GLINTS_TRANSLUCENCY` — NEVER vegetation! Foliage uses `matId 5` (`TRANSLUCENCY`).
     bool isVeg       = false;
@@ -354,20 +365,34 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
             // Pack 1-bit `highCoatIor` (0.08 vs 0.04) in bit 5 and 5-bit `coatRough` in bits 0..4.
             uint r5 = min((uint)round(saturate(coatRough) * 31.0f), 31u);
             m.darnerParam6 = (float)((highCoatIor ? 32u : 0u) | r5) * (1.0f / 63.0f);
+            // Exact retail `f7856b17a664eb79` (`matId 16` `CLEARCOAT_IRIDESCENCE`, pearlescent car paint):
+            // `Extra4.r = thickness_unorm` (`D_um = 3*E4.r`), `Extra4.g[0..6]/127 = ior_unorm` (`eta2 = 1 + 2*ior`).
+            // Carried losslessly via `m.transmissionColor` (`data.Transmission()`, 0 extra bytes!).
+            if (m.matId == 16u)
+            {
+                float drynessI = 1.0f - saturate(extra3.y);
+                float thickUnorm = saturate(extra4.r);
+                float iorUnorm = (float)(e4g & 0x7Fu) * (1.0f / 127.0f);
+                float iridFactor = smoothstep(0.0f, max(iridFade, 1e-5f), thickUnorm) * drynessI;
+                if (iridFactor > 0.004f)
+                    m.transmissionColor = float3(iridFactor, thickUnorm, iorUnorm);
+            }
         }
     }
     else if (isHaze)
     {
         // Exact GTA VI `TL_PS_PBR_MATERIAL_HAZE_42ad1e50` (`be640574342f9145`, `matId 10`):
         // Dual-lobe GGX specular sharing `N` & `F0`: `lerp(sharp(r~0.045), haze(clamp(1-gbuf1.r, 0, 0.2)), (1-extra3.g)*gbuf2.a)`.
+        // Packed in bits `[0..4]` (`bit 5 == 0`) so `bit 5 == 1` sub-modes carry `RETROREFLECTION` & `IRIDESCENCE`.
         float roughHaze = clamp(rawRough, 0.0f, 0.2f);
         float hazeWeight = saturate((1.0f - saturate(extra3.g)) * saturate(gbuf2.a));
         effRough = 0.045f;
         if (hazeWeight > 0.004f && roughHaze > 0.001f)
         {
+            uint r5 = min((uint)round(saturate(roughHaze * 5.0f) * 31.0f), 31u);
             m.darnerMatClass = DARNER_BSDF_CLASS_HAZE;
             m.darnerAux = hazeWeight;
-            m.darnerParam6 = saturate(roughHaze * 5.0f); // 0..0.2 mapped to 0..1 for 6-bit precision
+            m.darnerParam6 = (float)r5 * (1.0f / 63.0f); // bit 5 == 0 -> HAZE
         }
     }
     else if (isBlurTrans)
@@ -503,10 +528,31 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         // Carry `sheenColor` via `m.transmissionColor` (`data.Transmission()` R11G11B10) and keep
         // `trans = 0` so `estimateSpecDiffBSDF` reports pure `baseAlb` to DLSS-RR while
         // `DARNER_BSDF_CLASS_SHEEN` evaluates backlit cloth directly via `darnerAux = clothTrans`!
-        m.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
-        m.darnerAux = clothTrans;
-        m.darnerParam6 = sheenRoughOut;
-        m.transmissionColor = sheenColor;
+        // For `matId 20` (`SHEEN_IRIDESCENCE`, `95088e9dd85295fd`): when `iridFactor > 0.004 && clothTrans <= 0.004`,
+        // encode `darnerParam6Raw = 63` sentinel (`sheenRough = 0.45` constant), `darnerAux = sheenWeight`,
+        // and carry `(iridFactor, thickness_unorm, ior_unorm)` in `m.transmissionColor` (0 extra bytes!).
+        bool encodedSheenIrid = false;
+        if (m.matId == 20u && clothTrans <= 0.004f)
+        {
+            float thickUnorm = saturate(extra4.g);
+            float iorUnorm = saturate(extra4.b);
+            float iridFactor = smoothstep(0.0f, max(iridFade, 1e-5f), thickUnorm) * saturate(extra4.r) * dryness;
+            if (iridFactor > 0.004f)
+            {
+                m.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
+                m.darnerAux = saturate(extra4.a) * dryness;
+                m.darnerParam6 = 1.0f; // raw 63 sentinel = SHEEN_IRIDESCENCE
+                m.transmissionColor = float3(iridFactor, thickUnorm, iorUnorm);
+                encodedSheenIrid = true;
+            }
+        }
+        if (!encodedSheenIrid)
+        {
+            m.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
+            m.darnerAux = clothTrans;
+            m.darnerParam6 = min(sheenRoughOut, 62.0f / 63.0f); // reserve 63 strictly for SHEEN_IRIDESCENCE
+            m.transmissionColor = sheenColor;
+        }
         trans = 0.0f;
     }
     else if (isSkin)
@@ -588,13 +634,47 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         m.darnerParam6 = clamp(rWet, 0.045f, 1.0f);
     }
 
+    // Exact retail `017e20bf` (`matId 9/23/25` `RETROREFLECTION`) & `c486b5b0` (`matId 3` `IRIDESCENCE`):
+    // Folded cleanly onto `DARNER_BSDF_CLASS_HAZE` bit 5 (`raw == 32` retro, `raw == 48` irid) with 0 extra bytes!
+    if (isRetro && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
+    {
+        float drynessR = 1.0f - saturate(extra3.g);
+        float retroW = saturate(gbuf2.a) * drynessR;
+        if (retroW > 0.004f)
+        {
+            m.darnerMatClass = DARNER_BSDF_CLASS_HAZE;
+            m.darnerAux = retroW;
+            m.darnerParam6 = 32.0f * (1.0f / 63.0f); // bit 5 = 1, bit 4 = 0 -> RETROREFLECTION
+            m.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+        }
+    }
+    else if (m.matId == 3u && trans <= 0.004f && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
+    {
+        float drynessI = 1.0f - saturate(extra3.g);
+        float thickUnorm = saturate(extra4.g);
+        float iorUnorm = saturate(extra4.b);
+        float iridFactor = (extra4.a > 0.0f)
+            ? (smoothstep(0.0f, max(iridFade, 1e-5f), thickUnorm) * saturate(extra4.r) * drynessI)
+            : 0.0f;
+        if (iridFactor > 0.004f)
+        {
+            m.darnerMatClass = DARNER_BSDF_CLASS_HAZE;
+            m.darnerAux = 0.0f;
+            m.darnerParam6 = 48.0f * (1.0f / 63.0f); // bit 5 = 1, bit 4 = 1 -> standalone IRIDESCENCE
+            m.transmissionColor = float3(iridFactor, thickUnorm, iorUnorm);
+        }
+    }
+
     // Unified exact retail `a9a0b814cd938ec0` (`TL_PS_PBR_MATERIAL_TRANSLUCENCY`) Burley thin-sheet +
     // Henyey-Greenstein backlit BRDF across ALL `matId == 5` surfaces (palm fronds, mangrove islands,
     // bamboo blinds, curtains, frosted glass lampshades) and `matId 27`/`2/3/11/12` trans:
     //   - `0007C8`: applies `trans = saturate(trans * (1 - extra3.g))` unconditionally on `matId == 5` too!
     //   - `004F24`/`005318`: NEVER bakes `frontDiffScale = 1 - 0.6 * trans2` into `baseAlb` or indirect
     //     diffuse/DLSS-RR albedo (`StandardBSDF.hlsli` applies `frontDiffScale` ONLY to direct lights!).
-    float3 transCol = (isHair || isSkin || isBlurTrans || isCloth) ? m.transmissionColor : baseAlb;
+    bool keepMetadataTransCol = isHair || isSkin || isBlurTrans || isCloth
+        || (m.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT)
+        || (m.darnerMatClass == DARNER_BSDF_CLASS_HAZE);
+    float3 transCol = keepMetadataTransCol ? m.transmissionColor : baseAlb;
     if ((m.matId == 5u || m.matId == 27u || m.matId == 2u || m.matId == 3u || m.matId == 11u || m.matId == 12u)
         && trans > 0.004f && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
     {
@@ -640,7 +720,12 @@ inline StandardBSDFData RageMakeStandardBSDF(RageDecodedMaterial m)
     // diffuse albedo into DLSS-RR `u_RRDiffuseAlbedo` on pure chrome & washed out metallic reflections.
     float invMetal = 1.0f - saturate(m.metallic);
     float3 energyConservedDiffuse = m.diffuse * invMetal;
-    float3 energyConservedTrans = m.transmissionColor * invMetal;
+    // `CLEARCOAT`, `SHEEN`, and `HAZE` carry lossless metadata (`sheenColor` / `iridParams`) in
+    // `data.Transmission()` with `diffTrans == 0 && specTrans == 0` — never scale by `(1 - metallic)`!
+    bool rawTransCarrier = (m.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT)
+        || (m.darnerMatClass == DARNER_BSDF_CLASS_SHEEN)
+        || (m.darnerMatClass == DARNER_BSDF_CLASS_HAZE);
+    float3 energyConservedTrans = rawTransCarrier ? m.transmissionColor : (m.transmissionColor * invMetal);
     return StandardBSDFData::make(
         (lpfloat3)energyConservedDiffuse,
         (lpfloat3)m.specularF0,

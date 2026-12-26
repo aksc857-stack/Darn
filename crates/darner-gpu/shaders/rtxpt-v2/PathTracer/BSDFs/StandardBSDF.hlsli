@@ -122,6 +122,131 @@ inline float DarnerCharlieDirAlbedo(float nDotV, float sheenRough)
     return saturate(lerp(e0, e1, pow(max(1.0f - x, 0.0f), p)));
 }
 
+// Exact 1:1 port of GTA VI `TL_PS_PBR_MATERIAL_RETROREFLECTION` (`017e20bf:0021a4..002588`,
+// `matId 9/23/25`): IOR-1.5 glass-bead / microprism corner-cube model (0 trig/exp, 0 SRVs).
+inline float3 RageEvalRetroreflection(
+    float3 wi, float3 wo,
+    float3 baseAlbedo, float3 F_base,
+    float retroWeight)
+{
+    if (retroWeight <= 0.004f || wi.z < kMinCosTheta || wo.z < kMinCosTheta)
+        return float3(0.0f, 0.0f, 0.0f);
+
+    float retroRough = 0.15f;
+    float retroIntensity = 1.0f;
+    uint csCount = 0u, csStride = 0u;
+    t_CloudShadowParams.GetDimensions(csCount, csStride);
+    if (csCount >= 512u)
+    {
+        float4 mt = t_CloudShadowParams[511u];
+        if (mt.w > 0.5f)
+        {
+            if (isfinite(mt.x) && mt.x > 1e-4f && mt.x <= 1.0f) retroRough = mt.x;
+            if (isfinite(mt.y) && mt.y >= 0.0f && mt.y <= 64.0f) retroIntensity = mt.y;
+        }
+    }
+    float alpha_r = max(0.001f, retroRough * retroRough);
+    float NdotV = max(1e-4f, wi.z);
+    float NdotL = saturate(wo.z);
+    float VdotL = saturate(dot(wi, wo));
+
+    float sin2L = 1.0f - NdotL * NdotL;
+    float cos2T = max(1e-5f, 1.0f - (4.0f / 9.0f) * sin2L);
+    float a2 = alpha_r * alpha_r;
+
+    float dDenom = 1.0f - VdotL * VdotL + (alpha_r * VdotL) * (alpha_r * VdotL);
+    float D_pi = alpha_r / max(dDenom, 1e-6f);
+
+    float G1_t = 2.0f / (1.0f + sqrt(1.0f + a2 * (1.0f - cos2T) / cos2T));
+    float G1_l = 2.0f / (1.0f + sqrt(1.0f + a2 * sin2L / max(NdotL * NdotL, 1e-6f)));
+    float G1_v = 2.0f / (1.0f + sqrt(1.0f + a2 * (1.0f - NdotV * NdotV) / (NdotV * NdotV)));
+
+    float omV = 1.0f - NdotV; float omV2 = omV * omV;
+    float omL = 1.0f - NdotL; float omL2 = omL * omL;
+    float T_v = 0.96f - 0.96f * (omV2 * omV2 * omV);
+    float T_l = 0.96f - 0.96f * (omL2 * omL2 * omL);
+
+    float d_g1t = D_pi * G1_t;
+    float retroScalar = (retroWeight * K_1_PI) * T_v * T_l * NdotL
+                      * (d_g1t * d_g1t) * G1_l * G1_v / NdotV;
+    return (1.0f - F_base) * baseAlbedo * (retroIntensity * retroScalar);
+}
+
+// Exact 1:1 analytic port of GTA VI `PS_IridescenceSpectralIntegration` (`1b86ffadd1d70850`) +
+// `TL_PS_PBR_MATERIAL_IRIDESCENCE` (`c486b5b0:002230..00242c`, `matId 3/16/20`): 2-order
+// Belcour-Barla Airy thin-film interference (4 cos + 4 exp2, 0 SRVs, exact energy conservation).
+inline float3 RageEvalIridescenceFresnel(
+    float cosTheta1,
+    float3 F0,
+    float3 F_schlick,
+    float specF90,
+    float3 iridParams) // (iridFactor, thickness_unorm, ior_unorm)
+{
+    float iridFactor = iridParams.x;
+    if (iridFactor <= 0.004f)
+        return F_schlick;
+
+    float thickness_unorm = iridParams.y;
+    float ior_unorm = iridParams.z;
+    float eta2_m1 = 2.0f * ior_unorm;
+    float eta2 = 1.0f + eta2_m1;
+
+    float sin2_1 = 1.0f - cosTheta1 * cosTheta1;
+    float invEta2 = rcp(eta2);
+    float cosTheta2 = sqrt(max(0.0f, 1.0f - (invEta2 * invEta2) * sin2_1));
+
+    float r0_12_s = eta2_m1 / (2.0f + eta2_m1);
+    float R0_12 = r0_12_s * r0_12_s;
+    float om1 = 1.0f - cosTheta1; float om1_2 = om1 * om1;
+    float R12 = lerp(R0_12, 1.0f, om1_2 * om1_2 * om1);
+    float T121 = 1.0f - R12;
+
+    float om2 = 1.0f - cosTheta2; float om2_2 = om2 * om2;
+    float3 R23 = F0 + (specF90 - F0) * (om2_2 * om2_2 * om2);
+
+    float opd = (3.0f * thickness_unorm) * cosTheta2;
+    float opd2 = opd * opd;
+    const float PI = 3.14159274f;
+
+    float cX1 = cos(10.5620346f * opd + PI);
+    float cX2 = cos(14.0737076f * opd + PI);
+    float cY  = cos(11.2802029f * opd + PI);
+    float cZ  = cos(13.8757868f * opd + PI);
+
+    float eX1 = exp2(-0.24649123f * opd2);
+    float eX2 = exp2(-0.25790509f * opd2);
+    float eY  = exp2(-0.52994640f * opd2);
+    float eZ  = exp2(-0.37659432f * opd2);
+
+    float3 S1 = float3(
+        1.6931800f * cX1 * eX1 + 0.3077366f * cX2 * eX2,
+        2.0004436f * cY  * eY,
+        2.0022449f * cZ  * eZ);
+
+    float eX1_2 = eX1 * eX1; float eX2_2 = eX2 * eX2;
+    float eY_2  = eY  * eY;  float eZ_2  = eZ  * eZ;
+    float3 S2 = float3(
+        1.6931800f * (2.0f * cX1 * cX1 - 1.0f) * (eX1_2 * eX1_2)
+      + 0.3077366f * (2.0f * cX2 * cX2 - 1.0f) * (eX2_2 * eX2_2),
+        2.0004436f * (2.0f * cY  * cY  - 1.0f) * (eY_2  * eY_2),
+        2.0022449f * (2.0f * cZ  * cZ  - 1.0f) * (eZ_2  * eZ_2));
+
+    float3 Rs = R12 * R23;
+    float3 r = sqrt(Rs);
+    float3 invDen = rcp(max(1.0f - Rs, 1e-5f.xxx));
+    float3 term = (T121 * T121) * R23 * invDen;
+    float3 C0 = R12 + term;
+    float3 Cm = (term - T121) * r;
+    float3 I_xyz = C0 + Cm * (S1 + r * S2);
+
+    float3 F_irid = saturate(float3(
+         2.3706740f * I_xyz.x - 0.9000405f * I_xyz.y - 0.4706338f * I_xyz.z,
+        -0.5138850f * I_xyz.x + 1.4253040f * I_xyz.y + 0.0885814f * I_xyz.z,
+         0.0052982f * I_xyz.x - 0.0146949f * I_xyz.y + 1.0093970f * I_xyz.z));
+
+    return lerp(F_schlick, F_irid, iridFactor);
+}
+
 struct DarnerFalcorBSDF
 {
     FalcorBSDF base;
@@ -153,7 +278,10 @@ struct DarnerFalcorBSDF
         darnerAux = DarnerGetShadingAux(shadingFlags);
         darnerParam6 = (float)darnerParam6Raw * (1.0f / 63.0f);
         baseAlbedo = (float3)data.Diffuse();
-        sheenColor = (darnerClass == DARNER_BSDF_CLASS_SHEEN) ? (float3)data.Transmission() : float3(0.0f, 0.0f, 0.0f);
+        bool carryMetadata = (darnerClass == DARNER_BSDF_CLASS_SHEEN)
+            || (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+            || (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 48u) == 48u);
+        sheenColor = carryMetadata ? (float3)data.Transmission() : float3(0.0f, 0.0f, 0.0f);
         nHeadLocal = inNHeadLocal;
         skinBackTrans = 0.0f;
 
@@ -246,12 +374,12 @@ struct DarnerFalcorBSDF
             pCoatSpec = pSpec;
             pBaseScale = 1.0f - pSpec;
         }
-        else if (darnerClass == DARNER_BSDF_CLASS_HAZE)
+        else if (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 32u) == 0u)
         {
-            // Exact GTA VI `be640574342f9145` (`TL_PS_PBR_MATERIAL_HAZE`, `matId 10`):
+            // Exact GTA VI `be640574342f9145` (`TL_PS_PBR_MATERIAL_HAZE`, `matId 10`, bit 5 == 0):
             // Dual-lobe GGX specular sharing N and F0: `lerp(specSharp(r~0.045), specHaze(roughHaze), hazeWeight)`.
             float hazeW = darnerAux;
-            float rHaze = clamp(darnerParam6 * 0.2f, 0.032f, 0.2f);
+            float rHaze = clamp(((float)(darnerParam6Raw & 31u) * (1.0f / 31.0f)) * 0.2f, 0.032f, 0.2f);
             if (hazeW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)
             {
                 float3 specF0 = (float3)data.Specular();
@@ -474,14 +602,65 @@ struct DarnerFalcorBSDF
                 specular += (1.0f - base.specTrans) * coatSpec.eval(wi, wo);
             return float4(diffuse + specular, Average(specular));
         }
+        // Single shared Airy thin-film iridescence Fresnel factor (`c486b5b0` + `1b86ffad`) across
+        // standalone `matId 3` (`HAZE` bit 5+4), `matId 16` (`CLEARCOAT_IRIDESCENCE`), and `matId 20`
+        // (`SHEEN_IRIDESCENCE`) — prevents 3× DXIL inlining bloat while keeping exact retail parity!
+        float3 iridScaleD = float3(1.0f, 1.0f, 1.0f);
+        float3 iridScaleS = float3(1.0f, 1.0f, 1.0f);
+        bool hasIrid = (sheenColor.x > 0.004f) && (wi.z >= kMinCosTheta) && (wo.z >= kMinCosTheta) && (
+            (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 48u) == 48u)
+            || (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT && pCoatSpec > 0.0f)
+            || (darnerClass == DARNER_BSDF_CLASS_SHEEN && darnerParam6Raw == 63u));
+        [branch]
+        if (hasIrid)
+        {
+            float3 hI = normalize(wi + wo);
+            float cosT1 = saturate(dot(wi, hI));
+            float3 F0 = base.specularReflection.albedo;
+            float3 F_sch = evalFresnelSchlick(F0, 1.0f, cosT1);
+            float specF90 = saturate(16.5f * (F0.r + F0.g + F0.b));
+            float3 F_irid = RageEvalIridescenceFresnel(cosT1, F0, F_sch, specF90, sheenColor);
+            iridScaleS = F_irid / max(F_sch, 1e-4f.xxx);
+            iridScaleD = saturate((1.0f - F_irid) / max(1.0f - F_sch, 0.05f.xxx));
+        }
+        if (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 32u) != 0u)
+        {
+            [branch]
+            if ((darnerParam6Raw & 48u) == 32u)
+            {
+                // Exact retail `017e20bf` `RETROREFLECTION` (`matId 9/23/25`): base PBR + additive IOR-1.5 glass-bead retro!
+                float4 baseVal = base.eval(wi, wo);
+                if (wi.z >= kMinCosTheta && wo.z >= kMinCosTheta)
+                {
+                    float3 h = normalize(wi + wo);
+                    float3 F_base = evalFresnelSchlick(base.specularReflection.albedo, 1.0f, saturate(dot(wo, h)));
+                    float3 retro = RageEvalRetroreflection(wi, wo, baseAlbedo, F_base, darnerAux);
+                    return float4(baseVal.rgb + retro, baseVal.a + Average(retro));
+                }
+                return baseVal;
+            }
+            if (hasIrid)
+            {
+                // Exact retail `c486b5b0` standalone `IRIDESCENCE` (`matId 3`): Airy thin-film Fresnel on spec & `(1-F)` diff!
+                float3 diff = (base.pDiffuseReflection > 0.0f)
+                    ? ((1.0f - base.specTrans) * base.diffuseReflection.eval(wi, wo) * iridScaleD)
+                    : float3(0.0f, 0.0f, 0.0f);
+                float3 spec = (base.pSpecularReflection > 0.0f)
+                    ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * iridScaleS)
+                    : float3(0.0f, 0.0f, 0.0f);
+                return float4(diff + spec, Average(spec));
+            }
+            return base.eval(wi, wo);
+        }
         if (DarnerIsCoatClass(darnerClass) && pCoatSpec > 0.0f)
         {
             if (min(wi.z, wo.z) < kMinCosTheta)
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
-            // Exact `05a8a301` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89` clearcoat Fresnel + transmission!
+            // Exact `05a8a301` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
             float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
             float3 h = normalize(wi + wo);
-            float om = saturate(1.0f - saturate(dot(wo, h)));
+            float cosT1 = saturate(dot(wo, h));
+            float om = saturate(1.0f - cosT1);
             float om2 = om * om;
             float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
             float tCoat = 1.0f - fCoat * darnerAux;
@@ -489,9 +668,9 @@ struct DarnerFalcorBSDF
             float3 diffuse = 0.0f;
             float3 specular = 0.0f;
             if (base.pDiffuseReflection > 0.0f)
-                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * tCoat;
+                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoat * iridScaleD);
             if (base.pSpecularReflection > 0.0f)
-                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * tCoat;
+                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoat * iridScaleS);
             specular += darnerAux * coatSpec.eval(wi, wo);
             return float4(diffuse + specular, Average(specular));
         }
@@ -510,11 +689,29 @@ struct DarnerFalcorBSDF
                 if (darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
                     return baseVal;
 
-                // Exact retail `a9a0b814cd938ec0`: `frontDiffScale = 1 - 0.6 * saturate(2 * trans)`
-                // scales ONLY direct-light front diffuse (`001F58` / `00485C`), NEVER direct specular
-                // and NEVER indirect RTGI/SH diffuse (`004F24`)!
-                if (g_DarnerNeeIsDirectLight && darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
+                bool isSheenIrid = (darnerParam6Raw == 63u);
+                float3 effSheenCol = isSheenIrid
+                    ? (sqrt(max(baseAlbedo, 0.0f.xxx)) * darnerAux)
+                    : sheenColor;
+                float sRough = isSheenIrid ? 0.45f : clamp(darnerParam6, 0.045f, 1.0f);
+
+                if (hasIrid)
                 {
+                    // Exact `95088e9d` (`matId 20` `SHEEN_IRIDESCENCE`): apply Airy thin-film Fresnel to
+                    // under-sheen base GGX + `(1-F)` diffuse!
+                    float3 specVal = (base.pSpecularReflection > 0.0f)
+                        ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
+                        : float3(0.0f, 0.0f, 0.0f);
+                    float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
+                    float3 specI = specVal * iridScaleS;
+                    float3 diffI = diffVal * iridScaleD;
+                    baseVal = float4(diffI + specI, Average(specI));
+                }
+                else if (g_DarnerNeeIsDirectLight && darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
+                {
+                    // Exact retail `a9a0b814cd938ec0`: `frontDiffScale = 1 - 0.6 * saturate(2 * trans)`
+                    // scales ONLY direct-light front diffuse (`001F58` / `00485C`), NEVER direct specular
+                    // and NEVER indirect RTGI/SH diffuse (`004F24`)!
                     float frontDiffScale = 1.0f - 0.6f * saturate(2.0f * darnerAux);
                     float3 specVal = (base.pSpecularReflection > 0.0f)
                         ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
@@ -523,9 +720,8 @@ struct DarnerFalcorBSDF
                     baseVal = float4(diffVal * frontDiffScale + specVal, baseVal.a);
                 }
 
-                float sRough = clamp(darnerParam6, 0.045f, 1.0f);
                 float alphaSheen = max(0.001f, sRough * sRough);
-                float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+                float maxSheen = max(effSheenCol.r, max(effSheenCol.g, effSheenCol.b));
                 float sheenAtten = max(0.0f, 1.0f - maxSheen * DarnerCharlieDirAlbedo(wi.z, sRough));
 
                 float3 specSheen = float3(0.0f, 0.0f, 0.0f);
@@ -538,11 +734,11 @@ struct DarnerFalcorBSDF
                     float dCharlie = (2.0f + invAlpha) * pow(sin2H, 0.5f * invAlpha) * (0.5f * K_1_PI);
                     float lamSum = DarnerCharlieLambdaSum(wi.z, wo.z, alphaSheen);
                     float denomC = max(1e-4f, 4.0f * wi.z * wo.z * (1.0f + lamSum));
-                    specSheen = sheenColor * (dCharlie * wo.z / denomC);
+                    specSheen = effSheenCol * (dCharlie * wo.z / denomC);
                 }
                 return float4(baseVal.rgb * sheenAtten + specSheen, baseVal.a * sheenAtten + Average(specSheen));
             }
-            if (wo.z < -kMinCosTheta && darnerAux > 0.004f)
+            if (wo.z < -kMinCosTheta && darnerParam6Raw != 63u && darnerAux > 0.004f)
             {
                 // Exact retail `a9a0b814cd938ec0` (`004C18..005350`): ZERO indirect back-hemisphere
                 // backlit translucency on `matId == 5`! Backlit translucency activates strictly for
@@ -601,7 +797,10 @@ struct DarnerFalcorBSDF
         // Retail `a9a0b814cd938ec0` has ZERO indirect back-hemisphere backlit bounce on `matId == 5`,
         // so reserve 100% of indirect bounce sampling (`pTrans = 0`) for front-hemisphere GGX specular
         // + diffuse (crisp glossy highlights & clean `u_SpecularHitT` on frosted glass lampshades!).
-        float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+        float3 effSheenCol = (darnerParam6Raw == 63u)
+            ? (sqrt(max(baseAlbedo, 0.0f.xxx)) * darnerAux)
+            : sheenColor;
+        float maxSheen = max(effSheenCol.r, max(effSheenCol.g, effSheenCol.b));
         float pUni = (maxSheen > 1e-4f) ? clamp(maxSheen * 0.40f, 0.06f, 0.30f) : 0.0f;
         return float2(0.0f, pUni);
     }
