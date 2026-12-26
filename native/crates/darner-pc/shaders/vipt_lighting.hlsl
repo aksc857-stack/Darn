@@ -158,7 +158,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         }
         float4 mirror = mirrorRay[id];
         float3 light = a.rgb * (sum / max(weight,1));
-        if (mirror.w > 0) {
+        // 65504 is a miss. Keep a valid current RR distance for that pixel.
+        if (mirror.w > 0 && mirror.w < 65504) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
             dist = mirror.w;
         }
