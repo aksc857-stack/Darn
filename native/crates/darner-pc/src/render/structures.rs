@@ -302,7 +302,13 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built {
+            #[cfg(feature = "vipt-probe")]
+            instances: if top { job.of.count } else { 0 },
+            flags: job.of.wanted(),
+            sum,
+            small: again && before.is_some_and(|b| b.small),
+        };
         let place = all.built(job.to, is, kept, top);
 
         let mut first = 0;

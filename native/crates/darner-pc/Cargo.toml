@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Local diagnostic only. At runtime also requires DARNER_VIPT_PROBE=1.
+vipt-probe = []
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]
 
