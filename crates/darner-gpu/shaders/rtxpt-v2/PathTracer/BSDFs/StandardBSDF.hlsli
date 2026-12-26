@@ -757,12 +757,10 @@ struct DarnerFalcorBSDF
             }
             if (wo.z < -kMinCosTheta && darnerParam6Raw != 63u && darnerAux > 0.004f)
             {
-                // Exact retail `a9a0b814cd938ec0` (`004C18..005350`): ZERO indirect back-hemisphere
-                // backlit translucency on `matId == 5`! Backlit translucency activates strictly for
-                // direct Sun & Local Lights (sun behind palm fronds/curtains, bulb inside lampshade),
-                // preventing unlit frosted glass lampshades (`ch1-sarc0001` Pin #3) from washing out!
-                if (darnerClass == DARNER_BSDF_CLASS_SHEEN && !g_DarnerNeeIsDirectLight)
-                    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+                // Exact retail `a9a0b814cd938ec0` backlit translucency for BOTH direct lights
+                // (scaled by per-light `translucent_scale = rec[+0x3C][23:16] / 255`) AND
+                // sky-dome / indirect outdoor bounce (`g_DarnerNeeTranslucentScale == 1.0`,
+                // restoring glowing sunlit green curtains & palm fronds without obsolete 2.5x boost!).
                 float trans = darnerAux;
                 float burleyT = darnerParam6;
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
@@ -819,15 +817,19 @@ struct DarnerFalcorBSDF
 
     float2 darnerSheenLobeProbs()
     {
-        // Retail `a9a0b814cd938ec0` has ZERO indirect back-hemisphere backlit bounce on `matId == 5`,
-        // so reserve 100% of indirect bounce sampling (`pTrans = 0`) for front-hemisphere GGX specular
-        // + diffuse (crisp glossy highlights & clean `u_SpecularHitT` on frosted glass lampshades!).
+        // Unbiased energy-conserving mixture for `matId == 5` (`DARNER_BSDF_CLASS_SHEEN`):
+        // allocates back-hemisphere diffuse transmission `pTrans` proportional to `darnerAux`
+        // so backlit sky-dome & outdoor sunlight pass cleanly through curtains and palm fronds
+        // while keeping >= 30% front-hemisphere GGX specular + diffuse sampling.
+        float pTrans = (darnerParam6Raw != 63u && darnerAux > 0.004f)
+            ? clamp(0.45f * saturate(2.0f * darnerAux), 0.12f, 0.40f)
+            : 0.0f;
         float3 effSheenCol = (darnerParam6Raw == 63u)
             ? (sqrt(max(baseAlbedo, 0.0f.xxx)) * darnerAux)
             : sheenColor;
         float maxSheen = max(effSheenCol.r, max(effSheenCol.g, effSheenCol.b));
         float pUni = (maxSheen > 1e-4f) ? clamp(maxSheen * 0.40f, 0.06f, 0.30f) : 0.0f;
-        return float2(0.0f, pUni);
+        return float2(pTrans, pUni);
     }
 
     float evalPdf(const float3 wi, const float3 wo)
@@ -854,10 +856,11 @@ struct DarnerFalcorBSDF
         if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
         {
             float2 sp = darnerSheenLobeProbs();
+            float pTrans = sp.x;
             float pUni = sp.y;
-            float pBase = max(1.0f - pUni, 1e-5f);
+            float pBase = max(1.0f - pTrans - pUni, 1e-5f);
             if (wo.z < -kMinCosTheta)
-                return (darnerAux > 0.004f) ? (0.08f * darnerAux * abs(wo.z) * K_1_PI) : 0.0f;
+                return pTrans * abs(wo.z) * K_1_PI;
             if (wo.z > kMinCosTheta)
                 return pUni * inv2Pi + pBase * base.evalPdf(wi, wo);
             return 0.0f;
@@ -1052,8 +1055,7 @@ struct StandardBSDF
         // Train SHaRC canopy voxels with exact retail `a9a0b814cd938ec0` direct-light backlit
         // transmission ONLY (`g_DarnerNeeIsDirectLight`, scaled by `g_DarnerNeeTranslucentScale`
         // without obsolete `invFrontScale = 2.5x`; ZERO indirect back-hemisphere bounce!).
-        if (g_DarnerNeeIsDirectLight
-            && DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
+        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
             && DarnerGetShadingParam6Raw(shadingData.shadingFlags) != 63u
             && wiLocal.z >= kMinCosTheta && woLocal.z < -kMinCosTheta)
         {
@@ -1163,10 +1165,8 @@ struct StandardBSDF
     {
         uint lobes = FalcorBSDF::getLobes(data);
         uint cls = DarnerGetShadingClass(shadingData.shadingFlags);
-        // Retail `a9a0b814` (`DARNER_BSDF_CLASS_SHEEN`) has ZERO indirect back-hemisphere bounce:
-        // do NOT advertise `DiffuseTransmission` on `SHEEN`, so `sampleReference` keeps 100% of
-        // bounce rays in the front hemisphere (matching `NEE-AT` and Stock).
-        if (cls == DARNER_BSDF_CLASS_SKIN
+        if ((cls == DARNER_BSDF_CLASS_SKIN
+                || (cls == DARNER_BSDF_CLASS_SHEEN && DarnerGetShadingParam6Raw(shadingData.shadingFlags) != 63u))
             && DarnerGetShadingAux(shadingData.shadingFlags) > 0.004f)
         {
             lobes |= (uint)LobeType::DiffuseTransmission;

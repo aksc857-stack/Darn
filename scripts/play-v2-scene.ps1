@@ -14,8 +14,8 @@ $ErrorActionPreference = "Stop"
 $wsRoot    = "C:\Users\paale\Downloads\GTA.6.Recomp-InsaneRamZes"
 $repoRoot  = Join-Path $wsRoot "Darner-rtxpt-v2"
 $gameRoot  = Join-Path $wsRoot "Game"
-$darnerExe = Join-Path $repoRoot "target\release\darner.exe"
-$gameExe   = Join-Path $gameRoot "game_scarlett_master.exe"
+$darnerExe = Join-Path $gameRoot "native\darner.exe"
+$nativeDir = Join-Path $gameRoot "native"
 $playDir   = Join-Path $gameRoot (".tmp\play-" + $Scene)
 $tmpData   = Join-Path $playDir "data"
 $testHome  = Join-Path $gameRoot ".tmp\rtxpt-test-home"
@@ -102,6 +102,7 @@ upscaler_mode = performance
     $ini | Set-Content -Path $settingsIniPath -Encoding UTF8
 }
 
+$env:DARNER_GAME_DIR = $gameRoot
 $env:DARNER_HOME = $testHome
 $env:DARNER_DATA_DIR = $tmpData
 if (Test-Path $cacheDir) { $env:DARNER_CACHE_DIR = $cacheDir }
@@ -130,5 +131,5 @@ foreach ($kv in $ExtraEnv) {
     }
 }
 
-Set-Location $gameRoot
-& $darnerExe run --execute $gameExe 2>&1 | Tee-Object -FilePath (Join-Path $playDir "play.log")
+Set-Location $nativeDir
+& $darnerExe 2>&1 | Tee-Object -FilePath (Join-Path $playDir "play.log")

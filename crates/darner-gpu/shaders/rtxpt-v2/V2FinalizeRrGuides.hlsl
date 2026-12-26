@@ -311,11 +311,16 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float2 glassSpecMv = rawTitleMv;
         float glassSpecHitT = 0.0f;
         float glassDist = 0.0f;
-        if (FinalizeReconstructDist(px, glassDepth, glassDist))
+        float reflWeight = smoothstep(0.65f, 0.45f, glassRough);
+        // On frosted windows (`reflWeight <= 1e-3`, e.g. kitchen/bathroom `rough = 0.835`) with
+        // opaque geometry behind the pane (`hwDepth > 0`), keep `glassSpecMv = rawTitleMv` so
+        // `primary_motion`, `u_Depth = hwDepth`, and `SpecularMvec` all agree during live camera pans
+        // (eliminating the 4x pane-vs-wall MV mismatch that caused frosted-window pan boiling!).
+        if ((reflWeight > 1e-3f || !(hwDepth > 0.0f)) && FinalizeReconstructDist(px, glassDepth, glassDist))
         {
             float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
             float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
-            glassSpecMv = glassPaneMv;
+            glassSpecMv = (hwDepth > 0.0f) ? lerp(rawTitleMv, glassPaneMv, reflWeight) : glassPaneMv;
             // Depth-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`) with Stock sky-hit majority vote.
             int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
             float ghSum = 0.0f;
@@ -346,7 +351,6 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 }
             }
             float gh = (gFarW > ghW) ? 65504.0f : ((ghW > 0.0f) ? (ghSum / ghW) : 0.0f);
-            float reflWeight = smoothstep(0.65f, 0.45f, glassRough);
             if (reflWeight > 1e-3f && isfinite(gh) && gh > 1e-3f && gh < 65000.0f)
             {
                 glassSpecHitT = gh;

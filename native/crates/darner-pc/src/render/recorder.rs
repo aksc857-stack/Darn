@@ -1064,14 +1064,18 @@ impl Recorder {
                 };
                 (made, quad) = again;
             }
-            let list = self.list();
+            let mut list = self.list();
             self.mark_draw();
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
-            if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
+            if role == Some(Role::MirrorSky)
+                && fixed.is_some()
+                && !super::rtxpt_v2::is_enabled()
+                && self.light_mirror(&list)
+            {
                 fixed = self.bind_targets(&list).ok().and_then(|()| self.fixed_state(&list, made, work));
             }
-            let Some(work) = fixed else {
+            let Some(mut work) = fixed else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
@@ -1080,6 +1084,31 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            if super::rtxpt_v2::is_armed() {
+                match super::rtxpt_v2::capture::intercept_draw(self) {
+                    super::rtxpt_v2::capture::InterceptAction::Skip => return,
+                    super::rtxpt_v2::capture::InterceptAction::RebindAndContinue => {
+                        if !self.begin() {
+                            return;
+                        }
+                        list = self.list();
+                        if self.bind_targets(&list).is_err() {
+                            r.counts.left_out.fetch_add(1, Relaxed);
+                            return;
+                        }
+                        let Some(re_work) = self.fixed_state(&list, made, work) else {
+                            r.counts.left_out.fetch_add(1, Relaxed);
+                            return;
+                        };
+                        work = re_work;
+                        if !self.arguments(&list, Pipe::Graphics, made, quad) {
+                            r.counts.left_out.fetch_add(1, Relaxed);
+                            return;
+                        }
+                    }
+                    super::rtxpt_v2::capture::InterceptAction::Continue => {}
+                }
             }
             if waits_for_windows(self.hashes()[2], work) {
                 self.tracker.memory();
@@ -1115,10 +1144,10 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
-            if rr::on() {
+            if rr::on() || super::rtxpt_v2::is_armed() {
                 self.tell_of_rays(Pipe::Graphics);
             }
-            if role == Some(Role::MirrorColours) {
+            if role == Some(Role::MirrorColours) && !super::rtxpt_v2::is_enabled() {
                 self.note_mirror(&made.plan);
             }
         }
@@ -1160,6 +1189,13 @@ impl Recorder {
             let i = pipe.roots(self.ctx)?.table_at(slot)?;
             self.structure_named(usize::from(pipe != Pipe::Graphics), i, entry)
         }
+    }
+
+    /// Marks the currently open command list as containing GPU work (e.g. RTXPT v2 GPU copies
+    /// recorded before a skipped RAGE dispatch) so `end()` submits it instead of wasting it.
+    #[inline]
+    pub(super) fn note_worked(&mut self) {
+        self.worked = true;
     }
 
     /// The programs of the last draw or dispatch: compute, vertex, pixel.
@@ -1221,7 +1257,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
-            let list = self.list();
+            let mut list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
@@ -1232,8 +1268,25 @@ impl Recorder {
                 return;
             }
             self.tracker.emit(&list);
+            if super::rtxpt_v2::is_armed() {
+                match super::rtxpt_v2::capture::intercept_dispatch(self, &list, pipe) {
+                    super::rtxpt_v2::capture::InterceptAction::Skip => return,
+                    super::rtxpt_v2::capture::InterceptAction::RebindAndContinue => {
+                        if !self.begin() {
+                            return;
+                        }
+                        list = self.list();
+                        if !self.arguments(&list, pipe, made, 0) {
+                            r.counts.left_out.fetch_add(1, Relaxed);
+                            return;
+                        }
+                        self.tracker.emit(&list);
+                    }
+                    super::rtxpt_v2::capture::InterceptAction::Continue => {}
+                }
+            }
             let role = self.role();
-            if role == Some(Role::Misses) && self.misses_nothing(pipe) {
+            if !super::rtxpt_v2::is_enabled() && role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
                 self.worked = true;
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -1259,10 +1312,12 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
-            if rr::on() {
+            if rr::on() || super::rtxpt_v2::is_armed() {
                 self.tell_of_rays(pipe);
             }
-            if let Some(role) = role {
+            if !super::rtxpt_v2::is_enabled()
+                && let Some(role) = role
+            {
                 self.follow(&list, pipe, &made.plan, role);
             }
             if rr::on() {
@@ -1586,7 +1641,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::on() {
+            if rr::on() || super::rtxpt_v2::is_armed() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }

@@ -1488,6 +1488,10 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/darner` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// Native GTA VI secondary-hit PBR material sidecar capture hooks (`0x4EE0570` / `0x6A87C0`).
+    pub material_sidecar: Option<MaterialSidecarHooks>,
+    /// Native GTA VI ray-tracing BVH quality & LOD0 hooks for RTXPT v2.
+    pub bvh_quality: Option<BvhQuality>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2510,7 +2514,120 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    material_sidecar: Some(MaterialSidecarHooks {
+        // push r15..rbx; sub rsp, 68h (16-byte RIP-free prologue).
+        build_hit_record: Function {
+            rva: 0x4EE_0570,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68,
+            ],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx; sub rsp, 28h (9-byte RIP-free prologue).
+        ped_patch_hit_record: Function {
+            rva: 0x006A_87C0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        resolve_tex_rva: 0x4EE_12A0,
+        ped_handle_is_null_rva: 0x516_0E90,
+        ped_handle_resolve_rva: 0x4DA_14A0,
+        shader_table_global: 0x842_0A48,
+        tex_heap_base_global: 0xA94_3AA8,
+        route_idx_global: 0x840_D918,
+        hit_records_global: 0x840_63D8,
+        get_veh_shader_effect_rva: 0x4F5_6F90,
+        get_veh_mod_by_cat_rva: 0x124_4DC0,
+        veh_get_paint_item_rgb_rva: 0x4AA_DA80,
+    }),
+    bvh_quality: Some(BvhQuality {
+        // sub rsp, 28h; cmp ecx, 3.
+        budget_init: Function {
+            rva: 0x325_E740,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x83, 0xF9, 0x03],
+            rip_relative: &[],
+        },
+        // push rsi; push rdi; sub rsp, 38h.
+        scene_apply: Function {
+            rva: 0x5C1_37B0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h (16-byte RIP-free prologue).
+        scene_add_entity: Function {
+            rva: 0x22_C3E0,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 6F8h (19-byte RIP-free prologue).
+        scene_collect: Function {
+            rva: 0x326_1FD0,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x06, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push rbp, r15..rbx; sub rsp, 4F8h (19-byte RIP-free prologue).
+        vehicle_collect: Function {
+            rva: 0x006A_8870,
+            entry: &[
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x04, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        near_tree_outer_cull: Load { rva: 0x0326_4C25, old: &[0x77, 0xC6], new: &[0x90, 0x90] },
+        ped_rt_lod_override: Load { rva: 0x0326_6DC3, old: &[0x0F, 0x47, 0xCA], new: &[0x90, 0x90, 0x90] },
+        main_scene_ptr: 0x852_7DC8,
+        config_at: 0x140,
+        prebuilt_enable: 0x840_D8E1,
+        arena_bytes_global: 0x842_07E0,
+        dyn_vb_bytes_global: 0x842_07DC,
+        static_build_scale_global: 0x840_D8E0,
+        map_lod_cap_global: 0x6AD_E5B8,
+    }),
 }];
+
+/// Retail RVAs for capturing GTA VI's full secondary-hit PBR material sidecar.
+#[derive(Debug, Clone, Copy)]
+pub struct MaterialSidecarHooks {
+    pub build_hit_record: Function,
+    pub ped_patch_hit_record: Function,
+    pub resolve_tex_rva: usize,
+    pub ped_handle_is_null_rva: usize,
+    pub ped_handle_resolve_rva: usize,
+    pub shader_table_global: usize,
+    pub tex_heap_base_global: usize,
+    pub route_idx_global: usize,
+    pub hit_records_global: usize,
+    pub get_veh_shader_effect_rva: usize,
+    pub get_veh_mod_by_cat_rva: usize,
+    pub veh_get_paint_item_rgb_rva: usize,
+}
+
+/// Retail RVAs for promoting GTA VI's native `SceneBVH` to PC-Max Tier 4 / HD LOD0.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhQuality {
+    pub budget_init: Function,
+    pub scene_apply: Function,
+    pub scene_add_entity: Function,
+    pub scene_collect: Function,
+    pub vehicle_collect: Function,
+    pub near_tree_outer_cull: Load,
+    pub ped_rt_lod_override: Load,
+    pub main_scene_ptr: usize,
+    pub config_at: usize,
+    pub prebuilt_enable: usize,
+    pub arena_bytes_global: usize,
+    pub dyn_vb_bytes_global: usize,
+    pub static_build_scale_global: usize,
+    pub map_lod_cap_global: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`darner_hle::firstperson`). Seen working in this build on foot and in a

@@ -558,6 +558,31 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let (render, output) = (pair(0x178), pair(0x180));
     // SAFETY: as above.
     let reset = unsafe { field::<u8>(desc, 0x198) } != 0;
+    let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let mvec_scale = [or_one(number(0x170)), or_one(number(0x174))];
+    let pre_exposure_param = or_one(number(0x194));
+    let jitter = [number(0x168), number(0x16C)];
+    if super::rtxpt_v2::is_armed() {
+        static ONCE_DLSS_V2: std::sync::Once = std::sync::Once::new();
+        ONCE_DLSS_V2.call_once(|| {
+            // SAFETY: live D3D12 resource.
+            let ddesc = unsafe { depth.resource.GetDesc() };
+            tracing::info!(
+                ?render,
+                dlss_depth_id = depth.id,
+                dlss_depth_fmt = ddesc.Format.0,
+                dlss_depth_size = ?[ddesc.Width as u32, ddesc.Height],
+                raw_mv_scale = ?[number(0x170), number(0x174)],
+                ?mvec_scale,
+                "RTXPT v2 (Native): first DLSS dispatch depth & MV.Scale"
+            );
+        });
+        super::rtxpt_v2::execute::note_title_mvec_scale(mvec_scale);
+        super::rtxpt_v2::live_suite::on_upscale_frame(render, output);
+    }
+    let v2_enabled = super::rtxpt_v2::is_enabled();
+    let v2_reset = v2_enabled && super::rtxpt_v2::take_dlss_reset();
+    let effective_reset = reset || v2_reset;
     let mut all = held(&CONTEXTS);
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
@@ -568,16 +593,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
-    if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
+    if !(rr::on() || v2_enabled) || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
     if asked.feature.is_none() && asked.refused == Some((render, output, MODEL.load(Relaxed))) {
         return Err("it was refused for this size and model".into());
     }
-    let jitter = [number(0x168), number(0x16C)];
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
-    let found = if rr::on() && asked.fsr.is_none() {
+    let found = if rr::on() && !v2_enabled && asked.fsr.is_none() {
         rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output })
     } else {
         None
@@ -658,6 +682,173 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
         };
         done = (|| {
+            if super::rtxpt_v2::is_armed()
+                && let Some(ref exp_tex) = exposure
+            {
+                let v2_exp_list = super::rtxpt_v2::bridge::V2List::new(list, &renderer.device, &renderer.views);
+                super::rtxpt_v2::frame_inputs::note_title_exposure(exp_tex.resource.clone());
+                super::rtxpt_v2::frame_inputs::capture_title_exposure(&v2_exp_list, &exp_tex.resource);
+            }
+            if v2_enabled {
+                let v2_list = super::rtxpt_v2::bridge::V2List::new(list, &renderer.device, &renderer.views);
+                let color_id = super::rtxpt_v2::bridge::register_tex(&color) as usize;
+                let depth_id = super::rtxpt_v2::bridge::register_tex(&depth) as usize;
+                let v2_out = if super::rtxpt_v2::arch2a_enabled() {
+                    super::rtxpt_v2::execute::finalize_rr_guides(
+                        &v2_list,
+                        render,
+                        jitter,
+                        mvec_scale,
+                        color_id,
+                        depth_id,
+                        &color.resource,
+                        &depth.resource,
+                        &vectors.resource,
+                        pre_exposure_param,
+                        effective_reset,
+                    )
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    super::rtxpt_v2::execute::run_frame(
+                        &v2_list,
+                        render,
+                        jitter,
+                        mvec_scale,
+                        depth_id,
+                        &color.resource,
+                        &depth.resource,
+                        &vectors.resource,
+                        pre_exposure_param,
+                    )
+                });
+                if let Some(out_v2) = v2_out {
+                    match out_v2 {
+                        super::rtxpt_v2::execute::FrameOutput::Reference { color: ref_color, .. } => {
+                            let format = |f: u32| plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32));
+                            // SAFETY: live D3D12 texture.
+                            let rfmt = plain(unsafe { ref_color.GetDesc() }.Format);
+                            let into = (between.as_ref().unwrap_or(&out.resource), format(out.format));
+                            match stretch::record(&renderer.device, list, (&ref_color, rfmt), render, into, output, [0.0, 0.0]) {
+                                Ok(()) => {
+                                    asked.last = None;
+                                    return Ok(());
+                                }
+                                Err(why) => once(&why),
+                            }
+                        }
+                        super::rtxpt_v2::execute::FrameOutput::DirectRr {
+                            color: v2_color,
+                            depth: v2_depth,
+                            motion_vectors: v2_mv,
+                            mv_scale_override,
+                            guides,
+                            ..
+                        } => {
+                            let made_v2 = (|| {
+                                if asked.rays.is_none() {
+                                    asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true)?);
+                                }
+                                let f = asked.rays.as_ref().ok_or("it is not made")?;
+                                let map = Map(f.params as *mut Params);
+                                map.resource(c"Color", v2_color.as_raw());
+                                map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
+                                map.resource(c"Depth", v2_depth.as_raw());
+                                map.resource(c"MotionVectors", v2_mv.as_raw());
+                                map.resource(c"ExposureTexture", exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.resource.as_raw()));
+                                map.resource(c"DLSS.Input.DiffuseAlbedo", guides.diffuse_albedo.as_raw());
+                                map.resource(c"DLSS.Input.SpecularAlbedo", guides.specular_albedo.as_raw());
+                                map.resource(c"GBuffer.Normals", guides.normals.as_raw());
+                                map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+                                map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                                map.resource(c"GBuffer.SpecularMvec", guides.specular_motion.as_ref().map_or(std::ptr::null_mut(), |m| m.as_raw()));
+                                map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", guides.sss_guide.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
+                                map.resource(c"DLSS.Input.Color.Before.Transparency", guides.color_before_transparency.as_ref().map_or(std::ptr::null_mut(), |c| c.as_raw()));
+                                map.resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                                let w2v = guides.view.world_to_view;
+                                let mut of_world = w2v;
+                                for (axis, to) in of_world[3][..3].iter_mut().enumerate() {
+                                    *to = -(0..3).map(|i| guides.view.eye[i] * w2v[i][axis]).sum::<f32>();
+                                }
+                                let proj = guides.view.projection;
+                                map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
+                                map.pointer(c"ViewToClipMatrix", proj.as_ptr().cast());
+                                let eff_mv = mv_scale_override.unwrap_or([1.0, 1.0]);
+                                for (name, value) in [
+                                    (c"Jitter.Offset.X", jitter[0]),
+                                    (c"Jitter.Offset.Y", jitter[1]),
+                                    (c"MV.Scale.X", eff_mv[0]),
+                                    (c"MV.Scale.Y", eff_mv[1]),
+                                    (c"Sharpness", 0.0),
+                                    (c"DLSS.Pre.Exposure", pre_exposure_param),
+                                    (c"DLSS.Exposure.Scale", 1.0),
+                                    (c"FrameTimeDeltaInMsec", number(0x190)),
+                                ] {
+                                    map.f32(name, value);
+                                }
+                                map.i32(c"Reset", i32::from(effective_reset || asked.last != Some(true)));
+                                map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                                map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                                // Transition RTXPT internal UAV guide textures into `COMMON` for NGX DLSS-RR reads,
+                                // then restore to `UNORDERED_ACCESS` right after `ngx.evaluate`.
+                                let mut guide_res: Vec<&ID3D12Resource> = vec![
+                                    &v2_depth,
+                                    &guides.diffuse_albedo,
+                                    &guides.specular_albedo,
+                                    &guides.normals,
+                                ];
+                                if let Some(ref sm) = guides.specular_motion {
+                                    guide_res.push(sm);
+                                }
+                                if let Some(ref ss) = guides.sss_guide {
+                                    guide_res.push(ss);
+                                }
+                                for g in &guide_res {
+                                    super::rtxpt_v2::bridge::transition(
+                                        &v2_list,
+                                        g,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    );
+                                }
+                                // SAFETY: open list, live feature, live resources kept alive by `guides` & `used`.
+                                let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
+                                for g in &guide_res {
+                                    super::rtxpt_v2::bridge::transition(
+                                        &v2_list,
+                                        g,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    );
+                                }
+                                if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
+                            })();
+                            if let Ok(()) = made_v2 {
+                                rr::made();
+                                asked.last = Some(true);
+                                asked.missed = 0;
+                                return Ok(());
+                            } else if let Err(why) = made_v2 {
+                                once(&why);
+                            }
+                        }
+                    }
+                }
+            }
+            if !v2_enabled && super::rtxpt_v2::dumper::is_dump_busy() {
+                let v2_dump_list = super::rtxpt_v2::bridge::V2List::new(list, &renderer.device, &renderer.views);
+                let depth_id = super::rtxpt_v2::bridge::register_tex(&depth) as usize;
+                super::rtxpt_v2::dumper::maybe_dump_stock_frame(
+                    &v2_dump_list,
+                    render,
+                    &color.resource,
+                    &depth.resource,
+                    &vectors.resource,
+                    depth_id,
+                    pre_exposure_param,
+                );
+            }
             if let Some(found) = &found {
                 let made = (|| {
                     let scale = [0x170, 0x174].map(|at| if number(at) == 0.0 { 1.0 } else { number(at) });

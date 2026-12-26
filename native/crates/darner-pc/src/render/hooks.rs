@@ -985,6 +985,7 @@ extern "system" fn frame_ends() -> u64 {
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        super::rtxpt_v2::bridge::on_frame_end();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::lead::ended();
         s.r.views.settle();

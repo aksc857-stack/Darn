@@ -487,7 +487,12 @@ extern "system" fn compute_pipeline(this: &Device, desc: *const u8, _settings: u
         return REFUSED;
     }
     // SAFETY: the engine's description, there for the call with all it names.
-    let words = unsafe { created::of_compute(desc, &mut |stage, hash, code| this.of.met.program(stage, hash, code)) };
+    let words = unsafe {
+        created::of_compute(desc, &mut |stage, hash, code| {
+            this.of.met.program(stage, hash, code);
+            super::rtxpt_v2::note_program_container(stage, hash, code);
+        })
+    };
     with_description(this, words, out)
 }
 
@@ -496,7 +501,10 @@ extern "system" fn pipeline(this: &Device, desc: *const (usize, *const u8), _: u
     // SAFETY: the engine's description, there for the call with all it names.
     unsafe {
         let Some((bytes, stream)) = words(desc).filter(|d| !d.1.is_null()) else { return REFUSED };
-        let words = created::of_stream(stream, bytes, &mut |stage, hash, code| this.of.met.program(stage, hash, code));
+        let words = created::of_stream(stream, bytes, &mut |stage, hash, code| {
+            this.of.met.program(stage, hash, code);
+            super::rtxpt_v2::note_program_container(stage, hash, code);
+        });
         with_description(this, words, out)
     }
 }

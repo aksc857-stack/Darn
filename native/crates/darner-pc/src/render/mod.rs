@@ -51,6 +51,7 @@ pub mod plan;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
+pub(crate) mod rtxpt_v2;
 pub mod values;
 pub(crate) mod decode;
 mod ends;

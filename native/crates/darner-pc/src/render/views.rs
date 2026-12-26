@@ -53,6 +53,9 @@ pub(crate) const ARENA: u32 = 606_783;
 pub(crate) const SYSTEM: u32 = 606_784;
 const RING: u32 = SYSTEM + 4;
 pub(crate) const SLOTS: u32 = 1_000_000;
+/// Fixed shader-visible descriptor slice reserved for RTXPT v2 at the top of `Views::seen`.
+pub(crate) const RTXPT_V2_SLOTS: u32 = 4096;
+pub(crate) const RTXPT_V2_BASE: u32 = SLOTS - RTXPT_V2_SLOTS;
 /// Views a recorder takes at a time.
 pub(crate) const BLOCK: u32 = 256;
 /// Bytes the arena's view shows.
@@ -291,6 +294,7 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>),
     File(FileTexture),
+    Raw(ID3D12Resource),
 }
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
@@ -468,7 +472,7 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
-            blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
+            blocks: Blocks::new(u64::from((RTXPT_V2_BASE - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
                 memory: copies,
@@ -503,6 +507,38 @@ impl Views {
         }
         v.says(ARENA, 0, 0, 0, 1);
         Ok(v)
+    }
+
+    /// Shader-visible CBV/SRV/UAV descriptor heap shared with RTXPT v2 (`0..TITLE` mirrors GTA VI's heap 1:1).
+    pub(crate) fn seen_heap(&self) -> &ID3D12DescriptorHeap {
+        &self.seen.heap
+    }
+
+    /// Shader-visible sampler descriptor heap shared with RTXPT v2.
+    pub(crate) fn samplers_heap(&self) -> &ID3D12DescriptorHeap {
+        &self.samplers.heap
+    }
+
+    /// CPU descriptor handle inside `Views::seen` at `slot`.
+    #[inline]
+    pub(crate) fn seen_cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.seen.at(slot)
+    }
+
+    /// GPU descriptor handle inside `Views::seen` at `slot`.
+    #[inline]
+    pub(crate) fn seen_gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        self.seen.card(slot)
+    }
+
+    /// Live `ByteAddressBuffer` holding per-slot byte-offset shifts (`t_ViewShifts`).
+    pub(crate) fn shifts_resource(&self) -> &ID3D12Resource {
+        &self.shifts.resource
+    }
+
+    /// Keeps an arbitrary D3D12 resource alive until no in-flight frame can read it (`FRAMES = 6`).
+    pub(crate) fn keep_raw(&self, res: ID3D12Resource) {
+        self.past(Keep::Raw(res));
     }
 
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
@@ -1270,6 +1306,7 @@ impl Views {
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
+            Keep::Raw(_) => "rtxpt_v2_raw".into(),
         })
     }
 

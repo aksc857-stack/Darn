@@ -7,8 +7,10 @@
 use super::super::records::Says;
 use super::*;
 
-/// The engine's resolve of what glass mirrors. The layer, in the table every program can read; how far its rays went and whose they are, in its own.
+/// The engine's resolves of what glass mirrors (`1069ceb5` outdoor/general & `068786c4` interior).
+/// The layer, in the table every program can read; how far its rays went and whose they are, in its own.
 const RESOLVED: u64 = 0x1069_ceb5_74bc_92ca;
+const RESOLVED_INTERIOR: u64 = 0x0687_86c4_b7e0_4851;
 const LAYER: (u8, u32) = (0, 117);
 const FAR: (u8, u32) = (1, 2);
 const WHOSE: (u8, u32) = (1, 5);
@@ -43,7 +45,7 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::tell_of_rays`].
     pub(super) unsafe fn tell_of_glass(&mut self, pipe: Pipe) {
-        if self.hashes()[0] != Some(RESOLVED) {
+        if !matches!(self.hashes()[0], Some(RESOLVED) | Some(RESOLVED_INTERIOR)) {
             return;
         }
         let r = self.shared();

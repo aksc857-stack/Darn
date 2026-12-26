@@ -228,9 +228,21 @@ void RayGen_DarnerV2()
 
     PathState path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
     // `PT_DENOISING_LAYERS_FILL` restores Vertex 1 from `DenoisingLayer[0]` without calling
-    // `Bridge::loadSurface(vertex 1)`, so initialize `g_DarnerPathInteriorWeight` from the primary
-    // G-buffer stencil/interior mask here for Vertex-1 NEE sky tint & `flags_r18` bits 20/21 gating!
+    // `Bridge::loadSurface(vertex 1)`, so initialize `g_DarnerPathInteriorWeight` and thin-sheet
+    // translucent flags from the primary G-buffer here for Vertex-1 NEE sky/sun visibility!
     g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
+    g_DarnerCurVertexThinTrans = false;
+    g_DarnerCurVertexN = float3(0.0f, 0.0f, 1.0f);
+    if ((g_MiniConst.params2.z & 1u) != 0u
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        uint pMatId = (uint)round(saturate(t_RageAlbedo[pixelPos].a) * 255.0f) & 31u;
+        if (RageIsThinTranslucentMat(pMatId) && t_RageSpecular[pixelPos].a > 0.004f)
+        {
+            g_DarnerCurVertexThinTrans = true;
+            g_DarnerCurVertexN = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
+        }
+    }
     const Ray camRay = Bridge::computeCameraRay(pixelPos);
     bool hasOriginW = false;
     {

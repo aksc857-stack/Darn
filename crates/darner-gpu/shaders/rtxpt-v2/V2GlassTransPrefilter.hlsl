@@ -141,12 +141,18 @@ void V2GlassTransPrefilterMipCS(
         }
     }
 
-    // 2. Unbiased linear 4x4 sliding-box reduction into Mip 1 (16 independent Mip-0 samples per
-    //    Mip-1 texel, zero tile seams, zero Karis bias, zero `[0,0,0]` exclusion): cuts raw 1-spp
-    //    Monte Carlo spike amplitude 4x before the separable Gaussian blur while preserving 100%
-    //    of unbiased warm radiance!
+    // 2. Winsorized 4x4 sliding-box reduction into Mip 1 (16 independent Mip-0 samples per
+    //    Mip-1 texel, zero tile seams, zero Karis bias, zero `[0,0,0]` exclusion):
+    //    - Collects behind-glass `t_MotionVectors` strictly from valid behind-glass pixels (never
+    //      from foreground window frames/utensils that sit in front of `gd`).
+    //    - Winsorizes single-pixel 1-spp firefly spikes (`> 4x` box mean) so one random `+279`
+    //      Monte Carlo sample never punches a moving blob into Mip 1..5 while panning!
     float3 sum1 = float3(0.0f, 0.0f, 0.0f);
     float cnt1 = 0.0f;
+    float maxLum1 = 0.0f;
+    float3 maxRgb1 = float3(0.0f, 0.0f, 0.0f);
+    float2 mvSum = float2(0.0f, 0.0f);
+    float mvCnt = 0.0f;
     [unroll]
     for (int dy = -1; dy <= 2; ++dy)
     {
@@ -160,23 +166,47 @@ void V2GlassTransPrefilterMipCS(
             if (!isfinite(gd)) gd = 0.0f;
             if (gd <= 0.0f || od <= gd * 1.0005f)
             {
-                sum1 += SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
+                float3 srgb = SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
+                float sl = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
+                if (sl > maxLum1)
+                {
+                    maxLum1 = sl;
+                    maxRgb1 = srgb;
+                }
+                sum1 += srgb;
                 cnt1 += 1.0f;
+                if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1)
+                {
+                    float2 qmv = t_MotionVectors.Load(int3(q, 0)).xy;
+                    if (all(isfinite(qmv)))
+                    {
+                        mvSum += qmv;
+                        mvCnt += 1.0f;
+                    }
+                }
             }
         }
+    }
+    if (cnt1 >= 4.0f && maxLum1 > 0.5f)
+    {
+        float3 restRgb = max(sum1 - maxRgb1, 0.0f.xxx);
+        float restMeanLum = dot(restRgb, float3(0.2126f, 0.7152f, 0.0722f)) / (cnt1 - 1.0f);
+        float winCap = max(restMeanLum * 4.0f + 0.5f, 4.0f);
+        if (maxLum1 > winCap)
+            sum1 = restRgb + maxRgb1 * (winCap / maxLum1);
     }
 
     float4 v1 = (cnt1 > 0.0f) ? float4(sum1 / cnt1, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
     // 2b. Motion-reprojected temporal EMA stabilization on Mip 1 (inherited by Mip 2..5 & BlurX/Y):
-    //     Retail GTA VI runs Stage-6 glass blur on already-denoised Stage-3 RTGI; under Arch 2A,
-    //     Stage 3 writes raw 1-spp radiance (`75%` zeros + `279` spikes). Reprojecting Mip 1 via
-    //     Stage-3 pixel-space `t_MotionVectors` (12.5-frame EMA -> 200-3,200 effective spp) eliminates
-    //     frosted-glass ray boiling with zero Karis bias and zero motion lag while Mip 0 stays verbatim!
+    //     Reproject using behind-glass pixel-space `mvPx` (averaged over valid behind-glass 2x2
+    //     texels so foreground window mullions never corrupt behind-glass reprojection during pans).
     if (p1.x < mip1W && p1.y < mip1H)
     {
         if (g_HistValid != 0u && v1.a > 0.5f)
         {
-            float2 mvPx = t_MotionVectors.Load(int3(min(p0Base, uint2(maxP0)), 0)).xy;
+            float2 mvPx = (mvCnt > 0.0f)
+                ? (mvSum / mvCnt)
+                : t_MotionVectors.Load(int3(min(p0Base, uint2(maxP0)), 0)).xy;
             if (!all(isfinite(mvPx)))
                 mvPx = float2(0.0f, 0.0f);
             float2 prevUv = (float2(p1) + 0.5f.xx + mvPx * 0.5f) / float2((float)mip1W, (float)mip1H);
@@ -191,12 +221,10 @@ void V2GlassTransPrefilterMipCS(
                     float3 prevRgb = max(prev.rgb * expRatio, 0.0f.xxx);
                     float prevLum = dot(prevRgb, float3(0.2126f, 0.7152f, 0.0722f));
                     float curLum = dot(v1.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-                    // Softly clamp extreme 1-spp single-frame firefly spikes against converged history
-                    // so one random +279 bounce cannot punch a 30-px moving blob into the mip chain.
-                    float maxAllowed = max(prevLum * 6.0f + 0.5f, 8.0f);
+                    float maxAllowed = max(prevLum * 4.5f + 0.4f, 6.0f);
                     float3 curRgb = (curLum > maxAllowed) ? (v1.rgb * (maxAllowed / curLum)) : v1.rgb;
                     float mvLen = length(mvPx);
-                    float alpha = (mvLen > 3.0f) ? 0.16f : 0.08f;
+                    float alpha = (mvLen > 8.0f) ? 0.14f : 0.08f;
                     v1.rgb = lerp(prevRgb, curRgb, alpha);
                 }
             }

@@ -132,6 +132,17 @@ pub fn last_pad_used() -> Option<bool> {
     }
 }
 
+static VIRTUAL_STICKS: OnceLock<fn() -> (Option<(f32, f32)>, Option<(f32, f32)>)> = OnceLock::new();
+
+/// Registers an optional per-frame virtual stick override (left, right) for automated camera/walk harnesses.
+pub fn set_virtual_sticks_provider(f: fn() -> (Option<(f32, f32)>, Option<(f32, f32)>)) {
+    let _ = VIRTUAL_STICKS.set(f);
+}
+
+pub(crate) fn virtual_sticks() -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    VIRTUAL_STICKS.get().map_or((None, None), |f| f())
+}
+
 static HOST: OnceLock<Host> = OnceLock::new();
 
 fn lock<T>(what: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -1151,6 +1151,10 @@ inline bool RagePortalExitsExterior(float3 origin, float3 dir, float lastPortalT
 // leaking through off-screen culled walls/room-to-room archways OR starving indoor lamp/lampshade WRS!
 inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLight, bool isSkyQuad)
 {
+    // Keep `qRay.TMin = 0.01f` even on backlit translucent curtains (`matId 5`) so window `0x1000`
+    // portal planes sitting 5-10 cm behind the curtain are ALWAYS detected in `lastPortalT`, while
+    // ignoring self-fold curtain hits `< 0.14 m` below so pleated cloth never blocks outdoor sky!
+    bool isBacklitThin = g_DarnerCurVertexThinTrans && dot(dirToLight, g_DarnerCurVertexN) < -0.02f;
     RayDesc qRay;
     qRay.Origin = surfacePos;
     qRay.Direction = dirToLight;
@@ -1182,7 +1186,7 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
         return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
     }
     float hitT = rq.CommittedRayT();
-    if (hitT < 0.02f)
+    if (hitT < (isBacklitThin ? 0.14f : 0.02f))
         return false;
     if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
         return false;
@@ -1371,11 +1375,14 @@ inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTM
     // On POM relief pixels (`Extra3.r < 0.5`, e.g. drain grate slots), `thickness = (startDisp - tapDisp) -
     // (sunDir.z / -camDir.z) * t` crosses zero around `t ~ startDisp * 0.7..1.5` (2-6 cm), so keep
     // `maxDist` tightly scaled to `startDisp * 1.5` with linear micro-steps instead of overshooting 16 cm!
+    // Keep non-POM contact shadows strictly at true micro-emblem contact scale (8 mm march,
+    // 6 mm max thickness) so flush 3-6 mm car badges (`434`, `Granado`) match Stock's subtle
+    // ~8 px contact shadow instead of projecting an exaggerated 40 px drop shadow down fenders!
     float maxDist = hasPomRelief
         ? min(clamp(startDisp * 1.5f, 0.025f, 0.08f), rayTMax * 0.4f)
-        : min(0.10f, rayTMax * 0.4f);
-    float maxThick = hasPomRelief ? clamp(startDisp * 1.6f, 0.045f, 0.14f) : 0.040f;
-    float flatMinThick = max(0.003f, camDist * 0.0025f);
+        : min(0.008f, rayTMax * 0.4f);
+    float maxThick = hasPomRelief ? clamp(startDisp * 1.6f, 0.045f, 0.14f) : 0.006f;
+    float flatMinThick = max(0.0018f, camDist * 0.0012f);
     uint numSteps = hasPomRelief ? 10u : 6u;
     float invSteps = rcp(float(numSteps));
     float4 clipStart = mul(float4(startW, 1.0f), g_Const.view.matWorldToClip);
@@ -1585,8 +1592,12 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
     }
     // Secondary (or primary) backlit thin-sheet visibility rays leaving a translucent curtain,
-    // lampshade, or bamboo blind (`matId 5/2/27`) must clear the thin double-sided cloth mesh!
-    if (g_DarnerCurVertexThinTrans && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f)
+    // lampshade, or bamboo blind (`matId 5/2/27`) must clear the thin double-sided cloth mesh.
+    // For distant outdoor sun/sky (`ray.TMax > 250 m`), keep `ray.TMin = 0.01f` so window `0x1000`
+    // MLO portals sitting 5-10 cm behind the curtain are ALWAYS detected in `lastPortalT`, and
+    // skip pleated self-fold hits `< 0.14 m` inside the continuation loop below!
+    const bool isBacklitThinVis = g_DarnerCurVertexThinTrans && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f;
+    if (isBacklitThinVis && ray.TMax <= 250.0f)
         ray.TMin = max(ray.TMin, 0.045f);
     if (ray.TMin >= ray.TMax)
         return true;
@@ -1723,14 +1734,15 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             bool skipBit13 = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
+            bool skipThinSelf = isBacklitThinVis && hitT < 0.14f;
             bool skipFoliageSelf = false;
-            if (isFoliageReceiver && !skipBit13 && !skipGlass && hitT < 0.22f)
+            if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.22f)
             {
                 uint hitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
                 if ((hitMask & 0x10u) != 0u)
                     skipFoliageSelf = true;
             }
-            skipHit = skipBit13 || skipGlass || skipFoliageSelf;
+            skipHit = skipBit13 || skipGlass || skipThinSelf || skipFoliageSelf;
         }
         else
         {

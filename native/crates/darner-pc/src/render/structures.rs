@@ -55,6 +55,10 @@ struct Build {
     again: bool,
     /// Instances, where they are on the card.
     instances: u64,
+    /// Title address of the instance buffer (for RTXPT v2 `t_RageInstances`).
+    title_instances: u64,
+    /// Byte offset inside `rays.pool` for `t_RtInstanceOffsets`.
+    place: u32,
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
@@ -299,11 +303,12 @@ impl Recorder {
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        let mut build = Build { to: job.to, of: job.of, again, instances, title_instances: if top { job.of.at } else { 0 }, place: 0, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let place = all.built(job.to, is, kept, top);
+        build.place = place;
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -502,6 +507,15 @@ impl Recorder {
             }
             rays::barrier(&list);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
+                if super::super::rtxpt_v2::is_armed() {
+                    super::super::rtxpt_v2::bridge::tlas::on_tlas_build(
+                        r,
+                        b.to,
+                        b.of.count,
+                        b.title_instances,
+                        b.place,
+                    );
+                }
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
                     self.state = 0;
                     self.sets[1] = Set::default();

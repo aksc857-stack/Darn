@@ -172,6 +172,19 @@ pub fn variable_for(key: &str, kept: &str) -> Option<(&'static str, &'static str
 /// At the start (`darner run`): each row's kept value as its variable, unless the environment
 /// already sets it.
 pub fn lighting_choices(settings: &Path) {
+    if std::env::var_os("DARNER_RTXPT_V2").is_none()
+        && let Some(kept) = super::menu_value(settings, "rtxpt_v2_mode")
+    {
+        let trimmed = kept.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") {
+            // SAFETY: at startup before worker threads read environment variables.
+            unsafe {
+                std::env::set_var("DARNER_RTXPT_V2", "ultra");
+                std::env::set_var("DARNER_RTXPT_V2_PROFILE", trimmed);
+            }
+            tracing::info!("settings       menu: rtxpt_v2_mode={trimmed}");
+        }
+    }
     for (key, var) in VARIABLES {
         if std::env::var_os(var).is_some() {
             continue;

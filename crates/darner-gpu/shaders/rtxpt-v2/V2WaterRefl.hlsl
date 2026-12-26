@@ -614,13 +614,13 @@ inline void TraceWaterRadianceSample(
 
     RayDesc ray;
     // Keep water (`clampHorizon`) at 2-3 cm wave clearance, while flat glass panes (`!clampHorizon`)
-    // use a tight 1.0 cm total clearance (4 mm + 6 mm TMin) instead of 7.5 cm so recessed glass
-    // doors (microwave, cabinets, window frames) do not jump past their own overhanging bezels!
+    // use a tight 3.5 mm total clearance (1.5 mm + 2 mm TMin) so tabletop props (cups, bottles,
+    // lamp bases sitting directly on glass tabletops) reflect cleanly all the way to their contact base!
     ray.Origin = clampHorizon
         ? (waterPosW + float3(0.0f, 0.0f, 0.03f) + waveN * 0.02f)
-        : (waterPosW + waveN * 0.004f);
+        : (waterPosW + waveN * 0.0015f);
     ray.Direction = R;
-    ray.TMin = clampHorizon ? 0.05f : 0.006f;
+    ray.TMin = clampHorizon ? 0.05f : 0.002f;
     ray.TMax = 1000.0f;
 
 #if DARNER_DXR12_OMM
@@ -2428,7 +2428,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     float glassIntW = glassInMlo ? 1.0f : 0.0f;
     // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
     // Golden-Ratio sequence so DLSS-RR + our glass temporal EMA converge smoothly over frames.
-    uint spp = isRefMode ? 8u : ((glassRough > 0.06f) ? 4u : 1u);
+    uint spp = isRefMode ? 16u : ((glassRough > 0.06f) ? 4u : 1u);
     uint frameIdx = g_Const.ptConsts.frameIndex;
     float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
     float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);

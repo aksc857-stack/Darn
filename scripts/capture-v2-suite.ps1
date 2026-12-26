@@ -22,8 +22,8 @@ $ErrorActionPreference = "Stop"
 $wsRoot    = "C:\Users\paale\Downloads\GTA.6.Recomp-InsaneRamZes"
 $repoRoot  = Join-Path $wsRoot "Darner-rtxpt-v2"
 $gameRoot  = Join-Path $wsRoot "Game"
-$darnerExe = Join-Path $repoRoot "target\release\darner.exe"
-$gameExe   = Join-Path $gameRoot "game_scarlett_master.exe"
+$darnerExe = Join-Path $gameRoot "native\darner.exe"
+$nativeDir = Join-Path $gameRoot "native"
 $outBase   = Join-Path $gameRoot ".tmp\rtxpt-v2-suite-$Tag"
 $testHome  = Join-Path $gameRoot ".tmp\rtxpt-test-home"
 $cacheDir  = Join-Path $env:LOCALAPPDATA "darner\cache-next"
@@ -73,8 +73,7 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
         Copy-Item -Recurse -Force $profSrc $profDst
     }
     if ($StartFrame -le 0) {
-        $StartFrame = if ($Scene -in @("ch2-sarc0000", "ch2-sarc0002", "ch2-sarc0006", "ch1-sarc0012")) { 450 }
-                      elseif ($Scene -eq "ch1-sarc0010") { 290 }
+        $StartFrame = if ($Scene -in @("ch2-sarc0000", "ch2-sarc0002", "ch2-sarc0006", "ch1-sarc0010", "ch1-sarc0012")) { 450 }
                       elseif ($Scene -eq "ch2-sarc0001") { 360 }
                       else { 250 }
     }
@@ -85,13 +84,15 @@ $logFile  = Join-Path $outBase "$Scene.log"
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $darnerExe
-$psi.Arguments = "run --execute `"$gameExe`""
-$psi.WorkingDirectory = $gameRoot
+$psi.Arguments = ""
+$psi.WorkingDirectory = $nativeDir
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 
+$psi.EnvironmentVariables.Remove("DARNER_ENGINE")
+$psi.EnvironmentVariables["DARNER_GAME_DIR"] = $gameRoot
 $psi.EnvironmentVariables["DARNER_HOME"] = $testHome
 $psi.EnvironmentVariables["DARNER_DATA_DIR"] = $tmpData
 if (Test-Path $cacheDir) { $psi.EnvironmentVariables["DARNER_CACHE_DIR"] = $cacheDir }
@@ -100,7 +101,9 @@ $psi.EnvironmentVariables["DARNER_WARM_SHARED"] = "0"
 # ReBAR ON by default (matches Darner default `DARNER_GPU_UPLOAD=1` / unset)
 $psi.EnvironmentVariables.Remove("DARNER_GPU_UPLOAD")
 # Uncap GTA VI's 30 FPS console frame-rate limiter so FPS & GPU frame times reflect true performance
-$psi.EnvironmentVariables["DARNER_FRAME_RATE"] = "unlimited"
+$psi.EnvironmentVariables["DARNER_FRAME_RATE"] = "1000"
+$psi.EnvironmentVariables["DARNER_SKIP_START"] = "1"
+$psi.EnvironmentVariables["DARNER_SKIP_INTRO"] = "2"
 $psi.EnvironmentVariables["DARNER_POSTFX_GRID"] = "1"
 $psi.EnvironmentVariables["DARNER_RR"] = "1"
 $psi.EnvironmentVariables["DARNER_UPSCALER"] = "dlss"
@@ -131,7 +134,12 @@ if ($FreezeFrame) {
 if (-not [string]::IsNullOrWhiteSpace($ShaderDir)) {
     $psi.EnvironmentVariables["DARNER_RTXPT_V2_SHADERS"] = $ShaderDir
 } else {
-    $psi.EnvironmentVariables.Remove("DARNER_RTXPT_V2_SHADERS")
+    $defaultShaderDir = Join-Path $repoRoot "target\rtxpt-v2-shaders-dxr12"
+    if (Test-Path $defaultShaderDir) {
+        $psi.EnvironmentVariables["DARNER_RTXPT_V2_SHADERS"] = $defaultShaderDir
+    } else {
+        $psi.EnvironmentVariables.Remove("DARNER_RTXPT_V2_SHADERS")
+    }
 }
 foreach ($kv in $ExtraEnv) {
     $idx = $kv.IndexOf('=')

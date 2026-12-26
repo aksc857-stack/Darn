@@ -365,9 +365,28 @@ pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
         return;
     }
     let one = Surfaces { frame, depth: depth.id, size: size(depth), textures: [0, 1, 2].map(|i| Arc::downgrade(&all[i].tex)) };
+    if super::rtxpt_v2::is_armed() {
+        let slots: [Arc<Tex>; 6] = std::array::from_fn(|i| all[i].tex.clone());
+        super::rtxpt_v2::bridge::note_gbuffer_mrt6(depth, &slots, frame);
+    }
     let mut told = held(&TOLD);
     told.surfaces.retain(|s| s.depth != one.depth);
     keep(&mut told.surfaces, one);
+}
+
+/// Exposes Native's latest captured water surface (`surface`, `depth`, `rougher`) to RTXPT v2.
+pub(super) fn latest_water_for_v2() -> Option<(Arc<Tex>, Arc<Tex>, f32)> {
+    let told = held(&TOLD);
+    let w = told.water.as_ref()?;
+    let surface = w.textures[0].upgrade()?;
+    let deep = w.textures[1].upgrade()?;
+    Some((surface, deep, w.rougher))
+}
+
+/// Exposes Native's latest captured glass layer (`R32G32_UINT`) to RTXPT v2.
+pub(super) fn latest_glass_for_v2() -> Option<Arc<Tex>> {
+    let told = held(&TOLD);
+    told.glass.as_ref()?.layer.upgrade()
 }
 
 /// The draw that writes how everything moved: its programs.
@@ -429,6 +448,9 @@ impl Recorder {
                 size(&depth)
             };
             let mut told = held(&TOLD);
+            if super::rtxpt_v2::is_armed() {
+                super::rtxpt_v2::bridge::note_camera_bytes(u64::from(depth.id), drawn, constants, frame);
+            }
             keep(&mut told.cameras, Camera { frame, depth: depth.id, size: picture, drawn, view });
             if let Some([Some(far), Some(whose)]) = mirrored {
                 told.mirrored.retain(|m| m.depth != depth.id);

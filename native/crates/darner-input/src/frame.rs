@@ -271,6 +271,15 @@ pub(crate) fn next() -> Keys {
         reader.pad_used = true;
     }
     let mut pad = flight::pad(reader.game_pad(out, all));
+    let (v_left, v_right) = crate::virtual_sticks();
+    if let Some((lx, ly)) = v_left {
+        pad.left_x = lx.clamp(-1.0, 1.0);
+        pad.left_y = ly.clamp(-1.0, 1.0);
+    }
+    if let Some((rx, ry)) = v_right {
+        pad.right_x = rx.clamp(-1.0, 1.0);
+        pad.right_y = ry.clamp(-1.0, 1.0);
+    }
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);
     }

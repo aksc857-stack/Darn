@@ -521,6 +521,12 @@ impl Rays {
     pub(super) fn pool(&self) -> u64 {
         self.pool.va
     }
+    pub(super) fn pool_resource(&self) -> &ID3D12Resource {
+        &self.pool.resource
+    }
+    pub(super) fn structures_va(&self) -> u64 {
+        self.structures.va
+    }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
         (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
     }

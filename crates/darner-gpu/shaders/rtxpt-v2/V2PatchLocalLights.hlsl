@@ -206,14 +206,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float oldInvRmaxSq = hasClip ? u_LightClipsBuf[m.clipIdx].lightPosInvRmaxSq.w : 0.0f;
     bool oldShadowed = hasClip && (((u_LightClipsBuf[m.clipIdx].ownerKeysBias.w >> 8u) & 0xFFu) > 0u);
 
-    // Match Frame-N GPU light record:
-    // Multiple static indoor MLO lamps share `(ownerKey52, ownerKey53)` 2-4 m apart, so static
-    // lights (`!isMoving`) use an 80 cm (`0.64 m^2`) radius WITH directional alignment (`dot >= 0.88`
-    // for oriented spots/capsules/rects) so walking/orbiting 20-60 cm over the 2-frame async readback
-    // latency still patches cleanly while never cross-patching opposite/distant MLO fixtures.
+    // Match Frame-N GPU light record strictly (zero fuzzy cross-patching between sibling MLO lamps!):
+    // Static lights (`!isMoving`) require <= 25 cm (`0.0625 m^2`) AND `dirDot >= 0.92`, while
+    // moving headlights (`isMoving`) require <= 1.5 m (`2.25 m^2`) AND `hasStableOwner` + `dirDot >= 0.85`.
     uint matchedSlot = 0xFFFFFFFFu;
     float3 matchedPosRel = oldRefPos;
-    float maxMatchDist2 = isMoving ? 9.0f : 0.64f;
+    float maxMatchDist2 = isMoving ? 2.25f : 0.0625f;
+    float minDirDot = isMoving ? 0.85f : 0.92f;
     bool checkDir = (mKind != 0u) && hasClip && (dot(oldDir, oldDir) > 0.25f);
 
     if (srcSlot < liveRecs)
@@ -233,7 +232,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     float3 liveDir = ReadRecDir(srcSlot);
                     float dl2 = dot(liveDir, liveDir);
                     if (all(isfinite(liveDir)) && dl2 > 1e-4f)
-                        dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
+                        dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= minDirDot;
                 }
                 if (dirOk && dot(dp, dp) < maxMatchDist2)
                 {
@@ -246,10 +245,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (matchedSlot == 0xFFFFFFFFu)
     {
-        // Nearest-neighbor fallback for BOTH dynamic (`hasStableOwner`) and static lights:
-        // GTA VI's frustum-culled local-light array reorders slots during camera rotation,
-        // so static indoor lamps (e.g. under-cabinet Spot/Capsule) must still resolve their
-        // live Frame-N GPU record rather than sticking on stale 2-frame CPU positions/clips!
         float bestD2 = maxMatchDist2;
         for (uint s = 0u; s < liveRecs; ++s)
         {
@@ -270,7 +265,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         float3 liveDir = ReadRecDir(s);
                         float dl2 = dot(liveDir, liveDir);
                         if (all(isfinite(liveDir)) && dl2 > 1e-4f)
-                            dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
+                            dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= minDirDot;
                     }
                     else if (mKind == 0u && hasClip && oldInvRmaxSq > 1e-6f)
                     {
@@ -283,7 +278,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         else if (isfinite(lrMax) && lrMax > 0.1f)
                         {
                             float ratio = (lrMax * lrMax) * oldInvRmaxSq;
-                            if (ratio < 0.45f || ratio > 2.25f)
+                            if (ratio < 0.75f || ratio > 1.35f)
                                 dirOk = false;
                         }
                     }
@@ -466,11 +461,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint liveClipInv = (r18 >> 27u) & 1u;
         uint liveAreaMipCnt = (r10 >> 18u) & 0xFu;
         cd.meta.x = liveClipCnt | (liveClipInv << 3u) | (liveAreaMipCnt << 4u);
+        // Clip planes in GTA VI (`+0xA0 + k*32`) are in LIGHT-RELATIVE space (`dot(p - lightPos, pl.xyz) + pl.w`),
+        // so `pl.w` is invariant to camera-eye deltas — NEVER shift `pl.w` by `eyeDelta` (which corrupts
+        // `10,000`-scaled clip planes by `+-500` during camera pans and turns lamps off)!
         for (uint k = 0u; k < liveClipCnt; ++k)
         {
             float4 pl = asfloat(t_LiveLightRecs.Load4(base + 0xA0u + k * 32u));
             if (all(isfinite(pl)))
+            {
                 cd.clipPlanes[k] = pl;
+            }
         }
 
         float3 deltaPos = posUnshifted - oldRefPos;

@@ -33,7 +33,7 @@ const KEPT: u64 = 300;
 pub(super) struct Field {
     device: ID3D12Device,
     mapper: Arc<Mapper>,
-    resource: ID3D12Resource,
+    pub(super) resource: ID3D12Resource,
     pub(super) va: u64,
     books: Mutex<Books>,
 }

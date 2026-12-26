@@ -23,6 +23,7 @@ mod record_guard;
 mod record_room;
 mod reflection_tiles;
 pub mod shapes;
+pub(crate) mod rtxpt_hooks;
 mod small;
 mod tables;
 mod textures;
@@ -105,6 +106,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (These two only if they are asked for: `DARNER_WEATHER_FIX=1`, `DARNER_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());
+    rtxpt_hooks::install(base, hooks);
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

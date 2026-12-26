@@ -220,8 +220,28 @@ void V2Stage3OpaqueOutCS(
         if (!all(isfinite(outCol)))
             outCol = float3(0.0f, 0.0f, 0.0f);
         outCol = clamp(outCol, 0.0f.xxx, clampLimit.xxx);
-        dAlb = max(u_RRDiffuseAlbedo[px].rgb, 0.0f.xxx);
-        sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
+        if ((flags & 16u) != 0u)
+        {
+            // In `Mode::Reference`, `PrepareDLSSRRGuides` does not run, so `u_RRDiffuseAlbedo` /
+            // `u_RRSpecAlbedo` are stale or zero. Decode primary G-buffer albedo directly so
+            // `albedoFreeLum` in `primary_color.a` matches `NEE-AT` auto-exposure 1:1 (zero +1.45x drift!).
+            Ray refCamRay = Bridge::computeCameraRay(px);
+            RageDecodedMaterial refMat = RageDecodeGBufferMaterial(
+                t_RageAlbedo[px],
+                t_RageNormals[px],
+                t_RageSpecular[px],
+                t_RageExtra3[px],
+                t_RageExtra4[px],
+                -refCamRay.dir,
+                t_RageWetness[px]);
+            dAlb = max(refMat.diffuse * (1.0f - refMat.metallic), 0.0001f.xxx);
+            sAlb = lerp(refMat.specularF0, refMat.diffuse, refMat.metallic);
+        }
+        else
+        {
+            dAlb = max(u_RRDiffuseAlbedo[px].rgb, 0.0f.xxx);
+            sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
+        }
         uint opMatId = ((uint)round(saturate(t_RageAlbedo[px].a) * 255.0f)) & 31u;
         // Exact retail `fd6bee808eca9976` (`CS_ScreenSpaceBentCones` reading `7ee4f3096e91f950`
         // `HeightOffsetDepth`): flat POM decals (such as storm drain grates where `Extra3.r = 114..117`
