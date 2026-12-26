@@ -257,6 +257,18 @@ fn main() {
         println!("cargo:rustc-cfg=darner_profile_train");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("CARGO_FEATURE_VIPT_PROBE").is_some() {
+        let source = "shaders/vipt.hlsl";
+        println!("cargo:rerun-if-changed={source}");
+        let output = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("vipt.dxil");
+        let status = std::process::Command::new("dxc")
+            .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"])
+            .arg(output)
+            .arg(source)
+            .status()
+            .expect("vipt-probe needs dxc on PATH");
+        assert!(status.success(), "could not compile {source}");
+    }
     build_pictures::write();
     forwarder();
     usual();

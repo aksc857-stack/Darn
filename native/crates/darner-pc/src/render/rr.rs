@@ -261,7 +261,7 @@ type Matrix = [[f32; 4]; 4];
 pub(super) struct View {
     /// From the world's axes to the camera's, and back.
     turned: Matrix,
-    back: Matrix,
+    pub(super) back: Matrix,
     eye: [f32; 3],
     /// By how much the picture is moved.
     jitter: [f32; 2],
@@ -269,11 +269,11 @@ pub(super) struct View {
     pub(super) projection: Matrix,
 }
 
-const VIEW: usize = 480;
+pub(super) const VIEW: usize = 480;
 
 impl View {
     /// `None`: they are no camera's.
-    fn of(bytes: &[u8; VIEW]) -> Option<View> {
+    pub(super) fn of(bytes: &[u8; VIEW]) -> Option<View> {
         let word = |i: usize| f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
         let block = |at: usize| -> Matrix { std::array::from_fn(|r| std::array::from_fn(|c| word(at + 4 * r + c))) };
         let (turned, mut projection, back) = (block(0), block(16), block(32));
@@ -311,7 +311,7 @@ impl View {
 /// The formats the surfaces' targets are seen in. The first has the colours, the second how smooth they are (red) and the way they face (the other
 /// three), the third what they mirror head on, in a way
 /// of its own (`shaders/guides.hlsl`).
-const SURFACES: [u32; 6] = [29, 28, 28, 28, 28, 28];
+pub(super) const SURFACES: [u32; 6] = [29, 28, 28, 28, 28, 28];
 
 struct Surfaces {
     frame: u64,
@@ -378,7 +378,7 @@ pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
 }
 
 /// The draw that writes how everything moved: its programs.
-const MOVED: [u64; 2] = [0x4adc_feaa_24ae_6450, 0x9ab9_6b7a_002d_6ac8];
+pub(super) const MOVED: [u64; 2] = [0x4adc_feaa_24ae_6450, 0x9ab9_6b7a_002d_6ac8];
 /// Dispatches that trace what is mirrored.
 const TRACED: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xfd83_93c7_f4e0_e3da];
 /// What reads the traced light: a draw's program before its pixels, those of its pixels, and a dispatch.

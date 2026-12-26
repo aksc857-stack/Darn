@@ -138,6 +138,11 @@ pub(crate) trait Lists: Send + Sync {
     fn send(&self, open: Open, token: usize);
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
+    /// Retain the diagnostic resources until the list is through or discarded.
+    #[cfg(feature = "vipt-probe")]
+    fn retain_probe(&self, _pair: usize, _sample: vipt::Sample) -> bool {
+        false
+    }
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -165,6 +170,8 @@ pub(crate) struct Renderer {
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     estimate: Estimate,
+    #[cfg(feature = "vipt-probe")]
+    probe: Option<Box<vipt::Probe>>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -283,6 +290,8 @@ impl Renderer {
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
+            #[cfg(feature = "vipt-probe")]
+            probe: vipt::Probe::enabled(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -667,6 +676,9 @@ use transfer::{Asking, Queries, Uploads};
 mod structures;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
+#[cfg(feature = "vipt-probe")]
+#[path = "vipt.rs"]
+pub(crate) mod vipt;
 use estimate::{Estimate, Role};
 
 impl Recorder {
@@ -1117,6 +1129,10 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+            #[cfg(feature = "vipt-probe")]
+            if r.probe.is_some() {
+                self.probe_camera();
+            }
             if rr::on() {
                 self.tell_of_rays(Pipe::Graphics);
             }
@@ -1265,6 +1281,12 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+            #[cfg(feature = "vipt-probe")]
+            if let Some(probe) = &r.probe
+                && self.hashes()[0] == Some(vipt::TRACE)
+            {
+                self.probe_trace(probe, &list, &made.plan);
+            }
             if rr::on() {
                 self.tell_of_rays(pipe);
             }
@@ -1595,6 +1617,10 @@ impl Recorder {
             self.targets_of = Some((views, colours));
             if rr::on() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+            }
+            #[cfg(feature = "vipt-probe")]
+            if let Some(probe) = &r.probe {
+                probe.targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
         self.tracker.bind(&self.bound);

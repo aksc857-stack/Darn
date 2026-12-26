@@ -144,6 +144,8 @@ fn set(event: usize) -> bool {
 
 /// A list and the memory its commands are in.
 struct Pair {
+    #[cfg(feature = "vipt-probe")]
+    probe: Option<super::recorder::vipt::Sample>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
     kind: usize,
@@ -374,7 +376,7 @@ impl Submission {
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
-                    self.give_back(*pair);
+                    self.give_back(*pair, done != u64::MAX);
                 }
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
@@ -429,13 +431,23 @@ impl Submission {
         lock(&self.pairs).iter().all(|p| !p.begun || p.since > when)
     }
 
-    fn give_back(&self, pair: usize) {
+    fn give_back(&self, pair: usize, _completed: bool) {
+        #[cfg(feature = "vipt-probe")]
+        let sample;
         let kind = {
             let pair = &mut lock(&self.pairs)[pair];
+            #[cfg(feature = "vipt-probe")]
+            {
+                sample = pair.probe.take();
+            }
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
             pair.kind
         };
+        #[cfg(feature = "vipt-probe")]
+        if _completed && let Some(sample) = sample {
+            sample.landed();
+        }
         lock(&self.free[kind]).push(pair);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
@@ -485,7 +497,7 @@ impl Submission {
     /// A list of ours that will not run.
     fn lost(&self, open: Open, how: &AtomicU64) {
         how.fetch_add(1, Relaxed);
-        self.give_back(open.number);
+        self.give_back(open.number, false);
     }
 
     /// What the engine's list had in it when it began anew.
@@ -528,6 +540,17 @@ impl Submission {
 }
 
 impl Lists for Submission {
+    #[cfg(feature = "vipt-probe")]
+    fn retain_probe(&self, number: usize, sample: super::recorder::vipt::Sample) -> bool {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        if !pair.begun || pair.sent || pair.probe.is_some() {
+            return false;
+        }
+        pair.probe = Some(sample);
+        true
+    }
+
     fn through(&self, when: Instant) -> bool {
         Submission::through(self, when)
     }
@@ -561,7 +584,16 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
+        pairs.push(Pair {
+            #[cfg(feature = "vipt-probe")]
+            probe: None,
+            allocator,
+            list: list.clone(),
+            kind,
+            begun: true,
+            sent: false,
+            since: Instant::now(),
+        });
         Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
     }
 
@@ -574,7 +606,7 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
-        self.give_back(open.number);
+        self.give_back(open.number, false);
     }
 
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {
