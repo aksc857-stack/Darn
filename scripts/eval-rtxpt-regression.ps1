@@ -1,0 +1,301 @@
+﻿# Persistent Automated Numerical Regression Gate Engine (`eval-rtxpt-regression.ps1`).
+# Automatically evaluates every known visual, lighting, material, reflection, temporal, and
+# performance invariant for a captured scene directory (containing `summary.json` + 4K PNGs),
+# writes `checks[]` directly back into `summary.json` for upload to https://rtxpt.deployyy.app,
+# and prints a strict PASS/FAIL regression scorecard.
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$SceneDir,
+    [switch]$FailOnRegression
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Drawing
+
+$SceneDir = (Resolve-Path $SceneDir).Path
+$summaryPath = Join-Path $SceneDir "summary.json"
+if (-not (Test-Path $summaryPath -PathType Leaf)) {
+    throw "summary.json not found in $SceneDir"
+}
+
+$summary = Get-Content -Raw -Path $summaryPath | ConvertFrom-Json
+$scene = [string]$summary.scene
+
+function Find-Stage($prof) {
+    return $summary.stages | Where-Object { $_.profile -eq $prof } | Select-Object -First 1
+}
+
+function Load-StageBitmap($st) {
+    if ($null -eq $st -or -not $st.last_shot) { return $null }
+    $p = Join-Path $SceneDir (Split-Path -Leaf $st.last_shot)
+    if (-not (Test-Path $p -PathType Leaf)) { return $null }
+    return [System.Drawing.Bitmap]::new($p)
+}
+
+function Get-BoxMetrics($bmp, [double]$nx, [double]$ny, [double]$nw, [double]$nh) {
+    $x0 = [Math]::Max([int]0, [Math]::Min([int]($bmp.Width - 1), [int][Math]::Floor($nx * $bmp.Width)))
+    $y0 = [Math]::Max([int]0, [Math]::Min([int]($bmp.Height - 1), [int][Math]::Floor($ny * $bmp.Height)))
+    $x1 = [Math]::Max([int]($x0 + 1), [Math]::Min([int]$bmp.Width, [int][Math]::Ceiling(($nx + $nw) * $bmp.Width)))
+    $y1 = [Math]::Max([int]($y0 + 1), [Math]::Min([int]$bmp.Height, [int][Math]::Ceiling(($ny + $nh) * $bmp.Height)))
+    $area = ($x1 - $x0) * ($y1 - $y0)
+    $step = if ($area -gt 80000) { 3 } elseif ($area -gt 20000) { 2 } else { 1 }
+    $sr = 0.0; $sg = 0.0; $sb = 0.0; $sl = 0.0; $sat = 0; $maxR = 0; $minL = 255.0; $maxL = 0.0; $cnt = 0
+    $vGradSum = 0.0; $vGradCnt = 0
+    for ($y = $y0; $y -lt $y1; $y += $step) {
+        for ($x = $x0; $x -lt $x1; $x += $step) {
+            $c = $bmp.GetPixel($x, $y)
+            $l = 0.2126 * $c.R + 0.7152 * $c.G + 0.0722 * $c.B
+            $sr += $c.R; $sg += $c.G; $sb += $c.B; $sl += $l
+            if ($c.R -gt $maxR) { $maxR = $c.R }
+            if ($l -lt $minL) { $minL = $l }
+            if ($l -gt $maxL) { $maxL = $l }
+            if ($c.R -ge 250 -or $c.G -ge 250 -or $c.B -ge 250) { $sat++ }
+            if ($y + 2 -lt $y1) {
+                $c2 = $bmp.GetPixel($x, $y + 2)
+                $l2 = 0.2126 * $c2.R + 0.7152 * $c2.G + 0.0722 * $c2.B
+                $vGradSum += [Math]::Abs($l2 - $l)
+                $vGradCnt++
+            }
+            $cnt++
+        }
+    }
+    $n = [Math]::Max(1, $cnt)
+    return [PSCustomObject]@{
+        R = $sr / $n; G = $sg / $n; B = $sb / $n; Luma = $sl / $n
+        MaxR = $maxR; Contrast = ($maxL - $minL)
+        PctSat250 = 100.0 * $sat / $n
+        VGrad = $vGradSum / [Math]::Max(1, $vGradCnt)
+    }
+}
+
+function Get-BoxMae($a, $b, [double]$nx, [double]$ny, [double]$nw, [double]$nh) {
+    if ($null -eq $a -or $null -eq $b) { return $null }
+    $x0 = [Math]::Max([int]0, [Math]::Min([int]($a.Width - 1), [int][Math]::Floor($nx * $a.Width)))
+    $y0 = [Math]::Max([int]0, [Math]::Min([int]($a.Height - 1), [int][Math]::Floor($ny * $a.Height)))
+    $x1 = [Math]::Max([int]($x0 + 1), [Math]::Min([int]$a.Width, [int][Math]::Ceiling(($nx + $nw) * $a.Width)))
+    $y1 = [Math]::Max([int]($y0 + 1), [Math]::Min([int]$a.Height, [int][Math]::Ceiling(($ny + $nh) * $a.Height)))
+    $area = ($x1 - $x0) * ($y1 - $y0)
+    $step = if ($area -gt 80000) { 3 } elseif ($area -gt 20000) { 2 } else { 1 }
+    $sum = 0.0; $cnt = 0
+    for ($y = $y0; $y -lt $y1; $y += $step) {
+        for ($x = $x0; $x -lt $x1; $x += $step) {
+            $ca = $a.GetPixel($x, $y); $cb = $b.GetPixel($x, $y)
+            $sum += ([Math]::Abs($ca.R - $cb.R) + [Math]::Abs($ca.G - $cb.G) + [Math]::Abs($ca.B - $cb.B)) / 3.0
+            $cnt++
+        }
+    }
+    return [Math]::Round($sum / [Math]::Max(1, $cnt), 2)
+}
+
+function Get-GridMaxHotspot($a, $b) {
+    if ($null -eq $a -or $null -eq $b) { return $null }
+    $gx = 16; $gy = 9
+    $cw = [int]($a.Width / $gx); $ch = [int]($a.Height / $gy)
+    $worstDelta = -999.0; $worstCell = ""; $wA = 0.0; $wB = 0.0
+    for ($cy = 0; $cy -lt $gy; $cy++) {
+        for ($cx = 0; $cx -lt $gx; $cx++) {
+            # Skip top-left HUD bar area (cx<=2, cy==0) and bottom-right prompt area (cx>=13, cy==8)
+            if (($cx -le 2 -and $cy -eq 0) -or ($cx -ge 13 -and $cy -eq 8)) { continue }
+            $sa = 0.0; $sb = 0.0; $n = 0
+            for ($y = $cy * $ch; $y -lt ($cy + 1) * $ch; $y += 12) {
+                for ($x = $cx * $cw; $x -lt ($cx + 1) * $cw; $x += 12) {
+                    $ca = $a.GetPixel($x, $y); $cb = $b.GetPixel($x, $y)
+                    $sa += 0.2126 * $ca.R + 0.7152 * $ca.G + 0.0722 * $ca.B
+                    $sb += 0.2126 * $cb.R + 0.7152 * $cb.G + 0.0722 * $cb.B
+                    $n++
+                }
+            }
+            $ma = $sa / [Math]::Max(1, $n); $mb = $sb / [Math]::Max(1, $n)
+            if (($ma - $mb) -gt $worstDelta) {
+                $worstDelta = $ma - $mb; $worstCell = "$cx,$cy"; $wA = $ma; $wB = $mb
+            }
+        }
+    }
+    return [PSCustomObject]@{ Cell = $worstCell; Delta = [Math]::Round($worstDelta, 2); TestLuma = [Math]::Round($wA, 1); StockLuma = [Math]::Round($wB, 1) }
+}
+
+$checks = New-Object System.Collections.Generic.List[object]
+function Add-Check {
+    param(
+        [string]$Id, [string]$Name, [string]$Category, [bool]$Pass,
+        $Actual, [string]$Expected, [string]$Unit = "",
+        $StockVal = $null, $RefVal = $null, $NeeatVal = $null, [string]$Detail = ""
+    )
+    $checks.Add([PSCustomObject]@{
+        id        = $Id
+        name      = $Name
+        category  = $Category
+        pass      = $Pass
+        actual    = if ($null -ne $Actual) { [Math]::Round([double]$Actual, 3) } else { $null }
+        expected  = $Expected
+        unit      = $Unit
+        stock_val = if ($null -ne $StockVal) { [Math]::Round([double]$StockVal, 2) } else { $null }
+        ref_val   = if ($null -ne $RefVal) { [Math]::Round([double]$RefVal, 2) } else { $null }
+        neeat_val = if ($null -ne $NeeatVal) { [Math]::Round([double]$NeeatVal, 2) } else { $null }
+        detail    = $Detail
+    })
+}
+
+$stStock = Find-Stage "stock"
+$stNeeat = Find-Stage "neeat"
+$stUltra = Find-Stage "ultra-performance"
+$stRef   = Find-Stage "reference"
+
+$bmpStock = Load-StageBitmap $stStock
+$bmpNeeat = Load-StageBitmap $stNeeat
+$bmpRef   = Load-StageBitmap $stRef
+
+try {
+    # === 1. GLOBAL PERSISTENT CHECKS (EVERY SCENE) ===
+    if ($stNeeat -and $stRef -and $null -ne $stNeeat.mean_luma -and $null -ne $stRef.mean_luma) {
+        $dExp = [Math]::Abs([double]$stNeeat.mean_luma - [double]$stRef.mean_luma)
+        Add-Check -Id "global_ref_exposure_parity" -Name "Reference vs NEE-AT Exposure Parity" -Category "lighting" `
+            -Pass ($dExp -le 10.0) -Actual $dExp -Expected "<= 10.0 luma" -Unit "luma" `
+            -StockVal $stStock.mean_luma -RefVal $stRef.mean_luma -NeeatVal $stNeeat.mean_luma `
+            -Detail "Catches Mode::Reference auto-exposure drift (+1.45x overexposure)"
+    }
+    if ($stNeeat -and $null -ne $stNeeat.mae_vs_ref) {
+        $maeLim = if ($scene -eq "ch1-sarc0000") { 7.5 } elseif ($scene -eq "night-deck") { 6.0 } else { 14.0 }
+        Add-Check -Id "global_neeat_mae_ref" -Name "NEE-AT vs Reference Convergence (MAE)" -Category "lighting" `
+            -Pass ([double]$stNeeat.mae_vs_ref -le $maeLim) -Actual $stNeeat.mae_vs_ref -Expected "<= $maeLim" -Unit "MAE" `
+            -NeeatVal $stNeeat.mae_vs_ref -RefVal 0.0
+    }
+    if ($stNeeat -and $stStock -and $null -ne $stNeeat.flicker_worst_abs_d -and $null -ne $stStock.flicker_worst_abs_d) {
+        $limD = [Math]::Max([double]$stStock.flicker_worst_abs_d + 0.5, 2.2)
+        Add-Check -Id "global_static_flicker" -Name "Static Temporal Flicker vs Stock" -Category "temporal" `
+            -Pass ([double]$stNeeat.flicker_worst_abs_d -le $limD) -Actual $stNeeat.flicker_worst_abs_d `
+            -Expected ("<= {0:F2}" -f $limD) -Unit "absD" `
+            -StockVal $stStock.flicker_worst_abs_d -NeeatVal $stNeeat.flicker_worst_abs_d `
+            -Detail ("pct>=15: NEE-AT={0}% vs Stock={1}%" -f $stNeeat.flicker_pct_ge15, $stStock.flicker_pct_ge15)
+    }
+    if ($bmpNeeat -and $bmpStock) {
+        $hs = Get-GridMaxHotspot $bmpNeeat $bmpStock
+        Add-Check -Id "global_hotspot_grid" -Name "16x9 Grid Teleported/Nuclear Light Detector" -Category "lighting" `
+            -Pass ($hs.Delta -le 45.0) -Actual $hs.Delta -Expected "<= +45.0 vs Stock" -Unit "luma" `
+            -StockVal $hs.StockLuma -NeeatVal $hs.TestLuma `
+            -Detail "Worst cell ($($hs.Cell)): NEE-AT=$($hs.TestLuma) vs Stock=$($hs.StockLuma)"
+    }
+    if ($stUltra -and $stStock -and $stUltra.fps -and $stStock.fps -and [double]$stStock.fps -gt 1.0) {
+        $ratio = [double]$stUltra.fps / [double]$stStock.fps
+        Add-Check -Id "global_perf_ratio" -Name "UltraPerf FPS vs Fair Stock Ratio" -Category "perf" `
+            -Pass ($ratio -ge 0.85) -Actual $ratio -Expected ">= 0.85x Stock" -Unit "x" `
+            -StockVal $stStock.fps -NeeatVal $stUltra.fps
+    }
+
+    # === 2. SCENE-SPECIFIC PERSISTENT LANDMARK & REGRESSION GATES ===
+    if ($scene -eq "ch2-sarc0001" -and $bmpStock -and $bmpNeeat) {
+        # Wastebasket raster & bag liner (Pin #1: x=0.6222, y=0.5505, w=0.0157, h=0.0462)
+        $mBinS = Get-BoxMetrics $bmpStock 0.618 0.548 0.024 0.050
+        $mBinN = Get-BoxMetrics $bmpNeeat 0.618 0.548 0.024 0.050
+        $mBinR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.618 0.548 0.024 0.050 } else { $null }
+        $binMae = Get-BoxMae $bmpNeeat $bmpStock 0.618 0.548 0.024 0.050
+        Add-Check -Id "sarc0001_wastebasket_liner" -Name "Wastebasket Liner & No-Raster Parity" -Category "material" `
+            -Pass ($binMae -le 12.0) -Actual $binMae -Expected "<= 12.0 MAE vs Stock" -Unit "MAE" `
+            -StockVal $mBinS.Luma -NeeatVal $mBinN.Luma -RefVal $(if ($mBinR) { $mBinR.Luma } else { $null })
+
+        # Nightstand white cup blowout & ridges (spawn view cup around x=0.594, y=0.450, w=0.014, h=0.028)
+        $mCupS = Get-BoxMetrics $bmpStock 0.592 0.448 0.018 0.032
+        $mCupN = Get-BoxMetrics $bmpNeeat 0.592 0.448 0.018 0.032
+        $mCupR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.592 0.448 0.018 0.032 } else { $null }
+        Add-Check -Id "sarc0001_cup_no_blowout" -Name "Nightstand White Cup No-Blowout" -Category "lighting" `
+            -Pass ($mCupN.PctSat250 -le 5.0 -and [Math]::Abs($mCupN.Luma - $mCupS.Luma) -le 22.0) `
+            -Actual $mCupN.Luma -Expected ("Stock {0:F1} ± 22, sat<=5%" -f $mCupS.Luma) -Unit "luma" `
+            -StockVal $mCupS.Luma -NeeatVal $mCupN.Luma -RefVal $(if ($mCupR) { $mCupR.Luma } else { $null }) `
+            -Detail ("sat250={0:F1}%, vGrad NEE-AT={1:F2} vs Stock={2:F2}" -f $mCupN.PctSat250, $mCupN.VGrad, $mCupS.VGrad)
+
+        # Nightstand glass tabletop reflection directly under cup/bottle (Pin #2/#3: x=0.572..0.605, y=0.479..0.502)
+        $glMae = Get-BoxMae $bmpNeeat $bmpStock 0.572 0.479 0.034 0.023
+        $mGlS = Get-BoxMetrics $bmpStock 0.572 0.479 0.034 0.023
+        $mGlN = Get-BoxMetrics $bmpNeeat 0.572 0.479 0.034 0.023
+        $mGlR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.572 0.479 0.034 0.023 } else { $null }
+        Add-Check -Id "sarc0001_nightstand_glass" -Name "Nightstand Glass Tabletop Reflections" -Category "reflection" `
+            -Pass ($glMae -le 14.0) -Actual $glMae -Expected "<= 14.0 MAE vs Stock" -Unit "MAE" `
+            -StockVal $mGlS.Luma -NeeatVal $mGlN.Luma -RefVal $(if ($mGlR) { $mGlR.Luma } else { $null })
+
+        # Green motel curtains (spawn view right side x=0.77..0.88, y=0.28..0.52)
+        $mCurS = Get-BoxMetrics $bmpStock 0.775 0.280 0.105 0.230
+        $mCurN = Get-BoxMetrics $bmpNeeat 0.775 0.280 0.105 0.230
+        $mCurR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.775 0.280 0.105 0.230 } else { $null }
+        $curRatio = $mCurN.G / [Math]::Max([double]1.0, [double]$mCurS.G)
+        $refCurStr = if ($mCurR) { "{0:F1}" -f $mCurR.G } else { "-" }
+        Add-Check -Id "sarc0001_curtain_green_glow" -Name "Motel Green Curtains Translucent Glow" -Category "material" `
+            -Pass ($curRatio -ge 0.75 -and $curRatio -le 1.35) -Actual $curRatio -Expected "0.75x - 1.35x Stock Green" -Unit "x" `
+            -StockVal $mCurS.G -NeeatVal $mCurN.G -RefVal $(if ($mCurR) { $mCurR.G } else { $null }) `
+            -Detail ("Stock G={0:F1}, NEE-AT G={1:F1}, Ref G={2}" -f $mCurS.G, $mCurN.G, $refCurStr)
+    }
+
+    if ($scene -eq "ch2-sarc0006" -and $bmpStock -and $bmpNeeat) {
+        # Storm drain grate 8 holes (Pin #1: x=0.1724, y=0.817, w=0.0812, h=0.0818)
+        $mGrS = Get-BoxMetrics $bmpStock 0.1724 0.817 0.0812 0.0818
+        $mGrN = Get-BoxMetrics $bmpNeeat 0.1724 0.817 0.0812 0.0818
+        $mGrR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.1724 0.817 0.0812 0.0818 } else { $null }
+        $grMae = Get-BoxMae $bmpNeeat $bmpStock 0.1724 0.817 0.0812 0.0818
+        $grMaeRef = if ($bmpRef) { Get-BoxMae $bmpNeeat $bmpRef 0.1724 0.817 0.0812 0.0818 } else { $null }
+        $gradRatio = $mGrN.VGrad / [Math]::Max(0.5, $mGrS.VGrad)
+        $maeOk = if ($null -ne $grMaeRef) { $grMaeRef -le 10.0 } else { $grMae -le 26.0 }
+        Add-Check -Id "sarc0006_drain_grate_holes" -Name "Storm Drain Grate POM Holes & Contrast" -Category "material" `
+            -Pass ($maeOk -and $gradRatio -ge 0.65) -Actual $gradRatio -Expected ">= 0.65x Stock vGrad, MAE vs Ref <= 10" -Unit "x" `
+            -StockVal $mGrS.VGrad -NeeatVal $mGrN.VGrad -RefVal $(if ($mGrR) { $mGrR.VGrad } else { $null }) `
+            -Detail ("Grate MAE vs Ref={0}, vs Stock={1:F2}" -f $(if ($null -ne $grMaeRef) { "{0:F2}" -f $grMaeRef } else { "-" }), $grMae)
+    }
+
+    if ($scene -eq "night-deck" -and $bmpStock -and $bmpNeeat) {
+        # Golden blimp reflection column in harbor water (Pin #1: x=0.4208, y=0.4146, w=0.1301, h=0.153)
+        $mBlS = Get-BoxMetrics $bmpStock 0.4208 0.4146 0.1301 0.153
+        $mBlN = Get-BoxMetrics $bmpNeeat 0.4208 0.4146 0.1301 0.153
+        $mBlR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.4208 0.4146 0.1301 0.153 } else { $null }
+        $blRatio = $mBlN.MaxR / [Math]::Max(1.0, $mBlS.MaxR)
+        Add-Check -Id "nightdeck_blimp_water_refl" -Name "Golden Blimp Water Reflection Column" -Category "reflection" `
+            -Pass ($blRatio -ge 0.65) -Actual $blRatio -Expected ">= 0.65x Stock Peak R" -Unit "x" `
+            -StockVal $mBlS.MaxR -NeeatVal $mBlN.MaxR -RefVal $(if ($mBlR) { $mBlR.MaxR } else { $null })
+    }
+
+    if ($scene -eq "ch1-sarc0001" -and $bmpStock -and $bmpNeeat) {
+        # Red duffel bag reflection (Pin #4: x=0.2196, y=0.7113, w=0.0869, h=0.1042)
+        $mBagS = Get-BoxMetrics $bmpStock 0.2196 0.7113 0.0869 0.1042
+        $mBagN = Get-BoxMetrics $bmpNeeat 0.2196 0.7113 0.0869 0.1042
+        $rbRatio = $mBagN.R / [Math]::Max(1.0, $mBagN.B)
+        Add-Check -Id "sarc0001_duffel_red_chroma" -Name "Red Duffel Bag Floor Reflection Chroma" -Category "reflection" `
+            -Pass ($rbRatio -ge 1.35) -Actual $rbRatio -Expected ">= 1.35 R/B (not white)" -Unit "R/B" `
+            -StockVal ($mBagS.R / [Math]::Max(1.0, $mBagS.B)) -NeeatVal $rbRatio
+
+        # Lighter contact shadow (Pin #2: x=0.4641, y=0.8487, w=0.0425, h=0.0373)
+        $ltMae = Get-BoxMae $bmpNeeat $bmpStock 0.4641 0.8487 0.0425 0.0373
+        Add-Check -Id "sarc0001_lighter_shadow" -Name "Tabletop Lighter Grounding Shadow" -Category "lighting" `
+            -Pass ($ltMae -le 18.0) -Actual $ltMae -Expected "<= 18.0 MAE vs Stock" -Unit "MAE"
+
+        # TV emissive bounce on coffee table (Pin #1: x=0.5273, y=0.7956, w=0.1153, h=0.141)
+        $tvMae = Get-BoxMae $bmpNeeat $bmpStock 0.5273 0.7956 0.1153 0.141
+        Add-Check -Id "sarc0001_tv_bounce" -Name "Live Bink TV Table Reflection & Bounce" -Category "lighting" `
+            -Pass ($tvMae -le 20.0) -Actual $tvMae -Expected "<= 20.0 MAE vs Stock" -Unit "MAE"
+    }
+
+    if ($scene -eq "car-palms" -and $bmpStock -and $bmpRef) {
+        # User's pin: in-texture shadow in Reference (x=0.7659, y=0.7458, w=0.0475, h=0.0401)
+        $carMae = Get-BoxMae $bmpRef $bmpStock 0.7659 0.7458 0.0475 0.0401
+        Add-Check -Id "carpalms_texture_shadow" -Name "Car-Palms Pin In-Texture Shadow Parity" -Category "material" `
+            -Pass ($carMae -le 14.0) -Actual $carMae -Expected "<= 14.0 MAE Ref vs Stock" -Unit "MAE"
+    }
+}
+finally {
+    if ($bmpStock) { $bmpStock.Dispose() }
+    if ($bmpNeeat) { $bmpNeeat.Dispose() }
+    if ($bmpRef)   { $bmpRef.Dispose() }
+}
+
+$checksArr = $checks.ToArray()
+$summary | Add-Member -NotePropertyName "checks" -NotePropertyValue $checksArr -Force
+$summary | ConvertTo-Json -Depth 8 | Set-Content -Path $summaryPath -Encoding UTF8
+
+$passed = @($checks | Where-Object { $_.pass }).Count
+$failed = @($checks | Where-Object { -not $_.pass }).Count
+Write-Host ""
+Write-Host ("=== REGRESSION GATES [{0}] : {1}/{2} PASSED ({3} FAILED) ===" -f $scene, $passed, $checks.Count, $failed)
+foreach ($c in $checks) {
+    $tag = if ($c.pass) { "PASS" } else { "FAIL" }
+    Write-Host ("  [{0}] {1,-42} actual={2,-8} target={3}" -f $tag, $c.name, $c.actual, $c.expected)
+}
+
+if ($FailOnRegression -and $failed -gt 0) {
+    exit 1
+}

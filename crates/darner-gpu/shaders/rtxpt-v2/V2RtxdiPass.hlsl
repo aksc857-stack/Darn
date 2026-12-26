@@ -85,7 +85,13 @@ struct DarnerPolymorphicLight
         if (lt == PolymorphicLightType::kDirectional)
         {
             g_DarnerVisLightClipIdx = 0u;
+            RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
             pls.Radiance *= RageEvalCloudShadow(surfacePos);
+        }
+        else if (lt == PolymorphicLightType::kEnvironmentQuad)
+        {
+            g_DarnerVisLightClipIdx = 0u;
+            RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
         }
         else
         {
@@ -111,6 +117,8 @@ struct DarnerPolymorphicLight
                 }
             }
             RageRecordSampledLightClip(pls.Position, info.Extended.IesProfileIndex);
+            float distToL = length(pls.Position - surfacePos);
+            RageSetHairNeeParams(true, 0.0f, info.Extended.IesProfileIndex, distToL);
             if (info.Extended.IesProfileIndex != 0u)
             {
                 pls.Radiance *= RageEvalLightClipAtten(

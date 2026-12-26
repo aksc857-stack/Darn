@@ -485,5 +485,12 @@ $summaryObj = [PSCustomObject]@{
 }
 $summaryPath = Join-Path $shotDir "summary.json"
 $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -Path $summaryPath -Encoding UTF8
+
+# Run persistent automated numerical regression gates on EVERY captured scene!
+$evalScript = Join-Path $repoRoot "scripts\eval-rtxpt-regression.ps1"
+if (Test-Path $evalScript -PathType Leaf) {
+    & $evalScript -SceneDir $shotDir
+}
+
 Write-Host ""
 Write-Host "Summary JSON: $summaryPath"

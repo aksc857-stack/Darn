@@ -202,10 +202,18 @@ inline RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_S
     if (ls.lightType == PolymorphicLightType::kDirectional)
     {
         g_DarnerVisLightClipIdx = 0u;
+        RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
         float3 toLight = normalize(pls.Position);
         ls.position = surface.GetPosW() + toLight * DISTANT_LIGHT_DISTANCE;
         ls.normal = -toLight;
         pls.Radiance *= RageEvalCloudShadow(surface.GetPosW());
+    }
+    else if (ls.lightType == PolymorphicLightType::kEnvironmentQuad)
+    {
+        g_DarnerVisLightClipIdx = 0u;
+        RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
+        ls.position = pls.Position;
+        ls.normal = pls.Normal;
     }
     else
     {
@@ -232,6 +240,8 @@ inline RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_S
             }
         }
         RageRecordSampledLightClip(pls.Position, lightInfo.Extended.IesProfileIndex);
+        float distToL = length(pls.Position - surface.GetPosW());
+        RageSetHairNeeParams(true, 0.0f, lightInfo.Extended.IesProfileIndex, distToL);
         if (lightInfo.Extended.IesProfileIndex != 0u)
         {
             pls.Radiance *= RageEvalLightClipAtten(

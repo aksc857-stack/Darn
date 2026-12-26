@@ -158,7 +158,7 @@ void V2GlassTransPrefilterMipCS(
             float gd = abs(t_GlassDepth.Load(int3(q, 0)));
             if (!isfinite(od)) od = 0.0f;
             if (!isfinite(gd)) gd = 0.0f;
-            if (gd <= 0.0f || od < gd)
+            if (gd <= 0.0f || od <= gd * 1.0005f)
             {
                 sum1 += SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
                 cnt1 += 1.0f;

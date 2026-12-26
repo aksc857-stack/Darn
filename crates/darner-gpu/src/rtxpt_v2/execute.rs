@@ -116,6 +116,7 @@ struct Stage3CarryState {
     gbuf_wetness: Option<ID3D12Resource>,
     gbuf_stencil: Option<ID3D12Resource>,
     gbuf_interior_mask: Option<ID3D12Resource>,
+    primary_depth: Option<ID3D12Resource>,
     sharc: SharcConstants,
     ff_threshold: f32,
     rt_mini_base: [u32; 16],
@@ -307,6 +308,10 @@ struct AnalyticLightScratch {
     persisted_local_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3], u64)>,
     persisted_eye: [f32; 3],
     persisted_tick: u64,
+    // Map from Stage-3 local lights `(slot_idx, pos_rel, clip_idx_plus_one)` so `V2GlassReflCS`
+    // can bind `light_clips_gpu` at `t33` and evaluate exact clip planes, barn doors, Gobo & r18 gates.
+    glass_clip_lookup: Vec<(u16, [f32; 3], u32)>,
+    last_light_clips_count: u32,
     moving_lights_active: bool,
 }
 
@@ -330,6 +335,8 @@ impl Default for AnalyticLightScratch {
             persisted_local_lights: Vec::with_capacity(64),
             persisted_eye: [0.0; 3],
             persisted_tick: 0,
+            glass_clip_lookup: Vec::with_capacity(256),
+            last_light_clips_count: 0,
             moving_lights_active: false,
         }
     }
@@ -521,6 +528,7 @@ struct Engine {
     last_mode: Mode,
     last_restir_mode: super::RestirMode,
     ref_accum_count: u32,
+    ref_accum_prev_pre_exp: f32,
     ref_prev_cam_pos: [f32; 3],
     ref_prev_cam_dir: [f32; 3],
     water_clock_start: std::time::Instant,
@@ -703,7 +711,12 @@ fn make_rage_light_clip(
     let has_r18_gate = (r18_hi16 & 0x0632) != 0; // bit 17 PED_ONLY, bit 20 INTERIOR_ONLY, bit 21 EXTERIOR_ONLY, bit 25 NO_GI_BOUNCE, bit 26 EXCLUDE_PEDS
     let has_gobo = pl.gobo_srv_idx != 0;
     let has_area_tex = pl.area_tex_srv_idx != 0;
-    let has_owner_skip = (pl.owner_key53 & 0x8000_0000) != 0
+    // Retail `07c93bfb` (`trace_shadow_rays.hlsli:131-141`) ONLY uses full-prop `owner_key` skip
+    // for RT-shadowed lights (`has_rt_shadow`); raster-shadowed bedside lamps (`!has_rt_shadow`)
+    // use D16 cubemaps where opaque ceramic lamp vases still cast shadows onto the brass base and
+    // nightstand while translucent `matId 5|7` lampshades pass light (`skipLampshade`).
+    let has_owner_skip = has_rt_shadow
+        && (pl.owner_key53 & 0x8000_0000) != 0
         && (pl.owner_key52 != 0 || (pl.owner_key53 & 0x7FFF_FFFF) != 0x001F_FFFF);
     let base_near_bias = if pl.shadow_near_bias.is_finite() && pl.shadow_near_bias > 0.0 {
         pl.shadow_near_bias
@@ -717,6 +730,7 @@ fn make_rage_light_clip(
     };
     let shadow_near_bias = base_near_bias.max(eff_raster_near).min(0.5);
     let has_hair_area = pl.spec_emit_radius > 0.0 || pl.min_roughness_boost > 0 || pl.kind == 3;
+    let has_trans_scale = pl.translucent_scale < 255;
     if !has_clips
         && inv_rmax_sq <= 0.0
         && !has_barn
@@ -729,6 +743,7 @@ fn make_rage_light_clip(
         && !has_area_tex
         && !has_owner_skip
         && !has_hair_area
+        && !has_trans_scale
         && shadow_near_bias <= 1e-4
         && !is_moving
     {
@@ -750,11 +765,13 @@ fn make_rage_light_clip(
         pl.gobo_proj_xy_z
     };
     // Bit 0: `has_owner_skip`, bits 8..15: `eff_shadow_str`, bit 16: retail shadow metadata valid,
-    // bit 20: `has_rt_shadow` (`r18` bit 28, `07c93bfb:1756`).
+    // bit 20: `has_rt_shadow` (`r18` bit 28, `07c93bfb:1756`),
+    // bits 24..31: `translucent_scale` (`rec[+0x3C][23:16]`, `a9a0b814:@004870` & `78a7a69c:@005048`).
     let owner_flags_packed = u32::from(has_owner_skip)
         | (u32::from(eff_shadow_str) << 8)
         | (1u32 << 16)
-        | (u32::from(has_rt_shadow) << 20);
+        | (u32::from(has_rt_shadow) << 20)
+        | (u32::from(pl.translucent_scale) << 24);
     // Exact retail `a944b2f7:@0038F4..@003920`: Rect hair `v100 = barnDoors * cosLight / d^2` (no `w58`, no `Area`, no `1/PI`)
     // vs RTXPT v2 `kTriangle` irradiance `col * (w58 * 4 * hw * hh / PI) * cosLight / d^2`:
     // exact ratio = `PI / (w58 * 4 * hw * hh)` packed as fp16 in `meta.w >> 16`.
@@ -872,6 +889,7 @@ fn build_analytic_lights_into(
     scratch.hashes.clear();
     scratch.light_clips.clear();
     scratch.patch_meta.clear();
+    scratch.glass_clip_lookup.clear();
     scratch.local_grid.clear();
     scratch.lod_cands.clear();
     std::mem::swap(&mut scratch.prev_owner_pos, &mut scratch.cur_owner_pos);
@@ -1298,10 +1316,20 @@ fn build_analytic_lights_into(
                 0.015
             }
         } else if !has_rt_shadow && pl.kind != 3 {
+            let max_col = pl.color_intensity[0]
+                .max(pl.color_intensity[1])
+                .max(pl.color_intensity[2])
+                .max(0.0);
+            let r_min_no_clamp =
+                ((max_col * w58 * r_raw * r_raw * pre_exposure) / (std::f32::consts::PI * 40_000.0)).sqrt();
+            let min_safe = if r_min_no_clamp.is_finite() { r_min_no_clamp.clamp(0.012, 0.05) } else { 0.012 };
             let hs_soft = if pl.hs_lo.is_finite() && pl.hs_lo > 0.0 { pl.hs_lo * 0.35 } else { 0.0 };
             let mut r_soft = r_default.max(hs_soft).clamp(0.05, 0.25);
-            if raster_z_near > 0.01 && raster_z_near < 0.06 {
-                r_soft = r_soft.min((raster_z_near * 0.90).max(0.025));
+            // Respect tight raster cubemap `z_near` (including `li=13` bedside bulb `z_near = 0.004 m`!)
+            // so shaded lamp bulbs stay INSIDE their lampshade collar instead of swelling to a 10-50 cm
+            // sphere that leaks onto the ceramic vase and washes out normal-mapped ridges on nearby cups!
+            if raster_z_near > 1e-4 && raster_z_near < 0.06 {
+                r_soft = r_soft.min((raster_z_near * 0.90).max(min_safe));
             }
             r_soft
         } else {
@@ -1324,6 +1352,9 @@ fn build_analytic_lights_into(
             0
         };
         let clip_idx_0 = if clip_idx_plus_one > 0 { clip_idx_plus_one - 1 } else { u32::MAX };
+        if clip_idx_plus_one > 0 {
+            scratch.glass_clip_lookup.push((pl.slot_idx, pos_rel, clip_idx_plus_one));
+        }
         let base_meta_bits = u32::from(pl.slot_idx)
             | (u32::from(pl.kind & 3) << 16)
             | (u32::from(has_stable_owner) << 24)
@@ -1728,10 +1759,17 @@ fn build_lights(
                 0.015
             }
         } else if !has_rt_shadow && pl.kind != 3 {
+            let max_col = pl.color_intensity[0]
+                .max(pl.color_intensity[1])
+                .max(pl.color_intensity[2])
+                .max(0.0);
+            let r_min_no_clamp =
+                ((max_col * w58 * r_raw * r_raw * pre_exposure) / (std::f32::consts::PI * 40_000.0)).sqrt();
+            let min_safe = if r_min_no_clamp.is_finite() { r_min_no_clamp.clamp(0.012, 0.05) } else { 0.012 };
             let hs_soft = if pl.hs_lo.is_finite() && pl.hs_lo > 0.0 { pl.hs_lo * 0.35 } else { 0.0 };
             let mut r_soft = r_default.max(hs_soft).clamp(0.05, 0.25);
-            if raster_z_near > 0.01 && raster_z_near < 0.06 {
-                r_soft = r_soft.min((raster_z_near * 0.90).max(0.025));
+            if raster_z_near > 1e-4 && raster_z_near < 0.06 {
+                r_soft = r_soft.min((raster_z_near * 0.90).max(min_safe));
             }
             r_soft
         } else {
@@ -2367,6 +2405,7 @@ fn run_frame_inner(
                 last_mode: mode,
                 last_restir_mode: super::restir_mode(),
                 ref_accum_count: 0,
+                ref_accum_prev_pre_exp: 0.0,
                 ref_prev_cam_pos: [0.0; 3],
                 ref_prev_cam_dir: [0.0; 3],
                 water_clock_start: std::time::Instant::now(),
@@ -2884,6 +2923,7 @@ fn run_frame_inner(
     build_analytic_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
     let (light_clips_off, light_clips_count) =
         engine.persistent.write_light_clips(ring, &engine.light_scratch.light_clips);
+    engine.light_scratch.last_light_clips_count = light_clips_count;
     // Bind GTA VI's live shader-visible descriptor heap ONCE for the entire RTXPT v2 pass graph
     // (`EnvMapIS`, `LightsBaker`, `OMMBake`, `BuildLayers`, `SHaRC`, `Fill`, `RTXDI`, `SkyHandoff`, `SyncHdr`),
     // eliminating 3-4 `SetDescriptorHeaps` WFI GPU stalls per frame!
@@ -3129,6 +3169,11 @@ fn run_frame_inner(
         eye_world,
         pre_exp,
     );
+    let pom_params = if snap.has_pom_depth_scale {
+        [snap.pom_depth_scale, 1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
     let mat_tuning = if snap.has_mat_tuning {
         [
             snap.mat_tuning_retro_rough,
@@ -3141,7 +3186,7 @@ fn run_frame_inner(
     };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
-        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params, mat_tuning);
+        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params, pom_params, mat_tuning);
 
     let sharc_hash_slot = base_slot + OFF_SHARC_BINDLESS;
     let sharc_accum_slot = base_slot + OFF_SHARC_BINDLESS + 1;
@@ -4100,6 +4145,11 @@ fn run_frame_inner(
             // continue Welford FP32 accumulation across stationary/frozen frames (e.g. 64 spp x 6 = 384 spp)
             // with zero Windows GPU TDR risk!
             let base_accum = engine.ref_accum_count;
+            let frame_ref_exp_ratio: f32 = if base_accum > 0 && engine.ref_accum_prev_pre_exp > 1e-6 {
+                (pre_exp / engine.ref_accum_prev_pre_exp).clamp(0.1, 10.0)
+            } else {
+                1.0
+            };
             crate::cardzones::own(list, "layer: RTXPT v2 Reference Burst");
             for k in 0..burst_spp {
                 let sample_idx = base_accum.saturating_add(k);
@@ -4128,7 +4178,8 @@ fn run_frame_inner(
                     } else {
                         list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
                     }
-                    let acc_consts = [render[0], render[1], sample_idx, 0u32];
+                    let exp_ratio_k = if k == 0 { frame_ref_exp_ratio } else { 1.0f32 };
+                    let acc_consts = [render[0], render[1], sample_idx, exp_ratio_k.to_bits()];
                     list.list.SetComputeRootSignature(&engine.pipelines.ref_accum_rs);
                     list.list.SetComputeRoot32BitConstants(0, 4, acc_consts.as_ptr().cast(), 0);
                     list.list.SetComputeRootDescriptorTable(1, view_heap.gpu_handle(base_slot + OFF_REF_ACCUM_UAVS));
@@ -4164,6 +4215,7 @@ fn run_frame_inner(
                 }
             }
             engine.ref_accum_count = base_accum.saturating_add(burst_spp);
+            engine.ref_accum_prev_pre_exp = pre_exp;
             tracing::info!(
                 burst_spp,
                 total_spp = engine.ref_accum_count,
@@ -4185,8 +4237,13 @@ fn run_frame_inner(
                     list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
                     list.list.ResourceBarrier(&[uav_barrier(&fr.output_color)]);
                 }
-                // FP32 Welford multi-frame accumulation while camera is stationary.
-                let acc_consts = [render[0], render[1], engine.ref_accum_count, 0u32];
+                // FP32 Welford multi-frame accumulation while camera is stationary (rescaled across exposure drift).
+                let frame_ref_exp_ratio: f32 = if engine.ref_accum_count > 0 && engine.ref_accum_prev_pre_exp > 1e-6 {
+                    (pre_exp / engine.ref_accum_prev_pre_exp).clamp(0.1, 10.0)
+                } else {
+                    1.0
+                };
+                let acc_consts = [render[0], render[1], engine.ref_accum_count, frame_ref_exp_ratio.to_bits()];
                 list.list.SetComputeRootSignature(&engine.pipelines.ref_accum_rs);
                 list.list.SetComputeRoot32BitConstants(0, 4, acc_consts.as_ptr().cast(), 0);
                 list.list.SetComputeRootDescriptorTable(1, view_heap.gpu_handle(base_slot + OFF_REF_ACCUM_UAVS));
@@ -4214,6 +4271,7 @@ fn run_frame_inner(
                 }
             }
             engine.ref_accum_count = engine.ref_accum_count.saturating_add(1);
+            engine.ref_accum_prev_pre_exp = pre_exp;
             if matches!(engine.ref_accum_count, 1 | 16 | 32 | 64 | 128) {
                 tracing::info!(accum = engine.ref_accum_count, "RTXPT v2 Reference accumulation progress");
             }
@@ -5110,6 +5168,7 @@ fn run_frame_inner(
             gbuf_wetness,
             gbuf_stencil,
             gbuf_interior_mask,
+            primary_depth: Some(primary_depth.clone()),
             sharc: cb.pt_consts.sharc,
             ff_threshold: cb.pt_consts.firefly_filter_threshold,
             rt_mini_base: rt_mini,
@@ -5543,6 +5602,7 @@ pub(crate) fn record_water_reflections(
                 last_mode: super::mode(),
                 last_restir_mode: super::restir_mode(),
                 ref_accum_count: 0,
+                ref_accum_prev_pre_exp: 0.0,
                 ref_prev_cam_pos: [0.0; 3],
                 ref_prev_cam_dir: [0.0; 3],
                 water_clock_start: std::time::Instant::now(),
@@ -5877,7 +5937,9 @@ pub(crate) fn record_water_reflections(
 
     let live_exp: f32 = if snap.title_exp_linear > 1e-6 { snap.title_exp_linear } else { 0.05 };
     let eff_post_exp: f32 = (live_exp * inv_pre_exp).clamp(0.02, 20.0);
-    let ff_thresh: f32 = (30.0f32 / eff_post_exp).clamp(30.0, 2000.0);
+    // Keep water reflection firefly cap above bright 35+ HDR distant boat/blimp lights (`night-deck`)
+    // so Stage-4+ harbor coronas are never clipped before temporal resolve (retail clamps at 65408).
+    let ff_thresh: f32 = (300.0f32 / eff_post_exp).clamp(300.0, 4000.0);
 
     let cur_presented = crate::queue::presented();
     let new_water_frame = engine.water_refl_last_frame != cur_presented;
@@ -6537,12 +6599,26 @@ pub(crate) fn record_glass_reflections(
         let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
         if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
         let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
-        // `pl.color_intensity` is ALREADY in SI radiant intensity (cd); NEVER multiply by
-        // `pl.w58 = 1 / raw_radius^2` (`4,449..999,999`!) which blew up small indoor bulbs by 10,000x!
+        // Match `execute.rs:1348..1441` exact radiant intensity scaling (`w58 * 4 * hw * hh / PI`
+        // for `kind == 3` Rect area lights, `w58 * r_raw^2` for Point/Spot/Capsule) instead of
+        // ignoring `w58 * Area / PI` on Rect lights (which made window rect lights PIx too bright!).
+        let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
+        let flux_scale = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 {
+            let hw = pl.hs_lo.clamp(0.01, 50.0);
+            let hh = pl.hs_hi.clamp(0.01, 50.0);
+            (w58 * 4.0 * hw * hh / std::f32::consts::PI).clamp(0.01, 100.0)
+        } else {
+            let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 {
+                pl.raw_radius
+            } else {
+                pl.radius.clamp(0.015, 0.85)
+            };
+            (w58 * r_raw * r_raw).clamp(0.01, 100.0)
+        };
         let col = [
-            (pl.color_intensity[0] * pre_exp).clamp(0.0, 50_000.0),
-            (pl.color_intensity[1] * pre_exp).clamp(0.0, 50_000.0),
-            (pl.color_intensity[2] * pre_exp).clamp(0.0, 50_000.0),
+            (pl.color_intensity[0] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
+            (pl.color_intensity[1] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
+            (pl.color_intensity[2] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
         ];
         if col[0] + col[1] + col[2] < 1e-4 { continue; }
         let is_capsule = pl.kind == 2 && pl.shadow_hi > 0.01;
@@ -6554,19 +6630,37 @@ pub(crate) fn record_glass_reflections(
             // Capsule tube (`kind == 2`): `lw2.xyz = unit axis`, `lw2.w = halfLen`.
             (pl.dir, -1.0, 0.5 * pl.shadow_hi)
         } else if pl.kind == 3 {
-            // One-sided Rect area light (`li=6`/`li=9` window portals): emit strictly into `+pl.dir`
-            // forward hemisphere instead of 360-degree omnidirectional point light!
-            (pl.dir, 0.0, 10.0)
+            // One-sided Rect area light (`li=6`/`li=9`/`li=11` window portals): Lambertian cosine
+            // falloff in the `+pl.dir` forward hemisphere (`cos_o = 0.0`, `inv_cd = 1.0`).
+            (pl.dir, 0.0, 1.0)
         } else {
             ([0.0, 0.0, 0.0], -1.0, 0.0)
         };
         let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
         let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
         let r18_gate = pack_glass_light_gate(pl.flags_r18, no_shadow, is_capsule) as f32;
+        let clip_idx_plus_one = scratch
+            .glass_clip_lookup
+            .iter()
+            .find(|(s, p, _)| {
+                (*s == pl.slot_idx && {
+                    let dx = p[0] - pos_rel[0];
+                    let dy = p[1] - pos_rel[1];
+                    let dz = p[2] - pos_rel[2];
+                    dx * dx + dy * dy + dz * dz < 1.5 * 1.5
+                }) || {
+                    let dx = p[0] - pos_rel[0];
+                    let dy = p[1] - pos_rel[1];
+                    let dz = p[2] - pos_rel[2];
+                    dx * dx + dy * dy + dz * dz < 0.25 * 0.25
+                }
+            })
+            .map_or(0u32, |(_, _, c)| *c);
         gparams.extend_from_slice(&[
             pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
             col[0], col[1], col[2], cos_o + r18_gate * 10.0,
             dir[0], dir[1], dir[2], inv_cd,
+            f32::from_bits(clip_idx_plus_one), 0.0, 0.0, 0.0,
         ]);
         packed_lights += 1;
     }
@@ -6606,6 +6700,16 @@ pub(crate) fn record_glass_reflections(
     let carry_ff = engine.stage3_carry.as_ref().map_or(40.0, |c| c.ff_threshold.max(10.0));
     let carry_stencil = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_stencil.clone());
     let carry_int_mask = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_interior_mask.clone());
+    let carry_depth = engine.stage3_carry.as_ref().and_then(|c| c.primary_depth.clone());
+    let has_glass_ssr = carry_depth.is_some()
+        && engine.prev_post_stage9_valid
+        && engine.prev_post_stage9_pre_exp > 1e-6
+        && engine.frame_res.as_ref().is_some_and(|fr| fr.size == render);
+    let glass_ssr_exp_ratio = if has_glass_ssr {
+        (pre_exp / engine.prev_post_stage9_pre_exp).clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
 
     // Dedicated ping-pong temporal EMA state for `V2GlassReflCS`: guard flips on `cur_frame`
     // so GTA VI's dual `[80, 88]` alpha-resolve calls on the same frame share identical history!
@@ -6768,7 +6872,21 @@ pub(crate) fn record_glass_reflections(
     let cube = snap.sky_cube.as_ref().unwrap_or(&engine.persistent.fallback_cube);
     write_cube_srv(device, cube, slot_cpu(10));
     list.keep(cube);
-    write_null_tex2d_srv(device, slot_cpu(23));
+    if has_glass_ssr
+        && let Some(ref d_tex) = carry_depth
+        && let Some(fr_ref) = engine.frame_res.as_ref()
+    {
+        // SAFETY: live opaque depth & Frame N-1 post-Stage-9 HDR textures for short-range tabletop SSR
+        // (`4be59685cba35bdf` parity: reflects forward-glass soap bottles & `< 10 cm` props on tabletops!).
+        let d_fmt = concrete_srv_format(unsafe { d_tex.GetDesc() }.Format);
+        write_tex2d_srv(device, &fr_ref.prev_post_stage9_hdr, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(22));
+        write_tex2d_srv(device, d_tex, d_fmt, slot_cpu(23));
+        list.keep(d_tex);
+        list.keep(&fr_ref.prev_post_stage9_hdr);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(22));
+        write_null_tex2d_srv(device, slot_cpu(23));
+    }
     let glass_hist_pair = engine.frame_res.as_ref().filter(|fr| fr.size == render).map(|fr| {
         (
             fr.glass_refl_hist[prev_hist_idx].clone(),
@@ -6817,6 +6935,20 @@ pub(crate) fn record_glass_reflections(
     };
     bind_opt_map(&wo.near_s, 20);
     bind_opt_map(&wo.far_s, 31);
+    let glass_clips_count = engine.light_scratch.last_light_clips_count;
+    if glass_clips_count > 0 {
+        write_struct_srv(
+            device,
+            &engine.persistent.light_clips_gpu,
+            0,
+            glass_clips_count,
+            std::mem::size_of::<RageLightClipData>() as u32,
+            slot_cpu(33),
+        );
+        list.keep(&engine.persistent.light_clips_gpu);
+    } else {
+        write_null_raw_srv(device, slot_cpu(33));
+    }
     write_tex2d_srv(device, &glass_layer, DXGI_FORMAT_R32G32_UINT, slot_cpu(35));
     list.keep(&glass_layer);
     if let Some(ref ett) = snap.entity_tint_table {
@@ -6948,10 +7080,12 @@ pub(crate) fn record_glass_reflections(
         | (u32::from(carry_stencil.is_some()) << 18)
         | (u32::from(has_glass_sharc) << 19)
         | (u32::from(has_glass_refl_hist && glass_hist_pair.is_some()) << 20)
-        | (u32::from(has_water_optics) << 21);
+        | (u32::from(has_water_optics) << 21)
+        | (1u32 << 22) // stride-4 packed glass lights with `t_RageLightClips` (`t33`) index
+        | (u32::from(has_glass_ssr) << 23); // short-range tabletop SSR (`t22`=prev_post_stage9_hdr, `t23`=depth)
     let mini: [u32; 16] = [
         0, mat_strides[0], mat_strides[1], mat_strides[2],
-        exp_ratio.to_bits(), 0, 0, 0,
+        exp_ratio.to_bits(), glass_ssr_exp_ratio.to_bits(), 0, 0,
         view_heap.count(), inst_offset_count, bridge_flags, 0,
         (-eye_world[2]).to_bits(), eye_world[0].to_bits(), eye_world[1].to_bits(), water_sec.to_bits(),
     ];

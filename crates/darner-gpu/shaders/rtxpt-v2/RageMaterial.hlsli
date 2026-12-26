@@ -301,9 +301,11 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         float nz10 = nz4 * nz4 * nz2;
         puddleFactor = smoothstep(0.99f, 1.00f, nz10 * wetCoat);
     }
-    if (wetCoat > 0.004f && !isEye && !isSkin && !isHair)
+    if (puddleFactor > 0.004f && !isEye && !isSkin && !isHair)
     {
-        n = normalize(lerp(n, nWet, max(puddleFactor, wetCoat * 0.65f)));
+        // Only flatten toward `nWet` on actual standing puddles (`puddleFactor`), keeping crisp
+        // `N_base` grate/asphalt bump detail on damp edges (retail `ebc77e1c:0x0003a0..0x0003b4`)!
+        n = normalize(lerp(n, nWet, puddleFactor));
     }
 
     float effRough = rawRough;
@@ -628,10 +630,12 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         float3 sqF0 = sqrt(max(effF0, 0.0f.xxx));
         float3 rUnder = saturate((2.33f * sqF0 - 0.33f) / max(2.33f - 0.33f * sqF0, 1e-4f));
         effF0 = lerp(effF0, rUnder * rUnder, wetCoat);
-        float rWet = lerp(rawRough, 0.14f * (1.0f - puddleFactor), wetCoat * wetCoat);
+        // Exact retail `ebc77e1cefd43d5f:0x000b34, 0x000c30` water-film roughness (`alpha_wet = max(0.001, r_wet^2)`):
+        // `r_wet = wetCoat^2 * 0.14 * (1 - puddleFactor)` (crisp `0.032` mirror puddles and damp sheen!).
+        float rWet = (wetCoat * wetCoat) * 0.14f * (1.0f - puddleFactor);
         m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
         m.darnerAux = wetCoat;
-        m.darnerParam6 = clamp(rWet, 0.045f, 1.0f);
+        m.darnerParam6 = clamp(rWet, 0.032f, 1.0f);
     }
 
     // Exact retail `017e20bf` (`matId 9/23/25` `RETROREFLECTION`) & `c486b5b0` (`matId 3` `IRIDESCENCE`):

@@ -223,6 +223,60 @@ void V2Stage3OpaqueOutCS(
         dAlb = max(u_RRDiffuseAlbedo[px].rgb, 0.0f.xxx);
         sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
         uint opMatId = ((uint)round(saturate(t_RageAlbedo[px].a) * 255.0f)) & 31u;
+        // Exact retail `fd6bee808eca9976` (`CS_ScreenSpaceBentCones` reading `7ee4f3096e91f950`
+        // `HeightOffsetDepth`): flat POM decals (such as storm drain grates where `Extra3.r = 114..117`
+        // slots sit 2-4 cm below `Extra3.r = 119..123` raised bars) have flat BVH triangles, so
+        // evaluate 8-tap horizon cavity occlusion strictly where recessed POM depth (`startDisp > 0.004 m`)
+        // sits below shallower neighbors (zero cost & 1.0x on flat roads/surfaces!).
+        if (opMatId != 6u && opMatId != 21u && opMatId != 22u && opMatId != 29u)
+        {
+            float2 pomP = t_CloudShadowParams[510].xy;
+            if (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f)
+            {
+                float h0 = saturate(t_RageExtra3[px].r) * 2.0f - 1.0f;
+                float disp0 = pomP.x * (-2.8795209f * abs(h0)) * h0;
+                if (disp0 > 0.008f)
+                {
+                    float3 pPosW;
+                    float pDist;
+                    if (Stage3ReconstructPosW(px, hwDepth, pPosW, pDist) && pDist < 16.0f)
+                    {
+                        float pixWorld = max(pDist * g_Const.view.viewportSizeInv.y, 1e-3f);
+                        int2 maxP = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+                        int2 cPx = int2(px);
+                        static const int2 kPomDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+                        float visSum = 0.0f;
+                        [unroll]
+                        for (uint d = 0u; d < 4u; ++d)
+                        {
+                            float maxSinH2 = 0.0f;
+                            [unroll]
+                            for (uint r = 1u; r <= 2u; ++r)
+                            {
+                                int radPx = (r == 1u) ? 2 : 5;
+                                int2 tp = clamp(cPx + kPomDirs[d] * radPx, int2(0, 0), maxP);
+                                float td = abs(t_RageDepth.Load(int3(tp, 0)));
+                                if (td > 1e-6f && abs(td - hwDepth) <= max(hwDepth * 0.03f, 2e-4f))
+                                {
+                                    float ht = saturate(t_RageExtra3.Load(int3(tp, 0)).r) * 2.0f - 1.0f;
+                                    float dispt = pomP.x * (-2.8795209f * abs(ht)) * ht;
+                                    float delta = disp0 - dispt;
+                                    if (delta > 0.005f)
+                                    {
+                                        float stepW = pixWorld * float(radPx) * 1.4f;
+                                        float sinH2 = (delta * delta) / (delta * delta + stepW * stepW);
+                                        maxSinH2 = max(maxSinH2, sinH2);
+                                    }
+                                }
+                            }
+                            visSum += (1.0f - maxSinH2);
+                        }
+                        float pomCavVis = clamp(visSum * 0.25f, 0.18f, 1.0f);
+                        outCol *= pomCavVis;
+                    }
+                }
+            }
+        }
         // Match Stock `dlss/rr/convert.rs` & `a944b2f7:@000CB0..@000FD0` on `matId == 6` hair:
         // 1. Zero sky-miss `hitT = 65504` and bind real skinned hair motion vectors to `u_RRSpecMotionVectors`.
         // 2. Modulate `u_RRSpecAlbedo` & `u_RRDiffuseAlbedo` by exact `a944b2f7` `hairSpecAO` / `hairDiffAO`
@@ -284,10 +338,10 @@ void V2Stage3OpaqueOutCS(
                 {
                     float3 nWet = any(g5.rgb > 1e-4f) ? RageDecodeOct24(g5.rgb) : curNR.xyz;
                     float puddle = smoothstep(0.99f, 1.0f, pow(saturate(nWet.z), 10.0f) * wetCoat);
-                    float rWet = clamp(lerp(curNR.w, 0.14f * (1.0f - puddle), wetCoat * wetCoat), 0.045f, 1.0f);
+                    float rWet = clamp((wetCoat * wetCoat) * 0.14f * (1.0f - puddle), 0.032f, 1.0f);
                     coatWOut = wetCoat;
                     coatRoughOut = lerp(curNR.w, min(curNR.w, rWet), wetCoat);
-                    coatF0Add = 0.025f * wetCoat;
+                    coatF0Add = 0.02f * wetCoat;
                     specTraceN = lerp(curNR.xyz, nWet, wetCoat);
                 }
             }

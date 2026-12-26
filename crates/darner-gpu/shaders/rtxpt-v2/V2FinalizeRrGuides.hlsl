@@ -247,15 +247,56 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         gn.y -= gn.y >= 0.0f ? gt : -gt;
         float gl2 = dot(gn, gn);
         float3 glassNorm = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
-        float glassRough = clamp(float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f), 0.02f, 1.0f);
+        float glassRoughRaw = float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f);
+        float glassRough = clamp(glassRoughRaw, 0.02f, 1.0f);
 
-        // On frosted transmission panes where `od == gd` (`glass_layer` encodes outer reflection
-        // roughness `0.00`, NOT transmission frostiness `0.835`!), preserve Stage 3's frosted roughness
-        // so DLSS-RR does not treat frosted transmission as a crisp 0.02 mirror!
+        // Distinguish three coplanar (`gd == od`) forward-glass cases cleanly:
+        //   1. Smooth coherent tabletop glass (e.g. nightstand glass sheet, `glassRoughRaw == 0`,
+        //      neighbor glass normals coherent `dot > 0.98`, wood underneath `stage3NR.w < 0.70`):
+        //      keep crisp smooth glass roughness & `glassSpecHitT` so DLSS-RR preserves sharp contact highlights!
+        //   2. 2x2 screen-space dithered/mesh normal checkerboard (e.g. wire wastebasket, `dot < 0.98`)
+        //      OR frosted coplanar window (`stage3NR.w > 0.35`): preserve Stage-3 roughness AND Stage-3
+        //      normal (`outGlassNorm = stage3NR.xyz`) so DLSS-RR never sharpens a 2x2 raster grid!
         float4 stage3NR = u_RRNormalsAndRoughness[px];
-        bool isFrostedCoplanar = (hwDepth > 0.0f) && (abs(glassDepth - hwDepth) < hwDepth * 0.015f) && (stage3NR.w > 0.35f);
+        bool isCoplanar = (hwDepth > 0.0f) && (abs(glassDepth - hwDepth) < hwDepth * 0.015f);
+        bool glassNormCoherent = true;
+        if (isCoplanar)
+        {
+            int2 gMaxI = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
+            uint2 gwR = t_RageGlassLayer[clamp(int2(px) + int2(1, 0), int2(0, 0), gMaxI)];
+            uint2 gwD = t_RageGlassLayer[clamp(int2(px) + int2(0, 1), int2(0, 0), gMaxI)];
+            if ((gwR.x & 0xFFFFFFu) != 0u)
+            {
+                uint pR = gwR.x & 0xFFFFFFu;
+                float2 eR = float2((float)(pR & 0xFFFu), (float)((pR >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                float3 nR = float3(eR, 1.0f - abs(eR.x) - abs(eR.y));
+                float tR = saturate(-nR.z);
+                nR.x -= nR.x >= 0.0f ? tR : -tR;
+                nR.y -= nR.y >= 0.0f ? tR : -tR;
+                float lR = dot(nR, nR);
+                if (lR > 1e-8f && dot(glassNorm, nR * rsqrt(lR)) < 0.98f)
+                    glassNormCoherent = false;
+            }
+            if (glassNormCoherent && (gwD.x & 0xFFFFFFu) != 0u)
+            {
+                uint pD = gwD.x & 0xFFFFFFu;
+                float2 eD = float2((float)(pD & 0xFFFu), (float)((pD >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                float3 nD = float3(eD, 1.0f - abs(eD.x) - abs(eD.y));
+                float tD = saturate(-nD.z);
+                nD.x -= nD.x >= 0.0f ? tD : -tD;
+                nD.y -= nD.y >= 0.0f ? tD : -tD;
+                float lD = dot(nD, nD);
+                if (lD > 1e-8f && dot(glassNorm, nD * rsqrt(lD)) < 0.98f)
+                    glassNormCoherent = false;
+            }
+        }
+        bool isSmoothCoplanarTabletop = isCoplanar && glassNormCoherent && (glassRoughRaw <= 0.01f) && (stage3NR.w < 0.70f);
+        bool isFrostedCoplanar = isCoplanar && (stage3NR.w > 0.35f) && !isSmoothCoplanarTabletop;
         if (isFrostedCoplanar)
             glassRough = max(glassRough, saturate(stage3NR.w));
+        float3 outGlassNorm = (isFrostedCoplanar && dot(stage3NR.xyz, stage3NR.xyz) > 1e-6f)
+            ? stage3NR.xyz
+            : glassNorm;
 
         float nDotV = saturate(dot(glassNorm, -camRay.dir));
         // Match Stock `dlss/rr/glass.rs:214-222`: zero non-frosted glass smudge roughness (`<= 0.45`)
@@ -338,7 +379,7 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol) * 0.5f, 1.0f);
         }
         u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
-        u_RRNormalsAndRoughness[px] = float4(glassNorm, rrGlassRough);
+        u_RRNormalsAndRoughness[px] = float4(outGlassNorm, rrGlassRough);
         u_RRSpecMotionVectors[px] = glassSpecMv;
         u_SpecularHitT[px] = glassSpecHitT;
         u_RRSssGuide[px] = 0.0f;

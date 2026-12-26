@@ -527,6 +527,8 @@ pub struct RageLocalLight {
     pub area_tex_uv_scale_raw: u32,
     pub area_tex_uv_bias_raw: u32,
     pub proj_mip_scale_raw: u32,
+    /// Exact retail `a9a0b814:@004870` & `78a7a69c:@005048` per-light backlit translucency scale (`rec[+0x3C][23:16]`).
+    pub translucent_scale: u8,
 }
 
 pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
@@ -697,6 +699,7 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
 
         let w38_raw = rf(rec, 0x38);
         let w3c = ru(rec, 0x3C);
+        let translucent_scale = ((w3c >> 16) & 0xFF) as u8;
         let fade_slope_raw = f16_to_f32((w3c & 0xFFFF) as u16);
         let (fade_slope, fade_bias) = if w38_raw.is_finite()
             && fade_slope_raw.is_finite()
@@ -847,6 +850,7 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
             area_tex_uv_scale_raw,
             area_tex_uv_bias_raw,
             proj_mip_scale_raw: r50,
+            translucent_scale,
         });
     }
     out

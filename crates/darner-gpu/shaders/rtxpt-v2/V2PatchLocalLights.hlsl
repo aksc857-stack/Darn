@@ -447,7 +447,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint liveShIdx = t_LiveLightRecs.Load(base + 0x54u) & 0x1FFu;
         uint liveShStr = (liveShIdx == 0x1FFu) ? 0u : ((t_LiveLightRecs.Load(base + 0x60u) >> 24u) & 0xFFu);
         uint liveHasRtShadow = (r18 >> 28u) & 1u;
-        cd.ownerKeysBias.w = (cd.ownerKeysBias.w & 1u) | (liveShStr << 8u) | (1u << 16u) | (liveHasRtShadow << 20u);
+        uint liveTransScale = (w3cLive >> 16u) & 0xFFu;
+        cd.ownerKeysBias.w = (cd.ownerKeysBias.w & 1u) | (liveShStr << 8u) | (1u << 16u) | (liveHasRtShadow << 20u) | (liveTransScale << 24u);
         uint liveR4c = t_LiveLightRecs.Load(base + 0x4Cu);
         uint liveR50 = t_LiveLightRecs.Load(base + 0x50u);
         uint liveR54 = t_LiveLightRecs.Load(base + 0x54u);

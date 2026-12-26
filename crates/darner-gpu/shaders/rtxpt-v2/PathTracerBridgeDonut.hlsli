@@ -499,7 +499,8 @@ inline float3 RageEvalLightClipAtten(
     float3 surfacePos,
     uint conePacked = 0u,
     float3 samplePos = float3(0.0f, 0.0f, 0.0f),
-    bool hasSamplePos = false)
+    bool hasSamplePos = false,
+    bool isPrimaryMirror = false)
 {
     if (extraIdxPlusOne == 0u)
         return float3(1.0f, 1.0f, 1.0f);
@@ -508,7 +509,9 @@ inline float3 RageEvalLightClipAtten(
     uint kind = cd.meta.z & 3u;
     uint r18Hi = cd.meta.z >> 16u;
     // Bit 1 (r18 bit 17) = PED_ONLY, Bit 9 (r18 bit 25) = NO_GI_BOUNCE, Bit 10 (r18 bit 26) = EXCLUDE_PEDS.
-    if ((r18Hi & 0x0602u) != 0u)
+    // On direct mirror glass reflections (`isPrimaryMirror`, where `t_RageDepth` is NULL), do NOT
+    // classify reflected surfaces as `surfClass == 0` GI bounces (which killed `NO_GI_BOUNCE` indoor lamps!).
+    if (!isPrimaryMirror && (r18Hi & 0x0602u) != 0u)
     {
         uint surfClass = RageClassifyPrimarySurface(surfacePos);
         if ((r18Hi & 0x0002u) != 0u && surfClass != 2u)
@@ -1271,17 +1274,22 @@ inline void RageSetHairNeeParams(bool isDirect, float detailFade, uint clipIdxPl
         g_DarnerNeeHairEmitRadius = (isfinite(re) && re > 0.0f) ? re : 0.0f;
         float rs = f16tof32(hcd.meta.w >> 16u);
         g_DarnerNeeHairRectScale = (isfinite(rs) && rs > 0.0f) ? rs : 1.0f;
-        // True area-bulb radius for `!hasRtShadow && kind != 3` wide bulbs shrunk to `r_proxy`
-        // (e.g. `li=1` Spot `r_bulb = 0.34 m -> r_proxy = 0.015 m`) so `StandardBSDF` applies exact
-        // retail `d45b2b89:@003578` Karis area-light specular energy normalization (fixes 50x sink hotspot).
+        g_DarnerNeeTranslucentScale = ((hcd.ownerKeysBias.w & (1u << 16u)) != 0u)
+            ? ((float)((hcd.ownerKeysBias.w >> 24u) & 0xFFu) * (1.0f / 255.0f))
+            : 1.0f;
+        // True area-bulb radius vs actual `PolymorphicLight` sphere proxy radius (`execute.rs:1299`):
+        // Capsules (`kind == 2`) are shrunk to `~0.025 m`, while `!hasRtShadow` Point/Spot lamps
+        // already sample a `~0.15 m` sphere proxy so Karis only compensates excess `r_true > r_proxy`!
         if ((hcd.meta.z & 3u) != 3u && (hcd.ownerKeysBias.w & (1u << 20u)) == 0u)
         {
             float rSq = asfloat(hcd.meta.y);
             g_DarnerNeeTrueRadius = (isfinite(rSq) && rSq > 0.0025f) ? min(sqrt(rSq), 1.5f) : 0.0f;
+            g_DarnerNeeProxyRadius = ((hcd.meta.z & 3u) == 2u) ? 0.025f : 0.15f;
         }
         else
         {
             g_DarnerNeeTrueRadius = 0.0f;
+            g_DarnerNeeProxyRadius = 0.0f;
         }
     }
     else
@@ -1290,6 +1298,8 @@ inline void RageSetHairNeeParams(bool isDirect, float detailFade, uint clipIdxPl
         g_DarnerNeeHairEmitRadius = 0.0f;
         g_DarnerNeeHairRectScale = 1.0f;
         g_DarnerNeeTrueRadius = 0.0f;
+        g_DarnerNeeProxyRadius = 0.0f;
+        g_DarnerNeeTranslucentScale = 1.0f;
     }
 }
 
@@ -1320,29 +1330,61 @@ inline uint RageVisRayMask(RayDesc r, bool isHairReceiver, bool hasRtShadow = tr
     return 0xF4u | hairBit | mloShellBits;
 }
 
-// Short-range (`3.5 mm..10 cm`) finite-thickness (`2.5 mm..4.0 cm`) Screen-Space Contact Shadow
-// quadratic micro-march along the exact sampled light ray direction for near (`< 4.5 m`) Vertex-1
-// primary hits (`ch1-sarc0001` Pin #2 `15 mm` white tabletop lighter and `< 10 cm` non-BVH micro-prop
-// clutter): inherits exact soft area-light penumbra with zero background halos and zero cost on far
-// or already BVH-occluded pixels!
-inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTMax)
+// Exact retail `7ee4f3096e91f950` (`CS_HeightOffsetDepthGenFullscreen_60ee3c83_Wrapped`) POM
+// height-offset depth displacement (`*scene+0x300[+0x134]` * `(-2.8795209 * |h|) * h`) +
+// short-range (`< 4.5 m`) finite-thickness screen-space contact shadows for `< 10 cm` clutter.
+// Recovers POM road/drain-grate slots (`Extra3.r < 0.5`, e.g. `ch2-sarc0006` storm grate) up to
+// `16 m` with ZERO false grazing self-intersection streaks on flat curbs/asphalt!
+inline float RageEvalPomDepthOffset(int2 px, float pomScale)
+{
+    uint matId = (uint)round(saturate(t_RageAlbedo.Load(int3(px, 0)).a) * 255.0f) & 31u;
+    if (matId == 6u || matId == 21u || matId == 22u || matId == 29u)
+        return 0.0f;
+    float h = saturate(t_RageExtra3.Load(int3(px, 0)).r) * 2.0f - 1.0f;
+    return pomScale * (-2.8795209f * abs(h)) * h;
+}
+
+inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTMax, bool isSun, uint2 originPx)
 {
 #if defined(RTXPT_SHARC_TRAIN) || DARNER_RTXDI_PASS
     return true;
 #else
     float3 camToOrigin = originW - g_Const.ptConsts.camera.PosW;
-    if (!(rayTMax > 0.08f) || dot(g_DarnerCurVertexN, dirW) < 0.02f || dot(camToOrigin, camToOrigin) > 20.25f)
+    float camDist2 = dot(camToOrigin, camToOrigin);
+    if (!(rayTMax > 0.08f) || dot(g_DarnerCurVertexN, dirW) < 0.02f || camDist2 > 256.0f)
         return true;
-    float maxDist = min(0.11f, rayTMax * 0.4f);
-    float4 clipStart = mul(float4(originW, 1.0f), g_Const.view.matWorldToClip);
-    float4 clipEnd = mul(float4(originW + dirW * maxDist, 1.0f), g_Const.view.matWorldToClip);
+
+    float2 pomP = t_CloudShadowParams[510].xy;
+    float pomScale = (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f) ? pomP.x : 0.0f;
     int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+    int2 oPx = clamp(int2(originPx), int2(0, 0), maxPx);
+    float startDisp = (isSun && pomScale > 0.0f) ? RageEvalPomDepthOffset(oPx, pomScale) : 0.0f;
+    bool hasPomRelief = (isSun && startDisp > 0.003f);
+
+    // Non-POM flat surfaces stay strictly within 4.5 m (zero grazing streaks on 5-16 m curbs/roads!).
+    if (!hasPomRelief && camDist2 > 20.25f)
+        return true;
+
+    float camDist = sqrt(camDist2);
+    float3 camDir = camToOrigin / max(camDist, 1e-4f);
+    float3 startW = hasPomRelief ? (originW + camDir * startDisp) : originW;
+    // On POM relief pixels (`Extra3.r < 0.5`, e.g. drain grate slots), `thickness = (startDisp - tapDisp) -
+    // (sunDir.z / -camDir.z) * t` crosses zero around `t ~ startDisp * 0.7..1.5` (2-6 cm), so keep
+    // `maxDist` tightly scaled to `startDisp * 1.5` with linear micro-steps instead of overshooting 16 cm!
+    float maxDist = hasPomRelief
+        ? min(clamp(startDisp * 1.5f, 0.025f, 0.08f), rayTMax * 0.4f)
+        : min(0.10f, rayTMax * 0.4f);
+    float maxThick = hasPomRelief ? clamp(startDisp * 1.6f, 0.045f, 0.14f) : 0.040f;
+    float flatMinThick = max(0.003f, camDist * 0.0025f);
+    uint numSteps = hasPomRelief ? 10u : 6u;
+    float invSteps = rcp(float(numSteps));
+    float4 clipStart = mul(float4(startW, 1.0f), g_Const.view.matWorldToClip);
+    float4 clipEnd = mul(float4(startW + dirW * maxDist, 1.0f), g_Const.view.matWorldToClip);
     [loop]
-    for (uint s = 1u; s <= 6u; ++s)
+    for (uint s = 1u; s <= numSteps; ++s)
     {
-        // Quadratic micro-steps: ~3.5, 13, 27, 47, 72, 102 mm so `15 mm` tabletop clutter is never jumped over.
-        float u = (float(s) - 0.25f) * (1.0f / 6.0f);
-        float frac = u * u * 0.85f + u * 0.15f;
+        float u = (float(s) - 0.25f) * invSteps;
+        float frac = hasPomRelief ? (float(s) * invSteps) : (u * u * 0.85f + u * 0.15f);
         float4 clip = lerp(clipStart, clipEnd, frac);
         if (clip.w <= 0.1f)
             break;
@@ -1351,20 +1393,25 @@ inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTM
         if (uv.x <= 0.002f || uv.x >= 0.998f || uv.y <= 0.002f || uv.y >= 0.998f)
             break;
         int2 spx = clamp(int2(uv * g_Const.view.viewportSize), int2(0, 0), maxPx);
+        if (all(spx == oPx))
+            continue;
         float sceneD = abs(t_RageDepth.Load(int3(spx, 0)));
-        if (sceneD > ndc.z && sceneD > 1e-6f)
+        if (sceneD <= 1e-6f)
+            continue;
+        if (!hasPomRelief && sceneD <= ndc.z)
+            continue;
+        float4 wSurf = mul(float4(ndc.xy, sceneD, 1.0f), g_Const.view.matClipToWorldNoOffset);
+        if (abs(wSurf.w) > 1e-6f)
         {
-            float4 wSurf = mul(float4(ndc.xy, sceneD, 1.0f), g_Const.view.matClipToWorldNoOffset);
-            if (abs(wSurf.w) > 1e-6f)
-            {
-                float3 p = originW + dirW * (maxDist * frac);
-                float3 surfW = wSurf.xyz / wSurf.w;
-                float zSurf = length(surfW - g_Const.ptConsts.camera.PosW);
-                float zRay = length(p - g_Const.ptConsts.camera.PosW);
-                float thickness = zRay - zSurf;
-                if (thickness > 0.0025f && thickness < 0.040f)
-                    return false;
-            }
+            float3 p = startW + dirW * (maxDist * frac);
+            float3 surfW = wSurf.xyz / wSurf.w;
+            float tapDisp = hasPomRelief ? RageEvalPomDepthOffset(spx, pomScale) : 0.0f;
+            float zSurf = length(surfW - g_Const.ptConsts.camera.PosW) + tapDisp;
+            float zRay = length(p - g_Const.ptConsts.camera.PosW);
+            float thickness = zRay - zSurf;
+            float minThick = (hasPomRelief && (startDisp - tapDisp) > 0.002f) ? 0.0015f : flatMinThick;
+            if (thickness > minThick && thickness < maxThick)
+                return false;
         }
     }
     return true;
@@ -1381,7 +1428,11 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
     // after visibility by `DarnerFalcorBSDF::evalHair` (`e5a6ec76` 4-LUT direct vs `a944b2f7` IBL indirect).
     const bool isSun = (ray.TMax > 250.0f);
     const bool isSkyNee = (ray.TMax >= 25000.0f);
-    RageSetHairNeeParams(!isSkyNee, (isSun && !isSkyNee) ? 1.0f : 0.0f, 0u, ray.TMax);
+    // Only reset NEE params on Sun/Sky rays here; for `!isSun` local lights, preserve the exact
+    // `info.Extended.IesProfileIndex` params already loaded by `DarnerPolymorphicLight::CalcSample`
+    // (updating below when `activeClipIdx != 0`) so `g_DarnerNeeTranslucentScale` is never wiped!
+    if (isSun || isSkyNee)
+        RageSetHairNeeParams(!isSkyNee, (isSun && !isSkyNee) ? 1.0f : 0.0f, 0u, ray.TMax);
     bool isHairReceiver = false;
     bool isFoliageReceiver = false;
     bool isSkinReceiver = false;
@@ -1561,6 +1612,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
 
     uint activeClipIdx = 0u;
     bool hasRtShadow = true;
+    float nearBias = 0.0f;
     RayDesc curRay = ray;
     if (!isSun)
     {
@@ -1568,8 +1620,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         RageClearSampledLightClips();
         if (activeClipIdx != 0u)
         {
-            if (isHairReceiver)
-                RageSetHairNeeParams(true, 0.0f, activeClipIdx, ray.TMax);
+            RageSetHairNeeParams(true, 0.0f, activeClipIdx, ray.TMax);
             uint okW = t_RageLightClips[activeClipIdx - 1u].ownerKeysBias.w;
             if ((okW & (1u << 16u)) != 0u)
             {
@@ -1584,11 +1635,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                     return true;
             }
         }
-        float nearBias = RageLightShadowNearBias(activeClipIdx);
-#if RTXPT_SHARC_TRAIN || PATH_TRACER_MODE == PT_DENOISING_LAYERS_FILL
-        if (pathVertexIndex > 1)
-            nearBias = max(nearBias, 0.12f);
-#endif
+        nearBias = RageLightShadowNearBias(activeClipIdx);
         if (nearBias > 0.0f)
             curRay.TMax = max(curRay.TMin + 1e-4f, curRay.TMax - nearBias);
     }
@@ -1654,7 +1701,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                     return false;
             }
             if (pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
-                && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax))
+                && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax, isSun, pixelPos))
                 return false;
             return true;
         }
@@ -1689,12 +1736,12 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         {
             bool skipOwner = RageIsLightOwnerFixtureHit(activeClipIdx, rq.CommittedInstanceID(), hitContrib);
             bool isGlassHit = ((t_RageRouting.Load((hitRoute & 0x3FFFu) * 116u) & 0x4000u) != 0u);
-            // Match retail `07c93bfb` / D16 local shadow maps: only allow glass shadow pass-through
-            // on `!isSun` local lights when the glass is a bulb/fixture enclosure (`< 0.28 m` from
-            // the bulb); distant smoked/Faraday appliance doors (microwave) block room lamps cleanly
-            // while Direct Sun (`isSun`) stays 100% transmissive through all exterior windows!
+            // Match retail `07c93bfb` / D16 local shadow maps: clear `0x4000` glass containers
+            // (trash bins, jars, bottles, glass tabletops) transmit local lamp light via
+            // `RageGlassShadowTransmittance` (which already rejects smoked/dark Faraday doors!),
+            // while keeping sealed appliance cavities (`g_DarnerInsideSealedBox`) gated to `< 0.28 m`.
             bool skipGlass = false;
-            if ((curRay.TMax - hitT) < 0.28f)
+            if (!g_DarnerInsideSealedBox || (curRay.TMax - hitT) < 0.28f)
             {
                 float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
                 skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x62B8F3AEu ^ attempt) < glassT);
@@ -1719,12 +1766,16 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                     skipUncutLid = true;
                 }
             }
-            bool skipBackFixture = !g_DarnerInsideSealedBox && isBack && !isGlassHit && ((curRay.TMax - hitT) < 0.12f);
+            // Respect retail raster shadow near plane on `!hasRtShadow` lamps (`li=13` `z_near = 4 mm`,
+            // `sh_bias = 10 mm`): only allow the 12 cm backface bypass on `hasRtShadow` lights, keeping
+            // `!hasRtShadow` fixture backfaces bounded to `max(nearBias, 0.025 m)` so bedside lamp
+            // vases/necks stay cleanly shadowed!
+            float backFixtureLim = hasRtShadow ? 0.12f : max(nearBias, 0.025f);
+            bool skipBackFixture = !g_DarnerInsideSealedBox && isBack && !isGlassHit && ((curRay.TMax - hitT) < backFixtureLim);
             // Retail raster shadow cubemap parity (`bc76c37f`, `li=10` translucent `matId 5` lampshades):
             // Stock's depth-only local shadow cubemap excludes translucent `matId 5` lampshades surrounding
-            // a bulb (`< 0.28 m` from the light center). Depth-match the hit against live G-buffer `matId 5`
-            // (`t_RageSpecular.a > 0.05`) so translucent lampshades pass light cleanly onto pillows & walls
-            // while opaque walls, books, and furniture remain 100% solid.
+            // a bulb (`< 0.28 m` from the light center), while opaque `matId 7` (`SHEEN`) fabric shades
+            // cast real shadows and use dedicated Rockstar fill lights (`li=14`) for exterior glow.
             bool skipLampshade = false;
             if (!skipOwner && !skipBackSelf && !skipBackFixture && !skipGlass && (curRay.TMax - hitT) < 0.28f)
             {
@@ -1774,7 +1825,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             return false;
     }
     if (pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
-        && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax))
+        && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax, isSun, pixelPos))
         return false;
     return true;
 }

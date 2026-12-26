@@ -1,4 +1,4 @@
-# Upload RTXPT v2 suite / oracle runs (and optional legacy feedback.json) to the hosted Next.js S3 Viewer.
+﻿# Upload RTXPT v2 suite / oracle runs (and optional legacy feedback.json) to the hosted Next.js S3 Viewer.
 param(
     [string]$ViewerUrl = "https://rtxpt.deployyy.app",
 
@@ -18,7 +18,13 @@ param(
 
     [string]$FeedbackPath = "C:\Users\paale\Downloads\GTA.6.Recomp-InsaneRamZes\Game\.tmp\rtxpt-viewer\feedback.json",
 
-    [string]$FeedbackAuthor = "Paul"
+    [string]$FeedbackAuthor = "Reviewer",
+
+    [switch]$FailOnRegression,
+
+    [switch]$RawPng,
+
+    [switch]$NoLocalAvif
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +35,14 @@ if (-not [string]::IsNullOrWhiteSpace($ApiToken)) {
     $headers["Authorization"] = "Bearer $ApiToken"
 }
 
+$nodeExe = if (Test-Path "C:\Users\paale\.local\node\node.exe") {
+    "C:\Users\paale\.local\node\node.exe"
+} elseif (Get-Command node -ErrorAction SilentlyContinue) {
+    (Get-Command node).Source
+} else { "" }
+$avifHelper = "C:\Users\paale\Downloads\GTA.6.Recomp-InsaneRamZes\rtxpt-viewer\scripts\to-avif.mjs"
+$canLocalAvif = (-not $RawPng) -and (-not $NoLocalAvif) -and $nodeExe -and (Test-Path $avifHelper -PathType Leaf)
+
 function Upload-AssetFile {
     param(
         [string]$Tag,
@@ -38,27 +52,57 @@ function Upload-AssetFile {
     if (-not (Test-Path $FilePath -PathType Leaf)) { return "" }
     $leaf = Split-Path -Leaf $FilePath
     $ext = [System.IO.Path]::GetExtension($leaf).ToLowerInvariant()
+    $uploadPath = $FilePath
+    $uploadLeaf = $leaf
+    $tempAvif = ""
+    $rawQuery = if ($RawPng) { "&raw=1" } else { "" }
+
+    if ($canLocalAvif -and $ext -in @(".png", ".jpg", ".jpeg", ".webp")) {
+        $uploadLeaf = [System.IO.Path]::ChangeExtension($leaf, ".avif")
+        $tempAvif = Join-Path $env:TEMP ("rtxpt_" + [Guid]::NewGuid().ToString("N") + ".avif")
+        try {
+            & $nodeExe $avifHelper $FilePath $tempAvif | Out-Null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $tempAvif -PathType Leaf)) {
+                $uploadPath = $tempAvif
+                $ext = ".avif"
+            } else {
+                $uploadLeaf = $leaf
+            }
+        } catch {
+            $uploadLeaf = $leaf
+        }
+    }
+
     $ct = switch ($ext) {
+        ".avif" { "image/avif" }
         ".png"  { "image/png" }
         ".jpg"  { "image/jpeg" }
         ".jpeg" { "image/jpeg" }
         ".webp" { "image/webp" }
         default { "application/octet-stream" }
     }
-    $uri = "$baseUrl/api/versions/$([Uri]::EscapeDataString($Tag))/assets?scene=$([Uri]::EscapeDataString($Scene))&file=$([Uri]::EscapeDataString($leaf))&skipIfExists=1"
-    $res = $null
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        try {
-            $res = Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $FilePath -ContentType $ct
-            break
-        } catch {
-            if ($attempt -eq 3) { throw }
-            Start-Sleep -Seconds (2 * $attempt)
+
+    try {
+        $uri = "$baseUrl/api/versions/$([Uri]::EscapeDataString($Tag))/assets?scene=$([Uri]::EscapeDataString($Scene))&file=$([Uri]::EscapeDataString($uploadLeaf))&skipIfExists=1$rawQuery"
+        $res = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $res = Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $uploadPath -ContentType $ct
+                break
+            } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds (2 * $attempt)
+            }
+        }
+        $status = if ($res.skipped) { "cached" } else { "uploaded" }
+        $sizeInfo = if ($res.size) { " ($([math]::Round($res.size / 1024.0)) KB)" } else { "" }
+        Write-Host ("  [{0}] {1}{2}" -f $status, $res.key, $sizeInfo)
+        return [string]$res.key
+    } finally {
+        if ($tempAvif -and (Test-Path $tempAvif)) {
+            Remove-Item -Force $tempAvif -ErrorAction SilentlyContinue
         }
     }
-    $status = if ($res.skipped) { "cached" } else { "uploaded" }
-    Write-Host ("  [{0}] {1}/{2}/{3}" -f $status, $Tag, $Scene, $leaf)
-    return [string]$res.key
 }
 
 # Collect runs from explicit -RunDir or matching rtxpt-v2-suite-* / rtxpt-oracle-* under -TmpRoot
@@ -138,6 +182,11 @@ foreach ($dir in $suiteDirs) {
                 if ($stages.Count -eq 0) { continue }
                 $renderStr = if ($s.render -is [Array]) { "$($s.render[0])x$($s.render[1])" } else { [string]$s.render }
                 $upscaleStr = if ($s.upscale -is [Array]) { "$($s.upscale[0])x$($s.upscale[1])" } else { [string]$s.upscale }
+                $sceneChecks = if ($s.PSObject.Properties.Name -contains "checks" -and $null -ne $s.checks) {
+                    @($s.checks)
+                } else {
+                    @()
+                }
                 $scenes += [PSCustomObject]@{
                     scene = [string]$s.scene
                     captured_at = if ($s.captured_at) { [string]$s.captured_at } else { $dir.LastWriteTime.ToUniversalTime().ToString("o") }
@@ -149,6 +198,7 @@ foreach ($dir in $suiteDirs) {
                     rebar_active = [bool]$s.rebar_active
                     rebar_way = if ($s.rebar_way) { [string]$s.rebar_way } else { "unknown" }
                     stages = $stages
+                    checks = $sceneChecks
                 }
             } catch {
                 Write-Warning "Skipping $($scDir.FullName): $_"
@@ -229,7 +279,36 @@ foreach ($dir in $suiteDirs) {
         }
         $json = $manifest | ConvertTo-Json -Depth 10
         $pubRes = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/versions" -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) -ContentType "application/json; charset=utf-8"
-        Write-Host ("  Published manifest for {0} ({1} scene(s))" -f $pubRes.run.tag, $scenes.Count)
+        Write-Host ("  Published manifest for {0} ({1} scene(s), evaluated {2} pin(s))" -f $pubRes.run.tag, $scenes.Count, $pubRes.evaluatedPins)
+        if ($pubRes.diffReport) {
+            $dr = $pubRes.diffReport
+            $prevLbl = if ($dr.prevTag) { $dr.prevTag } else { "(none)" }
+            Write-Host ("  === UPLOAD DIFF REPORT vs {0} (overall pass={1}, regressedPins={2}, improvedPins={3}, failedChecks={4}) ===" -f $prevLbl, $dr.overall.pass, $dr.overall.totalRegressedPins, $dr.overall.totalImprovedPins, $dr.overall.totalFailedChecks)
+            foreach ($dsc in $dr.scenes) {
+                Write-Host ("  [Scene: {0} vs {1}] Checks: {2} PASS / {3} FAIL" -f $dsc.scene, $(if ($dsc.prevTag) { $dsc.prevTag } else { "none" }), $dsc.checks.passed, $dsc.checks.failed)
+                if ($dsc.checks.newlyFailed.Count -gt 0) {
+                    Write-Host ("    !! NEWLY FAILED CHECKS: {0}" -f ($dsc.checks.newlyFailed -join ", "))
+                }
+                if ($dsc.checks.newlyPassed.Count -gt 0) {
+                    Write-Host ("    ++ NEWLY PASSED CHECKS: {0}" -f ($dsc.checks.newlyPassed -join ", "))
+                }
+                foreach ($sd in $dsc.stageDeltas) {
+                    if ($sd.profile -in @("stock", "ultra-performance", "neeat", "reference")) {
+                        $fD = if ($null -ne $sd.fpsDelta) { "{0:+#0.0;-#0.0;0.0}" -f $sd.fpsDelta } else { "—" }
+                        $mD = if ($null -ne $sd.maeRefDelta) { "{0:+#0.0;-#0.0;0.0}" -f $sd.maeRefDelta } else { "—" }
+                        $lD = if ($null -ne $sd.lumaDelta) { "{0:+#0.0;-#0.0;0.0}" -f $sd.lumaDelta } else { "—" }
+                        Write-Host ("    stage {0,-18} fps={1} ({2}) maeRef={3} ({4}) luma={5} ({6})" -f $sd.profile, $sd.fps, $fD, $sd.maeRef, $mD, $sd.luma, $lD)
+                    }
+                }
+                foreach ($pd in $dsc.pins) {
+                    $pD = if ($null -ne $pd.deltaMaeStock) { "{0:+#0.0;-#0.0;0.0}" -f $pd.deltaMaeStock } else { "—" }
+                    Write-Host ("    pin [{0,-9}] {1,-36} dStock={2} ({3}) dRef={4} vsApp={5}" -f $pd.verdict, $pd.label, $pd.maeStock, $pD, $pd.maeRef, $pd.maeApproved)
+                }
+            }
+            if ($FailOnRegression -and (-not $dr.overall.pass)) {
+                throw "Regression detected on upload $($pubRes.run.tag): regressedPins=$($dr.overall.totalRegressedPins), failedChecks=$($dr.overall.totalFailedChecks)"
+            }
+        }
     }
 }
 

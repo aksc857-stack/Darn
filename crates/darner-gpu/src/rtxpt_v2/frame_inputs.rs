@@ -228,6 +228,9 @@ pub struct FrameSnapshot {
     pub mat_tuning_retro_intensity: f32,
     pub mat_tuning_irid_fade: f32,
     pub has_mat_tuning: bool,
+    /// Live GTA VI `*scene + 0x300` `[+0x134]` `s0` POM height-offset depth scale (`7ee4f3096e91f950`).
+    pub pom_depth_scale: f32,
+    pub has_pom_depth_scale: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1345,6 +1348,25 @@ pub(crate) fn note_mat_tuning_cbv(retro_rough: f32, retro_intensity: f32, irid_f
         s.mat_tuning_retro_intensity = retro_intensity;
         s.mat_tuning_irid_fade = irid_fade;
         s.has_mat_tuning = true;
+    });
+}
+
+/// Captures live POM height-offset depth scale (`s0`) from `*scene + 0x300` `[+0x134]`
+/// (`7ee4f3096e91f950` `CS_HeightOffsetDepthGenFullscreen_60ee3c83_Wrapped`).
+pub(crate) fn note_pom_depth_scale(pom_scale: f32) {
+    if super::freeze::is_frozen() || !pom_scale.is_finite() || pom_scale <= 0.0 || pom_scale > 8.0 {
+        return;
+    }
+    static ONCE_POM: std::sync::Once = std::sync::Once::new();
+    ONCE_POM.call_once(|| {
+        tracing::info!(
+            pom_depth_scale = pom_scale,
+            "RTXPT v2 captured live *scene+0x300[+0x134] POM height-offset depth scale"
+        );
+    });
+    with_state_mut(|s| {
+        s.pom_depth_scale = pom_scale;
+        s.has_pom_depth_scale = true;
     });
 }
 

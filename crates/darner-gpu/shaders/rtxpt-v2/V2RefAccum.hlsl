@@ -8,7 +8,7 @@ cbuffer RefAccumConsts : register(b0)
     uint g_Width;
     uint g_Height;
     uint g_AccumCount; // 0 on first frame (overwrite), >0 running Welford mean
-    uint g_Pad0;
+    uint g_ExpRatioBits; // cur_pre_exp / prev_pre_exp (asuint) to stay immune to auto-exposure drift!
 };
 
 RWTexture2D<float4> u_OutputColor : register(u0); // R16G16B16A16_FLOAT (in/out)
@@ -31,6 +31,10 @@ void main(uint3 tid : SV_DispatchThreadID)
     float4 prev4 = (g_AccumCount == 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : u_RefAccum[px];
     if (!all(isfinite(prev4)))
         prev4 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float expRatio = (g_ExpRatioBits != 0u) ? asfloat(g_ExpRatioBits) : 1.0f;
+    if (!isfinite(expRatio) || expRatio <= 0.05f || expRatio > 20.0f)
+        expRatio = 1.0f;
+    prev4.rgb = max(prev4.rgb * expRatio, 0.0f.xxx);
     float prevCnt = max(prev4.a, 0.0f);
 
     if (isOpaquePrimaryMiss)

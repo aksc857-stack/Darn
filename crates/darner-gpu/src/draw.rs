@@ -9934,6 +9934,21 @@ impl State {
                 }
             }
         }
+        if let Some(view) = crate::descriptor::view(*scene + 0x300) {
+            let resolved = match view {
+                View::Constant(a, s) => Some((a, u64::from(s))),
+                _ => crate::descriptor::host::buffer_copy(&view).map(|(_, a, s)| (a, s)),
+            };
+            if let Some((cb_addr, cb_size)) = resolved
+                && cb_size >= 0x138
+            {
+                let mut pom_bytes = [0u8; 4];
+                if crate::host::read_into((cb_addr + 0x134) as *const u8, &mut pom_bytes) {
+                    let pom_scale = f32::from_le_bytes(pom_bytes);
+                    crate::rtxpt_v2::frame_inputs::note_pom_depth_scale(pom_scale);
+                }
+            }
+        }
         if self.heaps[0] != 0 {
             crate::rtxpt_v2::frame_inputs::note_active_view_heap(self.heaps[0]);
         }

@@ -362,7 +362,8 @@ inline bool RageAlphaTestCore(
     bool hasHitPos,
     float3 hitPos,
     bool allowImpostor = false,
-    bool allowFarCard = false)
+    bool allowFarCard = false,
+    bool allowCloseGlass = false)
 {
     uint routeBase = RageRouteIndex(instanceContribution, geometryIndex) * 116u;
     uint word0 = t_RageRouting.Load(routeBase + 0u);
@@ -386,6 +387,15 @@ inline bool RageAlphaTestCore(
     // Always skip `0x1000` (MLO interior portal quads) and `0x0800` (`0x0C` synthetic quads)
     // alongside `0x3C000` glass (`f22a76fc @001E20..@002038`, `0x1455751E0`) when `0x08` is enabled.
     uint rejectMask = (isShadow && hasExplicitCutoff) ? 0x3D800u : 0x3DA00u;
+    if (allowCloseGlass && (word0 & 0x4000u) != 0u)
+    {
+        // Close-range (`0.04..1.5 m`) textured or tinted glass props sitting on/next to a glass
+        // tabletop (e.g. glass soap pump bottle on nightstand): accept for reflection without
+        // turning clear architectural window panes into opaque walls!
+        float gAlpha = f16tof32(t_RageRouting.Load(routeBase + 96u) >> 16u);
+        if (texSlot >= 16u || (isfinite(gAlpha) && gAlpha > 0.15f))
+            rejectMask &= ~0x4000u;
+    }
     if ((word0 & rejectMask) != 0u)
         return false;
     if (word0 == 0u && rawCutoff == 0.0f && texSlot == 0u)
@@ -469,7 +479,9 @@ inline bool RageAlphaTestGlass(
     float3 hitPos,
     float rayT)
 {
-    return RageAlphaTestCore(instanceID, instanceContribution, geometryIndex, triangleIndex, bary, mipLevel, false, true, hitPos, true, rayT >= 40.0f);
+    return RageAlphaTestCore(
+        instanceID, instanceContribution, geometryIndex, triangleIndex, bary, mipLevel,
+        false, true, hitPos, true, rayT >= 40.0f, rayT >= 0.015f && rayT < 1.5f);
 }
 
 // Fetch exact world-space triangle vertices and geometric normal from Darner's `rt.rs` positions pool.

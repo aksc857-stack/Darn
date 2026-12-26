@@ -45,6 +45,9 @@ static float g_DarnerNeeHairMinRoughBoost = 0.0f;
 static float g_DarnerNeeHairRectScale = 1.0f;
 static float g_DarnerNeeHairDist = 1.0f;
 static float g_DarnerNeeTrueRadius = 0.0f;
+static float g_DarnerNeeProxyRadius = 0.0f;
+// Exact retail `a9a0b814:@004870` & `78a7a69c:@005048` per-light backlit translucency scale (`rec[+0x3C][23:16] / 255`).
+static float g_DarnerNeeTranslucentScale = 1.0f;
 
 // `ShadingFlags.packedData` uses bits 0..18 in unmodified upstream RTXPT-v2 (`kTotalHeaderBitsX = 19`).
 // Pack 3-bit `matClass` in bits [19..21], 4-bit `aux01` in [22..25], 6-bit `param6_01` in [26..31].
@@ -86,7 +89,7 @@ inline float DarnerCoatF0(uint c, uint param6Raw)
 {
     if (c == DARNER_BSDF_CLASS_CLEARCOAT)
         return ((param6Raw & 32u) != 0u) ? 0.08f : 0.04f;
-    return 0.025f;
+    return 0.02f; // Exact retail `ebc77e1cefd43d5f` (`0x3ca3d70a`) air-water F0 = 0.02
 }
 
 // Exact Estevez & Kulla (2017) Charlie Sheen Lambda (`78a7a69c077ecfdc:000a58..000b84`).
@@ -656,21 +659,35 @@ struct DarnerFalcorBSDF
         {
             if (min(wi.z, wo.z) < kMinCosTheta)
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
-            // Exact `05a8a301` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
+            // Exact `05a8a301`/`ebc77e1c` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
             float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
             float3 h = normalize(wi + wo);
             float cosT1 = saturate(dot(wo, h));
             float om = saturate(1.0f - cosT1);
             float om2 = om * om;
             float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
-            float tCoat = 1.0f - fCoat * darnerAux;
+            float tCoatSpec = 1.0f - fCoat * darnerAux;
+            float tCoatDiff = tCoatSpec;
+            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            {
+                // Exact two-interface air-water diffuse transmission (`ebc77e1cefd43d5f:0x005668..0x005ddc`):
+                // light enters the flat water film at `NoL` and exits toward camera at `NoV` (curing
+                // +33% grazing puddle diffuse washout over submerged drain grates!).
+                float omV = saturate(1.0f - wi.z);
+                float omV2 = omV * omV;
+                float fV = cF0 + (1.0f - cF0) * (omV2 * omV2 * omV);
+                float omL = saturate(1.0f - wo.z);
+                float omL2 = omL * omL;
+                float fL = cF0 + (1.0f - cF0) * (omL2 * omL2 * omL);
+                tCoatDiff = (1.0f - fV * darnerAux) * (1.0f - fL * darnerAux);
+            }
 
             float3 diffuse = 0.0f;
             float3 specular = 0.0f;
             if (base.pDiffuseReflection > 0.0f)
-                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoat * iridScaleD);
+                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
             if (base.pSpecularReflection > 0.0f)
-                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoat * iridScaleS);
+                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoatSpec * iridScaleS);
             specular += darnerAux * coatSpec.eval(wi, wo);
             return float4(diffuse + specular, Average(specular));
         }
@@ -761,29 +778,37 @@ struct DarnerFalcorBSDF
                 float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 float omV = 1.0f - saturate(wi.z);
                 float omV2 = omV * omV;
-                float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                float omL = 1.0f - saturate(-wo.z);
+                float omL2 = omL * omL;
+                // Exact retail `a9a0b814:@004968..@004b00`: `v66 = (1 - 0.5*(1 - NoL_back)^5) * (1 - 0.5*(1 - NoV)^5)`
+                // scaled by per-light `translucent_scale = rec[+0x3C][23:16] / 255` (`@004870`).
+                float v66 = 0.5f * (1.0f - 0.5f * (omL2 * omL2 * omL)) * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
-                    float backGain = burleyT * phaseHG * v65;
+                    float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
                     return float4(baseAlbedo * (backGain * K_1_PI * abs(wo.z)), 0.0f);
                 }
                 if (base.pDiffuseTransmission > 0.0f)
                 {
-                    float backWeight = saturate(0.35f + 0.65f * burleyT * phaseHG * v65);
+                    float backWeight = saturate(0.35f + 0.65f * burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale);
                     return float4((1.0f - base.specTrans) * base.diffuseTransmission.eval(wi, wo) * backWeight, 0.0f);
                 }
             }
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         float4 v = base.eval(wi, wo);
-        if (g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > 0.05f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
+        if (g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > g_DarnerNeeProxyRadius + 0.02f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
         {
             // Exact retail `d45b2b89:@003578..@0035d4` Karis sphere area-light specular energy normalization
-            // for wide `!hasRtShadow` bulbs shrunk to a pinhole `r_proxy` (`li=1`, `0.34m -> 0.015m`):
-            // softens specular peak by `(alpha / (alpha + r/(2*dist)))^2` while conserving 100% of diffuse!
+            // ONLY for the excess radius gap `r_true > r_proxy` (e.g. `kind == 2` Capsule shrunk to
+            // `0.025 m` or wide `0.34 m` Spot > `0.15 m` proxy), preventing double-softening on
+            // `0.05..0.25 m` Point/Spot bedroom lamps while conserving 100% of diffuse & curing sink hotspots!
+            float inv2Dist = rcp(max(2.0f * g_DarnerNeeHairDist, 0.05f));
             float a = max(base.specularReflection.alpha, 0.01f);
-            float aPrime = saturate(a + g_DarnerNeeTrueRadius / max(2.0f * g_DarnerNeeHairDist, 0.05f));
-            float karisScale = (a / aPrime) * (a / aPrime);
+            float aProxy = saturate(a + g_DarnerNeeProxyRadius * inv2Dist);
+            float aTrue = saturate(a + g_DarnerNeeTrueRadius * inv2Dist);
+            float ratio = aProxy / max(aTrue, 1e-4f);
+            float karisScale = ratio * ratio;
             float3 specVal = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
             float3 diffVal = v.rgb - specVal;
             float3 specNorm = specVal * karisScale;
@@ -1024,10 +1049,12 @@ struct StandardBSDF
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
         float3 woLocal = shadingData.ToLocal(wo);
 #if RTXPT_SHARC_TRAIN
-        // Train SHaRC canopy voxels with exact retail `a9a0b814cd938ec0` backlit transmission on
-        // translucent `matId == 5` foliage/curtains (`DARNER_BSDF_CLASS_SHEEN`) instead of dropping
-        // backlit sunlight to 0% (which caused a -30% NEE-AT vs Reference energy deficit on palms!).
-        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
+        // Train SHaRC canopy voxels with exact retail `a9a0b814cd938ec0` direct-light backlit
+        // transmission ONLY (`g_DarnerNeeIsDirectLight`, scaled by `g_DarnerNeeTranslucentScale`
+        // without obsolete `invFrontScale = 2.5x`; ZERO indirect back-hemisphere bounce!).
+        if (g_DarnerNeeIsDirectLight
+            && DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
+            && DarnerGetShadingParam6Raw(shadingData.shadingFlags) != 63u
             && wiLocal.z >= kMinCosTheta && woLocal.z < -kMinCosTheta)
         {
             float trans = DarnerGetShadingAux(shadingData.shadingFlags);
@@ -1036,19 +1063,18 @@ struct StandardBSDF
                 float trans2 = saturate(2.0f * trans);
                 float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
                 float burleyT = 0.25f * u * (u * u + 3.0f);
-                float invFrontScale = 1.0f / max(1.0f - 0.6f * trans2, 0.4f);
                 float gNorm = saturate(2.0f * (trans - 0.5f));
                 float g = 0.9f * gNorm;
                 float vDotL = dot(wiLocal, woLocal);
                 float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
-                float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 float omV = 1.0f - saturate(wiLocal.z);
                 float omV2 = omV * omV;
-                float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
-                float backGain = burleyT * phaseHG * v65;
-                if (!g_DarnerNeeIsDirectLight)
-                    backGain = min(backGain, 0.6f * trans2);
-                return float4((float3(data.Diffuse()) * invFrontScale) * (backGain * K_1_PI * abs(woLocal.z)), 0.0f);
+                float omL = 1.0f - saturate(-woLocal.z);
+                float omL2 = omL * omL;
+                float v66 = 0.5f * (1.0f - 0.5f * (omL2 * omL2 * omL)) * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
+                return float4(float3(data.Diffuse()) * (backGain * K_1_PI * abs(woLocal.z)), 0.0f);
             }
         }
         FalcorBSDF bsdf;
@@ -1062,6 +1088,10 @@ struct StandardBSDF
 
     bool sample(const ShadingData shadingData, const float4 preGeneratedSamples, out BSDFSample result, bool useImportanceSampling)
     {
+        // Always clear stale NEE direct-light state before sampling indirect bounces so NEE
+        // flags (`frontDiffScale`, backlit `a9a0b814`, Karis area-norm) NEVER leak into bounces!
+        g_DarnerNeeIsDirectLight = false;
+        g_DarnerNeeTranslucentScale = 1.0f;
         if (!useImportanceSampling) return sampleReference(shadingData, preGeneratedSamples, result);
 
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
@@ -1069,60 +1099,6 @@ struct StandardBSDF
 
         bool valid;
 #if RTXPT_SHARC_TRAIN
-        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN && wiLocal.z >= kMinCosTheta)
-        {
-            float trans = DarnerGetShadingAux(shadingData.shadingFlags);
-            if (trans > 0.004f)
-            {
-                float pTrans = clamp(0.65f * saturate(2.0f * trans), 0.18f, 0.50f);
-                if (preGeneratedSamples.z < pTrans)
-                {
-                    float pdfHem = 0.0f;
-                    float3 dirBack = sample_cosine_hemisphere_concentric(preGeneratedSamples.xy, pdfHem);
-                    dirBack.z = -dirBack.z;
-                    float pdf = pTrans * pdfHem;
-                    if (abs(dirBack.z) < kMinCosTheta || pdf <= 1e-6f)
-                        return false;
-                    float trans2 = saturate(2.0f * trans);
-                    float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
-                    float burleyT = 0.25f * u * (u * u + 3.0f);
-                    float invFrontScale = 1.0f / max(1.0f - 0.6f * trans2, 0.4f);
-                    float gNorm = saturate(2.0f * (trans - 0.5f));
-                    float g = 0.9f * gNorm;
-                    float vDotL = dot(wiLocal, dirBack);
-                    float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
-                    float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
-                    float omV = 1.0f - saturate(wiLocal.z);
-                    float omV2 = omV * omV;
-                    float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
-                    float backGain = min(burleyT * phaseHG * v65, 0.6f * trans2);
-                    float3 fVal = (float3(data.Diffuse()) * invFrontScale) * (backGain * K_1_PI * abs(dirBack.z));
-                    result.wo = shadingData.FromLocal(dirBack);
-                    result.pdf = pdf;
-                    result.weight = min(fVal / pdf, float3(8.0f, 8.0f, 8.0f));
-                    result.lobe = (uint)LobeType::DiffuseTransmission;
-                    result.lobeP = pTrans;
-                    return true;
-                }
-                FalcorBSDF bsdf;
-                bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
-                float remZ = saturate((preGeneratedSamples.z - pTrans) / max(1.0f - pTrans, 1e-4f));
-#if RecycleSelectSamples
-                valid = bsdf.sample(wiLocal, woLocal, result.pdf, result.weight, result.lobe, result.lobeP, float3(preGeneratedSamples.xy, remZ));
-#else
-                valid = bsdf.sample(wiLocal, woLocal, result.pdf, result.weight, result.lobe, result.lobeP, float4(preGeneratedSamples.xy, remZ, preGeneratedSamples.w));
-#endif
-                if (valid)
-                {
-                    float scale = max(1.0f - pTrans, 1e-4f);
-                    result.pdf *= scale;
-                    result.weight /= scale;
-                    result.lobeP *= scale;
-                    result.wo = shadingData.FromLocal(woLocal);
-                }
-                return valid;
-            }
-        }
         FalcorBSDF bsdf;
         bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
 #else
@@ -1144,18 +1120,12 @@ struct StandardBSDF
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
         float3 woLocal = shadingData.ToLocal(wo);
 #if RTXPT_SHARC_TRAIN
-        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN)
+        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
+            && DarnerGetShadingParam6Raw(shadingData.shadingFlags) != 63u
+            && woLocal.z < -kMinCosTheta)
         {
             float trans = DarnerGetShadingAux(shadingData.shadingFlags);
-            if (trans > 0.004f)
-            {
-                float pTrans = clamp(0.65f * saturate(2.0f * trans), 0.18f, 0.50f);
-                if (woLocal.z < -kMinCosTheta)
-                    return pTrans * abs(woLocal.z) * K_1_PI;
-                FalcorBSDF bsdf;
-                bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
-                return (1.0f - pTrans) * bsdf.evalPdf(wiLocal, woLocal);
-            }
+            return (trans > 0.004f) ? (0.08f * trans * abs(woLocal.z) * K_1_PI) : 0.0f;
         }
         FalcorBSDF bsdf;
         bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
@@ -1193,7 +1163,10 @@ struct StandardBSDF
     {
         uint lobes = FalcorBSDF::getLobes(data);
         uint cls = DarnerGetShadingClass(shadingData.shadingFlags);
-        if ((cls == DARNER_BSDF_CLASS_SHEEN || cls == DARNER_BSDF_CLASS_SKIN)
+        // Retail `a9a0b814` (`DARNER_BSDF_CLASS_SHEEN`) has ZERO indirect back-hemisphere bounce:
+        // do NOT advertise `DiffuseTransmission` on `SHEEN`, so `sampleReference` keeps 100% of
+        // bounce rays in the front hemisphere (matching `NEE-AT` and Stock).
+        if (cls == DARNER_BSDF_CLASS_SKIN
             && DarnerGetShadingAux(shadingData.shadingFlags) > 0.004f)
         {
             lobes |= (uint)LobeType::DiffuseTransmission;
@@ -1203,6 +1176,8 @@ struct StandardBSDF
 
     bool sampleReference(const ShadingData shadingData, const float4 preGeneratedSamples, out BSDFSample result)
     {
+        g_DarnerNeeIsDirectLight = false;
+        g_DarnerNeeTranslucentScale = 1.0f;
         const bool isTransmissive = (getLobes(shadingData) & (uint)LobeType::Transmission) != 0;
 
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
