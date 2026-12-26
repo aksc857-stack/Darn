@@ -142,6 +142,7 @@ pub(crate) fn load(path: PathBuf) {
     neural::load(&path);
     crate::trainer::rows::pad_hotkeys(look::has_pad_hotkey);
     base::begin::rows(&path);
+    lighting::apply_rtxpt_v2_choice(&path);
     // The console it is counts from the start on.
     let outside = std::env::var_os("DARNER_CONSOLE").is_some_and(|which| !which.is_empty()) && !by_menu("DARNER_CONSOLE");
     CONSOLE_FROM_COMMAND_LINE.store(outside, Ordering::Relaxed);

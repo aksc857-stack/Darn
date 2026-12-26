@@ -11,6 +11,21 @@
 
 use std::path::Path;
 
+/// RTXPT v2 live path tracing mode (`DARNER_RTXPT_V2_PROFILE`): switches live without restart.
+pub(super) const RTXPT_V2_MODE: &[(&str, &str)] = &[
+    ("stock", "Stock (Off)"),
+    ("neeat", "NEE-AT + SHaRC (1 spp)"),
+    ("balanced", "Balanced (3/4 Sobol)"),
+    ("ultra-performance", "Ultra Performance (1/2 Sobol)"),
+    ("performance", "Performance (1/2 Sobol)"),
+    ("quality", "Quality (3/4 Sobol)"),
+    ("restir-di", "ReSTIR DI"),
+    ("restir-gi", "ReSTIR GI"),
+    ("restir-both", "ReSTIR DI + GI"),
+    ("restir-pt", "ReSTIR PT Enhanced"),
+    ("reference", "Reference (Accum)"),
+];
+
 /// Light estimate (`DARNER_AMBIENT`): Darner's play default 0.8 first.
 pub(super) const LIGHT_ESTIMATE: &[(&str, &str)] = &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("0", "menu.choice.off")];
 
@@ -102,8 +117,16 @@ pub(super) fn rays_note(s: &super::State, key: &str) -> Option<&'static str> {
 /// Rows that apply at once: the gray shadow lift (`planes`), and the rows whose
 /// readers in `darner-gpu` read their variable again when F1 sets it
 /// (`crate::panels::f1::base::core::live`: root constants and per-draw levels, no pipeline).
-const LIVE: &[&str] =
-    &["shadow_lift", "light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+const LIVE: &[&str] = &[
+    "rtxpt_v2_mode",
+    "shadow_lift",
+    "light_estimate",
+    "neutral_probe",
+    "reflection_estimate",
+    "fog_cap",
+    "chroma_scrub",
+    "mirror_light",
+];
 
 /// Whether the row's value cannot be changed here ([`BASE_WAY`], [`NOT_HERE`]).
 pub(super) fn locked(key: &str) -> bool {
@@ -129,6 +152,7 @@ pub(super) fn live(key: &str) -> bool {
 /// A live row set to `value`: applied now. False for any other row.
 pub(super) fn set_live(key: &str, value: &str) -> bool {
     match key {
+        "rtxpt_v2_mode" => crate::render::rtxpt_v2::apply_profile(value),
         "shadow_lift" => {
             crate::panels::f1::base::gpu::planes::set_shadow_lift(value);
             true
@@ -148,6 +172,7 @@ pub(super) fn set_live(key: &str, value: &str) -> bool {
 
 /// The rows `darner run` hands to the layer as variables: (row, variable).
 const VARIABLES: &[(&str, &str)] = &[
+    ("rtxpt_v2_mode", "DARNER_RTXPT_V2_PROFILE"),
     ("light_estimate", "DARNER_AMBIENT"),
     ("shadow_lift", "DARNER_SHADOW_LIFT"),
     ("neutral_probe", "DARNER_PROBE_NEUTRAL"),
@@ -169,22 +194,30 @@ pub fn variable_for(key: &str, kept: &str) -> Option<(&'static str, &'static str
     Some((var, value))
 }
 
-/// At the start (`darner run`): each row's kept value as its variable, unless the environment
-/// already sets it.
-pub fn lighting_choices(settings: &Path) {
+/// Applies saved `rtxpt_v2_mode` from `menu_style.ini` at startup (before `rtxpt_v2::ensure_init`)
+/// while marking `DARNER_RTXPT_V2_PROFILE` as menu-owned so the F1 row stays unlocked & live-switchable.
+pub fn apply_rtxpt_v2_choice(settings: &Path) {
     if std::env::var_os("DARNER_RTXPT_V2").is_none()
+        && std::env::var_os("DARNER_RTXPT_V2_PROFILE").is_none()
         && let Some(kept) = super::menu_value(settings, "rtxpt_v2_mode")
     {
         let trimmed = kept.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") {
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") && !trimmed.eq_ignore_ascii_case("stock") {
             // SAFETY: at startup before worker threads read environment variables.
             unsafe {
                 std::env::set_var("DARNER_RTXPT_V2", "ultra");
                 std::env::set_var("DARNER_RTXPT_V2_PROFILE", trimmed);
             }
+            super::set_by_menu("DARNER_RTXPT_V2_PROFILE");
             tracing::info!("settings       menu: rtxpt_v2_mode={trimmed}");
         }
     }
+}
+
+/// At the start (`darner run`): each row's kept value as its variable, unless the environment
+/// already sets it.
+pub fn lighting_choices(settings: &Path) {
+    apply_rtxpt_v2_choice(settings);
     for (key, var) in VARIABLES {
         if std::env::var_os(var).is_some() {
             continue;

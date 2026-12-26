@@ -116,8 +116,11 @@ if (Test-Path $dlssDir) {
 }
 $env:DARNER_SKIP_BINK = "1"
 $env:DARNER_SKIP_TO_IIS = "1"
+$env:DARNER_SKIP_START = "1"
+$env:DARNER_SKIP_INTRO = "2"
 $env:DARNER_INPUT_SCRIPT = $inputScript
 $env:DARNER_RTXPT_V2_LIVE = "1"
+Remove-Item Env:DARNER_ENGINE -ErrorAction SilentlyContinue
 Remove-Item Env:DARNER_RTXPT_V2 -ErrorAction SilentlyContinue
 Remove-Item Env:DARNER_RTXPT_V2_PROFILE -ErrorAction SilentlyContinue
 Remove-Item Env:DARNER_FRAME_RATE -ErrorAction SilentlyContinue
@@ -132,4 +135,5 @@ foreach ($kv in $ExtraEnv) {
 }
 
 Set-Location $nativeDir
+$ErrorActionPreference = "Continue"
 & $darnerExe 2>&1 | Tee-Object -FilePath (Join-Path $playDir "play.log")
