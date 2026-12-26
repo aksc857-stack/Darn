@@ -4143,6 +4143,183 @@ static BVH_LOD0_VEHICLE: AtomicU64 = AtomicU64::new(0);
 static BVH_LOD0_PED: AtomicU64 = AtomicU64::new(0);
 static BVH_LOD0_COMP: AtomicU64 = AtomicU64::new(0);
 static BVH_VEH_COLLECT_LOD0: AtomicU64 = AtomicU64::new(0);
+static BVH_CLUTTER_PROMOTE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BVH_CLUTTER_INIT_RT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BVH_CLUTTER_PHASE_VIS_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BVH_CLUTTER_GET_DRAWABLE_FN: AtomicUsize = AtomicUsize::new(0);
+static BVH_CLUTTER_RT_SHADER_IDX_FN: AtomicUsize = AtomicUsize::new(0);
+static BVH_CLUTTER_PROMOTED_MODELS: AtomicU64 = AtomicU64::new(0);
+static BVH_CLUTTER_PROMOTED_ENTITIES: AtomicU64 = AtomicU64::new(0);
+/// Live squared-distance threshold (IEEE-754 non-negative `f32` bits) for bypassing `rt_scene_collect`'s
+/// `5m x 5m` winner-take-all grid eviction (`0x32635FF`). Updated every frame on the BVH render thread:
+/// `0` in vanilla Stock (never bypasses), `15.0^2` outdoors in PT, `1e12` indoors in PT.
+static BVH_GRID_BYPASS_DIST_SQ_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Builds the 35-byte position-independent x86-64 stub for `0x32635FF` (`cmp dword ptr [rsp+0x198], 0`).
+/// Sets `ZF = 1` (skipping `5m x 5m` grid eviction) when `distSq < *limit_ptr`; preserves all registers!
+fn build_grid_bypass_stub(limit_ptr: usize) -> [u8; 35] {
+    let p = (limit_ptr as u64).to_le_bytes();
+    [
+        0x50, // push rax
+        0x48, 0xB8, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], // movabs rax, limit_ptr
+        0x8B, 0x00, // mov eax, dword ptr [rax]
+        0x39, 0x84, 0x24, 0x6C, 0x01, 0x00, 0x00, // cmp dword ptr [rsp+0x16C], eax (distSq vs limit)
+        0x58, // pop rax (preserves CF)
+        0x73, 0x03, // jae .vanilla (+3 -> 0x1A)
+        0x39, 0xE4, // cmp esp, esp (ZF = 1 -> bypass grid eviction)
+        0xC3, // ret
+        // .vanilla (0x1A):
+        0x83, 0xBC, 0x24, 0xA0, 0x01, 0x00, 0x00, 0x00, // cmp dword ptr [rsp+0x1A0], 0 (original check)
+        0xC3, // ret
+    ]
+}
+
+/// Promotes small `< 10 cm..3 m` asset-excluded opaque/cutout props (`rt_flags == 0`, e.g. tabletop
+/// lighters, mugs, bottles, ashtrays) at model load time before `CBaseModelInfo::InitRaytracingFlags`
+/// (`0x52EC7A0`) runs so GTA VI builds real hit records (`0x52ED350`) and on-demand DXR GPU BLASes
+/// (`0x291A00`) directly from `grmGeometry` VB/IB.
+extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
+    type Orig = extern "system" fn(*mut u8);
+    // SAFETY: `BVH_CLUTTER_INIT_RT_ORIG` stores the verified `0x52EC7A0` detour trampoline.
+    let original: Orig = unsafe { std::mem::transmute(BVH_CLUTTER_INIT_RT_ORIG.load(Ordering::Acquire)) };
+    if BVH_CLUTTER_PROMOTE_ENABLED.load(Ordering::Relaxed) && !model_info.is_null() {
+        let get_drawable_addr = BVH_CLUTTER_GET_DRAWABLE_FN.load(Ordering::Relaxed);
+        let rt_shader_idx_addr = BVH_CLUTTER_RT_SHADER_IDX_FN.load(Ordering::Relaxed);
+        if get_drawable_addr != 0 && rt_shader_idx_addr != 0 {
+            // SAFETY: `model_info` is a live `CBaseModelInfo*` passed to `InitRaytracingFlags`;
+            // offsets `+0x2C` (bounding radius), `+0x94` (bucket mask), `+0x99` (type), `+0xBA` (RT bit 7),
+            // `rmcDrawable +0x10/+0x50/+0x80`, `grmModel +0x20/+0x34/+0x36`, `grmShader +0x00/+0x3C`,
+            // and `grmShaderDef +0xD14` are verified directly from `0x52EC7A0`/`0x52ED040`/`0x52ED350`.
+            unsafe {
+                let radius = model_info.add(0x2C).cast::<f32>().read();
+                let kind_bits = model_info.add(0x99).read() & 7;
+                if radius.is_finite() && (0.005..=3.0).contains(&radius) && kind_bits != 4 {
+                    type GetDrawable = extern "system" fn(*mut u8) -> *mut u8;
+                    type GetRtShaderIdx = extern "system" fn(u32) -> u32;
+                    let get_drawable: GetDrawable = std::mem::transmute(get_drawable_addr);
+                    let get_rt_shader_idx: GetRtShaderIdx = std::mem::transmute(rt_shader_idx_addr);
+                    let drawable = get_drawable(model_info);
+                    if !drawable.is_null() {
+                        let lod0_mask = drawable.add(0x80).cast::<u32>().read();
+                        // Retail `0x52ED425`: opaque bucket = `0x0001`, cutout bucket = `0x0008`
+                        // (reject decal/alpha-blend/water buckets `0x0006`).
+                        let is_opaque_or_cutout = (lod0_mask & 0x0009) != 0;
+                        if (lod0_mask & 0x2000) == 0 && is_opaque_or_cutout {
+                            let lod0 = drawable.add(0x50).cast::<*const u8>().read();
+                            let shader_group = drawable.add(0x10).cast::<*const u8>().read();
+                            if !lod0.is_null() && !shader_group.is_null() {
+                                let model_count = usize::from(lod0.add(0x08).cast::<u16>().read());
+                                let models_arr = lod0.cast::<*const *mut u8>().read();
+                                let shaders_arr = shader_group.add(0x10).cast::<*const *mut u8>().read();
+                                let shader_count = usize::from(shader_group.add(0x18).cast::<u16>().read());
+                                if !models_arr.is_null()
+                                    && !shaders_arr.is_null()
+                                    && model_count > 0
+                                    && model_count <= 64
+                                    && shader_count > 0
+                                    && shader_count <= 512
+                                {
+                                    let mut any_promoted = false;
+                                    for m in 0..model_count {
+                                        let grm_model = *models_arr.add(m);
+                                        if grm_model.is_null() {
+                                            continue;
+                                        }
+                                        let geom_count = usize::from(grm_model.add(0x36).cast::<u16>().read());
+                                        let shader_indices = grm_model.add(0x20).cast::<*const u16>().read();
+                                        if shader_indices.is_null() || geom_count == 0 || geom_count > 64 {
+                                            continue;
+                                        }
+                                        let mut model_promoted = false;
+                                        for g in 0..geom_count {
+                                            let si = usize::from(*shader_indices.add(g));
+                                            if si >= shader_count {
+                                                continue;
+                                            }
+                                            let grm_shader = *shaders_arr.add(si);
+                                            if grm_shader.is_null() {
+                                                continue;
+                                            }
+                                            let sh_mask = grm_shader.add(0x3C).cast::<u32>().read();
+                                            let sh_ok = (sh_mask & 0x0009) != 0 && (sh_mask & 0x0006) == 0;
+                                            if !sh_ok || (sh_mask & 0x2000) != 0 {
+                                                continue;
+                                            }
+                                            let shader_def = grm_shader.cast::<*const u8>().read();
+                                            if shader_def.is_null() {
+                                                continue;
+                                            }
+                                            let shader_type_id =
+                                                u32::from(shader_def.add(0xD14).cast::<u16>().read());
+                                            if (get_rt_shader_idx(shader_type_id) & 0x3FF) != 0x3FF {
+                                                grm_shader.add(0x3C).cast::<u32>().write(sh_mask | 0x2000);
+                                                model_promoted = true;
+                                            }
+                                        }
+                                        if model_promoted {
+                                            let flags = grm_model.add(0x34).read();
+                                            grm_model.add(0x34).write(flags | 0x20);
+                                            any_promoted = true;
+                                        }
+                                    }
+                                    if any_promoted {
+                                        drawable.add(0x80).cast::<u32>().write(lod0_mask | 0x2000);
+                                        let mi_mask = model_info.add(0x94).cast::<u32>().read();
+                                        model_info.add(0x94).cast::<u32>().write(mi_mask | 0x2000);
+                                        let mi_ba = model_info.add(0xBA).read();
+                                        model_info.add(0xBA).write(mi_ba | 0x80);
+                                        let n = BVH_CLUTTER_PROMOTED_MODELS.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if n == 1 || n == 32 || n.is_multiple_of(512) {
+                                            tracing::info!(
+                                                promoted_models = n,
+                                                radius,
+                                                "hook: promoted small clutter drawable into SceneBVH (0x52EC7A0)"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    original(model_info);
+}
+
+/// Preserves `CEntity+0x98` bit 7 (`0x0080` = `VIS_PHASE_MASK_RAYTRACING`) for small RT-capable props
+/// whose `.ymap` placement omitted `renderFlags & 2` (`0x5291538`).
+extern "system" fn clutter_init_phase_vis_detour(entity: *mut u8, a2: u32, a3: u32, a4: u32) {
+    type Orig = extern "system" fn(*mut u8, u32, u32, u32);
+    // SAFETY: `BVH_CLUTTER_PHASE_VIS_ORIG` holds the verified `0x5291290` detour trampoline.
+    let original: Orig = unsafe { std::mem::transmute(BVH_CLUTTER_PHASE_VIS_ORIG.load(Ordering::Acquire)) };
+    original(entity, a2, a3, a4);
+    if BVH_CLUTTER_PROMOTE_ENABLED.load(Ordering::Relaxed) && !entity.is_null() {
+        // SAFETY: `entity` is a live `CEntity*`; `+0x20` is `CBaseModelInfo*` (`0x52912A0`) and
+        // `+0x98` is `u16 m_phaseVisFlags` (`0x529153E`).
+        unsafe {
+            let vis = entity.add(0x98).cast::<u16>().read();
+            if vis != 0 && (vis & 0x0080) == 0 {
+                let model_info = entity.add(0x20).cast::<*const u8>().read();
+                if !model_info.is_null() && (model_info.add(0xBA).read() & 0x80) != 0 {
+                    let radius = model_info.add(0x2C).cast::<f32>().read();
+                    if radius.is_finite() && (0.005..=3.0).contains(&radius) {
+                        entity.add(0x98).cast::<u16>().write(vis | 0x0080);
+                        let n = BVH_CLUTTER_PROMOTED_ENTITIES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n == 64 || n.is_multiple_of(2048) {
+                            tracing::info!(
+                                promoted_entities = n,
+                                radius,
+                                "hook: preserved RT phase vis bit on small clutter entity (0x5291290)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn parse_bvh_tier(raw: &str) -> Option<u32> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -4588,6 +4765,11 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                 let int_flag_addr = BVH_INTERIOR_CULL_FLAG_ADDR.load(Ordering::Relaxed);
                 // SAFETY: `int_flag_addr` is GTA VI's live `u8` interior-camera flag (`0x148527E00`).
                 let in_interior = int_flag_addr != 0 && unsafe { *(int_flag_addr as *const u8) } != 0;
+                // Bypass `5m x 5m` grid eviction indoors (all interior props) and within 15 m outdoors.
+                BVH_GRID_BYPASS_DIST_SQ_BITS.store(
+                    if in_interior { 1.0e12f32.to_bits() } else { (15.0f32 * 15.0f32).to_bits() },
+                    Ordering::Relaxed,
+                );
                 // SAFETY: `scene` is the live main `SceneBVH`; offsets verified in `0x32621AE`/`0x32620D0`/`0x3263D98`.
                 unsafe {
                     let cap = scene.add(0x98).cast::<u32>().read();
@@ -4633,10 +4815,15 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                             promoted_comp = BVH_LOD0_COMP.load(Ordering::Relaxed),
                             promoted_vehicle = BVH_LOD0_VEHICLE.load(Ordering::Relaxed),
                             veh_collect_lod0 = BVH_VEH_COLLECT_LOD0.load(Ordering::Relaxed),
+                            clutter_models = BVH_CLUTTER_PROMOTED_MODELS.load(Ordering::Relaxed),
+                            clutter_entities = BVH_CLUTTER_PROMOTED_ENTITIES.load(Ordering::Relaxed),
                             "hook: live SceneBVH render config overridden (0x3261FD0)"
                         );
                     }
                 }
+            } else {
+                // Vanilla Stock: never bypass `5m x 5m` grid eviction.
+                BVH_GRID_BYPASS_DIST_SQ_BITS.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -4770,6 +4957,48 @@ pub fn bvh_quality(blake3_hex: &str, base: usize) {
             patches.push((base + 0x0008_F020, &[0x0F, 0x83, 0x91, 0x00, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
             patches.push((base + 0x00A1_C5EA, &[0x00], &[0x01]));
         }
+        // Load-time `< 10 cm` clutter BVH promotion (`0x52EC7A0` + `0x5291290`) & near/interior
+        // `5m x 5m` grid eviction bypass (`0x32635FF`, 35B zero-clobber stub; auto-disabled on Stock).
+        if parse_bvh_bool_env("DARNER_BVH_CLUTTER_PROMOTE").unwrap_or(true) {
+            BVH_CLUTTER_PROMOTE_ENABLED.store(true, Ordering::Release);
+            BVH_CLUTTER_GET_DRAWABLE_FN.store(base + 0x04E9_1330, Ordering::Release);
+            BVH_CLUTTER_RT_SHADER_IDX_FN.store(base + 0x052E_D320, Ordering::Release);
+            hooks.push((
+                "clutter_init_rt_flags",
+                darner_game::hooks::Function {
+                    rva: 0x052E_C7A0,
+                    entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE],
+                    rip_relative: &[],
+                },
+                clutter_init_rt_flags_detour as *const () as usize,
+                &BVH_CLUTTER_INIT_RT_ORIG,
+            ));
+            hooks.push((
+                "clutter_init_phase_vis",
+                darner_game::hooks::Function {
+                    rva: 0x0529_1290,
+                    entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+                    rip_relative: &[],
+                },
+                clutter_init_phase_vis_detour as *const () as usize,
+                &BVH_CLUTTER_PHASE_VIS_ORIG,
+            ));
+            let stub = build_grid_bypass_stub(
+                (&BVH_GRID_BYPASS_DIST_SQ_BITS as *const AtomicU32) as usize,
+            );
+            // SAFETY: verified 8-byte `cmp dword ptr [rsp+0x198], 0` at `0x32635FF` before title code runs;
+            // 35-byte stub fits within `SLOT=48` and preserves every register while setting `ZF=1` on bypass.
+            match unsafe {
+                darner_loader::call_stub(
+                    base + 0x0326_35FF,
+                    &[0x83, 0xBC, 0x24, 0x98, 0x01, 0x00, 0x00, 0x00],
+                    &stub,
+                )
+            } {
+                Ok(()) => tracing::info!("hook: installed near/interior 5m grid bypass stub at title+0x32635ff"),
+                Err(e) => tracing::warn!("hook: 5m grid bypass stub at title+0x32635ff not placed: {e}"),
+            }
+        }
         let _ = BVH_CODE_PATCHES.set(patches);
         if bvh_tweaks_active() {
             sync_bvh_code_patches(true);
@@ -4791,7 +5020,21 @@ pub fn bvh_quality(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{build_grid_bypass_stub, fence_reached, map_upscaler_mode};
+
+    #[test]
+    fn grid_bypass_stub_fits_slot_and_targets_exact_offsets() {
+        let addr = 0x1122_3344_5566_7788usize;
+        let stub = build_grid_bypass_stub(addr);
+        assert_eq!(stub.len(), 35);
+        assert!(stub.len() <= 48);
+        assert_eq!(&stub[3..11], &(addr as u64).to_le_bytes());
+        // `jae +3` at offset 0x15 (next IP 0x17) must land on `.vanilla` (`0x1A`: `cmp [rsp+0x1A0], 0`).
+        assert_eq!(stub[0x15], 0x73);
+        assert_eq!(stub[0x16], 0x03);
+        assert_eq!(&stub[0x1A..0x22], &[0x83, 0xBC, 0x24, 0xA0, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(stub[0x22], 0xC3);
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
