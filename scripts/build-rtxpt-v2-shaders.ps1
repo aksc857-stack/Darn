@@ -189,6 +189,7 @@ $refAccSrc = Join-Path $bridgeDir "V2RefAccum.hlsl"
 $ommSrc    = Join-Path $bridgeDir "V2BakeOmm.hlsl"
 $envMipSrc = Join-Path $bridgeDir "V2EnvMipDownsample.hlsl"
 $patchLSrc = Join-Path $bridgeDir "V2PatchLocalLights.hlsl"
+$emExtSrc  = Join-Path $bridgeDir "V2EmissiveExtract.hlsl"
 $subCmpSrc = Join-Path $bridgeDir "V2SubSamplingCompaction.hlsl"
 $rtxdiSrc  = Join-Path $bridgeDir "V2RtxdiPass.hlsl"
 $ptSrc     = Join-Path $bridgeDir "V2RestirPtPass.hlsl"
@@ -304,8 +305,11 @@ Invoke-DxcBuild -Name "rtxpt_v2_water_seabed_denoise" -Source $gTransSrc -Profil
 Invoke-DxcBuild -Name "rtxpt_v2_water_seabed_apply" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2WaterSeabedApplyCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_ref_accum" -Source $refAccSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
 
-# 8. DXR 1.2 Hardware Opacity Micromap (OMM) GPU Baker
+# 8. DXR 1.2 Hardware Opacity Micromap (OMM) GPU Baker + GPU Emissive-Mesh NEE-AT Extractor
 Invoke-DxcBuild -Name "rtxpt_v2_bake_omm" -Source $ommSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_emissive_clear" -Source $emExtSrc -Profile "cs_6_6" -Entry "V2ClearEmissiveTrisCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_emissive_scan"  -Source $emExtSrc -Profile "cs_6_6" -Entry "V2ScanEmissiveGeomsCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_emissive_bake"  -Source $emExtSrc -Profile "cs_6_6" -Entry "V2BakeEmissiveTrisCS"  -ExtraDefines @()
 
 # 9. Official Upstream NVIDIA NEE-AT LightsBaker (20 compute passes from unmodified RTXPT-v2 LightsBaker.hlsl)
 $lbPasses = @(

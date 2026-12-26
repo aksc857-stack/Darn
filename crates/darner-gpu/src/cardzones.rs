@@ -1233,7 +1233,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 // --- Lightweight Per-Pass GPU Timestamp Profiler (`DARNER_PROFILE_PASSES=1`) ---
 
-const CANONICAL_PASSES: [&str; 32] = [
+const CANONICAL_PASSES: [&str; 33] = [
     "RAGE GBuffer",
     "SceneBVH Build",
     "EnvMapIS",
@@ -1266,6 +1266,7 @@ const CANONICAL_PASSES: [&str; 32] = [
     "RAGE Draws",
     "Layer Overhead",
     "RAGE Other",
+    "EmissiveExtract",
 ];
 
 const NUM_CANONICAL_PASSES: usize = CANONICAL_PASSES.len();
@@ -1281,6 +1282,7 @@ fn canonical_pass_index(raw: &str) -> usize {
         "layer: RTXPT v2 EnvMapIS" => 2,
         "layer: RTXPT v2 LightsBakerBegin" => 3,
         "layer: RTXPT v2 PatchLocalLights" => 4,
+        "layer: RTXPT v2 EmissiveExtract" => 32,
         "layer: RTXPT v2 OMMBake" => 5,
         "layer: RTXPT v2 CamMloProbe" => 6,
         "layer: RTXPT v2 BuildLayers" => 7,

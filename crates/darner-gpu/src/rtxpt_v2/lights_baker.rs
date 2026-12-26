@@ -34,9 +34,34 @@ pub(crate) const ENVMAP_QT_UNBOOSTED_NODES: u32 = 4 * 4 + 3 * 20; // 76
 pub(crate) const ENVMAP_QT_BOOST_MULT: u32 = 12 * 3 + 1; // 37
 pub(crate) const ENVMAP_QT_TOTAL_NODES: u32 = ENVMAP_QT_UNBOOSTED_NODES * ENVMAP_QT_BOOST_MULT; // 2812
 
-pub(crate) const MAX_BAKER_LIGHTS: u32 = 8192; // 2812 envmap quads + up to 5380 analytic lights
+pub(crate) const MAX_BAKER_LIGHTS: u32 = 12_288; // 2812 envmap quads + up to 5380 analytic lights + 4096 emissive-mesh kTriangle lights
+pub(crate) const MAX_EMISSIVE_TRIS: u32 = 4096;
+pub(crate) const EMISSIVE_HASH_SIZE: u32 = 2048;
+const EMISSIVE_MAX_TASKS: u32 = 512;
 const WEIGHTS_HALF: u32 = MAX_BAKER_LIGHTS + 1;
-pub(crate) const MAX_BAKER_PROXIES: u32 = 262_144; // > 8192 * 16 + rounding margin
+pub(crate) const MAX_BAKER_PROXIES: u32 = 262_144; // > 12288 * 16 + rounding margin
+
+/// Runtime toggle for GPU emissive-mesh direct NEE-AT extraction (`DARNER_EMISSIVE_NEE=1` default).
+pub(crate) fn emissive_nee_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("DARNER_EMISSIVE_NEE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EmissiveExtractArgs {
+    pub scene_srv_base_slot: u32,
+    pub scene_mat_base_slot: u32,
+    pub inst_count: u32,
+    pub pre_exp: f32,
+    pub em_stride: u32,
+    pub em_shift_bytes: u32,
+    pub has_entity_emissive: bool,
+    pub view_heap_limit: u32,
+}
 const SCRATCH_BUFFER_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB for envmap scratch + proxy build tasks
 
 const LOCAL_TILE_SIZE: u32 = 8; // NEEAT_QUALITY_PRESET == 0
@@ -69,6 +94,10 @@ const SLOT_ENV_MIP_BASE: u32 = 34;
 const PATCH_RING_SLOTS: u32 = 4;
 const SLOT_PATCH_SRVS_BASE: u32 = 74; // 4-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: patch_meta) -> 74..86
 const SLOT_PATCH_UAVS: u32 = 86;      // u0: lights_buf, u1: lights_ex_buf, u2: light_clips_gpu -> 86..89
+const SLOT_EMISSIVE_PREV_SRV_0: u32 = 89; // t70: emissive_stable_hash[0]
+const SLOT_EMISSIVE_PREV_SRV_1: u32 = 90; // t70: emissive_stable_hash[1]
+const SLOT_EMISSIVE_UAVS_0: u32 = 91;     // u0..u7 (u5 = emissive_stable_hash[0]) -> 91..99
+const SLOT_EMISSIVE_UAVS_1: u32 = 99;     // u0..u7 (u5 = emissive_stable_hash[1]) -> 99..107
 const HEAP_CAPACITY: u32 = 128;
 
 const MAX_PATCH_LIGHTS: u32 = 1024;
@@ -441,6 +470,120 @@ fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, 
     create_rs(device, &desc, "rtxpt_v2.patch_lights_rs")
 }
 
+fn create_emissive_extract_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    // RP 1 reuses `base_slot + OFF_SRV` via disjoint sub-ranges (`t1..t8`, `t39`) — completely
+    // skipping `t12..t19` LightsBaker buffers so there is zero SRV+UAV simultaneous-binding hazard.
+    let srv_scene_ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 8, // t1..t8 (Routing, Instances, Attrs, ViewShifts, Positions, Cards, InstOffsets, Sidecar)
+            BaseShaderRegister: 1,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 1,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1, // t39 (EntityTintTable)
+            BaseShaderRegister: 39,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 39,
+        },
+    ];
+    // RP 2 reuses `base_slot + OFF_MAT_TABLES`, referencing ONLY `t54` (`t_EntityEmissive` at offset 5).
+    let srv_mat_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1, // t54 (EntityEmissive)
+        BaseShaderRegister: 54,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 5,
+    }];
+    let srv_prev_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1, // t70 (t_PrevStableHash)
+        BaseShaderRegister: 70,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 8, // u0..u7
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 16,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: srv_scene_ranges.len() as u32,
+                    pDescriptorRanges: srv_scene_ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: srv_mat_range.len() as u32,
+                    pDescriptorRanges: srv_mat_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: srv_prev_range.len() as u32,
+                    pDescriptorRanges: srv_prev_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: uav_range.len() as u32,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let samplers = [D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    }];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    };
+    create_rs(device, &desc, "rtxpt_v2.emissive_extract_rs")
+}
+
 fn create_lb_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let uav_main = [D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
@@ -638,10 +781,14 @@ pub(crate) struct LightsBaker {
     env_imp_rs: ID3D12RootSignature,
     env_mip_rs: ID3D12RootSignature,
     patch_lights_rs: ID3D12RootSignature,
+    emissive_extract_rs: ID3D12RootSignature,
     lb_rs: ID3D12RootSignature,
     pso_env_imp: ID3D12PipelineState,
     pso_env_mip: ID3D12PipelineState,
     pso_patch_lights: ID3D12PipelineState,
+    pso_emissive_clear: ID3D12PipelineState,
+    pso_emissive_scan: ID3D12PipelineState,
+    pso_emissive_bake: ID3D12PipelineState,
     pso_reset_proxy_counters: ID3D12PipelineState,
     pso_reset_past_to_current: ID3D12PipelineState,
     pso_env_subdivide_base: ID3D12PipelineState,
@@ -689,6 +836,15 @@ pub(crate) struct LightsBaker {
     remap_p2c: ID3D12Resource,
     pub proxy_counters: ID3D12Resource,
     pub proxy_indices: ID3D12Resource,
+    pub emissive_geom_hash: ID3D12Resource,
+    emissive_stable_hash: [ID3D12Resource; 2],
+    emissive_geom_list: ID3D12Resource,
+    emissive_counters: ID3D12Resource,
+    emissive_hash_in_srv: bool,
+    emissive_stable_in_srv: [bool; 2],
+    emissive_stable_ping: bool,
+    emissive_has_prev: bool,
+    prev_tri_offset: u32,
 
     // Ring upload buffer for CPU -> GPU per-frame uploads (ControlData, lights, remap tables).
     upload_buf: ID3D12Resource,
@@ -727,11 +883,15 @@ impl LightsBaker {
         let env_imp_rs = create_env_imp_rs(device)?;
         let env_mip_rs = create_env_mip_rs(device)?;
         let patch_lights_rs = create_patch_lights_rs(device)?;
+        let emissive_extract_rs = create_emissive_extract_rs(device)?;
         let lb_rs = create_lb_rs(device)?;
 
         let pso_env_imp = load_pso(device, &env_imp_rs, shader_dir, "rtxpt_envmap_importance")?;
         let pso_env_mip = load_pso(device, &env_mip_rs, shader_dir, "rtxpt_v2_env_mip_downsample")?;
         let pso_patch_lights = load_pso(device, &patch_lights_rs, shader_dir, "rtxpt_v2_patch_local_lights")?;
+        let pso_emissive_clear = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_clear")?;
+        let pso_emissive_scan = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_scan")?;
+        let pso_emissive_bake = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_bake")?;
         let pso_reset_proxy_counters = load_pso(device, &lb_rs, shader_dir, "lb_reset_proxy_counters")?;
         let pso_reset_past_to_current = load_pso(device, &lb_rs, shader_dir, "lb_reset_past_to_current")?;
         let pso_env_subdivide_base = load_pso(device, &lb_rs, shader_dir, "lb_env_subdivide_base")?;
@@ -823,6 +983,33 @@ impl LightsBaker {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.neeat.proxy_indices",
         )?;
+        let emissive_geom_hash = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(EMISSIVE_HASH_SIZE) * 16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "rtxpt_v2.emissive_geom_hash",
+        )?;
+        let emissive_stable_hash = [
+            create_buf(
+                device, D3D12_HEAP_TYPE_DEFAULT, u64::from(EMISSIVE_HASH_SIZE) * 16,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.emissive_stable_hash_0",
+            )?,
+            create_buf(
+                device, D3D12_HEAP_TYPE_DEFAULT, u64::from(EMISSIVE_HASH_SIZE) * 16,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "rtxpt_v2.emissive_stable_hash_1",
+            )?,
+        ];
+        let emissive_geom_list = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, u64::from(EMISSIVE_MAX_TASKS) * 48,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.emissive_geom_list",
+        )?;
+        let emissive_counters = create_buf(
+            device, D3D12_HEAP_TYPE_DEFAULT, 16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.emissive_counters",
+        )?;
         let patch_meta_buf = create_buf(
             device,
             D3D12_HEAP_TYPE_DEFAULT,
@@ -842,10 +1029,14 @@ impl LightsBaker {
             env_imp_rs,
             env_mip_rs,
             patch_lights_rs,
+            emissive_extract_rs,
             lb_rs,
             pso_env_imp,
             pso_env_mip,
             pso_patch_lights,
+            pso_emissive_clear,
+            pso_emissive_scan,
+            pso_emissive_bake,
             pso_reset_proxy_counters,
             pso_reset_past_to_current,
             pso_env_subdivide_base,
@@ -887,6 +1078,15 @@ impl LightsBaker {
             remap_p2c,
             proxy_counters,
             proxy_indices,
+            emissive_geom_hash,
+            emissive_stable_hash,
+            emissive_geom_list,
+            emissive_counters,
+            emissive_hash_in_srv: true,
+            emissive_stable_in_srv: [false, true],
+            emissive_stable_ping: false,
+            emissive_has_prev: false,
+            prev_tri_offset: ENVMAP_QT_TOTAL_NODES,
             upload_buf,
             upload_ptr: upload_ptr.cast(),
             per_res: None,
@@ -1176,6 +1376,36 @@ impl LightsBaker {
         }
         uav_struct(SLOT_PATCH_UAVS + 0, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
         uav_struct(SLOT_PATCH_UAVS + 1, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
+
+        // Emissive-mesh GPU extractor descriptors (`SLOT_EMISSIVE_PREV_SRV_0..1`, `SLOT_EMISSIVE_UAVS_0..1`).
+        for p in 0..2usize {
+            let srv_slot = if p == 0 { SLOT_EMISSIVE_PREV_SRV_0 } else { SLOT_EMISSIVE_PREV_SRV_1 };
+            let sh_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: EMISSIVE_HASH_SIZE,
+                        StructureByteStride: 16,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live stable hash buffer and valid heap slot.
+            unsafe { device.CreateShaderResourceView(&self.emissive_stable_hash[p], Some(&sh_srv), self.cpu_handle(view_heap, srv_slot)) };
+
+            let ubase = if p == 0 { SLOT_EMISSIVE_UAVS_0 } else { SLOT_EMISSIVE_UAVS_1 };
+            uav_struct(ubase + 0, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
+            uav_struct(ubase + 1, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
+            uav_typed(ubase + 2, &self.remap_c2p, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+            uav_typed(ubase + 3, &self.remap_p2c, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+            uav_struct(ubase + 4, &self.emissive_geom_hash, EMISSIVE_HASH_SIZE, 16);
+            uav_struct(ubase + 5, &self.emissive_stable_hash[p], EMISSIVE_HASH_SIZE, 16);
+            uav_struct(ubase + 6, &self.emissive_geom_list, EMISSIVE_MAX_TASKS, 48);
+            uav_typed(ubase + 7, &self.emissive_counters, 4, DXGI_FORMAT_R32_UINT);
+        }
     }
 
     fn write_per_res_descriptors(&self, device: &ID3D12Device, view_heap: &HostHeap) {
@@ -1356,8 +1586,40 @@ impl LightsBaker {
         true
     }
 
+    /// Ensures `emissive_geom_hash` (`t65`) is in `NON_PIXEL_SHADER_RESOURCE` state before any
+    /// path-tracer or ReSTIR PT pass reads `t_EmissiveGeomHash`.
+    pub(crate) fn ensure_emissive_hash_srv(&mut self, list: &HostList) {
+        if !self.emissive_hash_in_srv {
+            // SAFETY: open command list; `emissive_geom_hash` is live and currently in UNORDERED_ACCESS.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(
+                    &self.emissive_geom_hash,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            self.emissive_hash_in_srv = true;
+        }
+        list.keep(&self.emissive_geom_hash);
+    }
+
+    fn ensure_emissive_hash_uav(&mut self, list: &HostList) {
+        if self.emissive_hash_in_srv {
+            // SAFETY: open command list; `emissive_geom_hash` is live and currently in NON_PIXEL_SHADER_RESOURCE.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(
+                    &self.emissive_geom_hash,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            self.emissive_hash_in_srv = false;
+        }
+    }
+
     /// Transitions path-tracer-sampled light buffers between UAV (baker writes) and SRV (path tracer reads).
     pub(crate) fn transition_for_path_tracer(&mut self, list: &HostList) {
+        self.ensure_emissive_hash_srv(list);
         if self.pt_srvs_in_srv_state {
             return;
         }
@@ -1443,6 +1705,7 @@ impl LightsBaker {
         light_clips_count: u32,
         light_clips_gpu: &ID3D12Resource,
         frozen_live_lights: Option<(&super::frame_inputs::BufferSlice, &super::frame_inputs::BufferSlice)>,
+        emissive_args: Option<EmissiveExtractArgs>,
         frame_index: u64,
     ) -> Result<(), String> {
         if !self.ensure_heap_slice(device, view_heap, view_heap_ptr) {
@@ -1450,7 +1713,15 @@ impl LightsBaker {
         }
         self.transition_for_baker(list);
         self.ensure_per_res(device, view_heap, render_size)?;
-        let pr = self.per_res.as_ref().unwrap();
+        let (pr_tile_dims, pr_blended_dims, pr_fb_weight, pr_fb_cands) = {
+            let pr = self.per_res.as_ref().unwrap();
+            (
+                pr.tile_dims,
+                pr.blended_dims,
+                pr.feedback_total_weight.clone(),
+                pr.feedback_candidates.clone(),
+            )
+        };
 
         self.ping = !self.ping;
         self.prev_local_jitter = self.local_jitter;
@@ -1471,16 +1742,21 @@ impl LightsBaker {
         let last_fb_avail = is_neeat && self.feedback_filled;
         let last_local_avail = is_neeat && self.last_frame_temporal_avail && last_fb_avail;
 
-        let max_analytic = (MAX_BAKER_LIGHTS - ENVMAP_QT_TOTAL_NODES) as usize;
+        let extract_enabled = emissive_nee_enabled() && emissive_args.is_some();
+        let max_analytic = (MAX_BAKER_LIGHTS - ENVMAP_QT_TOTAL_NODES - MAX_EMISSIVE_TRIS) as usize;
         let analytic_count = analytic_lights.len().min(analytic_lights_ex.len()).min(max_analytic);
-        let total_lights = ENVMAP_QT_TOTAL_NODES + analytic_count as u32;
+        let tri_offset = ENVMAP_QT_TOTAL_NODES + analytic_count as u32;
+        let tri_count = if extract_enabled { MAX_EMISSIVE_TRIS } else { 0 };
+        let total_lights = tri_offset + tri_count;
+        let prev_historic_total = self.historic_total_light_count;
+        let prev_tri_offset = self.prev_tri_offset;
 
         // Build exact upstream `NEEAT::ControlData`.
         let mut ctrl = NeeatControlData {
             total_light_count: total_lights,
             envmap_quad_node_count: ENVMAP_QT_TOTAL_NODES,
             analytic_light_count: analytic_count as u32,
-            triangle_light_count: 0,
+            triangle_light_count: tri_count,
             sampling_proxy_count: 0,
             historic_total_light_count: self.historic_total_light_count,
             last_frame_temporal_feedback_available: u32::from(last_fb_avail),
@@ -1504,13 +1780,13 @@ impl LightsBaker {
             // (`local_to_global_sample_ratio = 0.65`) keep indoor lamps 100% locked on screen!
             global_feedback_use_weight: if last_fb_avail { 0.35 } else { 0.0 },
             local_to_global_sample_ratio: if last_fb_avail { 0.65 } else { 0.0 },
-            tile_buffer_height: pr.tile_dims[1],
+            tile_buffer_height: pr_tile_dims[1],
             // Vertex 0 has `rayConeWidth / totalPathLength ~ 0.001 < 0.025` (full NEE-AT local
             // tile sampling at primary hits), while Bounce 1+ after diffuse scatter jumps to
             // `0.08..0.60 > 0.025` so Bounce 1+ receives all 5/5 global NEE candidates instead of
             // wasting 3/5 on Vertex-0's local tile (2.5x lower Bounce-1 variance & zero tile pollution!).
             screen_space_vs_world_space_threshold: 0.025,
-            local_sampling_resolution: pr.tile_dims,
+            local_sampling_resolution: pr_tile_dims,
             local_sampling_tile_jitter: self.local_jitter,
             local_sampling_tile_jitter_prev: self.prev_local_jitter,
             valid_feedback_count: 0,
@@ -1527,7 +1803,7 @@ impl LightsBaker {
                 env_map_importance_map_resolution: if env_params.enabled > 0.5 { ENV_IMP_DIM } else { 0 },
                 triangle_light_task_count: 0,
                 feedback_resolution: render_size,
-                blended_feedback_resolution: pr.blended_dims,
+                blended_feedback_resolution: pr_blended_dims,
                 mouse_cursor_pos: [0, 0],
                 prev_over_current_viewport_size: [1.0, 1.0],
                 debug_draw_type: 0,
@@ -1558,6 +1834,7 @@ impl LightsBaker {
         };
         let _ = &mut ctrl;
         self.historic_total_light_count = total_lights;
+        self.prev_tri_offset = tri_offset;
         self.last_frame_temporal_avail = last_fb_avail;
         self.current_ctrl = ctrl;
 
@@ -1768,8 +2045,8 @@ impl LightsBaker {
                     uav_barrier(&self.scratch_buf),
                     uav_barrier(&self.scratch_list),
                     uav_barrier(&self.proxy_counters),
-                    uav_barrier(&pr.feedback_total_weight),
-                    uav_barrier(&pr.feedback_candidates),
+                    uav_barrier(&pr_fb_weight),
+                    uav_barrier(&pr_fb_cands),
                 ]);
             } else {
                 list.list.ResourceBarrier(&[
@@ -1784,8 +2061,8 @@ impl LightsBaker {
                     uav_barrier(&self.scratch_buf),
                     uav_barrier(&self.scratch_list),
                     uav_barrier(&self.proxy_counters),
-                    uav_barrier(&pr.feedback_total_weight),
-                    uav_barrier(&pr.feedback_candidates),
+                    uav_barrier(&pr_fb_weight),
+                    uav_barrier(&pr_fb_cands),
                 ]);
             }
 
@@ -1846,6 +2123,114 @@ impl LightsBaker {
                 )]);
             }
 
+            // GPU Emissive-Mesh Direct NEE-AT Extractor: runs right BEFORE `ComputeWeights` so
+            // extracted `kTriangle` lights (`IesProfileIndex == 0`, exact BSDF-vs-NEE MIS) participate
+            // in NEE-AT weights, global/local proxies, and GPU ping-pong temporal feedback!
+            if let Some(ea) = emissive_args {
+                self.ensure_emissive_hash_uav(list);
+                self.emissive_stable_ping = !self.emissive_stable_ping;
+                let curr_s = usize::from(self.emissive_stable_ping);
+                let prev_s = 1 - curr_s;
+                let mut st_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
+                if self.emissive_stable_in_srv[curr_s] {
+                    st_barriers.push(transition(
+                        &self.emissive_stable_hash[curr_s],
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                    self.emissive_stable_in_srv[curr_s] = false;
+                }
+                if !self.emissive_stable_in_srv[prev_s] {
+                    st_barriers.push(transition(
+                        &self.emissive_stable_hash[prev_s],
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ));
+                    self.emissive_stable_in_srv[prev_s] = true;
+                }
+                if !st_barriers.is_empty() {
+                    list.list.ResourceBarrier(&st_barriers);
+                }
+
+                let extract_flags: u32 = 1u32 // hasSidecar
+                    | (u32::from(ea.has_entity_emissive) << 1)
+                    | (u32::from(extract_enabled) << 2)
+                    | (u32::from(extract_enabled && self.emissive_has_prev && last_fb_avail) << 3);
+                let em_consts: [u32; 16] = [
+                    ea.inst_count.min(16_384),
+                    tri_offset,
+                    tri_count,
+                    ea.pre_exp.to_bits(),
+                    ea.em_stride,
+                    ea.em_shift_bytes,
+                    ea.view_heap_limit,
+                    extract_flags,
+                    eye_world[0].to_bits(),
+                    eye_world[1].to_bits(),
+                    eye_world[2].to_bits(),
+                    prev_historic_total,
+                    prev_tri_offset,
+                    0,
+                    0,
+                    0,
+                ];
+                let prev_srv_slot = if prev_s == 0 { SLOT_EMISSIVE_PREV_SRV_0 } else { SLOT_EMISSIVE_PREV_SRV_1 };
+                let uav_slot = if curr_s == 0 { SLOT_EMISSIVE_UAVS_0 } else { SLOT_EMISSIVE_UAVS_1 };
+
+                crate::cardzones::own(list, "layer: RTXPT v2 EmissiveExtract");
+                list.list.SetComputeRootSignature(&self.emissive_extract_rs);
+                list.list.SetComputeRoot32BitConstants(0, 16, em_consts.as_ptr().cast(), 0);
+                list.list.SetComputeRootDescriptorTable(1, view_heap.gpu_handle(ea.scene_srv_base_slot));
+                list.list.SetComputeRootDescriptorTable(2, view_heap.gpu_handle(ea.scene_mat_base_slot));
+                list.list.SetComputeRootDescriptorTable(3, self.gpu_handle(view_heap, prev_srv_slot));
+                list.list.SetComputeRootDescriptorTable(4, self.gpu_handle(view_heap, uav_slot));
+
+                // Pass 0: Clear hash tables, counters, and reserved triangle slots.
+                list.list.SetPipelineState(&self.pso_emissive_clear);
+                list.list.Dispatch(tri_count.max(EMISSIVE_HASH_SIZE).div_ceil(64), 1, 1);
+                list.list.ResourceBarrier(&[
+                    uav_barrier(&self.emissive_geom_hash),
+                    uav_barrier(&self.emissive_stable_hash[curr_s]),
+                    uav_barrier(&self.emissive_counters),
+                    uav_barrier(&self.lights_buf),
+                    uav_barrier(&self.lights_ex_buf),
+                    uav_barrier(&self.remap_c2p),
+                ]);
+
+                if extract_enabled && ea.inst_count > 0 {
+                    // Pass 1: Scan near-camera TLAS instances for live emissive geometries.
+                    list.list.SetPipelineState(&self.pso_emissive_scan);
+                    list.list.Dispatch(ea.inst_count.min(16_384).div_ceil(64), 1, 1);
+                    list.list.ResourceBarrier(&[
+                        uav_barrier(&self.emissive_geom_list),
+                        uav_barrier(&self.emissive_counters),
+                        uav_barrier(&self.emissive_geom_hash),
+                        uav_barrier(&self.emissive_stable_hash[curr_s]),
+                    ]);
+
+                    // Pass 2: Bake active triangles into `u_LightsBuf`/`u_LightsExBuf` + temporal remap.
+                    list.list.SetPipelineState(&self.pso_emissive_bake);
+                    list.list.Dispatch(EMISSIVE_MAX_TASKS, 1, 1);
+                    list.list.ResourceBarrier(&[
+                        uav_barrier(&self.lights_buf),
+                        uav_barrier(&self.lights_ex_buf),
+                        uav_barrier(&self.remap_c2p),
+                        uav_barrier(&self.remap_p2c),
+                    ]);
+                    self.emissive_has_prev = true;
+                } else {
+                    self.emissive_has_prev = false;
+                }
+
+                list.keep(&self.emissive_geom_hash);
+                list.keep(&self.emissive_stable_hash[0]);
+                list.keep(&self.emissive_stable_hash[1]);
+                list.keep(&self.emissive_geom_list);
+                list.keep(&self.emissive_counters);
+                crate::cardzones::own(list, "layer: RTXPT v2 LightsBakerBegin");
+                self.bind_lb(list, view_heap);
+            }
+
             if rebuild_env_qt {
                 // Group 2: EnvLightsSubdivideBoost + PreFilterB
                 list.list.SetPipelineState(&self.pso_env_subdivide_boost);
@@ -1861,8 +2246,8 @@ impl LightsBaker {
                     uav_barrier(&self.lights_buf),
                     uav_barrier(&self.lights_ex_buf),
                     uav_barrier(&self.scratch_buf),
-                    uav_barrier(&pr.feedback_total_weight),
-                    uav_barrier(&pr.feedback_candidates),
+                    uav_barrier(&pr_fb_weight),
+                    uav_barrier(&pr_fb_cands),
                 ]);
                 list.list.SetPipelineState(&self.pso_compute_weights);
                 list.list.Dispatch(total_lights.div_ceil(LLB_LOCAL_BLOCK_SIZE * LLB_THREADS_1D), 1, 1);
@@ -1898,8 +2283,8 @@ impl LightsBaker {
                     uav_barrier(&self.control_buf),
                     uav_barrier(&self.light_weights),
                     uav_barrier(&self.light_weights_boost),
-                    uav_barrier(&pr.feedback_total_weight),
-                    uav_barrier(&pr.feedback_candidates),
+                    uav_barrier(&pr_fb_weight),
+                    uav_barrier(&pr_fb_cands),
                 ]);
             }
 
@@ -1910,8 +2295,8 @@ impl LightsBaker {
                 list.list.ResourceBarrier(&[
                     uav_barrier(&self.control_buf),
                     uav_barrier(&self.proxy_counters),
-                    uav_barrier(&pr.feedback_total_weight),
-                    uav_barrier(&pr.feedback_candidates),
+                    uav_barrier(&pr_fb_weight),
+                    uav_barrier(&pr_fb_cands),
                 ]);
             }
 
@@ -1970,6 +2355,7 @@ impl LightsBaker {
         self.last_env_bake_frame = 0;
         self.last_env_cube_ptr = 0;
         self.prev_analytic_hashes.clear();
+        self.emissive_has_prev = false;
     }
 
     /// Upstream `LightsBaker::UpdateEnd`:

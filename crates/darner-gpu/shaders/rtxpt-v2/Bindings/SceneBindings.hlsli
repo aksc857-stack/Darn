@@ -113,6 +113,16 @@ Texture3D<float4>               t_HairLut5_AzimN       : register(t63);
 // GTA VI live Frame-N GPU `g_LuxCompressionInfo` (`*scene + 4*32`, dword 0 = `inv_pre_exp`):
 // gives `V2Stage3OpaqueOutCS` 0-frame GPU lockstep with native auto-exposure & tonemap!
 ByteAddressBuffer               t_LiveInvPreExp        : register(t64);
+// O(1) GPU emissive-mesh `(instanceIndex << 10) | (geometryIndex & 0x3FF)` -> `neeTriangleLightIndex`
+// hash table (`2048 x 16B = 32 KiB`, populated by `V2EmissiveExtract.hlsl` for exact BSDF-vs-NEE MIS).
+struct EmissiveGeomHashEntry
+{
+    uint instAndGeom;
+    uint baseLightIndex;
+    uint triCount;
+    uint stableGeomHash;
+};
+StructuredBuffer<EmissiveGeomHashEntry> t_EmissiveGeomHash : register(t65);
 
 // Optional 1-pixel forensic readback probe (256 bytes = 64 floats/uints; u60/u61 reserved for ReSTIR GI),
 // plus native water reflection outputs (`u63` = RAGE `441c0b3940ddfa2d` RGB9E5 output, `u64` = DLSS-RR hitT).

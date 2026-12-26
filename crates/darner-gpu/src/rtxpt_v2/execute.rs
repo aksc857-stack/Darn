@@ -2908,6 +2908,21 @@ fn run_frame_inner(
     } else {
         sky_global_scale
     };
+    // Dirty-chunk incremental patch for `t_RageMaterialSidecar` (`t8`, fixed offset 0 in DEFAULT VRAM)
+    // BEFORE `LightsBaker::update_begin` so `V2ScanEmissiveGeomsCS` sees Frame-N sidecar `emissiveSrv`!
+    let _ = engine.persistent.sync_material_sidecar(list, u64::from(frame_idx));
+    let mat_strides = snap.stage2_mat_tables.packed_strides();
+    let em_word = mat_strides[2] & 0xFFFF;
+    let emissive_extract_args = super::lights_baker::EmissiveExtractArgs {
+        scene_srv_base_slot: base_slot + OFF_SRV,
+        scene_mat_base_slot: base_slot + OFF_MAT_TABLES,
+        inst_count: tlas.instance_count,
+        pre_exp,
+        em_stride: em_word & 0x3FFF,
+        em_shift_bytes: ((em_word >> 14) & 3) * 4,
+        has_entity_emissive: snap.stage2_mat_tables.entity_emissive.is_some(),
+        view_heap_limit: view_heap.count(),
+    };
     {
         let sky_cube = snap.sky_cube.as_ref().unwrap_or(&engine.persistent.fallback_cube);
         crate::cardzones::own(list, "layer: RTXPT v2 EnvMapIS");
@@ -2955,6 +2970,7 @@ fn run_frame_inner(
                 light_clips_count,
                 &engine.persistent.light_clips_gpu,
                 frozen_live_lights,
+                Some(emissive_extract_args),
                 u64::from(frame_idx),
             ) {
                 tracing::error!(error = %e, "RTXPT v2 LightsBaker::update_begin failed");
@@ -2966,8 +2982,11 @@ fn run_frame_inner(
             // immediately after `BuildLayers`, eliminating 16 redundant UAV<->SRV buffer barriers/frame!
             if nee_mode != super::NeeMode::NeeAt {
                 engine.lights_baker.transition_for_path_tracer(list);
+            } else {
+                engine.lights_baker.ensure_emissive_hash_srv(list);
             }
         } else {
+            engine.lights_baker.ensure_emissive_hash_srv(list);
             // ReSTIR PT skips `LightsBaker::update_begin`, so copy `light_clips_buf` -> `light_clips_gpu` directly.
             let clips_bytes =
                 u64::from(light_clips_count.max(1)) * (std::mem::size_of::<RageLightClipData>() as u64);
@@ -3497,6 +3516,15 @@ fn run_frame_inner(
                 };
                 // SAFETY: valid device and descriptor heap slot.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(OFF_MAT_TABLES + i)) };
+            } else if i == 16 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.emissive_geom_hash,
+                    0,
+                    super::lights_baker::EMISSIVE_HASH_SIZE,
+                    16,
+                    slot_cpu(OFF_MAT_TABLES + 16),
+                );
             } else {
                 write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
             }
@@ -3607,8 +3635,7 @@ fn run_frame_inner(
         }
     }
 
-    // Dirty-chunk incremental patch for `t_RageMaterialSidecar` (`t8`, fixed offset 0 in DEFAULT VRAM).
-    let _ = engine.persistent.sync_material_sidecar(list, u64::from(frame_idx));
+    // `sync_material_sidecar` already ran before `LightsBaker::update_begin` above.
     let _ = cloud_params_off;
 
     let inst_offset_count = tlas.instance_offsets.map_or(0, |(_, len)| (len / 4) as u32);

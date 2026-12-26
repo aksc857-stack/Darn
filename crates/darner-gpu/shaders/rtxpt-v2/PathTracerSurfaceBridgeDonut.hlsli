@@ -995,7 +995,27 @@ PathTracer::Surface Bridge::loadSurface(
     }
 #endif
 
-    return PathTracer::Surface::make(sd, bsdf, NEEAT_INVALID_LIGHT_INDEX, NEEAT_INVALID_LIGHT_INDEX);
+    uint neeTriIdx = NEEAT_INVALID_LIGHT_INDEX;
+    if (!usedGBuffer && any(mat.emissive > 0.0f))
+    {
+        uint key = (instanceIndex << 10u) | (geometryIndex & 0x3FFu);
+        uint slot = (key * 2654435761u) & 2047u;
+        [unroll]
+        for (uint p = 0u; p < 8u; ++p)
+        {
+            EmissiveGeomHashEntry e = t_EmissiveGeomHash[(slot + p) & 2047u];
+            if (e.instAndGeom == 0xFFFFFFFFu)
+                break;
+            if (e.instAndGeom == key)
+            {
+                if (triangleIndex < e.triCount)
+                    neeTriIdx = e.baseLightIndex + triangleIndex;
+                break;
+            }
+        }
+    }
+
+    return PathTracer::Surface::make(sd, bsdf, neeTriIdx, NEEAT_INVALID_LIGHT_INDEX);
 }
 
 void Bridge::ExportSurface(const PathState path, PathTracer::Surface surface, float sceneLength, float3 motionVectors)

@@ -80,7 +80,7 @@ struct DarnerPolymorphicLight
     {
         PolymorphicLightSample pls = PolymorphicLight::CalcSample(info, uv, surfacePos);
         PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
-        if (lt == PolymorphicLightType::kTriangle)
+        if (lt == PolymorphicLightType::kTriangle && info.Extended.IesProfileIndex != 0u)
             pls.LightSampleableByBSDF = false;
         if (lt == PolymorphicLightType::kDirectional)
         {

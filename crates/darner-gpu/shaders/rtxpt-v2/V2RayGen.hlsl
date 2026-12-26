@@ -39,10 +39,10 @@ struct DarnerPolymorphicLight
     {
         PolymorphicLightSample pls = PolymorphicLight::CalcSample(info, uv, surfacePos);
         PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
-        // Analytic GTA VI `kind == 3` Rect lights (`kTriangle`) are NOT emissive meshes in `SceneBVH`:
-        // disable bogus BSDF-vs-NEE MIS weight so close-range/glossy rect lights conserve 100% energy
-        // and never change brightness as `p_NEE` fluctuates during camera movement.
-        if (lt == PolymorphicLightType::kTriangle)
+        // Analytic GTA VI `kind == 3` Rect lights (`kTriangle` with `IesProfileIndex != 0`) are NOT
+        // emissive meshes in `SceneBVH`: disable bogus BSDF-vs-NEE MIS, while real emissive-mesh
+        // `kTriangle` lights (`IesProfileIndex == 0`) keep `LightSampleableByBSDF = true` for exact MIS!
+        if (lt == PolymorphicLightType::kTriangle && info.Extended.IesProfileIndex != 0u)
             pls.LightSampleableByBSDF = false;
         float3 toLight = pls.Position - surfacePos;
         float dist2 = dot(toLight, toLight);
