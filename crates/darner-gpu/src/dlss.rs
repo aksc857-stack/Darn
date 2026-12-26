@@ -2236,6 +2236,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth_res,
                     vectors_res,
                     pre_exposure,
+                    reset || v2_switched_reset,
                 )
             } else {
                 crate::rtxpt_v2::execute::run_frame(

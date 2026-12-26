@@ -3357,7 +3357,11 @@ fn run_frame_inner(
         generic_ts_plane_stride: fr.plane_stride,
         active_denoising_layer_count: preset_cfg.active_denoising_layers.min(DENOISING_LAYER_COUNT),
         max_denoising_layer_vertex_depth: 3,
-        allow_primary_surface_replacement: u32::from(preset_cfg.allow_psr),
+        // Under Arch 2A (`is_stage3`), DLSS-RR receives GTA VI's primary surface `primary_motion`,
+        // so disable PSR (`allow_psr = false`) to keep `u_Depth`, `u_RRNormalsAndRoughness`, and
+        // `primary_motion` on the primary mirror/chrome surface while `u_RRSpecMotionVectors`
+        // supplies exact virtual reflection parallax (matching Stock `dlss/rr/specular_motion.rs`).
+        allow_primary_surface_replacement: u32::from(preset_cfg.allow_psr && !is_stage3),
         nee_type: nee_mode as u32,
         nee_candidate_samples: preset_cfg.nee_candidate_samples,
         nee_full_samples: preset_cfg.nee_full_samples,
@@ -3600,7 +3604,7 @@ fn run_frame_inner(
         write_tex2d_uav(device, &fr.rr_diffuse_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 0));
         write_tex2d_uav(device, &fr.rr_spec_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 1));
         write_tex2d_uav(device, &fr.rr_normals_and_roughness, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 2));
-        write_tex2d_uav(device, &fr.rr_spec_motion_vectors, DXGI_FORMAT_R16G16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 3));
+        write_tex2d_uav(device, &fr.rr_spec_motion_vectors, DXGI_FORMAT_R32G32_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 3));
         write_tex2d_uav(device, &fr.rr_sss_guide, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + 4));
         {
             let sdesc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -4145,6 +4149,7 @@ fn run_frame_inner(
                 if is_stage3 {
                     let mut s3_mini = rt_mini;
                     s3_mini[0] = inv_pre_exp.to_bits();
+                    s3_mini[10] |= 16u32; // Reference mode: skip DLSS-RR spec hitT trace
                     list.list.SetPipelineState(&engine.pipelines.stage3_opaque_out);
                     list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, s3_mini.as_ptr().cast(), 0);
                     list.list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
@@ -4196,6 +4201,7 @@ fn run_frame_inner(
                 bind_common();
                 let mut s3_mini = rt_mini;
                 s3_mini[0] = inv_pre_exp.to_bits();
+                s3_mini[10] |= 16u32; // Reference mode: skip DLSS-RR spec hitT trace
                 // SAFETY: open list, live stage3_opaque_out PSO and `primary_color` in UAV state.
                 unsafe {
                     list.list.SetPipelineState(&engine.pipelines.stage3_opaque_out);
@@ -4224,6 +4230,7 @@ fn run_frame_inner(
                 uav_barrier(&fr.stable_radiance),
                 uav_barrier(&fr.depth),
                 uav_barrier(&fr.motion_vectors),
+                uav_barrier(&fr.specular_hitt),
                 uav_barrier(&fr.throughput),
             ];
             if let Some(ref rtxdi) = engine.rtxdi
@@ -4398,21 +4405,25 @@ fn run_frame_inner(
             bind_common();
         }
 
-        // 4d. DenoiseSpecHitT (2-pass ping/pong) + PrepareDLSSRRGuides (official NVIDIA guides)
-        crate::cardzones::own(list, "layer: RTXPT v2 DenoiseSpecHitT");
+        // 4d. DenoiseSpecHitT (2-pass ping/pong, legacy Arch 1 only — Arch 2A traces 100% dense
+        //     deterministic `u_SpecularHitT` directly in `V2Stage3OpaqueOut` and filters 5x5 with
+        //     grazing NoV tolerance + normal check + sky majority vote in `V2FinalizeRrGuides`)
         let gx = render[0].div_ceil(8);
         let gy = render[1].div_ceil(8);
-        let dgb_ping: [u32; 16] = [render[0], render[1], render[0], render[1], 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let dgb_pong: [u32; 16] = [render[0], render[1], render[0], render[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        // SAFETY: open list with global_rs and descriptor heap bound.
-        unsafe {
-            list.list.SetPipelineState(&engine.pipelines.denoise_spechitt);
-            list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, dgb_ping.as_ptr().cast(), 0);
-            list.list.Dispatch(gx, gy, 1);
-            list.list.ResourceBarrier(&[uav_barrier(&fr.scratch_float1)]);
-            list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, dgb_pong.as_ptr().cast(), 0);
-            list.list.Dispatch(gx, gy, 1);
-            list.list.ResourceBarrier(&[uav_barrier(&fr.specular_hitt)]);
+        if !is_stage3 {
+            crate::cardzones::own(list, "layer: RTXPT v2 DenoiseSpecHitT");
+            let dgb_ping: [u32; 16] = [render[0], render[1], render[0], render[1], 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let dgb_pong: [u32; 16] = [render[0], render[1], render[0], render[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: open list with global_rs and descriptor heap bound.
+            unsafe {
+                list.list.SetPipelineState(&engine.pipelines.denoise_spechitt);
+                list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, dgb_ping.as_ptr().cast(), 0);
+                list.list.Dispatch(gx, gy, 1);
+                list.list.ResourceBarrier(&[uav_barrier(&fr.scratch_float1)]);
+                list.list.SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, dgb_pong.as_ptr().cast(), 0);
+                list.list.Dispatch(gx, gy, 1);
+                list.list.ResourceBarrier(&[uav_barrier(&fr.specular_hitt)]);
+            }
         }
 
         crate::cardzones::own(list, "layer: RTXPT v2 PrepareDLSSRRGuides");
@@ -4468,6 +4479,7 @@ fn run_frame_inner(
                     uav_barrier(&fr.rr_diffuse_albedo),
                     uav_barrier(&fr.rr_spec_albedo),
                     uav_barrier(&fr.rr_normals_and_roughness),
+                    uav_barrier(&fr.specular_hitt),
                     uav_barrier(&fr.rr_spec_motion_vectors),
                     uav_barrier(&fr.rr_sss_guide),
                 ]);
@@ -5180,6 +5192,7 @@ pub(crate) fn finalize_rr_guides(
     primary_depth: &ID3D12Resource,
     primary_motion: &ID3D12Resource,
     pre_exposure_param: f32,
+    reset: bool,
 ) -> Option<FrameOutput> {
     STAGE3_PENDING.store(false, Ordering::Release);
     let host = host()?;
@@ -5187,6 +5200,14 @@ pub(crate) fn finalize_rr_guides(
     let engine_lock = ENGINE.get()?;
     let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
     let engine = guard.as_mut().ok()?;
+    if reset {
+        engine.prev_view = None;
+        engine.prev_rr_view = None;
+        engine.water_refl_prev_view = None;
+        engine.water_refl_hist_valid = false;
+        engine.glass_refl_prev_view = None;
+        engine.glass_refl_hist_valid = false;
+    }
     let carry = engine.stage3_carry.take()?;
     if carry.render != render {
         return None;
@@ -5274,7 +5295,7 @@ pub(crate) fn finalize_rr_guides(
         write_tex2d_uav(device, &fr.rr_diffuse_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF));
         write_tex2d_uav(device, &fr.rr_spec_albedo, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 1));
         write_tex2d_uav(device, &fr.rr_normals_and_roughness, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 2));
-        write_tex2d_uav(device, &fr.rr_spec_motion_vectors, DXGI_FORMAT_R16G16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 3));
+        write_tex2d_uav(device, &fr.rr_spec_motion_vectors, DXGI_FORMAT_R32G32_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 3));
         write_tex2d_uav(device, &fr.rr_sss_guide, DXGI_FORMAT_R16_FLOAT, slot_cpu(FIN_UAV_RR_OFF + 4));
         write_tex2d_uav(
             device,

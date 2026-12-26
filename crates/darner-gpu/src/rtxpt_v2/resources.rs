@@ -396,7 +396,7 @@ impl FrameResources {
             rr_diffuse_albedo: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, uav, st)?,
             rr_spec_albedo: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, uav, st)?,
             rr_normals_and_roughness: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, uav, st)?,
-            rr_spec_motion_vectors: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16G16_FLOAT, uav, st)?,
+            rr_spec_motion_vectors: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R32G32_FLOAT, uav, st)?,
             rr_sss_guide: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16_FLOAT, uav, st)?,
             sharc_path_state: committed_buffer(device, D3D12_HEAP_TYPE_DEFAULT, sharc_path_state_bytes, uav, st)?,
             sharc_path_state_bytes,

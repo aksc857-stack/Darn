@@ -126,6 +126,7 @@ pub enum ControlCmd {
         shots: u32,
         prefix: Option<PathBuf>,
         speed: f32,
+        dump_dir: Option<PathBuf>,
     },
     /// Closed-loop camera-pitch sweep to absolute `target_deg` (`+` up, `-` down) using live
     /// `rr::latest_view` pitch feedback with physical pitch-stop stall detection.
@@ -229,11 +230,16 @@ pub fn parse_control_batch(text: &str) -> ControlBatch {
                     .and_then(|s| s.parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.05 && *v <= 1.0)
                     .unwrap_or(0.85);
+                let dump_dir = parts
+                    .get(4)
+                    .filter(|s| **s != "-" && !s.is_empty())
+                    .map(PathBuf::from);
                 cmds.push(ControlCmd::Spin {
                     target_deg: deg,
                     shots,
                     prefix,
                     speed,
+                    dump_dir,
                 });
             }
         } else if let Some(rest) = l.strip_prefix("pitch ") {
@@ -380,6 +386,8 @@ struct ActiveSpin {
     speed: f32,
     shots: u32,
     prefix: Option<PathBuf>,
+    dump_dir: Option<PathBuf>,
+    dump_triggered: bool,
     next_shot_idx: u32,
     start_yaw: Option<f32>,
     prev_yaw: Option<f32>,
@@ -663,6 +671,19 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
             }
         }
         let progress = (spin.cum_deg * spin.want_sign).max(0.0);
+        if !spin.dump_triggered
+            && progress >= spin.target_abs_deg * 0.45
+            && let Some(ref ddir) = spin.dump_dir
+            && !super::dumper::is_dump_busy()
+        {
+            super::dumper::request_dump(ddir.clone());
+            spin.dump_triggered = true;
+            tracing::info!(
+                dir = %ddir.display(),
+                progress_deg = progress,
+                "RTXPT v2 triggered active-motion mid-spin GPU dump"
+            );
+        }
         if spin.shots > 0
             && let Some(ref pfx) = spin.prefix
         {
@@ -991,6 +1012,7 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
                 shots,
                 prefix,
                 speed,
+                dump_dir,
             } => {
                 let want_sign = if target_deg >= 0.0 { 1.0 } else { -1.0 };
                 let stick_sign = -want_sign;
@@ -1008,6 +1030,8 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
                     speed,
                     shots,
                     prefix,
+                    dump_dir,
+                    dump_triggered: false,
                     next_shot_idx: 0,
                     start_yaw: None,
                     prev_yaw: None,
@@ -1418,12 +1442,14 @@ flicker 8 C:/tmp/fl
                     shots: 8,
                     prefix: Some(PathBuf::from("C:/tmp/spin_neeat")),
                     speed: 0.8,
+                    dump_dir: None,
                 },
                 ControlCmd::Spin {
                     target_deg: -135.0,
                     shots: 0,
                     prefix: None,
                     speed: 0.75,
+                    dump_dir: None,
                 },
                 ControlCmd::Flicker {
                     frames: 8,

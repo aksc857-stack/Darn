@@ -97,6 +97,65 @@ inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float
     return true;
 }
 
+// Fast coherent hardware RT-core specular reflection distance trace (`rough < 0.65`) for
+// 100% dense, deterministic `u_SpecularHitT` across ALL modes (`NEE-AT`, `Balanced`, `UltraPerf`,
+// `ReSTIR`), glossy dielectrics, `CLEARCOAT`, `WETCOAT`, and mirrors/chrome — matching Stock's
+// dedicated reflection prepass with zero diffuse-lobe starvation or SHaRC negative-hitT wipeouts!
+inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 rayDir, bool hasFarTlas)
+{
+    float3 V = -rayDir;
+    float nDotV = dot(N, V);
+    if (nDotV < 0.02f)
+        N = normalize(N + V * (0.02f - nDotV));
+    float3 R = reflect(rayDir, N);
+    float rDotN = dot(R, N);
+    if (rDotN < 0.02f)
+        R = normalize(R + N * (0.02f - rDotN));
+
+    RayDesc rray;
+    rray.Origin = posW + N * clamp(distLen * 0.0005f, 0.005f, 0.06f);
+    rray.Direction = R;
+    rray.TMin = 0.015f;
+    rray.TMax = 250.0f;
+#if defined(DARNER_DXR12_OMM) && DARNER_DXR12_OMM
+    const uint rFlags = RAY_FLAG_CULL_BACK_FACING_TRIANGLES | 0x400u; // FORCE_OMM_2_STATE
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq;
+#else
+    const uint rFlags = RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
+    rq.TraceRayInline(SceneBVH, rFlags, 0xFFu, rray);
+    while (rq.Proceed())
+    {
+        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint cRoute = RageRouteIndex(
+                rq.CandidateInstanceContributionToHitGroupIndex(),
+                rq.CandidateGeometryIndex());
+            uint w0 = t_RageRouting.Load(cRoute * 116u);
+            // Skip invisible MLO portals (0x1000) and shadow-only cards (0x0A00)
+            if ((w0 & 0x1A00u) == 0u)
+                rq.CommitNonOpaqueTriangleHit();
+        }
+    }
+    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return max(rq.CommittedRayT(), 0.05f);
+    if (hasFarTlas)
+    {
+        rray.TMin = 100.0f;
+        rray.TMax = 4096.0f;
+        rq.TraceRayInline(FarSceneBVH, rFlags, 0xFAu, rray);
+        while (rq.Proceed())
+        {
+            if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                rq.CommitNonOpaqueTriangleHit();
+        }
+        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            return max(rq.CommittedRayT(), 100.0f);
+    }
+    return 65504.0f;
+}
+
 inline float3 Stage3EnvBRDFApprox2(float3 f0, float rough, float nDotV)
 {
     const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
@@ -196,6 +255,7 @@ void V2Stage3OpaqueOutCS(
             float coatRoughOut = curNR.w;
             float coatF0Add = 0.0f;
             float coatWOut = 0.0f;
+            float3 specTraceN = curNR.xyz;
             bool isClearcoatMat = (opMatId == 1u || (opMatId >= 13u && opMatId <= 17u));
             if (isClearcoatMat)
             {
@@ -228,6 +288,7 @@ void V2Stage3OpaqueOutCS(
                     coatWOut = wetCoat;
                     coatRoughOut = lerp(curNR.w, min(curNR.w, rWet), wetCoat);
                     coatF0Add = 0.025f * wetCoat;
+                    specTraceN = lerp(curNR.xyz, nWet, wetCoat);
                 }
             }
             if (coatWOut > 0.02f)
@@ -235,6 +296,33 @@ void V2Stage3OpaqueOutCS(
                 u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
                 sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
                 u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+            }
+            // Populate 100% dense deterministic specular reflection hitT for every glossy opaque
+            // pixel (`rough < 0.65`, matching Stock `specular_motion.rs` `ROUGH_RANGE = [0.45, 0.65]`).
+            // Skipped in `Mode::Reference` (`flags & 16u`) since Reference does not use DLSS-RR.
+            if ((flags & 16u) == 0u)
+            {
+                if (coatRoughOut < 0.65f)
+                {
+                    float3 sPosW;
+                    float sDist;
+                    float snLen2 = dot(specTraceN, specTraceN);
+                    if (snLen2 > 1e-6f && Stage3ReconstructPosW(px, hwDepth, sPosW, sDist))
+                    {
+                        Ray sCamRay = Bridge::computeCameraRay(px);
+                        bool sHasFarTlas = (flags & 8192u) != 0u;
+                        u_SpecularHitT[px] = Stage3TraceSpecHitT(
+                            sPosW, specTraceN * rsqrt(snLen2), sDist, sCamRay.dir, sHasFarTlas);
+                    }
+                    else
+                    {
+                        u_SpecularHitT[px] = 0.0f;
+                    }
+                }
+                else
+                {
+                    u_SpecularHitT[px] = 0.0f;
+                }
             }
         }
         if (matAuditHeatmap)

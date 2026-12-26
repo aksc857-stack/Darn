@@ -60,7 +60,7 @@ pub(crate) fn is_dump_active() -> bool {
 fn bytes_per_pixel(fmt: i32) -> Option<u32> {
     match fmt {
         2 => Some(16),                          // R32G32B32A32_FLOAT
-        10 | 17 => Some(8),                     // R16G16B16A16_FLOAT / R32G32_UINT
+        10 | 16 | 17 => Some(8),                // R16G16B16A16_FLOAT / R32G32_FLOAT / R32G32_UINT
         24 | 26 | 28 | 29 | 67 | 87 => Some(4), // R10G10B10A2 / R11G11B10 / R8G8B8A8 / R9G9B9E5 / B8G8R8A8
         34 | 41 | 40 => Some(4),                // R16G16_FLOAT / R32_FLOAT / D32_FLOAT
         45 => Some(4),                          // D32_FLOAT_S8X24 (plane 0 = R32_FLOAT)

@@ -136,17 +136,20 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     // Opaque pixel with neither water nor glass in front: keep Stage-3 albedo, normals, roughness,
-    // depth, and SSS guide intact, and compute curvature-corrected, normal-aware virtual specular
-    // motion vectors with a smooth roughness ramp (`smoothstep(0.35, 0.08, rough)`):
-    //   - Eliminates blocky square islands on rough/beveled props (`DenoiseSpecHitT` cross-normal bleed + binary `r < 0.25` cliff).
-    //   - Uses the exact optical mirror equation `d_eff = 1 / (2*kappa + 1/hitT)` so flat mirrors (`kappa ~ 0`)
-    //     keep exact planar `hitT`, while curved convex chrome (toaster `R ~ 0.2 m`, `hitT ~ 8 m`) gets exact
-    //     curved virtual image distance `d_i ~ R/2 ~ 0.10 m` instead of 10.35 m (eliminating >10 px/frame orbit boiling!).
+    // depth, and SSS guide intact, and compute Stock-parity virtual specular motion vectors
+    // matching `dlss/rr/specular_motion.rs`:
+    //   - `ROUGH_RANGE = [0.45, 0.65]` (`100%` virtual reflection MV up to `rough = 0.45`, ramping
+    //     smoothly into surface MV at `0.65` so semi-gloss floors, tables & clearcoat track cleanly!).
+    //   - 5x5 neighborhood filter of dense deterministic `u_SpecularHitT` with Stock's exact
+    //     `NoV`-adjusted grazing depth tolerance `(0.02 / max(nDotV, 0.15)) * hwDepth`, normal check
+    //     `dot(N, Nq) >= 0.90`, and sky-hit (`>= 65000`) majority vote -> `computeSkyMotionVector`.
+    //   - Pure planar virtual reflection distance (`surfDist + hitT`) with ZERO normal-map `smoothKappa`
+    //     collapse (unsigned `length(Nq - N)/dp` collapsed `4 m` flat-floor reflections to `8 cm`!).
     if (hwDepth > 0.0f && !waterInFront && !glassInFront)
     {
         float4 nr = u_RRNormalsAndRoughness[px];
         float rough = saturate(nr.w);
-        float specWeight = smoothstep(0.35f, 0.08f, rough);
+        float specWeight = smoothstep(0.65f, 0.45f, rough);
         if (specWeight <= 1e-3f)
         {
             u_RRSpecMotionVectors[px] = rawTitleMv;
@@ -165,24 +168,25 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             return;
         }
 
-        // Normal-aware 3x3 filter of `u_SpecularHitT` (`dot(N, Nq) >= 0.90` + 3% depth check)
-        // AND smooth macro curvature `kappa` (rejecting normal-map micro-bumps / 90-deg bevel edges
-        // via `dot(N, Nq) >= 0.88`, averaging valid cardinal neighbors instead of raw 1-px `max`,
-        // and fading `dp` smoothly via `smoothstep(0.40, 0.15, dp)` with zero distance cliff!).
+        Ray opaqueRay = Bridge::computeCameraRay(px);
+        float nDotV = abs(dot(N, -opaqueRay.dir));
+        // Reverse-Z `|dq - d| / d ~= |zq - z| / z`: exact match to Stock `specular_motion.rs:142`
+        // grazing-angle depth tolerance so flat floors keep vertical neighbors across 5x5!
+        float depthTol = hwDepth * (0.02f / max(nDotV, 0.15f));
+
         int2 maxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
         float hitTSum = 0.0f;
-        float hitTW = 0.0f;
-        float kappaSum = 0.0f;
-        float kappaW = 0.0f;
+        uint hitCnt = 0u;
+        uint farCnt = 0u;
         [unroll]
-        for (int dy = -1; dy <= 1; ++dy)
+        for (int dy = -2; dy <= 2; ++dy)
         {
             [unroll]
-            for (int dx = -1; dx <= 1; ++dx)
+            for (int dx = -2; dx <= 2; ++dx)
             {
                 int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
                 float dq = abs(t_RageDepth[q]);
-                if (!(dq > 0.0f) || abs(dq - hwDepth) > hwDepth * 0.03f)
+                if (!(dq > 0.0f) || abs(dq - hwDepth) > depthTol)
                     continue;
                 float4 nrq = u_RRNormalsAndRoughness[q];
                 float3 Nq = nrq.xyz;
@@ -190,48 +194,37 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 if (nqLen2 <= 1e-6f)
                     continue;
                 Nq *= rsqrt(nqLen2);
-                float nDotNq = dot(N, Nq);
-                if (nDotNq >= 0.90f)
+                if (dot(N, Nq) < 0.90f)
+                    continue;
+                float hq = u_SpecularHitT[q];
+                if (!isfinite(hq) || !(hq > 0.05f))
+                    continue;
+                if (hq >= 65000.0f)
                 {
-                    float hq = u_SpecularHitT[q];
-                    if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
-                    {
-                        float w = (dx == 0 && dy == 0) ? 2.0f : 1.0f;
-                        hitTSum += hq * w;
-                        hitTW += w;
-                    }
+                    ++farCnt;
                 }
-                if ((abs(dx) + abs(dy)) == 1 && nDotNq >= 0.88f)
+                else
                 {
-                    float3 posQ;
-                    float distQ;
-                    if (FinalizeReconstructPosAndDist(uint2(q), dq, posQ, distQ))
-                    {
-                        float dp = length(posQ - posW);
-                        float dpFade = smoothstep(0.40f, 0.15f, dp);
-                        if (dp > 1e-4f && dpFade > 1e-3f)
-                        {
-                            float dn = length(Nq - N);
-                            kappaSum += min(dn / dp, 6.0f) * dpFade;
-                            kappaW += 1.0f;
-                        }
-                    }
+                    hitTSum += hq;
+                    ++hitCnt;
                 }
             }
         }
 
-        if (hitTW <= 0.0f)
+        if (farCnt > hitCnt)
+        {
+            float2 skyMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+            u_RRSpecMotionVectors[px] = lerp(rawTitleMv, skyMv, specWeight);
+            return;
+        }
+        if (hitCnt == 0u)
         {
             u_RRSpecMotionVectors[px] = rawTitleMv;
             return;
         }
 
-        float hitT = hitTSum / hitTW;
-        float smoothKappa = (kappaW > 0.0f) ? (kappaSum / kappaW) : 0.0f;
-        // Exact optical mirror equation: `1 / d_eff = 2 * kappa + 1 / d_o`.
-        float dEff = rcp(2.0f * smoothKappa + rcp(max(hitT, 1e-3f)));
-        Ray opaqueRay = Bridge::computeCameraRay(px);
-        float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + dEff);
+        float hitT = hitTSum / float(hitCnt);
+        float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + hitT);
         float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
         u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv, specWeight);
         return;
@@ -265,10 +258,13 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             glassRough = max(glassRough, saturate(stage3NR.w));
 
         float nDotV = saturate(dot(glassNorm, -camRay.dir));
-        float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, glassRough * glassRough, nDotV);
-        // Match Stock `dlss/rr/glass.rs:216-220`: keep `specGuide >= 0.25 * (1 - frosted)` on smooth
-        // smoked glass (e.g. microwave door, F0 = 0.04) so DLSS-RR reliably tracks `SpecularMvec`.
-        float glassSpecFloor = 0.25f * (1.0f - smoothstep(0.45f, 0.75f, glassRough));
+        // Match Stock `dlss/rr/glass.rs:214-222`: zero non-frosted glass smudge roughness (`<= 0.45`)
+        // in the DLSS-RR normal/roughness guide so smudges (on `DLSS.TransparencyLayer`) never blur
+        // mirror reflections, and keep `specGuide >= 0.25 * (1 - frosted)` for crisp SpecularMvec tracking.
+        float glassFrosted = smoothstep(0.45f, 0.75f, glassRough);
+        float rrGlassRough = isFrostedCoplanar ? glassRough : (glassRough * glassFrosted);
+        float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, rrGlassRough * rrGlassRough, nDotV);
+        float glassSpecFloor = 0.25f * (1.0f - glassFrosted);
         specGuide = max(specGuide, glassSpecFloor.xxx);
 
         float2 glassSpecMv = rawTitleMv;
@@ -279,11 +275,11 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
             float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
             glassSpecMv = glassPaneMv;
-            // Depth-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`) to stabilize glass SpecularMvec.
+            // Depth-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`) with Stock sky-hit majority vote.
             int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
             float ghSum = 0.0f;
             float ghW = 0.0f;
-            bool anySkyHit = false;
+            float gFarW = 0.0f;
             [unroll]
             for (int gdy = -1; gdy <= 1; ++gdy)
             {
@@ -296,20 +292,20 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     if ((gwq.x & 0xFFFFFFu) == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > glassDepth * 0.03f)
                         continue;
                     float hq = t_RageGlassTrans[gq].r;
+                    float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
                     if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
                     {
-                        float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
                         ghSum += hq * w;
                         ghW += w;
                     }
-                    else if (isfinite(hq) && hq >= 65000.0f && gdx == 0 && gdy == 0)
+                    else if (isfinite(hq) && hq >= 65000.0f)
                     {
-                        anySkyHit = true;
+                        gFarW += w;
                     }
                 }
             }
-            float gh = (ghW > 0.0f) ? (ghSum / ghW) : (anySkyHit ? 65504.0f : 0.0f);
-            float reflWeight = smoothstep(0.35f, 0.08f, glassRough);
+            float gh = (gFarW > ghW) ? 65504.0f : ((ghW > 0.0f) ? (ghSum / ghW) : 0.0f);
+            float reflWeight = smoothstep(0.65f, 0.45f, glassRough);
             if (reflWeight > 1e-3f && isfinite(gh) && gh > 1e-3f && gh < 65000.0f)
             {
                 glassSpecHitT = gh;
@@ -342,7 +338,7 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol) * 0.5f, 1.0f);
         }
         u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
-        u_RRNormalsAndRoughness[px] = float4(glassNorm, glassRough);
+        u_RRNormalsAndRoughness[px] = float4(glassNorm, rrGlassRough);
         u_RRSpecMotionVectors[px] = glassSpecMv;
         u_SpecularHitT[px] = glassSpecHitT;
         u_RRSssGuide[px] = 0.0f;

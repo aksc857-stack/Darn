@@ -1631,44 +1631,34 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     bool arch2aDirectSunSpec = (flags & 65536u) != 0u;
     bool hasWaterHist = !isRefMode && ((flags & 1048576u) != 0u);
 
-    // Pre-validate Frame N-1 temporal water reflection history (`t20` = `water_refl_hist[prev]`,
-    // `t34` = `water_depth_hist[prev]`) BEFORE tracing so disoccluded/first-frame aerial ocean
-    // pixels automatically trace 2 stratified R2 samples for instant grain-free convergence!
-    bool histValid = false;
-    float3 prevRad = float3(0.0f, 0.0f, 0.0f);
-    float prevHitT = 65504.0f;
-    bool histMoving = false;
+    // Lightweight surface disocclusion check BEFORE tracing so newly uncovered water traces 2 spp;
+    // actual temporal EMA reprojection below uses the VIRTUAL reflection point (`waterDist + minHitT`)
+    // so history aligns 1:1 with DLSS-RR's virtual `GBuffer.SpecularMvec` during camera rotation!
+    bool surfHistValid = false;
+    bool surfMoving = false;
     if (hasWaterHist)
     {
-        float4 prevClip = mul(float4(waterPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
-        if (prevClip.w > 1e-4f)
+        float4 surfPrevClip = mul(float4(waterPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        if (surfPrevClip.w > 1e-4f)
         {
-            float3 prevNdc = prevClip.xyz / prevClip.w;
-            float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
-            if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
+            float3 sNdc = surfPrevClip.xyz / surfPrevClip.w;
+            float2 sUv = float2(sNdc.x * 0.5f + 0.5f, 0.5f - sNdc.y * 0.5f);
+            if (all(sUv >= 0.0f) && all(sUv < 1.0f))
             {
                 uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
-                uint2 prevPx = min(uint2(prevUv * g_Const.view.viewportSize), maxPx);
-                float prevD = t_WaterHitT[prevPx];
-                float4 prevHist = t_RageAlbedo[prevPx];
-                float histExpRatio = asfloat(g_MiniConst.params1.x);
-                if (!isfinite(histExpRatio) || histExpRatio <= 1e-4f || histExpRatio > 1e4f)
-                    histExpRatio = 1.0f;
-                if (prevD > 0.0f && isfinite(prevD)
-                    && abs(prevD - prevNdc.z) <= max(prevD * 0.05f, 1e-5f)
-                    && all(isfinite(prevHist)))
+                uint2 sPx = min(uint2(sUv * g_Const.view.viewportSize), maxPx);
+                float prevD = t_WaterHitT[sPx];
+                if (prevD > 0.0f && isfinite(prevD) && abs(prevD - sNdc.z) <= max(prevD * 0.05f, 1e-5f))
                 {
-                    prevRad = max(prevHist.rgb * histExpRatio, 0.0f.xxx);
-                    prevHitT = prevHist.a;
-                    float2 pxMove = abs(float2(prevPx) - float2(px));
-                    histMoving = (pxMove.x + pxMove.y) > 0.75f;
-                    histValid = true;
+                    surfHistValid = true;
+                    float2 pxMove = abs(sUv * g_Const.view.viewportSize - (float2(px) + 0.5f.xx));
+                    surfMoving = (pxMove.x + pxMove.y) > 0.75f;
                 }
             }
         }
     }
 
-    uint spp = isRefMode ? 16u : (histValid ? 1u : 2u);
+    uint spp = isRefMode ? 16u : (surfHistValid ? 1u : 2u);
     uint frameIdx = g_Const.ptConsts.frameIndex;
     float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 63u) * 0.754877666f);
     float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 63u) * 0.569840291f);
@@ -1697,19 +1687,44 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (maxC > ffCap)
         avgRad *= ffCap / maxC;
 
-    // Port retail `441c0b3940ddfa2d` (`CS_TemporalResolveWater`) depth-validated temporal EMA +
-    // firefly suppression + `hitT` smoothing so sunlit aerial & canal water never grains/sparkles!
-    if (histValid)
+    // Virtual-point reprojected temporal EMA for water reflections (matching DLSS-RR's virtual
+    // `SpecularMvec` parallax instead of surface-locking `waterPosW`!). Uses bilinear sampling and
+    // responsive moving alpha so smooth moving water never trails or fights DLSS-RR.
+    if (hasWaterHist && surfHistValid)
     {
-        float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
-        float curLum = dot(avgRad, float3(0.2126f, 0.7152f, 0.0722f));
-        float softCap = max(prevLum * 5.0f + 0.5f, 8.0f);
-        if (curLum > softCap)
-            avgRad *= softCap / max(curLum, 1e-5f);
-        float alpha = histMoving ? 0.24f : 0.12f;
-        avgRad = lerp(prevRad, avgRad, alpha);
-        if (prevHitT > 0.0f && prevHitT < 65000.0f && minHitT > 0.0f && minHitT < 65000.0f)
-            minHitT = lerp(prevHitT, minHitT, histMoving ? 0.35f : 0.20f);
+        float3 virtWaterPosW = (minHitT > 0.0f && minHitT < 65000.0f)
+            ? (camRay.origin + camRay.dir * (waterDist + minHitT))
+            : (camRay.origin + camRay.dir * 50000.0f);
+        float4 prevClip = mul(float4(virtWaterPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        if (prevClip.w > 1e-4f)
+        {
+            float3 prevNdc = prevClip.xyz / prevClip.w;
+            float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
+            if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
+            {
+                uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
+                uint2 prevPx = min(uint2(prevUv * g_Const.view.viewportSize), maxPx);
+                float prevWaterD = t_WaterHitT[prevPx];
+                float4 prevHist = t_RageAlbedo.SampleLevel(s_LinearClampSampler, prevUv, 0.0f);
+                float histExpRatio = asfloat(g_MiniConst.params1.x);
+                if (!isfinite(histExpRatio) || histExpRatio <= 1e-4f || histExpRatio > 1e4f)
+                    histExpRatio = 1.0f;
+                if (prevWaterD > 0.0f && isfinite(prevWaterD) && all(isfinite(prevHist)))
+                {
+                    float3 prevRad = max(prevHist.rgb * histExpRatio, 0.0f.xxx);
+                    float prevHitT = prevHist.a;
+                    float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float curLum = dot(avgRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float softCap = max(prevLum * 5.0f + 0.5f, 8.0f);
+                    if (curLum > softCap)
+                        avgRad *= softCap / max(curLum, 1e-5f);
+                    float alpha = surfMoving ? ((rough <= 0.15f) ? 0.72f : 0.45f) : 0.14f;
+                    avgRad = lerp(prevRad, avgRad, alpha);
+                    if (prevHitT > 0.0f && prevHitT < 65000.0f && minHitT > 0.0f && minHitT < 65000.0f)
+                        minHitT = lerp(prevHitT, minHitT, surfMoving ? 0.65f : 0.20f);
+                }
+            }
+        }
     }
 
     u_SecondarySurfacePositionNormal[px] = float4(avgRad, minHitT);
@@ -2084,12 +2099,19 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     if (maxC > ffCap)
         sampleRad *= ffCap / maxC;
 
-    // Ping-pong depth- and roughness-validated temporal EMA for forward glass reflections
-    // (`t28` = `prev_glass_refl_hist`, `t32` = `prev_glass_depth_hist`, `u60` = curr refl hist,
-    // `u66` = curr depth hist): eliminates boiling on frosted/rough windows & microwave doors!
+    float curHitT = (hitTCnt > 0.0f) ? (hitTSum / hitTCnt) : 65504.0f;
+
+    // Virtual-point reprojected temporal EMA for forward glass reflections (`t28` = `prev_glass_refl_hist`,
+    // `t32` = `prev_glass_depth_hist`, `u60` = curr refl hist, `u66` = curr depth hist):
+    // Reprojects along the VIRTUAL reflection point (`glassDist + curHitT`) with bilinear filtering
+    // instead of surface-locking `glassPosW`, eliminating horizontal double-image smearing on sliding
+    // glass doors & windows during camera rotation while aligning 1:1 with DLSS-RR `SpecularMvec`!
     if (hasGlassHist)
     {
-        float4 prevClip = mul(float4(glassPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        float3 virtGlassPosW = (curHitT < 65000.0f)
+            ? (camRay.origin + camRay.dir * (glassDist + curHitT))
+            : (camRay.origin + camRay.dir * 50000.0f);
+        float4 prevClip = mul(float4(virtGlassPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
         if (prevClip.w > 1e-4f)
         {
             float3 prevNdc = prevClip.xyz / prevClip.w;
@@ -2099,12 +2121,14 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
                 uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
                 uint2 prevPx = min(uint2(prevUv * g_Const.view.viewportSize), maxPx);
                 float prevD = t_RageWaterDepth[prevPx];
-                float4 prevHist = t_RageStockColor[prevPx];
+                float4 prevHist = t_RageStockColor.SampleLevel(s_LinearClampSampler, prevUv, 0.0f);
                 float expRatio = asfloat(g_MiniConst.params1.x);
                 if (!isfinite(expRatio) || expRatio <= 1e-4f || expRatio > 1e4f)
                     expRatio = 1.0f;
+                // Require previous pixel to be a glass surface at a compatible pane depth (loose 12%
+                // tolerance accounts for parallax walking across a slanted pane) & similar roughness.
                 if (prevD > 0.0f && isfinite(prevD)
-                    && abs(prevD - prevNdc.z) <= max(prevD * 0.03f, 1e-5f)
+                    && abs(prevD - glassDepth) <= max(glassDepth * 0.12f, 1e-4f)
                     && all(isfinite(prevHist))
                     && abs(prevHist.a - glassRough) < 0.15f)
                 {
@@ -2114,11 +2138,13 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
                     float softCap = max(prevLum * 6.0f + 0.5f, 8.0f);
                     if (curLum > softCap)
                         sampleRad *= softCap / max(curLum, 1e-5f);
-                    float2 pxMove = abs(float2(prevPx) - float2(px));
+                    float2 pxMove = abs(prevUv * g_Const.view.viewportSize - (float2(px) + 0.5f.xx));
                     bool moving = (pxMove.x + pxMove.y) > 0.75f;
+                    // On smooth moving glass, let DLSS-RR (which has exact virtual `SpecularMvec`)
+                    // own temporal accumulation so reflections stay razor-crisp with zero trailing!
                     float alpha = (glassRough > 0.06f)
-                        ? (moving ? 0.22f : 0.10f)
-                        : (moving ? 0.40f : 0.18f);
+                        ? (moving ? 0.50f : 0.12f)
+                        : (moving ? 0.85f : 0.22f);
                     sampleRad = lerp(prevRad, sampleRad, alpha);
                 }
             }
@@ -2128,7 +2154,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     u_SecondarySurfacePositionNormal[px] = float4(sampleRad, glassRough);
     u_GlassDepthHistOut[px] = glassDepth;
     u_WaterReflRgb9e5[px] = EncodeRageRgb9e5(sampleRad);
-    u_WaterHitTOut[px] = (hitTCnt > 0.0f) ? (hitTSum / hitTCnt) : 65504.0f;
+    u_WaterHitTOut[px] = curHitT;
 }
 
 // 1-thread per-frame camera sealed-MLO canopy probe (`u_ProbeBuffer[252]` = 0 or 1):
