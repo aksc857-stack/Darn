@@ -21,17 +21,17 @@ pub(super) fn requested() -> bool {
 struct Scenes {
     frame: u64,
     addresses: [u64; 2],
-    builds: [u64; 2],
+    allocations: [u64; 2],
 }
 
 impl Scenes {
-    fn current(self, frame: u64, builds: [u64; 2]) -> bool {
-        self.frame == frame && !builds.contains(&0) && self.builds == builds
+    fn current(self, frame: u64, allocations: [u64; 2]) -> bool {
+        self.frame == frame && !allocations.contains(&0) && self.allocations == allocations
     }
 }
 
-fn generation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
-    addresses.map(|a| r.rays.at(a).and_then(|(_, b)| b).map_or(0, |b| b.generation))
+fn allocation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
+    addresses.map(|a| r.rays.at(a).and_then(|(_, b)| b).map_or(0, |b| if b.instances > 0 { b.allocation } else { 0 }))
 }
 
 pub(in crate::render) struct Lighting {
@@ -78,7 +78,7 @@ impl Lighting {
         *saved = Some(Scenes {
             frame,
             addresses,
-            builds: generation(r, addresses),
+            allocations: allocation(r, addresses),
         });
     }
 
@@ -142,7 +142,7 @@ impl Lighting {
         }
         let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
         let missing = found.missing(frame, size);
-        let valid = scene.is_some_and(|s| s.current(frame, generation(r, s.addresses)));
+        let valid = scene.is_some_and(|s| s.current(frame, allocation(r, s.addresses)));
         let simulated = self.exercise && frame % 240 < 60;
         {
             let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,7 +156,7 @@ impl Lighting {
             c[9] += u32::from(reset || simulated);
             if c[0] % 300 == 0 {
                 tracing::info!(
-                    "VIPT lighting: frame={frame} accepted={} counts [RR, absent, old, rebuild, camera, surfaces, mirrored, glass, water, reset, busy, race, submitted]={:?}",
+                    "VIPT lighting: frame={frame} accepted={} counts [RR, absent, old, reallocated, camera, surfaces, mirrored, glass, water, reset, busy, race, submitted]={:?}",
                     self.made.load(Relaxed),
                     *c
                 );
@@ -168,7 +168,10 @@ impl Lighting {
         let Some(scene) = scene.filter(|_| valid) else {
             return self.stock(1, "no current pair of built near scenes", frame);
         };
-        if missing != 0 {
+        // Only camera and opaque MRTs are required for our secondary rays.
+        // The guide textures are generated anew on *this* list. A stale
+        // mirror/overlay descriptor must never supply a PT hit distance.
+        if missing & 3 != 0 {
             return self.stock(2, "incomplete current RR inputs", frame);
         }
         let exposure = if exposure == 0.0 { 1.0 } else { exposure };
@@ -202,12 +205,13 @@ impl Lighting {
                 return self.stock(6, &why, frame);
             }
         };
-        if !scene.current(r.space.frames(), generation(r, scene.addresses)) || !r.lists.retain_light(pair, keep.clone()) {
-            return self.stock(7, "frame or build changed before recording", frame);
+        if !scene.current(r.space.frames(), allocation(r, scene.addresses)) || !r.lists.retain_light(pair, keep.clone()) {
+            return self.stock(7, "frame or allocation changed before recording", frame);
         }
         let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
-        let words = found.lighting_words(size, frame as u32, exposure);
-        // The title already consumed the builds for the lighting feeding
+        let mut words = found.lighting_words(size, frame as u32, exposure);
+        words[15] = u32::from(missing == 0);
+        // The title already consumed the allocations for the lighting feeding
         // this upscaler. Order the inline reads after AS writes in this list.
         rays::barrier(list);
         self.counts.lock().unwrap_or_else(|e| e.into_inner())[12] += 1;
@@ -291,15 +295,30 @@ impl Slot {
 mod tests {
     use super::*;
     #[test]
-    fn only_current_frame_and_both_builds_are_valid() {
+    fn in_place_rebuild_keeps_the_allocation_but_reuse_does_not() {
+        let top = |allocation| rays::Built {
+            allocation,
+            instances: 2,
+            flags: 0,
+            sum: 0,
+            small: false,
+        };
+        let original = top(1).in_allocation(None);
+        assert_eq!(top(2).in_allocation(Some(original)).allocation, 1);
+        assert_eq!(top(3).in_allocation(None).allocation, 3);
+        assert_eq!(top(0).in_allocation(Some(original)).allocation, 0);
+    }
+
+    #[test]
+    fn only_current_frame_and_both_allocations_are_valid() {
         let scenes = Scenes {
             frame: 12,
             addresses: [256, 512],
-            builds: [3, 9],
+            allocations: [3, 9],
         };
         assert!(scenes.current(12, [3, 9]));
-        for (frame, builds) in [(13, [3, 9]), (11, [3, 9]), (12, [3, 10]), (12, [4, 9]), (12, [0, 9])] {
-            assert!(!scenes.current(frame, builds));
+        for (frame, allocations) in [(13, [3, 9]), (11, [3, 9]), (12, [3, 10]), (12, [4, 9]), (12, [0, 9])] {
+            assert!(!scenes.current(frame, allocations));
         }
     }
 }

@@ -119,10 +119,10 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 d = cosineSample(n,evenly(id,tick));
         // cos/pi divided by the sampling PDF is one for the diffuse lobe.
         diff = shown(o,d,intersect(o,d));
-        if (nr.w < 0.4) {
-            float3 r = reflect(-eye,n);
-            mir = shown(o,r,intersect(o,r));
-        }
+        float3 r = reflect(-eye,n);
+        float distance = intersect(o,r);
+        if (nr.w < 0.4) mir = shown(o,r,distance);
+        mir.w = distance > 0 ? distance : 65504;
     }
     diffuseRay[id] = diff;
     mirrorRay[id] = mir;
@@ -140,7 +140,7 @@ RWTexture2D<float> hitOut : register(u4);
 void main(uint2 id : SV_DispatchThreadID) {
     if (any(id >= size)) return;
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
-    float dist = distanceIn[id];
+    float dist = flags != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
         float z = linearDepth(id);
         float3 sum = 0;
