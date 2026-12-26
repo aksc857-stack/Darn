@@ -629,3 +629,49 @@ fn the_light_under_skin_is_what_its_draws_added() {
     assert!(scatters(Some(0xe070_816c_3b88_9df0)) && !scatters(Some(1)) && !scatters(None));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
+
+// A miss in the extra lighting pass must not erase a current engine hit.
+// Run the actual resolve twice with the same R16_FLOAT inputs and only
+// change whether the engine guide is current.
+#[cfg(feature = "vipt")]
+#[test]
+fn vipt_resolve_keeps_a_current_specular_distance_on_miss() {
+    let Some(gpu) = Gpu::get() else { return };
+    let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RESOLVE.dxil"));
+    let mut resolve = Pass::new(&gpu.device, code, 20, 9, 5).unwrap();
+    let rgba = FORMATS[0];
+    let scalar = FORMATS[3];
+    let face = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let input = [rgba, scalar, rgba, rgba, rgba, scalar, face, rgba, rgba];
+    let output = [rgba, rgba, rgba, rgba, scalar];
+    let sources = input.map(|f| texture(&gpu.device, SIZE, f).unwrap());
+    let targets = output.map(|f| texture(&gpu.device, SIZE, f).unwrap());
+    for (i, t) in sources.iter().enumerate() {
+        fill_wide(&gpu, t, input[i], |x, _| match i {
+            1 => 0x3c00u16.to_le_bytes().to_vec(), // depth 1
+            4 => halves([0x3c00, 0, 0, 0x3c00]), // +X, roughness 1
+            5 => 0x4700u16.to_le_bytes().to_vec(), // stock hit 7
+            6 => vec![0, 255, 15, 128], // same normal, packed as oct24
+            8 => halves([0, 0, 0, if x == 0 { 0x7bff } else { 0x4000 }]), // miss, hit 2
+            _ => halves([0; 4]),
+        });
+    }
+    let reads: [_; 9] = std::array::from_fn(|i| Some((&sources[i], input[i])));
+    let writes: [_; 5] = std::array::from_fn(|i| (&targets[i], output[i]));
+    for (current, expected) in [(1, 7.0), (0, 65504.0)] {
+        let mut words = [0; 20];
+        words[..2].copy_from_slice(&SIZE);
+        words[3] = 1f32.to_bits();
+        words[15] = current;
+        words[16] = 1f32.to_bits();
+        gpu.run(|list| {
+            sources.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
+            targets.iter().for_each(|t| turn(list, t, Is::Home, Is::Written));
+            resolve.run(&gpu.device, list, &words, &reads, &writes, SIZE.map(|s| s.div_ceil(8)));
+            targets.iter().for_each(|t| turn(list, t, Is::Written, Is::Home));
+            sources.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
+        });
+        let value = numbers(&gpu, &targets[4], scalar, 2);
+        assert_eq!((value(0, 0)[0], value(1, 0)[0]), (expected, 2.0));
+    }
+}
