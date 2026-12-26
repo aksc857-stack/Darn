@@ -261,7 +261,7 @@ type Matrix = [[f32; 4]; 4];
 pub(super) struct View {
     /// From the world's axes to the camera's, and back.
     turned: Matrix,
-    pub(super) back: Matrix,
+    back: Matrix,
     eye: [f32; 3],
     /// By how much the picture is moved.
     jitter: [f32; 2],
@@ -380,13 +380,13 @@ pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
 /// The draw that writes how everything moved: its programs.
 pub(super) const MOVED: [u64; 2] = [0x4adc_feaa_24ae_6450, 0x9ab9_6b7a_002d_6ac8];
 /// Dispatches that trace what is mirrored.
-const TRACED: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xfd83_93c7_f4e0_e3da];
+pub(super) const TRACED: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xfd83_93c7_f4e0_e3da];
 /// What reads the traced light: a draw's program before its pixels, those of its pixels, and a dispatch.
 const FILTERED: u64 = 0x66d4_8483_2187_660b;
 const FILTERED_PIXELS: [u64; 2] = [0xb0b1_3939_3368_8a5a, 0x791a_92af_b55b_daf6];
-const FILTERED_GROUPS: u64 = 0x6338_1c32_50b2_87fa;
+pub(super) const FILTERED_GROUPS: u64 = 0x6338_1c32_50b2_87fa;
 /// Where depth is among what every program can read.
-const DEPTH: (u8, u32) = (0, 94);
+pub(super) const DEPTH: (u8, u32) = (0, 94);
 
 impl Recorder {
     /// The last draw or dispatch may be one of those that say something of the camera or of traced light.

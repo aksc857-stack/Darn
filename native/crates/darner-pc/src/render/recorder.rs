@@ -1131,7 +1131,7 @@ impl Recorder {
             self.tally.draws += 1;
             #[cfg(feature = "vipt-probe")]
             if r.probe.is_some() {
-                self.probe_camera();
+                self.probe_camera(Pipe::Graphics);
             }
             if rr::on() {
                 self.tell_of_rays(Pipe::Graphics);
@@ -1282,10 +1282,12 @@ impl Recorder {
             self.worked = true;
             self.tally.dispatches += 1;
             #[cfg(feature = "vipt-probe")]
-            if let Some(probe) = &r.probe
-                && self.hashes()[0] == Some(vipt::TRACE)
-            {
-                self.probe_trace(probe, &list, &made.plan);
+            if let Some(probe) = &r.probe {
+                if self.hashes()[0] == Some(vipt::TRACE) {
+                    self.probe_trace(probe, &list, &made.plan);
+                } else {
+                    self.probe_camera(pipe);
+                }
             }
             if rr::on() {
                 self.tell_of_rays(pipe);
