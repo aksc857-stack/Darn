@@ -54,32 +54,40 @@ impl Inputs {
             return None;
         }
         if frame != self.frame {
+            // Different lists can be recorded in either order. Never delay the
+            // trace or keep GPU addresses while waiting for the camera.
+            if self.recorded {
+                self.report_inputs();
+            }
             *self = Self { frame, ..Default::default() };
         }
-        (!self.recorded).then_some(self)
+        Some(self)
     }
 
-    fn words(&self) -> Option<[u32; 16]> {
-        let Picture { depth, size: [w, h], .. } = self.picture?;
-        let (id, view) = self.camera?;
-        if depth != id || w == 0 || h == 0 {
-            return None;
+    fn report_inputs(&self) {
+        let frame = self.frame;
+        if let Some(Picture { depth, size: [w, h], surfaces }) = self.picture
+            && let Some((id, view)) = self.camera
+            && id == depth
+            && w != 0
+            && h != 0
+        {
+            tracing::info!(
+                "VIPT probe: inputs frame={frame} size={w}x{h} depth={depth} surfaces={surfaces:?} projection={:.3},{:.3}",
+                view.projection[0][0],
+                view.projection[1][1]
+            );
+        } else if frame % 60 == 0 {
+            tracing::info!(
+                "VIPT probe: incomplete frame={frame} depth={:?} camera={:?}",
+                self.picture.map(|p| p.depth),
+                self.camera.map(|c| c.0)
+            );
         }
-        // Camera-relative scene. Undo projection, then camera rotation, as in
-        // rr/motion.rs. Unjittered directions, no title resources read by our shader.
-        let mut words = [0; 16];
-        words[..4].copy_from_slice(&[self.frame as u32, (self.frame >> 32) as u32, w, h]);
-        let scale = [view.projection[0][0].recip(), view.projection[1][1].recip(), -1.0];
-        for i in 0..3 {
-            for j in 0..3 {
-                let v = view.back[i][j] * scale[i];
-                if !v.is_finite() {
-                    return None;
-                }
-                words[4 + 4 * i + j] = v.to_bits();
-            }
-        }
-        Some(words)
+    }
+
+    fn trace(&mut self, frame: u64) -> Option<&mut Self> {
+        self.at(frame).filter(|input| !input.recorded)
     }
 }
 
@@ -103,7 +111,7 @@ impl Probe {
     }
 
     pub(super) fn targets(&self, formats: &[u32], bound: &[Bound], frame: u64) {
-        if formats != rr::SURFACES || bound.len() != 7 {
+        if formats != rr::SURFACES || bound.len() < 7 {
             return;
         }
         let depth = &bound[6].tex;
@@ -123,20 +131,31 @@ impl Probe {
 
 impl Recorder {
     /// # Safety
-    /// Immediately after a draw as in tell_of_rays. Never populate RR's own history.
-    pub(super) unsafe fn probe_camera(&mut self) {
-        let [None, Some(v), Some(p)] = self.hashes() else { return };
-        if [v, p] != rr::MOVED && [p, v] != rr::MOVED {
-            return;
-        }
+    /// Immediately after a draw or dispatch, as in tell_of_rays. Never populate RR's own history.
+    pub(super) unsafe fn probe_camera(&mut self, pipe: Pipe) {
+        let entry = match self.hashes() {
+            [None, Some(v), Some(p)] if [v, p] == rr::MOVED || [p, v] == rr::MOVED => 1,
+            [Some(c), ..] if rr::TRACED.contains(&c) => 18,
+            [Some(rr::FILTERED_GROUPS), ..] => 11,
+            _ => return,
+        };
         let r = self.shared();
         let Some(probe) = &r.probe else { return };
         let frame = r.space.frames();
-        // SAFETY: the same constants and lifetime as rr::Recorder::tell_of_rays.
-        let Some(Says::Constant { address, size }) = (unsafe { self.says(Pipe::Graphics, 1, 1) }) else {
+        // SAFETY: the same constants and lifetime as Recorder::tell_of_rays.
+        let Some(Says::Constant { address, size }) = (unsafe { self.says(pipe, 1, entry) }) else {
             return;
         };
-        let Some(depth) = self.bound_depth() else { return };
+        let depth = if pipe == Pipe::Graphics {
+            self.bound_depth()
+        } else {
+            // SAFETY: the last dispatch's depth SRV from the same table as in RR.
+            let Some(Says::Shader { resource, .. }) = (unsafe { self.says(pipe, rr::DEPTH.0, rr::DEPTH.1) }) else {
+                return;
+            };
+            r.textures.get(resource.object)
+        };
+        let Some(depth) = depth else { return };
         let mut bytes = [0; rr::VIEW];
         // SAFETY: read checks backing, and the destination has exactly VIEW bytes.
         if size as usize >= rr::VIEW
@@ -159,19 +178,13 @@ impl Recorder {
         }
         let frame = r.space.frames();
         let mut inputs = probe.inputs();
-        let Some(input) = inputs.at(frame) else { return };
+        let Some(input) = inputs.trace(frame) else { return };
         let scenes = near(&stage.structures, &self.sets[1], r.rays.nothing, |address| {
             Some(r.rays.at(address)?.1?.instances)
         });
-        let (Some((addresses, counts)), Some(words), Some(picture)) = (scenes, input.words(), input.picture) else {
+        let Some((addresses, counts)) = scenes else {
             if !input.reported && frame % 60 == 0 {
-                tracing::info!(
-                    "VIPT probe: skipped frame={frame} near={} views={:?} depth={:?} camera={:?}",
-                    scenes.is_some(),
-                    stage.structures,
-                    input.picture.map(|p| p.depth),
-                    input.camera.map(|c| c.0)
-                );
+                tracing::info!("VIPT probe: skipped frame={frame} missing near TLAS or bindings");
                 input.reported = true;
             }
             return;
@@ -195,7 +208,6 @@ impl Recorder {
             _pass: pass.clone(),
             slot: slot.clone(),
             frame,
-            picture,
             counts,
         };
         if !r.lists.retain_probe(open.number, sample) {
@@ -203,7 +215,7 @@ impl Recorder {
         }
         input.recorded = true;
         drop(inputs);
-        pass.record(list, slot, words, addresses);
+        pass.record(list, slot, [frame as u32, (frame >> 32) as u32], addresses);
         // As for estimate::forget_state, invalidate cached PSO and compute arguments.
         self.state = 0;
         self.sets[1].anew(0);
@@ -248,14 +260,14 @@ impl Pass {
         Ok(Self { signature, pipeline, slots })
     }
 
-    fn record(&self, list: &ID3D12GraphicsCommandList7, slot: &Slot, words: [u32; 16], addresses: [u64; 2]) {
+    fn record(&self, list: &ID3D12GraphicsCommandList7, slot: &Slot, words: [u32; 2], addresses: [u64; 2]) {
         // SAFETY: the stock dispatch just read both TLAS on this list. No
         // changes to heap or to the engine's resources. The list retains the
         // PSO and this exclusive slot through its own completion fence.
         unsafe {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.pipeline);
-            list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, addresses[0]);
             list.SetComputeRootShaderResourceView(2, addresses[1]);
             list.SetComputeRootUnorderedAccessView(3, slot.output.GetGPUVirtualAddress());
@@ -287,7 +299,6 @@ pub(crate) struct Sample {
     _pass: Arc<Pass>,
     slot: Arc<Slot>,
     frame: u64,
-    picture: Picture,
     counts: [u32; 2],
 }
 
@@ -329,9 +340,8 @@ impl Sample {
             tracing::warn!("VIPT probe: invalid GPU results frame={frame}");
             return;
         };
-        let Picture { depth, size: [w, h], surfaces } = self.picture;
         tracing::info!(
-            "VIPT probe: verified frame={frame} size={w}x{h} depth={depth} surfaces={surfaces:?} instances={:?} hits={a},{b} misses={},{}",
+            "VIPT probe: verified frame={frame} instances={:?} hits={a},{b} misses={},{}",
             self.counts,
             RAYS - a,
             RAYS - b
@@ -388,9 +398,10 @@ mod tests {
             size: [720, 480],
             surfaces: [2, 3, 4],
         });
-        assert!(now.words().is_none());
+        assert!(now.camera.is_none());
         now.recorded = true;
-        assert!(inputs.at(45).is_none());
+        assert!(inputs.trace(45).is_none());
+        assert!(inputs.at(45).unwrap().picture.is_some());
         assert!(inputs.at(46).unwrap().picture.is_none());
         assert!(inputs.at(45).is_none());
     }
