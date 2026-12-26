@@ -66,6 +66,7 @@ struct RageLightClipData
     float4 goboProjUv;
     uint4 goboMeta;
     float4 motionMeta;
+    uint4 areaMeta;
 };
 
 ByteAddressBuffer t_LiveLightRecs : register(t0);
@@ -187,6 +188,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
 
     PatchLocalLightMeta m = t_PatchMeta[tid];
+    uint lightIdx = g_EnvLightOffset + m.analyticIdx;
+    bool hasClip = (m.clipIdx != 0xFFFFFFFFu) && ((g_Flags & 1u) != 0u);
+    float3 eyeWorld = float3(g_EyeWorldX, g_EyeWorldY, g_EyeWorldZ);
+    float3 eyeDelta = float3(g_EyeDeltaX, g_EyeDeltaY, g_EyeDeltaZ);
+    float eyeLen2 = dot(eyeWorld, eyeWorld);
+
     uint srcSlot = m.srcSlotAndMeta & 0xFFFFu;
     uint mKind = (m.srcSlotAndMeta >> 16u) & 3u;
     uint mSub = (m.srcSlotAndMeta >> 18u) & 7u;
@@ -194,14 +201,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool isCapsule = ((m.srcSlotAndMeta >> 25u) & 1u) != 0u;
     bool isMoving = ((m.srcSlotAndMeta >> 26u) & 1u) != 0u;
 
-    uint lightIdx = g_EnvLightOffset + m.analyticIdx;
-    bool hasClip = (m.clipIdx != 0xFFFFFFFFu) && ((g_Flags & 1u) != 0u);
-    float3 eyeWorld = float3(g_EyeWorldX, g_EyeWorldY, g_EyeWorldZ);
-    float3 eyeDelta = float3(g_EyeDeltaX, g_EyeDeltaY, g_EyeDeltaZ);
-    float eyeLen2 = dot(eyeWorld, eyeWorld);
-
     float3 oldRefPos = hasClip ? u_LightClipsBuf[m.clipIdx].lightPosInvRmaxSq.xyz : u_LightsBuf[lightIdx].center;
     float3 oldDir = hasClip ? u_LightClipsBuf[m.clipIdx].dirFade.xyz : float3(0.0f, 0.0f, -1.0f);
+    float oldInvRmaxSq = hasClip ? u_LightClipsBuf[m.clipIdx].lightPosInvRmaxSq.w : 0.0f;
+    bool oldShadowed = hasClip && (((u_LightClipsBuf[m.clipIdx].ownerKeysBias.w >> 8u) & 0xFFu) > 0u);
 
     // Match Frame-N GPU light record:
     // Multiple static indoor MLO lamps share `(ownerKey52, ownerKey53)` 2-4 m apart, so static
@@ -268,6 +271,21 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         float dl2 = dot(liveDir, liveDir);
                         if (all(isfinite(liveDir)) && dl2 > 1e-4f)
                             dirOk = dot(oldDir, liveDir * rsqrt(dl2)) >= 0.85f;
+                    }
+                    else if (mKind == 0u && hasClip && oldInvRmaxSq > 1e-6f)
+                    {
+                        // Disambiguate co-located point lights (different `r_max` or shadowed vs unshadowed).
+                        float lrMax = asfloat(t_LiveLightRecs.Load(s * 512u + 0x0Cu));
+                        uint lShIdx = t_LiveLightRecs.Load(s * 512u + 0x54u) & 0x1FFu;
+                        bool lShadowed = (lShIdx != 0x1FFu);
+                        if (lShadowed != oldShadowed)
+                            dirOk = false;
+                        else if (isfinite(lrMax) && lrMax > 0.1f)
+                        {
+                            float ratio = (lrMax * lrMax) * oldInvRmaxSq;
+                            if (ratio < 0.45f || ratio > 2.25f)
+                                dirOk = false;
+                        }
                     }
                     if (dirOk)
                     {
@@ -430,13 +448,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint liveShStr = (liveShIdx == 0x1FFu) ? 0u : ((t_LiveLightRecs.Load(base + 0x60u) >> 24u) & 0xFFu);
         uint liveHasRtShadow = (r18 >> 28u) & 1u;
         cd.ownerKeysBias.w = (cd.ownerKeysBias.w & 1u) | (liveShStr << 8u) | (1u << 16u) | (liveHasRtShadow << 20u);
-        uint liveMinRough = (t_LiveLightRecs.Load(base + 0x4Cu) >> 24u) & 0xFFu;
+        uint liveR4c = t_LiveLightRecs.Load(base + 0x4Cu);
+        uint liveR50 = t_LiveLightRecs.Load(base + 0x50u);
+        uint liveR54 = t_LiveLightRecs.Load(base + 0x54u);
+        uint2 liveR74_78 = t_LiveLightRecs.Load2(base + 0x74u);
+        uint liveMinRough = (liveR4c >> 24u) & 0xFFu;
         uint liveSpecEmitH = (t_LiveLightRecs.Load(base + 0x48u) >> 16u) & 0xFFFFu;
         cd.goboMeta.w = liveMinRough | (liveSpecEmitH << 16u);
+        cd.areaMeta = uint4(
+            (liveR4c & 0x00FFFFFFu) | (((liveR54 >> 9u) & 0xFFu) << 24u),
+            liveR74_78.x,
+            liveR74_78.y,
+            liveR50);
 
         uint liveClipCnt = ((r18 & (1u << 24u)) != 0u) ? min((w3cLive >> 24u) & 0xFFu, 4u) : 0u;
         uint liveClipInv = (r18 >> 27u) & 1u;
-        cd.meta.x = liveClipCnt | (liveClipInv << 3u);
+        uint liveAreaMipCnt = (r10 >> 18u) & 0xFu;
+        cd.meta.x = liveClipCnt | (liveClipInv << 3u) | (liveAreaMipCnt << 4u);
         for (uint k = 0u; k < liveClipCnt; ++k)
         {
             float4 pl = asfloat(t_LiveLightRecs.Load4(base + 0xA0u + k * 32u));

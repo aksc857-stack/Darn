@@ -511,6 +511,17 @@ fn create_lb_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ];
     let samplers = [
         D3D12_STATIC_SAMPLER_DESC {
@@ -699,6 +710,7 @@ pub(crate) struct LightsBaker {
     env_baked_once: bool,
     env_qt_baked_once: bool,
     last_env_qt_scale: f32,
+    env_weight_scale: f32,
     pt_srvs_in_srv_state: bool,
     current_ctrl: NeeatControlData,
     prev_analytic_hashes: HashMap<u64, u32>,
@@ -891,6 +903,7 @@ impl LightsBaker {
             env_baked_once: false,
             env_qt_baked_once: false,
             last_env_qt_scale: 0.0,
+            env_weight_scale: 1.0,
             pt_srvs_in_srv_state: false,
             current_ctrl: NeeatControlData::default(),
             prev_analytic_hashes: HashMap::new(),
@@ -1386,7 +1399,12 @@ impl LightsBaker {
         self.pt_srvs_in_srv_state = false;
     }
 
+    pub(crate) fn last_env_qt_scale(&self) -> f32 {
+        self.last_env_qt_scale
+    }
+
     fn bind_lb(&self, list: &HostList, view_heap: &HostHeap) {
+        let scale_bits = self.env_weight_scale.to_bits();
         // SAFETY: open command list with `view_heap` already bound and live root signature.
         unsafe {
             list.list.SetComputeRootSignature(&self.lb_rs);
@@ -1394,6 +1412,7 @@ impl LightsBaker {
             list.list.SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, SLOT_LB_NULL_SRVS));
             list.list.SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_LB_SRVS));
             list.list.SetComputeRootDescriptorTable(3, self.gpu_handle(view_heap, SLOT_LB_DBG_UAVS));
+            list.list.SetComputeRoot32BitConstant(4, scale_bits, 0);
         }
     }
 
@@ -1410,6 +1429,7 @@ impl LightsBaker {
         render_size: [u32; 2],
         view_proj: &[[f32; 4]; 4],
         env_params: LightsBakerEnvMapParams,
+        s48_rep_scale: f32,
         env_updated: bool,
         nee_mode: NeeMode,
         analytic_lights: &[PolymorphicLightInfo],
@@ -1542,18 +1562,26 @@ impl LightsBaker {
         self.current_ctrl = ctrl;
 
         // Only rebuild the 2,812-node envmap quadtree when `update_env_map` actually refreshed
-        // the sky pyramid, on first frame / after history reset, or when exposure shifted > 35%.
-        // When rebuilding solely for uniform exposure scaling (`!env_updated && was_baked_once`),
-        // the sky quad topology is unchanged so preserve 1:1 `i -> i` temporal remap tables!
+        // the sky pyramid, on first frame / after history reset, or when exposure shifted > 2x.
+        // Live `env_weight_scale = (env_scale / last_env_qt_scale) * s48_rep_scale` keeps both
+        // `u_lightWeights[0..2812]` and `kEnvironmentQuad` NEE radiance 100% exposure-locked on
+        // all 4 frames without triggering quadtree rebuilds during exposure ramps!
         let was_baked_once = self.env_qt_baked_once;
         let env_scale = env_params.color_multiplier[0];
         let env_scale_changed = self.last_env_qt_scale <= 0.0
-            || (env_scale - self.last_env_qt_scale).abs() > self.last_env_qt_scale * 0.35;
+            || env_scale > self.last_env_qt_scale * 2.0
+            || env_scale < self.last_env_qt_scale * 0.5;
         let rebuild_env_qt = env_updated || !was_baked_once || env_scale_changed;
         if rebuild_env_qt {
             self.env_qt_baked_once = true;
             self.last_env_qt_scale = env_scale;
         }
+        let s48_clean = if s48_rep_scale.is_finite() && s48_rep_scale > 0.0 { s48_rep_scale } else { 1.0 };
+        self.env_weight_scale = if self.last_env_qt_scale > 1e-6 {
+            ((env_scale / self.last_env_qt_scale) * s48_clean).clamp(0.01, 100.0)
+        } else {
+            s48_clean.clamp(0.01, 100.0)
+        };
 
         // Build upload buffers: ONLY analytic lights `[2812..]` (never write/copy 2,812 dummy env
         // lights from CPU!) + temporal history remap tables (reusing scratch Vecs).
@@ -1790,6 +1818,7 @@ impl LightsBaker {
                     live_eye_delta[2].to_bits(),
                     0u32,
                 ];
+                crate::cardzones::own(list, "layer: RTXPT v2 PatchLocalLights");
                 list.list.SetComputeRootSignature(&self.patch_lights_rs);
                 list.list.SetPipelineState(&self.pso_patch_lights);
                 list.list.SetComputeRoot32BitConstants(0, 12, patch_consts.as_ptr().cast(), 0);
@@ -1801,6 +1830,7 @@ impl LightsBaker {
                     uav_barrier(&self.lights_ex_buf),
                     transition(light_clips_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 ]);
+                crate::cardzones::own(list, "layer: RTXPT v2 LightsBakerBegin");
                 self.bind_lb(list, view_heap);
             } else {
                 list.list.ResourceBarrier(&[transition(

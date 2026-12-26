@@ -736,23 +736,18 @@ PathTracer::Surface Bridge::loadSurface(
         bool secInMlo = (RageReadSecondaryRoomId(instanceIndex) != 0u);
         if (!secInMlo && RageIsCameraInSealedMloRoom())
         {
-            // Camera is inside a sealed MLO room: nudge 5 cm back along `-rayDir` into incoming
-            // room air (5 cm below ceilings/rafters, 5 cm above floors, 5 cm in front of walls)
-            // and test `0x8A` non-`roomId==0`-blocked MLO canopy! Catches every `roomId == 0`
-            // interior prop, cabinet, rafter, lampshade & kitchen surface behind archways while
-            // keeping outdoor palms/ocean seen through windows strictly `false`!
+            // Camera is inside a sealed MLO room: check 1-ray line-of-sight from `camera.PosW`
+            // FIRST (resolves 90%+ of same-room Bounce 2+ hits in 1 single ray instead of 9!).
+            // Only fall back to `RagePointInSealedMloCanopy` when behind an interior partition/archway
+            // (`blockedWall`) or after crossing a `0x1000` portal (`crossedP`, where outdoor hits exit
+            // in 1 upward `+Z` miss!).
             float3 probeP = posW - rayDir * min(hitT * 0.5f, 0.05f);
-            if (RagePointInSealedMloCanopy(probeP))
-            {
+            bool blockedWall = false;
+            bool crossedP = RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, probeP, blockedWall);
+            if (!crossedP && !blockedWall)
                 secInMlo = true;
-            }
-            else
-            {
-                bool blockedWall = false;
-                bool crossedP = RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, probeP, blockedWall);
-                if (!crossedP && !blockedWall)
-                    secInMlo = true;
-            }
+            else if (RagePointInSealedMloCanopy(probeP))
+                secInMlo = true;
         }
         g_DarnerPathInMloRoom = secInMlo;
         g_DarnerPathInteriorWeight = secInMlo ? max(secIw, 1.0f) : secIw;

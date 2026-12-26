@@ -234,7 +234,12 @@ inline RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_S
         RageRecordSampledLightClip(pls.Position, lightInfo.Extended.IesProfileIndex);
         if (lightInfo.Extended.IesProfileIndex != 0u)
         {
-            pls.Radiance *= RageEvalLightClipAtten(lightInfo.Extended.IesProfileIndex, surface.GetPosW(), lightInfo.Extended.CosConeAngleAndSoftness);
+            pls.Radiance *= RageEvalLightClipAtten(
+                lightInfo.Extended.IesProfileIndex,
+                surface.GetPosW(),
+                lightInfo.Extended.CosConeAngleAndSoftness,
+                pls.Position,
+                ls.lightType == PolymorphicLightType::kTriangle);
         }
         ls.position = pls.Position;
         ls.normal = pls.Normal;

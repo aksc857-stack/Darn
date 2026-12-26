@@ -510,6 +510,19 @@ struct DarnerFalcorBSDF
                 if (darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
                     return baseVal;
 
+                // Exact retail `a9a0b814cd938ec0`: `frontDiffScale = 1 - 0.6 * saturate(2 * trans)`
+                // scales ONLY direct-light front diffuse (`001F58` / `00485C`), NEVER direct specular
+                // and NEVER indirect RTGI/SH diffuse (`004F24`)!
+                if (g_DarnerNeeIsDirectLight && darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
+                {
+                    float frontDiffScale = 1.0f - 0.6f * saturate(2.0f * darnerAux);
+                    float3 specVal = (base.pSpecularReflection > 0.0f)
+                        ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
+                        : float3(0.0f, 0.0f, 0.0f);
+                    float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
+                    baseVal = float4(diffVal * frontDiffScale + specVal, baseVal.a);
+                }
+
                 float sRough = clamp(darnerParam6, 0.045f, 1.0f);
                 float alphaSheen = max(0.001f, sRough * sRough);
                 float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
@@ -531,44 +544,32 @@ struct DarnerFalcorBSDF
             }
             if (wo.z < -kMinCosTheta && darnerAux > 0.004f)
             {
+                // Exact retail `a9a0b814cd938ec0` (`004C18..005350`): ZERO indirect back-hemisphere
+                // backlit translucency on `matId == 5`! Backlit translucency activates strictly for
+                // direct Sun & Local Lights (sun behind palm fronds/curtains, bulb inside lampshade),
+                // preventing unlit frosted glass lampshades (`ch1-sarc0001` Pin #3) from washing out!
+                if (darnerClass == DARNER_BSDF_CLASS_SHEEN && !g_DarnerNeeIsDirectLight)
+                    return float4(0.0f, 0.0f, 0.0f, 0.0f);
                 float trans = darnerAux;
                 float burleyT = darnerParam6;
-                float invFrontScale = 1.0f;
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
                     float trans2 = saturate(2.0f * trans);
                     float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
                     burleyT = 0.25f * u * (u * u + 3.0f);
-                    // Retail `a9a0b814cd938ec0` applies `frontDiffScale = 1 - 0.6*saturate(2*trans)`
-                    // ONLY to front diffuse (`wo.z > 0`); recover unscaled linear albedo on backlit!
-                    invFrontScale = 1.0f / max(1.0f - 0.6f * trans2, 0.4f);
                 }
-                // Exact retail `a9a0b814cd938ec0 @001fc4..@002130`: `vDotL = dot(wi, wo)` (`-1` when
-                // sun is directly behind the leaf -> forward-scattering peak `(1 - g)^2`), and exact
-                // `@002084..@0020b4` Burley view factor `v65 = 0.5 * (1 - 0.5 * (1 - NoV)^5)` (~0.49,
-                // NOT 0.25!) on direct light. For indirect sky/GI (`!g_DarnerNeeIsDirectLight`, 100%
-                // MIS-consistent between Sky NEE and BSDF scatter), cap back-hemisphere reflectance at
-                // `0.6 * trans2` so `frontDiffScale + backIndirect <= 1.0` (exact energy conservation,
-                // zero free zenith blue-sky washout!).
                 float gNorm = saturate(2.0f * (trans - 0.5f));
                 float g = 0.9f * gNorm;
                 float vDotL = dot(wi, wo);
                 float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
-                float phaseHG = (1.0f - 0.8283802f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 float omV = 1.0f - saturate(wi.z);
                 float omV2 = omV * omV;
                 float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
-                    float trans2 = saturate(2.0f * trans);
                     float backGain = burleyT * phaseHG * v65;
-                    if (!g_DarnerNeeIsDirectLight)
-                    {
-                        // Energy-conserving indirect back-hemisphere cap (`front 1 - 0.6*trans2` +
-                        // `back <= 0.6*trans2` => total reflectance <= 1.0, zero frosted-bulb inflation!).
-                        backGain = min(backGain, 0.6f * trans2);
-                    }
-                    return float4((baseAlbedo * invFrontScale) * (backGain * K_1_PI * abs(wo.z)), 0.0f);
+                    return float4(baseAlbedo * (backGain * K_1_PI * abs(wo.z)), 0.0f);
                 }
                 if (base.pDiffuseTransmission > 0.0f)
                 {
@@ -597,16 +598,12 @@ struct DarnerFalcorBSDF
 
     float2 darnerSheenLobeProbs()
     {
-        // Glossy translucent glass/lampshades (`matId == 5`, `alpha < 0.25`) reserve extra lobe
-        // probability for `base` (GGX specular + diffuse) so DLSS-RR receives clean `u_SpecularHitT`
-        // and crisp specular highlights instead of flattening to matte chalk (`evalPdf` matched 1:1!).
-        float glossScale = (base.specularReflection.alpha < 0.25f) ? 0.65f : 1.0f;
-        float pTrans = (darnerAux > 0.004f)
-            ? clamp(0.65f * saturate(2.0f * darnerAux) * glossScale, 0.12f, 0.50f * glossScale)
-            : 0.0f;
+        // Retail `a9a0b814cd938ec0` has ZERO indirect back-hemisphere backlit bounce on `matId == 5`,
+        // so reserve 100% of indirect bounce sampling (`pTrans = 0`) for front-hemisphere GGX specular
+        // + diffuse (crisp glossy highlights & clean `u_SpecularHitT` on frosted glass lampshades!).
         float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
-        float pUni = (maxSheen > 1e-4f) ? (clamp(maxSheen * 0.40f, 0.06f, 0.30f) * (1.0f - pTrans)) : 0.0f;
-        return float2(pTrans, pUni);
+        float pUni = (maxSheen > 1e-4f) ? clamp(maxSheen * 0.40f, 0.06f, 0.30f) : 0.0f;
+        return float2(0.0f, pUni);
     }
 
     float evalPdf(const float3 wi, const float3 wo)
@@ -633,11 +630,10 @@ struct DarnerFalcorBSDF
         if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
         {
             float2 sp = darnerSheenLobeProbs();
-            float pTrans = sp.x;
             float pUni = sp.y;
-            float pBase = max(1.0f - pTrans - pUni, 1e-5f);
+            float pBase = max(1.0f - pUni, 1e-5f);
             if (wo.z < -kMinCosTheta)
-                return (pTrans > 0.0f) ? (pTrans * abs(wo.z) * K_1_PI) : 0.0f;
+                return (darnerAux > 0.004f) ? (0.08f * darnerAux * abs(wo.z) * K_1_PI) : 0.0f;
             if (wo.z > kMinCosTheta)
                 return pUni * inv2Pi + pBase * base.evalPdf(wi, wo);
             return 0.0f;

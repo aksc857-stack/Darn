@@ -315,3 +315,137 @@ void V2GlassTransBlurCS(uint3 dtid : SV_DispatchThreadID)
     }
     u_Mip0[px] = (wSum > 1e-5f) ? float4(sum / wSum, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
+
+// Half-res (960x544, 8 MiB) single-pass 3x3 underwater seabed pre-filter right before retail
+// half-res `cad2edef5ecea3ba` (3-tap jittered turbidity blur) + `PS_ResolveDeferred_0` (Snell wave
+// refraction + `mrtz = waterDepth` overwrite) under Arch 2A (~0.04 ms on water, 0.00 ms dry!).
+// `g_W, g_H` = full render res; `g_Axis, g_Aux` = half-res (`water_seabed_hist` dims).
+[numthreads(8, 8, 1)]
+void V2WaterSeabedDenoiseCS(uint3 dtid : SV_DispatchThreadID)
+{
+    uint2 hp = dtid.xy;
+    if (hp.x >= g_Axis || hp.y >= g_Aux)
+        return;
+
+    int2 maxC = int2(max((int)g_W - 1, 0), max((int)g_H - 1, 0));
+    int2 basePx = min(int2(hp * 2u), maxC);
+
+    // Check the 2x2 full-res quad for any underwater pixel; dry quads exit immediately!
+    int2 centerPx = basePx;
+    float hwDepth = 0.0f;
+    bool anyWet = false;
+    [unroll]
+    for (int qy = 0; qy < 2; ++qy)
+    {
+        [unroll]
+        for (int qx = 0; qx < 2; ++qx)
+        {
+            int2 p = min(basePx + int2(qx, qy), maxC);
+            float od = abs(t_OpaqueDepth.Load(int3(p, 0)));
+            float wd = abs(t_GlassDepth.Load(int3(p, 0)));
+            if (isfinite(od) && isfinite(wd) && wd > 0.0f && od > 0.0f && wd >= od * 0.998f)
+            {
+                if (!anyWet || od > hwDepth)
+                {
+                    hwDepth = od;
+                    centerPx = p;
+                }
+                anyWet = true;
+            }
+        }
+    }
+    if (!anyWet)
+    {
+        u_Mip0[hp] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float depthTol = hwDepth * 0.14f + 1e-5f;
+
+    // Single-pass 3x3 depth-aware neighborhood (9 reads total, 22x fewer reads than 2x 5x5 full-res):
+    // drops the single brightest 1-spp firefly in-flight when >= 4 valid underwater neighbors exist.
+    float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
+    float3 maxRgb = float3(0.0f, 0.0f, 0.0f);
+    float maxLum = -1.0f;
+    float cnt = 0.0f;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 q = clamp(centerPx + int2(dx * 2, dy * 2), int2(0, 0), maxC);
+            float qod = abs(t_OpaqueDepth.Load(int3(q, 0)));
+            float qwd = abs(t_GlassDepth.Load(int3(q, 0)));
+            if (!isfinite(qod) || !isfinite(qwd) || !(qwd > 0.0f) || !(qod > 0.0f) || qwd < qod * 0.998f)
+                continue;
+            if (abs(qod - hwDepth) > depthTol)
+                continue;
+            float3 qrgb = SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
+            float qlum = dot(qrgb, float3(0.2126f, 0.7152f, 0.0722f));
+            sumRgb += qrgb;
+            cnt += 1.0f;
+            if (qlum > maxLum)
+            {
+                maxLum = qlum;
+                maxRgb = qrgb;
+            }
+        }
+    }
+    float3 spatial = (cnt >= 4.0f)
+        ? max((sumRgb - maxRgb) / (cnt - 1.0f), 0.0f.xxx)
+        : ((cnt > 0.0f) ? (sumRgb / cnt) : SanitizeRgb(t_SrcColor.Load(int3(centerPx, 0)).rgb));
+
+    // Motion-reprojected half-res temporal EMA (`water_seabed_hist`, `.a` stores `hwDepth`).
+    float3 finalRgb = spatial;
+    if (g_HistValid != 0u)
+    {
+        float2 mvPx = t_MotionVectors.Load(int3(centerPx, 0)).xy;
+        if (!all(isfinite(mvPx)))
+            mvPx = float2(0.0f, 0.0f);
+        float2 prevUv = (float2(centerPx) + 0.5f.xx + mvPx) / float2((float)g_W, (float)g_H);
+        if (all(prevUv > 0.001f.xx) && all(prevUv < 0.999f.xx))
+        {
+            float4 prev = t_PrevMip1Hist.SampleLevel(s_LinClamp, prevUv, 0.0f);
+            if (prev.a > 0.0f && isfinite(prev.a) && all(isfinite(prev.rgb))
+                && abs(prev.a - hwDepth) <= hwDepth * 0.10f + 1e-5f)
+            {
+                float expRatio = asfloat(g_ExpRatioBits);
+                if (!isfinite(expRatio) || expRatio < 0.05f || expRatio > 20.0f)
+                    expRatio = 1.0f;
+                float3 prevRgb = max(prev.rgb * expRatio, 0.0f.xxx);
+                float prevLum = dot(prevRgb, float3(0.2126f, 0.7152f, 0.0722f));
+                float curLum = dot(spatial, float3(0.2126f, 0.7152f, 0.0722f));
+                float maxAllowed = max(prevLum * 3.0f + 0.04f, 0.12f);
+                float3 curRgb = (curLum > maxAllowed) ? (spatial * (maxAllowed / curLum)) : spatial;
+                float alpha = (length(mvPx) > 2.5f) ? 0.22f : 0.12f;
+                finalRgb = lerp(prevRgb, curRgb, alpha);
+            }
+        }
+    }
+    u_Mip0[hp] = float4(finalRgb, hwDepth);
+}
+
+// Writes the half-res filtered underwater seabed strictly back into `primary_color.rgb` (`t424`) on
+// underwater pixels (`waterDepth >= hwDepth * 0.998`), preserving `primary_color.a` (`albedoFreeLum`)
+// and leaving 100% of dry opaque pixels untouched!
+[numthreads(8, 8, 1)]
+void V2WaterSeabedApplyCS(uint3 dtid : SV_DispatchThreadID)
+{
+    uint2 px = dtid.xy;
+    if (px.x >= g_W || px.y >= g_H)
+        return;
+
+    float hwDepth = abs(t_OpaqueDepth.Load(int3(px, 0)));
+    float waterDepth = abs(t_GlassDepth.Load(int3(px, 0)));
+    if (!isfinite(hwDepth) || !isfinite(waterDepth) || !(waterDepth > 0.0f) || !(hwDepth > 0.0f) || waterDepth < hwDepth * 0.998f)
+        return;
+
+    uint2 hp = min(px >> 1u, uint2(max(g_Axis, 1u) - 1u, max(g_Aux, 1u) - 1u));
+    float4 filtered = t_SrcColor.Load(int3(hp, 0));
+    if (!(filtered.a > 0.0f) || !all(isfinite(filtered.rgb)))
+        return;
+
+    float origA = u_Mip0[px].a;
+    u_Mip0[px] = float4(filtered.rgb, origA);
+}

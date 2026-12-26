@@ -562,23 +562,25 @@ impl Default for NeeatControlData {
     }
 }
 
-/// GTA VI per-light shaping, clip-plane, 2D/Cube Gobo, `r18` flags, and RT shadow owner-fixture descriptor
-/// (`d45b2b89` + `2561af95` + `07c93bfb`, 224 bytes = 14 x float4),
-/// bound at `t33` (`t_RageLightClips`) and indexed via unused `PolymorphicLightInfoEx::ies_profile_index` (`idx + 1`).
+/// GTA VI per-light shaping, clip-plane, 2D/Cube Gobo, `+0x4C` textured area/emissive light,
+/// `r18` flags, and RT shadow owner-fixture descriptor (`d45b2b89` + `2561af95` + `07c93bfb`,
+/// 240 bytes = 15 x float4), bound at `t33` (`t_RageLightClips`) and indexed via unused
+/// `PolymorphicLightInfoEx::ies_profile_index` (`idx + 1`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RageLightClipData {
     pub clip_planes: [[f32; 4]; 4],
     pub light_pos_inv_rmax_sq: [f32; 4], // xyz = camera-relative light center, w = 1 / r_max^2
-    pub meta: [u32; 4],                  // x = clip_count (0..4), y = clip_invert (0/1), z = kind | (r18_hi16 << 16), w = has_barn_doors (0/1)
+    pub meta: [u32; 4],                  // x = clip_count | (clip_invert<<3) | (area_mip_count<<4), y = rect fade / r_bulb^2, z = kind | (r18_hi16 << 16), w = flags | (rect_hair_scale<<16)
     pub axis_a_hw: [f32; 4],             // xyz = tangent_a, w = half_width
     pub axis_c_hh: [f32; 4],             // xyz = axis_c (dir x tangent_a), w = half_height
     pub barn_doors: [f32; 4],            // [a_scale, a_bias, c_scale, c_bias]
     pub owner_keys_bias: [u32; 4],       // [owner_key52, owner_key53, shadow_near_bias_bits, shadow_flags]
     pub dir_fade: [f32; 4],              // xyz = normalized dir, w = gobo_fade_bias (+0x64)
     pub gobo_proj_uv: [f32; 4],          // xy = Spot(goboProjXY,goboProjZ) / Rect(projMipScaleXY), zw = goboUvScale (+0x70)
-    pub gobo_meta: [u32; 4],             // x = gobo_srv_idx, y = gobo_tint_rgb24, z = f16(gobo_fade_slope)|(capBlend<<16), w = minRoughBoost
+    pub gobo_meta: [u32; 4],             // x = gobo_srv_idx, y = gobo_tint_rgb24, z = f16(gobo_fade_slope)|(capBlend<<16), w = minRoughBoost|(f16(specEmitRadius)<<16)
     pub motion_meta: [f32; 4],           // xyz = delta_world_pos, w = is_moving (0/1)
+    pub area_meta: [u32; 4],             // x = area_tex_srv_idx | (diff_blend<<24), y = rec[+0x74] uvScale f16x2, z = rec[+0x78] uvBias f16x2, w = rec[+0x50] projMipScale f16x2
 }
 
 /// Stage 6D GPU Frame-N local-light patch descriptor (32 bytes = 8 x u32), matching `V2PatchLocalLights.hlsl`.
@@ -763,7 +765,7 @@ mod tests {
         assert_eq!(size_of::<PolymorphicLightInfoEx>(), 16);
         assert_eq!(size_of::<NeeatControlData>(), 576);
         assert_eq!(size_of::<PatchLocalLightMeta>(), 32);
-        assert_eq!(size_of::<RageLightClipData>(), 224);
+        assert_eq!(size_of::<RageLightClipData>(), 240);
     }
 
     #[test]

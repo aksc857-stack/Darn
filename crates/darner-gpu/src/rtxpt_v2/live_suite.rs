@@ -150,6 +150,12 @@ pub enum ControlCmd {
         shots: u32,
         prefix: Option<PathBuf>,
     },
+    /// Captures a `DARNER_PROFILE_PASSES=1` GPU per-pass timestamp breakdown over `frames` frames
+    /// and writes the canonical JSON report (`mean/p50/p95/max`) to `out_path`.
+    GpuProfile {
+        frames: u32,
+        out_path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +298,18 @@ pub fn parse_control_batch(text: &str) -> ControlBatch {
             if !r.is_empty() {
                 cmds.push(ControlCmd::Freeze(r.to_ascii_lowercase()));
             }
+        } else if let Some(rest) = l.strip_prefix("gpuprofile ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            if let (Some(ns), Some(p)) = (parts.next(), parts.next())
+                && let Ok(frames) = ns.parse::<u32>()
+                && frames > 0
+                && !p.trim().is_empty()
+            {
+                cmds.push(ControlCmd::GpuProfile {
+                    frames,
+                    out_path: PathBuf::from(p.trim()),
+                });
+            }
         } else if let Some(rest) = l.strip_prefix("profile ") {
             let r = rest.trim();
             if !r.is_empty() {
@@ -329,6 +347,7 @@ struct StageResult {
     avg_frame_ms: f64,
     fps: f64,
     files: Vec<String>,
+    gpu_profile: Option<crate::cardzones::PassProfileSnapshot>,
 }
 
 struct SuiteRunner {
@@ -341,6 +360,11 @@ struct SuiteRunner {
     stage_files: Vec<String>,
     steady_start_time: Option<Instant>,
     steady_frames: u32,
+    steady_avg_ms: f64,
+    steady_fps: f64,
+    steady_locked: bool,
+    profile_start_frame: u64,
+    profile_end_frame: u64,
     results: Vec<StageResult>,
     drain_frames: u32,
     done: bool,
@@ -398,6 +422,14 @@ struct ActiveWalk {
     next_shot_idx: u32,
 }
 
+struct ActiveGpuProfile {
+    start_frame: u64,
+    end_frame: u64,
+    remaining_frames: u32,
+    drain_frames: u32,
+    out_path: PathBuf,
+}
+
 struct ControlWatcher {
     path: PathBuf,
     last_content: String,
@@ -412,6 +444,7 @@ struct ControlWatcher {
     active_pitch: Option<ActivePitch>,
     active_flicker: Option<ActiveFlicker>,
     active_walk: Option<ActiveWalk>,
+    active_gpu_profile: Option<ActiveGpuProfile>,
     last_spin_err_deg: f32,
     last_pitch_deg: f32,
     anchor_yaw_deg: Option<f32>,
@@ -489,6 +522,11 @@ fn init_state() -> LiveState {
                 stage_files: Vec::new(),
                 steady_start_time: None,
                 steady_frames: 0,
+                steady_avg_ms: 0.0,
+                steady_fps: 0.0,
+                steady_locked: false,
+                profile_start_frame: 0,
+                profile_end_frame: 0,
                 results: Vec::new(),
                 drain_frames: 0,
                 done: false,
@@ -518,6 +556,7 @@ fn init_state() -> LiveState {
                 active_pitch: None,
                 active_flicker: None,
                 active_walk: None,
+                active_gpu_profile: None,
                 last_spin_err_deg: 0.0,
                 last_pitch_deg: 0.0,
                 anchor_yaw_deg: None,
@@ -784,6 +823,30 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
     }
 
     // 0b. Advance active consecutive-frame flicker burst.
+    if let Some(gp) = ctrl.active_gpu_profile.as_mut() {
+        if gp.remaining_frames > 0 {
+            gp.remaining_frames -= 1;
+            if gp.remaining_frames == 0 {
+                gp.end_frame = crate::queue::presented();
+            }
+            return;
+        }
+        if gp.drain_frames > 0 {
+            gp.drain_frames -= 1;
+            return;
+        }
+        let json = crate::cardzones::profile_snapshot_range(gp.start_frame, gp.end_frame)
+            .map(|s| s.to_json())
+            .unwrap_or_else(|| "{\"frames\": 0, \"passes\": []}\n".to_string());
+        if let Some(parent) = gp.out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&gp.out_path, json.as_bytes());
+        tracing::info!(path = %gp.out_path.display(), "RTXPT v2 control IPC wrote GPU pass profile JSON");
+        ctrl.active_gpu_profile = None;
+        return;
+    }
+
     if let Some(fl) = ctrl.active_flicker.as_mut() {
         if async_ops_busy() {
             return;
@@ -1014,6 +1077,23 @@ fn step_control(ctrl: &mut ControlWatcher, frame: u64, render: [u32; 2]) {
                 });
                 return;
             }
+            ControlCmd::GpuProfile { frames, out_path } => {
+                let start_frame = crate::cardzones::profile_begin_window();
+                tracing::info!(
+                    frames,
+                    start_frame,
+                    path = %out_path.display(),
+                    "RTXPT v2 control IPC starting GPU pass profile capture"
+                );
+                ctrl.active_gpu_profile = Some(ActiveGpuProfile {
+                    start_frame,
+                    end_frame: start_frame,
+                    remaining_frames: frames,
+                    drain_frames: 4,
+                    out_path,
+                });
+                return;
+            }
         }
     }
 
@@ -1063,7 +1143,13 @@ fn write_suite_manifest(runner: &SuiteRunner) {
             json.push_str(&json_escape(f));
             json.push('"');
         }
-        json.push_str("]\n    }");
+        if let Some(ref gp) = r.gpu_profile {
+            json.push_str("],\n      \"gpu_profile\": ");
+            json.push_str(&gp.to_json().replace('\n', "\n      "));
+            json.push_str("\n    }");
+        } else {
+            json.push_str("]\n    }");
+        }
         if i + 1 < runner.results.len() {
             json.push(',');
         }
@@ -1130,6 +1216,11 @@ fn step_suite(runner: &mut SuiteRunner, global_frame: u64, render: [u32; 2], ups
         runner.stage_files.clear();
         runner.steady_start_time = None;
         runner.steady_frames = 0;
+        runner.steady_avg_ms = 0.0;
+        runner.steady_fps = 0.0;
+        runner.steady_locked = false;
+        runner.profile_start_frame = 0;
+        runner.profile_end_frame = 0;
         tracing::info!(
             stage = runner.stage_idx,
             profile = %stage.profile,
@@ -1140,29 +1231,48 @@ fn step_suite(runner: &mut SuiteRunner, global_frame: u64, render: [u32; 2], ups
         );
     }
 
-    // Measure steady-state FPS after initial switch/lazy-PSO warmup (use 1-frame warmup for
-    // short multi-spp Reference bursts so `steady_frames` is non-zero and true FPS is reported).
+    // Measure steady-state FPS after initial switch/lazy-PSO warmup:
+    // - Stock gets up to 20 warmup frames so one-time lazy RAGE RT/RR-guide PSO compiles (~900 ms)
+    //   never pollute Stock's steady-state FPS timer!
+    // - Reference gets 1-frame warmup so short multi-spp bursts still report true FPS.
+    // - FPS timer locks at `stage_frame == stage.settle_frames` BEFORE 4K PNG screenshot readbacks!
     let warmup = if stage.profile == "reference" {
         1.min(stage.settle_frames.saturating_sub(1))
+    } else if stage.profile == "stock" {
+        20.min(stage.settle_frames.saturating_sub(5).max(1))
     } else {
         stage.settle_frames.min(6)
     };
     if runner.stage_frame == warmup {
         runner.steady_start_time = Some(Instant::now());
         runner.steady_frames = 0;
+        runner.steady_locked = false;
+        runner.profile_start_frame = crate::cardzones::profile_begin_window();
         crate::cardzones::discard_sums();
-    } else if runner.stage_frame > warmup && runner.steady_start_time.is_some() {
+    } else if runner.stage_frame > warmup && runner.steady_start_time.is_some() && !runner.steady_locked {
         runner.steady_frames += 1;
     }
 
-    if runner.stage_frame == stage.settle_frames && runner.captured_in_stage == 0 && crate::cardzones::times() {
-        tracing::info!(
-            stage = runner.stage_idx,
-            profile = %stage.profile,
-            steady_frames = runner.steady_frames,
-            "RTXPT v2 suite GPU cardzones breakdown"
-        );
-        crate::cardzones::report();
+    if runner.stage_frame == stage.settle_frames && !runner.steady_locked {
+        let elapsed_s = runner
+            .steady_start_time
+            .map_or(0.0, |t| t.elapsed().as_secs_f64());
+        if runner.steady_frames > 0 && elapsed_s > 1e-4 {
+            let f = f64::from(runner.steady_frames);
+            runner.steady_avg_ms = (elapsed_s * 1000.0) / f;
+            runner.steady_fps = f / elapsed_s;
+        }
+        runner.steady_locked = true;
+        runner.profile_end_frame = crate::queue::presented();
+        if crate::cardzones::times() {
+            tracing::info!(
+                stage = runner.stage_idx,
+                profile = %stage.profile,
+                steady_frames = runner.steady_frames,
+                "RTXPT v2 suite GPU cardzones breakdown"
+            );
+            crate::cardzones::report();
+        }
     }
 
     if runner.stage_frame >= stage.settle_frames {
@@ -1180,14 +1290,11 @@ fn step_suite(runner: &mut SuiteRunner, global_frame: u64, render: [u32; 2], ups
             if runner.stage_idx == 0 && super::freeze::is_requested() && !super::freeze::is_frozen() {
                 super::freeze::request_capture_now();
             }
-            let elapsed_s = runner
-                .steady_start_time
-                .map_or(0.0, |t| t.elapsed().as_secs_f64());
-            let (avg_ms, fps) = if runner.steady_frames > 0 && elapsed_s > 1e-4 {
-                let f = f64::from(runner.steady_frames);
-                ((elapsed_s * 1000.0) / f, f / elapsed_s)
+            let (avg_ms, fps) = (runner.steady_avg_ms, runner.steady_fps);
+            let gpu_profile = if runner.profile_start_frame > 0 && runner.profile_end_frame >= runner.profile_start_frame {
+                crate::cardzones::profile_snapshot_range(runner.profile_start_frame, runner.profile_end_frame)
             } else {
-                (0.0, 0.0)
+                None
             };
             tracing::info!(
                 stage = runner.stage_idx,
@@ -1195,6 +1302,7 @@ fn step_suite(runner: &mut SuiteRunner, global_frame: u64, render: [u32; 2], ups
                 avg_frame_ms = format_args!("{avg_ms:.2}"),
                 fps = format_args!("{fps:.2}"),
                 shots = runner.stage_files.len(),
+                has_gpu_profile = gpu_profile.is_some(),
                 "RTXPT v2 suite completed stage"
             );
             runner.results.push(StageResult {
@@ -1205,6 +1313,7 @@ fn step_suite(runner: &mut SuiteRunner, global_frame: u64, render: [u32; 2], ups
                 avg_frame_ms: avg_ms,
                 fps,
                 files: std::mem::take(&mut runner.stage_files),
+                gpu_profile,
             });
             runner.stage_idx += 1;
             runner.stage_frame = 0;

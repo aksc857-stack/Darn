@@ -6274,6 +6274,8 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// Monotonic `crate::queue::presented()` frame id at submission time (for `DARNER_PROFILE_PASSES=1`).
+    frame_id: u64,
 }
 
 impl Flight {
@@ -10875,11 +10877,11 @@ impl Host {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     for (run, &i) in flight.order.iter().enumerate() {
-                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at, flight.frame_id);
                         read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at, flight.frame_id);
                     }
-                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at, flight.frame_id);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -11635,6 +11637,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                frame_id: crate::queue::presented(),
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
@@ -11851,6 +11854,7 @@ impl Host {
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
                 layers,
                 sent_at,
+                frame_id: crate::queue::presented(),
             }));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);

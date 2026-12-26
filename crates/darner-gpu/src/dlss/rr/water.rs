@@ -59,6 +59,17 @@ pub(crate) fn latest_surface(fresh: u64) -> Option<(ID3D12Resource, ID3D12Resour
     Some((target, depth, noted.rough_bias))
 }
 
+/// Returns the latest live GPU frame constant buffer slice (`frame_buf`, offset `0x264` = water
+/// roughness bias) captured on the water prepass, if fresh.
+pub(crate) fn latest_frame_gpu(fresh: u64) -> Option<super::BufferSlice> {
+    let now = crate::queue::presented() + 1;
+    let noted = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if !(now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&noted.frame) {
+        return None;
+    }
+    noted.frame_gpu
+}
+
 /// Returns GTA VI's previous-frame lit HDR radiance (`ExSurfaceLight`, bound at `water + 16*4` on
 /// `11276d0c8bbe180a` / `049459e0c78e0d50`) for far-world (`> 256 m`) water reflection misses.
 pub(crate) fn latest_radiance(fresh: u64) -> Option<ID3D12Resource> {

@@ -70,14 +70,10 @@ if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
     }
 }
 
-# Pre-seed `settings.ini` with `reflection_quality = ultra` so Stock ground truth runs without
-# `reflection_color.rs`'s `medium`-mode `post_cap = 24.0` water/glass reflection clamp!
+# Leave `reflection_quality` at GTA VI's native console default (`low`) so Stock FPS comparisons
+# are 100% unbiased and apples-to-apples (NEVER force `reflection_quality = ultra` on Stock!).
 $settingsDir = Join-Path $tmpData "7952987A"
 New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
-$settingsIni = Join-Path $settingsDir "settings.ini"
-@"
-reflection_quality = ultra
-"@ | Set-Content -Path $settingsIni -Encoding ASCII
 
 $ctrlPath = Join-Path $workDir "ctrl.txt"
 $ackPath  = Join-Path $workDir "ctrl.ack.json"
@@ -191,15 +187,24 @@ try {
         "audit $auditJson",
         "shot $shotLive"
     )
-    # 2. Live Stock steady-state FPS benchmark (unfrozen).
-    $ackStock = Send-BatchAndWait -Proc $proc -Seq 2 -Sec 90 -Lines @(
+    # 2a. Untimed Stock warmup so one-time lazy RAGE RT/RR-guide PSO compiles (~900 ms) never
+    #     pollute Stock's steady-state FPS window!
+    $null = Send-BatchAndWait -Proc $proc -Seq 20 -Sec 90 -Lines @(
         "profile stock",
-        "wait 40"
+        "wait 30"
     )
-    # 3. Live NEE-AT post-switch steady-state FPS benchmark (unfrozen).
-    $ackPost = Send-BatchAndWait -Proc $proc -Seq 3 -Sec 90 -Lines @(
+    # 2b. Live Stock steady-state FPS benchmark (unfrozen, post-warmup).
+    $ackStock = Send-BatchAndWait -Proc $proc -Seq 2 -Sec 90 -Lines @(
+        "wait 60"
+    )
+    # 3a. Untimed NEE-AT switch warmup.
+    $null = Send-BatchAndWait -Proc $proc -Seq 30 -Sec 90 -Lines @(
         "profile neeat",
-        "wait 45"
+        "wait 20"
+    )
+    # 3b. Live NEE-AT post-switch steady-state FPS benchmark (unfrozen, post-warmup).
+    $ackPost = Send-BatchAndWait -Proc $proc -Seq 3 -Sec 90 -Lines @(
+        "wait 60"
     )
     # 4-7. Engine time-freeze (SET_TIME_SCALE=0) so NEE-AT, Stock, post-switch NEE-AT, and
     #      Reference compare the EXACT same character pose, ocean wave, and clouds with zero drift!

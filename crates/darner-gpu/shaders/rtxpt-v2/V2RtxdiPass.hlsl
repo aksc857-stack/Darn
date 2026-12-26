@@ -113,7 +113,12 @@ struct DarnerPolymorphicLight
             RageRecordSampledLightClip(pls.Position, info.Extended.IesProfileIndex);
             if (info.Extended.IesProfileIndex != 0u)
             {
-                pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos, info.Extended.CosConeAngleAndSoftness);
+                pls.Radiance *= RageEvalLightClipAtten(
+                    info.Extended.IesProfileIndex,
+                    surfacePos,
+                    info.Extended.CosConeAngleAndSoftness,
+                    pls.Position,
+                    lt == PolymorphicLightType::kTriangle);
             }
         }
         return pls;

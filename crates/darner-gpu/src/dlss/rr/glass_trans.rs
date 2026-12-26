@@ -57,7 +57,7 @@ static FAST_WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// Returns the `USER_GLASS_TRANS_UAV` root word for a dual-source forward glass pixel shader draw,
 /// or `0` when RTXPT v2 is not armed, not yet cleared, or targeting an off-screen surface.
 pub(crate) fn uav_word(targets: &[usize], _depth: usize, view_heap: usize) -> u32 {
-    if !crate::rtxpt_v2::is_armed() || targets.len() != 1 || view_heap == 0 {
+    if !crate::rtxpt_v2::is_enabled() || targets.len() != 1 || view_heap == 0 {
         return 0;
     }
     let color_serial = color_guides::color_serial();

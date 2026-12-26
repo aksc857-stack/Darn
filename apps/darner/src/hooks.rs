@@ -3503,7 +3503,7 @@ extern "system" fn mat_build_hit_record_detour(
     let original: Original = unsafe { std::mem::transmute(MAT_BUILD_HIT_REC_ORIG.load(Ordering::Acquire)) };
     original(ctx, out_rec, mask_a, mask_b, vb_srv_extra, flag);
 
-    if ctx.is_null() || out_rec.is_null() {
+    if !darner_gpu::rtxpt_v2::is_enabled() || ctx.is_null() || out_rec.is_null() {
         return;
     }
     let resolve_addr = MAT_RESOLVE_TEX_FN.load(Ordering::Relaxed);
@@ -3747,12 +3747,15 @@ extern "system" fn mat_build_hit_record_detour(
         };
         // Vehicle chrome/trim shaders (`entity_type == 1 && schema_kind == 1`, e.g. wheel rims & fender trim)
         // have no albedo texture, so RAGE's first texture slot (`diffuse_srv`) binds a linear non-sRGB normal
-        // or PRM mask map. Detect it cleanly via the descriptor's exact DXGI format (non-sRGB) or slot aliasing.
+        // or PRM mask map. On world/prop `schema_kind == 0`, detect genuine 2-channel BC5/R8G8/R16G16 mask
+        // maps cleanly via their exact DXGI format instead of guessing from `tc.b == 0` in HLSL!
+        let is_two_ch_linear_fmt = |fmt: u32| matches!(fmt, 33..=38 | 48..=52 | 82..=84);
         let diff_is_non_albedo = diffuse_srv >= 16
             && (diffuse_srv == bump_srv
                 || diffuse_srv == s0
                 || (is_veh_schema1
-                    && diff_fmt.is_some_and(|fmt| !darner_gpu::descriptor::is_srgb_dxgi_format(fmt))));
+                    && diff_fmt.is_some_and(|fmt| !darner_gpu::descriptor::is_srgb_dxgi_format(fmt)))
+                || (is_world_schema0 && diff_fmt.is_some_and(is_two_ch_linear_fmt)));
         // World/prop `schema_kind == 0` sRGB diffuse texture with a multi-bit alpha channel (`BC2`/`BC3`/`BC7`/`RGBA8`):
         // GTA VI encodes glass bottle opacity (`diffuse.a < 0.85`) directly in `diffuse.a` even on `OPAQUE` BLAS
         // geometry (`rawCutoff == 0`), so shadow rays check `diffuse.a` only when this format flag is set.
@@ -3983,7 +3986,7 @@ extern "system" fn mat_ped_patch_hit_record_detour(
     let original: Original = unsafe { std::mem::transmute(MAT_PED_PATCH_ORIG.load(Ordering::Acquire)) };
     original(hit_rec, table, count, packed);
 
-    if hit_rec.is_null() || table.is_null() {
+    if !darner_gpu::rtxpt_v2::is_enabled() || hit_rec.is_null() || table.is_null() {
         return;
     }
     let comp_idx = ((packed >> 16) & 0xFF) as usize;
@@ -4128,6 +4131,7 @@ static BVH_PROXY_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 static BVH_IMPOSTOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_DYN_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_INTERIOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_INTERIOR_CULL_FLAG_ADDR: AtomicUsize = AtomicUsize::new(0);
 static BVH_MAIN_SCENE_PTR: AtomicUsize = AtomicUsize::new(0);
 static BVH_CONFIG_AT: AtomicUsize = AtomicUsize::new(0);
 static BVH_PREBUILT_ENABLE: AtomicUsize = AtomicUsize::new(0);
@@ -4300,13 +4304,11 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
     if let Some(proxy_flags) = std::env::var("DARNER_BVH_PROXY_FLAGS")
         .ok()
         .and_then(|s| s.trim().parse::<u8>().ok())
-        .or_else(|| unified.then_some(3))
+        .or_else(|| unified.then_some(0))
     {
         BVH_PROXY_FLAGS.store(proxy_flags, Ordering::Release);
-        // SAFETY: offset +0x15A holds tree proxy flags (`3 = bit0|bit1` = 3D canopy impostors + 2D cards,
-        // Stock Tier-2 default). Keeping `proxy_flags = 3` with `impostor_cull_deg = 2.5` (vs Stock `10.0`)
-        // keeps near trees (< ~80-115 m) as real HD 3D meshes while restoring 120-220 m mangrove canopies
-        // AND preventing bare-stick Type A trees from evicting coastal rocks in the shared 5 m spatial grid!
+        // SAFETY: offset +0x15A holds tree proxy flags (0 = real HD 3D tree meshes instead of low-res
+        // cross-card / 3D canopy impostor blobs). Auto-reverts to Stock Tier-2 snapshot on Stock switch.
         unsafe { cfg.add(0x15A).write(proxy_flags) };
     }
     if let Some(impostor_cull_deg) = parse_bvh_f32_env("DARNER_BVH_IMPOSTOR_DEG", 0.1, 30.0)
@@ -4327,20 +4329,22 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
             BVH_INTERIOR_CULL_DEG_BITS.store(cull_deg.to_bits(), Ordering::Release);
         }
     } else if unified {
-        // Surgical small-prop BVH retention (`0x3261FD0` disassembly):
-        // Keep static outdoor world (`cfg + 0x28` = `1.5 deg`) and `grid_cell_m = 5.0` at vanilla
-        // Stock Tier-2 so outdoor `entity_count` stays flat (~2000, zero CPU wall), while lowering
-        // ONLY interior/MLO prop angular culling (`cfg + 0x3C`, `0.75 -> 0.15 deg`) and dynamic
-        // `0x04` prop culling (`cfg + 0x24`, `1.50 -> 0.35 deg`) so small tabletop props (lighters,
-        // mugs, bottles) enter `SceneBVH` and cast crisp contact shadows!
+        // Surgical interior-only small-prop BVH retention (`0x000A8B99` / `0x055AB63E` exact disassembly):
+        // `cfg + 0x00..0x3C` is a 16-entry `f32[16]` per-`VIS_ENTITY_TYPE` angular-cull table.
+        // Slot 10 (`cfg + 0x28`) and slot 12 (`cfg + 0x30`) are ALSO indexed outdoors (`0x1455AB73B`),
+        // so lowering them unconditionally outdoors explodes `entity_count` (`2000 -> 7058`) and
+        // `tlas_instances` (`4000 -> 11008`, overflowing 8192 `t_RageAttributes`!).
+        // Instead, `bvh_scene_collect_detour` applies tight interior thresholds (`0x28 = 0.35 deg`,
+        // `0x30 = 0.20 deg`, `0x3C = 0.15 deg`) ONLY when live `*(u8*)0x148527E00 != 0` (camera
+        // inside an interior), while keeping `0x28`/`0x30` at vanilla Stock (`1.50 deg`) outdoors
+        // and lowering only strictly interior-only slot 15 (`0x3C = 0.15 deg`) globally!
         let dyn_cull = parse_bvh_f32_env("DARNER_BVH_DYN_CULL_DEG", 0.01, 5.0).unwrap_or(0.35);
-        let int_cull = parse_bvh_f32_env("DARNER_BVH_INTERIOR_CULL_DEG", 0.01, 5.0).unwrap_or(0.15);
+        let int_cull = parse_bvh_f32_env("DARNER_BVH_INTERIOR_CULL_DEG", 0.01, 5.0).unwrap_or(0.20);
         BVH_DYN_CULL_DEG_BITS.store(dyn_cull.to_bits(), Ordering::Release);
         BVH_INTERIOR_CULL_DEG_BITS.store(int_cull.to_bits(), Ordering::Release);
-        // SAFETY: `cfg + 0x24` (index 9) and `cfg + 0x3C` (index 15) are live `f32` cull thresholds.
+        // SAFETY: `cfg + 0x3C` (slot 15, strictly interior-only override) is a live `f32` in the config.
         unsafe {
-            cfg.add(0x24).cast::<f32>().write(dyn_cull);
-            cfg.add(0x3C).cast::<f32>().write(int_cull);
+            cfg.add(0x3C).cast::<f32>().write(int_cull.min(0.15));
         }
     }
     if let Some(lod_scale) = parse_bvh_f32_env("DARNER_BVH_LOD_SCALE", 0.25, 8.0)
@@ -4476,14 +4480,12 @@ extern "system" fn bvh_scene_add_entity_detour(
         original(scene, entity, vis_flags, lod_mask_ptr, a5, a6, a7, a8);
         return;
     }
-    if etype == 1 {
-        // Cache primary vehicle paint across ALL RT scenes (read-only cache so live switching to PT
-        // always has exact paint even if the vehicle was first seen during Stock).
-        cache_vehicle_paint_if_needed(cd, entity);
-    }
     if !bvh_tweaks_active() {
         original(scene, entity, vis_flags, lod_mask_ptr, a5, a6, a7, a8);
         return;
+    }
+    if etype == 1 {
+        cache_vehicle_paint_if_needed(cd, entity);
     }
     let ptr_addr = BVH_MAIN_SCENE_PTR.load(Ordering::Relaxed);
     // SAFETY: `ptr_addr` is the title's live `g_rtMainScene` pointer global.
@@ -4556,24 +4558,14 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                 sync_bvh_code_patches(want_pt);
                 if let Some((stock_cfg, pt_cfg)) = *BVH_CFG_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()) {
                     let src = if want_pt { &pt_cfg } else { &stock_cfg };
-                    // SAFETY: `scene + cfg_off` is the live `0x170`-byte BVH config; render-thread owns
-                    // `scene` before `original(scene)`.
+                    // SAFETY: `scene + cfg_off` (`+0x140`) and the render-thread copy `scene + 0x2B0`
+                    // are both live `0x170`-byte BVH config structs owned by the render thread before
+                    // `original(scene)`. Copying the FULL `0x170` bytes ensures `high_lod_cap` (8 vs 128),
+                    // `range_m` (128 vs 220), and all 3 LOD distance tables (`1.0x` vs `1.8x`) revert
+                    // 100% bit-for-bit on Stock switch!
                     unsafe {
                         std::ptr::copy_nonoverlapping(src.as_ptr(), scene.add(cfg_off), 0x170);
-                        // Also sync the render-thread copy at `scene + 0x2B0..0x420` immediately!
-                        let dyn_cull = f32::from_le_bytes([src[0x24], src[0x25], src[0x26], src[0x27]]);
-                        let int_cull = f32::from_le_bytes([src[0x3C], src[0x3D], src[0x3E], src[0x3F]]);
-                        let grid = f32::from_le_bytes([src[0x4C], src[0x4D], src[0x4E], src[0x4F]]);
-                        let ped_bias = u32::from_le_bytes([src[0xD0], src[0xD1], src[0xD2], src[0xD3]]);
-                        let imp_deg = f32::from_le_bytes([src[0x150], src[0x151], src[0x152], src[0x153]]);
-                        scene.add(0x2D4).cast::<f32>().write(dyn_cull);
-                        scene.add(0x2EC).cast::<f32>().write(int_cull);
-                        scene.add(0x2FC).cast::<f32>().write(grid);
-                        scene.add(0x310).write(src[0x60]);
-                        scene.add(0x313).write(src[0x63]);
-                        scene.add(0x380).cast::<u32>().write(ped_bias);
-                        scene.add(0x400).cast::<f32>().write(imp_deg);
-                        scene.add(0x40A).write(src[0x15A]);
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), scene.add(0x2B0), 0x170);
                         let cap = scene.add(0x98).cast::<u32>().read();
                         let stock_sc = BVH_STOCK_SOFT_CAP.load(Ordering::Relaxed);
                         let pt_cap = BVH_ENTITY_CAP.load(Ordering::Relaxed);
@@ -4593,17 +4585,26 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                 }
             }
             if want_pt {
+                let int_flag_addr = BVH_INTERIOR_CULL_FLAG_ADDR.load(Ordering::Relaxed);
+                // SAFETY: `int_flag_addr` is GTA VI's live `u8` interior-camera flag (`0x148527E00`).
+                let in_interior = int_flag_addr != 0 && unsafe { *(int_flag_addr as *const u8) } != 0;
                 // SAFETY: `scene` is the live main `SceneBVH`; offsets verified in `0x32621AE`/`0x32620D0`/`0x3263D98`.
                 unsafe {
                     let cap = scene.add(0x98).cast::<u32>().read();
                     let count = scene.add(0x9C).cast::<u32>().read();
                     let dyn_cull_bits = BVH_DYN_CULL_DEG_BITS.load(Ordering::Relaxed);
-                    if dyn_cull_bits != u32::MAX {
-                        scene.add(0x2D4).cast::<f32>().write(f32::from_bits(dyn_cull_bits));
-                    }
                     let int_cull_bits = BVH_INTERIOR_CULL_DEG_BITS.load(Ordering::Relaxed);
+                    // Only apply tight `cfg + 0x28` (slot 10) & `cfg + 0x30` (slot 12) thresholds while
+                    // the camera is actually inside an interior (`0x148527E00 != 0`), keeping outdoor
+                    // `entity_count` flat (~2000, zero 8192-attribute overflow or CPU stall!).
+                    if dyn_cull_bits != u32::MAX {
+                        let v = if in_interior { f32::from_bits(dyn_cull_bits) } else { 1.50 };
+                        scene.add(0x2D8).cast::<f32>().write(v);
+                    }
                     if int_cull_bits != u32::MAX {
-                        scene.add(0x2EC).cast::<f32>().write(f32::from_bits(int_cull_bits));
+                        let int_cull_f = f32::from_bits(int_cull_bits);
+                        scene.add(0x2E0).cast::<f32>().write(if in_interior { int_cull_f } else { 1.50 });
+                        scene.add(0x2EC).cast::<f32>().write(int_cull_f.min(0.15));
                     }
                     let grid_bits = BVH_GRID_CELL_M_BITS.load(Ordering::Relaxed);
                     if grid_bits != u32::MAX {
@@ -4728,12 +4729,46 @@ pub fn bvh_quality(blake3_hex: &str, base: usize) {
         ));
         let p = b.near_tree_outer_cull;
         let ped_lod = b.ped_rt_lod_override;
-        let mut patches = vec![(base + ped_lod.rva, ped_lod.old, ped_lod.new)];
-        // Keep vanilla `near_tree_outer_cull` (`0x3264C25 = 77 C6`) by default when `proxy_flags = 3`
-        // so GTA VI's watertight `outerDist` seam hands off cleanly from near HD Type A trees to far
-        // Type B impostors without double-emitting trees or evicting coastal rocks in the 5 m grid!
-        if parse_bvh_bool_env("DARNER_BVH_NEAR_TREE_CULL_OFF").unwrap_or(false) {
+        let mut patches: Vec<(usize, &'static [u8], &'static [u8])> = vec![
+            (base + ped_lod.rva, ped_lod.old, ped_lod.new),
+            // Retail `0x1450ECFD0` (`0x50ED210`): `je +0x10E` skips ALL exterior entities (beach house
+            // exterior roof, porch overhang, eaves, yard shade trees!) whenever `*(f32*)0x14AB48F28 > 0.5`.
+            // NOP-ing this jump ONLY while RTXPT v2 is active keeps nearby exterior roofs/overhangs in
+            // `SceneBVH` (killing 22x cyan floor leaks & 45x unshadowed exterior porch sun) and auto-reverts
+            // to 100% vanilla Stock on mode switch!
+            (base + 0x050ED210, &[0x0F, 0x84, 0x0E, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+        ];
+        BVH_INTERIOR_CULL_FLAG_ADDR.store(base + 0x08527E00, Ordering::Release);
+        // Keep `near_tree_outer_cull` (`0x3264C25`) disabled by default when `proxy_flags = 0` so real
+        // HD 3D trees stay in `SceneBVH` past `outerDist` instead of falling back to low-res impostors
+        // (verified `oracle-v9i` vs `oracle-v9k`). Auto-reverts to vanilla Stock bytes on Stock switch.
+        if parse_bvh_bool_env("DARNER_BVH_NEAR_TREE_CULL_OFF").unwrap_or(true) {
             patches.push((base + p.rva, p.old, p.new));
+        }
+        // Native 360-deg + adjacent-MLO-room local light collection (`0x148FDC530`, 384-light heap):
+        // Removes frustum & MLO-portal culling in `CollectLightEntitiesWorker` (`0x14327DD30`) and
+        // `CullLightsCore` (`0x144E68F50`) while keeping isotropic 360-deg spherical distance fade
+        // (`0x14327E130`) and closest-sphere-distance priority heap eviction (`0x140228A10`), so
+        // GTA VI natively emits all nearby interior & off-screen lights on every frame (zero spin
+        // dropouts, auto-reverts to 100% vanilla Stock bytes when switching to Stock!).
+        if parse_bvh_bool_env("DARNER_LIGHT_OMNI").unwrap_or(true) {
+            patches.push((base + 0x0327_DFB9, &[0x0F, 0x84, 0xD1, 0x02, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+            patches.push((base + 0x0327_E00E, &[0x0F, 0x84, 0x7C, 0x02, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+            patches.push((base + 0x0327_E069, &[0x0F, 0x84, 0x21, 0x02, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+            patches.push((base + 0x04E6_919A, &[0x76, 0xAD], &[0x90, 0x90]));
+            patches.push((base + 0x04E6_91F3, &[0x0F, 0x85, 0x50, 0xFF, 0xFF, 0xFF], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+        }
+        // True MLO `roomId` tagging for ALL static indoor props/furniture/cabinets/rafters/lampshades
+        // (`CEntityDrawHandler::UpdatePerFrame` `0x14008EEE0`, +0 entities, +0 VRAM, auto-reverts on Stock!)
+        // + 100% RT-only flag-4 portal unlock (`CRenderPhaseRaytracing::GetScanFlags` `0x140A1C5E0` bit 8):
+        // - `0x0008_EFD0` (5B): always refresh interior status even when static prop ctor left bit 0x40 == 0
+        // - `0x0008_F012` / `0x0008_F020` (6B+6B): remove `{1,13,16}` type filter on built-in `CEntity+0xA4` room fallback
+        // - `0x00A1_C5EA` (1B): set bit 8 (`0x100`) on `CRenderPhaseRaytracing` ONLY (verified ONLY tested at `0x145240379`)
+        if parse_bvh_bool_env("DARNER_MLO_ROOMID").unwrap_or(true) {
+            patches.push((base + 0x0008_EFD0, &[0xF6, 0xC2, 0x40, 0x75, 0x0D], &[0x90, 0x90, 0x90, 0xEB, 0x0D]));
+            patches.push((base + 0x0008_F012, &[0x0F, 0x87, 0x9F, 0x00, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+            patches.push((base + 0x0008_F020, &[0x0F, 0x83, 0x91, 0x00, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]));
+            patches.push((base + 0x00A1_C5EA, &[0x00], &[0x01]));
         }
         let _ = BVH_CODE_PATCHES.set(patches);
         if bvh_tweaks_active() {

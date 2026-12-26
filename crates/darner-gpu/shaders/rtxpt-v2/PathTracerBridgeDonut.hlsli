@@ -247,67 +247,124 @@ inline uint RageReadSecondaryRoomId(uint instanceIndex)
 
 // Watertight MLO shell test (`0xCAu` = `0x80|0x40|0x08|0x02`, matching `V2WaterRefl.hlsl:1644`
 // and `f22a76fc` since MLO shells like `ch1-sarc0001`'s beach house carry `InstanceMask = 0x60`
-// with bit `0x40` set and NO `0x80` bit!). Uses `RAY_FLAG_FORCE_NON_OPAQUE` so `Proceed()` skips
-// all `roomId == 0` indoor props, rafters, beams & trim AND `(w0 & 0x5100) != 0` portals/glass/
-// foliage, guaranteeing it always reaches the real `roomId != 0` MLO ceiling or wall with zero
-// texture reads!
-inline bool RageRayHitsMloShell(float3 originW, float3 dir, float maxT)
+// with bit `0x40` set and NO `0x80` bit!).
+// With `DARNER_MLO_ROOMID=1` (`0x8EFD0`/`0x8F012`/`0x8F020`) tagging ALL static indoor props,
+// rafters, beams, cabinets, walls & ceilings with their true `roomId != 0`, we use hardware
+// RT-Core `RAY_FLAG_NONE` instead of software `RAY_FLAG_FORCE_NON_OPAQUE` — opaque MLO shells
+// & interior props resolve in 1 hardware step while `Proceed()` only runs on non-opaque `0x1000`
+// portals and `0x4100` glass/foliage cutouts (cutting interior `PathTracerFill` cost dramatically!).
+inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool allowPortal)
 {
     RayDesc cr;
     cr.Origin = originW;
     cr.Direction = dir;
     cr.TMin = 0.01f;
     cr.TMax = maxT;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
-    cq.TraceRayInline(SceneBVH, RAY_FLAG_FORCE_NON_OPAQUE, 0xCAu, cr);
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
+    cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
+    uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
+    bool hitPortal = false;
     while (cq.Proceed())
     {
-        uint cRoute = RageRouteIndex(
-            cq.CandidateInstanceContributionToHitGroupIndex(),
-            cq.CandidateGeometryIndex());
-        if ((t_RageRouting.Load(cRoute * 116u) & 0x5100u) == 0u
-            && RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
+        if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            cq.CommitNonOpaqueTriangleHit();
+            uint cRoute = RageRouteIndex(
+                cq.CandidateInstanceContributionToHitGroupIndex(),
+                cq.CandidateGeometryIndex());
+            uint w0 = t_RageRouting.Load(cRoute * 116u);
+            if ((w0 & rejectMask) == 0u)
+            {
+                if (allowPortal && (w0 & 0x1000u) != 0u)
+                {
+                    hitPortal = true;
+                    cq.CommitNonOpaqueTriangleHit();
+                    cq.Abort();
+                    break;
+                }
+                if (RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
+                {
+                    cq.CommitNonOpaqueTriangleHit();
+                    cq.Abort();
+                    break;
+                }
+            }
         }
     }
-    return (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+    if (hitPortal)
+        return true;
+    return (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        && (RageReadSecondaryRoomId(cq.CommittedInstanceIndex()) != 0u);
 }
 
-// Tests whether 3D point `posW` sits inside a sealed MLO room canopy (`+Z` AND `>= 3/4` 45-degree
-// upward rays hit `roomId != 0` MLO shell geometry). Returns `false` in 1 ray outdoors and `false`
-// under exterior porch roof overhangs/walkways (`ch1-sarc0000`, `ch2-sarc0006`, `Mid_blind` exterior),
-// while returning `true` inside sealed MLO rooms and adjacent interior rooms across `0x1000` archways!
-inline bool RagePointInSealedMloCanopy(float3 posW)
+inline bool RageRayHitsMloShell(float3 originW, float3 dir, float maxT)
 {
-    if (!RageRayHitsMloShell(posW, float3(0.0f, 0.0f, 1.0f), 16.0f))
-        return false;
+    return RageRayHitsMloShellEx(originW, dir, maxT, false);
+}
+
+// Tests whether 3D point `posW` sits inside a sealed MLO room canopy using ONE single inline
+// `RayQuery` loop site (keeping `.rgs`/`.chs` DXIL compact for fast driver `CreateStateObject`):
+//   - `di == 0`: straight-up `+Z` MUST hit real `roomId != 0` MLO ceiling (`outHitCeil = false`
+//     returns immediately in 1 hardware ray outdoors!).
+//   - `di == 1..4`: 4 steep 63-degree diagonal canopy rays (`horz = 0.45, z = 0.893`, 90-degree
+//     azimuth steps) must hit >= 3/4 MLO shell OR `0x1000` MLO window/door portal quads (early-out).
+inline bool RagePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
+{
+    outHitCeil = false;
     uint hits = 0u;
     [loop]
-    for (uint di = 1u; di < 5u; ++di)
+    for (uint di = 0u; di < 5u; ++di)
     {
-        float3 d = float3(0.70710678f, 0.0f, 0.70710678f);
-        if (di == 2u) d = float3(-0.70710678f,  0.0f,        0.70710678f);
-        else if (di == 3u) d = float3( 0.0f,   0.70710678f, 0.70710678f);
-        else if (di == 4u) d = float3( 0.0f,  -0.70710678f, 0.70710678f);
-        if (RageRayHitsMloShell(posW, d, 16.0f))
-            hits++;
+        float3 d;
+        bool allowPortal;
+        if (di == 0u)
+        {
+            d = float3(0.0f, 0.0f, 1.0f);
+            allowPortal = false;
+        }
+        else
+        {
+            float ang = float(di - 1u) * 1.57079633f + 0.78539816f;
+            d = float3(0.45f * cos(ang), 0.45f * sin(ang), 0.89302855f);
+            allowPortal = true;
+        }
+        bool hit = RageRayHitsMloShellEx(posW, d, 16.0f, allowPortal);
+        if (di == 0u)
+        {
+            if (!hit)
+                return false;
+            outHitCeil = true;
+        }
+        else
+        {
+            if (hit)
+            {
+                hits++;
+                if (hits >= 3u)
+                    return true;
+            }
+            if (hits + (4u - di) < 3u)
+                return false;
+        }
     }
     return (hits >= 3u);
 }
 
-// Frame-uniform warp-coherent sealed MLO room check for `camera.PosW`.
+inline bool RagePointInSealedMloCanopy(float3 posW)
+{
+    bool hitCeil;
+    return RagePointInSealedMloCanopy(posW, hitCeil);
+}
+
+// Frame-uniform sealed MLO room check for `camera.PosW`, precomputed ONCE per frame on 1 GPU
+// thread (`V2CamMloProbeCS` -> `u_ProbeBuffer[252]`) right before `BuildLayers`/`PathTracerFill`.
+// Eliminates 20M+ per-pixel & per-bounce software `FORCE_NON_OPAQUE` BVH walks and strips the
+// camera canopy loop completely out of `fill_rgs` & `fill_chs` DXIL!
 inline bool RageIsCameraInSealedMloRoom()
 {
 #if defined(NON_PATH_TRACING_PASS)
     return false;
 #else
-    if (g_DarnerCamMloCached)
-        return g_DarnerCamInMlo;
-    bool inMlo = RagePointInSealedMloCanopy(g_Const.ptConsts.camera.PosW);
-    g_DarnerCamInMlo = inMlo;
-    g_DarnerCamMloCached = true;
-    return inMlo;
+    return (u_ProbeBuffer.Load(252u) != 0u);
 #endif
 }
 
@@ -437,7 +494,12 @@ inline uint RageClassifyPrimarySurface(float3 surfacePos)
 // `r18` flag gating (bits 17/25/26), and retail 2D/Cube Gobo projection (`d45b2b89:0035e8..004b5c`
 // with `SQ_IMG_SAMP_WORD0 = 0x01B6` black-border clamp for vehicle/motorcycle headlights!).
 // Returns RGB attenuation multiplier (`extraIdxPlusOne == 0` -> `float3(1,1,1)`).
-inline float3 RageEvalLightClipAtten(uint extraIdxPlusOne, float3 surfacePos, uint conePacked = 0u)
+inline float3 RageEvalLightClipAtten(
+    uint extraIdxPlusOne,
+    float3 surfacePos,
+    uint conePacked = 0u,
+    float3 samplePos = float3(0.0f, 0.0f, 0.0f),
+    bool hasSamplePos = false)
 {
     if (extraIdxPlusOne == 0u)
         return float3(1.0f, 1.0f, 1.0f);
@@ -596,9 +658,9 @@ inline float3 RageEvalLightClipAtten(uint extraIdxPlusOne, float3 surfacePos, ui
 
     // 4. Exact GTA VI 2D / Cube Gobo / Cookie projection (`d45b2b89:0035e8..003fa4, 0048f8..004b5c`):
     //    Bounds-checked against `g_MiniConst.params2.x` (`view_heap.count()`) so invalid indices never fault.
-    //    Skipped in `RTXPT_SHARC_TRAIN` (coarse diffuse cache) to keep SHaRC training lean.
+    //    MUST run in `RTXPT_SHARC_TRAIN` too so Gobo-masked indoor lamps (e.g. motel lampshades &
+    //    under-cabinet tubes) never bake 4x-8x unmasked 360-deg radiance into SHaRC ceiling/wall voxels!
     float3 goboRgb = float3(1.0f, 1.0f, 1.0f);
-#if !RTXPT_SHARC_TRAIN
     uint goboSrvIdx = cd.goboMeta.x;
     if (goboSrvIdx > 0u && goboSrvIdx < g_MiniConst.params2.x)
     {
@@ -671,7 +733,72 @@ inline float3 RageEvalLightClipAtten(uint extraIdxPlusOne, float3 surfacePos, ui
             goboRgb = lerp(goboRgb, float3(1.0f, 1.0f, 1.0f), saturate(distSq * fadeSlope + fadeBias));
         goboRgb = all(isfinite(goboRgb)) ? goboRgb : float3(1.0f, 1.0f, 1.0f);
     }
-#endif
+
+    // 5. Exact retail `d45b2b89640bf050` `+0x4C` textured area/emissive light projection:
+    //    `kind == 1` (Spot, e.g. live Bink TV `li=3`) & `kind == 3` (Rect) sample `Texture2D`;
+    //    `kind == 0` (Point) & `kind == 2` (Capsule) sample `TextureCube` with `s_LinearClampSampler`.
+    //    Weighted by `area_tex_diff_blend = rec[+0x54][16:9]` (0 = specular-only fixture -> 1.0 diffuse).
+    uint areaSrvIdx = cd.areaMeta.x & 0x00FFFFFFu;
+    float areaDiffBlend = float(cd.areaMeta.x >> 24u) * (1.0f / 255.0f);
+    if (areaSrvIdx > 0u && areaSrvIdx < g_MiniConst.params2.x && areaDiffBlend > 1e-4f)
+    {
+        uint kind = cd.meta.z & 3u;
+        float3 dir = cd.dirFade.xyz;
+        float3 axisA = cd.axisAHw.xyz;
+        float3 axisC = cd.axisCHh.xyz;
+        float areaMipCnt = float((cd.meta.x >> 4u) & 0xFu);
+        float2 uvScale = float2(f16tof32(cd.areaMeta.y & 0xFFFFu), f16tof32(cd.areaMeta.y >> 16u));
+        float2 uvBias = float2(f16tof32(cd.areaMeta.z & 0xFFFFu), f16tof32(cd.areaMeta.z >> 16u));
+        float2 projMipScale = float2(f16tof32(cd.areaMeta.w & 0xFFFFu), f16tof32(cd.areaMeta.w >> 16u));
+        float3 areaTex = float3(1.0f, 1.0f, 1.0f);
+
+        if (kind == 1u || kind == 3u)
+        {
+            float2 uv;
+            float mip = 0.0f;
+            if (kind == 3u && hasSamplePos)
+            {
+                // Exact physical Monte-Carlo sample point directly on the rectangle emitter (`mip = 0`).
+                float3 pLocal = samplePos - cd.lightPosInvRmaxSq.xyz;
+                uv = float2(
+                     dot(pLocal, axisC) * uvScale.x + uvBias.x,
+                    -dot(pLocal, axisA) * uvScale.y + uvBias.y);
+            }
+            else
+            {
+                float z = max(dot(dir, rel), 0.0f);
+                float inv1pZ = rcp(max(1.0f + z, 1e-4f));
+                uv = float2(
+                     (uvScale.x * dot(rel, axisC)) * inv1pZ + uvBias.x,
+                    -(uvScale.y * dot(rel, axisA)) * inv1pZ + uvBias.y);
+                float slope = (kind == 3u) ? (0.5f * (projMipScale.x + projMipScale.y)) : projMipScale.x;
+                mip = areaMipCnt * saturate(z * max(slope, 0.0f));
+            }
+            Texture2D<float4> area2d = ResourceDescriptorHeap[NonUniformResourceIndex(areaSrvIdx)];
+            areaTex = area2d.SampleLevel(s_LinearClampSampler, uv, mip).rgb;
+        }
+        else
+        {
+            float3 lVec = -rel;
+            float3 cubeVec = lVec;
+            if (kind == 2u && (cd.meta.w & 4u) != 0u)
+            {
+                float halfLen = cd.barnDoors.x;
+                float tSeg = clamp(dot(rel, dir), -halfLen, halfLen);
+                float3 lClosest = dir * tSeg - rel;
+                float capBlend = float((cd.goboMeta.z >> 16u) & 0xFFu) * (1.0f / 255.0f);
+                cubeVec = lerp(lClosest, lVec, capBlend);
+            }
+            float3 cubeDir = float3(dot(axisC, cubeVec), -dot(axisA, cubeVec), dot(dir, cubeVec));
+            float rBulbSq = asfloat(cd.meta.y);
+            float rBulb = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? sqrt(rBulbSq) : 0.05f;
+            float mip = clamp(40.0f * rBulb, 0.0f, areaMipCnt);
+            TextureCube<float4> areaCube = ResourceDescriptorHeap[NonUniformResourceIndex(areaSrvIdx)];
+            areaTex = areaCube.SampleLevel(s_LinearClampSampler, cubeDir, mip).rgb;
+        }
+        if (all(isfinite(areaTex)))
+            goboRgb *= lerp(float3(1.0f, 1.0f, 1.0f), max(areaTex, 0.0f.xxx), areaDiffBlend);
+    }
 
     return goboRgb * atten;
 }
@@ -1047,6 +1174,8 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
     {
         if (!RagePortalExitsExterior(surfacePos, dirToLight, lastPortalT))
             return true;
+        if (dirToLight.z > 0.25f)
+            return false;
         return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
     }
     float hitT = rq.CommittedRayT();
@@ -1191,6 +1320,57 @@ inline uint RageVisRayMask(RayDesc r, bool isHairReceiver, bool hasRtShadow = tr
     return 0xF4u | hairBit | mloShellBits;
 }
 
+// Short-range (`3.5 mm..10 cm`) finite-thickness (`2.5 mm..4.0 cm`) Screen-Space Contact Shadow
+// quadratic micro-march along the exact sampled light ray direction for near (`< 4.5 m`) Vertex-1
+// primary hits (`ch1-sarc0001` Pin #2 `15 mm` white tabletop lighter and `< 10 cm` non-BVH micro-prop
+// clutter): inherits exact soft area-light penumbra with zero background halos and zero cost on far
+// or already BVH-occluded pixels!
+inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTMax)
+{
+#if defined(RTXPT_SHARC_TRAIN) || DARNER_RTXDI_PASS
+    return true;
+#else
+    float3 camToOrigin = originW - g_Const.ptConsts.camera.PosW;
+    if (!(rayTMax > 0.08f) || dot(g_DarnerCurVertexN, dirW) < 0.02f || dot(camToOrigin, camToOrigin) > 20.25f)
+        return true;
+    float maxDist = min(0.11f, rayTMax * 0.4f);
+    float4 clipStart = mul(float4(originW, 1.0f), g_Const.view.matWorldToClip);
+    float4 clipEnd = mul(float4(originW + dirW * maxDist, 1.0f), g_Const.view.matWorldToClip);
+    int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+    [loop]
+    for (uint s = 1u; s <= 6u; ++s)
+    {
+        // Quadratic micro-steps: ~3.5, 13, 27, 47, 72, 102 mm so `15 mm` tabletop clutter is never jumped over.
+        float u = (float(s) - 0.25f) * (1.0f / 6.0f);
+        float frac = u * u * 0.85f + u * 0.15f;
+        float4 clip = lerp(clipStart, clipEnd, frac);
+        if (clip.w <= 0.1f)
+            break;
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+        if (uv.x <= 0.002f || uv.x >= 0.998f || uv.y <= 0.002f || uv.y >= 0.998f)
+            break;
+        int2 spx = clamp(int2(uv * g_Const.view.viewportSize), int2(0, 0), maxPx);
+        float sceneD = abs(t_RageDepth.Load(int3(spx, 0)));
+        if (sceneD > ndc.z && sceneD > 1e-6f)
+        {
+            float4 wSurf = mul(float4(ndc.xy, sceneD, 1.0f), g_Const.view.matClipToWorldNoOffset);
+            if (abs(wSurf.w) > 1e-6f)
+            {
+                float3 p = originW + dirW * (maxDist * frac);
+                float3 surfW = wSurf.xyz / wSurf.w;
+                float zSurf = length(surfW - g_Const.ptConsts.camera.PosW);
+                float zRay = length(p - g_Const.ptConsts.camera.PosW);
+                float thickness = zRay - zSurf;
+                if (thickness > 0.0025f && thickness < 0.040f)
+                    return false;
+            }
+        }
+    }
+    return true;
+#endif
+}
+
 // Pure GTA VI shadow ray trace unified with `V2RtxdiPass.hlsl` & `V2RestirPtBridge.hlsli`:
 // - Distant/sun (`TMax > 250 m`): volumetric cloud shadow transmittance + fast single-pass `0xF4|hair`.
 // - Local lights (`TMax <= 250 m`): fast single-pass double-sided trace with targeted back-face continuation.
@@ -1204,6 +1384,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
     RageSetHairNeeParams(!isSkyNee, (isSun && !isSkyNee) ? 1.0f : 0.0f, 0u, ray.TMax);
     bool isHairReceiver = false;
     bool isFoliageReceiver = false;
+    bool isSkinReceiver = false;
     ray.TMin = max(ray.TMin, 0.0f);
     if ((pathVertexIndex == 1 || pathVertexIndex == 2) && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
@@ -1259,6 +1440,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
         else if (pMatId == 29u && pathVertexIndex == 1)
         {
+            isSkinReceiver = true;
             // Curved human skin (`matId == 29`, `ffd9788b` `%2668..%2725` + `1250dc06` `%2809..%2853`):
             // 1. Front-lit (`nDotL > -0.02`): smooth-normal terminator bias + small `TMin` (`6 mm`)
             //    + dedicated wider GTA VI ped sun cone (`cb[12]` at `t_CloudShadowParams[6].x`).
@@ -1471,6 +1653,9 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f))
                     return false;
             }
+            if (pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
+                && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax))
+                return false;
             return true;
         }
         if (maxAttempts <= 1u)
@@ -1588,6 +1773,9 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f))
             return false;
     }
+    if (pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
+        && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax))
+        return false;
     return true;
 }
 
@@ -2040,6 +2228,22 @@ bool Bridge::HasEnvMap()
     return g_Const.envMapSceneParams.Enabled > 0.5f;
 }
 
+// Exact retail sky ray-miss modifiers (`b48d48f8:0x2504..0x2574, 0x6334..0x6394`; `06bb6e72:0x0cf0, 0x3b0c`):
+// 1. `sun_s48[+0x71C/+0x720/+0x728]`: `lerp(nearScale, 1.0, saturate(length(origin) / fadeDist)) * globalScale`
+// 2. `sun_s0[+0x148..+0x154]`: `lerp(1.0, interiorSkyTint.rgb, interiorWeight)`
+// Shared across BOTH BSDF sky misses (`RageEffectiveEnvMapParams`) AND `kEnvironmentQuad` NEE
+// (`DarnerPolymorphicLight::CalcSample`) so MIS stays 100% unbiased across dusk/night/interiors!
+inline float3 RageEvalSkyModifiers(float3 originRelW, float interiorWeight)
+{
+    float nearScale = t_CloudShadowParams[6].w;
+    float4 intTintGlobal = t_CloudShadowParams[7];
+    float fadeDist = t_CloudShadowParams[8].x;
+    float distT = (fadeDist > 1e-3f) ? saturate(length(originRelW) / fadeDist) : 1.0f;
+    float s48Scale = lerp(nearScale, 1.0f, distT) * intTintGlobal.w;
+    float3 intTint = lerp(float3(1.0f, 1.0f, 1.0f), intTintGlobal.rgb, saturate(interiorWeight));
+    return s48Scale * intTint;
+}
+
 inline EnvMapSceneParams RageEffectiveEnvMapParams()
 {
     EnvMapSceneParams p = g_Const.envMapSceneParams;
@@ -2049,16 +2253,7 @@ inline EnvMapSceneParams RageEffectiveEnvMapParams()
         p.ColorMultiplier = float3(0.0f, 0.0f, 0.0f);
         return p;
     }
-    // Exact retail sky ray-miss modifiers (`b48d48f8:0x2504..0x2574, 0x6334..0x6394`; `06bb6e72:0x0cf0, 0x3b0c`):
-    // 1. `sun_s48[+0x71C/+0x720/+0x728]`: `lerp(nearScale, 1.0, saturate(length(origin) / fadeDist)) * globalScale`
-    // 2. `sun_s0[+0x148..+0x154]`: `lerp(1.0, interiorSkyTint.rgb, interiorWeight)`
-    float nearScale = t_CloudShadowParams[6].w;
-    float4 intTintGlobal = t_CloudShadowParams[7];
-    float fadeDist = t_CloudShadowParams[8].x;
-    float distT = (fadeDist > 1e-3f) ? saturate(length(g_DarnerPathOriginW) / fadeDist) : 1.0f;
-    float s48Scale = lerp(nearScale, 1.0f, distT) * intTintGlobal.w;
-    float3 intTint = lerp(float3(1.0f, 1.0f, 1.0f), intTintGlobal.rgb, saturate(g_DarnerPathInteriorWeight));
-    p.ColorMultiplier *= s48Scale * intTint;
+    p.ColorMultiplier *= RageEvalSkyModifiers(g_DarnerPathOriginW, g_DarnerPathInteriorWeight);
 #endif
     return p;
 }

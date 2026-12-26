@@ -121,6 +121,10 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// Closing mark behind every RTXPT v2 compute/RT entrypoint (`execute.rs`) so
+/// the last RTXPT v2 pass does not absorb subsequent title draws/barriers.
+pub(crate) const AFTER_RTXPT_V2: &str = "the title's work behind RTXPT v2";
+
 /// Whether the card's time is summed by what ran (`DARNER_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
@@ -128,10 +132,19 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Lightweight per-pass GPU timestamp profiler (`DARNER_PROFILE_PASSES=1`):
+/// collects per-frame canonical pass timings (mean / p50 / p95 / max) WITHOUT
+/// enabling `draws_by_pipeline()` (4095 marks/list), double readback probes, or
+/// the 8 collateral `DARNER_CARD_TIMES` diagnostic subsystems.
+pub(crate) fn profile_passes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PROFILE_PASSES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    darner_tracy::ON || times()
+    darner_tracy::ON || times() || profile_passes()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -159,6 +172,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    if profile_passes() {
+        finalize_landed_pass_frames(crate::queue::presented());
     }
 }
 
@@ -312,7 +328,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || darner_tracy::connected();
+        m.on = times() || profile_passes() || darner_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -422,7 +438,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || darner_tracy::connected()) {
+    if !on() || !(times() || profile_passes() || darner_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -586,7 +602,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent, crate::queue::presented());
         self.zones.reset();
     }
 }
@@ -719,14 +735,14 @@ pub(crate) fn layers_unread() {
 /// they ran (`usize::MAX`: behind the last): its lists of the layer's own
 /// that ran before it ([`layers_sent`]), each as [`landed`] lands a list.
 /// `sent`: the flight's [`sent_at`].
-pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) {
+pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending, frame_id: u64) {
     if layers.is_empty() {
         return;
     }
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, frame_id);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -768,15 +784,15 @@ fn row(queue: usize) -> Option<&'static darner_tracy::CardRow> {
 /// After the card ran `list` on host queue `queue`, lists in the order it
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
-pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
+pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending, frame_id: u64) {
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    landed_on(queue, &list.zones, sent, frame_id);
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: Sending, frame_id: u64) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
@@ -784,6 +800,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if profile_passes() {
+        record_pass_ticks(queue, frame_id, &m.marks, t);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1210,6 +1229,316 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }
+}
+
+// --- Lightweight Per-Pass GPU Timestamp Profiler (`DARNER_PROFILE_PASSES=1`) ---
+
+const CANONICAL_PASSES: [&str; 32] = [
+    "RAGE GBuffer",
+    "SceneBVH Build",
+    "EnvMapIS",
+    "LightsBakerBegin",
+    "PatchLocalLights",
+    "OMMBake",
+    "V2CamMloProbe",
+    "BuildLayers",
+    "LightsBakerEnd",
+    "SharcTrain",
+    "SharcResolve",
+    "PathTracerFill",
+    "Reference",
+    "RTXDI",
+    "DenoiseSpecHitT",
+    "PrepareRRGuides",
+    "V2SkinSss",
+    "V2Stage3OpaqueOut",
+    "V2SkyHandoff",
+    "V2SyncHdr",
+    "V2WaterRefl",
+    "V2WaterSunShadow",
+    "V2WaterSeabedDenoise",
+    "V2GlassRefl",
+    "V2GlassTransPrefilter",
+    "V2FinalizeRrGuides",
+    "DLSS-RR",
+    "PostFX/Tonemap",
+    "RAGE Compute",
+    "RAGE Draws",
+    "Layer Overhead",
+    "RAGE Other",
+];
+
+const NUM_CANONICAL_PASSES: usize = CANONICAL_PASSES.len();
+const PASS_RING_CAPACITY: usize = 512;
+
+fn canonical_pass_index(raw: &str) -> usize {
+    match raw {
+        "layer: ray-tracing structure builds"
+        | "layer: RT packed indices"
+        | "layer: RT vertex decode"
+        | "layer: RT instance preparation"
+        | "layer: position copies for the builds" => 1,
+        "layer: RTXPT v2 EnvMapIS" => 2,
+        "layer: RTXPT v2 LightsBakerBegin" => 3,
+        "layer: RTXPT v2 PatchLocalLights" => 4,
+        "layer: RTXPT v2 OMMBake" => 5,
+        "layer: RTXPT v2 CamMloProbe" => 6,
+        "layer: RTXPT v2 BuildLayers" => 7,
+        "layer: RTXPT v2 LightsBakerEnd" | "layer: RTXPT v2 Reference LightsBakerEnd" => 8,
+        "layer: RTXPT v2 SHaRC Train" => 9,
+        "layer: RTXPT v2 SHaRC Resolve" => 10,
+        "layer: RTXPT v2 Fill" => 11,
+        "layer: RTXPT v2 Reference" | "layer: RTXPT v2 Reference Burst" => 12,
+        "layer: RTXPT v2 DenoiseSpecHitT" => 14,
+        "layer: RTXPT v2 PrepareDLSSRRGuides" => 15,
+        "layer: RTXPT v2 SkinSSS" => 16,
+        "layer: RTXPT v2 Stage3OpaqueOut" => 17,
+        "layer: RTXPT v2 SkyHandoff" => 18,
+        "layer: RTXPT v2 SyncHdr" => 19,
+        "layer: RTXPT v2 WaterRefl" => 20,
+        "layer: RTXPT v2 WaterSunShadow" => 21,
+        "layer: RTXPT v2 WaterSeabedDenoise" | "layer: RTXPT v2 WaterSeabedApply" => 22,
+        "layer: RTXPT v2 GlassRefl" => 23,
+        "layer: RTXPT v2 GlassTransPrefilterMip" | "layer: RTXPT v2 GlassTransBlur" => 24,
+        "layer: RTXPT v2 FinalizeRrGuides" => 25,
+        "layer: upscaler (DLSS Ray Reconstruction)"
+        | "layer: DLSS upscaling"
+        | "layer: FSR upscaling"
+        | "layer: DittoSR upscaling" => 26,
+        "the title's work behind its upscaler dispatch"
+        | "layer: the present's copy"
+        | "layer: DLSS 5" => 27,
+        "the title's work behind RTXPT v2" | "list start, before a draw or dispatch" => 29,
+        _ => {
+            if raw.starts_with("pass: RAGE GBuffer") || raw.starts_with("targets ") {
+                0
+            } else if raw.starts_with("layer: RTXPT v2 RTXDI") || raw.starts_with("layer: RTXDI ") {
+                13
+            } else if raw.starts_with("layer: RR ") {
+                26
+            } else if raw.starts_with("pass: PostFX") || raw.starts_with("layer: frame generation") {
+                27
+            } else if raw.starts_with("compute ") || raw == "dispatches" {
+                28
+            } else if raw.starts_with("draws") {
+                29
+            } else if raw.starts_with("layer: ") {
+                30
+            } else {
+                31
+            }
+        }
+    }
+}
+
+struct FramePassesTicks {
+    ticks: [[u64; NUM_CANONICAL_PASSES]; 2],
+    total: [u64; 2],
+}
+
+impl Default for FramePassesTicks {
+    fn default() -> Self {
+        Self {
+            ticks: [[0; NUM_CANONICAL_PASSES]; 2],
+            total: [0; 2],
+        }
+    }
+}
+
+struct FinalizedPassFrame {
+    frame_id: u64,
+    ms: [[f64; NUM_CANONICAL_PASSES]; 2],
+    total_ms: [f64; 2],
+}
+
+struct PassRingState {
+    inflight: std::collections::BTreeMap<u64, FramePassesTicks>,
+    finalized: std::collections::VecDeque<FinalizedPassFrame>,
+}
+
+impl PassRingState {
+    fn new() -> Self {
+        Self {
+            inflight: std::collections::BTreeMap::new(),
+            finalized: std::collections::VecDeque::with_capacity(PASS_RING_CAPACITY),
+        }
+    }
+}
+
+static PASS_RING: OnceLock<Mutex<PassRingState>> = OnceLock::new();
+
+fn pass_ring() -> &'static Mutex<PassRingState> {
+    PASS_RING.get_or_init(|| Mutex::new(PassRingState::new()))
+}
+
+fn record_pass_ticks(queue: usize, frame_id: u64, marks: &[Mark], t: &[u64]) {
+    if queue >= 2 || marks.is_empty() || t.len() < marks.len() + 1 {
+        return;
+    }
+    let mut ring = pass_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = ring.inflight.entry(frame_id).or_default();
+    for (k, mark) in marks.iter().enumerate() {
+        let dt = t[k + 1].saturating_sub(t[k]);
+        if dt > 0 {
+            let idx = canonical_pass_index(mark.name.as_ref());
+            entry.ticks[queue][idx] = entry.ticks[queue][idx].saturating_add(dt);
+            entry.total[queue] = entry.total[queue].saturating_add(dt);
+        }
+    }
+}
+
+fn finalize_landed_pass_frames(current_presented: u64) {
+    let cutoff = current_presented.saturating_sub(3);
+    let hz_gfx = crate::host::host_if_initialized()
+        .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+        .map(|(_, hz)| hz)
+        .filter(|&hz| hz != 0);
+    let hz_cmp = crate::host::host_if_initialized()
+        .and_then(|h| h.queue_clock(crate::queues::COMPUTE))
+        .map(|(_, hz)| hz)
+        .filter(|&hz| hz != 0);
+    let (Some(hz_gfx), Some(hz_cmp)) = (hz_gfx, hz_cmp) else {
+        return;
+    };
+    let inv_ms = [1e3 / (hz_gfx as f64), 1e3 / (hz_cmp as f64)];
+    let mut ring = pass_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let ready_ids: Vec<u64> = ring.inflight.range(..=cutoff).map(|(&fid, _)| fid).collect();
+    for fid in ready_ids {
+        let Some(fp) = ring.inflight.remove(&fid) else {
+            continue;
+        };
+        let mut ms = [[0.0f64; NUM_CANONICAL_PASSES]; 2];
+        for q in 0..2 {
+            for p in 0..NUM_CANONICAL_PASSES {
+                ms[q][p] = (fp.ticks[q][p] as f64) * inv_ms[q];
+            }
+        }
+        let total_ms = [
+            (fp.total[0] as f64) * inv_ms[0],
+            (fp.total[1] as f64) * inv_ms[1],
+        ];
+        if ring.finalized.len() >= PASS_RING_CAPACITY {
+            ring.finalized.pop_front();
+        }
+        ring.finalized.push_back(FinalizedPassFrame {
+            frame_id: fid,
+            ms,
+            total_ms,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PassStats {
+    pub name: &'static str,
+    pub queue: &'static str,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub samples: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PassProfileSnapshot {
+    pub frames: usize,
+    pub gpu_graphics_mean_ms: f64,
+    pub gpu_graphics_p95_ms: f64,
+    pub gpu_compute_mean_ms: f64,
+    pub passes: Vec<PassStats>,
+}
+
+fn summarize_samples(samples: &mut [f64]) -> (f64, f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let sum: f64 = samples.iter().copied().sum();
+    let mean = sum / (samples.len() as f64);
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let p50 = samples[(n * 50 / 100).min(n - 1)];
+    let p95 = samples[(n * 95 / 100).min(n - 1)];
+    let max = samples[n - 1];
+    (mean, p50, p95, max)
+}
+
+impl PassProfileSnapshot {
+    pub(crate) fn to_json(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\n");
+        out.push_str(&format!("  \"frames\": {},\n", self.frames));
+        out.push_str(&format!("  \"gpu_graphics_mean_ms\": {:.3},\n", self.gpu_graphics_mean_ms));
+        out.push_str(&format!("  \"gpu_graphics_p95_ms\": {:.3},\n", self.gpu_graphics_p95_ms));
+        out.push_str(&format!("  \"gpu_compute_mean_ms\": {:.3},\n", self.gpu_compute_mean_ms));
+        out.push_str("  \"passes\": [\n");
+        for (i, p) in self.passes.iter().enumerate() {
+            out.push_str(&format!(
+                "    {{\"name\": \"{}\", \"queue\": \"{}\", \"mean_ms\": {:.3}, \"p50_ms\": {:.3}, \"p95_ms\": {:.3}, \"max_ms\": {:.3}, \"samples\": {}}}",
+                p.name, p.queue, p.mean_ms, p.p50_ms, p.p95_ms, p.max_ms, p.samples
+            ));
+            if i + 1 < self.passes.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n}");
+        out
+    }
+}
+
+/// Marks the start of a GPU pass-profile measurement window (returns the starting `presented()` frame id).
+pub(crate) fn profile_begin_window() -> u64 {
+    crate::queue::presented().saturating_add(1)
+}
+
+/// Computes exact per-pass GPU `mean / p50 / p95 / max` over finalized frames in `[start_frame, end_frame]`.
+pub(crate) fn profile_snapshot_range(start_frame: u64, end_frame: u64) -> Option<PassProfileSnapshot> {
+    if !profile_passes() {
+        return None;
+    }
+    finalize_landed_pass_frames(crate::queue::presented());
+    let ring = pass_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let selected: Vec<&FinalizedPassFrame> = ring
+        .finalized
+        .iter()
+        .filter(|f| f.frame_id >= start_frame && f.frame_id <= end_frame)
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let frames = selected.len();
+    let mut gfx_totals: Vec<f64> = selected.iter().map(|f| f.total_ms[0]).collect();
+    let mut cmp_totals: Vec<f64> = selected.iter().map(|f| f.total_ms[1]).collect();
+    let (gpu_graphics_mean_ms, _, gpu_graphics_p95_ms, _) = summarize_samples(&mut gfx_totals);
+    let (gpu_compute_mean_ms, _, _, _) = summarize_samples(&mut cmp_totals);
+
+    let mut passes = Vec::new();
+    let q_names = ["graphics", "compute"];
+    for q in 0..2 {
+        for p in 0..NUM_CANONICAL_PASSES {
+            let mut vals: Vec<f64> = selected.iter().map(|f| f.ms[q][p]).collect();
+            let (mean_ms, p50_ms, p95_ms, max_ms) = summarize_samples(&mut vals);
+            if max_ms >= 0.001 {
+                passes.push(PassStats {
+                    name: CANONICAL_PASSES[p],
+                    queue: q_names[q],
+                    mean_ms,
+                    p50_ms,
+                    p95_ms,
+                    max_ms,
+                    samples: frames,
+                });
+            }
+        }
+    }
+    passes.sort_by(|a, b| b.mean_ms.total_cmp(&a.mean_ms));
+    Some(PassProfileSnapshot {
+        frames,
+        gpu_graphics_mean_ms,
+        gpu_graphics_p95_ms,
+        gpu_compute_mean_ms,
+        passes,
+    })
 }
 
 #[cfg(test)]

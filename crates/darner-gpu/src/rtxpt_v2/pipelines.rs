@@ -41,10 +41,14 @@ pub(crate) struct Pipelines {
     pub stage3_opaque_out: ID3D12PipelineState,
     pub finalize_rr_guides: ID3D12PipelineState,
     pub water_refl: ID3D12PipelineState,
+    pub water_sun_shadow: ID3D12PipelineState,
+    pub cam_mlo_probe: ID3D12PipelineState,
     pub glass_refl: ID3D12PipelineState,
     pub glass_trans_rs: ID3D12RootSignature,
     pub glass_trans_mip: ID3D12PipelineState,
     pub glass_trans_blur: ID3D12PipelineState,
+    pub water_seabed_denoise: ID3D12PipelineState,
+    pub water_seabed_apply: ID3D12PipelineState,
     pub ref_accum_rs: ID3D12RootSignature,
     pub ref_accum: ID3D12PipelineState,
 }
@@ -302,12 +306,20 @@ impl Pipelines {
         let s3_out_dxil = load_dxil(dir, "rtxpt_v2_stage3_opaque_out")?;
         let fin_rr_dxil = load_dxil(dir, "rtxpt_v2_finalize_rr_guides")?;
         let water_rf = load_dxil(dir, "rtxpt_v2_water_refl")?;
+        let water_ss = load_dxil(dir, "rtxpt_v2_water_sun_shadow")?;
+        let cam_mlo = load_dxil(dir, "rtxpt_v2_cam_mlo_probe")?;
         let glass_rf = load_dxil(dir, "rtxpt_v2_glass_refl")?;
         let glass_trans_mip_dxil = load_dxil(dir, "rtxpt_v2_glass_trans_mip")?;
         let glass_trans_blur_dxil = load_dxil(dir, "rtxpt_v2_glass_trans_blur")?;
+        let water_seabed_denoise_dxil = load_dxil(dir, "rtxpt_v2_water_seabed_denoise")?;
+        let water_seabed_apply_dxil = load_dxil(dir, "rtxpt_v2_water_seabed_apply")?;
         let glass_trans_rs = root_sig::create_glass_trans_root_signature(device)?;
         let glass_trans_mip = create_compute_pso(device, &glass_trans_rs, &glass_trans_mip_dxil, "glass_trans_mip")?;
         let glass_trans_blur = create_compute_pso(device, &glass_trans_rs, &glass_trans_blur_dxil, "glass_trans_blur")?;
+        let water_seabed_denoise =
+            create_compute_pso(device, &glass_trans_rs, &water_seabed_denoise_dxil, "water_seabed_denoise")?;
+        let water_seabed_apply =
+            create_compute_pso(device, &glass_trans_rs, &water_seabed_apply_dxil, "water_seabed_apply")?;
         let ref_acc_dxil = load_dxil(dir, "rtxpt_v2_ref_accum")?;
         let ref_accum_rs = root_sig::create_ref_accum_root_signature(device)?;
         let ref_accum = create_compute_pso(device, &ref_accum_rs, &ref_acc_dxil, "ref_accum")?;
@@ -334,10 +346,14 @@ impl Pipelines {
             stage3_opaque_out: create_compute_pso(device, &global_rs, &s3_out_dxil, "stage3_opaque_out")?,
             finalize_rr_guides: create_compute_pso(device, &global_rs, &fin_rr_dxil, "finalize_rr_guides")?,
             water_refl: create_compute_pso(device, &global_rs, &water_rf, "water_refl")?,
+            water_sun_shadow: create_compute_pso(device, &global_rs, &water_ss, "water_sun_shadow")?,
+            cam_mlo_probe: create_compute_pso(device, &global_rs, &cam_mlo, "cam_mlo_probe")?,
             glass_refl: create_compute_pso(device, &global_rs, &glass_rf, "glass_refl")?,
             glass_trans_rs,
             glass_trans_mip,
             glass_trans_blur,
+            water_seabed_denoise,
+            water_seabed_apply,
             ref_accum_rs,
             ref_accum,
             global_rs,

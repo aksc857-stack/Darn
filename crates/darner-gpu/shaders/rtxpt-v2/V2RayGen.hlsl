@@ -62,6 +62,11 @@ struct DarnerPolymorphicLight
         {
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
+            float bakedScale = asfloat(g_Const.envMapImportanceSamplingParams.padding0);
+            float expScaleRatio = (bakedScale > 1e-6f)
+                ? clamp(g_Const.envMapSceneParams.ColorMultiplier.x / bakedScale, 0.05f, 20.0f)
+                : 1.0f;
+            pls.Radiance *= expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
             if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
                 && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), true))
             {
@@ -102,7 +107,12 @@ struct DarnerPolymorphicLight
             RageSetHairNeeParams(true, 0.0f, info.Extended.IesProfileIndex, dist);
             if (info.Extended.IesProfileIndex != 0u)
             {
-                pls.Radiance *= RageEvalLightClipAtten(info.Extended.IesProfileIndex, surfacePos, info.Extended.CosConeAngleAndSoftness);
+                pls.Radiance *= RageEvalLightClipAtten(
+                    info.Extended.IesProfileIndex,
+                    surfacePos,
+                    info.Extended.CosConeAngleAndSoftness,
+                    pls.Position,
+                    lt == PolymorphicLightType::kTriangle);
                 if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 0.25f)
                 {
                     if (RageIsInteriorLocalLightBlocked(surfacePos, toLight / dist, dist, info.Extended.IesProfileIndex))

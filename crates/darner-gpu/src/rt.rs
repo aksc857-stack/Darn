@@ -4062,7 +4062,7 @@ fn record_jobs(
             }
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
-                if crate::rtxpt_v2::is_armed() && job.count > 0 {
+                if crate::rtxpt_v2::is_enabled() && job.count > 0 {
                     let inst_buf = instances.as_ref().map(|(out, ..)| out.clone());
                     let snap_range = instances.as_ref().and_then(|t| t.3.clone()).or_else(|| range.clone());
                     let inst_offs = snap_range.as_ref().map(|r| (r.at, r.len));
@@ -4088,7 +4088,11 @@ fn record_jobs(
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let omm_geoms = if !job.top && (flags & ALLOW_UPDATE == 0) && range.is_some() {
+            let omm_geoms = if crate::rtxpt_v2::is_enabled()
+                && !job.top
+                && (flags & ALLOW_UPDATE == 0)
+                && range.is_some()
+            {
                 let mut has_non_opaque = false;
                 let mut gmeta = Vec::with_capacity(job.geometries.len());
                 for g in &job.geometries {

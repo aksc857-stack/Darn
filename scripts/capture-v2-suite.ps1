@@ -7,7 +7,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch1-sarc0000", "ch1-sarc0001", "ch1-sarc0002", "ch1-sarc0003", "ch1-sarc0004", "ch1-sarc0005", "ch1-sarc0006", "ch1-sarc0007", "ch1-sarc0008", "ch1-sarc0009", "ch1-sarc0010", "ch1-sarc0011", "ch1-sarc0012", "ch1-sarc0013", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015")][string]$Scene,
     [string]$Tag = "v2",
-    [string]$Suite = "stock:25:5,ultra-performance:30:5,balanced:30:5,neeat:35:6,restir-both:35:6,restir-pt:35:6,reference:12:1",
+    [string]$Suite = "stock:90:5,ultra-performance:30:5,balanced:30:5,neeat:35:6,restir-both:35:6,restir-pt:35:6,reference:12:1",
     [int]$RefBurstSpp = 64,
     [switch]$FreezeFrame,
     [int]$StartFrame = 0,
@@ -439,7 +439,7 @@ foreach ($st in $manifest.stages) {
     Write-Host ("{0,-17} {1,6:F1} {2,6:F1} {3,7:F1} {4,7:F2} {5,7:F2} {6,7:F2} {7,7:F2} {8,5:F0} {9,6:F2}%" -f `
         $st.profile, $st.fps, $st.avg_frame_ms, $luma, $maeStock, $maeRef, $rmseRef, $worstAbs, $worstP95, $worst15)
 
-    $rows += [PSCustomObject]@{
+    $rowObj = [PSCustomObject]@{
         profile = $st.profile
         fps = [Math]::Round($st.fps, 2)
         avg_frame_ms = [Math]::Round($st.avg_frame_ms, 2)
@@ -456,6 +456,17 @@ foreach ($st in $manifest.stages) {
         flicker_heatmap = $flkPng
         diff_ref_heatmap = $diffRefPng
         diff_stock_heatmap = $diffStockPng
+        gpu_profile = $st.gpu_profile
+    }
+    $rows += $rowObj
+    if ($st.gpu_profile -and $st.gpu_profile.passes) {
+        Write-Host ("  [GPU Profile] {0}: gfx={1:F2}ms (p95={2:F2}ms) cmp={3:F2}ms ({4}f)" -f `
+            $st.profile, $st.gpu_profile.gpu_graphics_mean_ms, $st.gpu_profile.gpu_graphics_p95_ms, `
+            $st.gpu_profile.gpu_compute_mean_ms, $st.gpu_profile.frames)
+        foreach ($gp in ($st.gpu_profile.passes | Select-Object -First 8)) {
+            Write-Host ("    {0,-24} [{1,-8}] mean={2,6:F3}ms  p50={3,6:F3}ms  p95={4,6:F3}ms  max={5,6:F3}ms" -f `
+                $gp.name, $gp.queue, $gp.mean_ms, $gp.p50_ms, $gp.p95_ms, $gp.max_ms)
+        }
     }
 }
 

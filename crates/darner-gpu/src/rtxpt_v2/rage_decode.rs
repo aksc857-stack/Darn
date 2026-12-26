@@ -439,7 +439,7 @@ pub struct ShadowMapEntry {
 }
 
 pub fn decode_shadow_table_136b(bytes: &[u8]) -> Vec<ShadowMapEntry> {
-    let count = (bytes.len() / 136).min(128);
+    let count = (bytes.len() / 136).min(384);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let rec = &bytes[i * 136..(i + 1) * 136];
@@ -518,6 +518,15 @@ pub struct RageLocalLight {
     pub gobo_fade_bias: f32,
     pub min_roughness_boost: u8,
     pub spec_emit_radius: f32,
+    /// Exact retail `d45b2b89640bf050` `+0x4C` textured area/emissive light SRV (`rec[+0x4C] & 0x00FF_FFFF`,
+    /// `Texture2D` for Spot/Rect e.g. live Bink TV `li=3`, `TextureCube` for Point/Capsule).
+    pub area_tex_srv_idx: u32,
+    /// Exact retail `rec[+0x54][16:9]` diffuse modulation blend (`0` = specular-only fixture, `255` = full diffuse+spec).
+    pub area_tex_diff_blend: u8,
+    /// Raw `rec[+0x74]` (`fp16x2` UV scale), `rec[+0x78]` (`fp16x2` UV bias), and `rec[+0x50]` (`fp16x2` proj mip scale).
+    pub area_tex_uv_scale_raw: u32,
+    pub area_tex_uv_bias_raw: u32,
+    pub proj_mip_scale_raw: u32,
 }
 
 pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
@@ -757,7 +766,12 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
         let raw_gfb = rf(rec, 0x64);
         let gobo_fade_bias = if raw_gfb.is_finite() { raw_gfb } else { 0.0 };
         let gobo_tint_rgb24 = ru(rec, 0x40) & 0x00FF_FFFF;
-        let min_roughness_boost = ((ru(rec, 0x4C) >> 24) & 0xFF) as u8;
+        let r4c = ru(rec, 0x4C);
+        let area_tex_srv_idx = r4c & 0x00FF_FFFF;
+        let min_roughness_boost = ((r4c >> 24) & 0xFF) as u8;
+        let area_tex_diff_blend = ((ru(rec, 0x54) >> 9) & 0xFF) as u8;
+        let area_tex_uv_scale_raw = ru(rec, 0x74);
+        let area_tex_uv_bias_raw = ru(rec, 0x78);
         // Exact retail `a944b2f7:@001D30, @003C6C..@003C9C` hair Karis area-light emitter radius `f16(rec[+0x4A])`:
         let raw_ser = f16_to_f32((ru(rec, 0x48) >> 16) as u16);
         let spec_emit_radius = if raw_ser.is_finite() && raw_ser > 0.0 {
@@ -828,6 +842,11 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
             gobo_fade_bias,
             min_roughness_boost,
             spec_emit_radius,
+            area_tex_srv_idx,
+            area_tex_diff_blend,
+            area_tex_uv_scale_raw,
+            area_tex_uv_bias_raw,
+            proj_mip_scale_raw: r50,
         });
     }
     out

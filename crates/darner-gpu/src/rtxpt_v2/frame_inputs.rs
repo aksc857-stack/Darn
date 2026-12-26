@@ -763,6 +763,7 @@ pub(crate) struct RtxptV2ListBindings {
     pub sky_cube: Option<ID3D12Resource>,
     pub cloud_shadow: Option<ID3D12Resource>,
     pub title_exposure: Option<ID3D12Resource>,
+    pub inv_pre_exposure: Option<BufferSlice>,
 }
 
 /// Submit-time descriptor patch applied to an RTXPT v2 frame's dynamic descriptor slice right
@@ -796,6 +797,7 @@ struct SubmittedBindings {
     sky_cube: Option<ID3D12Resource>,
     cloud_shadow: Option<ID3D12Resource>,
     title_exposure: Option<ID3D12Resource>,
+    inv_pre_exposure: Option<BufferSlice>,
 }
 
 static SUBMITTED: OnceLock<Mutex<SubmittedBindings>> = OnceLock::new();
@@ -867,6 +869,9 @@ pub(crate) fn submitted_bindings(b: RtxptV2ListBindings) {
     if let Some(exp) = b.title_exposure {
         s.title_exposure = Some(exp);
     }
+    if let Some(inv_pe) = b.inv_pre_exposure {
+        s.inv_pre_exposure = Some(inv_pe);
+    }
 }
 
 /// Overwrites RTXPT v2's volatile dynamic SRVs (`t0`, `t1`, `t2`, `t5`, `t7`, `t10`, `t27`, `t29`)
@@ -895,6 +900,7 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
         sky_cube,
         cloud_shadow,
         title_exposure,
+        inv_pre_exposure,
     ) = {
         let s = submitted_state().lock().unwrap_or_else(|e| e.into_inner());
         let tlas = if s.hero_tlas_dest != 0 {
@@ -932,6 +938,7 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
             s.sky_cube.clone(),
             s.cloud_shadow.clone(),
             s.title_exposure.clone(),
+            s.inv_pre_exposure.clone(),
         )
     };
     let device = &host.device;
@@ -1081,6 +1088,12 @@ pub(crate) fn apply_submit_patch(list: &crate::host::HostList, patch: RtxptV2Sub
     } else {
         super::execute::write_null_raw_srv(device, mat_cpu(7));
     }
+    if let Some(ref inv_pe) = inv_pre_exposure {
+        super::execute::write_raw_srv(device, &inv_pe.resource, inv_pe.offset, inv_pe.size, mat_cpu(15));
+        list.keep(&inv_pe.resource);
+    } else {
+        super::execute::write_null_raw_srv(device, mat_cpu(15));
+    }
 }
 
 fn snapshot_buf_ring(
@@ -1091,7 +1104,9 @@ fn snapshot_buf_ring(
     min_bytes: u64,
     label: &'static str,
 ) -> Option<BufferSlice> {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return None;
     }
     let copy_len = src.size.min(slot_bytes);
@@ -1482,7 +1497,7 @@ const LIGHT_RECS_STRIDE: u64 = 256 * 1024; // 512 x 512B
 const LIGHT_COLS_STRIDE: u64 = 8 * 1024; // 512 x 16B
 const LOD_LIGHT_CFG_STRIDE: u64 = 256;
 const LOD_LIGHT_RECS_STRIDE: u64 = 144 * 1024; // up to 1602 x 92B distant LOD lights
-const SHADOW_TBL_STRIDE: u64 = 17_664; // 128 x 136B (256B aligned)
+const SHADOW_TBL_STRIDE: u64 = 52_224; // 384 x 136B (256B aligned)
 const SUN_PKT_STRIDE: u64 = 256;
 const SUN_LUT_STRIDE: u64 = 4096;
 const CLOUD_PROBE_STRIDE: u64 = 1536; // 5 rows x 256B = 1280B (aligned)
@@ -1828,7 +1843,9 @@ fn decode_sun_trans_lut_texel(row: &[u8], fmt: u32, width: u32, u: f32) -> Optio
 
 /// Copies row 0 of GTA VI's 1D directional sun atmospheric transmittance LUT (`2561af9577c47289` `roots[0]` slot 212).
 pub(crate) fn capture_sun_trans_lut(list: &crate::host::HostList, tex: &ID3D12Resource) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     let frame = crate::queue::presented() + 1;
@@ -1944,7 +1961,9 @@ pub(crate) fn capture_sun_trans_lut(list: &crate::host::HostList, tex: &ID3D12Re
 
 /// Schedules GPU-timeline copy of GTA VI's live 4-byte `inv_pre_exposure` buffer (`93cbd0fbe56c13e3`).
 pub(crate) fn capture_inv_pre_exposure(list: &crate::host::HostList, buf: &BufferSlice) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if buf.size >= 4 {
@@ -1957,7 +1976,9 @@ pub(crate) fn capture_inv_pre_exposure(list: &crate::host::HostList, buf: &Buffe
 
 /// Copies the 1x1 `title_exposure` texture (`R32G32B32A32_FLOAT` / `R16G16B16A16_FLOAT`) on the GPU timeline.
 pub(crate) fn capture_title_exposure(list: &crate::host::HostList, tex: &ID3D12Resource) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     let frame = crate::queue::presented() + 1;
@@ -2086,7 +2107,9 @@ pub(crate) fn capture_lighting_buffers(
     shadow_tbl: Option<&BufferSlice>,
     compute_eye: Option<[f32; 3]>,
 ) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if let Some(s0) = sun_s0
@@ -2257,14 +2280,16 @@ pub(crate) fn capture_lighting_buffers(
 /// on deferred lighting / `2561af95`) so raster-shadowed local lights (`r18` bit 28 == 0) receive
 /// their exact retail `z_near` near-plane clip radius (preventing lampshades from blocking bulbs).
 pub(crate) fn note_shadow_table(list: &crate::host::HostList, st: &BufferSlice) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if st.size >= 136 {
         RING_SHADOW_TBL
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, st, 128 * 136);
+            .copy_from(list, st, SHADOW_TBL_STRIDE);
     }
 }
 
@@ -2275,7 +2300,9 @@ pub(crate) fn capture_lod_light_buffers(
     cfg_cpu: Option<[u8; 144]>,
     recs: Option<&BufferSlice>,
 ) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if cfg.is_some_and(|b| b.size >= 144) || cfg_cpu.is_some() {
@@ -2307,7 +2334,9 @@ pub(crate) fn capture_lod_light_buffers(
 /// which carries ALL distant LOD lights (both shadow-casting and non-shadow-casting) without
 /// requiring `rt_lod_light_shadows = on`.
 pub(crate) fn capture_master_lod_lights(list: &crate::host::HostList, recs: &BufferSlice) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if recs.size < 92 || !recs.size.is_multiple_of(92) {
@@ -2326,7 +2355,9 @@ pub(crate) fn capture_sun_cone(
     cone_buf: Option<&BufferSlice>,
     cone_cpu: Option<[u8; 32]>,
 ) {
-    if super::freeze::is_frozen() || (!super::is_armed() && super::dump_dir().is_none()) {
+    if super::freeze::is_frozen()
+        || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
+    {
         return;
     }
     if !cone_buf.is_some_and(|b| b.size >= 208) && cone_cpu.is_none() {

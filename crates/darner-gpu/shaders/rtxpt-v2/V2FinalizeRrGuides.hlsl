@@ -15,6 +15,10 @@
 #include "PathTracerBridgeDonut.hlsli"
 #include "RageMaterial.hlsli"
 
+// Snapshot of Frame-N complete post-Stage-9 HDR `primary_color` (sky, 4K clouds, blimp, harbor
+// beacons, coronas, glass, fog) for Frame N+1 Far-SSR water reflections across ALL Arch 2A modes!
+RWTexture2D<float4> u_PrevPostStage9Hdr : register(u75);
+
 inline float3 FinalizeEnvBRDF(float3 specColor, float alpha, float nDotV)
 {
     nDotV = abs(nDotV);
@@ -79,6 +83,13 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint2 px = dispatchThreadID.xy;
     if (px.x >= g_Const.ptConsts.imageWidth || px.y >= g_Const.ptConsts.imageHeight)
         return;
+
+    // Save complete post-Stage-9 HDR `primary_color` before any early returns so next frame's
+    // `V2WaterReflCS` Far-SSR reflects distant Stage-4+ blimps, cloud halos, and harbor beacons!
+    float3 snapStockCol = t_RageStockColor[px].rgb;
+    if (!all(isfinite(snapStockCol)))
+        snapStockCol = float3(0.0f, 0.0f, 0.0f);
+    u_PrevPostStage9Hdr[px] = float4(max(snapStockCol, 0.0f.xxx), 1.0f);
 
     // Retail GTA VI sets bit 31 (negative sign) on cutout hair/foliage depth (`*scene + 0x0F80`);
     // strip sign via `abs()` so cutout hair & leaves are NEVER misclassified as sky dome!
@@ -343,7 +354,9 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (waterInFront)
     {
         float3 waveN = RageDecodeWaterOct24(water.rgb);
-        float roughBias = asfloat(g_MiniConst.params2.w);
+        float roughBias = ((g_MiniConst.params2.z & 2097152u) != 0u)
+            ? asfloat(t_RageSssProfiles.Load(0x264u))
+            : asfloat(g_MiniConst.params2.w);
         if (!isfinite(roughBias))
             roughBias = 0.0f;
         float rough = clamp(float(waterMask) * (1.0f / 63.0f) + roughBias, 0.045f, 1.0f);
@@ -355,11 +368,35 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float waterDist = 0.0f;
         if (ptWaterRefl && FinalizeReconstructDist(px, waterDepth, waterDist))
         {
+            // 3x3 neighborhood filter on `t_WaterHitT` (matching glass at lines 265-296) so
+            // sparse/1-spp reflection hit distance transitions never destabilize `u_RRSpecMotionVectors`!
             float h = t_WaterHitT[px];
-            if (isfinite(h) && h > 0.0f && h < 65000.0f)
+            bool hFinite = isfinite(h) && h > 0.0f && h < 65000.0f;
+            float hSum = hFinite ? h : 0.0f;
+            float hW = hFinite ? 2.0f : 0.0f;
+            int2 maxPxI = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+            [unroll]
+            for (int oy = -1; oy <= 1; ++oy)
             {
-                specHitT = h;
-                float3 virtualPos = camRay.origin + camRay.dir * (waterDist + h);
+                [unroll]
+                for (int ox = -1; ox <= 1; ++ox)
+                {
+                    if (ox == 0 && oy == 0)
+                        continue;
+                    uint2 npx = uint2(clamp(int2(px) + int2(ox, oy), int2(0, 0), maxPxI));
+                    float nh = t_WaterHitT[npx];
+                    if (isfinite(nh) && nh > 0.0f && nh < 65000.0f)
+                    {
+                        float nw = (hFinite && abs(nh - h) > max(h * 0.5f, 2.0f)) ? 0.25f : 1.0f;
+                        hSum += nh * nw;
+                        hW += nw;
+                    }
+                }
+            }
+            if (hW > 1.5f)
+            {
+                specHitT = hSum / hW;
+                float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
                 specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
             }
             else
@@ -369,7 +406,13 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         u_Depth[px] = waterDepth;
-        u_RRDiffuseAlbedo[px] = float4(FinalizeStableAlbedo(stockCol) * 0.35f, 1.0f);
+        // NEVER stamp noisy refracted `stockCol` into `u_RRDiffuseAlbedo` (matches Stock `dlss/rr/water.rs`
+        // and forward glass): preserve Stage-3's clean G-buffer seabed albedo when `hwDepth > 0`, or a
+        // clean dark constant on deep open ocean (`hwDepth <= 0`), so DLSS-RR denoises water smoothly!
+        float3 waterDiffAlb = (hwDepth > 0.0f)
+            ? max(u_RRDiffuseAlbedo[px].rgb, float3(0.04f, 0.04f, 0.04f))
+            : float3(0.05f, 0.07f, 0.08f);
+        u_RRDiffuseAlbedo[px] = float4(waterDiffAlb, 1.0f);
         u_RRSpecAlbedo[px] = float4(specGuide, 1.0f);
         u_RRNormalsAndRoughness[px] = float4(waveN, rough);
         u_RRSpecMotionVectors[px] = specMv;

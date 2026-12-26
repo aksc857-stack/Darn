@@ -51,13 +51,14 @@ StructuredBuffer<float4>        t_CloudShadowParams : register(t30);
 Texture2D<float4>               t_RageWater         : register(t31);
 Texture2D<float>                t_RageWaterDepth    : register(t32);
 
-// GTA VI per-light clip-plane, finite-range (`r_max`), barn-door, 2D/Cube Gobo, `r18` flags,
-// and RT shadow owner-fixture descriptor (`224B`, `t33`, exact match to `abi.rs::RageLightClipData`).
+// GTA VI per-light clip-plane, finite-range (`r_max`), barn-door, 2D/Cube Gobo, `+0x4C` textured
+// area/emissive light, `r18` flags, and RT shadow owner-fixture descriptor (`240B`, `t33`, exact match
+// to `abi.rs::RageLightClipData`).
 struct RageLightClipData
 {
     float4 clipPlanes[4];
     float4 lightPosInvRmaxSq; // xyz = unshifted camera-relative light center, w = 1 / r_max^2
-    uint4  meta;              // x = clipCount(0..4) | (clipInvert<<3), y = kind==3 ? f16(fadeSlope)|(f16(fadeBias)<<16) : clipInvert, z = kind | (r18_hi16<<16), w = barn/beam | (f16(rectHairScale)<<16)
+    uint4  meta;              // x = clipCount(0..4) | (clipInvert<<3) | (areaMipCount<<4), y = kind==3 ? f16(fadeSlope)|(f16(fadeBias)<<16) : rBulbSq, z = kind | (r18_hi16<<16), w = barn/beam/cap | (f16(rectHairScale)<<16)
     float4 axisAHw;           // xyz = tangent_a, w = halfWidth
     float4 axisCHh;           // xyz = axis_c = cross(dir, tangent_a), w = halfHeight
     float4 barnDoors;         // [aScale, aBias, cScale, cBias]
@@ -66,6 +67,7 @@ struct RageLightClipData
     float4 goboProjUv;        // xy = Spot(goboProjXY,goboProjZ) / Rect(projMipScaleXY), zw = goboUvScale (`+0x70`)
     uint4  goboMeta;          // x = gobo_srv_idx (`+0x30[23:0]`), y = gobo_tint_rgb24 (`+0x40[23:0]`), z = f16(gobo_fade_slope) | (capBlend << 16), w = minRoughBoost | (f16(specEmitRadius) << 16)
     float4 motionMeta;        // xyz = delta_world_pos, w = is_moving (0/1)
+    uint4  areaMeta;          // x = area_tex_srv_idx (`+0x4C[23:0]`) | (diff_blend<<24), y = rec[+0x74] uvScale f16x2, z = rec[+0x78] uvBias f16x2, w = rec[+0x50] projMipScale f16x2
 };
 StructuredBuffer<RageLightClipData> t_RageLightClips : register(t33);
 // Retail Spot 2D Gobo sampler (`SQ_IMG_SAMP_WORD0 = 0x01B6`: Linear + CLAMP_TO_BORDER black (0,0,0,0)).
@@ -108,6 +110,9 @@ Texture2D<float4>               t_HairLut1_FresnelPath : register(t60);
 Texture3D<float>                t_HairLut3_DualScale   : register(t61);
 Texture3D<float4>               t_HairLut4_LongM       : register(t62);
 Texture3D<float4>               t_HairLut5_AzimN       : register(t63);
+// GTA VI live Frame-N GPU `g_LuxCompressionInfo` (`*scene + 4*32`, dword 0 = `inv_pre_exp`):
+// gives `V2Stage3OpaqueOutCS` 0-frame GPU lockstep with native auto-exposure & tonemap!
+ByteAddressBuffer               t_LiveInvPreExp        : register(t64);
 
 // Optional 1-pixel forensic readback probe (256 bytes = 64 floats/uints; u60/u61 reserved for ReSTIR GI),
 // plus native water reflection outputs (`u63` = RAGE `441c0b3940ddfa2d` RGB9E5 output, `u64` = DLSS-RR hitT).

@@ -21,6 +21,11 @@
 #include "PathTracer/Lighting/PolymorphicLightPTConfig.h"
 #include "PathTracer/Lighting/PolymorphicLight.hlsli"
 
+cbuffer DarnerLbScale : register(b0)
+{
+    float g_DarnerEnvWeightScale;
+};
+
 struct DarnerLightsBakerPolymorphicLight
 {
     static PolymorphicLightType DecodeType(const PolymorphicLightInfo info)
@@ -48,7 +53,16 @@ struct DarnerLightsBakerPolymorphicLight
         float p = PolymorphicLight::GetPower(info);
         PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
         float d2 = dot(info.Base.Center, info.Base.Center);
-        if (lt == PolymorphicLightType::kSphere && d2 > 62500.0f)
+        if (lt == PolymorphicLightType::kEnvironmentQuad)
+        {
+            // Keep baked sky quad weights locked to live `pre_exp * s48_rep_scale` every frame
+            // (eliminating the 3-frame +-35% exposure-staleness sawtooth & indoor/dusk sky over-allocation).
+            float s = (isfinite(g_DarnerEnvWeightScale) && g_DarnerEnvWeightScale > 0.0f)
+                ? g_DarnerEnvWeightScale
+                : 1.0f;
+            p *= s;
+        }
+        else if (lt == PolymorphicLightType::kSphere && d2 > 62500.0f)
         {
             // Normalize the 600 m distant sun sphere from `4*pi*(600 m)^2 * E_sun` to an
             // effective local-scale radius `R_eff = 1.10 m`. Because `LightsBaker::ImportanceBooster`

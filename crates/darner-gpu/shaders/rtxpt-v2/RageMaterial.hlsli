@@ -590,19 +590,18 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
 
     // Unified exact retail `a9a0b814cd938ec0` (`TL_PS_PBR_MATERIAL_TRANSLUCENCY`) Burley thin-sheet +
     // Henyey-Greenstein backlit BRDF across ALL `matId == 5` surfaces (palm fronds, mangrove islands,
-    // bamboo blinds, curtains, lampshades — ZERO fake `isVegTrans` roughness/green-chroma cliff!),
-    // `matId 27` (`a36c8b6617d1f517`), and optional `GBuf2.a` translucency on `matId 2/3/11/12`.
-    // `frontDiffScale = 1 - 0.6 * saturate(2 * trans)` attenuates FRONT diffuse & DLSS-RR albedo,
-    // while `StandardBSDF.hlsli` recovers unscaled linear albedo on `wo.z < 0` backlit transmission!
+    // bamboo blinds, curtains, frosted glass lampshades) and `matId 27`/`2/3/11/12` trans:
+    //   - `0007C8`: applies `trans = saturate(trans * (1 - extra3.g))` unconditionally on `matId == 5` too!
+    //   - `004F24`/`005318`: NEVER bakes `frontDiffScale = 1 - 0.6 * trans2` into `baseAlb` or indirect
+    //     diffuse/DLSS-RR albedo (`StandardBSDF.hlsli` applies `frontDiffScale` ONLY to direct lights!).
     float3 transCol = (isHair || isSkin || isBlurTrans || isCloth) ? m.transmissionColor : baseAlb;
     if ((m.matId == 5u || m.matId == 27u || m.matId == 2u || m.matId == 3u || m.matId == 11u || m.matId == 12u)
         && trans > 0.004f && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
     {
-        float drynessT = (m.matId == 5u) ? 1.0f : (1.0f - saturate(extra3.g));
+        float drynessT = 1.0f - saturate(extra3.g);
         float mat5Trans = saturate(trans * drynessT * (1.0f - metal));
         if (mat5Trans > 0.004f)
         {
-            baseAlb *= (1.0f - 0.6f * saturate(2.0f * mat5Trans));
             m.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
             m.darnerAux = mat5Trans;
             m.darnerParam6 = clamp(rawRough, 0.045f, 1.0f);
@@ -1312,7 +1311,11 @@ inline void RageDecodeSecondarySurface(
             {
                 float maxRG = max(tc.r, tc.g);
                 bool isBlueNormal = (tc.b > 0.80f && abs(tc.r - 0.5f) < 0.16f && abs(tc.g - 0.5f) < 0.16f);
-                bool isBc5RgMask  = (tc.b <= 1e-6f && tc4.a >= 0.999f && maxRG > 0.05f);
+                // NEVER reject verified sRGB `schema_kind == 0` diffuse textures via `tc.b == 0`!
+                // Pure-red/crimson/orange/yellow/green fabric & prop diffuse textures (e.g. red duffel bag)
+                // routinely quantize `B = 0/255`; `hooks.rs` already flags genuine BC5/R8G8 non-albedo maps
+                // via exact DXGI format in `diffIsNonAlbedo`. Keep heuristic fallback only when `!hasSidecar || isVehShader`.
+                bool isBc5RgMask  = (!hasSidecar || isVehShader) && (tc.b <= 1e-6f && tc4.a >= 0.999f && maxRG > 0.05f);
                 if (isBlueNormal) outRejectMask |= 1u << 0u;
                 if (isBc5RgMask)  outRejectMask |= 1u << 1u;
 

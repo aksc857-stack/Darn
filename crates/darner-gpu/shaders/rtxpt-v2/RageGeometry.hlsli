@@ -282,7 +282,9 @@ inline bool RageEvaluate1DVertexPaletteTintFromIndices(
     pal1D.GetDimensions(0u, w, levels);
     if (w == 0u)
         return false;
-    uint packedW = (levels > 1u) ? (w >> ((levels - 1u) & 31u)) : w;
+    // Retail `3592426e:0073f4` / `standard:001cf4` shifts by `BASE_LEVEL` (`d3[15:12]`, always 0 on
+    // D3D12 SRVs since `GetDimensions(0u, w, levels)` already returns mip-0 width), NEVER `levels - 1`!
+    uint packedW = w;
     uint sub = packedW & 7u;
     uint rowStride = 256u >> sub;
     uint numRows = max(packedW >> ((8u - sub) & 31u), 1u);

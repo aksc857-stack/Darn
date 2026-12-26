@@ -3220,7 +3220,7 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if self.targets.is_empty() && crate::rtxpt_v2::is_armed() {
+            if self.targets.is_empty() && crate::rtxpt_v2::is_enabled() {
                 // SAFETY: plain D3D12 resource descriptor query on live texture.
                 let desc = unsafe { texture.GetDesc() };
                 // R16_TYPELESS (53) / D16_UNORM (55) depth-only local paraboloid & distant shadow atlases
@@ -3688,7 +3688,7 @@ impl State {
         self.mirror_part(list, p);
         // Capture GTA VI's master 92-byte distant LOD light buffer (`roots[1] + 1*32`) from the
         // deferred light-volume graphics draws (carries ALL distant LOD lights, shadowed & unshadowed).
-        if crate::rtxpt_v2::is_armed()
+        if crate::rtxpt_v2::is_enabled()
             && p.stages.iter().any(|s| {
                 matches!(
                     s.shader.hash.as_str(),
@@ -3716,7 +3716,7 @@ impl State {
         }
         // Under RTXPT v2, feed real path-traced SI luminance into GTA VI's 1x1 `t_AvgLuminance`
         // (`roots[1] + 32`) right before GTA VI's native auto-exposure pass (`00fae01469d3945d`) binds it.
-        if crate::rtxpt_v2::is_armed()
+        if crate::rtxpt_v2::is_enabled()
             && p.stages.iter().any(|s| {
                 matches!(
                     s.shader.hash.as_str(),
@@ -3735,6 +3735,7 @@ impl State {
             };
             if avg_lum_h != 0 {
                 if crate::rtxpt_v2::is_enabled()
+                    && !crate::rtxpt_v2::arch2a_enabled()
                     && !crate::rtxpt_v2::execute::arch2a_stage3_active_for_exposure()
                 {
                     crate::rtxpt_v2::frame_inputs::inject_rtxpt_avg_lum(list, avg_lum_h);
@@ -3745,7 +3746,7 @@ impl State {
         }
         // Capture GTA VI's 4 static Hair Dual-Scattering LUTs AND live 48B Skin SSS Profile Table
         // (`TL_PS_PBR_MATERIAL_SKIN_42ad1e50` `01999631eaafe981`: `*scene + 0x5A0` = `45*32`).
-        if crate::rtxpt_v2::is_armed()
+        if crate::rtxpt_v2::is_enabled()
             && p.stages.iter().any(|s| {
                 matches!(
                     s.shader.hash.as_str(),
@@ -4987,13 +4988,16 @@ impl State {
             && crate::rtxpt_v2::is_enabled()
             && crate::rtxpt_v2::arch2a_enabled()
             && let Some(stage) = p.stages.first()
-            && matches!(
-                stage.shader.hash.as_str(),
-                "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b"
-            )
-            && self.try_replace_glass_trans_prefilter(list, stage.shader.hash.as_str())
         {
-            return;
+            let h = stage.shader.hash.as_str();
+            if matches!(h, "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b")
+                && self.try_replace_glass_trans_prefilter(list, h)
+            {
+                return;
+            }
+            if h == "cad2edef5ecea3ba" {
+                self.try_denoise_water_seabed_before_trans(list);
+            }
         }
         if p.stages
             .first()
@@ -5047,7 +5051,9 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        if ![x, y, z].contains(&0) && crate::rtxpt_v2::is_armed() {
+        if ![x, y, z].contains(&0)
+            && (crate::rtxpt_v2::is_enabled() || crate::rtxpt_v2::dumper::is_dump_busy())
+        {
             self.capture_rtxpt_v2(list, p);
         }
         if ![x, y, z].contains(&0) && crate::dlss::rr::asked() {
@@ -5481,6 +5487,72 @@ impl State {
         ok
     }
 
+    /// Pre-filters raw 1-spp Stage-3 underwater seabed pixels in `primary_color` (`t424` at
+    /// `roots[1] + 0x80`) right before GTA VI's `cad2edef5ecea3ba` turbidity blur & `PS_ResolveDeferred_0`
+    /// Snell refraction run under Arch 2A (cures golden-tan seabed fireflies on dark canal water).
+    fn try_denoise_water_seabed_before_trans(&mut self, list: &HostList) {
+        let Some(&Root::Table(table1)) = self.roots_ref(true).get(1) else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(table1 + 32 * 4) else {
+            return;
+        };
+        let resolved = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let View::Shader(res_id, opt_words) = resolved else {
+            return;
+        };
+        let Some(primary_color) = crate::dlss::input_resource(list, res_id as This)
+            .or_else(|| crate::resource::host_resource(res_id as This))
+            .cloned()
+        else {
+            return;
+        };
+        let srv_desc = opt_words.as_ref().map(crate::descriptor::host::srv_desc);
+        let Some((curr_hist, opaque_depth, water_depth)) =
+            crate::rtxpt_v2::execute::record_water_seabed_denoise_pass1(list, (&primary_color, srv_desc))
+        else {
+            return;
+        };
+        let ok_uav_layouts = [
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+        ];
+        let bracket = if lighting::layout_holds(list, res_id, &ok_uav_layouts) {
+            None
+        } else {
+            let cur_layout = crate::resource::host_copy(res_id as This)
+                .and_then(|c| list.layout_now(&c))
+                .unwrap_or(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+            let pair = crate::barriers::around(
+                &primary_color,
+                crate::barriers::WHOLE,
+                cur_layout,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
+            Some(pair[1])
+        };
+        let ran = crate::rtxpt_v2::execute::record_water_seabed_apply(
+            list,
+            &primary_color,
+            &curr_hist,
+            &opaque_depth,
+            &water_depth,
+        );
+        if let Some(b) = bracket {
+            crate::barriers::record_known(&list.list7, std::slice::from_ref(&b));
+        }
+        self.after_foreign(list);
+        if ran {
+            once!("RTXPT v2: pre-filtering underwater seabed in primary_color before cad2edef5ecea3ba");
+        }
+    }
+
     /// Preserves live RTXPT v2 metadata captures and zeroes superseded water reflection outputs
     /// when a redundant RAGE compute pass is skipped under RTXPT v2.
     fn on_skip_rage_compute(&mut self, list: &HostList, p: &HostPipeline) {
@@ -5568,7 +5640,9 @@ impl State {
             crate::barriers::record_known(&list.list7, std::slice::from_ref(&pair[0]));
             Some(pair[1])
         };
-        let did = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        let did = if crate::rtxpt_v2::execute::record_water_sun_shadow(list, host, &desc) {
+            true
+        } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             match desc.Format {
                 DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_TYPELESS => {
                     crate::ambient::clear_to_zero(list, host, DXGI_FORMAT_R8_UNORM)
@@ -6176,6 +6250,7 @@ impl State {
                         offset,
                         size: avail,
                     };
+                    list.note_rtxpt_v2_bindings(|b| b.inv_pre_exposure = Some(slice.clone()));
                     crate::rtxpt_v2::frame_inputs::capture_inv_pre_exposure(list, &slice);
                 }
             }
@@ -10439,13 +10514,16 @@ impl State {
             && crate::rtxpt_v2::is_enabled()
             && crate::rtxpt_v2::arch2a_enabled()
             && let Some(stage) = p.stages.first()
-            && matches!(
-                stage.shader.hash.as_str(),
-                "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b"
-            )
-            && self.try_replace_glass_trans_prefilter(list, stage.shader.hash.as_str())
         {
-            return true;
+            let h = stage.shader.hash.as_str();
+            if matches!(h, "2da4beb386509b77" | "3d002bca51069e01" | "f753697c1c03772b")
+                && self.try_replace_glass_trans_prefilter(list, h)
+            {
+                return true;
+            }
+            if h == "cad2edef5ecea3ba" {
+                self.try_denoise_water_seabed_before_trans(list);
+            }
         }
         if kind == DISPATCH
             && p.stages
@@ -10594,7 +10672,9 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if kind == DISPATCH && crate::rtxpt_v2::is_armed() {
+        if kind == DISPATCH
+            && (crate::rtxpt_v2::is_enabled() || crate::rtxpt_v2::dumper::is_dump_busy())
+        {
             self.capture_rtxpt_v2(list, p);
         }
         #[cfg(feature = "diagnostics")]

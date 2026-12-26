@@ -454,6 +454,31 @@ void V2Stage3OpaqueOutCS(
     }
     }
 
+    // Exact 0-frame GPU lockstep with GTA VI's live Frame-N `g_LuxCompressionInfo[0].x` (`t64`):
+    // CPU readback `RING_INV_PRE_EXP` lags by 2-3 frames during rapid dark<->bright camera turns,
+    // causing `1.46x` positive-feedback exposure overshoots; rescaling by `cpuInvPreExp / liveInvPreExp`
+    // matches `ComputeSceneHistogramCS` & tonemapper with 0 frames of lag!
+    if (validOpaque)
+    {
+        float cpuInvPreExp = asfloat(g_MiniConst.params.x);
+        if (isfinite(cpuInvPreExp) && cpuInvPreExp > 1e-4f)
+        {
+            uint liveInvBytes = 0u;
+            t_LiveInvPreExp.GetDimensions(liveInvBytes);
+            if (liveInvBytes >= 4u)
+            {
+                float liveInvPreExp = asfloat(t_LiveInvPreExp.Load(0u));
+                if (isfinite(liveInvPreExp) && liveInvPreExp > 1e-4f)
+                {
+                    float expSyncRatio = clamp(cpuInvPreExp / liveInvPreExp, 0.25f, 4.0f);
+                    float clampK = g_Const.ptConsts.DLSSRRBrightnessClampK;
+                    outCol = clamp(outCol * expSyncRatio, 0.0f.xxx, clampK.xxx);
+                    u_OutputColor[px] = float4(outCol, 1.0f);
+                }
+            }
+        }
+    }
+
     // Retail `TL_PS_PBR_MATERIAL_*` writes pre-exposed HDR radiance in `.rgb` and albedo-free
     // luminance in `.a` so GTA VI's native `ComputeSceneHistogramCS` + `00fae014` auto-exposure
     // meters exact scene irradiance across Stages 3-9!
