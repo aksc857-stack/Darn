@@ -722,8 +722,19 @@ unsafe fn rate(block: Block) -> Option<u32> {
     unsafe { block.has(def.target) }.map(|v| v as u32)
 }
 
-/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
-/// itself: the memory for both is measured for that ([`engine::budget`]).
+/// How large the interface's own picture is for an output of `output`: 3840x2160 on pictures wider than 16:9 (where the interface lies in the
+/// middle of them, see `render/laid.rs`); on pictures of 16:9 or narrower, the size the title's UI plane takes for the output's shape
+/// (`darner_game::settings::ui_plane`), e.g. 3840x2400 at 2560x1600, so the interface keeps its shape instead of being stretched.
+pub(crate) fn interface_plane(output: (u32, u32)) -> (u32, u32) {
+    if u64::from(output.0) * 9 > u64::from(output.1) * 16 {
+        (3840, 2160)
+    } else {
+        darner_game::settings::ui_plane(output.0, output.1)
+    }
+}
+
+/// The engine can draw its interface into a picture of its own over the other one. It is to have the size [`interface_plane`] says unless the
+/// picture is as large itself: the memory for both is measured for that ([`engine::budget`]).
 ///
 /// # Safety
 /// As for [`applying`].
@@ -736,9 +747,10 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
         if output == (3840, 2160) {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
+            let (width, height) = interface_plane(output);
             block.put(OWN, Kind::Bool, 1.0);
-            block.put(WIDTH, Kind::U32, 3840.0);
-            block.put(HEIGHT, Kind::U32, 2160.0);
+            block.put(WIDTH, Kind::U32, f64::from(width));
+            block.put(HEIGHT, Kind::U32, f64::from(height));
         }
     }
 }
@@ -1118,6 +1130,49 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing is left over");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_interface_of_a_picture_not_wider_than_16_9_has_its_shape() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = Block(block.as_mut_ptr());
+        let Target::OutputSize { width_at, height_at } = setting("resolution").target else { panic!() };
+        let cases = [
+            // Wider than 16:9 keeps the 3840x2160 interface, laid in the middle of the picture.
+            ((3840, 2160), None),
+            ((2560, 1440), Some((3840, 2160))),
+            ((3440, 1440), Some((3840, 2160))),
+            ((5120, 1440), Some((3840, 2160))),
+            // 16:9 or narrower keeps the interface's shape instead of stretching it over the picture.
+            ((2560, 1600), Some((3840, 2400))),
+            ((1920, 1200), Some((3840, 2400))),
+            ((1280, 800), Some((3840, 2400))),
+            ((3840, 2400), Some((3878, 2424))),
+        ];
+        // SAFETY: a block of this test's.
+        unsafe {
+            for ((w, h), plane) in cases {
+                let mut s = State {
+                    path: PathBuf::new(),
+                    unread: None,
+                    turned_off: None,
+                    opts: opts(&format!("resolution = {w}x{h}\n")),
+                    output: None,
+                    changed: Vec::new(),
+                    applied_lod: None,
+                };
+                b.put(width_at, Kind::U32, f64::from(w));
+                b.put(height_at, Kind::U32, f64::from(h));
+                b.put(0x638, Kind::Bool, if plane.is_some() { 0.0 } else { 1.0 });
+                let said = applying(&mut s, b).unwrap();
+                assert!(said.ends_with(&format!("the picture is {w}x{h}")), "{said}");
+                let (own, width, height) = (b.get(0x638, Kind::Bool), b.get(0x63C, Kind::U32), b.get(0x640, Kind::U32));
+                match plane {
+                    Some((pw, ph)) => assert_eq!((own, width, height), (1.0, f64::from(pw), f64::from(ph)), "{w}x{h}"),
+                    None => assert_eq!(own, 0.0, "{w}x{h}"),
+                }
+            }
+        }
     }
 
     #[test]

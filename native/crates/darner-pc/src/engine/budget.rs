@@ -2,10 +2,7 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own of 3840x2160 (none if the output has that size itself).
-
-/// The interface's plane, as the settings have it (`crate::settings`), whatever shape the output has.
-const INTERFACE: (u32, u32) = (3840, 2160);
+//! of its own as [`crate::settings::interface_plane`] says (none if the output has that size itself).
 /// A picture is kept in squares of so many pixels a side, 64 KiB each.
 const SQUARE: u32 = 128;
 const SQUARE_BYTES: u64 = 64 << 10;
@@ -17,7 +14,8 @@ fn bytes(width: u32, height: u32) -> Option<u32> {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(INTERFACE) };
+    let plane = crate::settings::interface_plane((width, height));
+    let interface = if (width, height) == plane { 0 } else { picture(plane) };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
@@ -55,6 +53,9 @@ mod tests {
         // 30 by 13 squares and the interface's 30 by 17, each twice, 64 KiB each.
         assert_eq!(bytes(3840, 1600), Some(114 << 20));
         assert_eq!(bytes(2560, 1080), Some(88 << 20));
+        // 16:10 outputs have an interface of their own shape: 3840x2400 at 2560x1600 and 1920x1200 (30 by 19 squares);
+        // 3840x2400 gets the 3878x2424 plane the title's UI has there (31 by 19 squares).
+        assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| bytes(w, h)), [Some(104 << 20), Some(90 << 20), Some(146 << 20)]);
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }
