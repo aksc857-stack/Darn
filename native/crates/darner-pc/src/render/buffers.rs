@@ -6,14 +6,14 @@
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 use super::files;
 use super::slow::{self, On};
-use super::space::{GRANULE, Space, Wants};
+use super::space::{DiffWrite, GRANULE, Space, Wants};
 use crate::system::{memory, pieces};
 use crate::title::get;
 
@@ -91,6 +91,51 @@ pub(crate) struct Buffers {
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
     counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
+    unlock_stats: Option<Mutex<UnlockStats>>,
+}
+
+/// Thresholds for shadow-diffing repeated buffer unlocks (`DARNER_BUFFERS_DIFF`: `0` off, `1` skip clean lines on pure SRV/VB/IB/CB [default], `2` all unlocked buffers).
+const SHADOW_MIN: u64 = 256 << 10;
+const SHADOW_MAX: u64 = 8 << 20;
+
+fn diff_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DARNER_BUFFERS_DIFF").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    })
+}
+
+/// Returns `(use_shadow, skip_clean)` for a full-buffer unlock.
+fn diff_policy(len: u64, bind: u16, mode: u8, stats: bool) -> (bool, bool) {
+    if mode == 0 || len < SHADOW_MIN || len > SHADOW_MAX {
+        return (false, false);
+    }
+    let safe_skip = bind & !0x0f == 0;
+    let skip_clean = mode == 2 || safe_skip;
+    let use_shadow = skip_clean || stats;
+    (use_shadow, skip_clean)
+}
+
+/// Optional breakdown enabled by `DARNER_PC_RENDER_BUFFERS_STATS=1` to diagnose full-buffer unlocks (`0 of a part`).
+#[derive(Default)]
+struct UnlockStats {
+    /// `(len, bind, flags, mode, part_reason)` -> `(count, total_bytes)`.
+    by_kind: HashMap<(u64, u16, u16, u8, u8), (u64, u64)>,
+    nonzero_range: u64,
+    same_ptr: u64,
+    tex_unlocks: u64,
+    tex_bytes: u64,
+    diff_srv_checked: u64,
+    diff_srv_dirty: u64,
+    diff_other_checked: u64,
+    diff_other_dirty: u64,
+}
+
+fn want_unlock_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PC_RENDER_BUFFERS_STATS").is_ok_and(|v| v.trim() == "1"))
 }
 
 #[derive(Default)]
@@ -126,7 +171,16 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        Buffers {
+            space,
+            books: Mutex::default(),
+            in_place: Mutex::default(),
+            constants,
+            moved,
+            counts: Counts::default(),
+            whys: Mutex::default(),
+            unlock_stats: want_unlock_stats().then(Mutex::default),
+        }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -283,6 +337,11 @@ impl Buffers {
             // SAFETY: the caller's: the lock says how many bytes it handed out.
             let len = u64::from(unsafe { get::<u32>(lock + 0x18) });
             if len != 0 && self.space.backed(from as u64, len) {
+                if let Some(st) = &self.unlock_stats {
+                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tex_unlocks += 1;
+                    st.tex_bytes += len;
+                }
                 // SAFETY: the memory of the lock.
                 unsafe { self.put(from as u64, from, len) };
             }
@@ -300,7 +359,46 @@ impl Buffers {
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
+        if let Some(st) = &self.unlock_stats {
+            let reason = if inside { 1 } else if begin == 0 && end == 0 { 2 } else if begin >= end { 3 } else if end > s.len { 4 } else { 0 };
+            let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+            if begin != 0 || end != 0 {
+                st.nonzero_range += 1;
+            }
+            if from as u64 == address {
+                st.same_ptr += 1;
+            }
+            let entry = st.by_kind.entry((len, s.bind, s.flags, mode, reason)).or_default();
+            entry.0 += 1;
+            entry.1 += len;
+        }
         // SAFETY: the memory of the lock, or the part of it that was written.
+        // Objects inside another object's bytes (`INSIDE`) store their parent's base in `books`, so they are not shadowed here.
+        let safe_skip = s.bind & !0x0f == 0;
+        let (use_shadow, skip_clean) = if part || inside { (false, false) } else { diff_policy(len, s.bind, diff_mode(), self.unlock_stats.is_some()) };
+        if use_shadow {
+            match unsafe { self.space.write_diff(address, from as *const u8, len, skip_clean) } {
+                Ok(DiffWrite::Compared { dirty }) => {
+                    self.counts.bytes.fetch_add(if skip_clean { dirty } else { len }, Relaxed);
+                    if let Some(st) = &self.unlock_stats {
+                        let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+                        if safe_skip {
+                            st.diff_srv_checked += len;
+                            st.diff_srv_dirty += dirty;
+                        } else {
+                            st.diff_other_checked += len;
+                            st.diff_other_dirty += dirty;
+                        }
+                    }
+                }
+                Ok(DiffWrite::Full) => {
+                    self.counts.bytes.fetch_add(len, Relaxed);
+                }
+                Err(why) => self.why(&why),
+            }
+            self.took(began);
+            return;
+        }
         unsafe { self.put(address + at, from + at as usize, len) };
         self.took(began);
     }
@@ -346,6 +444,7 @@ impl Buffers {
         };
         let both: Vec<_> = self.in_place().extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
+        self.space.forget_shadows(address, len);
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
             self.space.let_go(address, len);
@@ -386,9 +485,43 @@ impl Buffers {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let held = self.books().by_object.len();
+        let extra = self.unlock_stats.as_ref().map_or(String::new(), |st| {
+            let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+            let mut top: Vec<_> = st.by_kind.drain().collect();
+            top.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+            let top_str: Vec<_> = top
+                .into_iter()
+                .take(8)
+                .map(|((len, bind, flags, mode, why), (cnt, bytes))| {
+                    let why = ["part", "inside", "0..0", "b>=e", "e>len"][why as usize];
+                    format!("{}MiB/{cnt}x(len={len},b={bind:#x},f={flags:#x},m={mode},{why})", bytes >> 20)
+                })
+                .collect();
+            let s = format!(
+                "; unlock_stats: tex={}x/{}MiB, nz_range={}, same_ptr={}, diff_srv={}/{}MiB, diff_other={}/{}MiB, top=[{}]",
+                st.tex_unlocks,
+                st.tex_bytes >> 20,
+                st.nonzero_range,
+                st.same_ptr,
+                st.diff_srv_dirty >> 20,
+                st.diff_srv_checked >> 20,
+                st.diff_other_dirty >> 20,
+                st.diff_other_checked >> 20,
+                top_str.join(" ")
+            );
+            st.tex_unlocks = 0;
+            st.tex_bytes = 0;
+            st.nonzero_range = 0;
+            st.same_ptr = 0;
+            st.diff_srv_checked = 0;
+            st.diff_srv_dirty = 0;
+            st.diff_other_checked = 0;
+            st.diff_other_dirty = 0;
+            s
+        });
         format!(
             "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} the card's alone, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms; {:?}",
+             {} filled; {} MiB copied, {:.1} ms; {:?}{extra}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -593,6 +726,108 @@ mod tests {
         unsafe { buffers.created(at(&f)) };
         assert!(space.backed(pool as u64 + 0x100, 16) && memory::in_pool(pool as u64) && !memory::in_pool(pool as u64 + (1 << 20)));
         assert_eq!((buffers.whys.lock().unwrap().values().sum::<u64>(), buffers.counts.pooled.load(Relaxed)), (1, 1));
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn diff_policy_gates_size_and_uav_bindings() {
+        // Off mode or out-of-range sizes never shadow-diff.
+        assert_eq!(diff_policy(1 << 20, 0x8, 0, true), (false, false));
+        assert_eq!(diff_policy(SHADOW_MIN - 1, 0x8, 2, false), (false, false));
+        assert_eq!(diff_policy(SHADOW_MAX + 1, 0x8, 2, false), (false, false));
+        // Mode 1 skips clean lines only on pure VB/IB/CB/SRV bindings (`bind & !0x0f == 0`).
+        assert_eq!(diff_policy(1 << 20, 0x8, 1, false), (true, true));
+        assert_eq!(diff_policy(1 << 20, 0x88, 1, false), (false, false));
+        // With stats enabled in mode 1, UAV-capable buffers run in probe mode (`skip_clean = false`).
+        assert_eq!(diff_policy(1 << 20, 0x88, 1, true), (true, false));
+        // Mode 2 skips clean lines on all eligible bindings.
+        assert_eq!(diff_policy(1 << 20, 0x188, 2, false), (true, true));
+    }
+
+    #[test]
+    fn shadow_invalidates_on_part_fill_release_inside_and_streamed_out() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_5000_0000;
+        const LEN: usize = 256 << 10;
+        const WORDS: u32 = (LEN / 4) as u32;
+        let m = memory(AT, 2 << 20);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+        let on_card = |at: usize| gpu.word_at(&space, at as u64);
+        let at = |o: &Box<[u64; 9]>| o.as_ptr() as usize;
+        let fill_cpu = |val: u32| {
+            // SAFETY: `m` owns `LEN` bytes.
+            unsafe {
+                std::slice::from_raw_parts_mut(m as *mut u32, WORDS as usize).fill(val);
+            }
+        };
+
+        // Whole unlock seeds the shadow (`bind = 0x8` is eligible under default `DARNER_BUFFERS_DIFF=1`).
+        fill_cpu(0x1111_1111);
+        let a = object(m, WORDS, 4, 0x8, 0);
+        // SAFETY: objects and locks belong to the test.
+        unsafe {
+            buffers.created(at(&a));
+            buffers.unlocked(lock(m, at(&a), [0, 0], 2).as_ptr() as usize);
+        }
+        if space.has_rebar() {
+            assert_eq!(space.shadow_count(), 1);
+        }
+
+        // 1. Whole -> part -> whole again with the first bytes.
+        put(m + 0x100, 0x2222_2222u32);
+        unsafe { buffers.unlocked(lock(m, at(&a), [0x100, 0x104], 2).as_ptr() as usize) };
+        assert_eq!(on_card(m + 0x100), 0x2222_2222);
+        assert_eq!(space.shadow_count(), 0);
+        put(m + 0x100, 0x1111_1111u32);
+        unsafe { buffers.unlocked(lock(m, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(on_card(m + 0x100), 0x1111_1111);
+
+        // 2. Whole -> filled() -> whole again with the first bytes.
+        if space.has_rebar() {
+            assert_eq!(space.shadow_count(), 1);
+        }
+        put(m + 0x200, 0x3333_3333u32);
+        unsafe { buffers.filled(at(&a)) };
+        assert_eq!(on_card(m + 0x200), 0x3333_3333);
+        assert_eq!(space.shadow_count(), 0);
+        put(m + 0x200, 0x1111_1111u32);
+        unsafe { buffers.unlocked(lock(m, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(on_card(m + 0x200), 0x1111_1111);
+
+        // 3. Release, then a new object of the same length at the same address (simulating a fresh granule holding other bytes).
+        if space.has_rebar() {
+            assert_eq!(space.shadow_count(), 1);
+        }
+        buffers.released(at(&a));
+        assert_eq!(space.shadow_count(), 0);
+        (0..10).for_each(|_| space.frame());
+        let b = object(m, WORDS, 4, 0x8, 0);
+        unsafe { buffers.created(at(&b)) };
+        if let Some(p) = space.pointer(m as u64) {
+            // SAFETY: granule memory is valid for 4 bytes; bypass `Space::write` to simulate newly dealt granule bytes.
+            unsafe { p.cast::<u32>().write(0x7777_7777) };
+        }
+        unsafe { buffers.unlocked(lock(m, at(&b), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(on_card(m), 0x1111_1111);
+
+        // 4. `INSIDE` objects do not create orphan shadows and drop any overlapping shadow.
+        if space.has_rebar() {
+            assert_eq!(space.shadow_count(), 1);
+        }
+        let inner = object(m, WORDS, 4, 0x8, INSIDE);
+        unsafe { buffers.unlocked(lock(m + 0x1000, at(&inner), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(space.shadow_count(), 0);
+
+        // 5. Partial-range `streamed_out` drops overlapping shadow even when the base address precedes the evicted slice.
+        unsafe { buffers.unlocked(lock(m, at(&b), [0, 0], 2).as_ptr() as usize) };
+        if space.has_rebar() {
+            assert_eq!(space.shadow_count(), 1);
+        }
+        buffers.streamed_out(m as u64 + 0x1000, 0x1000);
+        assert_eq!(space.shadow_count(), 0);
+
+        buffers.released(at(&b));
         assert!(gpu.complaints().is_empty());
     }
 }

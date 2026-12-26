@@ -298,6 +298,198 @@ unsafe fn lines_of(from: *const u8, to: *mut u8, bytes: usize) {
     }
 }
 
+/// Copies into memory of the card's that the processor writes: whole lines past the caches, as that memory takes them best.
+/// Works for any relative alignment between `from` and `to` (streaming stores stay aligned to `to`).
+///
+/// # Safety
+/// Both are `bytes` long and do not overlap.
+pub(super) unsafe fn send_wc(from: *const u8, to: *mut u8, bytes: usize) {
+    let head = ((to as usize).wrapping_neg() % LINE).min(bytes);
+    let lines = (bytes - head) / LINE * LINE;
+    let tail = bytes - head - lines;
+    // SAFETY: the caller's; the parts lie one behind the other. (The game itself needs a processor with AVX2.)
+    unsafe {
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(from, to, head);
+        }
+        if lines != 0 {
+            lines_of_unaligned(from.add(head), to.add(head), lines);
+        }
+        if tail != 0 {
+            std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), tail);
+        }
+        wc_fence();
+    }
+}
+
+/// # Safety
+/// As [`send_wc`], with `to` aligned to [`LINE`] and `bytes` a multiple of [`LINE`].
+#[target_feature(enable = "avx")]
+unsafe fn lines_of_unaligned(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
+    for at in (0..bytes).step_by(LINE) {
+        // SAFETY: the caller's.
+        unsafe {
+            let (a, b) = (_mm256_loadu_si256(from.add(at).cast()), _mm256_loadu_si256(from.add(at + 32).cast()));
+            _mm256_stream_si256(to.add(at).cast(), a);
+            _mm256_stream_si256(to.add(at + 32).cast(), b);
+        }
+    }
+}
+
+/// Flushes preceding non-temporal / write-combined stores once after a batch of [`diff_copy_wc`] calls.
+#[inline]
+pub(super) fn wc_fence() {
+    // SAFETY: always valid on x86-64.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+}
+
+/// Compares `from` against CPU `shadow` in 64-byte lines aligned to `to`, streaming changed lines to write-combined `to`
+/// (or all lines when `skip_clean` is false, while still counting changed bytes) and updating `shadow`.
+/// When `fence` is false, the caller must call [`wc_fence`] once after the last granule if bytes were written.
+/// Returns the number of bytes that differed from `shadow`.
+///
+/// # Safety
+/// `from`, `to`, and `shadow` are valid for `bytes`, do not overlap, and `from`/`shadow` are readable and `shadow`/`to` writable.
+pub(super) unsafe fn diff_copy_wc(from: *const u8, to: *mut u8, shadow: *mut u8, bytes: usize, skip_clean: bool, fence: bool) -> usize {
+    let head = ((to as usize).wrapping_neg() % LINE).min(bytes);
+    let lines = (bytes - head) / LINE * LINE;
+    let tail = bytes - head - lines;
+    let mut dirty = 0usize;
+    // SAFETY: caller guarantees disjoint valid slices.
+    unsafe {
+        if head != 0 {
+            let changed = std::slice::from_raw_parts(from, head) != std::slice::from_raw_parts(shadow, head);
+            if changed {
+                dirty += head;
+                std::ptr::copy_nonoverlapping(from, shadow, head);
+            }
+            if changed || !skip_clean {
+                std::ptr::copy_nonoverlapping(from, to, head);
+            }
+        }
+        if lines != 0 {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                dirty += diff_lines_of(from.add(head), to.add(head), shadow.add(head), lines, skip_clean);
+            } else {
+                dirty += diff_lines_scalar(from.add(head), to.add(head), shadow.add(head), lines, skip_clean);
+            }
+        }
+        if tail != 0 {
+            let off = head + lines;
+            let changed = std::slice::from_raw_parts(from.add(off), tail) != std::slice::from_raw_parts(shadow.add(off), tail);
+            if changed {
+                dirty += tail;
+                std::ptr::copy_nonoverlapping(from.add(off), shadow.add(off), tail);
+            }
+            if changed || !skip_clean {
+                std::ptr::copy_nonoverlapping(from.add(off), to.add(off), tail);
+            }
+        }
+        if fence && (dirty != 0 || !skip_clean) {
+            wc_fence();
+        }
+    }
+    dirty
+}
+
+/// # Safety
+/// As [`diff_copy_wc`], with `to` aligned to [`LINE`] and `bytes` a multiple of [`LINE`].
+#[target_feature(enable = "avx2")]
+unsafe fn diff_lines_of(from: *const u8, to: *mut u8, shadow: *mut u8, bytes: usize, skip_clean: bool) -> usize {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256, _mm256_stream_si256, _mm256_testz_si256, _mm256_xor_si256};
+    let mut dirty = 0usize;
+    let mut at = 0usize;
+    if skip_clean {
+        while at + 4 * LINE <= bytes {
+            // SAFETY: caller's bounds and alignment.
+            unsafe {
+                let d0 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at).cast()), _mm256_loadu_si256(shadow.add(at).cast())),
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 32).cast()), _mm256_loadu_si256(shadow.add(at + 32).cast())),
+                );
+                let d1 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 64).cast()), _mm256_loadu_si256(shadow.add(at + 64).cast())),
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 96).cast()), _mm256_loadu_si256(shadow.add(at + 96).cast())),
+                );
+                let d2 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 128).cast()), _mm256_loadu_si256(shadow.add(at + 128).cast())),
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 160).cast()), _mm256_loadu_si256(shadow.add(at + 160).cast())),
+                );
+                let d3 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 192).cast()), _mm256_loadu_si256(shadow.add(at + 192).cast())),
+                    _mm256_xor_si256(_mm256_loadu_si256(from.add(at + 224).cast()), _mm256_loadu_si256(shadow.add(at + 224).cast())),
+                );
+                let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+                if _mm256_testz_si256(any, any) == 0 {
+                    for k in 0..4 {
+                        let o = at + k * LINE;
+                        let fa = _mm256_loadu_si256(from.add(o).cast());
+                        let fb = _mm256_loadu_si256(from.add(o + 32).cast());
+                        let sa = _mm256_loadu_si256(shadow.add(o).cast());
+                        let sb = _mm256_loadu_si256(shadow.add(o + 32).cast());
+                        let d = _mm256_or_si256(_mm256_xor_si256(fa, sa), _mm256_xor_si256(fb, sb));
+                        if _mm256_testz_si256(d, d) == 0 {
+                            dirty += LINE;
+                            _mm256_storeu_si256(shadow.add(o).cast(), fa);
+                            _mm256_storeu_si256(shadow.add(o + 32).cast(), fb);
+                            _mm256_stream_si256(to.add(o).cast(), fa);
+                            _mm256_stream_si256(to.add(o + 32).cast(), fb);
+                        }
+                    }
+                }
+            }
+            at += 4 * LINE;
+        }
+    }
+    while at < bytes {
+        // SAFETY: caller's bounds and alignment.
+        unsafe {
+            let fa = _mm256_loadu_si256(from.add(at).cast());
+            let fb = _mm256_loadu_si256(from.add(at + 32).cast());
+            let sa = _mm256_loadu_si256(shadow.add(at).cast());
+            let sb = _mm256_loadu_si256(shadow.add(at + 32).cast());
+            let diff = _mm256_or_si256(_mm256_xor_si256(fa, sa), _mm256_xor_si256(fb, sb));
+            let changed = _mm256_testz_si256(diff, diff) == 0;
+            if changed {
+                dirty += LINE;
+                _mm256_storeu_si256(shadow.add(at).cast(), fa);
+                _mm256_storeu_si256(shadow.add(at + 32).cast(), fb);
+            }
+            if changed || !skip_clean {
+                _mm256_stream_si256(to.add(at).cast(), fa);
+                _mm256_stream_si256(to.add(at + 32).cast(), fb);
+            }
+        }
+        at += LINE;
+    }
+    dirty
+}
+
+/// Scalar fallback when AVX2 is unavailable.
+///
+/// # Safety
+/// As [`diff_lines_of`].
+unsafe fn diff_lines_scalar(from: *const u8, to: *mut u8, shadow: *mut u8, bytes: usize, skip_clean: bool) -> usize {
+    let mut dirty = 0usize;
+    for at in (0..bytes).step_by(LINE) {
+        // SAFETY: caller's bounds.
+        unsafe {
+            let f = std::slice::from_raw_parts(from.add(at), LINE);
+            let s = std::slice::from_raw_parts_mut(shadow.add(at), LINE);
+            let changed = f != s;
+            if changed {
+                dirty += LINE;
+                s.copy_from_slice(f);
+            }
+            if changed || !skip_clean {
+                std::ptr::copy_nonoverlapping(from.add(at), to.add(at), LINE);
+            }
+        }
+    }
+    dirty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +586,47 @@ mod tests {
         }
         let there: Vec<_> = words(to).enumerate().filter(|(_, w)| *w == 77).map(|(i, _)| i).collect();
         assert_eq!((there[0], there.len(), there[there.len() - 1]), ((BLOCK - 100) / 4, (BLOCK + 200) / 4, (2 * BLOCK + 100) / 4 - 1));
+    }
+
+    #[test]
+    fn send_wc_handles_unaligned_source_and_dest_offsets() {
+        let mut src = vec![0u8; 1 << 14];
+        let mut dst = vec![0xaa; 1 << 14];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+        }
+        for &(so, doff, len) in &[(0, 0, 0), (1, 13, 17), (5, 32, 64), (7, 1, 255), (19, 3, 256), (3, 17, 513), (63, 61, 1024), (0, 64, 4096)] {
+            dst.fill(0xaa);
+            // SAFETY: disjoint heap buffers within `1 << 14`.
+            unsafe { send_wc(src.as_ptr().add(so), dst.as_mut_ptr().add(doff), len) };
+            assert!(dst[..doff].iter().all(|&b| b == 0xaa), "clobbered before dst ({so},{doff},{len})");
+            assert_eq!(&dst[doff..doff + len], &src[so..so + len], "mismatch ({so},{doff},{len})");
+            assert!(dst[doff + len..].iter().all(|&b| b == 0xaa), "clobbered after dst ({so},{doff},{len})");
+        }
+    }
+
+    #[test]
+    fn diff_copy_wc_writes_only_changed_lines_and_handles_probe_mode() {
+        let mut src = vec![0x22u8; 4096];
+        let mut shadow = vec![0x22u8; 4096];
+        let mut dst = vec![0x99u8; 4096];
+        // SAFETY: disjoint heap buffers.
+        let d0 = unsafe { diff_copy_wc(src.as_ptr().add(3), dst.as_mut_ptr().add(13), shadow.as_mut_ptr().add(7), 1024, true, true) };
+        assert_eq!(d0, 0);
+        assert!(dst.iter().all(|&b| b == 0x99));
+        src[5] = 0x77;
+        src[3 + 300] = 0x55;
+        src[3 + 1023] = 0x33;
+        let d1 = unsafe { diff_copy_wc(src.as_ptr().add(3), dst.as_mut_ptr().add(13), shadow.as_mut_ptr().add(7), 1024, true, false) };
+        wc_fence();
+        assert!(d1 > 0 && d1 < 1024, "dirty={d1}");
+        assert_eq!(dst[13 + 2], 0x77);
+        assert_eq!(dst[13 + 300], 0x55);
+        assert_eq!(dst[13 + 1023], 0x33);
+        assert_eq!(shadow[7 + 300], 0x55);
+        assert_eq!(dst[13 + 700], 0x99, "clean line should remain untouched");
+        let d2 = unsafe { diff_copy_wc(src.as_ptr().add(3), dst.as_mut_ptr().add(13), shadow.as_mut_ptr().add(7), 1024, false, true) };
+        assert_eq!(d2, 0);
+        assert_eq!(&dst[13..13 + 1024], &src[3..3 + 1024]);
     }
 }

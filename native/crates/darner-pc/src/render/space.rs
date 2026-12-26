@@ -36,7 +36,7 @@
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -370,6 +370,153 @@ struct Shown {
     flags: D3D12_RESOURCE_FLAGS,
 }
 
+/// Maximum number of buffer shadows held at once in [`Space`].
+const SHADOW_LIMIT: usize = 64;
+
+struct ShadowEntry {
+    end: u64,
+    bytes: Arc<Mutex<Box<[u8]>>>,
+}
+
+#[derive(Default)]
+struct ShadowBook {
+    /// Pairwise disjoint CPU shadows keyed by starting title address; `end` is exclusive (`start < end`).
+    entries: BTreeMap<u64, ShadowEntry>,
+    /// Incremented on every invalidation (and when invalidating during an in-flight seed) so a concurrent seed cannot resurrect stale bytes.
+    epoch: u64,
+    /// In-flight first-unlock shadow seeds (counted against [`SHADOW_LIMIT`]).
+    seeding: usize,
+}
+
+#[derive(Default)]
+struct Shadows {
+    /// `entries.len() + seeding` so invalidations when no shadows are active or seeding cost one atomic load.
+    active: AtomicUsize,
+    book: Mutex<ShadowBook>,
+}
+
+enum ShadowSlot {
+    Hit(Arc<Mutex<Box<[u8]>>>),
+    Seed { epoch: u64 },
+    Full,
+}
+
+struct SeedGuard<'a> {
+    shadows: &'a Shadows,
+    address: u64,
+    len: u64,
+    epoch: u64,
+    done: bool,
+}
+
+impl Drop for SeedGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shadows.finish_seed(self.address, self.len, self.epoch, None);
+        }
+    }
+}
+
+/// Outcome of [`Space::write_diff`].
+pub(crate) enum DiffWrite {
+    /// Compared against an existing shadow; `dirty` bytes differed (`dirty` written when `skip_clean` is true, else `len`).
+    Compared { dirty: u64 },
+    /// Copied all `len` bytes (first unlock seeded a shadow, cap full, or fell back to [`Space::write`]).
+    Full,
+}
+
+impl Shadows {
+    fn overlapping(entries: &BTreeMap<u64, ShadowEntry>, address: u64, end: u64) -> Vec<u64> {
+        let mut keys = Vec::new();
+        if let Some((&start, entry)) = entries.range(..address).next_back()
+            && entry.end > address
+        {
+            keys.push(start);
+        }
+        keys.extend(entries.range(address..end).map(|(&start, _)| start));
+        keys
+    }
+
+    fn forget(&self, address: u64, len: u64) {
+        if len == 0 || self.active.load(SeqCst) == 0 {
+            return;
+        }
+        let end = address.saturating_add(len);
+        if end <= address {
+            return;
+        }
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = Self::overlapping(&book.entries, address, end);
+        let removed = !keys.is_empty();
+        for key in keys {
+            book.entries.remove(&key);
+        }
+        if removed || book.seeding != 0 {
+            book.epoch = book.epoch.wrapping_add(1);
+        }
+        if removed {
+            self.active.store(book.entries.len() + book.seeding, SeqCst);
+        }
+    }
+
+    fn lookup_or_seed(&self, address: u64, len: u64) -> ShadowSlot {
+        let end = address.saturating_add(len);
+        if end <= address {
+            return ShadowSlot::Full;
+        }
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = book.entries.get(&address)
+            && entry.end == end
+        {
+            return ShadowSlot::Hit(entry.bytes.clone());
+        }
+        let keys = Self::overlapping(&book.entries, address, end);
+        let removed = !keys.is_empty();
+        for key in keys {
+            book.entries.remove(&key);
+        }
+        if removed {
+            book.epoch = book.epoch.wrapping_add(1);
+        }
+        if book.entries.len() + book.seeding >= SHADOW_LIMIT {
+            if removed {
+                self.active.store(book.entries.len() + book.seeding, SeqCst);
+            }
+            return ShadowSlot::Full;
+        }
+        book.seeding += 1;
+        let epoch = book.epoch;
+        self.active.store(book.entries.len() + book.seeding, SeqCst);
+        ShadowSlot::Seed { epoch }
+    }
+
+    fn finish_seed(&self, address: u64, len: u64, epoch: u64, bytes: Option<Box<[u8]>>) {
+        let end = address.saturating_add(len);
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        book.seeding = book.seeding.saturating_sub(1);
+        if let Some(buf) = bytes
+            && end > address
+            && book.epoch == epoch
+        {
+            let keys = Self::overlapping(&book.entries, address, end);
+            if !keys.is_empty() {
+                for key in keys {
+                    book.entries.remove(&key);
+                }
+                book.epoch = book.epoch.wrapping_add(1);
+            } else if book.entries.len() < SHADOW_LIMIT {
+                book.entries.insert(address, ShadowEntry { end, bytes: Arc::new(Mutex::new(buf)) });
+            }
+        }
+        self.active.store(book.entries.len() + book.seeding, SeqCst);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.book.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
+}
+
 /// See the module.
 pub(crate) struct Space {
     device: ID3D12Device,
@@ -387,6 +534,7 @@ pub(crate) struct Space {
     second_from: u64,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
+    shadows: Shadows,
     pub(crate) counts: Counts,
 }
 
@@ -656,6 +804,7 @@ impl Space {
             called: Condvar::new(),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
+            shadows: Shadows::default(),
             counts: Counts::default(),
         })
     }
@@ -1250,6 +1399,9 @@ impl Space {
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
+        if Self::holds(address, len) {
+            self.shadows.forget(address, len);
+        }
         let mut b = self.lock();
         let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
@@ -1299,6 +1451,7 @@ impl Space {
         if !Self::holds(address, len) {
             return;
         }
+        self.shadows.forget(address, len);
         let mut b = self.lock();
         // (Under the lock: the frames of those that leave go up from first to last.)
         let frame = self.frame.load(Relaxed);
@@ -1878,11 +2031,36 @@ impl Space {
         true
     }
 
+    /// Drops any buffer shadow overlapping `[address, address + len)`.
+    pub(crate) fn forget_shadows(&self, address: u64, len: u64) {
+        self.shadows.forget(address, len);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadow_count(&self) -> usize {
+        self.shadows.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rebar(&self) -> bool {
+        !self.copies
+    }
+
     /// Copies the processor's bytes at `from` to a title address on the card.
     ///
     /// # Safety
     /// `from` is readable for `len` bytes.
     pub(crate) unsafe fn write(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { self.write_inner(address, from, len, true) }
+    }
+
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    unsafe fn write_inner(&self, address: u64, from: *const u8, len: u64, forget: bool) -> Result<(), String> {
+        if forget {
+            self.shadows.forget(address, len);
+        }
         self.back(address, len)?;
         let mut done = 0u64;
         while done < len {
@@ -1915,8 +2093,14 @@ impl Space {
             let to = self.pointer(at).ok_or("a granule without memory")?;
             // (Memory shown in place is its own source.)
             if from != to {
-                // SAFETY: as above; what is not the same place does not overlap.
-                unsafe { std::ptr::copy_nonoverlapping(from, to, n as usize) };
+                // SAFETY: as above; what is not the same place does not overlap. For larger writes into write-combined card memory, stream aligned 64-byte lines.
+                unsafe {
+                    if !self.copies && n >= 256 {
+                        super::cached::send_wc(from, to, n as usize);
+                    } else {
+                        std::ptr::copy_nonoverlapping(from, to, n as usize);
+                    }
+                }
                 if let Some(p) = self.part(at / STEP) {
                     p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
                 }
@@ -1927,6 +2111,96 @@ impl Space {
         self.counts.writes.fetch_add(1, Relaxed);
         self.counts.written.fetch_add(len, Relaxed);
         Ok(())
+    }
+
+    /// Copies only bytes that differ from the stored shadow for `[address, address + len)` (when `skip_clean` is true; otherwise copies all bytes
+    /// while still counting changed bytes) for a ReBAR-backed title buffer. First unlocks seed a shadow only while fewer than [`SHADOW_LIMIT`]
+    /// shadows are held or being seeded; once full, bytes are copied directly without allocating a shadow.
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    pub(crate) unsafe fn write_diff(&self, address: u64, from: *const u8, len: u64, skip_clean: bool) -> Result<DiffWrite, String> {
+        if self.copies || len == 0 || !Self::holds(address, len) {
+            unsafe { self.write(address, from, len) }?;
+            return Ok(DiffWrite::Full);
+        }
+        self.back(address, len)?;
+        let mut check = 0u64;
+        while check < len {
+            let at = address + check;
+            let n = (GRANULE - at % GRANULE).min(len - check);
+            let mut ptr = self.pointer(at);
+            if ptr.is_none() && !self.unseen(at) {
+                self.back(at, n)?;
+                ptr = self.pointer(at);
+            }
+            let from_p = unsafe { from.add(check as usize) };
+            if self.unseen(at) || ptr.is_some_and(|to| to.cast_const() == from_p) {
+                unsafe { self.write(address, from, len) }?;
+                return Ok(DiffWrite::Full);
+            }
+            check += n;
+        }
+        match self.shadows.lookup_or_seed(address, len) {
+            ShadowSlot::Full => {
+                unsafe { self.write(address, from, len) }?;
+                Ok(DiffWrite::Full)
+            }
+            ShadowSlot::Seed { epoch } => {
+                let mut guard = SeedGuard { shadows: &self.shadows, address, len, epoch, done: false };
+                unsafe { self.write_inner(address, from, len, false) }?;
+                let mut buf = vec![0u8; len as usize].into_boxed_slice();
+                unsafe { std::ptr::copy_nonoverlapping(from, buf.as_mut_ptr(), len as usize) };
+                guard.done = true;
+                self.shadows.finish_seed(address, len, epoch, Some(buf));
+                Ok(DiffWrite::Full)
+            }
+            ShadowSlot::Hit(shadow) => {
+                let mut sh = shadow.lock().unwrap_or_else(|e| e.into_inner());
+                let shadow_ptr = sh.as_mut_ptr();
+                let mut done = 0u64;
+                let mut dirty = 0u64;
+                let mut wrote_wc = false;
+                while done < len {
+                    let at = address + done;
+                    let n = (GRANULE - at % GRANULE).min(len - done);
+                    let from_p = unsafe { from.add(done as usize) };
+                    let shadow_p = unsafe { shadow_ptr.add(done as usize) };
+                    let mut ptr = self.pointer(at);
+                    if ptr.is_none() && !self.unseen(at) {
+                        self.back(at, n)?;
+                        ptr = self.pointer(at);
+                    }
+                    if self.unseen(at) {
+                        if wrote_wc {
+                            super::cached::wc_fence();
+                        }
+                        unsafe { self.write(address, from, len) }?;
+                        return Ok(DiffWrite::Full);
+                    }
+                    let to = ptr.ok_or("a granule without memory")?;
+                    if from_p != to {
+                        // SAFETY: disjoint valid slices within this granule; fenced once after the loop.
+                        let changed = unsafe { super::cached::diff_copy_wc(from_p, to, shadow_p, n as usize, skip_clean, false) } as u64;
+                        dirty += changed;
+                        if changed != 0 || !skip_clean {
+                            wrote_wc = true;
+                            if let Some(p) = self.part(at / STEP) {
+                                p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+                            }
+                        }
+                    }
+                    done += n;
+                }
+                if wrote_wc {
+                    super::cached::wc_fence();
+                }
+                self.in_place(address, len);
+                self.counts.writes.fetch_add(1, Relaxed);
+                self.counts.written.fetch_add(if skip_clean { dirty } else { len }, Relaxed);
+                Ok(DiffWrite::Compared { dirty })
+            }
+        }
     }
 
     /// Bytes of the heaps, without what of the frames' data lies in ordinary memory.
@@ -2988,5 +3262,52 @@ mod tests {
         assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
         (1..28_000).step_by(2).for_each(|n| s.give(n, 1));
         assert_eq!(s.all(), [(0, 28_000)]);
+    }
+
+    #[test]
+    fn shadow_range_overlap_epoch_and_limit_rules() {
+        let shadows = Shadows::default();
+        // Seed up to SHADOW_LIMIT disjoint ranges.
+        for i in 0..SHADOW_LIMIT {
+            let addr = 0x1000_0000 + (i as u64) * 0x10_0000;
+            let ShadowSlot::Seed { epoch } = shadows.lookup_or_seed(addr, 0x4_0000) else {
+                panic!("expected room for shadow {i}");
+            };
+            shadows.finish_seed(addr, 0x4_0000, epoch, Some(vec![i as u8; 16].into_boxed_slice()));
+        }
+        assert_eq!(shadows.len(), SHADOW_LIMIT);
+        // Once full, a non-overlapping buffer gets Full immediately without reserving a seed slot.
+        assert!(matches!(shadows.lookup_or_seed(0x9000_0000, 0x4_0000), ShadowSlot::Full));
+        // Adjacent ranges do not invalidate an existing shadow; a 1-byte overlap does.
+        shadows.forget(0x1000_0000 - 16, 16);
+        shadows.forget(0x1004_0000, 16);
+        assert_eq!(shadows.len(), SHADOW_LIMIT);
+        shadows.forget(0x1003_ffff, 2);
+        assert_eq!(shadows.len(), SHADOW_LIMIT - 1);
+        // An invalidation during an in-flight seed prevents finish_seed from inserting stale bytes.
+        let ShadowSlot::Seed { epoch } = shadows.lookup_or_seed(0x9000_0000, 0x4_0000) else {
+            panic!("expected room after dropping one shadow");
+        };
+        shadows.forget(0x9000_0000, 16);
+        shadows.finish_seed(0x9000_0000, 0x4_0000, epoch, Some(vec![7u8; 16].into_boxed_slice()));
+        assert_eq!(shadows.len(), SHADOW_LIMIT - 1);
+        // While 63 shadows are stored and 1 seed is in flight, a 65th distinct seed gets Full immediately.
+        let ShadowSlot::Seed { epoch: e1 } = shadows.lookup_or_seed(0x9100_0000, 0x4_0000) else {
+            panic!("expected seed 1");
+        };
+        assert!(matches!(shadows.lookup_or_seed(0x9200_0000, 0x4_0000), ShadowSlot::Full));
+        shadows.finish_seed(0x9100_0000, 0x4_0000, e1, None);
+        // Free one more slot so two concurrent overlapping seeds can both start, then verify both are dropped on conflict.
+        shadows.forget(0x1010_0000, 16);
+        assert_eq!(shadows.len(), SHADOW_LIMIT - 2);
+        let ShadowSlot::Seed { epoch: e1 } = shadows.lookup_or_seed(0x9100_0000, 0x4_0000) else {
+            panic!("expected seed 1");
+        };
+        let ShadowSlot::Seed { epoch: e2 } = shadows.lookup_or_seed(0x9102_0000, 0x4_0000) else {
+            panic!("expected seed 2");
+        };
+        shadows.finish_seed(0x9100_0000, 0x4_0000, e1, Some(vec![1u8; 16].into_boxed_slice()));
+        shadows.finish_seed(0x9102_0000, 0x4_0000, e2, Some(vec![2u8; 16].into_boxed_slice()));
+        assert_eq!(shadows.len(), SHADOW_LIMIT - 2);
     }
 }

@@ -1458,6 +1458,54 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
 }
 
+/// A copy by the card (`Recorder::copy_bytes` or `bytes_in`) invalidates any buffer shadow it overlaps, so a later whole unlock
+/// carrying the first bytes still writes them back.
+#[test]
+fn copy_bytes_and_bytes_in_drop_overlapping_buffer_shadow() {
+    use super::super::space::DiffWrite;
+    let Some(mut d) = Desk::new("shadow_copy", &[], &[]) else { return };
+    const DST: u64 = 0x7_2000_0000;
+    const SRC: u64 = 0x7_2100_0000;
+    const LEN: usize = 256 << 10;
+    d.r.space.hold(DST, LEN as u64).expect("dst");
+    d.r.space.hold(SRC, LEN as u64).expect("src");
+    let first = vec![0x11u8; LEN];
+    let other = vec![0x44u8; LEN];
+    // SAFETY: `other` holds `LEN` bytes.
+    unsafe { d.r.space.write(SRC, other.as_ptr(), LEN as u64) }.expect("src written");
+
+    // 1. Whole -> copy_bytes by the card -> the same whole again.
+    // SAFETY: `first` holds `LEN` bytes.
+    assert!(matches!(unsafe { d.r.space.write_diff(DST, first.as_ptr(), LEN as u64, true) }, Ok(DiffWrite::Full)));
+    if d.r.space.has_rebar() {
+        assert_eq!(d.r.space.shadow_count(), 1);
+        assert!(matches!(unsafe { d.r.space.write_diff(DST, first.as_ptr(), LEN as u64, true) }, Ok(DiffWrite::Compared { dirty: 0 })));
+    }
+    let dst_obj = d.bytes_object(DST - 16, (LEN / 4) as u32, 4);
+    let src_obj = d.bytes_object(SRC - 16, (LEN / 4) as u32, 4);
+    let (to, from) = (d.end(0, dst_obj, [0, 0], [0; 6], 0), d.end(0, src_obj, [0, 256], [0; 6], 0));
+    d.copy(to, from);
+    assert_eq!(d.r.space.shadow_count(), 0);
+    assert_eq!(d.memory(DST, 4), [0x4444_4444; 4]);
+    assert!(matches!(unsafe { d.r.space.write_diff(DST, first.as_ptr(), LEN as u64, true) }, Ok(DiffWrite::Full)));
+    assert_eq!(d.memory(DST, 4), [0x1111_1111; 4]);
+
+    // 2. Whole -> bytes_in by the card -> the same whole again.
+    if d.r.space.has_rebar() {
+        assert_eq!(d.r.space.shadow_count(), 1);
+    }
+    let patch = [0x6666_6666u32; 4];
+    let (to, from) = (d.end(0, dst_obj, [256, 0], [0; 6], 0), d.end(1, patch.as_ptr() as usize, [16, 0], [0; 6], 0));
+    d.copy(to, from);
+    assert_eq!(d.r.space.shadow_count(), 0);
+    assert_eq!(d.memory(DST + 256, 4), patch);
+    assert!(matches!(unsafe { d.r.space.write_diff(DST, first.as_ptr(), LEN as u64, true) }, Ok(DiffWrite::Full)));
+    assert_eq!(d.memory(DST + 256, 4), [0x1111_1111; 4]);
+
+    d.rec.segment();
+    d.quiet();
+}
+
 #[path = "device_tests.rs"]
 mod device;
 

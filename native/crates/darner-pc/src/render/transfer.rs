@@ -341,6 +341,7 @@ impl Recorder {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
             let run = r.space.run(to, len).min(r.space.run(from, len));
+            r.space.forget_shadows(to, run);
             // SAFETY: runs inside live buffers.
             unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
             self.worked = true;
@@ -520,6 +521,7 @@ impl Recorder {
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
+                r.space.forget_shadows(address, run);
                 list.CopyBufferRegion(buffer, place, &m.resource, at, run);
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
@@ -891,6 +893,7 @@ impl Recorder {
                 self.reach("a clock's result", to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
+                        r.space.forget_shadows(to, 8);
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
                         list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
                         self.tracker.memory();
@@ -959,7 +962,10 @@ impl Recorder {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
-                    Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
+                    Some((buffer, at)) => {
+                        r.space.forget_shadows(to, 8 * u64::from(count));
+                        list.ResolveQueryData(&heap, kind, from, count, buffer, at);
+                    }
                     None => r.why("answers to queries outside the space"),
                 }
             }
