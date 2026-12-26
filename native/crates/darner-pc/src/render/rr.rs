@@ -467,7 +467,7 @@ pub(super) struct Wanted<'a> {
 /// What there is for it.
 pub(super) struct Found {
     pub(super) view: View,
-    surfaces: [Arc<Tex>; 3],
+    pub(super) surfaces: [Arc<Tex>; 3],
     mirrored: Option<[Arc<Tex>; 2]>,
     /// What stands before the surfaces.
     glass: Option<glass::Pane>,
@@ -483,6 +483,32 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Ordinary RR tolerates nearby frames. Lighting may only combine inputs
+    /// positively identified in this frame, including the selected camera.
+    #[cfg(feature = "vipt")]
+    pub(super) fn current(&self, frame: u64, size: [u32; 2]) -> bool {
+        let told = held(&TOLD);
+        let depth = self.depth.id;
+        let same = |w: &Weak<Tex>, t: &Arc<Tex>| w.ptr_eq(&Arc::downgrade(t));
+        told.cameras.iter().any(|c| c.frame == frame && c.depth == depth && c.size == size && c.view == self.view)
+            && told.surfaces.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
+                && s.textures.iter().zip(&self.surfaces).all(|(w,t)| same(w,t)))
+            && self.mirrored.as_ref().is_some_and(|m| told.mirrored.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
+                && s.textures.iter().zip(m).all(|(w,t)| same(w,t))))
+            && self.glass.as_ref().is_none_or(|p| told.glass.as_ref().is_some_and(|g| g.frame == frame && same(&g.layer,&p.layer)))
+            && self.water.as_ref().is_none_or(|p| told.water.as_ref().is_some_and(|w| w.frame == frame && same(&w.textures[0],&p.textures[0])))
+    }
+
+    #[cfg(feature = "vipt")]
+    pub(super) fn lighting_words(&self, size: [u32; 2], tick: u32, exposure: f32) -> [u32; 20] {
+        let mut w = [0; 20];
+        w[..18].copy_from_slice(&words(size, &self.view, false, false));
+        w[2] = tick;
+        w[3] = exposure.to_bits();
+        w[18..].copy_from_slice(&self.view.jitter.map(f32::to_bits));
+        w
+    }
+
     /// All that is read of the engine's.
     pub(super) fn textures(&self) -> impl Iterator<Item = &Arc<Tex>> {
         self.surfaces.iter().chain(self.mirrored.iter().flatten()).chain(self.glass.iter().flat_map(glass::Pane::textures)).chain(self.water.iter().flat_map(water::Sea::textures))
@@ -606,7 +632,7 @@ const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
 const WORDS: usize = 18;
 
 /// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is.
-const FORMATS: [DXGI_FORMAT; 4] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT];
+pub(super) const FORMATS: [DXGI_FORMAT; 4] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT];
 pub(super) type Guides = [ID3D12Resource; 4];
 
 #[derive(Default)]

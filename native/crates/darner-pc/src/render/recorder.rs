@@ -143,6 +143,10 @@ pub(crate) trait Lists: Send + Sync {
     fn retain_probe(&self, _pair: usize, _sample: vipt::Sample) -> bool {
         false
     }
+    #[cfg(feature = "vipt")]
+    fn retain_light(&self, _pair: usize, _keep: Arc<Mutex<lighting::Slot>>) -> bool {
+        false
+    }
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -172,6 +176,8 @@ pub(crate) struct Renderer {
     estimate: Estimate,
     #[cfg(feature = "vipt-probe")]
     probe: Option<Box<vipt::Probe>>,
+    #[cfg(feature = "vipt")]
+    pub(super) lighting: Option<Box<lighting::Lighting>>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -292,6 +298,8 @@ impl Renderer {
             estimate: Estimate::default(),
             #[cfg(feature = "vipt-probe")]
             probe: vipt::Probe::enabled(),
+            #[cfg(feature = "vipt")]
+            lighting: lighting::Lighting::enabled(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -679,6 +687,9 @@ pub(crate) mod estimate;
 #[cfg(feature = "vipt-probe")]
 #[path = "vipt.rs"]
 pub(crate) mod vipt;
+#[cfg(feature = "vipt")]
+#[path = "vipt_lighting.rs"]
+pub(crate) mod lighting;
 use estimate::{Estimate, Role};
 
 impl Recorder {
@@ -910,6 +921,12 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_numbered(textures, |list, _| f(list)) }
+    }
+
+    /// The same, with the allocator pair whose fence retires private resources.
+    pub(super) unsafe fn aside_numbered(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7, usize)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -919,10 +936,9 @@ impl Recorder {
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
-        match &mut self.open {
-            Some(open) => clock::parts(clock::running(), open, || f(&list)),
-            None => f(&list),
-        }
+        let open = self.open.as_mut().expect("begun above");
+        let number = open.number;
+        clock::parts(clock::running(), open, || f(&list, number));
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -1281,6 +1297,12 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+            #[cfg(feature = "vipt")]
+            if let Some(light) = &r.lighting
+                && self.hashes()[0] == Some(vipt::TRACE)
+            {
+                light.capture(r, &made.plan, &self.sets[1]);
+            }
             #[cfg(feature = "vipt-probe")]
             if let Some(probe) = &r.probe {
                 if self.hashes()[0] == Some(vipt::TRACE) {

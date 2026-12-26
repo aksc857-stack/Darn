@@ -144,6 +144,8 @@ fn set(event: usize) -> bool {
 
 /// A list and the memory its commands are in.
 struct Pair {
+    #[cfg(feature = "vipt")]
+    light: Option<Arc<Mutex<super::recorder::lighting::Slot>>>,
     #[cfg(feature = "vipt-probe")]
     probe: Option<super::recorder::vipt::Sample>,
     allocator: ID3D12CommandAllocator,
@@ -434,8 +436,14 @@ impl Submission {
     fn give_back(&self, pair: usize, _completed: bool) {
         #[cfg(feature = "vipt-probe")]
         let sample;
+        #[cfg(feature = "vipt")]
+        let _keep;
         let kind = {
             let pair = &mut lock(&self.pairs)[pair];
+            #[cfg(feature = "vipt")]
+            {
+                _keep = pair.light.take();
+            }
             #[cfg(feature = "vipt-probe")]
             {
                 sample = pair.probe.take();
@@ -540,6 +548,17 @@ impl Submission {
 }
 
 impl Lists for Submission {
+    #[cfg(feature = "vipt")]
+    fn retain_light(&self, number: usize, slot: Arc<Mutex<super::recorder::lighting::Slot>>) -> bool {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        if !pair.begun || pair.sent || pair.light.is_some() {
+            return false;
+        }
+        pair.light = Some(slot);
+        true
+    }
+
     #[cfg(feature = "vipt-probe")]
     fn retain_probe(&self, number: usize, sample: super::recorder::vipt::Sample) -> bool {
         let mut pairs = lock(&self.pairs);
@@ -587,6 +606,8 @@ impl Lists for Submission {
         pairs.push(Pair {
             #[cfg(feature = "vipt-probe")]
             probe: None,
+            #[cfg(feature = "vipt")]
+            light: None,
             allocator,
             list: list.clone(),
             kind,

@@ -15,7 +15,7 @@ const BYTES: u64 = size_of::<Results>() as u64;
 // f22a76fcb967ee59.compute.views: t248/t249/t250 in space1 are dword
 // 8/24/48 of table 1. darner-pack/ours.rs converts to 32-byte entries.
 // Only take the two near addresses the recorder actually bound for this dispatch.
-fn near(views: &[TableStructure], set: &Set, empty: u64, instances: impl Fn(u64) -> Option<u32>) -> Option<([u64; 2], [u32; 2])> {
+pub(super) fn near(views: &[TableStructure], set: &Set, empty: u64, instances: impl Fn(u64) -> Option<u32>) -> Option<([u64; 2], [u32; 2])> {
     let [a, b, far] = views else { return None };
     if [a, b, far].map(|s| (s.register, s.slot, s.entry)) != [(248, 1, 1), (249, 1, 3), (250, 1, 6)] {
         return None;
@@ -100,6 +100,10 @@ pub(super) struct Probe {
 
 impl Probe {
     pub(super) fn enabled() -> Option<Box<Self>> {
+        #[cfg(feature = "vipt")]
+        if super::lighting::requested() {
+            return None;
+        }
         (std::env::var_os("DARNER_VIPT_PROBE").as_deref() == Some(std::ffi::OsStr::new("1"))).then(|| {
             tracing::info!("VIPT probe: enabled, waiting for screen probes");
             Box::default()

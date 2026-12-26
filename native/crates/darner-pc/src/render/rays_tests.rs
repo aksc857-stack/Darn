@@ -56,6 +56,8 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
     let is = Built {
+        #[cfg(feature = "vipt")]
+        generation: 0,
         #[cfg(feature = "vipt-probe")]
         instances: 0,
         flags: ALLOW_COMPACTION,

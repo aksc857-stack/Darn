@@ -4,6 +4,8 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 
 ## Where the code comes from
 
+- **Local VIPT experiment** (GPL-3.0, [noasden/VIPT v0.3.4](https://github.com/noasden/VIPT/tree/4d0d78e00983d2db87663c92fe5574123bb2f235), commit 4d0d78e00983d2db87663c92fe5574123bb2f235). The two near queries, sampling and screen-visible secondary lighting adapt full_pt/trace.hlsl and full_pt/path.hlsl. The Native resource and RR integration is local. No maintainer approval for upstream inclusion has been linked.
+
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.
 - **The water transmission safeguards** (`shaders/replace/water_transmission.hlsli`: non-finite sums skipped, slice writes guarded, in the full grid the extrema vote limited to marching lanes): by GCSC666 (Water Test W1), taking selected numerical safeguards by GIMZZY from funk-larp v1.5.2 (`github.com/funkyraptorzz/funk-larp`, GPL-3.0-or-later).

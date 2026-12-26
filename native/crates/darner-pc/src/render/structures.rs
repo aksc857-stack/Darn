@@ -302,7 +302,11 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        #[cfg(feature = "vipt")]
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let is = Built {
+            #[cfg(feature = "vipt")]
+            generation: if top && r.lighting.is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 },
             #[cfg(feature = "vipt-probe")]
             instances: if top { job.of.count } else { 0 },
             flags: job.of.wanted(),
