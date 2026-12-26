@@ -9819,79 +9819,11 @@ impl State {
         }) {
             return false;
         }
-        // Always capture live 136B raster shadow table (`*scene + 0x0000`), live 48B Skin SSS Profile
-        // Table (`*scene + 0x5A0`), and static Hair LUTs before skipping Stage-3 draws.
-        if let Some(Root::Table(scene)) = self.roots_ref(false).first() {
-            Self::capture_hair_luts_from_scene("stage3", *scene);
-            if let Some(view) = crate::descriptor::view(*scene)
-                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
-                && let Some(offset) = found.offset_in(address)
-            {
-                let avail = found.left(address).min(size);
-                if avail >= 136 && avail.is_multiple_of(136) && offset.is_multiple_of(4) {
-                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
-                    crate::rtxpt_v2::frame_inputs::note_shadow_table(
-                        list,
-                        &crate::rtxpt_v2::frame_inputs::BufferSlice {
-                            resource: found.buffer.clone(),
-                            offset,
-                            size: avail,
-                        },
-                    );
-                }
-            }
-            if let Some(view) = crate::descriptor::view(*scene + 0x5A0)
-                && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
-                && let Some(offset) = found.offset_in(address)
-            {
-                let avail = found.left(address).min(size);
-                if avail >= 48 && offset.is_multiple_of(4) {
-                    found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
-                    crate::rtxpt_v2::frame_inputs::note_sss_profiles(
-                        list,
-                        crate::rtxpt_v2::frame_inputs::BufferSlice {
-                            resource: found.buffer.clone(),
-                            offset,
-                            size: avail,
-                        },
-                    );
-                }
-            }
-            // Capture live `*scene + 0x2C0` deferred material tuning CBV (`+0x124` retro roughness,
-            // `+0x12C` retro intensity, `+0x144` iridescence thickness fade).
-            if let Some(view) = crate::descriptor::view(*scene + 0x2C0) {
-                let resolved = match view {
-                    View::Constant(a, s) => Some((a, u64::from(s))),
-                    _ => crate::descriptor::host::buffer_copy(&view).map(|(_, a, s)| (a, s)),
-                };
-                if let Some((cb_addr, cb_size)) = resolved
-                    && cb_size >= 0x148
-                {
-                    let mut tuning = [0u8; 36];
-                    if crate::host::read_into((cb_addr + 0x124) as *const u8, &mut tuning) {
-                        let r_rough = f32::from_le_bytes([tuning[0], tuning[1], tuning[2], tuning[3]]);
-                        let r_int = f32::from_le_bytes([tuning[8], tuning[9], tuning[10], tuning[11]]);
-                        let irid_fade = f32::from_le_bytes([tuning[32], tuning[33], tuning[34], tuning[35]]);
-                        crate::rtxpt_v2::frame_inputs::note_mat_tuning_cbv(r_rough, r_int, irid_fade);
-                    }
-                } else {
-                    static ONCE_MISS: std::sync::Once = std::sync::Once::new();
-                    ONCE_MISS.call_once(|| {
-                        tracing::info!(
-                            ?resolved,
-                            "RTXPT v2 *scene+0x2C0 descriptor present but did not resolve >= 0x148 bytes"
-                        );
-                    });
-                }
-            }
-        }
-        // Validate `primary_color` (`targets[0]`), camera CBV (`roots[1] + 96*4`), and `*scene`
-        // G-buffer + Depth descriptors, then match `(color_title, depth_title, cam_bytes)` against
-        // the active Stage-3 frame signature so draws 2..480 of Frame N skip in O(1) while Frame N+1
-        // pipelined ahead of Frame N's `dlss::dispatch` NEVER drops `primary_color` to black!
-        if self.heaps[0] != 0 {
-            crate::rtxpt_v2::frame_inputs::note_active_view_heap(self.heaps[0]);
-        }
+        // Validate `primary_color` (`targets[0]`), camera CBV (`roots[1] + 96*4`), and reject
+        // planar mirror views (sub-rect scissor or reflected camera basis `det3 < 0` / flipped
+        // `projection[0][0] < 0`, e.g. `ch1-sarc0010` bathroom mirror) BEFORE mutating any shared
+        // `frame_inputs` so a full-res mirror pass NEVER hijacks Arch 2A Stage 3 or poisons main-view
+        // DLSS-RR guides!
         let Some(&color_title) = self.targets.first() else {
             return false;
         };
@@ -9924,6 +9856,87 @@ impl State {
         let Some(cam_view) = crate::dlss::rr::View::of_constants(&cam_bytes) else {
             return false;
         };
+        let m = &cam_view.world_to_view;
+        let det3 = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let sub_scissor = self.scissors.first().is_some_and(|r| {
+            let sw = (r.right - r.left).max(0) as u32;
+            let sh = (r.bottom - r.top).max(0) as u32;
+            sw > 0 && sh > 0 && (sw * 10 < render[0] * 9 || sh * 10 < render[1] * 9)
+        });
+        if det3 < 0.0 || cam_view.projection[0][0] < 0.0 || sub_scissor {
+            static ONCE_MIRROR_SKIP: std::sync::Once = std::sync::Once::new();
+            ONCE_MIRROR_SKIP.call_once(|| {
+                tracing::info!(
+                    det3,
+                    proj00 = cam_view.projection[0][0],
+                    scissor = ?self.scissors.first(),
+                    ?render,
+                    color_title = format_args!("0x{:x}", color_title),
+                    "RTXPT v2 Arch 2A: ignoring planar mirror view TL_PS_PBR_MATERIAL draw (main view only)"
+                );
+            });
+            return false;
+        }
+        // Always capture live 136B raster shadow table (`*scene + 0x0000`), live 48B Skin SSS Profile
+        // Table (`*scene + 0x5A0`), live `*scene + 0x2C0` retro/irid tuning CBV, and static Hair LUTs
+        // strictly from the main camera view before skipping Stage-3 draws.
+        Self::capture_hair_luts_from_scene("stage3", *scene);
+        if let Some(view) = crate::descriptor::view(*scene)
+            && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+            && let Some(offset) = found.offset_in(address)
+        {
+            let avail = found.left(address).min(size);
+            if avail >= 136 && avail.is_multiple_of(136) && offset.is_multiple_of(4) {
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                crate::rtxpt_v2::frame_inputs::note_shadow_table(
+                    list,
+                    &crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    },
+                );
+            }
+        }
+        if let Some(view) = crate::descriptor::view(*scene + 0x5A0)
+            && let Some((found, address, size)) = crate::descriptor::host::buffer_copy(&view)
+            && let Some(offset) = found.offset_in(address)
+        {
+            let avail = found.left(address).min(size);
+            if avail >= 48 && offset.is_multiple_of(4) {
+                found.refresh(list, address, avail, Ask::sized(Who::TableSrv, avail));
+                crate::rtxpt_v2::frame_inputs::note_sss_profiles(
+                    list,
+                    crate::rtxpt_v2::frame_inputs::BufferSlice {
+                        resource: found.buffer.clone(),
+                        offset,
+                        size: avail,
+                    },
+                );
+            }
+        }
+        if let Some(view) = crate::descriptor::view(*scene + 0x2C0) {
+            let resolved = match view {
+                View::Constant(a, s) => Some((a, u64::from(s))),
+                _ => crate::descriptor::host::buffer_copy(&view).map(|(_, a, s)| (a, s)),
+            };
+            if let Some((cb_addr, cb_size)) = resolved
+                && cb_size >= 0x148
+            {
+                let mut tuning = [0u8; 36];
+                if crate::host::read_into((cb_addr + 0x124) as *const u8, &mut tuning) {
+                    let r_rough = f32::from_le_bytes([tuning[0], tuning[1], tuning[2], tuning[3]]);
+                    let r_int = f32::from_le_bytes([tuning[8], tuning[9], tuning[10], tuning[11]]);
+                    let irid_fade = f32::from_le_bytes([tuning[32], tuning[33], tuning[34], tuning[35]]);
+                    crate::rtxpt_v2::frame_inputs::note_mat_tuning_cbv(r_rough, r_int, irid_fade);
+                }
+            }
+        }
+        if self.heaps[0] != 0 {
+            crate::rtxpt_v2::frame_inputs::note_active_view_heap(self.heaps[0]);
+        }
         let res_at = |off: u64| -> usize {
             match crate::descriptor::view(*scene + off) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
@@ -9942,10 +9955,11 @@ impl State {
         let w5_ptr = res_at(0x0DA0);
         let st_ptr = res_at(0x06C0);
         let im_ptr = res_at(0x1400);
-        // Prefer the raw unsigned `D32_FLOAT` `OMSetRenderTargets` G-buffer depth over `*scene + 0x0F80`
-        // (which is GTA VI's sign-bit-encoded `R32_FLOAT` copy storing `-depth` on cutout/hair pixels),
-        // also keeping `PRIMARY_DEPTH_SERIAL` matched to `dlss::dispatch` so `ColorBeforeTransparency` captures!
-        let depth_title = crate::dlss::rr::gbuffer::latest_depth_title_for(render, 6)
+        // Prefer the raw unsigned `D32_FLOAT` `OMSetRenderTargets` G-buffer depth paired specifically
+        // with THIS draw's `g0_ptr` (never colliding with full-res planar mirror depth buffers!),
+        // falling back to `latest_depth_title_for` and `*scene + 0x0F80` only if needed.
+        let depth_title = crate::dlss::rr::gbuffer::latest_depth_title_for_gbuf0(g0_ptr, render, 6)
+            .or_else(|| crate::dlss::rr::gbuffer::latest_depth_title_for(render, 6))
             .unwrap_or_else(|| res_at(0x0F80));
         if g0_ptr == 0 || depth_title == 0 {
             return false;

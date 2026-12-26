@@ -46,6 +46,32 @@ pub(crate) fn slot_resource(bound: &Bound, slot: usize) -> usize {
 }
 
 /// Returns the latest G-buffer title depth resource pointer (`D32_FLOAT` `OMSetRenderTargets`
+/// depth, NOT the sign-bit-encoded `*scene + 0x0F80` copy) paired specifically with `gbuf0`
+/// (preventing full-res planar mirror G-buffer passes like bathroom mirrors in `ch1-sarc0010`
+/// from colliding with the main camera's depth buffer at the same `[width, height]`).
+pub(crate) fn latest_depth_title_for_gbuf0(
+    gbuf0: usize,
+    size: [u32; 2],
+    fresh: u64,
+) -> Option<usize> {
+    if gbuf0 == 0 {
+        return None;
+    }
+    let now = crate::queue::presented() + 1;
+    let map = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let bound = map
+        .values()
+        .filter(|b| {
+            b.size == size
+                && b.depth != 0
+                && b.slots.first().is_some_and(|s| s.resource == gbuf0)
+                && (now.saturating_sub(fresh)..=now.saturating_add(2)).contains(&b.frame)
+        })
+        .max_by_key(|b| b.frame)?;
+    Some(bound.depth)
+}
+
+/// Returns the latest G-buffer title depth resource pointer (`D32_FLOAT` `OMSetRenderTargets`
 /// depth, NOT the sign-bit-encoded `*scene + 0x0F80` copy) matching `size` (within `fresh` frames).
 pub(crate) fn latest_depth_title_for(size: [u32; 2], fresh: u64) -> Option<usize> {
     let now = crate::queue::presented() + 1;
