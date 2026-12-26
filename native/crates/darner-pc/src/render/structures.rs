@@ -306,7 +306,7 @@ impl Recorder {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let is = Built {
             #[cfg(feature = "vipt")]
-            generation: if top && r.lighting.is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 },
+            allocation: if top && r.lighting.is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 },
             #[cfg(feature = "vipt-probe")]
             instances: if top { job.of.count } else { 0 },
             flags: job.of.wanted(),

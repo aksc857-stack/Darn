@@ -253,7 +253,7 @@ impl Geometry {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
     #[cfg(feature = "vipt")]
-    pub(super) generation: u64,
+    pub(super) allocation: u64,
     #[cfg(feature = "vipt-probe")]
     pub(super) instances: u32,
     pub(super) flags: u32,
@@ -261,6 +261,16 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+}
+
+#[cfg(feature = "vipt")]
+impl Built {
+    pub(super) fn in_allocation(mut self, previous: Option<Built>) -> Self {
+        if self.allocation != 0 && let Some(old) = previous.filter(|b| b.allocation != 0) {
+            self.allocation = old.allocation;
+        }
+        self
+    }
 }
 
 /// Memory of one structure.
@@ -713,6 +723,11 @@ impl Rays {
             let bytes = if varies { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
+        // The build list and the consumers can be recorded by different
+        // threads in either order. The allocation (Taken) stays the same
+        // through a rebuild. A new piece at the same VA has no prior build.
+        #[cfg(feature = "vipt")]
+        let built = built.in_allocation(t.built);
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
