@@ -1047,14 +1047,24 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            if super::rtxpt_v2::is_armed()
+                && super::rtxpt_v2::capture::can_fast_skip_draw_before_targets(self)
+            {
+                return;
+            }
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&why);
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
                 return;
             }
+            if super::rtxpt_v2::is_armed()
+                && super::rtxpt_v2::capture::can_fast_skip_stage3_draw(self)
+            {
+                return;
+            }
             let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::on()) && self.skin_turns() {
+            if !super::rtxpt_v2::is_enabled() && (self.skin.is_some() || rr::on()) && self.skin_turns() {
                 // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
                 let again = if self.begin() { self.graphics_program(bits) } else { None };
                 let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
@@ -1257,6 +1267,11 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            if super::rtxpt_v2::is_armed()
+                && super::rtxpt_v2::capture::can_fast_skip_compute(self)
+            {
+                return;
+            }
             let mut list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();

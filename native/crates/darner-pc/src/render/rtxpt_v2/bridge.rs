@@ -150,6 +150,13 @@ impl<'a> V2List<'a> {
     }
 }
 
+impl<'a> Drop for V2List<'a> {
+    #[inline]
+    fn drop(&mut self) {
+        gpu_prof::finish_list(self);
+    }
+}
+
 /// Maps a legacy `D3D12_RESOURCE_STATES` mask to Enhanced Barrier `(sync, access, layout)`.
 ///
 /// Native Darner keeps every engine texture at `Layout::Home` (`D3D12_BARRIER_LAYOUT_COMMON`)
@@ -782,19 +789,36 @@ pub(crate) mod tlas {
         BOTTOMS_GEN.load(Ordering::Acquire)
     }
 
-    /// Placeholder OMM BLAS override registry (Phase 1C wires BLAS substitution into `structures.rs`).
+    static OMM_TABLE: OnceLock<Mutex<Option<Arc<crate::render::rays::OmmOverrideTable>>>> =
+        OnceLock::new();
+
+    pub(crate) fn register_omm_table(table: Arc<crate::render::rays::OmmOverrideTable>) {
+        let m = OMM_TABLE.get_or_init(|| Mutex::new(None));
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
+    }
+
+    /// Installs a baked DXR 1.2 Hardware OMM replacement BLAS into `Rays`'s GPU override table.
     pub(crate) fn install_omm_blas(
-        _title_blas_va: u64,
-        _omm_blas_res: ID3D12Resource,
-        _omm_blas_gpu: u64,
-        _omm_array_res: ID3D12Resource,
+        title_blas_va: u64,
+        omm_blas_res: ID3D12Resource,
+        omm_blas_gpu: u64,
+        omm_array_res: ID3D12Resource,
     ) -> bool {
-        false
+        let Some(m) = OMM_TABLE.get() else { return false };
+        let tbl = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tbl) = tbl else { return false };
+        if tbl.install(title_blas_va, omm_blas_res, omm_blas_gpu, omm_array_res) {
+            BOTTOMS_GEN.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
     }
 }
 
 /// Called once per frame from `render/hooks.rs::frame_ends`.
 pub(crate) fn on_frame_end() {
+    gpu_prof::on_frame_end();
     super::commit_pending_profile();
 }
 
@@ -842,9 +866,299 @@ pub(crate) fn has_multi_bit_alpha_dxgi_format(fmt: u32) -> bool {
     )
 }
 
-/// No-op GPU timing zone marker (Native uses `render/clock.rs`).
+/// Per-subpass GPU timestamp profiler (`DARNER_RTXPT_V2_GPU_PROF=1`, zero cost when off).
+pub(crate) mod gpu_prof {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const RINGS: usize = 6;
+    const SLOTS_PER_RING: usize = 128;
+    const TOTAL_SLOTS: u32 = (RINGS * SLOTS_PER_RING) as u32;
+
+    struct Span {
+        slots: Vec<usize>,
+        labels: Vec<&'static str>,
+    }
+
+    struct RingData {
+        next_slot: usize,
+        spans: Vec<Span>,
+        profile_gen: u64,
+    }
+
+    struct ActiveList {
+        ring: usize,
+        slots: Vec<usize>,
+        labels: Vec<&'static str>,
+    }
+
+    struct State {
+        heap: ID3D12QueryHeap,
+        rb: ID3D12Resource,
+        rb_ptr: *const u64,
+        ticks_per_ms: f64,
+        cur_ring: usize,
+        rings: [RingData; RINGS],
+        active_lists: HashMap<u64, ActiveList>,
+        accum: BTreeMap<&'static str, (f64, u64)>,
+        accum_frames: u64,
+        accum_gen: u64,
+    }
+
+    // SAFETY: synchronized behind `STATE` mutex.
+    unsafe impl Send for State {}
+
+    static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
+
+    #[inline]
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DARNER_RTXPT_V2_GPU_PROF")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+        })
+    }
+
+    fn init_state(device: &ID3D12Device) -> Option<State> {
+        let qdesc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: TOTAL_SLOTS,
+            NodeMask: 0,
+        };
+        let hp = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let bdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(TOTAL_SLOTS) * 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain D3D12 query heap, readback buffer, and queue frequency query.
+        unsafe {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).ok()?;
+            let freq = queue.GetTimestampFrequency().ok()? as f64;
+            if freq <= 0.0 {
+                return None;
+            }
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(&qdesc, &mut heap).ok()?;
+            let heap = heap?;
+            let mut rb: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &bdesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .ok()?;
+            let rb = rb?;
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).ok()?;
+            Some(State {
+                heap,
+                rb,
+                rb_ptr: ptr.cast::<u64>(),
+                ticks_per_ms: freq / 1000.0,
+                cur_ring: 0,
+                rings: std::array::from_fn(|_| RingData {
+                    next_slot: 0,
+                    spans: Vec::new(),
+                    profile_gen: 0,
+                }),
+                active_lists: HashMap::new(),
+                accum: BTreeMap::new(),
+                accum_frames: 0,
+                accum_gen: 0,
+            })
+        }
+    }
+
+    pub(crate) fn mark(list: &V2List<'_>, label: &'static str) {
+        if !enabled() {
+            return;
+        }
+        let m = STATE.get_or_init(|| Mutex::new(None));
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = init_state(list.device());
+        }
+        let Some(s) = g.as_mut() else { return };
+        let lid = list.id();
+        let ring = s.active_lists.get(&lid).map_or(s.cur_ring, |a| a.ring);
+        let next = s.rings[ring].next_slot;
+        // Reserve 1 slot for closing timestamp when this list finishes.
+        if next + 2 > SLOTS_PER_RING {
+            return;
+        }
+        let qidx = (ring * SLOTS_PER_RING + next) as u32;
+        // SAFETY: open command list and valid timestamp query index.
+        unsafe {
+            list.raw()
+                .EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, qidx);
+        }
+        s.rings[ring].next_slot = next + 1;
+        s.rings[ring].profile_gen = crate::render::rtxpt_v2::config_generation();
+        let entry = s.active_lists.entry(lid).or_insert_with(|| ActiveList {
+            ring,
+            slots: Vec::with_capacity(20),
+            labels: Vec::with_capacity(20),
+        });
+        entry.slots.push(next);
+        entry.labels.push(label);
+    }
+
+    pub(crate) fn finish_list(list: &V2List<'_>) {
+        if !enabled() {
+            return;
+        }
+        let Some(m) = STATE.get() else { return };
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else { return };
+        let Some(mut active) = s.active_lists.remove(&list.id()) else {
+            return;
+        };
+        if active.labels.is_empty() {
+            return;
+        }
+        let ring = active.ring;
+        let end_slot = s.rings[ring].next_slot;
+        if end_slot >= SLOTS_PER_RING {
+            return;
+        }
+        let base = ring * SLOTS_PER_RING;
+        let q_end = (base + end_slot) as u32;
+        // SAFETY: open command list, valid query index, persistent readback buffer.
+        unsafe {
+            list.raw()
+                .EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, q_end);
+        }
+        s.rings[ring].next_slot = end_slot + 1;
+        active.slots.push(end_slot);
+        // Resolve each contiguous run of slots (usually 1 run; handles interleaved multi-thread lists cleanly!).
+        let mut run_start = 0usize;
+        while run_start < active.slots.len() {
+            let mut run_end = run_start;
+            while run_end + 1 < active.slots.len()
+                && active.slots[run_end + 1] == active.slots[run_end] + 1
+            {
+                run_end += 1;
+            }
+            let first = (base + active.slots[run_start]) as u32;
+            let count = (run_end - run_start + 1) as u32;
+            // SAFETY: open command list, valid query range, persistent readback buffer.
+            unsafe {
+                list.raw().ResolveQueryData(
+                    &s.heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    first,
+                    count,
+                    &s.rb,
+                    u64::from(first) * 8,
+                );
+            }
+            run_start = run_end + 1;
+        }
+        s.rings[ring].spans.push(Span {
+            slots: active.slots,
+            labels: active.labels,
+        });
+    }
+
+    fn flush_report(s: &mut State) {
+        if s.accum_frames == 0 || s.accum.is_empty() {
+            return;
+        }
+        let f = s.accum_frames as f64;
+        let mut rows: Vec<(&'static str, f64, f64)> = s
+            .accum
+            .iter()
+            .map(|(&k, &(ms, cnt))| (k.strip_prefix("layer: RTXPT v2 ").unwrap_or(k), ms / f, cnt as f64 / f))
+            .collect();
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let total: f64 = rows.iter().map(|r| r.1).sum();
+        let parts: Vec<String> = rows
+            .iter()
+            .map(|(name, ms, calls)| {
+                if (*calls - 1.0).abs() > 0.15 {
+                    format!("{name}={ms:.2}ms({calls:.1}x)")
+                } else {
+                    format!("{name}={ms:.2}ms")
+                }
+            })
+            .collect();
+        tracing::info!(
+            frames = s.accum_frames,
+            gen = s.accum_gen,
+            total_ms = format_args!("{total:.2}"),
+            breakdown = parts.join(" | "),
+            "RTXPT v2 GPU per-pass timings"
+        );
+        s.accum.clear();
+        s.accum_frames = 0;
+    }
+
+    pub(crate) fn on_frame_end() {
+        if !enabled() {
+            return;
+        }
+        let Some(m) = STATE.get() else { return };
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else { return };
+        s.cur_ring = (s.cur_ring + 1) % RINGS;
+        let read_ring = s.cur_ring;
+        s.active_lists.retain(|_, a| a.ring != read_ring);
+        let pgen = s.rings[read_ring].profile_gen;
+        let spans = std::mem::take(&mut s.rings[read_ring].spans);
+        s.rings[read_ring].next_slot = 0;
+        if !spans.is_empty() {
+            if s.accum_frames > 0 && s.accum_gen != pgen {
+                flush_report(s);
+            }
+            s.accum_gen = pgen;
+            let base = read_ring * SLOTS_PER_RING;
+            // SAFETY: `read_ring` is 5 frames old so GPU writes have completed; `rb_ptr` is mapped for `TOTAL_SLOTS`.
+            let ts = unsafe { std::slice::from_raw_parts(s.rb_ptr.add(base), SLOTS_PER_RING) };
+            let mut any = false;
+            for sp in &spans {
+                for (i, &label) in sp.labels.iter().enumerate() {
+                    let a = ts[sp.slots[i]];
+                    let b = ts[sp.slots[i + 1]];
+                    if b >= a && a > 0 {
+                        let ms = (b - a) as f64 / s.ticks_per_ms;
+                        if ms < 500.0 {
+                            let e = s.accum.entry(label).or_insert((0.0, 0));
+                            e.0 += ms;
+                            e.1 += 1;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if any {
+                s.accum_frames += 1;
+                if s.accum_frames >= 25 {
+                    flush_report(s);
+                }
+            }
+        }
+    }
+}
+
+/// GPU timing zone marker (records D3D12 timestamps when `DARNER_RTXPT_V2_GPU_PROF=1`).
 #[inline]
-pub(crate) fn cardzone_own(_list: &V2List<'_>, _label: &str) {}
+pub(crate) fn cardzone_own(list: &V2List<'_>, label: &'static str) {
+    gpu_prof::mark(list, label);
+}
 
 /// Tracks whether a screenshot requested via `pictures::want_next` is still pending on disk.
 static LAST_SHOT_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -1101,24 +1415,115 @@ pub(crate) mod rr_compat {
 
 /// Enhanced-Barrier-safe drop-in for `list.raw().ResourceBarrier(&[...])`:
 /// converts both `TRANSITION` and `UAV` `D3D12_RESOURCE_BARRIER` descriptors into
-/// `ID3D12GraphicsCommandList7::Barrier` calls so `CreateCommittedResource3` resources never fault!
+/// batched `ID3D12GraphicsCommandList7::Barrier` calls (collapsing duplicate UAV barriers
+/// into ONE single global barrier so multi-UAV passes never emit 9 back-to-back GPU stalls!).
 pub(crate) fn emit_enhanced_from_legacy(list: &V2List<'_>, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    let mut need_uav = false;
+    let mut need_mem = false;
+    let mut tex_barriers: Vec<D3D12_TEXTURE_BARRIER> = Vec::new();
+    let mut buf_barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
     for b in barriers {
         match b.Type {
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
-                list.uav_barrier();
+                need_uav = true;
             }
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
                 // SAFETY: `b.Type == TRANSITION` selects the `Transition` union variant.
                 let tr = unsafe { &b.Anonymous.Transition };
                 if let Some(res) = tr.pResource.as_ref() {
-                    transition(list, res, tr.StateBefore, tr.StateAfter);
+                    if tr.StateBefore == tr.StateAfter
+                        && tr.StateBefore != D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    {
+                        continue;
+                    }
+                    // SAFETY: live COM resource.
+                    let dim = unsafe { res.GetDesc().Dimension };
+                    let (sb, ab, lb) = state_to_enhanced(tr.StateBefore);
+                    let (sa, aa, la) = state_to_enhanced(tr.StateAfter);
+                    if dim == D3D12_RESOURCE_DIMENSION_BUFFER {
+                        buf_barriers.push(D3D12_BUFFER_BARRIER {
+                            SyncBefore: sb,
+                            SyncAfter: sa,
+                            AccessBefore: ab,
+                            AccessAfter: aa,
+                            // SAFETY: `res` lives through the `Barrier` call below.
+                            pResource: unsafe { std::mem::transmute_copy(res) },
+                            Offset: 0,
+                            Size: u64::MAX,
+                        });
+                    } else {
+                        tex_barriers.push(D3D12_TEXTURE_BARRIER {
+                            SyncBefore: sb,
+                            SyncAfter: sa,
+                            AccessBefore: ab,
+                            AccessAfter: aa,
+                            LayoutBefore: lb,
+                            LayoutAfter: la,
+                            // SAFETY: `res` lives through the `Barrier` call below.
+                            pResource: unsafe { std::mem::transmute_copy(res) },
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: u32::MAX,
+                                ..Default::default()
+                            },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        });
+                    }
                 }
             }
             _ => {
-                list.memory_barrier();
+                need_mem = true;
             }
         }
+    }
+    let mut global_barrier = D3D12_GLOBAL_BARRIER::default();
+    let mut groups: [D3D12_BARRIER_GROUP; 3] = [D3D12_BARRIER_GROUP::default(); 3];
+    let mut n = 0usize;
+    if need_mem {
+        global_barrier = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global_barrier },
+        };
+        n += 1;
+    } else if need_uav {
+        global_barrier = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        };
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global_barrier },
+        };
+        n += 1;
+    }
+    if !buf_barriers.is_empty() {
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buf_barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buf_barriers.as_ptr() },
+        };
+        n += 1;
+    }
+    if !tex_barriers.is_empty() {
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: tex_barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tex_barriers.as_ptr() },
+        };
+        n += 1;
+    }
+    if n > 0 {
+        // SAFETY: open command list; `global_barrier`, `buf_barriers`, `tex_barriers` live for this call.
+        unsafe { list.raw().Barrier(&groups[..n]) };
     }
 }
 

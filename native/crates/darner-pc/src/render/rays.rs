@@ -260,7 +260,7 @@ pub(super) struct Built {
 }
 
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
@@ -268,6 +268,136 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Per-geometry `(triangles, flags)` for static non-updatable BLASes (used by RTXPT v2 DXR 1.2 OMM baker).
+    omm_geoms: Option<Arc<Vec<(u32, u32)>>>,
+}
+
+/// GPU-mapped 128 KiB open-addressed hash table (`8192 x 16B`: `{title_va, omm_va}`)
+/// consumed by `rays_instances` to route static foliage BLASes through hardware DXR 1.2 OMMs
+/// when RTXPT v2 is active (zero cost & instant revert when `omm_mask == 0` in Stock).
+pub(crate) const OMM_TABLE_SLOTS: usize = 8192;
+pub(crate) const OMM_TABLE_MASK: u32 = (OMM_TABLE_SLOTS as u32) - 1;
+
+struct OmmEntry {
+    omm_blas_res: ID3D12Resource,
+    omm_blas_gpu: u64,
+    omm_array_res: ID3D12Resource,
+}
+
+// SAFETY: D3D12 COM objects are synchronized behind `OmmOverrideTable::entries`.
+unsafe impl Send for OmmEntry {}
+
+pub(crate) struct OmmOverrideTable {
+    mapped: Mapped,
+    entries: Mutex<HashMap<u64, OmmEntry>>,
+    active_count: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: `mapped` is persistently mapped upload memory written strictly under `entries` mutex.
+unsafe impl Send for OmmOverrideTable {}
+// SAFETY: synchronized via `entries` mutex and `active_count` atomic.
+unsafe impl Sync for OmmOverrideTable {}
+
+impl OmmOverrideTable {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let mapped = Mapped::new(device, (OMM_TABLE_SLOTS * 16) as u64)?;
+        // SAFETY: `mapped.cpu` owns `OMM_TABLE_SLOTS * 16` bytes.
+        unsafe { std::ptr::write_bytes(mapped.cpu as *mut u8, 0, mapped.bytes as usize) };
+        Ok(Self {
+            mapped,
+            entries: Mutex::new(HashMap::with_capacity(512)),
+            active_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[inline]
+    fn va(&self) -> u64 {
+        self.mapped.va
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_count.load(Relaxed)
+    }
+
+    #[inline]
+    fn has(&self, title_blas_va: u64) -> bool {
+        if self.active_count.load(Relaxed) == 0 {
+            return false;
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&title_blas_va)
+    }
+
+    fn rebuild_gpu_table(mapped: &Mapped, map: &HashMap<u64, OmmEntry>) {
+        let mut buf = vec![[0u32; 4]; OMM_TABLE_SLOTS];
+        let mask = OMM_TABLE_MASK as usize;
+        for (&title_va, entry) in map {
+            let lo = title_va as u32;
+            let hi = (title_va >> 32) as u32;
+            let h = ((lo >> 8) ^ (lo >> 20) ^ hi.wrapping_mul(0x9e37_79b9)) as usize & mask;
+            for p in 0..16usize {
+                let slot = (h + p) & mask;
+                if buf[slot][0] == 0 && buf[slot][1] == 0 {
+                    buf[slot] = [
+                        lo,
+                        hi,
+                        entry.omm_blas_gpu as u32,
+                        (entry.omm_blas_gpu >> 32) as u32,
+                    ];
+                    break;
+                }
+            }
+        }
+        // SAFETY: `mapped.cpu` is persistently mapped for `OMM_TABLE_SLOTS * 16` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.as_ptr().cast::<u8>(),
+                mapped.cpu as *mut u8,
+                OMM_TABLE_SLOTS * 16,
+            );
+        }
+    }
+
+    pub(crate) fn install(
+        &self,
+        title_blas_va: u64,
+        omm_blas_res: ID3D12Resource,
+        omm_blas_gpu: u64,
+        omm_array_res: ID3D12Resource,
+    ) -> bool {
+        if title_blas_va == 0 || omm_blas_gpu == 0 {
+            return false;
+        }
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&title_blas_va) || map.len() >= OMM_TABLE_SLOTS / 4 {
+            return false;
+        }
+        map.insert(
+            title_blas_va,
+            OmmEntry {
+                omm_blas_res,
+                omm_blas_gpu,
+                omm_array_res,
+            },
+        );
+        Self::rebuild_gpu_table(&self.mapped, &map);
+        self.active_count.store(map.len(), std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn evict(&self, title_blas_va: u64) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        if self.active_count.load(Relaxed) == 0 {
+            return None;
+        }
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let old = map.remove(&title_blas_va)?;
+        Self::rebuild_gpu_table(&self.mapped, &map);
+        self.active_count.store(map.len(), std::sync::atomic::Ordering::Release);
+        Some((old.omm_blas_res, old.omm_array_res))
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -316,6 +446,8 @@ pub(crate) struct Rays {
     pool: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
+    /// RTXPT v2 DXR 1.2 Hardware OMM BLAS override hash table (`8192 x 16B`).
+    omm_table: Arc<OmmOverrideTable>,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
     /// Given back, but still a structure for the card: since which frame, where, and its bytes. (Locked after `taken`, never before it.)
@@ -454,6 +586,10 @@ impl Rays {
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
+        let omm_table = Arc::new(OmmOverrideTable::new(device)?);
+        if builds {
+            super::rtxpt_v2::bridge::tlas::register_omm_table(omm_table.clone());
+        }
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
         let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
@@ -470,6 +606,7 @@ impl Rays {
             structures,
             pool,
             places,
+            omm_table,
             taken: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
@@ -529,6 +666,37 @@ impl Rays {
     }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
         (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
+    }
+    pub(super) fn omm_table_va(&self) -> u64 {
+        self.omm_table.va()
+    }
+    pub(super) fn omm_active_count(&self) -> usize {
+        self.omm_table.active_count()
+    }
+    pub(super) fn set_omm_geoms(&self, address: u64, geoms: Option<Arc<Vec<(u32, u32)>>>) {
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        if let Some(t) = self.taken().get_mut(&at) {
+            t.omm_geoms = geoms;
+        }
+    }
+    /// Looks up static non-updatable OMM-eligible BLAS metadata `(pool_gpu, geoms)` for `address`.
+    pub(super) fn omm_bake_info(&self, address: u64) -> Option<(u64, Arc<Vec<(u32, u32)>>)> {
+        if !self.holds(address) || self.omm_table.has(address) {
+            return None;
+        }
+        let at = address - self.structures.va;
+        let taken = self.taken();
+        let t = taken.get(&at)?;
+        let built = t.built?;
+        if (built.flags & ALLOW_UPDATE) != 0 {
+            return None;
+        }
+        let (place, _) = t.beside?;
+        let geoms = t.omm_geoms.clone()?;
+        Some((self.pool.va + place, geoms))
     }
 
     /// An address lies in the structures' memory.
@@ -662,6 +830,13 @@ impl Rays {
 
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        let full_va = self.structures.va + at;
+        if let Some((blas_res, arr_res)) = self.omm_table.evict(full_va) {
+            let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+            old.push((now, blas_res));
+            old.push((now, arr_res));
+        }
+        super::rtxpt_v2::omm_baker::note_evicted(full_va);
         // The list of places keeps it until its memory goes ([`Rays::frame`]): the card reads that list when it builds, and may be two frames behind.
         // The engine gives a structure back a frame or two after its last use. (Until 12-24 it was struck out at once, and what it belonged to was
         // missing from reflections for a frame.)
@@ -709,6 +884,9 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
+        if !varies {
+            super::rtxpt_v2::bridge::tlas::bump_bottoms_for_mode_switch();
+        }
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
         place.unwrap_or(NOWHERE)
@@ -719,19 +897,34 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.omm_geoms = None;
         }
         if let Some(t) = taken.get_mut(&to) {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            (t.built, t.beside, t.omm_geoms) = (
+                source.built.map(|b| Built { small: true, ..b }),
+                source.beside,
+                source.omm_geoms,
+            );
         }
+        drop(taken);
+        let from_va = self.structures.va + from;
+        if let Some((blas_res, arr_res)) = self.omm_table.evict(from_va) {
+            let now = self.frame.load(Relaxed);
+            let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+            old.push((now, blas_res));
+            old.push((now, arr_res));
+        }
+        super::rtxpt_v2::omm_baker::note_evicted(from_va);
+        super::rtxpt_v2::bridge::tlas::bump_bottoms_for_mode_switch();
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
 
@@ -770,7 +963,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, t)| (at, t.clone())).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {

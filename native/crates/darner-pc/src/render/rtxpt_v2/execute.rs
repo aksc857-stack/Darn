@@ -160,11 +160,20 @@ pub(crate) fn latest_velocity_target(frame: u64) -> usize {
     if ptr != 0 && f == frame { ptr } else { 0 }
 }
 
+static STAGE3_CLAIMED_RING: Mutex<([(u64, u64, u64); 8], usize)> = Mutex::new(([(0, 0, 0); 8], 0));
+
 /// Clears any pending Stage-3 carry state on profile switches (e.g. NEE-AT -> Stock/Reference).
 pub(crate) fn reset_stage3_pending() {
     STAGE3_PENDING.store(false, Ordering::Release);
     STAGE3_FRAME_SIG.store(0, Ordering::Release);
     STAGE3_EXPOSURE_PRESENT.store(0, Ordering::Release);
+    *STAGE3_CLAIMED_RING.lock().unwrap_or_else(|e| e.into_inner()) = ([(0, 0, 0); 8], 0);
+    if let Some(m) = ENGINE.get()
+        && let Ok(mut g) = m.try_lock()
+        && let Ok(e) = g.as_mut()
+    {
+        e.stage3_carry.clear();
+    }
 }
 
 /// Returns true when Arch 2A Stage 3 is actively driving `primary_color` for Post-FX auto-exposure
@@ -191,6 +200,57 @@ pub(crate) fn arch2a_stage3_active_for_exposure() -> bool {
 #[inline]
 pub(crate) fn stage3_ran_this_frame() -> bool {
     stage3_ran_for_frame(0)
+}
+
+/// Fast pre-check using `(color_id, cam_bytes)` (`fast_sig`) BEFORE `Recorder::draw` builds
+/// descriptor tables (`self.arguments`) or reads `*scene` textures for draws #2..#480.
+#[inline]
+pub(crate) fn stage3_fast_already_claimed(fast_sig: u64) -> bool {
+    if fast_sig == 0 {
+        return false;
+    }
+    let now = super::bridge::presented_frame();
+    let g = STAGE3_CLAIMED_RING.lock().unwrap_or_else(|e| e.into_inner());
+    g.0.iter()
+        .any(|&(_, fs, rec)| fs == fast_sig && now.saturating_sub(rec) < 4)
+}
+
+/// Atomically claims Stage-3 opaque execution for `(sig, fast_sig)` using an 8-entry recently-claimed
+/// ring so Frame N's `finalize_rr_guides()` (running concurrently under Native 1-frame CPU-GPU
+/// pipelining!) can NEVER clear Frame N+1's claim mid-pass and cause the entire path tracer to
+/// execute twice (`2.0x`) for the same frame!
+pub(crate) fn try_claim_stage3_frame(sig: u64, fast_sig: u64) -> bool {
+    let now = super::bridge::presented_frame();
+    let mut g = STAGE3_CLAIMED_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if sig != 0
+        && g.0
+            .iter()
+            .any(|&(s, _, rec)| s == sig && now.saturating_sub(rec) < 4)
+    {
+        return false;
+    }
+    let idx = g.1 % g.0.len();
+    g.0[idx] = (sig, fast_sig, now);
+    g.1 = g.1.wrapping_add(1);
+    STAGE3_FRAME_SIG.store(sig, Ordering::Release);
+    STAGE3_RECORDED_PRESENT.store(now, Ordering::Release);
+    STAGE3_PENDING.store(true, Ordering::Release);
+    true
+}
+
+/// Releases a Stage-3 claim when `run_stage3_opaque` returned `false` (e.g. warmup before TLAS ready).
+pub(crate) fn release_stage3_claim(sig: u64) {
+    if sig != 0 {
+        let mut g = STAGE3_CLAIMED_RING.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &mut g.0 {
+            if entry.0 == sig {
+                *entry = (0, 0, 0);
+            }
+        }
+        if STAGE3_FRAME_SIG.load(Ordering::Acquire) == sig {
+            STAGE3_PENDING.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[inline]
@@ -575,7 +635,7 @@ struct Engine {
     finalize_ring_view_heap_ptr: usize,
     finalize_ring_base_slots: [u32; RING_SLOTS],
     finalize_ring_per_res_gen: [u64; RING_SLOTS],
-    stage3_carry: Option<Stage3CarryState>,
+    stage3_carry: std::collections::VecDeque<Stage3CarryState>,
     gbuf_slot_extra3: Option<usize>,
     gbuf_slot_extra4: Option<usize>,
     gbuf_slot_wetness: Option<usize>,
@@ -2302,7 +2362,7 @@ fn run_frame_inner(
                 finalize_ring_view_heap_ptr: 0,
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
-                stage3_carry: None,
+                stage3_carry: std::collections::VecDeque::with_capacity(4),
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,
                 gbuf_slot_wetness: None,
@@ -5028,7 +5088,10 @@ fn run_frame_inner(
     if is_stage3 {
         let cur_presented = super::bridge::presented_frame();
         frame_inputs::clear_rtxpt_avg_lum();
-        engine.stage3_carry = Some(Stage3CarryState {
+        while engine.stage3_carry.len() >= 4 {
+            engine.stage3_carry.pop_front();
+        }
+        engine.stage3_carry.push_back(Stage3CarryState {
             frame_num: cur_presented + 1,
             frame_idx,
             ring,
@@ -5055,12 +5118,7 @@ fn run_frame_inner(
             ff_threshold: cb.pt_consts.firefly_filter_threshold,
             rt_mini_base: rt_mini,
         });
-        STAGE3_RECORDED_PRESENT.store(cur_presented, Ordering::Release);
         STAGE3_EXPOSURE_PRESENT.store(cur_presented.saturating_add(1), Ordering::Release);
-        if stage3_frame_sig != 0 {
-            STAGE3_FRAME_SIG.store(stage3_frame_sig, Ordering::Release);
-        }
-        STAGE3_PENDING.store(true, Ordering::Release);
         return Some(FrameOutput::Reference {
             color: primary_color.clone(),
             accum_count: 0,
@@ -5135,7 +5193,6 @@ pub(crate) fn finalize_rr_guides(
     pre_exposure_param: f32,
     reset: bool,
 ) -> Option<FrameOutput> {
-    STAGE3_PENDING.store(false, Ordering::Release);
     let device = list.device();
     let engine_lock = ENGINE.get()?;
     let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5148,7 +5205,10 @@ pub(crate) fn finalize_rr_guides(
         engine.glass_refl_prev_view = None;
         engine.glass_refl_hist_valid = false;
     }
-    let carry = engine.stage3_carry.take()?;
+    let carry = engine.stage3_carry.pop_front()?;
+    if engine.stage3_carry.is_empty() {
+        STAGE3_PENDING.store(false, Ordering::Release);
+    }
     if carry.render != render {
         return None;
     }
@@ -5550,7 +5610,7 @@ pub(crate) fn record_water_reflections(
                 finalize_ring_view_heap_ptr: 0,
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
-                stage3_carry: None,
+                stage3_carry: std::collections::VecDeque::with_capacity(4),
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,
                 gbuf_slot_wetness: None,
@@ -6559,11 +6619,11 @@ pub(crate) fn record_glass_reflections(
     }
     let (cloud_params_off, cloud_params_count) = engine.persistent.write_glass_cloud_params(ring, gparams);
 
-    let carry_sharc = engine.stage3_carry.as_ref().map(|c| c.sharc);
-    let carry_ff = engine.stage3_carry.as_ref().map_or(40.0, |c| c.ff_threshold.max(10.0));
-    let carry_stencil = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_stencil.clone());
-    let carry_int_mask = engine.stage3_carry.as_ref().and_then(|c| c.gbuf_interior_mask.clone());
-    let carry_depth = engine.stage3_carry.as_ref().and_then(|c| c.primary_depth.clone());
+    let carry_sharc = engine.stage3_carry.front().map(|c| c.sharc);
+    let carry_ff = engine.stage3_carry.front().map_or(40.0, |c| c.ff_threshold.max(10.0));
+    let carry_stencil = engine.stage3_carry.front().and_then(|c| c.gbuf_stencil.clone());
+    let carry_int_mask = engine.stage3_carry.front().and_then(|c| c.gbuf_interior_mask.clone());
+    let carry_depth = engine.stage3_carry.front().and_then(|c| c.primary_depth.clone());
     let has_glass_ssr = carry_depth.is_some()
         && engine.prev_post_stage9_valid
         && engine.prev_post_stage9_pre_exp > 1e-6
@@ -7177,7 +7237,7 @@ pub(crate) fn record_glass_trans_prefilter_mip(
     let mip1_h = (h >> 1).max(1);
     let cur_pre_exp = engine
         .stage3_carry
-        .as_ref()
+        .front()
         .map_or(1.0f32, |c| c.pre_exp)
         .max(1e-6);
     let hist_pair = engine
@@ -7243,7 +7303,7 @@ pub(crate) fn record_glass_trans_prefilter_mip(
 
     let eff_post_exp = engine
         .stage3_carry
-        .as_ref()
+        .front()
         .map_or(1.0f32, |c| {
             let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
             (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
@@ -7361,7 +7421,7 @@ pub(crate) fn record_glass_trans_blur(
 
     let eff_post_exp = engine
         .stage3_carry
-        .as_ref()
+        .front()
         .map_or(1.0f32, |c| {
             let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
             (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
@@ -7425,7 +7485,7 @@ pub(crate) fn record_water_seabed_denoise_pass1(
     let mv_tex = fr.motion_vectors.clone();
     let cur_pre_exp = engine
         .stage3_carry
-        .as_ref()
+        .front()
         .map_or(1.0f32, |c| c.pre_exp)
         .max(1e-6);
     let Some((view_heap_ptr, view_heap)) = Some((list.views().seen_heap().as_raw() as usize, super::bridge::V2Heap::new(list.views()))) else {

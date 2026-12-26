@@ -151,6 +151,7 @@ fn run(gpu: &Gpu, r: &Rays, which: Program, source: &[u8], words: &[u32], groups
         l.SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());
         l.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, to.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(5, r.omm_table_va());
         l.Dispatch(groups, 1, 1);
     });
     gpu.read_buffer(&to, 0, 4 * out as u64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()

@@ -195,6 +195,135 @@ pub(crate) enum InterceptAction {
     Skip,
 }
 
+/// Fast pre-`arguments()` check for pure-skip redundant RAGE compute passes (eliminates
+/// ~100+ redundant descriptor-table builds & barrier emissions per frame!).
+#[inline]
+pub(crate) fn can_fast_skip_compute(rec: &Recorder) -> bool {
+    if !super::is_enabled() || super::skip_rage_rt_mode() == 0 {
+        return false;
+    }
+    let Some(hash) = rec.hashes()[0] else {
+        return false;
+    };
+    let bits = super::decomm_bits_for(hash);
+    if (bits & super::DECOMM_COMPUTE_REDUNDANT) == 0 {
+        return false;
+    }
+    if (bits & (super::DECOMM_COMPUTE_CAPTURE | super::DECOMM_COMPUTE_STAGE2_MAT)) != 0 {
+        return false;
+    }
+    !matches!(
+        hash,
+        0x7168_dd78_1ca7_efb9
+            | 0xfd83_93c7_f4e0_e3da
+            | 0x1127_6d0c_8bbe_180a
+            | 0x0494_59e0_c78e_0d50
+            | 0x441c_0b39_40dd_fa2d
+            | 0x1069_ceb5_74bc_92ca
+            | 0x0687_86c4_b7e0_4851
+            | 0x002e_93a6_cc2a_a355
+            | 0x07c9_3bfb_77fe_cebb
+            | 0x0e64_f14f_ae06_0d04
+            | 0x559d_9f01_84e1_5fe3
+            | 0x96cc_b14e_f981_fd85
+            | 0x78f5_4f95_839e_3adf
+            | 0x93cb_d0fb_e56c_13e3
+            | 0x84ca_b312_955c_0693
+            | 0xf686_2e90_ad2e_032d
+            | 0x06bb_6e72_8c7c_99bf
+            | 0xb48d_48f8_304e_5bd3
+            | 0x6d7f_e774_5ab9_c6d8
+            | 0x3592_426e_3e91_42d8
+            | 0xb58e_b3ca_6ee4_6427
+            | 0xaeb9_3e08_8825_0bd3
+            | 0xa74a_0746_279f_960d
+            | 0x1782_9ac7_1aab_4e8d
+            | 0xa1b2_0bc4_7e3c_9597
+            | 0xafee_a48b_bb99_13ad
+            | 0xe8c9_6235_8d86_2e3f
+            | 0x8816_46f6_29ed_5b13
+            | 0xb1e1_f8b5_8b12_a8bb
+            | 0x1250_dc06_56b3_c091
+            | 0x2219_25bf_9ed4_e06e
+            | 0x7ec1_22fc_9eed_f367
+            | 0xd50c_03da_6d93_5d87
+            | 0xf656_e96a_62bb_116b
+            | 0x693d_1d78_7d4a_22eb
+            | 0x22f3_f0f7_4693_bff9
+            | 0x9701_445d_b7a7_e2f9
+            | 0x9ad3_5778_22ed_8af2
+            | 0xa41f_0b55_3a07_e79d
+            | 0xffd9_788b_a9fe_c033
+            | 0xfb51_5ca9_5d69_4c18
+            | 0x43ce_3255_529b_200a
+            | 0xe9c3_9e7e_fe3c_508d
+            | 0xc2d3_fdef_fa83_9418
+            | 0x534b_3645_dd34_4ab2
+            | 0x8137_8347_8ebb_80e6
+            | 0xa96b_b7e1_9625_fc8d
+            | 0xcad2_edef_5ece_a3ba
+            | 0x5772_4872_8544_d74b
+            | 0xe9f0_44cc_2135_ac16
+            | 0x5dc3_b259_8662_2949
+            | 0x2561_af95_77c4_7289
+            | 0x6871_d6e4_b3ac_9a10
+            | 0xa101_79ab_7eda_0dc3
+    )
+}
+
+/// Fast pre-`bind_targets`/`arguments()` skip for dead deferred & planar mirror draws.
+#[inline]
+pub(crate) fn can_fast_skip_draw_before_targets(rec: &Recorder) -> bool {
+    if !super::is_enabled() || super::skip_rage_rt_mode() == 0 {
+        return false;
+    }
+    let [_, vertex, pixel] = rec.hashes();
+    let Some(phash) = pixel else {
+        return false;
+    };
+    let bits = super::decomm_bits_for(phash);
+    let vbits = vertex.map_or(0, super::decomm_bits_for);
+    let any_bits = bits | vbits;
+    (any_bits & super::DECOMM_GRAPHICS_DEAD_PASS) != 0
+        || (super::skip_rage_rt_mode() != 2
+            && ((any_bits & super::DECOMM_GRAPHICS_MIRROR) != 0
+                || matches!(
+                    phash,
+                    0x12ac_f5ee_639f_2bd7 | 0x61e9_8125_98bd_0254 | 0xb40b_64d9_7932_f31d
+                )))
+}
+
+/// Fast pre-`fixed_state`/`arguments()` skip for draws #2..#480 of `TL_PS_PBR_MATERIAL_*`
+/// once Stage 3 has already run for this frame's `(color_tex.id, cam_bytes)`!
+///
+/// # Safety
+/// Must be called after `bind_targets` inside `Recorder::draw`.
+pub(crate) unsafe fn can_fast_skip_stage3_draw(rec: &mut Recorder) -> bool {
+    if !super::is_enabled()
+        || super::skip_rage_rt_mode() == 0
+        || !super::arch2a_enabled()
+        || super::freeze::is_frozen()
+    {
+        return false;
+    }
+    let Some(phash) = rec.hashes()[2] else {
+        return false;
+    };
+    if (super::decomm_bits_for(phash) & super::DECOMM_GRAPHICS_STAGE3_OPAQUE) == 0 {
+        return false;
+    }
+    let Some(color_tex) = rec.bound_colour() else {
+        return false;
+    };
+    let mut cam_bytes = [0u8; 480];
+    // SAFETY: caller's contract.
+    if !unsafe { read_cbv_bytes(rec, Pipe::Graphics, 1, 12, &mut cam_bytes) } {
+        return false;
+    }
+    let fast_sig = execute::compute_stage3_frame_sig(color_tex.id as usize, 0, &cam_bytes);
+    execute::stage3_fast_already_claimed(fast_sig)
+}
+
 /// Full compute dispatch interceptor called from `Recorder::dispatch` right after `self.arguments(...)`.
 ///
 /// # Safety
@@ -561,6 +690,11 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
         return InterceptAction::Continue;
     }
 
+    let fast_sig = execute::compute_stage3_frame_sig(color_tex.id as usize, 0, &cam_bytes);
+    if execute::stage3_fast_already_claimed(fast_sig) {
+        return InterceptAction::Skip;
+    }
+
     // Read live G-buffer textures & `*scene` material/shadow buffers.
     let r = rec.shared();
     // SAFETY: caller's contract.
@@ -640,7 +774,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     let color_title = bridge::register_tex(&color_tex) as usize;
     let depth_title = bridge::register_tex(&depth_tex) as usize;
     let frame_sig = execute::compute_stage3_frame_sig(color_title, depth_title, &cam_bytes);
-    if execute::stage3_ran_for_frame(frame_sig) {
+    if !execute::try_claim_stage3_frame(frame_sig, fast_sig) {
         return InterceptAction::Skip;
     }
 
@@ -735,6 +869,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
         });
         InterceptAction::Skip
     } else {
+        execute::release_stage3_claim(frame_sig);
         InterceptAction::RebindAndContinue
     }
 }

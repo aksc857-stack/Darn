@@ -309,6 +309,23 @@ impl Recorder {
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let place = all.built(job.to, is, kept, top);
         build.place = place;
+        if !top {
+            if (is.flags & ALLOW_UPDATE) == 0 && !again && place != NOWHERE {
+                let mut has_non_opaque = false;
+                let mut omm_geoms = Vec::with_capacity(geometries.len());
+                for g in &geometries {
+                    let tris = g.triangles();
+                    let gflags = (g.0[0] >> 32) as u32 & 3;
+                    if tris > 0 && (gflags & 1) == 0 {
+                        has_non_opaque = true;
+                    }
+                    omm_geoms.push((tris, gflags));
+                }
+                all.set_omm_geoms(job.to, has_non_opaque.then(|| Arc::new(omm_geoms)));
+            } else {
+                all.set_omm_geoms(job.to, None);
+            }
+        }
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -360,9 +377,51 @@ impl Recorder {
             first += g.triangles();
         }
         if top && job.of.count != 0 {
+            let v2_on = super::super::rtxpt_v2::is_enabled();
+            if v2_on {
+                let bottoms_gen = super::super::rtxpt_v2::bridge::tlas::bottoms_generation();
+                if super::super::rtxpt_v2::omm_baker::wants_scan(bottoms_gen) {
+                    let scan_n = job.of.count.min(1 << 16) as usize;
+                    let mut inst_raw = vec![[0u32; 16]; scan_n];
+                    // SAFETY: plain `[u32; 16]` array of `scan_n * 64` bytes.
+                    let ok = unsafe {
+                        r.space.read(
+                            r.space.title_address(job.of.at),
+                            inst_raw.as_mut_ptr().cast::<u8>(),
+                            (scan_n * 64) as u64,
+                        )
+                    };
+                    if ok {
+                        let mut tasks = Vec::new();
+                        let mut seen_blas = std::collections::HashSet::with_capacity(256);
+                        for d in &inst_raw {
+                            let blas_va = u64::from(d[14]) | (u64::from(d[15]) << 32);
+                            if blas_va == 0 || !seen_blas.insert(blas_va) {
+                                continue;
+                            }
+                            if let Some((pool_gpu, geoms)) = all.omm_bake_info(blas_va) {
+                                tasks.push(super::super::rtxpt_v2::omm_baker::OmmBakeTask {
+                                    title_blas_va: blas_va,
+                                    inst_contrib: d[13] & 0x00FF_FFFF,
+                                    inst_id: d[12] & 0x00FF_FFFF,
+                                    pool_gpu,
+                                    range_hold: Arc::new(()),
+                                    geoms,
+                                });
+                            }
+                        }
+                        super::super::rtxpt_v2::omm_baker::enqueue_batch(&mut tasks, bottoms_gen, scan_n);
+                    }
+                }
+            }
             let (table, [low, high, entries]) = all.places();
+            let omm_mask = if v2_on && all.omm_active_count() > 0 {
+                rays::OMM_TABLE_MASK
+            } else {
+                0
+            };
             let (from, at) = split(instances);
-            let words = vec![job.of.count, at, place, low, high, entries];
+            let words = vec![job.of.count, at, place, low, high, entries, omm_mask];
             let beside = self.bench(descriptions);
             build.instances = beside;
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
@@ -468,6 +527,7 @@ impl Recorder {
                     list.SetComputeRootShaderResourceView(2, step.from[1]);
                     list.SetComputeRootUnorderedAccessView(3, step.to);
                     list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                    list.SetComputeRootShaderResourceView(5, r.rays.omm_table_va());
                     list.Dispatch(step.groups, 1, 1);
                 }
             };

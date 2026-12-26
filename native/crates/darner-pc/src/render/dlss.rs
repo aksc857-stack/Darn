@@ -804,24 +804,31 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                 if let Some(ref ss) = guides.sss_guide {
                                     guide_res.push(ss);
                                 }
-                                for g in &guide_res {
-                                    super::rtxpt_v2::bridge::transition(
-                                        &v2_list,
-                                        g,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    );
-                                }
+                                let to_srv: Vec<_> = guide_res
+                                    .iter()
+                                    .map(|g| {
+                                        super::rtxpt_v2::bridge::transition_barrier(
+                                            g,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        )
+                                    })
+                                    .collect();
+                                super::rtxpt_v2::bridge::emit_enhanced_from_legacy(&v2_list, &to_srv);
+                                super::rtxpt_v2::bridge::cardzone_own(&v2_list, "layer: RTXPT v2 DLSS-RR");
                                 // SAFETY: open list, live feature, live resources kept alive by `guides` & `used`.
                                 let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
-                                for g in &guide_res {
-                                    super::rtxpt_v2::bridge::transition(
-                                        &v2_list,
-                                        g,
-                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    );
-                                }
+                                let to_uav: Vec<_> = guide_res
+                                    .iter()
+                                    .map(|g| {
+                                        super::rtxpt_v2::bridge::transition_barrier(
+                                            g,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        )
+                                    })
+                                    .collect();
+                                super::rtxpt_v2::bridge::emit_enhanced_from_legacy(&v2_list, &to_uav);
                                 if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
                             })();
                             if let Ok(()) = made_v2 {

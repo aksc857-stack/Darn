@@ -22,10 +22,11 @@
 // `instances`: for a structure of structures, where in the pool each instance's are: found by the address of its structure, in the list of
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
 // an instance of a structure nobody built has none: it is left out, where with the address the card may never come back.
-#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
 
 ByteAddressBuffer from : register(t0);
 ByteAddressBuffer others : register(t1);
+ByteAddressBuffer omm_table : register(t2);
 RWByteAddressBuffer to : register(u0);
 RWByteAddressBuffer beside : register(u1);
 
@@ -159,6 +160,8 @@ cbuffer Finding : register(b0) {
     uint many, descriptions, answers;
     // Where the structures' memory begins, and how many entries `others` has.
     uint low, high, entries;
+    // Non-zero (`8191`) when RTXPT v2 DXR 1.2 Hardware OMM BLAS overrides are active (`0` in Stock).
+    uint omm_mask;
 };
 
 [RootSignature(ROOT)]
@@ -176,7 +179,20 @@ void instances(uint3 id : SV_DispatchThreadID) {
     uint n = (a.x - low) / 256;
     bool ours = a.y - high == (a.x < low ? 1 : 0) && n < entries && (a.x & 255) == 0;
     uint place = ours ? others.Load(4 * n) : NOBODY;
-    if (place == NOBODY || !finite) d[3].zw = 0;
+    if (place == NOBODY || !finite) {
+        d[3].zw = 0;
+    } else if (omm_mask != 0) {
+        uint h = ((a.x >> 8) ^ (a.x >> 20) ^ (a.y * 0x9e3779b9u)) & omm_mask;
+        [unroll]
+        for (uint p = 0; p < 16; ++p) {
+            uint4 e = omm_table.Load4(16 * ((h + p) & omm_mask));
+            if (e.x == 0 && e.y == 0) break;
+            if (e.x == a.x && e.y == a.y) {
+                if (e.z != 0 || e.w != 0) d[3].zw = e.zw;
+                break;
+            }
+        }
+    }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }
