@@ -486,17 +486,18 @@ impl Found {
     /// Ordinary RR tolerates nearby frames. Lighting may only combine inputs
     /// positively identified in this frame, including the selected camera.
     #[cfg(feature = "vipt")]
-    pub(super) fn current(&self, frame: u64, size: [u32; 2]) -> bool {
+    pub(super) fn missing(&self, frame: u64, size: [u32; 2]) -> u32 {
         let told = held(&TOLD);
         let depth = self.depth.id;
         let same = |w: &Weak<Tex>, t: &Arc<Tex>| w.ptr_eq(&Arc::downgrade(t));
-        told.cameras.iter().any(|c| c.frame == frame && c.depth == depth && c.size == size && c.view == self.view)
-            && told.surfaces.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
-                && s.textures.iter().zip(&self.surfaces).all(|(w,t)| same(w,t)))
-            && self.mirrored.as_ref().is_some_and(|m| told.mirrored.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
-                && s.textures.iter().zip(m).all(|(w,t)| same(w,t))))
-            && self.glass.as_ref().is_none_or(|p| told.glass.as_ref().is_some_and(|g| g.frame == frame && same(&g.layer,&p.layer)))
-            && self.water.as_ref().is_none_or(|p| told.water.as_ref().is_some_and(|w| w.frame == frame && same(&w.textures[0],&p.textures[0])))
+        let camera = told.cameras.iter().any(|c| c.frame == frame && c.depth == depth && c.size == size && c.view == self.view);
+        let surfaces = told.surfaces.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
+            && s.textures.iter().zip(&self.surfaces).all(|(w,t)| same(w,t)));
+        let mirrored = self.mirrored.as_ref().is_some_and(|m| told.mirrored.iter().any(|s| s.frame == frame && s.depth == depth && s.size == size
+            && s.textures.iter().zip(m).all(|(w,t)| same(w,t))));
+        let glass = self.glass.as_ref().is_none_or(|p| told.glass.as_ref().is_some_and(|g| g.frame == frame && same(&g.layer,&p.layer)));
+        let water = self.water.as_ref().is_none_or(|p| told.water.as_ref().is_some_and(|w| w.frame == frame && same(&w.textures[0],&p.textures[0])));
+        [camera, surfaces, mirrored, glass, water].into_iter().enumerate().fold(0, |mask, (i, ready)| mask | (u32::from(!ready) << i))
     }
 
     #[cfg(feature = "vipt")]

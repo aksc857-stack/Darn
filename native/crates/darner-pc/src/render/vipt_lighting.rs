@@ -39,6 +39,7 @@ pub(in crate::render) struct Lighting {
     pool: Mutex<Vec<Arc<Mutex<Slot>>>>,
     disabled: AtomicBool,
     reasons: AtomicU64,
+    counts: Mutex<[u32; 13]>,
     made: AtomicU64,
     exercise: bool,
 }
@@ -53,6 +54,7 @@ impl Lighting {
                 pool: Mutex::default(),
                 disabled: AtomicBool::new(false),
                 reasons: AtomicU64::new(0),
+                counts: Mutex::default(),
                 made: AtomicU64::new(0),
                 exercise,
             })
@@ -81,6 +83,9 @@ impl Lighting {
     }
 
     fn stock(&self, reason: u32, why: &str, frame: u64) -> Option<Output> {
+        if reason == 5 || reason == 7 {
+            self.counts.lock().unwrap_or_else(|e| e.into_inner())[if reason == 5 { 10 } else { 11 }] += 1;
+        }
         if self.reasons.fetch_or(1 << reason, Relaxed) & (1 << reason) == 0 {
             tracing::info!("VIPT lighting: stock frame={frame} reason={why}");
         }
@@ -136,13 +141,34 @@ impl Lighting {
             return None;
         }
         let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if reset || (self.exercise && frame % 240 < 60) {
+        let missing = found.missing(frame, size);
+        let valid = scene.is_some_and(|s| s.current(frame, generation(r, s.addresses)));
+        let simulated = self.exercise && frame % 240 < 60;
+        {
+            let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            c[0] += 1;
+            c[1] += u32::from(scene.is_none());
+            c[2] += u32::from(scene.is_some_and(|s| s.frame != frame));
+            c[3] += u32::from(scene.is_some_and(|s| s.frame == frame && !valid));
+            for i in 0..5 {
+                c[4 + i] += (missing >> i) & 1;
+            }
+            c[9] += u32::from(reset || simulated);
+            if c[0] % 300 == 0 {
+                tracing::info!(
+                    "VIPT lighting: frame={frame} accepted={} counts [RR, absent, old, rebuild, camera, surfaces, mirrored, glass, water, reset, busy, race, submitted]={:?}",
+                    self.made.load(Relaxed),
+                    *c
+                );
+            }
+        }
+        if reset || simulated {
             return self.stock(0, "reset", frame);
         }
-        let Some(scene) = scene.filter(|s| s.current(frame, generation(r, s.addresses))) else {
+        let Some(scene) = scene.filter(|_| valid) else {
             return self.stock(1, "no current pair of built near scenes", frame);
         };
-        if !found.current(frame, size) {
+        if missing != 0 {
             return self.stock(2, "incomplete current RR inputs", frame);
         }
         let exposure = if exposure == 0.0 { 1.0 } else { exposure };
@@ -184,6 +210,7 @@ impl Lighting {
         // The title already consumed the builds for the lighting feeding
         // this upscaler. Order the inline reads after AS writes in this list.
         rays::barrier(list);
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())[12] += 1;
         Some(slot.record(&r.device, list, &words, reads, scene.addresses))
     }
 }
