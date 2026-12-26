@@ -252,6 +252,8 @@ impl Geometry {
 /// What a structure was built as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
+    #[cfg(feature = "vipt")]
+    pub(super) generation: u64,
     #[cfg(feature = "vipt-probe")]
     pub(super) instances: u32,
     pub(super) flags: u32,

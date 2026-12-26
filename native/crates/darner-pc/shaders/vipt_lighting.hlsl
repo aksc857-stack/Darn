@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
+// full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
+// full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
+// One diffuse bounce and a mirror sample. The current linear HDR picture
+// supplies outgoing radiance at visible hits. No history or material cache.
+cbuffer Frame : register(b0) {
+    uint2 size; uint tick; float preExposure;
+    float3 right; float scaleX;
+    float3 up; float scaleY;
+    float3 back; uint flags;
+    float nearZ; float bias; float2 jitter;
+};
+Texture2D<float4> hdr : register(t0);
+Texture2D<float> depth : register(t1);
+Texture2D<float4> albedo : register(t2);
+Texture2D<float4> specular : register(t3);
+Texture2D<float4> normal : register(t4);
+Texture2D<float> distanceIn : register(t5);
+Texture2D<float4> surface : register(t6);
+
+float linearDepth(int2 p) { return nearZ / (depth[p] + bias); }
+float3 viewRay(uint2 id) {
+    float2 ndc = (id + 0.5) / size * float2(2, -2) + float2(-1, 1) + jitter;
+    return right * (ndc.x / scaleX) + up * (ndc.y / scaleY) - back;
+}
+
+// Compare to the underlying opaque surface. RR can replace its guides at glass
+// and water, and uses an unwritten normal at sky pixels (Darner guides.hlsl).
+bool opaque(int2 id, float3 n) {
+    uint3 b = uint3(round(saturate(surface[id].gba) * 255));
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2(p & 4095, p >> 12) / 2047.5 - 1;
+    float3 g = float3(e, 1 - abs(e.x) - abs(e.y));
+    g.xy -= sign(g.xy) * saturate(-g.z);
+    return depth[id] > 0 && dot(normalize(g), n) > 0.995 && abs(1 - surface[id].r - normal[id].w) < 0.01;
+}
+
+#ifdef TRACE
+RaytracingAccelerationStructure scene : register(t0, space1);
+RaytracingAccelerationStructure scene1 : register(t1, space1);
+RWTexture2D<float4> diffuseRay : register(u0);
+RWTexture2D<float4> mirrorRay : register(u1);
+
+uint hilbert(uint2 p)
+{
+    uint i = 0;
+    p &= 63u;
+    [unroll] for (uint s = 32u; s > 0u; s >>= 1)
+    {
+        uint rx = (p.x & s) ? 1u : 0u, ry = (p.y & s) ? 1u : 0u;
+        i += s * s * ((3u * rx) ^ ry);
+        if (ry == 0u)
+        {
+            if (rx == 1u) p = 63u - p;
+            p = p.yx;
+        }
+    }
+    return i;
+}
+float2 evenly(uint2 p, uint t, uint2 shift = 0u)
+{
+    uint i = hilbert(p) + 288u * (t & 1023u);
+    return float2(i * 3242174889u + shift.x, i * 2447445414u + shift.y) * (1.0 / 4294967296.0);
+}
+float3 cosineSample(float3 n, float2 u)
+{
+    float phi = 6.28318530718 * u.y, r = sqrt(u.x);
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z), b = n.x * n.y * a;
+    float3 t = float3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    float3 k = float3(b, s + n.y * n.y * a, -n.y);
+    return normalize(t * (r * cos(phi)) + k * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+// No material table in this slice. Accept opaque triangles only at the two
+// verified near slots, with the donor's instance mask and backface convention.
+float intersect1(bool second, float3 origin, float3 direction, float farT) {
+    RayDesc r = {origin, 0.003, direction, farT};
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    if (second) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
+    else q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
+    while (q.Proceed()) {}
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : 0;
+}
+float intersect(float3 origin, float3 d) {
+    float t = intersect1(true, origin, d, 250);
+    float s = intersect1(false, origin, d, t > 0 ? t : 250);
+    return s > 0 ? s : t;
+}
+
+// Project the actual world hit. Only accept radiance from the same
+// surface; an occluded or off-screen point contributes no extra light.
+float4 shown(float3 o, float3 d, float t) {
+    if (t <= 0.03) return 0;
+    float3 q = o + d * t;
+    float z = -dot(back, q);
+    if (z <= 0.1) return 0;
+    float2 ndc = float2(dot(q,right) * scaleX, dot(q,up) * scaleY) / z - jitter;
+    float2 uv = ndc * float2(0.5,-0.5) + 0.5;
+    if (any(uv <= 0) || any(uv >= 1)) return 0;
+    int2 at = int2(uv * size);
+    float3 n = normal[at].xyz;
+    if (abs(linearDepth(at) - z) > 0.02 + 0.012 * z || dot(n,-d) < 0.05 || !opaque(at,n)) return 0;
+    float3 radiance = max(hdr[at].rgb, 0) / preExposure;
+    return all(isfinite(radiance)) ? float4(radiance,t) : 0;
+}
+
+[numthreads(8,8,1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (any(id >= size)) return;
+    float4 nr = normal[id];
+    float z = linearDepth(id);
+    float4 diff = 0, mir = 0;
+    if (opaque(id,nr.xyz) && isfinite(z) && z > 0.1 && z < 250) {
+        float3 v = viewRay(id), p = v*z, eye = -normalize(v);
+        float3 n = normalize(nr.xyz + eye * max(0,0.02 - dot(nr.xyz,eye)));
+        float3 o = p + n*(0.008 + 0.0014*z) + eye*(0.006 + 0.0012*z);
+        float3 d = cosineSample(n,evenly(id,tick));
+        // cos/pi divided by the sampling PDF is one for the diffuse lobe.
+        diff = shown(o,d,intersect(o,d));
+        if (nr.w < 0.4) {
+            float3 r = reflect(-eye,n);
+            mir = shown(o,r,intersect(o,r));
+        }
+    }
+    diffuseRay[id] = diff;
+    mirrorRay[id] = mir;
+}
+#else
+Texture2D<float4> diffuseRay : register(t7);
+Texture2D<float4> mirrorRay : register(t8);
+RWTexture2D<float4> colorOut : register(u0);
+RWTexture2D<float4> diffuseOut : register(u1);
+RWTexture2D<float4> specularOut : register(u2);
+RWTexture2D<float4> normalOut : register(u3);
+RWTexture2D<float> hitOut : register(u4);
+
+[numthreads(8,8,1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (any(id >= size)) return;
+    float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
+    float dist = distanceIn[id];
+    if (opaque(id,nr.xyz)) {
+        float z = linearDepth(id);
+        float3 sum = 0;
+        float weight = 0;
+        // A short edge-aware resolve at full render size. Include misses
+        // in the denominator to avoid brightening isolated samples.
+        [unroll] for (int j = -2; j <= 2; ++j) {
+            [unroll] for (int i = -2; i <= 2; ++i) {
+                int2 at = clamp(int2(id) + int2(i,j), 0, int2(size)-1);
+                float dz = abs(linearDepth(at)-z);
+                float w = saturate(1 - dz / (0.05 + 0.04*z)) * saturate((dot(nr.xyz,normal[at].xyz)-0.85)/0.15);
+                sum += w * diffuseRay[at].rgb;
+                weight += w;
+            }
+        }
+        float4 mirror = mirrorRay[id];
+        float3 light = a.rgb * (sum / max(weight,1));
+        if (mirror.w > 0) {
+            light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
+            dist = mirror.w;
+        }
+        // Keep stock direct lighting; bound the extra indirect energy in
+        // camera space. Reapply the same exposure once, before RR.
+        float3 addition = min(light * preExposure, max(color.rgb, 0) * 0.8);
+        if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
+    }
+    colorOut[id] = color;
+    diffuseOut[id] = a;
+    specularOut[id] = s;
+    normalOut[id] = nr;
+    hitOut[id] = dist;
+}
+#endif

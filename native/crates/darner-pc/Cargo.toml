@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Local diagnostic only. At runtime also requires DARNER_VIPT_PROBE=1.
 vipt-probe = []
+# Local one-bounce lighting experiment. Requires RR and DARNER_VIPT=1.
+vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]
 
