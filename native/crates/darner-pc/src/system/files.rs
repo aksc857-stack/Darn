@@ -47,19 +47,54 @@ const ROOM: usize = 256;
 
 /// A path of the engine's in the way the console spells it.
 fn spelled(path: &str) -> String {
-    // (`xg:` and `xd:` are `g:` and `d:`.)
-    let path = if path.starts_with("xg:") || path.starts_with("xd:") { &path[1..] } else { path };
     path.replace('/', "\\")
 }
 
+/// The explicit xg: and xd: aliases always name engine paths, even under the same folder.
+fn engine_name(path: &str) -> &str {
+    if path.starts_with("xg:") || path.starts_with("xd:") {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
+fn bare(path: &str) -> &str {
+    [r"\??\", r"\\?\", r"\?\"]
+        .iter()
+        .find_map(|start| path.strip_prefix(start))
+        .unwrap_or(path)
+}
+
+/// Only the folder returned by title::folder and its children are already host paths.
+fn in_storage(path: &str, storage: &str) -> bool {
+    let root = bare(storage).trim_end_matches('\\');
+    let Some((head, tail)) = path.split_at_checked(root.len()) else {
+        return false;
+    };
+    root.as_bytes().get(2) == Some(&b'\\')
+        && head.eq_ignore_ascii_case(root)
+        && (tail.is_empty() || tail.starts_with('\\'))
+        && !tail.split('\\').any(|part| part == "..")
+}
+
 /// Where that is on this machine.
-fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
-    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
+fn real(drives: &[Drive], storage: &str, path: &str) -> Vec<u16> {
+    let spelled = engine_name(path);
+    let bare = bare(spelled);
     let drive = match bare.as_bytes() {
         [letter, b':', ..] => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
         _ => None,
     };
     match drive {
+        Some(_) if path == spelled && in_storage(bare, storage) => {
+            let host = if path.starts_with(r"\\?\") {
+                path
+            } else {
+                bare
+            };
+            host.encode_utf16().collect()
+        }
         Some(drive) => {
             let rest = bare[2..].trim_start_matches('\\');
             drive.folder.iter().copied().chain("\\".encode_utf16()).chain(rest.encode_utf16()).collect()
@@ -68,8 +103,9 @@ fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
     }
 }
 
-fn drives() -> &'static [Drive] {
-    DRIVES.get().map_or(&[], |drives| drives)
+fn resolve(path: &str) -> Vec<u16> {
+    let drives: &[Drive] = DRIVES.get().map_or(&[], |drives| drives);
+    real(drives, super::title::storage(), path)
 }
 
 /// A file that is open for reading at any place, by any number of threads at once.
@@ -396,7 +432,9 @@ unsafe fn path_of(path: *const c_char) -> Option<String> {
 /// The engine wants a path as Windows has it, into its room of [`ROOM`] words.
 extern "system" fn path(out: *mut u16, path: *const c_char) -> *mut u16 {
     // SAFETY: the engine's text.
-    let mut there = unsafe { path_of(path) }.map(|path| real(drives(), &path)).unwrap_or_default();
+    let mut there = unsafe { path_of(path) }
+        .map(|path| resolve(&path))
+        .unwrap_or_default();
     if there.len() >= ROOM {
         said(format_args!("a path is too long for the engine: {}", String::from_utf16_lossy(&there)));
         there.clear();
@@ -438,7 +476,7 @@ macro_rules! of_c {
 
 /// Where a file with this name is, with an end.
 fn there(name: &str) -> Vec<u16> {
-    let there = real(drives(), &spelled(name));
+    let there = resolve(&spelled(name));
     listed(format_args!("{name}, past the engine: {}", String::from_utf16_lossy(&there)));
     there.into_iter().chain([0]).collect()
 }
@@ -478,7 +516,7 @@ extern "C" fn open_stream(name: *const c_char, how: *const c_char) -> Stream {
 extern "system" fn attributes(path: *const c_char) -> u32 {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return INVALID_FILE_ATTRIBUTES };
-    let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
+    let there: Vec<u16> = resolve(&path).into_iter().chain([0]).collect();
     // SAFETY: a path with its end.
     unsafe { GetFileAttributesW(there.as_ptr()) }
 }
@@ -487,8 +525,8 @@ extern "system" fn attributes(path: *const c_char) -> u32 {
 fn opened(path: *const c_char) -> *const GameFile {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return std::ptr::null() };
-    let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
-    let file = match File::open(&there, &path) {
+    let there: Vec<u16> = resolve(&path).into_iter().chain([0]).collect();
+    let file = match File::open(&there, engine_name(&path)) {
         Ok(file) => file,
         // (It asks for many that are not there, by names a part of the game may have.)
         Err(why) => {

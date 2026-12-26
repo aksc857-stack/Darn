@@ -96,7 +96,7 @@ pub(in crate::system) fn packed(blocks: &[(u64, Vec<u8>)]) -> Vec<u8> {
 #[test]
 fn a_path_goes_to_its_drive() {
     let drives = [Drive::new(b'g', Path::new(r"C:\a game")), Drive::new(b't', Path::new(r"D:\while\"))];
-    let real = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    let real = |path: &str| String::from_utf16(&real(&drives, "", &spelled(path))).unwrap();
     assert_eq!(real("g:/common/data.meta"), r"C:\a game\common\data.meta");
     assert_eq!(real(r"G:\one\two"), r"C:\a game\one\two");
     assert_eq!(real("G://settings/"), r"C:\a game\settings\");
@@ -110,6 +110,71 @@ fn a_path_goes_to_its_drive() {
     assert_eq!(real("D:/LocalDumps"), r"D:\LocalDumps");
     assert_eq!(real("a name.txt"), "a name.txt");
     assert_eq!(real(""), "");
+}
+
+#[test]
+fn storage_on_the_game_drive_stays_on_the_host() {
+    let drives = [Drive::new(b'g', Path::new(r"D:\game"))];
+    let storage = r"G:\darner\data\1234ABCD\storage";
+    let resolve = |path: &str| String::from_utf16(&real(&drives, storage, &spelled(path))).unwrap();
+    for path in [
+        storage,
+        r"G:\darner\data\1234ABCD\storage\",
+        r"g:\Darner\data\1234abcd\storage\cloudcache\*",
+        r"\\?\G:\darner\data\1234ABCD\storage\cloudpers\photo",
+    ] {
+        assert_eq!(resolve(path), path);
+    }
+    assert_eq!(
+        resolve(r"G:\darner\data\1234ABCD\storage2\*"),
+        r"D:\game\darner\data\1234ABCD\storage2\*"
+    );
+    assert_eq!(
+        resolve(r"G:\darner\data\1234ABCD\storage\..\other"),
+        r"D:\game\darner\data\1234ABCD\storage\..\other"
+    );
+    assert_eq!(
+        resolve("xg:/darner/data/1234ABCD/storage/file"),
+        r"D:\game\darner\data\1234ABCD\storage\file"
+    );
+    assert_eq!(resolve(r"\\?\g:\settings"), r"D:\game\settings");
+    assert_eq!(resolve("xg:/common/data.meta"), r"D:\game\common\data.meta");
+    assert_eq!(resolve(r"G:\"), r"D:\game\");
+}
+
+#[test]
+fn storage_on_the_temporary_drive_stays_on_the_host() {
+    let drives = [Drive::new(b't', Path::new(r"T:\profile\temp"))];
+    let storage = r"\\?\T:\profile\storage\";
+    let resolve = |path: &str| String::from_utf16(&real(&drives, storage, &spelled(path))).unwrap();
+    assert_eq!(resolve(storage), storage);
+    assert_eq!(
+        resolve(r"\??\T:\profile\storage\*"),
+        r"T:\profile\storage\*"
+    );
+    assert_eq!(resolve(r"\?\T:\profile\storage\*"), r"T:\profile\storage\*");
+    assert_eq!(resolve("t:/profile/storage/*"), r"t:\profile\storage\*");
+    assert_eq!(resolve(r"\??\T:\x.tmp"), r"T:\profile\temp\x.tmp");
+    assert_eq!(resolve(r"T:\"), r"T:\profile\temp\");
+}
+
+#[test]
+fn unmounted_storage_drives_stay_on_the_host() {
+    let drives = [
+        Drive::new(b'g', Path::new(r"D:\game")),
+        Drive::new(b't', Path::new(r"D:\temp")),
+    ];
+    for path in [
+        r"R:\",
+        r"r:\data\storage\*",
+        r"\\?\R:\data\storage\",
+        r"C:\data\storage\",
+    ] {
+        assert_eq!(
+            String::from_utf16(&real(&drives, "", &spelled(path))).unwrap(),
+            path
+        );
+    }
 }
 
 /// A file that is not packed is read as it is, in pieces if it is long, and not beyond its end.

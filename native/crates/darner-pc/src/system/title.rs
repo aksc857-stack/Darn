@@ -146,9 +146,15 @@ pub(super) fn imports() -> Vec<Ours> {
 
 // ---- The disk ----------------------------------------------------------------------------------------------------------------------------
 
+/// The host path the game can give back to the engine, even on a drive it calls its own.
+pub(super) fn storage() -> &'static str {
+    static STORAGE: OnceLock<String> = OnceLock::new();
+    STORAGE.get_or_init(|| game().storage.to_string_lossy().replace('/', "\\"))
+}
+
 /// The folder for what the game keeps besides its saves, with a separator at its end.
 pub(super) extern "system" fn folder(size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    let folder = game().storage.to_string_lossy().replace('/', "\\");
+    let folder = storage();
     put_text(&format!("{}\\", folder.trim_end_matches('\\')), size, buffer, used)
 }
 
