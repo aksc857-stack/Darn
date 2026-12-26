@@ -135,9 +135,17 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     bool hasExplicitCutoff = (rawCutoff > 0.0f && isfinite(rawCutoff));
     uint shadowRejectMask  = hasExplicitCutoff ? 0x3C000u : 0x3DA00u;
-    if ((word0 & shadowRejectMask) != 0u || (word0 == 0u && rawCutoff == 0.0f && texSlot == 0u))
+    if ((word0 & shadowRejectMask) != 0u)
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        // Keep glass (`0x4000`), portal/synthetic quads, and tinted props as `UNKNOWN_TRANSPARENT`
+        // so 4-state `NEE-AT`/`Reference` still invoke `AnyHit` cleanly while 2-state shadows skip them.
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_TRANS);
+        return;
+    }
+    if (word0 == 0u && rawCutoff == 0.0f && texSlot == 0u)
+    {
+        // Unpopulated routing slot: never delete geometry with `OMM_SPECIAL_TRANSPARENT`; fall back to `AnyHit`.
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 
@@ -153,7 +161,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     if (g_ViewHeapLimit <= 1024u || texSlot < 16u || texSlot >= g_ViewHeapLimit)
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 
@@ -162,14 +170,14 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint vbSlot = slotPair.y & 0x07FFFFFFu;
     if (ibSlot < 16u || ibSlot >= g_ViewHeapLimit || vbSlot < 16u || vbSlot >= g_ViewHeapLimit)
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 
     uint vbShift = t_ViewShifts.Load(vbSlot * 4u);
     if ((vbShift & 0x80u) != 0u)
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 
@@ -204,7 +212,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     {
         if ((ibFlags & 0x80000000u) != 0u)
         {
-            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
             return;
         }
         Buffer<uint> ibTyped = ResourceDescriptorHeap[NonUniformResourceIndex(ibSlot)];
@@ -214,7 +222,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         idx2 = ibTyped.Load(baseIdx + 2u);
         if ((idx0 | idx1 | idx2) == 0u)
         {
-            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
             return;
         }
     }
@@ -231,7 +239,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint uvBase = (uvHdr >> 7u) & 0x01FFFFFCu;
     if (uvStride == 0u)
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 
@@ -248,7 +256,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         float uvScale = asfloat(vb.Load(124u + vbShift));
         if (!isfinite(uvScale) || abs(uvScale) > 1e6f)
         {
-            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
             return;
         }
         uint p0 = vb.Load(baseWithShift + v0 * uvStride);
@@ -269,7 +277,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
     if (!all(isfinite(uv0)) || !all(isfinite(uv1)) || !all(isfinite(uv2)))
     {
-        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
         return;
     }
 

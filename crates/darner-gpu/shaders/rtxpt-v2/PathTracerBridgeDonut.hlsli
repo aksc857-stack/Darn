@@ -260,7 +260,11 @@ inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool a
     cr.Direction = dir;
     cr.TMin = 0.01f;
     cr.TMax = maxT;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
+#endif
     cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
     uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
     bool hitPortal = false;
@@ -381,7 +385,11 @@ inline bool RageRayCrossesMloPortal(float3 a, float3 b, out bool blockedOpaque)
     pr.Direction = delta / dist;
     pr.TMin = 0.02f;
     pr.TMax = max(dist - 0.06f, 0.025f);
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
+#endif
     pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pr);
     bool hitPortal = false;
     while (pq.Proceed())
@@ -1160,7 +1168,11 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
     qRay.Direction = dirToLight;
     qRay.TMin = 0.01f;
     qRay.TMax = 250.0f;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
     rq.TraceRayInline(SceneBVH, 0u, 0xCAu, qRay);
     float lastPortalT = -1.0f;
     while (rq.Proceed())
@@ -1228,9 +1240,15 @@ inline bool RageIsInteriorLocalLightBlocked(float3 surfacePos, float3 dirToLight
     qRay.Direction = dirToLight;
     qRay.TMin = 0.15f;
     qRay.TMax = maxT;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+           | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+           | RAY_FLAG_CULL_NON_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
            | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
            | RAY_FLAG_CULL_NON_OPAQUE> rq;
+#endif
     rq.TraceRayInline(SceneBVH, 0u, 0xC0u, qRay);
     rq.Proceed();
     if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)

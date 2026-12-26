@@ -272,11 +272,16 @@ struct Taken {
     omm_geoms: Option<Arc<Vec<(u32, u32)>>>,
 }
 
-/// GPU-mapped 128 KiB open-addressed hash table (`8192 x 16B`: `{title_va, omm_va}`)
+/// GPU-mapped 16-ring of 128 KiB open-addressed hash tables (`16 x 8192 x 16B = 2 MiB`: `{title_va, omm_va}`)
 /// consumed by `rays_instances` to route static foliage BLASes through hardware DXR 1.2 OMMs
 /// when RTXPT v2 is active (zero cost & instant revert when `omm_mask == 0` in Stock).
+/// Rotating to a fresh ring slot on flush guarantees GPU `rays_instances` never observes a torn
+/// CPU memcpy while in flight, and `live_pool` prevents stale evicted BLASes from ever being
+/// installed onto a newly-allocated BLAS that reused the same virtual address.
 pub(crate) const OMM_TABLE_SLOTS: usize = 8192;
 pub(crate) const OMM_TABLE_MASK: u32 = (OMM_TABLE_SLOTS as u32) - 1;
+const OMM_TABLE_BYTES: usize = OMM_TABLE_SLOTS * 16;
+const OMM_TABLE_RINGS: usize = 16;
 
 struct OmmEntry {
     omm_blas_res: ID3D12Resource,
@@ -284,35 +289,52 @@ struct OmmEntry {
     omm_array_res: ID3D12Resource,
 }
 
-// SAFETY: D3D12 COM objects are synchronized behind `OmmOverrideTable::entries`.
+// SAFETY: D3D12 COM objects are synchronized behind `OmmOverrideTable::state`.
 unsafe impl Send for OmmEntry {}
+
+struct OmmTableState {
+    entries: HashMap<u64, OmmEntry>,
+    live_pool: HashMap<u64, u64>,
+    ring: usize,
+    dirty: bool,
+}
 
 pub(crate) struct OmmOverrideTable {
     mapped: Mapped,
-    entries: Mutex<HashMap<u64, OmmEntry>>,
+    state: Mutex<OmmTableState>,
     active_count: std::sync::atomic::AtomicUsize,
 }
 
-// SAFETY: `mapped` is persistently mapped upload memory written strictly under `entries` mutex.
+// SAFETY: `mapped` is persistently mapped upload memory written strictly under `state` mutex into immutable ring slots.
 unsafe impl Send for OmmOverrideTable {}
-// SAFETY: synchronized via `entries` mutex and `active_count` atomic.
+// SAFETY: synchronized via `state` mutex and `active_count` atomic.
 unsafe impl Sync for OmmOverrideTable {}
 
 impl OmmOverrideTable {
     fn new(device: &ID3D12Device) -> Result<Self, String> {
-        let mapped = Mapped::new(device, (OMM_TABLE_SLOTS * 16) as u64)?;
-        // SAFETY: `mapped.cpu` owns `OMM_TABLE_SLOTS * 16` bytes.
+        let mapped = Mapped::new(device, (OMM_TABLE_BYTES * OMM_TABLE_RINGS) as u64)?;
+        // SAFETY: `mapped.cpu` owns `OMM_TABLE_BYTES * OMM_TABLE_RINGS` bytes.
         unsafe { std::ptr::write_bytes(mapped.cpu as *mut u8, 0, mapped.bytes as usize) };
         Ok(Self {
             mapped,
-            entries: Mutex::new(HashMap::with_capacity(512)),
+            state: Mutex::new(OmmTableState {
+                entries: HashMap::with_capacity(512),
+                live_pool: HashMap::with_capacity(1024),
+                ring: 0,
+                dirty: false,
+            }),
             active_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    #[inline]
     fn va(&self) -> u64 {
-        self.mapped.va
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.dirty {
+            st.ring = (st.ring + 1) % OMM_TABLE_RINGS;
+            Self::rebuild_gpu_table_slot(&self.mapped, st.ring, &st.entries);
+            st.dirty = false;
+        }
+        self.mapped.va + (st.ring * OMM_TABLE_BYTES) as u64
     }
 
     #[inline]
@@ -325,13 +347,38 @@ impl OmmOverrideTable {
         if self.active_count.load(Relaxed) == 0 {
             return false;
         }
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .contains_key(&title_blas_va)
     }
 
-    fn rebuild_gpu_table(mapped: &Mapped, map: &HashMap<u64, OmmEntry>) {
+    pub(crate) fn is_live(&self, title_blas_va: u64, pool_gpu: u64) -> bool {
+        if title_blas_va == 0 || pool_gpu == 0 {
+            return false;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_pool
+            .get(&title_blas_va)
+            .copied()
+            == Some(pool_gpu)
+    }
+
+    fn note_live(&self, title_blas_va: u64, pool_gpu: u64) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live_pool.insert(title_blas_va, pool_gpu);
+        let old = st.entries.remove(&title_blas_va);
+        if old.is_some() {
+            st.dirty = true;
+            self.active_count.store(st.entries.len(), std::sync::atomic::Ordering::Release);
+        }
+        old.map(|o| (o.omm_blas_res, o.omm_array_res))
+    }
+
+    fn rebuild_gpu_table_slot(mapped: &Mapped, ring: usize, map: &HashMap<u64, OmmEntry>) {
         let mut buf = vec![[0u32; 4]; OMM_TABLE_SLOTS];
         let mask = OMM_TABLE_MASK as usize;
         for (&title_va, entry) in map {
@@ -351,31 +398,32 @@ impl OmmOverrideTable {
                 }
             }
         }
-        // SAFETY: `mapped.cpu` is persistently mapped for `OMM_TABLE_SLOTS * 16` bytes.
+        // SAFETY: `mapped.cpu` owns `OMM_TABLE_RINGS * OMM_TABLE_BYTES` bytes; `ring < OMM_TABLE_RINGS`.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                buf.as_ptr().cast::<u8>(),
-                mapped.cpu as *mut u8,
-                OMM_TABLE_SLOTS * 16,
-            );
+            let dst = (mapped.cpu as *mut u8).add(ring * OMM_TABLE_BYTES);
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), dst, OMM_TABLE_BYTES);
         }
     }
 
     pub(crate) fn install(
         &self,
         title_blas_va: u64,
+        expected_pool_gpu: u64,
         omm_blas_res: ID3D12Resource,
         omm_blas_gpu: u64,
         omm_array_res: ID3D12Resource,
     ) -> bool {
-        if title_blas_va == 0 || omm_blas_gpu == 0 {
+        if title_blas_va == 0 || expected_pool_gpu == 0 || omm_blas_gpu == 0 {
             return false;
         }
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&title_blas_va) || map.len() >= OMM_TABLE_SLOTS / 4 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.live_pool.get(&title_blas_va).copied() != Some(expected_pool_gpu) {
             return false;
         }
-        map.insert(
+        if st.entries.contains_key(&title_blas_va) || st.entries.len() >= OMM_TABLE_SLOTS / 4 {
+            return false;
+        }
+        st.entries.insert(
             title_blas_va,
             OmmEntry {
                 omm_blas_res,
@@ -383,19 +431,17 @@ impl OmmOverrideTable {
                 omm_array_res,
             },
         );
-        Self::rebuild_gpu_table(&self.mapped, &map);
-        self.active_count.store(map.len(), std::sync::atomic::Ordering::Release);
+        st.dirty = true;
+        self.active_count.store(st.entries.len(), std::sync::atomic::Ordering::Release);
         true
     }
 
     fn evict(&self, title_blas_va: u64) -> Option<(ID3D12Resource, ID3D12Resource)> {
-        if self.active_count.load(Relaxed) == 0 {
-            return None;
-        }
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let old = map.remove(&title_blas_va)?;
-        Self::rebuild_gpu_table(&self.mapped, &map);
-        self.active_count.store(map.len(), std::sync::atomic::Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live_pool.remove(&title_blas_va);
+        let old = st.entries.remove(&title_blas_va)?;
+        st.dirty = true;
+        self.active_count.store(st.entries.len(), std::sync::atomic::Ordering::Release);
         Some((old.omm_blas_res, old.omm_array_res))
     }
 }
@@ -678,8 +724,29 @@ impl Rays {
             return;
         }
         let at = address - self.structures.va;
-        if let Some(t) = self.taken().get_mut(&at) {
-            t.omm_geoms = geoms;
+        let pool_gpu = {
+            let mut taken = self.taken();
+            if let Some(t) = taken.get_mut(&at) {
+                t.omm_geoms = geoms;
+                if t.omm_geoms.is_some() {
+                    t.beside.map(|(place, _)| self.pool.va + place)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let evicted = if let Some(pg) = pool_gpu {
+            self.omm_table.note_live(address, pg)
+        } else {
+            self.omm_table.evict(address)
+        };
+        if let Some((blas_res, arr_res)) = evicted {
+            let now = self.frame.load(Relaxed);
+            let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+            old.push((now, blas_res));
+            old.push((now, arr_res));
         }
     }
     /// Looks up static non-updatable OMM-eligible BLAS metadata `(pool_gpu, geoms)` for `address`.
@@ -905,6 +972,11 @@ impl Rays {
             t.beside = None;
             t.omm_geoms = None;
         }
+        let to_live_pool = if source.omm_geoms.is_some() {
+            source.beside.map(|(place, _)| self.pool.va + place)
+        } else {
+            None
+        };
         if let Some(t) = taken.get_mut(&to) {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
@@ -917,7 +989,16 @@ impl Rays {
         }
         drop(taken);
         let from_va = self.structures.va + from;
+        let to_va = self.structures.va + to;
         if let Some((blas_res, arr_res)) = self.omm_table.evict(from_va) {
+            let now = self.frame.load(Relaxed);
+            let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+            old.push((now, blas_res));
+            old.push((now, arr_res));
+        }
+        if let Some(pg) = to_live_pool
+            && let Some((blas_res, arr_res)) = self.omm_table.note_live(to_va, pg)
+        {
             let now = self.frame.load(Relaxed);
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
             old.push((now, blas_res));

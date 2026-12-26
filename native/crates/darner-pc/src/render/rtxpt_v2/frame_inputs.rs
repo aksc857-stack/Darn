@@ -193,6 +193,7 @@ pub struct FrameSnapshot {
     pub sss_profiles: Option<BufferSlice>,
     pub live_light_recs: Option<BufferSlice>,
     pub live_light_cols: Option<BufferSlice>,
+    pub live_shadow_tbl: Option<BufferSlice>,
     /// Exact camera eye (`-cb0[+0xC0..+0xCC]`) from the `2561af95` Compute dispatch that built `live_light_recs`.
     pub live_light_compute_eye: Option<[f32; 3]>,
     pub stage2_mat_tables: Stage2MatTables,
@@ -775,6 +776,16 @@ static LIVE_LIGHT_RECS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnap
 });
 
 static LIVE_LIGHT_COLS_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
+    slots: Vec::new(),
+    was_used: Vec::new(),
+    cursor: 0,
+    last_list_id: u64::MAX,
+    last_src_ptr: 0,
+    last_src_offset: 0,
+    last_slice: None,
+});
+
+static LIVE_SHADOW_TBL_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
     slots: Vec::new(),
     was_used: Vec::new(),
     cursor: 0,
@@ -1959,8 +1970,11 @@ pub(crate) fn capture_lighting_buffers(
         }
     }
     if let (Some(r), Some(c)) = (light_recs, light_cols) {
-        // Stage 6D GPU Frame-N Local-Light Patch: snapshot live Frame-N 512B records & 16B colors
-        // into an immutable GPU ring so `V2PatchLocalLightsCS` runs with 0 frames of lag.
+        // 100% GPU-Native Zero-Readback Frame-N Local Lights: snapshot live Frame-N 512B records &
+        // 16B colors into an immutable VRAM ring so `V2BuildLocalLightsCS` builds all RTXPT local
+        // lights, clips, and temporal `c2p`/`p2c` directly on the GPU with 0 frames of lag and
+        // ZERO GPU->CPU readback! Only schedule legacy CPU readbacks when ReSTIR PT or forensic
+        // binary dumps explicitly need CPU-side local lights.
         if let (Some(lr), Some(lc)) = (
             snapshot_buf_ring(list, r, &LIVE_LIGHT_RECS_RING, LIGHT_RECS_STRIDE, 512, "live_light_recs"),
             snapshot_buf_ring(list, c, &LIVE_LIGHT_COLS_RING, LIGHT_COLS_STRIDE, 16, "live_light_cols"),
@@ -1973,7 +1987,10 @@ pub(crate) fn capture_lighting_buffers(
                 }
             });
         }
-        if !synced_n {
+        let need_cpu_local_readback = super::restir_mode().use_pt()
+            || super::dump_dir().is_some()
+            || super::dumper::is_dump_busy();
+        if !synced_n && need_cpu_local_readback {
             let frame = super::bridge::presented_frame() + 1;
             let slot = (frame as usize) % RING_SLOTS;
             {
@@ -1995,9 +2012,8 @@ pub(crate) fn capture_lighting_buffers(
     }
 }
 
-/// Schedules a GPU-timeline copy of GTA VI's live 136-byte raster shadow table (`roots[0]+0x0000`
-/// on deferred lighting / `2561af95`) so raster-shadowed local lights (`r18` bit 28 == 0) receive
-/// their exact retail `z_near` near-plane clip radius (preventing lampshades from blocking bulbs).
+/// Snapshots GTA VI's live 136-byte raster shadow table (`roots[0]+0x0000` on deferred lighting /
+/// `2561af95`) into VRAM for `V2BuildLocalLightsCS` (zero CPU readback during normal gameplay).
 pub(crate) fn note_shadow_table(list: &super::bridge::V2List<'_>, st: &BufferSlice) {
     if super::freeze::is_frozen()
         || (!super::is_enabled() && super::dump_dir().is_none() && !super::dumper::is_dump_busy())
@@ -2005,10 +2021,22 @@ pub(crate) fn note_shadow_table(list: &super::bridge::V2List<'_>, st: &BufferSli
         return;
     }
     if st.size >= 136 {
-        RING_SHADOW_TBL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, st, SHADOW_TBL_STRIDE);
+        if let Some(lst) =
+            snapshot_buf_ring(list, st, &LIVE_SHADOW_TBL_RING, SHADOW_TBL_STRIDE, 136, "live_shadow_tbl")
+        {
+            with_state_mut(|s| {
+                s.live_shadow_tbl = Some(lst);
+            });
+        }
+        let need_cpu_local_readback = super::restir_mode().use_pt()
+            || super::dump_dir().is_some()
+            || super::dumper::is_dump_busy();
+        if need_cpu_local_readback {
+            RING_SHADOW_TBL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copy_from(list, st, SHADOW_TBL_STRIDE);
+        }
     }
 }
 

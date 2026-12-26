@@ -18,8 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::abi::{
     EnvMapImportanceSamplingBakerConstants, LightsBakerConstants, LightsBakerEnvMapParams,
-    NeeatControlData, PatchLocalLightMeta, PolymorphicLightInfo, PolymorphicLightInfoEx,
-    RageLightClipData,
+    NeeatControlData, PolymorphicLightInfo, PolymorphicLightInfoEx, RageLightClipData,
 };
 use super::NeeMode;
 use super::bridge::{V2Heap as HostHeap, V2List as HostList};
@@ -33,12 +32,30 @@ pub(crate) const ENVMAP_QT_UNBOOSTED_NODES: u32 = 4 * 4 + 3 * 20; // 76
 pub(crate) const ENVMAP_QT_BOOST_MULT: u32 = 12 * 3 + 1; // 37
 pub(crate) const ENVMAP_QT_TOTAL_NODES: u32 = ENVMAP_QT_UNBOOSTED_NODES * ENVMAP_QT_BOOST_MULT; // 2812
 
-pub(crate) const MAX_BAKER_LIGHTS: u32 = 12_288; // 2812 envmap quads + up to 5380 analytic lights + 4096 emissive-mesh kTriangle lights
+pub(crate) const MAX_BAKER_LIGHTS: u32 = 12_288; // 2812 envmap quads + 1 Sun + 2048 GPU local lights + up to 384 LOD lights + 4096 emissive-mesh kTriangle lights
+pub(crate) const SUN_LIGHT_SLOT: u32 = ENVMAP_QT_TOTAL_NODES; // 2812
+pub(crate) const GPU_LOCAL_LIGHT_OFFSET: u32 = ENVMAP_QT_TOTAL_NODES + 1; // 2813
+pub(crate) const GPU_LOCAL_SLOTS: u32 = 512;
+pub(crate) const GPU_LOCAL_SUB_STRIDE: u32 = 4;
+pub(crate) const GPU_LOCAL_LIGHT_COUNT: u32 = GPU_LOCAL_SLOTS * GPU_LOCAL_SUB_STRIDE; // 2048
+pub(crate) const LOD_LIGHT_OFFSET: u32 = GPU_LOCAL_LIGHT_OFFSET + GPU_LOCAL_LIGHT_COUNT; // 4861
+pub(crate) const LOCAL_HASH_SIZE: u32 = 4096;
+pub(crate) const COMPACT_REFL_LIGHTS_ELEMS: u32 = 1601; // 1 header + 512 pos + 128*4 glass + 128*3 water + 64*3 distant
 pub(crate) const MAX_EMISSIVE_TRIS: u32 = 4096;
 pub(crate) const EMISSIVE_HASH_SIZE: u32 = 2048;
 const EMISSIVE_MAX_TASKS: u32 = 512;
 const WEIGHTS_HALF: u32 = MAX_BAKER_LIGHTS + 1;
 pub(crate) const MAX_BAKER_PROXIES: u32 = 262_144; // > 12288 * 16 + rounding margin
+
+#[derive(Clone, Copy)]
+pub(crate) struct GpuLocalLightArgs {
+    pub has_live_recs: bool,
+    pub has_shadow_tbl: bool,
+    pub cam_is_moving: bool,
+    pub pre_exp: f32,
+    pub eye_world: [f32; 3],
+    pub live_eye_delta: [f32; 3],
+}
 
 /// Runtime toggle for GPU emissive-mesh direct NEE-AT extraction (`DARNER_EMISSIVE_NEE=1` default).
 pub(crate) fn emissive_nee_enabled() -> bool {
@@ -90,23 +107,24 @@ const SLOT_LB_DBG_UAVS: u32 = 28;
 const SLOT_ENV_CUBE_SRV: u32 = 30;
 const SLOT_ENV_IMP_UAVS: u32 = 31;
 const SLOT_ENV_MIP_BASE: u32 = 34;
-const PATCH_RING_SLOTS: u32 = 4;
-const SLOT_PATCH_SRVS_BASE: u32 = 74; // 4-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: patch_meta) -> 74..86
-const SLOT_PATCH_UAVS: u32 = 86;      // u0: lights_buf, u1: lights_ex_buf, u2: light_clips_gpu -> 86..89
-const SLOT_EMISSIVE_PREV_SRV_0: u32 = 89; // t70: emissive_stable_hash[0]
-const SLOT_EMISSIVE_PREV_SRV_1: u32 = 90; // t70: emissive_stable_hash[1]
-const SLOT_EMISSIVE_UAVS_0: u32 = 91;     // u0..u7 (u5 = emissive_stable_hash[0]) -> 91..99
-const SLOT_EMISSIVE_UAVS_1: u32 = 99;     // u0..u7 (u5 = emissive_stable_hash[1]) -> 99..107
+const LOCAL_SRV_RING_SLOTS: u32 = 4;
+const SLOT_LOCAL_SRVS_BASE: u32 = 74;      // 4-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: live_shadow_tbl) -> 74..86
+const SLOT_LOCAL_PREV_HASH_0: u32 = 86;    // t3: local_hash_table[0]
+const SLOT_LOCAL_PREV_HASH_1: u32 = 87;    // t3: local_hash_table[1]
+const SLOT_LOCAL_UAVS_0: u32 = 88;         // u0..u7 (u5 = local_hash_table[0]) -> 88..96
+const SLOT_LOCAL_UAVS_1: u32 = 96;         // u0..u7 (u5 = local_hash_table[1]) -> 96..104
+const SLOT_EMISSIVE_PREV_SRV_0: u32 = 104; // t70: emissive_stable_hash[0]
+const SLOT_EMISSIVE_PREV_SRV_1: u32 = 105; // t70: emissive_stable_hash[1]
+const SLOT_EMISSIVE_UAVS_0: u32 = 106;     // u0..u7 (u5 = emissive_stable_hash[0]) -> 106..114
+const SLOT_EMISSIVE_UAVS_1: u32 = 114;     // u0..u7 (u5 = emissive_stable_hash[1]) -> 114..122
 const HEAP_CAPACITY: u32 = 128;
 
-const MAX_PATCH_LIGHTS: u32 = 1024;
 const UPLOAD_CTRL_OFFSET: u64 = 0;
 const UPLOAD_LIGHTS_OFFSET: u64 = 1024;
 const UPLOAD_LIGHTS_EX_OFFSET: u64 = UPLOAD_LIGHTS_OFFSET + (MAX_BAKER_LIGHTS as u64) * 32;
 const UPLOAD_REMAP_C2P_OFFSET: u64 = UPLOAD_LIGHTS_EX_OFFSET + (MAX_BAKER_LIGHTS as u64) * 16;
 const UPLOAD_REMAP_P2C_OFFSET: u64 = UPLOAD_REMAP_C2P_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
-const UPLOAD_PATCH_META_OFFSET: u64 = UPLOAD_REMAP_P2C_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
-const UPLOAD_SLOT_BYTES: u64 = UPLOAD_PATCH_META_OFFSET + (MAX_PATCH_LIGHTS as u64) * 32;
+const UPLOAD_SLOT_BYTES: u64 = UPLOAD_REMAP_P2C_OFFSET + ((MAX_BAKER_LIGHTS as u64) + 1) * 4;
 
 fn create_buf(
     device: &ID3D12Device,
@@ -398,17 +416,24 @@ fn create_env_mip_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, Strin
     create_rs(device, &desc, "rtxpt_v2.env_mip_rs")
 }
 
-fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
-    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+fn create_build_local_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let live_srv_range = [D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 3, // t0: live_recs, t1: live_cols, t2: patch_meta
+        NumDescriptors: 3, // t0: live_recs, t1: live_cols, t2: live_shadow_tbl
         BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let prev_hash_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1, // t3: prev local_hash_table
+        BaseShaderRegister: 3,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
     }];
     let uav_range = [D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-        NumDescriptors: 3, // u0: lights_buf, u1: lights_ex_buf, u2: light_clips_gpu
+        NumDescriptors: 8, // u0..u7: lights, lights_ex, light_clips, remap_c2p, remap_p2c, curr_hash, compact_refl, counters
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -420,7 +445,7 @@ fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, 
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 12,
+                    Num32BitValues: 16,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -430,7 +455,17 @@ fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, 
             Anonymous: D3D12_ROOT_PARAMETER_0 {
                 DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
                     NumDescriptorRanges: 1,
-                    pDescriptorRanges: srv_range.as_ptr(),
+                    pDescriptorRanges: live_srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: prev_hash_range.as_ptr(),
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -453,7 +488,7 @@ fn create_patch_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, 
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    create_rs(device, &desc, "rtxpt_v2.patch_lights_rs")
+    create_rs(device, &desc, "rtxpt_v2.build_local_lights_rs")
 }
 
 fn create_emissive_extract_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -766,12 +801,14 @@ impl PerResResources {
 pub(crate) struct LightsBaker {
     env_imp_rs: ID3D12RootSignature,
     env_mip_rs: ID3D12RootSignature,
-    patch_lights_rs: ID3D12RootSignature,
+    build_local_lights_rs: ID3D12RootSignature,
     emissive_extract_rs: ID3D12RootSignature,
     lb_rs: ID3D12RootSignature,
     pso_env_imp: ID3D12PipelineState,
     pso_env_mip: ID3D12PipelineState,
-    pso_patch_lights: ID3D12PipelineState,
+    pso_local_clear: ID3D12PipelineState,
+    pso_local_build: ID3D12PipelineState,
+    pso_local_finalize: ID3D12PipelineState,
     pso_emissive_clear: ID3D12PipelineState,
     pso_emissive_scan: ID3D12PipelineState,
     pso_emissive_bake: ID3D12PipelineState,
@@ -804,7 +841,13 @@ pub(crate) struct LightsBaker {
     last_depth_ptr: usize,
     last_motion_ptr: usize,
     last_clips_gpu_ptr: usize,
-    patch_meta_buf: ID3D12Resource,
+    local_hash_table: [ID3D12Resource; 2],
+    local_hash_in_srv: [bool; 2],
+    local_hash_ping: bool,
+    local_has_prev: bool,
+    pub compact_refl_lights: ID3D12Resource,
+    compact_refl_in_srv: bool,
+    local_counters: ID3D12Resource,
 
     // Persistent GPU resources (always kept in UNORDERED_ACCESS between UpdateBegin/UpdateEnd,
     // transitioned to NON_PIXEL_SHADER_RESOURCE only while PathTracer samples them).
@@ -868,13 +911,15 @@ impl LightsBaker {
     pub(crate) fn new(device: &ID3D12Device, shader_dir: &Path) -> Result<Self, String> {
         let env_imp_rs = create_env_imp_rs(device)?;
         let env_mip_rs = create_env_mip_rs(device)?;
-        let patch_lights_rs = create_patch_lights_rs(device)?;
+        let build_local_lights_rs = create_build_local_lights_rs(device)?;
         let emissive_extract_rs = create_emissive_extract_rs(device)?;
         let lb_rs = create_lb_rs(device)?;
 
         let pso_env_imp = load_pso(device, &env_imp_rs, shader_dir, "rtxpt_envmap_importance")?;
         let pso_env_mip = load_pso(device, &env_mip_rs, shader_dir, "rtxpt_v2_env_mip_downsample")?;
-        let pso_patch_lights = load_pso(device, &patch_lights_rs, shader_dir, "rtxpt_v2_patch_local_lights")?;
+        let pso_local_clear = load_pso(device, &build_local_lights_rs, shader_dir, "rtxpt_v2_clear_local_lights")?;
+        let pso_local_build = load_pso(device, &build_local_lights_rs, shader_dir, "rtxpt_v2_build_local_lights")?;
+        let pso_local_finalize = load_pso(device, &build_local_lights_rs, shader_dir, "rtxpt_v2_finalize_local_lights")?;
         let pso_emissive_clear = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_clear")?;
         let pso_emissive_scan = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_scan")?;
         let pso_emissive_bake = load_pso(device, &emissive_extract_rs, shader_dir, "rtxpt_v2_emissive_bake")?;
@@ -996,13 +1041,39 @@ impl LightsBaker {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rtxpt_v2.emissive_counters",
         )?;
-        let patch_meta_buf = create_buf(
+        let local_hash_table = [
+            create_buf(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(LOCAL_HASH_SIZE) * 32,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "rtxpt_v2.local_hash_table_0",
+            )?,
+            create_buf(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(LOCAL_HASH_SIZE) * 32,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                "rtxpt_v2.local_hash_table_1",
+            )?,
+        ];
+        let compact_refl_lights = create_buf(
             device,
             D3D12_HEAP_TYPE_DEFAULT,
-            u64::from(MAX_PATCH_LIGHTS) * std::mem::size_of::<PatchLocalLightMeta>() as u64,
-            D3D12_RESOURCE_FLAG_NONE,
+            u64::from(COMPACT_REFL_LIGHTS_ELEMS) * 16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            "rtxpt_v2.neeat.patch_meta",
+            "rtxpt_v2.compact_refl_lights",
+        )?;
+        let local_counters = create_buf(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "rtxpt_v2.local_counters",
         )?;
 
         let (upload_buf, upload_ptr) = super::resources::upload_buffer(
@@ -1014,12 +1085,14 @@ impl LightsBaker {
         let baker = Self {
             env_imp_rs,
             env_mip_rs,
-            patch_lights_rs,
+            build_local_lights_rs,
             emissive_extract_rs,
             lb_rs,
             pso_env_imp,
             pso_env_mip,
-            pso_patch_lights,
+            pso_local_clear,
+            pso_local_build,
+            pso_local_finalize,
             pso_emissive_clear,
             pso_emissive_scan,
             pso_emissive_bake,
@@ -1049,7 +1122,13 @@ impl LightsBaker {
             last_depth_ptr: 0,
             last_motion_ptr: 0,
             last_clips_gpu_ptr: 0,
-            patch_meta_buf,
+            local_hash_table,
+            local_hash_in_srv: [false, true],
+            local_hash_ping: false,
+            local_has_prev: false,
+            compact_refl_lights,
+            compact_refl_in_srv: true,
+            local_counters,
             env_importance_map,
             env_radiance_map,
             env_lookup_map,
@@ -1104,12 +1183,12 @@ impl LightsBaker {
         self.per_res_gen
     }
 
-    /// Returns the ring-indexed base slot inside `view_heap` where `apply_submit_patch` writes Frame-N
-    /// `t_LiveLightRecs` (`+0`) and `t_LiveLightCols` (`+1`) for `V2PatchLocalLightsCS` (4-frame ring,
-    /// eliminating any CPU-vs-GPU descriptor-in-flight overwrite hazard).
-    pub(crate) fn patch_live_srv_slot(&self, ring: usize) -> u32 {
+    /// Returns the ring-indexed base slot inside `view_heap` where Frame-N
+    /// `t_LiveLightRecs` (`+0`), `t_LiveLightCols` (`+1`), and `t_LiveShadowTbl` (`+2`)
+    /// are written for `V2BuildLocalLightsCS` (4-frame ring, zero in-flight descriptor hazard).
+    pub(crate) fn local_live_srv_slot(&self, ring: usize) -> u32 {
         if self.bound_heap_ptr != 0 {
-            self.heap_base_slot + SLOT_PATCH_SRVS_BASE + ((ring as u32) % PATCH_RING_SLOTS) * 3
+            self.heap_base_slot + SLOT_LOCAL_SRVS_BASE + ((ring as u32) % LOCAL_SRV_RING_SLOTS) * 3
         } else {
             0
         }
@@ -1320,12 +1399,13 @@ impl LightsBaker {
             uav_tex(base + 3, &self.env_radiance_map, DXGI_FORMAT_R16G16B16A16_FLOAT, mip);
         }
 
-        // Stage 6D V2PatchLocalLightsCS descriptors (4-frame ring so `apply_submit_patch` never
-        // overwrites descriptors still in flight on the GPU): t0..t1 default null, t2 = patch_meta_buf,
-        // u0 = lights_buf, u1 = lights_ex_buf (u2 = light_clips_gpu bound lazily).
-        for r in 0..PATCH_RING_SLOTS {
-            let rbase = SLOT_PATCH_SRVS_BASE + r * 3;
-            for off in 0..2 {
+        // 100% GPU-Native Local Light Builder descriptors (`V2BuildLocalLights.hlsl`):
+        // - 4-frame ring x 3 raw SRVs (`t0` live_recs, `t1` live_cols, `t2` live_shadow_tbl)
+        // - ping-pong previous hash table SRVs (`t3`)
+        // - ping-pong UAV tables `u0..u7` (`u2` = light_clips_gpu bound lazily when pointer changes)
+        for r in 0..LOCAL_SRV_RING_SLOTS {
+            let rbase = SLOT_LOCAL_SRVS_BASE + r * 3;
+            for off in 0..3 {
                 let null_raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1342,24 +1422,35 @@ impl LightsBaker {
                 // SAFETY: null SRV descriptor at valid slot.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_raw), self.cpu_handle(view_heap, rbase + off)) };
             }
-            let pm_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        }
+        for p in 0..2usize {
+            let srv_slot = if p == 0 { SLOT_LOCAL_PREV_HASH_0 } else { SLOT_LOCAL_PREV_HASH_1 };
+            let lh_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_UNKNOWN,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: 0,
-                        NumElements: MAX_PATCH_LIGHTS,
-                        StructureByteStride: std::mem::size_of::<PatchLocalLightMeta>() as u32,
+                        NumElements: LOCAL_HASH_SIZE,
+                        StructureByteStride: 32,
                         ..Default::default()
                     },
                 },
             };
-            // SAFETY: live patch_meta_buf and valid slot.
-            unsafe { device.CreateShaderResourceView(&self.patch_meta_buf, Some(&pm_srv), self.cpu_handle(view_heap, rbase + 2)) };
+            // SAFETY: live local hash table buffer and valid heap slot.
+            unsafe { device.CreateShaderResourceView(&self.local_hash_table[p], Some(&lh_srv), self.cpu_handle(view_heap, srv_slot)) };
+
+            let ubase = if p == 0 { SLOT_LOCAL_UAVS_0 } else { SLOT_LOCAL_UAVS_1 };
+            uav_struct(ubase + 0, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
+            uav_struct(ubase + 1, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
+            // ubase + 2 = `light_clips_gpu` bound lazily in `update_begin`
+            uav_typed(ubase + 3, &self.remap_c2p, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+            uav_typed(ubase + 4, &self.remap_p2c, MAX_BAKER_LIGHTS + 1, DXGI_FORMAT_R32_UINT);
+            uav_struct(ubase + 5, &self.local_hash_table[p], LOCAL_HASH_SIZE, 32);
+            uav_struct(ubase + 6, &self.compact_refl_lights, COMPACT_REFL_LIGHTS_ELEMS, 16);
+            uav_typed(ubase + 7, &self.local_counters, 4, DXGI_FORMAT_R32_UINT);
         }
-        uav_struct(SLOT_PATCH_UAVS + 0, &self.lights_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfo>() as u32);
-        uav_struct(SLOT_PATCH_UAVS + 1, &self.lights_ex_buf, MAX_BAKER_LIGHTS, std::mem::size_of::<PolymorphicLightInfoEx>() as u32);
 
         // Emissive-mesh GPU extractor descriptors (`SLOT_EMISSIVE_PREV_SRV_0..1`, `SLOT_EMISSIVE_UAVS_0..1`).
         for p in 0..2usize {
@@ -1663,8 +1754,9 @@ impl LightsBaker {
     }
 
     /// Upstream `LightsBaker::UpdateBegin`:
-    /// Builds 2,812 adaptive envmap quads + GTA VI analytic sun/local lights with temporal remap,
-    /// computes weights, global proxy counts, and global proxy table.
+    /// Builds 2,812 adaptive envmap quads + Sun (`[2812]`) + 2,048 100%-GPU Frame-N GTA VI local
+    /// lights (`[2813..4861]`) + distant 92B LOD lights (`[4861..]`) + 4,096 GPU emissive triangles,
+    /// with O(1) GPU ping-pong temporal remap and zero GPU->CPU local-light readback.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_begin(
         &mut self,
@@ -1678,17 +1770,20 @@ impl LightsBaker {
         s48_rep_scale: f32,
         env_updated: bool,
         nee_mode: NeeMode,
-        analytic_lights: &[PolymorphicLightInfo],
-        analytic_lights_ex: &[PolymorphicLightInfoEx],
-        analytic_hashes: &[u64],
-        patch_meta: &[PatchLocalLightMeta],
-        eye_world: [f32; 3],
-        live_eye_delta: [f32; 3],
-        light_clips_upload: &ID3D12Resource,
-        light_clips_upload_off: u64,
-        light_clips_count: u32,
+        sun_light: (PolymorphicLightInfo, PolymorphicLightInfoEx, u64),
+        lod_lights: &[PolymorphicLightInfo],
+        lod_lights_ex: &[PolymorphicLightInfoEx],
+        lod_hashes: &[u64],
+        gpu_local: GpuLocalLightArgs,
+        lod_clips_upload: &ID3D12Resource,
+        lod_clips_upload_off: u64,
+        lod_clips_count: u32,
         light_clips_gpu: &ID3D12Resource,
-        frozen_live_lights: Option<(&super::frame_inputs::BufferSlice, &super::frame_inputs::BufferSlice)>,
+        frozen_live_lights: Option<(
+            &super::frame_inputs::BufferSlice,
+            &super::frame_inputs::BufferSlice,
+            Option<&super::frame_inputs::BufferSlice>,
+        )>,
         emissive_args: Option<EmissiveExtractArgs>,
         frame_index: u64,
     ) -> Result<(), String> {
@@ -1727,9 +1822,10 @@ impl LightsBaker {
         let last_local_avail = is_neeat && self.last_frame_temporal_avail && last_fb_avail;
 
         let extract_enabled = emissive_nee_enabled() && emissive_args.is_some();
-        let max_analytic = (MAX_BAKER_LIGHTS - ENVMAP_QT_TOTAL_NODES - MAX_EMISSIVE_TRIS) as usize;
-        let analytic_count = analytic_lights.len().min(analytic_lights_ex.len()).min(max_analytic);
-        let tri_offset = ENVMAP_QT_TOTAL_NODES + analytic_count as u32;
+        let max_lod = (MAX_BAKER_LIGHTS - LOD_LIGHT_OFFSET - MAX_EMISSIVE_TRIS) as usize;
+        let lod_count = lod_lights.len().min(lod_lights_ex.len()).min(max_lod);
+        let analytic_count = 1u32 + GPU_LOCAL_LIGHT_COUNT + lod_count as u32;
+        let tri_offset = LOD_LIGHT_OFFSET + lod_count as u32;
         let tri_count = if extract_enabled { MAX_EMISSIVE_TRIS } else { 0 };
         let total_lights = tri_offset + tri_count;
         let prev_historic_total = self.historic_total_light_count;
@@ -1739,7 +1835,7 @@ impl LightsBaker {
         let mut ctrl = NeeatControlData {
             total_light_count: total_lights,
             envmap_quad_node_count: ENVMAP_QT_TOTAL_NODES,
-            analytic_light_count: analytic_count as u32,
+            analytic_light_count: analytic_count,
             triangle_light_count: tri_count,
             sampling_proxy_count: 0,
             historic_total_light_count: self.historic_total_light_count,
@@ -1758,17 +1854,9 @@ impl LightsBaker {
             } else {
                 0
             },
-            // Keep 65% of analytical power in the global sampler (`0.35` feedback blend instead of
-            // `0.75`) so indoor screen-space feedback never crushes the outdoor Sun's global
-            // `selectionPdf` for Bounce-1/2 rays exiting windows & curtains, while local tiles
-            // (`local_to_global_sample_ratio = 0.65`) keep indoor lamps 100% locked on screen!
             global_feedback_use_weight: if last_fb_avail { 0.35 } else { 0.0 },
             local_to_global_sample_ratio: if last_fb_avail { 0.65 } else { 0.0 },
             tile_buffer_height: pr_tile_dims[1],
-            // Vertex 0 has `rayConeWidth / totalPathLength ~ 0.001 < 0.025` (full NEE-AT local
-            // tile sampling at primary hits), while Bounce 1+ after diffuse scatter jumps to
-            // `0.08..0.60 > 0.025` so Bounce 1+ receives all 5/5 global NEE candidates instead of
-            // wasting 3/5 on Vertex-0's local tile (2.5x lower Bounce-1 variance & zero tile pollution!).
             screen_space_vs_world_space_threshold: 0.025,
             local_sampling_resolution: pr_tile_dims,
             local_sampling_tile_jitter: self.local_jitter,
@@ -1778,10 +1866,6 @@ impl LightsBaker {
             light_cluster_count: 0,
             active_light_cluster_count: 0,
             baker_constants: LightsBakerConstants {
-                // Scale upstream NVIDIA `baseScale = 0.0002f` for GTA VI's ~25x brighter SI cubemap
-                // luminance (`L * preExp ~ 150` vs Donut's `~5` skybox) so 2,812 sky quads (~1,400 weight),
-                // the `R_eff = 0.5 m` sun (~645), and indoor local lamps (~1,800) share global proxies cleanly
-                // (~67%/31% Sky/Sun outdoors, ~35%/16%/45% Sky/Sun/Local indoors — zero Bounce-2 lamp starvation!).
                 distant_vs_local_relative_importance: if env_params.enabled > 0.5 { 0.000008 } else { 0.0 },
                 env_map_importance_map_mip_count: if env_params.enabled > 0.5 { ENV_IMP_MIPS } else { 0 },
                 env_map_importance_map_resolution: if env_params.enabled > 0.5 { ENV_IMP_DIM } else { 0 },
@@ -1794,14 +1878,11 @@ impl LightsBaker {
                 debug_draw_tile_lights: 0,
                 update_counter: self.update_counter,
                 debug_draw_frustum: 0,
-                // Disable both 1-frame intensity-delta spikes AND frustum-plane step boosts
-                // (`importance_boost_frustum_mul = 0.0`) so pitching an interior lamp across the
-                // camera frustum edge never creates a sudden 2x sampling-weight discontinuity!
                 importance_boost_intensity_delta: 0.0,
                 importance_boost_frustum_mul: 0.0,
                 importance_boost_frustum_fade_distance: 10.0,
                 light_cluster_brightness_exponent: 0.5,
-                scene_camera_pos: [0.0, 0.0, 0.0], // camera-relative world space
+                scene_camera_pos: [0.0, 0.0, 0.0],
                 scene_average_contents_distance: 10.0,
                 depth_disocclusion_threshold: 1.5,
                 enable_motion_reprojection: u32::from(last_local_avail),
@@ -1822,11 +1903,6 @@ impl LightsBaker {
         self.last_frame_temporal_avail = last_fb_avail;
         self.current_ctrl = ctrl;
 
-        // Only rebuild the 2,812-node envmap quadtree when `update_env_map` actually refreshed
-        // the sky pyramid, on first frame / after history reset, or when exposure shifted > 2x.
-        // Live `env_weight_scale = (env_scale / last_env_qt_scale) * s48_rep_scale` keeps both
-        // `u_lightWeights[0..2812]` and `kEnvironmentQuad` NEE radiance 100% exposure-locked on
-        // all 4 frames without triggering quadtree rebuilds during exposure ramps!
         let was_baked_once = self.env_qt_baked_once;
         let env_scale = env_params.color_multiplier[0];
         let env_scale_changed = self.last_env_qt_scale <= 0.0
@@ -1844,8 +1920,6 @@ impl LightsBaker {
             s48_clean.clamp(0.01, 100.0)
         };
 
-        // Build upload buffers: ONLY analytic lights `[2812..]` (never write/copy 2,812 dummy env
-        // lights from CPU!) + temporal history remap tables (reusing scratch Vecs).
         let ring = (frame_index as usize) % RING_SLOTS;
         let slot_base = (ring as u64) * UPLOAD_SLOT_BYTES;
         let total_n = total_lights as usize;
@@ -1858,15 +1932,28 @@ impl LightsBaker {
         self.p2c_scratch.clear();
         self.p2c_scratch.resize(p2c_len, NEEAT_INVALID_LIGHT_INDEX);
         if (!env_updated && was_baked_once) && last_fb_avail {
-            // Sky quad topology is unchanged -> exact 1:1 temporal identity `i -> i`.
             for i in 0..env_n.min(p2c_len) {
                 self.c2p_scratch[i] = i as u32;
                 self.p2c_scratch[i] = i as u32;
             }
         }
-        for i in 0..analytic_count {
-            let cur_idx = ENVMAP_QT_TOTAL_NODES + i as u32;
-            let h = analytic_hashes.get(i).copied().unwrap_or(i as u64);
+        // Sun sits at fixed `SUN_LIGHT_SLOT` (`2812`).
+        {
+            let sun_h = sun_light.2;
+            if sun_h != 0 {
+                if let Some(&past_idx) = self.prev_analytic_hashes.get(&sun_h)
+                    && (past_idx as usize) < self.p2c_scratch.len()
+                {
+                    self.c2p_scratch[SUN_LIGHT_SLOT as usize] = past_idx;
+                    self.p2c_scratch[past_idx as usize] = SUN_LIGHT_SLOT;
+                }
+                self.curr_analytic_hashes.insert(sun_h, SUN_LIGHT_SLOT);
+            }
+        }
+        // Distant 92B LOD lights sit at `[LOD_LIGHT_OFFSET .. LOD_LIGHT_OFFSET + lod_count)`.
+        for i in 0..lod_count {
+            let cur_idx = LOD_LIGHT_OFFSET + i as u32;
+            let h = lod_hashes.get(i).copied().unwrap_or(i as u64);
             if let Some(&past_idx) = self.prev_analytic_hashes.get(&h)
                 && (past_idx as usize) < self.p2c_scratch.len()
             {
@@ -1877,25 +1964,23 @@ impl LightsBaker {
         }
         std::mem::swap(&mut self.prev_analytic_hashes, &mut self.curr_analytic_hashes);
 
-        // Write into persistent ring upload buffer (only analytic lights at `[env_n..]`!).
         let ctrl_bytes = std::mem::size_of::<NeeatControlData>();
-        let analytic_lights_bytes = analytic_count * std::mem::size_of::<PolymorphicLightInfo>();
-        let analytic_lights_ex_bytes = analytic_count * std::mem::size_of::<PolymorphicLightInfoEx>();
-        let env_lights_byte_off = (env_n * std::mem::size_of::<PolymorphicLightInfo>()) as u64;
-        let env_lights_ex_byte_off = (env_n * std::mem::size_of::<PolymorphicLightInfoEx>()) as u64;
+        let li_stride = std::mem::size_of::<PolymorphicLightInfo>();
+        let lx_stride = std::mem::size_of::<PolymorphicLightInfoEx>();
         let c2p_bytes = total_n * 4;
         let p2c_bytes = self.p2c_scratch.len() * 4;
-        let patch_count = patch_meta.len().min(MAX_PATCH_LIGHTS as usize);
-        let patch_bytes = patch_count * std::mem::size_of::<PatchLocalLightMeta>();
+        // Upload Sun at offset 0 of upload light region, and LOD lights right after (`+1` element).
         // SAFETY: `upload_ptr` is mapped for `RING_SLOTS * UPLOAD_SLOT_BYTES`; all slices fit strictly inside their sub-ranges.
         unsafe {
             let base = self.upload_ptr.add(slot_base as usize);
             std::ptr::copy_nonoverlapping((&raw const ctrl).cast::<u8>(), base.add(UPLOAD_CTRL_OFFSET as usize), ctrl_bytes);
-            if analytic_count > 0 {
-                let dst_l = base.add(UPLOAD_LIGHTS_OFFSET as usize).cast::<PolymorphicLightInfo>();
-                let dst_lx = base.add(UPLOAD_LIGHTS_EX_OFFSET as usize).cast::<PolymorphicLightInfoEx>();
-                std::ptr::copy_nonoverlapping(analytic_lights.as_ptr(), dst_l, analytic_count);
-                std::ptr::copy_nonoverlapping(analytic_lights_ex.as_ptr(), dst_lx, analytic_count);
+            let dst_l = base.add(UPLOAD_LIGHTS_OFFSET as usize).cast::<PolymorphicLightInfo>();
+            let dst_lx = base.add(UPLOAD_LIGHTS_EX_OFFSET as usize).cast::<PolymorphicLightInfoEx>();
+            *dst_l = sun_light.0;
+            *dst_lx = sun_light.1;
+            if lod_count > 0 {
+                std::ptr::copy_nonoverlapping(lod_lights.as_ptr(), dst_l.add(1), lod_count);
+                std::ptr::copy_nonoverlapping(lod_lights_ex.as_ptr(), dst_lx.add(1), lod_count);
             }
             std::ptr::copy_nonoverlapping(
                 self.c2p_scratch.as_ptr().cast::<u8>(),
@@ -1907,16 +1992,10 @@ impl LightsBaker {
                 base.add(UPLOAD_REMAP_P2C_OFFSET as usize),
                 p2c_bytes,
             );
-            if patch_count > 0 {
-                std::ptr::copy_nonoverlapping(
-                    patch_meta.as_ptr().cast::<u8>(),
-                    base.add(UPLOAD_PATCH_META_OFFSET as usize),
-                    patch_bytes,
-                );
-            }
         }
-        let patch_srv_slot = SLOT_PATCH_SRVS_BASE + ((frame_index as u32) % PATCH_RING_SLOTS) * 3;
-        // Lazily bind `u2` (`light_clips_gpu`) UAV descriptor when pointer changes.
+
+        let local_srv_slot = SLOT_LOCAL_SRVS_BASE + ((frame_index as u32) % LOCAL_SRV_RING_SLOTS) * 3;
+        // Lazily bind `u2` (`light_clips_gpu`) UAV into BOTH ping-pong UAV tables when pointer changes.
         {
             use windows::core::Interface;
             let cg_ptr = light_clips_gpu.as_raw() as usize;
@@ -1933,22 +2012,32 @@ impl LightsBaker {
                         },
                     },
                 };
-                // SAFETY: live light_clips_gpu and valid heap slot.
+                // SAFETY: live light_clips_gpu and valid heap slots.
                 unsafe {
                     device.CreateUnorderedAccessView(
                         light_clips_gpu,
                         None::<&ID3D12Resource>,
                         Some(&d),
-                        self.cpu_handle(view_heap, SLOT_PATCH_UAVS + 2),
+                        self.cpu_handle(view_heap, SLOT_LOCAL_UAVS_0 + 2),
+                    );
+                    device.CreateUnorderedAccessView(
+                        light_clips_gpu,
+                        None::<&ID3D12Resource>,
+                        Some(&d),
+                        self.cpu_handle(view_heap, SLOT_LOCAL_UAVS_1 + 2),
                     );
                 }
                 self.last_clips_gpu_ptr = cg_ptr;
             }
-            if let Some((lr, lc)) = frozen_live_lights {
-                super::execute::write_raw_srv(device, &lr.resource, lr.offset, lr.size, self.cpu_handle(view_heap, patch_srv_slot + 0));
-                super::execute::write_raw_srv(device, &lc.resource, lc.offset, lc.size, self.cpu_handle(view_heap, patch_srv_slot + 1));
+            if let Some((lr, lc, lst)) = frozen_live_lights {
+                super::execute::write_raw_srv(device, &lr.resource, lr.offset, lr.size, self.cpu_handle(view_heap, local_srv_slot + 0));
+                super::execute::write_raw_srv(device, &lc.resource, lc.offset, lc.size, self.cpu_handle(view_heap, local_srv_slot + 1));
                 list.keep(&lr.resource);
                 list.keep(&lc.resource);
+                if let Some(st) = lst {
+                    super::execute::write_raw_srv(device, &st.resource, st.offset, st.size, self.cpu_handle(view_heap, local_srv_slot + 2));
+                    list.keep(&st.resource);
+                }
             }
         }
 
@@ -1997,115 +2086,198 @@ impl LightsBaker {
                 list.raw().Dispatch(ENVMAP_QT_TOTAL_NODES.div_ceil(LLB_THREADS_1D), 1, 1);
             }
 
-            // Copy analytic lights `[2812..]` + remap buffers (acts as barrier after Group 1).
-            if analytic_count > 0 {
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(&self.lights_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
+            // Copy Sun (`[2812]`), distant 92B LOD lights (`[4861..]`), and base remap tables (`c2p`/`p2c`).
+            super::bridge::emit_enhanced_from_legacy(list, &[
+                transition(&self.lights_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&self.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&self.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            // Sun at slot 2812 (1 element)
+            list.raw().CopyBufferRegion(
+                &self.lights_buf,
+                u64::from(SUN_LIGHT_SLOT) * (li_stride as u64),
+                &self.upload_buf,
+                slot_base + UPLOAD_LIGHTS_OFFSET,
+                li_stride as u64,
+            );
+            list.raw().CopyBufferRegion(
+                &self.lights_ex_buf,
+                u64::from(SUN_LIGHT_SLOT) * (lx_stride as u64),
+                &self.upload_buf,
+                slot_base + UPLOAD_LIGHTS_EX_OFFSET,
+                lx_stride as u64,
+            );
+            // Distant 92B LOD lights at `[LOD_LIGHT_OFFSET ..]`
+            if lod_count > 0 {
                 list.raw().CopyBufferRegion(
                     &self.lights_buf,
-                    env_lights_byte_off,
+                    u64::from(LOD_LIGHT_OFFSET) * (li_stride as u64),
                     &self.upload_buf,
-                    slot_base + UPLOAD_LIGHTS_OFFSET,
-                    analytic_lights_bytes as u64,
+                    slot_base + UPLOAD_LIGHTS_OFFSET + (li_stride as u64),
+                    (lod_count * li_stride) as u64,
                 );
                 list.raw().CopyBufferRegion(
                     &self.lights_ex_buf,
-                    env_lights_ex_byte_off,
+                    u64::from(LOD_LIGHT_OFFSET) * (lx_stride as u64),
                     &self.upload_buf,
-                    slot_base + UPLOAD_LIGHTS_EX_OFFSET,
-                    analytic_lights_ex_bytes as u64,
+                    slot_base + UPLOAD_LIGHTS_EX_OFFSET + (lx_stride as u64),
+                    (lod_count * lx_stride) as u64,
                 );
-                list.raw().CopyBufferRegion(&self.remap_c2p, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_C2P_OFFSET, c2p_bytes as u64);
-                list.raw().CopyBufferRegion(&self.remap_p2c, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_P2C_OFFSET, p2c_bytes as u64);
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(&self.lights_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    uav_barrier(&self.scratch_buf),
-                    uav_barrier(&self.scratch_list),
-                    uav_barrier(&self.proxy_counters),
-                    uav_barrier(&pr_fb_weight),
-                    uav_barrier(&pr_fb_cands),
-                ]);
+            }
+            list.raw().CopyBufferRegion(&self.remap_c2p, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_C2P_OFFSET, c2p_bytes as u64);
+            list.raw().CopyBufferRegion(&self.remap_p2c, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_P2C_OFFSET, p2c_bytes as u64);
+
+            // Copy distant 92B LOD light clips into `light_clips_gpu[512..]`.
+            if lod_clips_count > 0 {
+                let clip_stride = std::mem::size_of::<RageLightClipData>() as u64;
+                super::bridge::emit_enhanced_from_legacy(list, &[transition(
+                    light_clips_gpu,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.raw().CopyBufferRegion(
+                    light_clips_gpu,
+                    u64::from(GPU_LOCAL_SLOTS) * clip_stride,
+                    lod_clips_upload,
+                    lod_clips_upload_off,
+                    u64::from(lod_clips_count) * clip_stride,
+                );
+                super::bridge::emit_enhanced_from_legacy(list, &[transition(
+                    light_clips_gpu,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
             } else {
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.raw().CopyBufferRegion(&self.remap_c2p, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_C2P_OFFSET, c2p_bytes as u64);
-                list.raw().CopyBufferRegion(&self.remap_p2c, 0, &self.upload_buf, slot_base + UPLOAD_REMAP_P2C_OFFSET, p2c_bytes as u64);
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(&self.remap_c2p, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.remap_p2c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    uav_barrier(&self.scratch_buf),
-                    uav_barrier(&self.scratch_list),
-                    uav_barrier(&self.proxy_counters),
-                    uav_barrier(&pr_fb_weight),
-                    uav_barrier(&pr_fb_cands),
-                ]);
+                super::bridge::emit_enhanced_from_legacy(list, &[transition(
+                    light_clips_gpu,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
             }
 
-            // Stage 6D: copy CPU-built light clips into DEFAULT VRAM `light_clips_gpu` and run
-            // `V2PatchLocalLightsCS` BEFORE `ComputeWeights` so moving headlights have 0-frame lag!
-            let clips_copy_bytes =
-                u64::from(light_clips_count.max(1)) * (std::mem::size_of::<RageLightClipData>() as u64);
-            if patch_count > 0 {
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(&self.patch_meta_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.raw().CopyBufferRegion(light_clips_gpu, 0, light_clips_upload, light_clips_upload_off, clips_copy_bytes);
-                list.raw().CopyBufferRegion(&self.patch_meta_buf, 0, &self.upload_buf, slot_base + UPLOAD_PATCH_META_OFFSET, patch_bytes as u64);
-                super::bridge::emit_enhanced_from_legacy(list, &[
-                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.patch_meta_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                ]);
-                let patch_consts: [u32; 12] = [
-                    patch_count as u32,
-                    512,
-                    512,
-                    ENVMAP_QT_TOTAL_NODES,
-                    eye_world[0].to_bits(),
-                    eye_world[1].to_bits(),
-                    eye_world[2].to_bits(),
-                    1u32, // patch light_clips_gpu
-                    live_eye_delta[0].to_bits(),
-                    live_eye_delta[1].to_bits(),
-                    live_eye_delta[2].to_bits(),
-                    0u32,
-                ];
-                super::bridge::cardzone_own(list, "layer: RTXPT v2 PatchLocalLights");
-                list.raw().SetComputeRootSignature(&self.patch_lights_rs);
-                list.raw().SetPipelineState(&self.pso_patch_lights);
-                list.raw().SetComputeRoot32BitConstants(0, 12, patch_consts.as_ptr().cast(), 0);
-                list.raw().SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, patch_srv_slot));
-                list.raw().SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, SLOT_PATCH_UAVS));
-                list.raw().Dispatch((patch_count as u32).div_ceil(64), 1, 1);
+            // Transition LightsBaker buffers back to UAV + prepare ping-pong local hash tables & compact_refl_lights.
+            self.local_hash_ping = !self.local_hash_ping;
+            let curr_lh = usize::from(self.local_hash_ping);
+            let prev_lh = 1 - curr_lh;
+            let mut build_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(12);
+            build_barriers.push(transition(&self.lights_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            build_barriers.push(transition(&self.lights_ex_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            build_barriers.push(transition(&self.remap_c2p, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            build_barriers.push(transition(&self.remap_p2c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            if self.local_hash_in_srv[curr_lh] {
+                build_barriers.push(transition(
+                    &self.local_hash_table[curr_lh],
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                self.local_hash_in_srv[curr_lh] = false;
+            }
+            if !self.local_hash_in_srv[prev_lh] {
+                build_barriers.push(transition(
+                    &self.local_hash_table[prev_lh],
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ));
+                self.local_hash_in_srv[prev_lh] = true;
+            }
+            if self.compact_refl_in_srv {
+                build_barriers.push(transition(
+                    &self.compact_refl_lights,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                self.compact_refl_in_srv = false;
+            }
+            build_barriers.push(uav_barrier(&self.scratch_buf));
+            build_barriers.push(uav_barrier(&self.scratch_list));
+            build_barriers.push(uav_barrier(&self.proxy_counters));
+            build_barriers.push(uav_barrier(&pr_fb_weight));
+            build_barriers.push(uav_barrier(&pr_fb_cands));
+            super::bridge::emit_enhanced_from_legacy(list, &build_barriers);
+
+            // 100% GPU-Native Zero-Readback Frame-N Local Light Builder (`V2BuildLocalLights.hlsl`):
+            // Builds all 512 GTA VI local light slots (up to 2,048 sub-lights), 512 `RageLightClipData`,
+            // O(1) GPU ping-pong `c2p`/`p2c`, compacted Glass/Water/Distant reflection lists (`t66`),
+            // and exact 2.0 m LOD light deduplication directly on the GPU BEFORE `ComputeWeights`!
+            let build_flags: u32 = u32::from(gpu_local.has_live_recs)
+                | (u32::from(gpu_local.has_shadow_tbl) << 1)
+                | (u32::from(gpu_local.has_live_recs && self.local_has_prev && last_fb_avail) << 2)
+                | (u32::from(gpu_local.cam_is_moving) << 3);
+            let build_consts: [u32; 16] = [
+                GPU_LOCAL_LIGHT_OFFSET,
+                GPU_LOCAL_SLOTS,
+                LOD_LIGHT_OFFSET,
+                lod_count as u32,
+                gpu_local.eye_world[0].to_bits(),
+                gpu_local.eye_world[1].to_bits(),
+                gpu_local.eye_world[2].to_bits(),
+                gpu_local.pre_exp.to_bits(),
+                gpu_local.live_eye_delta[0].to_bits(),
+                gpu_local.live_eye_delta[1].to_bits(),
+                gpu_local.live_eye_delta[2].to_bits(),
+                build_flags,
+                prev_historic_total,
+                0u32, // g_LocalClipOffset
+                0u32,
+                0u32,
+            ];
+            let prev_lh_srv_slot = if prev_lh == 0 { SLOT_LOCAL_PREV_HASH_0 } else { SLOT_LOCAL_PREV_HASH_1 };
+            let curr_lh_uav_slot = if curr_lh == 0 { SLOT_LOCAL_UAVS_0 } else { SLOT_LOCAL_UAVS_1 };
+
+            super::bridge::cardzone_own(list, "layer: RTXPT v2 BuildLocalLights");
+            list.raw().SetComputeRootSignature(&self.build_local_lights_rs);
+            list.raw().SetComputeRoot32BitConstants(0, 16, build_consts.as_ptr().cast(), 0);
+            list.raw().SetComputeRootDescriptorTable(1, self.gpu_handle(view_heap, local_srv_slot));
+            list.raw().SetComputeRootDescriptorTable(2, self.gpu_handle(view_heap, prev_lh_srv_slot));
+            list.raw().SetComputeRootDescriptorTable(3, self.gpu_handle(view_heap, curr_lh_uav_slot));
+
+            // Pass 0: Clear current hash table, counters, active positions, and 2,048 local light slots.
+            list.raw().SetPipelineState(&self.pso_local_clear);
+            list.raw().Dispatch(LOCAL_HASH_SIZE.div_ceil(64), 1, 1);
+            super::bridge::emit_enhanced_from_legacy(list, &[
+                uav_barrier(&self.local_hash_table[curr_lh]),
+                uav_barrier(&self.local_counters),
+                uav_barrier(&self.lights_buf),
+                uav_barrier(&self.lights_ex_buf),
+                uav_barrier(&self.remap_c2p),
+                uav_barrier(&self.compact_refl_lights),
+            ]);
+
+            // Pass 1: Build all Frame-N 512B local lights, clips, temporal remap, and reflection lists.
+            if gpu_local.has_live_recs {
+                list.raw().SetPipelineState(&self.pso_local_build);
+                list.raw().Dispatch(GPU_LOCAL_SLOTS.div_ceil(64), 1, 1);
                 super::bridge::emit_enhanced_from_legacy(list, &[
                     uav_barrier(&self.lights_buf),
                     uav_barrier(&self.lights_ex_buf),
-                    transition(light_clips_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    uav_barrier(light_clips_gpu),
+                    uav_barrier(&self.remap_c2p),
+                    uav_barrier(&self.remap_p2c),
+                    uav_barrier(&self.compact_refl_lights),
+                    uav_barrier(&self.local_counters),
                 ]);
-                super::bridge::cardzone_own(list, "layer: RTXPT v2 LightsBakerBegin");
-                self.bind_lb(list, view_heap);
+                self.local_has_prev = true;
             } else {
-                super::bridge::emit_enhanced_from_legacy(list, &[transition(
-                    light_clips_gpu,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
-                list.raw().CopyBufferRegion(light_clips_gpu, 0, light_clips_upload, light_clips_upload_off, clips_copy_bytes);
-                super::bridge::emit_enhanced_from_legacy(list, &[transition(
-                    light_clips_gpu,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
+                self.local_has_prev = false;
             }
+
+            // Pass 2: Publish compacted counts and deduplicate 92B LOD lights within 2.0 m of active 512B lights.
+            list.raw().SetPipelineState(&self.pso_local_finalize);
+            list.raw().Dispatch((lod_count as u32).max(1).div_ceil(64), 1, 1);
+            super::bridge::emit_enhanced_from_legacy(list, &[
+                uav_barrier(&self.lights_buf),
+                uav_barrier(&self.remap_c2p),
+                transition(light_clips_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.compact_refl_lights, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            self.compact_refl_in_srv = true;
+            list.keep(&self.local_hash_table[0]);
+            list.keep(&self.local_hash_table[1]);
+            list.keep(&self.compact_refl_lights);
+            list.keep(&self.local_counters);
+            super::bridge::cardzone_own(list, "layer: RTXPT v2 LightsBakerBegin");
+            self.bind_lb(list, view_heap);
 
             // GPU Emissive-Mesh Direct NEE-AT Extractor: runs right BEFORE `ComputeWeights` so
             // extracted `kTriangle` lights (`IesProfileIndex == 0`, exact BSDF-vs-NEE MIS) participate
@@ -2149,9 +2321,9 @@ impl LightsBaker {
                     ea.em_shift_bytes,
                     ea.view_heap_limit,
                     extract_flags,
-                    eye_world[0].to_bits(),
-                    eye_world[1].to_bits(),
-                    eye_world[2].to_bits(),
+                    gpu_local.eye_world[0].to_bits(),
+                    gpu_local.eye_world[1].to_bits(),
+                    gpu_local.eye_world[2].to_bits(),
                     prev_historic_total,
                     prev_tri_offset,
                     0,
@@ -2323,8 +2495,7 @@ impl LightsBaker {
         list.keep(&self.proxy_counters);
         list.keep(&self.proxy_indices);
         list.keep(&self.env_lookup_map);
-        list.keep(&self.patch_meta_buf);
-        list.keep(light_clips_upload);
+        list.keep(lod_clips_upload);
         list.keep(light_clips_gpu);
         Ok(())
     }
@@ -2340,6 +2511,7 @@ impl LightsBaker {
         self.last_env_cube_ptr = 0;
         self.prev_analytic_hashes.clear();
         self.emissive_has_prev = false;
+        self.local_has_prev = false;
     }
 
     /// Upstream `LightsBaker::UpdateEnd`:

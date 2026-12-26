@@ -44,7 +44,11 @@ inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float
     sray.Direction = sunDir;
     sray.TMin = minTMin;
     sray.TMax = 520.0f;
+#if defined(DARNER_DXR12_OMM) && DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> sq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
+#endif
     sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
     while (sq.Proceed())
     {
@@ -523,17 +527,32 @@ void V2Stage3OpaqueOutCS(
             }
         }
 
-        // Distant LOD & far local lights packed at `t_CloudShadowParams[9..]` (up to 128 lights,
-        // 3x float4 each, exact layout matching `V2WaterRefl.hlsl`) so night skylines, harbor piers,
-        // bridges, and distant highways light up identically across the 220 m Near-TLAS boundary!
+        // Distant LOD lights (`t_CloudShadowParams[9..]`, up to 128) + far >100m GPU local lights
+        // (`t_LiveReflLights[1409..]`, up to 64, 100% Frame-N zero readback) so night skylines,
+        // harbor piers, bridges, and distant highways light up identically across the 220 m boundary!
         if (hasPos)
         {
-            uint distLightCount = min(asuint(t_CloudShadowParams[8].w), 128u);
+            uint lodDistCount = min(asuint(t_CloudShadowParams[8].w), 128u);
+            uint gpuDistCount = min(asuint(t_LiveReflLights[0].z), 64u);
+            uint distLightCount = lodDistCount + gpuDistCount;
             [loop]
             for (uint li = 0u; li < distLightCount; ++li)
             {
-                uint base = 9u + li * 3u;
-                float4 lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
+                float4 lw0, lw1, lw2;
+                if (li < lodDistCount)
+                {
+                    uint base = 9u + li * 3u;
+                    lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
+                    lw1 = t_CloudShadowParams[base + 1u]; // rgb = colIntPreExp, w = cosOuter
+                    lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (0=point), w = invConeDelta
+                }
+                else
+                {
+                    uint base = 1409u + (li - lodDistCount) * 3u;
+                    lw0 = t_LiveReflLights[base + 0u];
+                    lw1 = t_LiveReflLights[base + 1u];
+                    lw2 = t_LiveReflLights[base + 2u];
+                }
                 float3 toL = lw0.xyz - distPosW;
                 float dist2 = dot(toL, toL);
                 float x = dist2 * lw0.w;
@@ -544,8 +563,6 @@ void V2Stage3OpaqueOutCS(
                 float nDotL = saturate(dot(N, L));
                 if (nDotL <= 0.0f)
                     continue;
-                float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colIntPreExp, w = cosOuter
-                float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (0=point), w = invConeDelta
                 float coneAtten = 1.0f;
                 if (any(lw2.xyz != 0.0f))
                 {

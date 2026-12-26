@@ -215,7 +215,11 @@ PathTracer::Surface Bridge::loadSurface(
                     rray.Direction = reflect(rayDir, glassN);
                     rray.TMin = 0.045f;
                     rray.TMax = 200.0f;
+#if DARNER_DXR12_OMM
+                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq2;
+#else
                     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+#endif
                     rq2.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, rray);
                     while (rq2.Proceed())
                     {
@@ -417,7 +421,11 @@ PathTracer::Surface Bridge::loadSurface(
                     backRay.TMax = bvhInFront - 0.008f;
                     // Solid coarse-shell containment test (`FORCE_OPAQUE` eliminates a redundant inlined
                     // `RageAlphaTest` + VB/IB/texture-decode copy from `rtxpt_fill_chs` & `rtxpt_build_layers_chs`).
+#if DARNER_DXR12_OMM
+                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> backQ;
+#else
                     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> backQ;
+#endif
                     backQ.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, backRay);
                     backQ.Proceed();
                     inOpenAir = (backQ.CommittedStatus() == COMMITTED_TRIANGLE_HIT) && backQ.CommittedTriangleFrontFace();
@@ -883,7 +891,11 @@ PathTracer::Surface Bridge::loadSurface(
             dray.Direction = sd.N;
             dray.TMin = 4e-3f;
             dray.TMax = 50.0f;
+#if DARNER_DXR12_OMM
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> dq;
+#else
             RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> dq;
+#endif
             dq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xD5u, dray);
             while (dq.Proceed())
             {
@@ -924,7 +936,11 @@ PathTracer::Surface Bridge::loadSurface(
             sray.Direction = sunDir;
             sray.TMin = 1e-3f;
             sray.TMax = 4096.0f;
+#if DARNER_DXR12_OMM
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> sq;
+#else
             RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
+#endif
             sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
             uint candCount = 0u;
             uint lastCardRouteFlags = 0u;

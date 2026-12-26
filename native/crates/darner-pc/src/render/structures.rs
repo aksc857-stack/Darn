@@ -378,7 +378,7 @@ impl Recorder {
         }
         if top && job.of.count != 0 {
             let v2_on = super::super::rtxpt_v2::is_enabled();
-            if v2_on {
+            if v2_on && super::super::rtxpt_v2::bridge::tlas::is_near_tlas(job.to, job.of.count) {
                 let bottoms_gen = super::super::rtxpt_v2::bridge::tlas::bottoms_generation();
                 if super::super::rtxpt_v2::omm_baker::wants_scan(bottoms_gen) {
                     let scan_n = job.of.count.min(1 << 16) as usize;
@@ -392,11 +392,31 @@ impl Recorder {
                         )
                     };
                     if ok {
+                        // Collect any BLAS used by a `FORCE_OPAQUE` (`inst_flags & 4`) instance
+                        // so OMM baking NEVER overrides solid doors/walls/props whose BLAS has
+                        // `gflags == 0` but relies on `D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE`.
+                        let mut forced_opaque_blas = std::collections::HashSet::with_capacity(512);
+                        for d in &inst_raw {
+                            let inst_flags = d[13] >> 24;
+                            if (inst_flags & 4) != 0 {
+                                let blas_va = u64::from(d[14]) | (u64::from(d[15]) << 32);
+                                if blas_va != 0 {
+                                    forced_opaque_blas.insert(blas_va);
+                                }
+                            }
+                        }
                         let mut tasks = Vec::new();
                         let mut seen_blas = std::collections::HashSet::with_capacity(256);
                         for d in &inst_raw {
+                            let inst_flags = d[13] >> 24;
+                            if (inst_flags & 4) != 0 {
+                                continue;
+                            }
                             let blas_va = u64::from(d[14]) | (u64::from(d[15]) << 32);
-                            if blas_va == 0 || !seen_blas.insert(blas_va) {
+                            if blas_va == 0
+                                || forced_opaque_blas.contains(&blas_va)
+                                || !seen_blas.insert(blas_va)
+                            {
                                 continue;
                             }
                             if let Some((pool_gpu, geoms)) = all.omm_bake_info(blas_va) {

@@ -33,7 +33,8 @@ const SCRATCH_OMM_DESC_BYTES: u64 = (MAX_OMM_BLAS_TRIS as u64) * 8;
 const SCRATCH_OMM_INDEX_BYTES: u64 = (MAX_OMM_BLAS_TRIS as u64) * 4;
 const SCRATCH_VERTEX_BYTES: u64 = 4 * 1024 * 1024;
 const SCRATCH_BUILD_BYTES: u64 = 8 * 1024 * 1024;
-const COMPACT_SIZE_SLOTS: usize = 256; // 256 x 8B = 2 KiB post-build compacted-size readback ring
+const COMPACT_SIZE_SLOTS: usize = 512; // 512 x 8B = 4 KiB post-build compacted-size readback ring
+const GPU_COMPLETION_FRAME_DELAY: u64 = 6; // >= 2x max CPU-ahead-of-GPU swapchain depth
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -129,6 +130,7 @@ pub(crate) struct OmmBakeTask {
 
 struct PendingCompactBlas {
     title_blas_va: u64,
+    pool_gpu: u64,
     omm_blas_res: ID3D12Resource,
     omm_blas_gpu: u64,
     omm_array_res: ID3D12Resource,
@@ -137,6 +139,7 @@ struct PendingCompactBlas {
     omm_tris: u64,
     size_slot: usize,
     ready_frame: u64,
+    zero_retries: u8,
 }
 
 // SAFETY: D3D12 COM objects are synchronized behind `QUEUE`.
@@ -144,6 +147,7 @@ unsafe impl Send for PendingCompactBlas {}
 
 struct ReadyOmmBlas {
     title_blas_va: u64,
+    pool_gpu: u64,
     omm_blas_res: ID3D12Resource,
     omm_blas_gpu: u64,
     omm_array_res: ID3D12Resource,
@@ -293,15 +297,46 @@ pub(crate) fn enqueue_batch(tasks: &mut Vec<OmmBakeTask>, bottoms_gen: u64, tlas
     }
 }
 
+/// Flushes stale in-flight OMM queues when toggling `Stock <-> RTXPT v2`.
+/// Already-installed BLASes in `OmmOverrideTable` remain live (tracked in `baked_vram`), while
+/// un-installed pre-switch tasks (whose `route_index` and `ready_frame` were captured before
+/// `Stock`) are dropped and re-discovered cleanly with fresh Frame-N `t_RageRouting` slots.
+pub(crate) fn on_mode_switch() {
+    let Some(q) = QUEUE.get() else { return };
+    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+    let dropped_pending = g.pending.len();
+    let dropped_compact = g.pending_compact.len();
+    let dropped_staged = g.staged.len();
+    g.pending.clear();
+    g.pending_compact.clear();
+    g.staged.clear();
+    g.latest_route.clear();
+    let q_mut = &mut *g;
+    let baked = &q_mut.baked_vram;
+    q_mut.seen.retain(|va| baked.contains_key(va));
+    g.same_bottoms_scans = 0;
+    if dropped_pending > 0 || dropped_compact > 0 || dropped_staged > 0 {
+        tracing::info!(
+            dropped_pending,
+            dropped_compact,
+            dropped_staged,
+            retained_baked = g.baked_count,
+            "RTXPT v2 OMM baker flushed stale in-flight queues on Stock <-> RTXPT switch"
+        );
+    }
+}
+
 pub(crate) fn note_evicted(title_blas_va: u64) {
     let Some(q) = QUEUE.get() else { return };
-    if let Ok(mut g) = q.try_lock() {
-        g.seen.remove(&title_blas_va);
-        g.latest_route.remove(&title_blas_va);
-        if let Some(bytes) = g.baked_vram.remove(&title_blas_va) {
-            g.baked_count = g.baked_count.saturating_sub(1);
-            g.vram_bytes = g.vram_bytes.saturating_sub(bytes);
-        }
+    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+    g.seen.remove(&title_blas_va);
+    g.latest_route.remove(&title_blas_va);
+    g.pending.retain(|(_, t)| t.title_blas_va != title_blas_va);
+    g.pending_compact.retain(|c| c.title_blas_va != title_blas_va);
+    g.staged.retain(|s| s.title_blas_va != title_blas_va);
+    if let Some(bytes) = g.baked_vram.remove(&title_blas_va) {
+        g.baked_count = g.baked_count.saturating_sub(1);
+        g.vram_bytes = g.vram_bytes.saturating_sub(bytes);
     }
 }
 
@@ -318,26 +353,64 @@ fn create_buf(
 ) -> Result<ID3D12Resource, String> {
     let aligned = size.max(256).next_multiple_of(256);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: aligned,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
+    let res = if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: aligned,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 device and acceleration-structure buffer description (matches `field.rs:123`).
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                .map_err(|e| format!("OMM create AS buffer {name} ({size} B): {e}"))?;
+        }
+        out.ok_or_else(|| format!("OMM create AS buffer {name} returned null"))?
+    } else {
+        // Enhanced-Barrier native buffer with `D3D12_BARRIER_LAYOUT_UNDEFINED` (matches `rays::own_buffer`),
+        // eliminating legacy-state hazards across UAV / AS-build / CopyBufferRegion transitions.
+        let dev10: ID3D12Device10 = device
+            .cast()
+            .map_err(|e| format!("OMM create buffer {name}: ID3D12Device10 cast failed: {e}"))?;
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: aligned,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: valid ID3D12Device10 and Enhanced-Barrier buffer description.
+        unsafe {
+            dev10
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut out,
+                )
+                .map_err(|e| format!("OMM create buffer {name} ({size} B): {e}"))?;
+        }
+        out.ok_or_else(|| format!("OMM create buffer {name} returned null"))?
     };
-    let mut out: Option<ID3D12Resource> = None;
-    // SAFETY: valid D3D12 device and buffer description.
-    unsafe {
-        device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
-            .map_err(|e| format!("OMM create buffer {name} ({size} B): {e}"))?;
-    }
-    let res = out.ok_or_else(|| format!("OMM create buffer {name} returned null"))?;
     super::bridge::set_res_name(&res, || name.to_owned());
     Ok(res)
 }
@@ -494,11 +567,12 @@ fn init_gpu(device: &ID3D12Device, shader_dir: &std::path::Path) -> Result<Baker
     let compact_size_rb = rb_out.ok_or_else(|| "OMM compact_size_rb returned null".to_owned())?;
     super::bridge::set_res_name(&compact_size_rb, || "rtxpt_v2.omm.compact_size_rb".to_owned());
     let mut rb_ptr = std::ptr::null_mut();
-    // SAFETY: permanently mapping readback buffer for >=2-frame-old CPU reads.
+    // SAFETY: permanently mapping readback buffer for >= GPU_COMPLETION_FRAME_DELAY-old CPU reads.
     unsafe {
         compact_size_rb
             .Map(0, None, Some(&mut rb_ptr))
             .map_err(|e| format!("OMM map compact_size_rb: {e}"))?;
+        std::ptr::write_bytes(rb_ptr.cast::<u8>(), 0, compact_bytes as usize);
     }
 
     Ok(BakerGpu {
@@ -514,39 +588,6 @@ fn init_gpu(device: &ID3D12Device, shader_dir: &std::path::Path) -> Result<Baker
         compact_size_rb_ptr: rb_ptr as usize,
         compact_cursor: 0,
     })
-}
-
-fn uav_barrier(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: non-owning pointer valid through `ResourceBarrier`.
-                pResource: unsafe { std::mem::transmute_copy(res) },
-            }),
-        },
-    }
-}
-
-fn transition_buf(
-    res: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: non-owning pointer valid through `ResourceBarrier`.
-                pResource: unsafe { std::mem::transmute_copy(res) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    }
 }
 
 pub(crate) fn choose_subdiv(non_opaque_tris: u32) -> (u32, u32) {
@@ -605,22 +646,36 @@ pub(crate) fn bake_pending(
         }
     }
 
-    // 0b. Stage-2 async OMM BLAS compaction: read GPU post-build compacted sizes (>= 2 frames old)
+    // 0b. Stage-2 async OMM BLAS compaction: read GPU post-build compacted sizes (>= GPU_COMPLETION_FRAME_DELAY frames old)
     //     and compact BLASes that shrink by >= 10% (cuts OMM BLAS VRAM ~40-50% & improves L2 BVH hit rate).
+    let mut deferred_compact: Vec<PendingCompactBlas> = Vec::new();
     if !ready_to_compact.is_empty()
         && let Some(gpu_lock) = GPU_STATE.get()
     {
         let gpu_guard = gpu_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(gpu) = gpu_guard.as_ref() {
             let mut newly_staged: Vec<ReadyOmmBlas> = Vec::new();
-            for item in ready_to_compact {
+            for mut item in ready_to_compact {
+                if !super::bridge::tlas::is_omm_blas_live(item.title_blas_va, item.pool_gpu) {
+                    continue;
+                }
                 let mut compacted_bytes = 0u64;
-                // SAFETY: `compact_size_rb_ptr` is permanently mapped and `item.ready_frame` is >= 2 frames old.
+                // SAFETY: `compact_size_rb_ptr` is permanently mapped and `item.size_slot < COMPACT_SIZE_SLOTS`.
                 unsafe {
                     let src = (gpu.compact_size_rb_ptr as *const u8).add(item.size_slot * 8);
                     std::ptr::copy_nonoverlapping(src, (&raw mut compacted_bytes).cast::<u8>(), 8);
                 }
-                if compacted_bytes > 0 && compacted_bytes < (item.blas_bytes * 9) / 10 {
+                if compacted_bytes == 0 {
+                    // GPU has not yet completed `BuildRaytracingAccelerationStructure` + `CopyBufferRegion`
+                    // for this slot (or the build failed). NEVER install an unbuilt/in-flight BLAS!
+                    if item.zero_retries < 8 {
+                        item.zero_retries += 1;
+                        item.ready_frame = frame_index.saturating_add(2);
+                        deferred_compact.push(item);
+                    }
+                    continue;
+                }
+                if compacted_bytes < (item.blas_bytes * 9) / 10 {
                     if let Ok(compact_res) = create_buf(
                         device,
                         compacted_bytes,
@@ -642,20 +697,22 @@ pub(crate) fn bake_pending(
                         host_list.keep(&compact_res);
                         newly_staged.push(ReadyOmmBlas {
                             title_blas_va: item.title_blas_va,
+                            pool_gpu: item.pool_gpu,
                             omm_blas_res: compact_res,
                             omm_blas_gpu: compact_gpu,
                             omm_array_res: item.omm_array_res,
                             vram_bytes: item.omm_array_bytes + compacted_bytes,
                             saved_bytes: item.blas_bytes.saturating_sub(compacted_bytes),
                             omm_tris: item.omm_tris,
-                            ready_frame: frame_index.saturating_add(2),
+                            ready_frame: frame_index.saturating_add(GPU_COMPLETION_FRAME_DELAY),
                         });
                         continue;
                     }
                 }
-                // Already compact (or fallback): publish uncompacted BLAS immediately.
+                // Already compact (verified non-zero GPU completion): publish uncompacted BLAS immediately.
                 ready_to_install.push(ReadyOmmBlas {
                     title_blas_va: item.title_blas_va,
+                    pool_gpu: item.pool_gpu,
                     omm_blas_res: item.omm_blas_res,
                     omm_blas_gpu: item.omm_blas_gpu,
                     omm_array_res: item.omm_array_res,
@@ -665,17 +722,29 @@ pub(crate) fn bake_pending(
                     ready_frame: frame_index,
                 });
             }
-            if !newly_staged.is_empty() {
+            if !newly_staged.is_empty() || !deferred_compact.is_empty() {
+                if !newly_staged.is_empty() {
+                    host_list.as_build_barrier();
+                }
                 let q = QUEUE.get_or_init(|| Mutex::new(BakerQueue::new()));
                 let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
                 g.staged.extend(newly_staged);
+                for d in deferred_compact {
+                    g.pending_compact.push_back(d);
+                }
             }
         }
     }
 
     let mut installed_records: Vec<(u64, u64, u64, u64)> = Vec::new();
     for r in ready_to_install {
-        if super::bridge::tlas::install_omm_blas(r.title_blas_va, r.omm_blas_res, r.omm_blas_gpu, r.omm_array_res) {
+        if super::bridge::tlas::install_omm_blas(
+            r.title_blas_va,
+            r.pool_gpu,
+            r.omm_blas_res,
+            r.omm_blas_gpu,
+            r.omm_array_res,
+        ) {
             installed_records.push((r.title_blas_va, r.vram_bytes, r.saved_bytes, r.omm_tris));
         }
     }
@@ -772,6 +841,9 @@ pub(crate) fn bake_pending(
     let mut any_baked = false;
 
     for task in batch {
+        if !super::bridge::tlas::is_omm_blas_live(task.title_blas_va, task.pool_gpu) {
+            continue;
+        }
         let total_tris: u64 = task.geoms.iter().map(|(tris, _)| u64::from(*tris)).sum();
         let non_opaque_tris: u32 = task
             .geoms
@@ -977,12 +1049,8 @@ pub(crate) fn bake_pending(
                 base_idx += tri_count;
             }
 
-            super::bridge::emit_enhanced_from_legacy(host_list, &[
-                transition_buf(&gpu.omm_input_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition_buf(&gpu.omm_desc_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition_buf(&gpu.omm_index_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition_buf(&gpu.vertex_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            ]);
+            // Full Enhanced Barrier syncing `V2BakeOmmCS` UAV writes into `BUILD_RAYTRACING_ACCELERATION_STRUCTURE`.
+            host_list.as_build_barrier();
 
             let omm_build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                 DestAccelerationStructureData: omm_array_gpu,
@@ -991,7 +1059,9 @@ pub(crate) fn bake_pending(
                 ScratchAccelerationStructureData: scratch_gpu,
             };
             list4.BuildRaytracingAccelerationStructure(&omm_build_desc, None);
-            super::bridge::emit_enhanced_from_legacy(host_list, &[uav_barrier(&omm_array_res), uav_barrier(&gpu.scratch_buf)]);
+            // Mandatory AS-build barrier: `omm_array_res` + shared `gpu.scratch_buf` MUST complete
+            // before `BuildRaytracingAccelerationStructure(OMM_BLAS)` reads `omm_array_res` and reuses `scratch_buf`!
+            host_list.as_build_barrier();
 
             let blas_build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                 DestAccelerationStructureData: omm_blas_gpu,
@@ -1001,19 +1071,18 @@ pub(crate) fn bake_pending(
             };
             let size_slot = gpu.compact_cursor % COMPACT_SIZE_SLOTS;
             gpu.compact_cursor = gpu.compact_cursor.wrapping_add(1);
+            // Zero the readback slot before submitting so a non-zero readback value is a 100%
+            // hardware proof that `BuildRaytracingAccelerationStructure` + `CopyBufferRegion` completed.
+            // (Ring has 512 slots >= 32 frames of headroom, so this slot is never in flight.)
+            let dst_zero = (gpu.compact_size_rb_ptr as *mut u64).add(size_slot);
+            std::ptr::write_volatile(dst_zero, 0u64);
             let post_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: compact_uav_gpu + (size_slot as u64) * 8,
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             };
             list4.BuildRaytracingAccelerationStructure(&blas_build_desc, Some(&[post_desc]));
-            super::bridge::emit_enhanced_from_legacy(host_list, &[
-                uav_barrier(&omm_blas_res),
-                uav_barrier(&gpu.scratch_buf),
-                transition_buf(&gpu.vertex_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition_buf(&gpu.omm_input_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition_buf(&gpu.omm_desc_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition_buf(&gpu.omm_index_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
+            // Mandatory AS-build barrier before next task reuses `scratch_buf`/`vertex_uav`/`omm_*` or post-build copy runs.
+            host_list.as_build_barrier();
 
             host_list.keep(&omm_array_res);
             host_list.keep(&omm_blas_res);
@@ -1021,6 +1090,7 @@ pub(crate) fn bake_pending(
 
             newly_compact.push(PendingCompactBlas {
                 title_blas_va: task.title_blas_va,
+                pool_gpu: task.pool_gpu,
                 omm_blas_res,
                 omm_blas_gpu,
                 omm_array_res,
@@ -1028,7 +1098,8 @@ pub(crate) fn bake_pending(
                 blas_bytes: blas_info.ResultDataMaxSizeInBytes,
                 omm_tris: u64::from(non_opaque_tris),
                 size_slot,
-                ready_frame: frame_index.saturating_add(2),
+                ready_frame: frame_index.saturating_add(GPU_COMPLETION_FRAME_DELAY),
+                zero_retries: 0,
             });
         }
     }
@@ -1042,25 +1113,15 @@ pub(crate) fn bake_pending(
     }
 
     if !newly_compact.is_empty() {
-        // SAFETY: open list; copy all 512B of post-build compacted sizes into persistent READBACK ring.
+        // SAFETY: open list; copy ONLY this batch's newly-written 8B post-build slots into READBACK ring
+        // so unrelated slots remain untouched and `compact_size_rb[slot] != 0` proves GPU completion.
         unsafe {
-            super::bridge::emit_enhanced_from_legacy(host_list, &[transition_buf(
-                &gpu.compact_size_uav,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list4.CopyBufferRegion(
-                &gpu.compact_size_rb,
-                0,
-                &gpu.compact_size_uav,
-                0,
-                (COMPACT_SIZE_SLOTS as u64) * 8,
-            );
-            super::bridge::emit_enhanced_from_legacy(host_list, &[transition_buf(
-                &gpu.compact_size_uav,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            host_list.as_build_barrier();
+            for item in &newly_compact {
+                let off = (item.size_slot as u64) * 8;
+                list4.CopyBufferRegion(&gpu.compact_size_rb, off, &gpu.compact_size_uav, off, 8);
+            }
+            host_list.as_build_barrier();
         }
         host_list.keep(&gpu.compact_size_uav);
         host_list.keep(&gpu.compact_size_rb);

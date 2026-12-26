@@ -188,6 +188,7 @@ $gTransSrc = Join-Path $bridgeDir "V2GlassTransPrefilter.hlsl"
 $refAccSrc = Join-Path $bridgeDir "V2RefAccum.hlsl"
 $ommSrc    = Join-Path $bridgeDir "V2BakeOmm.hlsl"
 $envMipSrc = Join-Path $bridgeDir "V2EnvMipDownsample.hlsl"
+$buildLSrc = Join-Path $bridgeDir "V2BuildLocalLights.hlsl"
 $patchLSrc = Join-Path $bridgeDir "V2PatchLocalLights.hlsl"
 $emExtSrc  = Join-Path $bridgeDir "V2EmissiveExtract.hlsl"
 $subCmpSrc = Join-Path $bridgeDir "V2SubSamplingCompaction.hlsl"
@@ -277,6 +278,9 @@ Invoke-DxcBuild -Name "rtxpt_sharc_resolve" -Source $sharcRes -Profile "cs_6_6" 
 Invoke-DxcBuild -Name "rtxpt_envmap_importance" -Source $envImpSrc -Profile "cs_6_6" -Entry "BuildMIPDescentImportanceMapCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_env_mip_downsample" -Source $envMipSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_patch_local_lights" -Source $patchLSrc -Profile "cs_6_6" -Entry "main" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_clear_local_lights" -Source $buildLSrc -Profile "cs_6_6" -Entry "V2ClearLocalLightsCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_build_local_lights" -Source $buildLSrc -Profile "cs_6_6" -Entry "V2BuildLocalLightsCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxpt_v2_finalize_local_lights" -Source $buildLSrc -Profile "cs_6_6" -Entry "V2FinalizeLocalLightsCS" -ExtraDefines @()
 
 # 6. Official NVIDIA DLSS-RR Guide Preparation (`DenoiseSpecHitT` + `PrepareDLSSRRGuides`)
 Invoke-DxcBuild -Name "rtxpt_denoise_spechitt" -Source $dgbSrc -Profile "cs_6_6" -Entry "DenoiseSpecHitT" -ExtraDefines @("-DPATH_TRACER_MODE=2")

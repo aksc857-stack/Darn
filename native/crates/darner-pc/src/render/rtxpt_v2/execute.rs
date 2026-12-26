@@ -346,6 +346,12 @@ impl SpatialGrid2m {
 
 /// Reusable per-frame CPU scratch buffers for light packing (eliminates per-frame `Vec` allocations).
 struct AnalyticLightScratch {
+    sun_light: (PolymorphicLightInfo, PolymorphicLightInfoEx, u64),
+    lod_lights: Vec<PolymorphicLightInfo>,
+    lod_lights_ex: Vec<PolymorphicLightInfoEx>,
+    lod_hashes: Vec<u64>,
+    lod_clips: Vec<RageLightClipData>,
+    // Legacy CPU-side local light scratch retained only for ReSTIR PT & offline unit tests.
     lights: Vec<PolymorphicLightInfo>,
     lights_ex: Vec<PolymorphicLightInfoEx>,
     hashes: Vec<u64>,
@@ -357,19 +363,12 @@ struct AnalyticLightScratch {
     water_lights: Vec<(f32, [f32; 12])>,
     distant_cloud_params: Vec<f32>,
     distant_cands: Vec<(f32, [f32; 12])>,
-    // Stable `(owner_key52, owner_key53, kind, coarse_cell)` -> world pos tracker to detect moving
-    // vehicle/dynamic lights without cross-colliding multiple static bulbs sharing one MLO owner.
     prev_owner_pos: std::collections::HashMap<(u32, u32, u8, i32, i32, i32), [f32; 3]>,
     cur_owner_pos: std::collections::HashMap<(u32, u32, u8, i32, i32, i32), [f32; 3]>,
     owner_counts: std::collections::HashMap<(u32, u32, u8), u32>,
-    // Continuous world-space TTL persistence cache (600 frames, matched by 3D Euclidean distance
-    // rather than quantized grid hashes so duplicate light double-counting is impossible!) for
-    // frustum-culled stationary interior/nearby lamps during steep pitch-down/up & spin sweeps.
-    persisted_local_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3], u64)>,
-    persisted_eye: [f32; 3],
-    persisted_tick: u64,
-    // Map from Stage-3 local lights `(slot_idx, pos_rel, clip_idx_plus_one)` so `V2GlassReflCS`
-    // can bind `light_clips_gpu` at `t33` and evaluate exact clip planes, barn doors, Gobo & r18 gates.
+    prev_eye: [f32; 3],
+    eye_tick: u64,
+    cam_is_moving: bool,
     glass_clip_lookup: Vec<(u16, [f32; 3], u32)>,
     last_light_clips_count: u32,
     moving_lights_active: bool,
@@ -378,11 +377,16 @@ struct AnalyticLightScratch {
 impl Default for AnalyticLightScratch {
     fn default() -> Self {
         Self {
+            sun_light: (PolymorphicLightInfo::default(), PolymorphicLightInfoEx::default(), 0),
+            lod_lights: Vec::with_capacity(384),
+            lod_lights_ex: Vec::with_capacity(384),
+            lod_hashes: Vec::with_capacity(384),
+            lod_clips: Vec::with_capacity(384),
             lights: Vec::with_capacity(512),
             lights_ex: Vec::with_capacity(512),
             hashes: Vec::with_capacity(512),
             light_clips: Vec::with_capacity(512),
-            patch_meta: Vec::with_capacity(512),
+            patch_meta: Vec::with_capacity(64),
             local_grid: SpatialGrid2m::default(),
             lod_cands: Vec::with_capacity(1024),
             water_params: Vec::with_capacity(28 + 128 * 12),
@@ -392,10 +396,10 @@ impl Default for AnalyticLightScratch {
             prev_owner_pos: std::collections::HashMap::with_capacity(128),
             cur_owner_pos: std::collections::HashMap::with_capacity(128),
             owner_counts: std::collections::HashMap::with_capacity(64),
-            persisted_local_lights: Vec::with_capacity(64),
-            persisted_eye: [0.0; 3],
-            persisted_tick: 0,
-            glass_clip_lookup: Vec::with_capacity(256),
+            prev_eye: [0.0; 3],
+            eye_tick: 0,
+            cam_is_moving: false,
+            glass_clip_lookup: Vec::with_capacity(64),
             last_light_clips_count: 0,
             moving_lights_active: false,
         }
@@ -437,60 +441,13 @@ fn pack_distant_opaque_cloud_params(
     out.extend_from_slice(header_36);
     cands.clear();
     let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
-    let loc_shift = snap.local_lights_copy_eye.and_then(|ce| {
-        let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
-        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-        (s2.is_finite() && s2 < 2500.0).then_some(s)
-    });
+    // Far >100m 512B local lights are built 100% on the GPU into `t_LiveReflLights[1409..]` (`t66`).
+    // Here we only pack distant 92B LOD lights (`120..4096 m`), zero CPU local-light readback!
     let lod_shift = snap.lod_lights_copy_eye.and_then(|ce| {
         let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
         let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
         (s2.is_finite() && s2 < 2500.0).then_some(s)
     });
-    for pl in &snap.local_lights {
-        if (pl.flags_r18 & 0x0002_0000) != 0 {
-            continue;
-        }
-        let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
-        let is_world = eye_len2 > 250_000.0 && {
-            let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
-            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
-        };
-        let pos = if is_world {
-            [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
-        } else if let Some(sh) = loc_shift {
-            [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
-        } else {
-            pl.pos_raw
-        };
-        let d2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-        if !d2.is_finite() || d2 < 100.0 * 100.0 || d2 > 4096.0 * 4096.0 {
-            continue;
-        }
-        let r_max = pl.r_max.clamp(1.0, 500.0);
-        let inv_rmax_sq = 1.0 / (r_max * r_max);
-        let col = pl.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
-        let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
-        if lum <= 1e-4 {
-            continue;
-        }
-        let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
-            let co = pl.outer_cos.clamp(-0.99, 0.995);
-            let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
-            (pl.dir, co, 1.0 / (ci - co).max(1e-3))
-        } else {
-            ([0.0, 0.0, 0.0], -1.0, 0.0)
-        };
-        let score = (lum * r_max) / (d2 + 1000.0);
-        cands.push((
-            score,
-            [
-                pos[0], pos[1], pos[2], inv_rmax_sq,
-                col[0], col[1], col[2], cos_o,
-                dir[0], dir[1], dir[2], inv_cd,
-            ],
-        ));
-    }
     for ll in &snap.lod_lights {
         let raw_d2 = ll.pos_raw[0] * ll.pos_raw[0] + ll.pos_raw[1] * ll.pos_raw[1] + ll.pos_raw[2] * ll.pos_raw[2];
         let is_world = eye_len2 > 250_000.0 && {
@@ -942,10 +899,178 @@ fn attach_clip_index(
     }
 }
 
+/// Builds ONLY the Sun light (`slot 2812`) and distant 92B LOD lights (`[4861..]`, with clip
+/// indices offset by `GPU_LOCAL_SLOTS = 512`) on the CPU. All 512B local lights are built 100%
+/// on the GPU in `V2BuildLocalLightsCS` directly from GTA VI's live Frame-N VRAM buffers
+/// (zero GPU->CPU readback, zero frame lag, zero `copy_eye` drift).
+fn build_sun_and_lod_lights_into(
+    scratch: &mut AnalyticLightScratch,
+    snap: &FrameSnapshot,
+    eye_world: [f32; 3],
+    pre_exposure: f32,
+    cloud_base: f32,
+) {
+    scratch.lod_lights.clear();
+    scratch.lod_lights_ex.clear();
+    scratch.lod_hashes.clear();
+    scratch.lod_clips.clear();
+    scratch.lod_cands.clear();
+    scratch.moving_lights_active = false;
+    scratch.eye_tick = scratch.eye_tick.wrapping_add(1);
+    let prev_eye = scratch.prev_eye;
+    let cam_jump_d2 = if scratch.eye_tick > 1 {
+        (eye_world[0] - prev_eye[0]).powi(2)
+            + (eye_world[1] - prev_eye[1]).powi(2)
+            + (eye_world[2] - prev_eye[2]).powi(2)
+    } else {
+        0.0
+    };
+    scratch.cam_is_moving = cam_jump_d2.is_finite() && cam_jump_d2 > 0.02 * 0.02;
+    scratch.prev_eye = eye_world;
+
+    const SUN_DIST: f32 = 600.0;
+    let sun_raw = snap.sun_dir_to;
+    let sun_len = (sun_raw[0] * sun_raw[0] + sun_raw[1] * sun_raw[1] + sun_raw[2] * sun_raw[2]).sqrt();
+    let sun_dir = if sun_len > 1e-4 {
+        [sun_raw[0] / sun_len, sun_raw[1] / sun_len, sun_raw[2] / sun_len]
+    } else {
+        sun_raw
+    };
+    if snap.sun_valid && sun_len > 1e-4 && sun_dir[2] > -0.05 && snap.sun_radiance_si.iter().any(|&v| v > 1e-5) {
+        let half_ang = snap.sun_half_angle_rad.clamp(0.00465, 0.05);
+        let sun_radius = (SUN_DIST * half_ang.sin()).clamp(1.5, 60.0);
+        let sin_th2 = (sun_radius / SUN_DIST) * (sun_radius / SUN_DIST);
+        let cos_th = (1.0 - sin_th2).max(0.0).sqrt();
+        let solid_angle = 2.0 * std::f32::consts::PI * (1.0 - cos_th);
+        let inv_omega = 1.0 / solid_angle.max(1e-7);
+        let trans = if snap.sun_trans_rgb.iter().any(|&v| v > 1e-4) {
+            snap.sun_trans_rgb
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let rad = [
+            (snap.sun_radiance_si[0] * trans[0] * pre_exposure * cloud_base * inv_omega).max(0.0),
+            (snap.sun_radiance_si[1] * trans[1] * pre_exposure * cloud_base * inv_omega).max(0.0),
+            (snap.sun_radiance_si[2] * trans[2] * pre_exposure * cloud_base * inv_omega).max(0.0),
+        ];
+        let sun_center = [sun_dir[0] * SUN_DIST, sun_dir[1] * SUN_DIST, sun_dir[2] * SUN_DIST];
+        let (l, lx) = make_sphere_light(sun_center, sun_radius, rad, None);
+        scratch.sun_light = (l, lx, 0x554E_0000_0000_0001u64);
+    } else if snap.live_light_recs.is_none() && snap.lod_lights.is_empty() {
+        let dir = [0.3f32, -0.5, 0.81];
+        let dlen = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        let sun_center = [dir[0] / dlen * SUN_DIST, dir[1] / dlen * SUN_DIST, dir[2] / dlen * SUN_DIST];
+        let (l, lx) = make_sphere_light(sun_center, 3.0, [2.0, 1.9, 1.7], None);
+        scratch.sun_light = (l, lx, 0x554E_0000_0000_0002u64);
+    } else {
+        scratch.sun_light = (PolymorphicLightInfo::default(), PolymorphicLightInfoEx::default(), 0);
+    }
+
+    if !snap.lod_lights.is_empty() {
+        let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
+        let lod_shift = snap.lod_lights_copy_eye.and_then(|copy_eye| {
+            let s = [
+                copy_eye[0] - eye_world[0],
+                copy_eye[1] - eye_world[1],
+                copy_eye[2] - eye_world[2],
+            ];
+            let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+            (s2.is_finite() && s2 < 2500.0).then_some(s)
+        });
+        for (ll_idx, ll) in snap.lod_lights.iter().enumerate() {
+            let raw_d2 = ll.pos_raw[0] * ll.pos_raw[0] + ll.pos_raw[1] * ll.pos_raw[1] + ll.pos_raw[2] * ll.pos_raw[2];
+            let is_world_pos = eye_len2 > 250_000.0 && {
+                let d = [
+                    ll.pos_raw[0] - eye_world[0],
+                    ll.pos_raw[1] - eye_world[1],
+                    ll.pos_raw[2] - eye_world[2],
+                ];
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
+            };
+            let pos_rel = if is_world_pos {
+                [
+                    ll.pos_raw[0] - eye_world[0],
+                    ll.pos_raw[1] - eye_world[1],
+                    ll.pos_raw[2] - eye_world[2],
+                ]
+            } else if let Some(shift) = lod_shift {
+                [
+                    ll.pos_raw[0] + shift[0],
+                    ll.pos_raw[1] + shift[1],
+                    ll.pos_raw[2] + shift[2],
+                ]
+            } else {
+                ll.pos_raw
+            };
+            let dist2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
+            if !dist2.is_finite() || dist2 > 280.0 * 280.0 || dist2 < 1.0 {
+                continue;
+            }
+            let lum = (ll.color_intensity[0] * 0.2126
+                + ll.color_intensity[1] * 0.7152
+                + ll.color_intensity[2] * 0.0722)
+                .max(0.0);
+            let score = (lum * ll.range) / (dist2 + 100.0);
+            scratch.lod_cands.push((score, pos_rel, ll_idx));
+        }
+        const MAX_LOD_LIGHTS: usize = 384;
+        if scratch.lod_cands.len() > MAX_LOD_LIGHTS {
+            scratch.lod_cands.select_nth_unstable_by(MAX_LOD_LIGHTS, |a, b| b.0.total_cmp(&a.0));
+            scratch.lod_cands.truncate(MAX_LOD_LIGHTS);
+        }
+        for &(_, pos_rel, ll_idx) in scratch.lod_cands.iter() {
+            let ll = &snap.lod_lights[ll_idx];
+            let r_proxy: f32 = 0.08;
+            let scale = (1.0 / (std::f32::consts::PI * r_proxy * r_proxy)) * pre_exposure;
+            let rad = ll.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+            let spot = ll.is_spot.then(|| {
+                let outer_c = if ll.cos_outer.is_finite() { ll.cos_outer.clamp(-0.99, 0.995) } else { 0.0 };
+                let inner_c = if ll.cos_inner.is_finite() {
+                    ll.cos_inner.clamp((outer_c + 1e-3).min(1.0), 1.0)
+                } else {
+                    (outer_c + 1e-3).min(1.0)
+                };
+                (ll.dir, outer_c, inner_c)
+            });
+            let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, spot);
+            let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
+            let mut clip_planes = [[0.0f32; 4]; 4];
+            let clip_cnt = if ll.has_clip_plane {
+                clip_planes[0] = ll.clip_plane;
+                1u32
+            } else {
+                0u32
+            };
+            scratch.lod_clips.push(RageLightClipData {
+                clip_planes,
+                light_pos_inv_rmax_sq: [pos_rel[0], pos_rel[1], pos_rel[2], inv_rmax_sq],
+                meta: [clip_cnt, 0, u32::from(ll.is_spot), 0],
+                axis_a_hw: [0.0; 4],
+                axis_c_hh: [0.0; 4],
+                barn_doors: [0.0; 4],
+                owner_keys_bias: [0, 0, 0, 0],
+                dir_fade: [ll.dir[0], ll.dir[1], ll.dir[2], 0.0],
+                gobo_proj_uv: [0.0; 4],
+                gobo_meta: [0; 4],
+                motion_meta: [0.0; 4],
+                area_meta: [0; 4],
+            });
+            let clip_idx_plus_one = super::lights_baker::GPU_LOCAL_SLOTS + scratch.lod_clips.len() as u32;
+            attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, ll.dir);
+            let world_pos = [
+                pos_rel[0] + eye_world[0],
+                pos_rel[1] + eye_world[1],
+                pos_rel[2] + eye_world[2],
+            ];
+            scratch.lod_lights.push(l);
+            scratch.lod_lights_ex.push(lx);
+            scratch.lod_hashes.push(light_identity_hash(16 + u32::from(ll.is_spot), world_pos, 0));
+        }
+    }
+}
+
 /// Collects GTA VI's live directional sun + local point/spot/rect lights into upstream RTXPT
-/// `PolymorphicLightInfo` / `PolymorphicLightInfoEx` arrays plus deterministic 64-bit world-space
-/// identity hashes and optional per-light GTA VI clip-plane / range / barn-door descriptors,
-/// reusing `scratch` buffers across frames for zero steady-state allocations.
+/// `PolymorphicLightInfo` / `PolymorphicLightInfoEx` arrays (used for ReSTIR PT & offline unit tests).
 fn build_analytic_lights_into(
     scratch: &mut AnalyticLightScratch,
     snap: &FrameSnapshot,
@@ -965,20 +1090,17 @@ fn build_analytic_lights_into(
     scratch.cur_owner_pos.clear();
     scratch.owner_counts.clear();
     scratch.moving_lights_active = false;
-    scratch.persisted_tick = scratch.persisted_tick.wrapping_add(1);
-    let prev_eye = scratch.persisted_eye;
-    let cam_jump_d2 = if scratch.persisted_tick > 1 {
+    scratch.eye_tick = scratch.eye_tick.wrapping_add(1);
+    let prev_eye = scratch.prev_eye;
+    let cam_jump_d2 = if scratch.eye_tick > 1 {
         (eye_world[0] - prev_eye[0]).powi(2)
             + (eye_world[1] - prev_eye[1]).powi(2)
             + (eye_world[2] - prev_eye[2]).powi(2)
     } else {
         0.0
     };
-    if !cam_jump_d2.is_finite() || cam_jump_d2 > 15.0 * 15.0 {
-        scratch.persisted_local_lights.clear();
-    }
     let cam_is_moving = cam_jump_d2.is_finite() && cam_jump_d2 > 0.02 * 0.02;
-    scratch.persisted_eye = eye_world;
+    scratch.prev_eye = eye_world;
     let lights = &mut scratch.lights;
     let lights_ex = &mut scratch.lights_ex;
     let hashes = &mut scratch.hashes;
@@ -989,8 +1111,6 @@ fn build_analytic_lights_into(
     let prev_owner_pos = &scratch.prev_owner_pos;
     let cur_owner_pos = &mut scratch.cur_owner_pos;
     let owner_counts = &mut scratch.owner_counts;
-    let persisted_local_lights = &mut scratch.persisted_local_lights;
-    let cur_tick = scratch.persisted_tick;
     let moving_lights_active = &mut scratch.moving_lights_active;
 
     const SUN_DIST: f32 = 600.0;
@@ -1042,7 +1162,6 @@ fn build_analytic_lights_into(
     // (0-frame lag, 0 `copy_eye` drift, 0 teleported spotlights onto walls while walking).
     let combined_locals: Vec<(super::rage_decode::RageLocalLight, bool, Option<[f32; 3]>)> =
         snap.local_lights.iter().map(|pl| (*pl, false, None)).collect();
-    persisted_local_lights.clear();
     // Count shared owners across the ENTIRE `combined_locals` (live + persisted) so frustum-culling
     // a sibling MLO lamp during 360-degree rotation NEVER toggles `owner_shared` (`2 <-> 1`) and
     // wipes NEE-AT `p2c` temporal feedback history!
@@ -2721,7 +2840,6 @@ fn run_frame_inner(
         engine.prev_post_stage9_valid = false;
         engine.prev_post_stage9_pre_exp = 0.0;
         engine.last_water_sun_ctx = None;
-        engine.light_scratch.persisted_local_lights.clear();
         engine.lights_baker.reset_history();
         tracing::info!(
             mode = ?mode,
@@ -2827,11 +2945,19 @@ fn run_frame_inner(
     }
 
     // Run official upstream EnvMapImportanceSamplingBaker (used by both NEE-AT and ReSTIR DI/PT)
-    // + LightsBaker::UpdateBegin (skipped in ReSTIR PT, which reads `RtxdiPass` light buffers directly!).
-    build_analytic_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
-    let (light_clips_off, light_clips_count) =
-        engine.persistent.write_light_clips(ring, &engine.light_scratch.light_clips);
-    engine.light_scratch.last_light_clips_count = light_clips_count;
+    // + LightsBaker::UpdateBegin (100% GPU-native Frame-N local light builder; skipped only in ReSTIR PT).
+    let (light_clips_off, lod_clips_count, light_clips_count) = if !restir.use_pt() {
+        build_sun_and_lod_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
+        let (off, lod_cnt) = engine.persistent.write_light_clips(ring, &engine.light_scratch.lod_clips);
+        let total_clips = super::lights_baker::GPU_LOCAL_SLOTS + lod_cnt;
+        engine.light_scratch.last_light_clips_count = total_clips;
+        (off, lod_cnt, total_clips)
+    } else {
+        build_analytic_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
+        let (off, cnt) = engine.persistent.write_light_clips(ring, &engine.light_scratch.light_clips);
+        engine.light_scratch.last_light_clips_count = cnt;
+        (off, 0, cnt)
+    };
     // Bind GTA VI's live shader-visible descriptor heap ONCE for the entire RTXPT v2 pass graph
     // (`EnvMapIS`, `LightsBaker`, `OMMBake`, `BuildLayers`, `SHaRC`, `Fill`, `RTXDI`, `SkyHandoff`, `SyncHdr`),
     // eliminating 3-4 `SetDescriptorHeaps` WFI GPU stalls per frame!
@@ -2945,7 +3071,7 @@ fn run_frame_inner(
             write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + 15));
         }
         if !restir.use_pt() {
-            let lp_base = engine.lights_baker.patch_live_srv_slot(ring);
+            let lp_base = engine.lights_baker.local_live_srv_slot(ring);
             if let (Some(lr), Some(lc)) = (&snap.live_light_recs, &snap.live_light_cols) {
                 write_raw_srv(device, &lr.resource, lr.offset, lr.size, view_heap.cpu(lp_base));
                 write_raw_srv(device, &lc.resource, lc.offset, lc.size, view_heap.cpu(lp_base + 1));
@@ -2954,6 +3080,12 @@ fn run_frame_inner(
             } else {
                 write_null_raw_srv(device, view_heap.cpu(lp_base));
                 write_null_raw_srv(device, view_heap.cpu(lp_base + 1));
+            }
+            if let Some(lst) = &snap.live_shadow_tbl {
+                write_raw_srv(device, &lst.resource, lst.offset, lst.size, view_heap.cpu(lp_base + 2));
+                list.keep(&lst.resource);
+            } else {
+                write_null_raw_srv(device, view_heap.cpu(lp_base + 2));
             }
         }
     }
@@ -2992,11 +3124,22 @@ fn run_frame_inner(
                 enabled: sky_enabled,
             };
             let frozen_live_lights = if is_frozen {
-                snap.live_light_recs.as_ref().zip(snap.live_light_cols.as_ref())
+                snap.live_light_recs
+                    .as_ref()
+                    .zip(snap.live_light_cols.as_ref())
+                    .map(|(lr, lc)| (lr, lc, snap.live_shadow_tbl.as_ref()))
             } else {
                 None
             };
             let live_eye_delta = compute_live_eye_delta(snap.live_light_compute_eye, eye_world);
+            let gpu_local_args = super::lights_baker::GpuLocalLightArgs {
+                has_live_recs: snap.live_light_recs.is_some() && snap.live_light_cols.is_some(),
+                has_shadow_tbl: snap.live_shadow_tbl.is_some(),
+                cam_is_moving: engine.light_scratch.cam_is_moving,
+                pre_exp,
+                eye_world,
+                live_eye_delta,
+            };
             if let Err(e) = engine.lights_baker.update_begin(
                 list,
                 device,
@@ -3008,15 +3151,14 @@ fn run_frame_inner(
                 s48_rep_scale,
                 env_updated,
                 nee_mode,
-                &engine.light_scratch.lights,
-                &engine.light_scratch.lights_ex,
-                &engine.light_scratch.hashes,
-                &engine.light_scratch.patch_meta,
-                eye_world,
-                live_eye_delta,
+                engine.light_scratch.sun_light,
+                &engine.light_scratch.lod_lights,
+                &engine.light_scratch.lod_lights_ex,
+                &engine.light_scratch.lod_hashes,
+                gpu_local_args,
                 &engine.persistent.light_clips_buf,
                 light_clips_off,
-                light_clips_count,
+                lod_clips_count,
                 &engine.persistent.light_clips_gpu,
                 frozen_live_lights,
                 Some(emissive_extract_args),
@@ -3592,6 +3734,15 @@ fn run_frame_inner(
                     super::lights_baker::EMISSIVE_HASH_SIZE,
                     16,
                     slot_cpu(OFF_MAT_TABLES + 16),
+                );
+            } else if i == 17 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.compact_refl_lights,
+                    0,
+                    super::lights_baker::COMPACT_REFL_LIGHTS_ELEMS,
+                    16,
+                    slot_cpu(OFF_MAT_TABLES + 17),
                 );
             } else {
                 write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
@@ -5782,64 +5933,15 @@ pub(crate) fn record_water_reflections(
     ]);
     {
         let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
-        let loc_shift = snap.local_lights_copy_eye.and_then(|ce| {
-            let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
-            let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-            (s2.is_finite() && s2 < 2500.0).then_some(s)
-        });
+        // Local 512B lights are built 100% on the GPU into `t_LiveReflLights[1025..]` (`t66`).
+        // Here we only pack distant 92B LOD lights (`> 1 m`, e.g. 137.5 m dock pilings in `night-deck`).
         let lod_shift = snap.lod_lights_copy_eye.and_then(|ce| {
             let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
             let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
             (s2.is_finite() && s2 < 2500.0).then_some(s)
         });
         scratch.water_lights.clear();
-        scratch.local_grid.clear();
         let water_lights = &mut scratch.water_lights;
-        let local_grid = &mut scratch.local_grid;
-        for pl in &snap.local_lights {
-            if (pl.flags_r18 & 0x0002_0000) != 0 {
-                continue; // skip character-only rig lights on water reflections
-            }
-            let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
-            let is_world = eye_len2 > 250_000.0 && {
-                let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
-                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
-            };
-            let pos = if is_world {
-                [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
-            } else if let Some(sh) = loc_shift {
-                [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
-            } else {
-                pl.pos_raw
-            };
-            let d2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-            if !d2.is_finite() || d2 > 260.0 * 260.0 || d2 < 0.04 {
-                continue;
-            }
-            local_grid.insert(pos);
-            let inv_rmax_sq = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
-            let col = pl.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
-            let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
-            if lum <= 1e-4 {
-                continue;
-            }
-            let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
-                let co = pl.outer_cos.clamp(-0.99, 0.995);
-                let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
-                (pl.dir, co, 1.0 / (ci - co).max(1e-3))
-            } else {
-                ([0.0, 0.0, 0.0], -1.0, 0.0)
-            };
-            let score = (lum * pl.r_max) / (d2 + 25.0);
-            water_lights.push((
-                score,
-                [
-                    pos[0], pos[1], pos[2], inv_rmax_sq,
-                    col[0], col[1], col[2], cos_o,
-                    dir[0], dir[1], dir[2], inv_cd,
-                ],
-            ));
-        }
         for ll in &snap.lod_lights {
             let raw_d2 = ll.pos_raw[0] * ll.pos_raw[0] + ll.pos_raw[1] * ll.pos_raw[1] + ll.pos_raw[2] * ll.pos_raw[2];
             let is_world = eye_len2 > 250_000.0 && {
@@ -5855,9 +5957,6 @@ pub(crate) fn record_water_reflections(
             };
             let d2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
             if !d2.is_finite() || d2 > 260.0 * 260.0 || d2 < 1.0 {
-                continue;
-            }
-            if local_grid.has_within_2m(pos) {
                 continue;
             }
             let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
@@ -5990,6 +6089,15 @@ pub(crate) fn record_water_reflections(
                 };
                 // SAFETY: valid device and descriptor heap slot.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(mat_off + i)) };
+            } else if i == 17 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.compact_refl_lights,
+                    0,
+                    super::lights_baker::COMPACT_REFL_LIGHTS_ELEMS,
+                    16,
+                    slot_cpu(mat_off + 17),
+                );
             } else {
                 write_null_raw_srv(device, slot_cpu(mat_off + i));
             }
@@ -6036,6 +6144,7 @@ pub(crate) fn record_water_reflections(
     }
     write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(0));
     tlas.keep_on(list);
+    list.keep(&engine.lights_baker.compact_refl_lights);
     if let Some(ref routing) = snap.routing {
         write_raw_srv(device, &routing.resource, routing.offset, routing.size, slot_cpu(1));
         list.keep(&routing.resource);
@@ -6481,111 +6590,106 @@ pub(crate) fn record_glass_reflections(
         [1.0, 1.0, 1.0]
     };
     gparams.extend_from_slice(&[0.0, glass_int_tint[0], glass_int_tint[1], glass_int_tint[2]]);
-    // Pack up to 64 nearby local lights (live + persisted nearby/interior lights so lamps behind
-    // the camera don't pop in/out of glass reflections!), fixing Leonida `cam_shift`, spot
-    // `emitter_shift`, and packing `noShadow` (`shadow_strength == 0 || shadow_idx == 511`) into
-    // `packed_gate` bit 2 (`+40.0`) so unshadowed under-cabinet bulbs never clip their cabinet lip!
-    let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
-    let cam_shift = snap.local_lights_copy_eye.and_then(|ce| {
-        let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
-        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-        (s2.is_finite() && s2 < 2500.0).then_some(s)
-    });
-    let mut glass_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3])> =
-        Vec::with_capacity(snap.local_lights.len());
-    for pl in &snap.local_lights {
-        if (pl.flags_r18 & 0x0002_0000) != 0 {
-            continue;
-        }
-        let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
-        let is_world_pos = eye_len2 > 250_000.0 && {
-            let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
-            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
-        };
-        let mut pos_rel = if is_world_pos {
-            [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
-        } else if let Some(sh) = cam_shift {
-            [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
-        } else {
-            pl.pos_raw
-        };
-        if pl.kind == 1 && pl.emitter_shift > 1e-4 {
-            pos_rel[0] += pl.dir[0] * pl.emitter_shift;
-            pos_rel[1] += pl.dir[1] * pl.emitter_shift;
-            pos_rel[2] += pl.dir[2] * pl.emitter_shift;
-        }
-        glass_lights.push((*pl, pos_rel));
-    }
+    // In all standard modes (`!restir.use_pt()`), `V2GlassReflCS` reads 100% GPU-built Frame-N
+    // local lights directly from `t_LiveReflLights[513..]` (`t66`) with exact `clipIdxPlusOne = s + 1`,
+    // zero CPU readback, and zero `glass_clip_lookup` matching! Only ReSTIR PT falls back to CPU packing.
     let mut packed_lights = 0u32;
-    for (pl, pos_rel) in &glass_lights {
-        if packed_lights >= 64 { break; }
-        let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
-        if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
-        let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
-        // Match `execute.rs:1348..1441` exact radiant intensity scaling (`w58 * 4 * hw * hh / PI`
-        // for `kind == 3` Rect area lights, `w58 * r_raw^2` for Point/Spot/Capsule) instead of
-        // ignoring `w58 * Area / PI` on Rect lights (which made window rect lights PIx too bright!).
-        let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
-        let flux_scale = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 {
-            let hw = pl.hs_lo.clamp(0.01, 50.0);
-            let hh = pl.hs_hi.clamp(0.01, 50.0);
-            (w58 * 4.0 * hw * hh / std::f32::consts::PI).clamp(0.01, 100.0)
-        } else {
-            let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 {
-                pl.raw_radius
-            } else {
-                pl.radius.clamp(0.015, 0.85)
+    if super::restir_mode().use_pt() {
+        let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
+        let cam_shift = snap.local_lights_copy_eye.and_then(|ce| {
+            let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
+            let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+            (s2.is_finite() && s2 < 2500.0).then_some(s)
+        });
+        let mut glass_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3])> =
+            Vec::with_capacity(snap.local_lights.len());
+        for pl in &snap.local_lights {
+            if (pl.flags_r18 & 0x0002_0000) != 0 {
+                continue;
+            }
+            let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
+            let is_world_pos = eye_len2 > 250_000.0 && {
+                let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
             };
-            (w58 * r_raw * r_raw).clamp(0.01, 100.0)
-        };
-        let col = [
-            (pl.color_intensity[0] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-            (pl.color_intensity[1] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-            (pl.color_intensity[2] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-        ];
-        if col[0] + col[1] + col[2] < 1e-4 { continue; }
-        let is_capsule = pl.kind == 2 && pl.shadow_hi > 0.01;
-        let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
-            let co = pl.outer_cos.clamp(-0.99, 0.995);
-            let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
-            (pl.dir, co, 1.0 / (ci - co).max(1e-3))
-        } else if is_capsule {
-            // Capsule tube (`kind == 2`): `lw2.xyz = unit axis`, `lw2.w = halfLen`.
-            (pl.dir, -1.0, 0.5 * pl.shadow_hi)
-        } else if pl.kind == 3 {
-            // One-sided Rect area light (`li=6`/`li=9`/`li=11` window portals): Lambertian cosine
-            // falloff in the `+pl.dir` forward hemisphere (`cos_o = 0.0`, `inv_cd = 1.0`).
-            (pl.dir, 0.0, 1.0)
-        } else {
-            ([0.0, 0.0, 0.0], -1.0, 0.0)
-        };
-        let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
-        let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
-        let r18_gate = pack_glass_light_gate(pl.flags_r18, no_shadow, is_capsule) as f32;
-        let clip_idx_plus_one = scratch
-            .glass_clip_lookup
-            .iter()
-            .find(|(s, p, _)| {
-                (*s == pl.slot_idx && {
-                    let dx = p[0] - pos_rel[0];
-                    let dy = p[1] - pos_rel[1];
-                    let dz = p[2] - pos_rel[2];
-                    dx * dx + dy * dy + dz * dz < 1.5 * 1.5
-                }) || {
-                    let dx = p[0] - pos_rel[0];
-                    let dy = p[1] - pos_rel[1];
-                    let dz = p[2] - pos_rel[2];
-                    dx * dx + dy * dy + dz * dz < 0.25 * 0.25
-                }
-            })
-            .map_or(0u32, |(_, _, c)| *c);
-        gparams.extend_from_slice(&[
-            pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
-            col[0], col[1], col[2], cos_o + r18_gate * 10.0,
-            dir[0], dir[1], dir[2], inv_cd,
-            f32::from_bits(clip_idx_plus_one), 0.0, 0.0, 0.0,
-        ]);
-        packed_lights += 1;
+            let mut pos_rel = if is_world_pos {
+                [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
+            } else if let Some(sh) = cam_shift {
+                [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
+            } else {
+                pl.pos_raw
+            };
+            if pl.kind == 1 && pl.emitter_shift > 1e-4 {
+                pos_rel[0] += pl.dir[0] * pl.emitter_shift;
+                pos_rel[1] += pl.dir[1] * pl.emitter_shift;
+                pos_rel[2] += pl.dir[2] * pl.emitter_shift;
+            }
+            glass_lights.push((*pl, pos_rel));
+        }
+        for (pl, pos_rel) in &glass_lights {
+            if packed_lights >= 64 { break; }
+            let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
+            if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
+            let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
+            let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
+            let flux_scale = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 {
+                let hw = pl.hs_lo.clamp(0.01, 50.0);
+                let hh = pl.hs_hi.clamp(0.01, 50.0);
+                (w58 * 4.0 * hw * hh / std::f32::consts::PI).clamp(0.01, 100.0)
+            } else {
+                let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 {
+                    pl.raw_radius
+                } else {
+                    pl.radius.clamp(0.015, 0.85)
+                };
+                (w58 * r_raw * r_raw).clamp(0.01, 100.0)
+            };
+            let col = [
+                (pl.color_intensity[0] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
+                (pl.color_intensity[1] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
+                (pl.color_intensity[2] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
+            ];
+            if col[0] + col[1] + col[2] < 1e-4 { continue; }
+            let is_capsule = pl.kind == 2 && pl.shadow_hi > 0.01;
+            let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
+                let co = pl.outer_cos.clamp(-0.99, 0.995);
+                let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
+                (pl.dir, co, 1.0 / (ci - co).max(1e-3))
+            } else if is_capsule {
+                (pl.dir, -1.0, 0.5 * pl.shadow_hi)
+            } else if pl.kind == 3 {
+                (pl.dir, 0.0, 1.0)
+            } else {
+                ([0.0, 0.0, 0.0], -1.0, 0.0)
+            };
+            let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
+            let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
+            let r18_gate = pack_glass_light_gate(pl.flags_r18, no_shadow, is_capsule) as f32;
+            let clip_idx_plus_one = scratch
+                .glass_clip_lookup
+                .iter()
+                .find(|(s, p, _)| {
+                    (*s == pl.slot_idx && {
+                        let dx = p[0] - pos_rel[0];
+                        let dy = p[1] - pos_rel[1];
+                        let dz = p[2] - pos_rel[2];
+                        dx * dx + dy * dy + dz * dz < 1.5 * 1.5
+                    }) || {
+                        let dx = p[0] - pos_rel[0];
+                        let dy = p[1] - pos_rel[1];
+                        let dz = p[2] - pos_rel[2];
+                        dx * dx + dy * dy + dz * dz < 0.25 * 0.25
+                    }
+                })
+                .map_or(0u32, |(_, _, c)| *c);
+            gparams.extend_from_slice(&[
+                pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
+                col[0], col[1], col[2], cos_o + r18_gate * 10.0,
+                dir[0], dir[1], dir[2], inv_cd,
+                f32::from_bits(clip_idx_plus_one), 0.0, 0.0, 0.0,
+            ]);
+            packed_lights += 1;
+        }
     }
     gparams[header_idx] = f32::from_bits(packed_lights);
     // Append live `5dc3b25986622949` ocean optical parameters (`cb27` near/far bounds + `cb14`
@@ -6727,6 +6831,15 @@ pub(crate) fn record_glass_reflections(
                 };
                 // SAFETY: valid device and descriptor heap slot.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(mat_off + m)) };
+            } else if m == 17 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.compact_refl_lights,
+                    0,
+                    super::lights_baker::COMPACT_REFL_LIGHTS_ELEMS,
+                    16,
+                    slot_cpu(mat_off + 17),
+                );
             } else {
                 write_null_raw_srv(device, slot_cpu(mat_off + m));
             }
@@ -6748,6 +6861,7 @@ pub(crate) fn record_glass_reflections(
     let mut inst_offset_count = 0u32;
     write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(0));
     tlas.keep_on(list);
+    list.keep(&engine.lights_baker.compact_refl_lights);
     if let Some(ref rt) = snap.routing {
         write_raw_srv(device, &rt.resource, rt.offset, rt.size, slot_cpu(1));
         list.keep(&rt.resource);

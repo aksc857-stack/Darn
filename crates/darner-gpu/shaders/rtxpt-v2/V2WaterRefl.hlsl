@@ -1250,19 +1250,48 @@ inline void TraceWaterRadianceSample(
                 }
             }
         }
-        // Active local (512B, including persisted nearby lamps) + distant LOD (92B) lights packed in `t_CloudShadowParams[7..]`.
+        // Active local (512B, 100% GPU-built Frame-N in `t_LiveReflLights` at `t66`) + distant LOD (92B)
+        // lights packed in `t_CloudShadowParams[7..]`.
         bool hasGlassClips = !clampHorizon && ((g_MiniConst.params2.z & 4194304u) != 0u);
         uint lightStride = hasGlassClips ? 4u : 3u;
-        uint waterLightCount = min(asuint(t_CloudShadowParams[6].x), 128u);
+        uint paramLightCount = min(asuint(t_CloudShadowParams[6].x), 128u);
+        uint gpuLocalCount = !clampHorizon
+            ? min(asuint(t_LiveReflLights[0].x), 128u)
+            : min(asuint(t_LiveReflLights[0].y), 128u);
+        bool useGpuGlass = !clampHorizon && (paramLightCount == 0u) && (gpuLocalCount > 0u);
+        uint waterLightCount = !clampHorizon
+            ? (useGpuGlass ? gpuLocalCount : paramLightCount)
+            : (gpuLocalCount + paramLightCount);
         g_DarnerPathInteriorWeight = hitIntW;
         [loop]
         for (uint li = 0u; li < waterLightCount; ++li)
         {
-            uint base = 7u + li * lightStride;
-            float4 lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
-            float4 lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*(r18Gate | noShadow<<2 | isCapsule<<3)
-            float4 lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (or capsule axis), w = invConeDelta (or capsule halfLen)
-            uint clipIdx = hasGlassClips ? asuint(t_CloudShadowParams[base + 3u].x) : 0u;
+            float4 lw0, lw1, lw2;
+            uint clipIdx = 0u;
+            if (useGpuGlass)
+            {
+                uint base = 513u + li * 4u;
+                lw0 = t_LiveReflLights[base + 0u];
+                lw1 = t_LiveReflLights[base + 1u];
+                lw2 = t_LiveReflLights[base + 2u];
+                clipIdx = hasGlassClips ? asuint(t_LiveReflLights[base + 3u].x) : 0u;
+            }
+            else if (clampHorizon && li < gpuLocalCount)
+            {
+                uint base = 1025u + li * 3u;
+                lw0 = t_LiveReflLights[base + 0u];
+                lw1 = t_LiveReflLights[base + 1u];
+                lw2 = t_LiveReflLights[base + 2u];
+            }
+            else
+            {
+                uint pIdx = clampHorizon ? (li - gpuLocalCount) : li;
+                uint base = 7u + pIdx * lightStride;
+                lw0 = t_CloudShadowParams[base + 0u]; // xyz = posRel, w = invRmaxSq
+                lw1 = t_CloudShadowParams[base + 1u]; // rgb = colorIntPreExp, w = cosOuter + 10*(r18Gate | noShadow<<2 | isCapsule<<3)
+                lw2 = t_CloudShadowParams[base + 2u]; // xyz = dir (or capsule axis), w = invConeDelta (or capsule halfLen)
+                clipIdx = hasGlassClips ? asuint(t_CloudShadowParams[base + 3u].x) : 0u;
+            }
             float gateF = floor((lw1.w + 2.0f) * 0.1f);
             uint packedGate = (gateF > 0.5f) ? (uint)gateF : 0u;
             uint r18Gate = packedGate & 3u;
@@ -1442,11 +1471,24 @@ inline void TraceWaterRadianceSample(
                     [loop]
                     for (uint li2 = 0u; li2 < b2Lights; ++li2)
                     {
-                        uint base2 = 7u + li2 * lightStride;
-                        float4 lw0 = t_CloudShadowParams[base2 + 0u];
-                        float4 lw1 = t_CloudShadowParams[base2 + 1u];
-                        float4 lw2 = t_CloudShadowParams[base2 + 2u];
-                        uint cIdx2 = hasGlassClips ? asuint(t_CloudShadowParams[base2 + 3u].x) : 0u;
+                        float4 lw0, lw1, lw2;
+                        uint cIdx2 = 0u;
+                        if (useGpuGlass)
+                        {
+                            uint base2 = 513u + li2 * 4u;
+                            lw0 = t_LiveReflLights[base2 + 0u];
+                            lw1 = t_LiveReflLights[base2 + 1u];
+                            lw2 = t_LiveReflLights[base2 + 2u];
+                            cIdx2 = hasGlassClips ? asuint(t_LiveReflLights[base2 + 3u].x) : 0u;
+                        }
+                        else
+                        {
+                            uint base2 = 7u + li2 * lightStride;
+                            lw0 = t_CloudShadowParams[base2 + 0u];
+                            lw1 = t_CloudShadowParams[base2 + 1u];
+                            lw2 = t_CloudShadowParams[base2 + 2u];
+                            cIdx2 = hasGlassClips ? asuint(t_CloudShadowParams[base2 + 3u].x) : 0u;
+                        }
                         float gF2 = floor((lw1.w + 2.0f) * 0.1f);
                         uint pG2 = (gF2 > 0.5f) ? (uint)gF2 : 0u;
                         bool skipS2 = (pG2 & 4u) != 0u;
@@ -2250,7 +2292,11 @@ inline bool GlassRayHitsMloShell(float3 originW, float3 dir, float maxT)
     uray.Direction = dir;
     uray.TMin = 0.05f;
     uray.TMax = maxT;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> uq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> uq;
+#endif
     uq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, uray);
     while (uq.Proceed())
     {
@@ -2306,7 +2352,11 @@ inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN, bool camI
     fray.Direction = glassN;
     fray.TMin = 0.0f;
     fray.TMax = 6.0f;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> fq;
+#else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> fq;
+#endif
     fq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xC8u, fray);
     while (fq.Proceed())
     {

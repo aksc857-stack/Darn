@@ -132,6 +132,39 @@ impl<'a> V2List<'a> {
         unsafe { self.list.Barrier(&[group]) };
     }
 
+    /// Emits a full Acceleration-Structure build/copy + compute/copy Enhanced Barrier
+    /// (`BUILD_RAYTRACING_ACCELERATION_STRUCTURE` + `COPY_RAYTRACING_ACCELERATION_STRUCTURE`
+    /// + `ALL` memory) required around `BuildRaytracingAccelerationStructure` / `CopyRaytracingAccelerationStructure`
+    /// (legacy UAV/buffer barriers do NOT sync AS builds under Enhanced Barriers!).
+    pub(crate) fn as_build_barrier(&self) {
+        let structures = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        };
+        let memory = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let all = [memory, structures];
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: all.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        };
+        // SAFETY: `self.list` is open and `all` lives for this call.
+        unsafe { self.list.Barrier(&[group]) };
+    }
+
     /// Emits a full copy+compute+raytracing memory barrier via Enhanced Barriers.
     pub(crate) fn memory_barrier(&self) {
         let barrier = D3D12_GLOBAL_BARRIER {
@@ -768,6 +801,18 @@ pub(crate) mod tlas {
         s.latest_near.clone()
     }
 
+    /// Returns true if `gpu_va` is GTA VI's Near `SceneBVH` (whose `inst_contrib` indexes `t_RageRouting`),
+    /// excluding `FarSceneBVH` and tiny secondary enclosure TLASes.
+    #[inline]
+    pub(crate) fn is_near_tlas(gpu_va: u64, instance_count: u32) -> bool {
+        if gpu_va == 0 || instance_count == 0 {
+            return false;
+        }
+        let hero = HERO_VA_ATOMIC.load(Ordering::Relaxed);
+        let far = FAR_VA_ATOMIC.load(Ordering::Relaxed);
+        hero == gpu_va || (hero == 0 && gpu_va != far && instance_count >= 256)
+    }
+
     pub(crate) fn latest_far_top_level_gpu() -> Option<u64> {
         let va = FAR_VA_ATOMIC.load(Ordering::Relaxed);
         (va != 0).then_some(va)
@@ -797,9 +842,18 @@ pub(crate) mod tlas {
         *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
     }
 
-    /// Installs a baked DXR 1.2 Hardware OMM replacement BLAS into `Rays`'s GPU override table.
+    /// Checks whether `title_blas_va` is still live with the exact same `pool_gpu` slice.
+    pub(crate) fn is_omm_blas_live(title_blas_va: u64, pool_gpu: u64) -> bool {
+        let Some(m) = OMM_TABLE.get() else { return false };
+        let tbl = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tbl.is_some_and(|t| t.is_live(title_blas_va, pool_gpu))
+    }
+
+    /// Installs a baked DXR 1.2 Hardware OMM replacement BLAS into `Rays`'s GPU override table,
+    /// verifying atomically that `title_blas_va` still owns `expected_pool_gpu`.
     pub(crate) fn install_omm_blas(
         title_blas_va: u64,
+        expected_pool_gpu: u64,
         omm_blas_res: ID3D12Resource,
         omm_blas_gpu: u64,
         omm_array_res: ID3D12Resource,
@@ -807,7 +861,7 @@ pub(crate) mod tlas {
         let Some(m) = OMM_TABLE.get() else { return false };
         let tbl = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tbl) = tbl else { return false };
-        if tbl.install(title_blas_va, omm_blas_res, omm_blas_gpu, omm_array_res) {
+        if tbl.install(title_blas_va, expected_pool_gpu, omm_blas_res, omm_blas_gpu, omm_array_res) {
             BOTTOMS_GEN.fetch_add(1, Ordering::AcqRel);
             true
         } else {

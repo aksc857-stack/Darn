@@ -629,8 +629,9 @@ fn commit_profile_values(m: u8, r: u8, n: u8, new_preset: u8, new_sub: u8, log_s
         execute::reset_stage3_pending();
     }
     if (prev.0 == 0) != (m == 0) {
-        // Switching Stock <-> RTXPT v2: rebuild TLAS bottom table so Stock uses native BLASes
-        // and RTXPT v2 uses DXR 1.2 OMM BLASes.
+        // Switching Stock <-> RTXPT v2: flush stale pre-switch OMM queues and rebuild TLAS bottom table
+        // so Stock uses native BLASes and RTXPT v2 uses fresh Frame-N DXR 1.2 OMM BLASes.
+        omm_baker::on_mode_switch();
         bridge::tlas::bump_bottoms_for_mode_switch();
     }
     if log_switch && prev != (m, r, n, new_preset, new_sub) {

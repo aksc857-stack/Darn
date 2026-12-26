@@ -18,7 +18,7 @@ pub(crate) const RP_UAV_DEBUG_OUT: u32 = 9; // u126 (1 UAV — `u_DebugOut` in `
 pub(crate) const RP_MAT_TABLES: u32 = 11; // t49..t63 (Stage-2 GPU mat tables, FarSceneBVH, WaterTrans2D, Stencil, InteriorMask, Hair LUT1/3/4/5)
 
 pub(crate) const SRV_TABLE_COUNT: u32 = 43;
-pub(crate) const MAT_TABLES_COUNT: u32 = 17; // t49..t55 mat tables, t56 FarSceneBVH, t57 WaterTrans2D, t58 Stencil, t59 InteriorMask, t60..t63 Hair LUT1/3/4/5, t64 LiveInvPreExp, t65 EmissiveGeomHash
+pub(crate) const MAT_TABLES_COUNT: u32 = 18; // t49..t55 mat tables, t56 FarSceneBVH, t57 WaterTrans2D, t58 Stencil, t59 InteriorMask, t60..t63 Hair LUT1/3/4/5, t64 LiveInvPreExp, t65 EmissiveGeomHash, t66 LiveReflLights
 pub(crate) const UAV_OUT_COUNT: u32 = 9;
 pub(crate) const UAV_LIGHT_FB_COUNT: u32 = 2;
 pub(crate) const UAV_LAYERS_COUNT: u32 = 6;
