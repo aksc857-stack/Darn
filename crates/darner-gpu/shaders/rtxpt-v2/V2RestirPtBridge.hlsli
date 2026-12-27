@@ -913,7 +913,7 @@ inline RAB_RayPayload PtTraceScatterRay(RayDesc ray, bool isSpecular)
         rp.objToWorld = rq.CommittedObjectToWorld3x4();
         g_DarnerScatterBlockedInteriorSky = false;
         g_DarnerPathOriginW = ray.Origin + ray.Direction * rp.committedRayT;
-        uint hitRoom = RageReadSecondaryRoomId(rp.instanceIndex);
+        uint hitRoom = RageReadSecondaryRoomIdFromInstId(rp.instanceID);
         if (exitedExterior)
         {
             g_DarnerPathInMloRoom = (hitRoom != 0u);

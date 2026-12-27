@@ -598,6 +598,7 @@ struct Engine {
     finalize_ring_base_slots: [u32; RING_SLOTS],
     finalize_ring_per_res_gen: [u64; RING_SLOTS],
     stage3_carry: std::collections::VecDeque<Stage3CarryState>,
+    cam_mlo_probe_ready: bool,
     gbuf_slot_extra3: Option<usize>,
     gbuf_slot_extra4: Option<usize>,
     gbuf_slot_wetness: Option<usize>,
@@ -2488,6 +2489,7 @@ fn run_frame_inner(
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
                 stage3_carry: std::collections::VecDeque::with_capacity(4),
+                cam_mlo_probe_ready: false,
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,
                 gbuf_slot_wetness: None,
@@ -3328,6 +3330,10 @@ fn run_frame_inner(
                 seen_cpu_start,
                 seen_inc,
                 base_slot,
+                srv_off: super::root_sig::OFF_SRV,
+                mat_tables_off: super::root_sig::OFF_MAT_TABLES,
+                patch_shadow_cards: true,
+                patch_inv_pre_exp: true,
                 local_srv_base: Some(engine.lights_baker.local_live_srv_slot(ring)),
                 patch_live_lights: !using_s3_direct_lights,
                 fallback_cube: engine.persistent.fallback_cube.clone(),
@@ -4249,6 +4255,7 @@ fn run_frame_inner(
         list.raw().Dispatch(1, 1, 1);
         super::bridge::emit_enhanced_from_legacy(list, &[uav_barrier(&engine.persistent.probe_gpu)]);
     }
+    engine.cam_mlo_probe_ready = true;
 
     if mode == Mode::Reference {
         // Run unbiased NEE-AT `LightsBaker::UpdateEnd` so indoor lamps & outdoor sun/sky are both
@@ -5832,6 +5839,7 @@ pub(crate) fn record_water_reflections(
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
                 stage3_carry: std::collections::VecDeque::with_capacity(4),
+                cam_mlo_probe_ready: false,
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,
                 gbuf_slot_wetness: None,
@@ -6366,8 +6374,6 @@ pub(crate) fn record_water_reflections(
         }
     }
 
-    // Native: `Recorder::aside` executes in strict submission order, so no submit patch needed.
-
     write_tex2d_uav(device, &fr.water_refl_hist[curr_w_hist_idx], DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(uav_off + 0));
     write_tex2d_uav(device, water_refl_uav, DXGI_FORMAT_R32_UINT, slot_cpu(uav_off + 3));
     write_tex2d_uav(device, &fr.water_hit_t, DXGI_FORMAT_R16_FLOAT, slot_cpu(uav_off + 4));
@@ -6393,6 +6399,27 @@ pub(crate) fn record_water_reflections(
     ];
 
     super::bridge::cardzone_own(list, "layer: RTXPT v2 WaterRefl");
+    if !super::freeze::is_frozen() && list.list_name() != 0 {
+        let seen_cpu_start = view_heap.cpu(0).ptr;
+        let seen_inc = view_heap.cpu(1).ptr - seen_cpu_start;
+        frame_inputs::register_submit_patch(
+            list.list_name(),
+            frame_inputs::SubmitPatchTarget {
+                device: device.clone(),
+                seen_cpu_start,
+                seen_inc,
+                base_slot,
+                srv_off: 0,
+                mat_tables_off: mat_off,
+                patch_shadow_cards: true,
+                patch_inv_pre_exp: false,
+                local_srv_base: None,
+                patch_live_lights: false,
+                fallback_cube: engine.persistent.fallback_cube.clone(),
+                omm_patches: Vec::new(),
+            },
+        );
+    }
     list.keep(water_refl_uav);
     // SAFETY: open command list, live resources, valid heap and pipeline.
     unsafe {
@@ -6785,6 +6812,30 @@ pub(crate) fn record_glass_reflections(
         for u in 0..super::root_sig::UAV_PROBE_COUNT {
             write_null_uav_buf(device, slot_cpu(uav_off + u));
         }
+        {
+            let pdesc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (PROBE_BYTES / 4) as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live probe buffer and valid heap slot; lets `V2GlassReflCS` read Stage-3's
+            // already-computed `V2CamMloProbeCS` result at `u_ProbeBuffer[252]`.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &engine.persistent.probe_gpu,
+                    None::<&ID3D12Resource>,
+                    Some(&pdesc),
+                    slot_cpu(uav_off + 2),
+                );
+            }
+        }
         for m in 0..MAT_TABLES_COUNT {
             if m == 8 || m == 10 || m == 11 || m == 18 {
                 write_null_tex2d_srv(device, slot_cpu(mat_off + m));
@@ -7035,7 +7086,30 @@ pub(crate) fn record_glass_reflections(
         }
     }
 
-    // Native: `Recorder::aside` executes in strict submission order, so no submit patch needed.
+    // Patch TLAS/routing/instances/attributes/positions/sky/clouds/mat-tables in exact GPU submission
+    // order (`on_list_submit`) so parallel recording threads never feed mismatched Frame N-1/N+1 buffers!
+    if !super::freeze::is_frozen() && list.list_name() != 0 {
+        let seen_cpu_start = view_heap.cpu(0).ptr;
+        let seen_inc = view_heap.cpu(1).ptr - seen_cpu_start;
+        frame_inputs::register_submit_patch(
+            list.list_name(),
+            frame_inputs::SubmitPatchTarget {
+                device: device.clone(),
+                seen_cpu_start,
+                seen_inc,
+                base_slot,
+                srv_off: 0,
+                mat_tables_off: mat_off,
+                patch_shadow_cards: false,
+                patch_inv_pre_exp: false,
+                local_srv_base: None,
+                patch_live_lights: false,
+                fallback_cube: engine.persistent.fallback_cube.clone(),
+                omm_patches: Vec::new(),
+            },
+        );
+    }
+    list.keep(&engine.persistent.probe_gpu);
 
     if let Some((_, _, ref curr_r, ref curr_d)) = glass_hist_pair {
         write_tex2d_uav(device, curr_r, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(uav_off + 0));
@@ -7070,6 +7144,7 @@ pub(crate) fn record_glass_reflections(
         engine.water_frozen_sec = None;
         engine.water_clock_start.elapsed().as_secs_f32()
     };
+    let has_stage3_cam_mlo = engine.cam_mlo_probe_ready;
     let bridge_flags = (u32::from(mode == Mode::Reference) << 4)
         | (u32::from(has_analytic_ocean) << 10)
         | (u32::from(has_far_tlas) << 13)
@@ -7079,7 +7154,8 @@ pub(crate) fn record_glass_reflections(
         | (u32::from(has_glass_refl_hist && glass_hist_pair.is_some()) << 20)
         | (u32::from(has_water_optics) << 21)
         | (1u32 << 22) // stride-4 packed glass lights with `t_RageLightClips` (`t33`) index
-        | (u32::from(has_glass_ssr) << 23); // short-range tabletop SSR (`t22`=prev_post_stage9_hdr, `t23`=depth)
+        | (u32::from(has_glass_ssr) << 23) // short-range tabletop SSR (`t22`=prev_post_stage9_hdr, `t23`=depth)
+        | (u32::from(has_stage3_cam_mlo) << 24); // Stage-3 `V2CamMloProbeCS` result live at `u_ProbeBuffer[252]`
     let mini: [u32; 16] = [
         0, mat_strides[0], mat_strides[1], mat_strides[2],
         exp_ratio.to_bits(), glass_ssr_exp_ratio.to_bits(), 0, 0,

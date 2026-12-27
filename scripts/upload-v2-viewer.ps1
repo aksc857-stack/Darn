@@ -24,7 +24,9 @@ param(
 
     [switch]$RawPng,
 
-    [switch]$NoLocalAvif
+    [switch]$NoLocalAvif,
+
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -83,7 +85,8 @@ function Upload-AssetFile {
     }
 
     try {
-        $uri = "$baseUrl/api/versions/$([Uri]::EscapeDataString($Tag))/assets?scene=$([Uri]::EscapeDataString($Scene))&file=$([Uri]::EscapeDataString($uploadLeaf))&skipIfExists=1$rawQuery"
+        $skipFlag = if ($Force) { "0" } else { "1" }
+        $uri = "$baseUrl/api/versions/$([Uri]::EscapeDataString($Tag))/assets?scene=$([Uri]::EscapeDataString($Scene))&file=$([Uri]::EscapeDataString($uploadLeaf))&skipIfExists=$skipFlag$rawQuery"
         $res = $null
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {

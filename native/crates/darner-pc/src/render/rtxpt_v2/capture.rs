@@ -566,10 +566,10 @@ pub(crate) unsafe fn intercept_dispatch(
                 {
                     used.push(sd);
                 }
-                // SAFETY: caller's contract.
+                // SAFETY: caller's contract; `aside_named` enables submit-order TLAS/routing/attributes patching.
                 unsafe {
-                    rec.aside(&used, |aside_list| {
-                        let v2 = V2List::new(aside_list, &r.device, &r.views);
+                    rec.aside_named(&used, |aside_list, aside_name| {
+                        let v2 = V2List::new_named(aside_list, aside_name, &r.device, &r.views);
                         let mut last_id = u32::MAX;
                         for t in &targets {
                             if t.id == last_id {
@@ -631,10 +631,10 @@ pub(crate) unsafe fn intercept_dispatch(
                 {
                     used.push(sd);
                 }
-                // SAFETY: caller's contract.
+                // SAFETY: caller's contract; `aside_named` enables submit-order TLAS/routing/attributes patching.
                 unsafe {
-                    rec.aside(&used, |aside_list| {
-                        let v2 = V2List::new(aside_list, &r.device, &r.views);
+                    rec.aside_named(&used, |aside_list, aside_name| {
+                        let v2 = V2List::new_named(aside_list, aside_name, &r.device, &r.views);
                         let mut last_id = u32::MAX;
                         for t in &targets {
                             if t.id == last_id {

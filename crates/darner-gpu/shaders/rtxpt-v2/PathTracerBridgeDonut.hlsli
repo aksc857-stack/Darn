@@ -233,16 +233,24 @@ inline float RageReadPrimaryInteriorWeight(uint2 px)
     return RageReadPrimaryInteriorWeightRaw(px);
 }
 
-// Exact retail secondary-hit MLO room id (`t_RageAttributes[attrIdx][+52] & 0x1FFF`).
-inline uint RageReadSecondaryRoomId(uint instanceIndex)
+// Exact retail secondary-hit MLO room id from hardware-baked 24-bit `InstanceID`
+// (`CandidateInstanceID()` / `CommittedInstanceID()` / `InstanceID()`), avoiding racy
+// reads from `t_RageInstances` (`t2`) when Frame N+1 shifts instance indices!
+inline uint RageReadSecondaryRoomIdFromInstId(uint instID)
 {
     uint attrBytes = 0u;
     t_RageAttributes.GetDimensions(attrBytes);
-    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
     uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
     if (attrBase + 56u > attrBytes)
         return 0u;
     return t_RageAttributes.Load(attrBase + 52u) & 0x1FFFu;
+}
+
+// Legacy wrapper when only `instanceIndex` is available (prefer `FromInstId`!).
+inline uint RageReadSecondaryRoomId(uint instanceIndex)
+{
+    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+    return RageReadSecondaryRoomIdFromInstId(instID);
 }
 
 // Watertight MLO shell test (`0xCAu` = `0x80|0x40|0x08|0x02`, matching `V2WaterRefl.hlsl:1644`
@@ -285,7 +293,7 @@ inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool a
                     cq.Abort();
                     break;
                 }
-                if (RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
+                if (RageReadSecondaryRoomIdFromInstId(cq.CandidateInstanceID()) != 0u)
                 {
                     cq.CommitNonOpaqueTriangleHit();
                     cq.Abort();
@@ -297,7 +305,7 @@ inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool a
     if (hitPortal)
         return true;
     return (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        && (RageReadSecondaryRoomId(cq.CommittedInstanceIndex()) != 0u);
+        && (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u);
 }
 
 inline bool RageRayHitsMloShell(float3 originW, float3 dir, float maxT)
@@ -423,14 +431,14 @@ inline bool RageReadPrimaryInMloRoom(
     float interiorW = 0.0f,
     float3 originW = float3(0.0f, 0.0f, 0.0f),
     bool hasOrigin = false,
-    uint instanceIndex = 0xFFFFFFFFu)
+    uint instID = 0xFFFFFFFFu)
 {
 #if defined(NON_PATH_TRACING_PASS) && !defined(DARNER_RTXDI_PASS)
     return false;
 #else
     if (t_CloudShadowParams[8].y > 0.5f && (((t_RageStencil[px].g >> 3u) & 1u) != 0u))
         return true;
-    if (instanceIndex != 0xFFFFFFFFu && RageReadSecondaryRoomId(instanceIndex) != 0u)
+    if (instID != 0xFFFFFFFFu && RageReadSecondaryRoomIdFromInstId(instID) != 0u)
         return true;
     if (hasOrigin && RageIsCameraInSealedMloRoom())
     {
@@ -459,11 +467,10 @@ inline bool RageReadPrimaryInMloRoom(
 
 // Exact retail secondary-hit `interiorWeight` (`2007e47e:001400, 001a5c..001a84`):
 // `roomId = t_RageAttributes[attrIdx][+52] & 0x1FFF; interiorWeight = (roomId != 0) ? attr[+0] : 0.0`.
-inline float RageReadSecondaryInteriorWeight(uint instanceIndex)
+inline float RageReadSecondaryInteriorWeightFromInstId(uint instID)
 {
     uint attrBytes = 0u;
     t_RageAttributes.GetDimensions(attrBytes);
-    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
     uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
     if (attrBase + 56u > attrBytes)
         return 0.0f;
@@ -472,6 +479,12 @@ inline float RageReadSecondaryInteriorWeight(uint instanceIndex)
         return 0.0f;
     float w = asfloat(t_RageAttributes.Load(attrBase + 0u));
     return isfinite(w) ? saturate(w) : 0.0f;
+}
+
+inline float RageReadSecondaryInteriorWeight(uint instanceIndex)
+{
+    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+    return RageReadSecondaryInteriorWeightFromInstId(instID);
 }
 
 // Classifies `surfacePos` against primary G-buffer depth/matId (`0` = secondary bounce / off-screen,
@@ -2332,7 +2345,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     // bounces entering an MLO room!
     if (!isPrimary && rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        uint hitRoom = RageReadSecondaryRoomId(rayQuery.CommittedInstanceIndex());
+        uint hitRoom = RageReadSecondaryRoomIdFromInstId(rayQuery.CommittedInstanceID());
         if (g_DarnerLastScatterCrossedPortal)
             g_DarnerPathInMloRoom = (hitRoom != 0u);
         else if (hitRoom != 0u)

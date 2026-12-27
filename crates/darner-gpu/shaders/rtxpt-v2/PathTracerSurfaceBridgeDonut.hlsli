@@ -734,14 +734,15 @@ PathTracer::Surface Bridge::loadSurface(
     if (usedGBuffer && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
         g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
-        g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(pixelPos, g_DarnerPathInteriorWeight, posW, true, instanceIndex);
+        g_DarnerPathInMloRoom = RageReadPrimaryInMloRoom(pixelPos, g_DarnerPathInteriorWeight, posW, true, InstanceID());
         if (g_DarnerPathInMloRoom)
             g_DarnerPathInteriorWeight = max(g_DarnerPathInteriorWeight, 1.0f);
     }
     else if (!hitAnalyticWater)
     {
-        float secIw = RageReadSecondaryInteriorWeight(instanceIndex);
-        bool secInMlo = (RageReadSecondaryRoomId(instanceIndex) != 0u);
+        const uint hitInstID = InstanceID();
+        float secIw = RageReadSecondaryInteriorWeightFromInstId(hitInstID);
+        bool secInMlo = (RageReadSecondaryRoomIdFromInstId(hitInstID) != 0u);
         if (!secInMlo && RageIsCameraInSealedMloRoom())
         {
             // Camera is inside a sealed MLO room: check 1-ray line-of-sight from `camera.PosW`

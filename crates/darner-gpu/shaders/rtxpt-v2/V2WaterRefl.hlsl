@@ -553,6 +553,8 @@ inline void ShadeFarTlasHit(
     outRad = lerp(horizonSky, lit, airTrans);
 }
 
+bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil);
+
 inline void TraceWaterRadianceSample(
     float3 waterPosW,
     float waterDepth,
@@ -1179,10 +1181,21 @@ inline void TraceWaterRadianceSample(
         // Keep `isIndoorHit = true` when a glass pane inside a sealed MLO room reflects a `roomId == 0`
         // interior prop without exiting an exterior `0x1000` portal (prevents outdoor sky/sun leaks!),
         // while outdoor trees seen through an exterior glass door (`reflCrossedPortal`) stay lit!
-        uint hitRoomId = !clampHorizon ? RageReadSecondaryRoomId(instIdx) : 0u;
+        uint hitInstId = rq.CommittedInstanceID();
+        uint hitRoomId = !clampHorizon ? RageReadSecondaryRoomIdFromInstId(hitInstId) : 0u;
         bool isIndoorHit = !clampHorizon && ((hitRoomId != 0u) || (glassInMlo && !reflCrossedPortal));
+        if (!clampHorizon && !isIndoorHit && glassInMlo && reflCrossedPortal)
+        {
+            // Reflection ray crossed an interior-to-interior `0x1000` MLO portal (e.g. bedroom <->
+            // kitchenette archway in `ch2-sarc0001`): distinguish hitting a `roomId == 0` prop in
+            // an adjacent sealed indoor room (`isIndoorHit = true`) from exiting an exterior window
+            // onto sunlit outdoor trees/cars (`isIndoorHit = false`)!
+            bool hitCeil = false;
+            float3 hitProbeP = hitPos - R * min(outHitT * 0.5f, 0.05f);
+            isIndoorHit = CamProbePointInSealedMloCanopy(hitProbeP, hitCeil);
+        }
         float hitIntW = !clampHorizon
-            ? max(RageReadSecondaryInteriorWeight(instIdx), isIndoorHit ? max(glassIntW, 1.0f) : 0.0f)
+            ? max(RageReadSecondaryInteriorWeightFromInstId(hitInstId), isIndoorHit ? max(glassIntW, 1.0f) : 0.0f)
             : 0.0f;
         float3 hitDiffAlb = albedo * (1.0f - secMat.metallic);
         float3 hitSpecF0 = lerp(secMat.specularF0, albedo, secMat.metallic);
@@ -1559,7 +1572,7 @@ inline void TraceWaterRadianceSample(
         // + `RageAlphaTestShadow` (evaluates `0x20` projected tree cards & accepts `0x110` 3D tree
         // impostors!) so distant mangrove islands reflect cleanly in true 3D even right in front of the sun!
         bool hitFarTlas = false;
-        if (hasFarTlas)
+        if (hasFarTlas && (!glassInMlo || reflCrossedPortal))
         {
             RayDesc fray = ray;
             // On vertical glass (`!clampHorizon`), the pane's own building has a coarse SLOD box
@@ -2311,90 +2324,158 @@ void V2WaterSunShadowCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 }
 
-// Determines whether the camera-facing reflective side of a forward glass pane is genuinely
-// enclosed inside a sealed MLO room (e.g. indoor microwave/terrarium/clock) vs outdoors under
-// an exterior roof overhang/eave/porch looking into an MLO (e.g. `ch1-sarc0000` sliding glass door).
-inline bool GlassRayHitsMloShell(float3 originW, float3 dir, float maxT)
+// Unified 8-step hardware `RAY_FLAG_NONE` sealed-MLO shell probe shared by BOTH `V2CamMloProbeCS`
+// and `V2GlassReflCS` (matching `PathTracerBridgeDonut.hlsli:RageRayHitsMloShellEx`):
+// opaque `roomId != 0` MLO shells commit directly on RT-Cores via `CommittedInstanceID()`, while
+// stepping past up to 7 `roomId == 0` interior obstructions (lamps, nightstands, pitchers, beams)!
+inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool allowPortal)
 {
-    // 5-step obstruction stepping (matching `CamProbeRayHitsMloShell`): step past up to 4
-    // `roomId == 0` interior obstructions (ceiling lamps, fans, cabinets, doorframes, pitchers)
-    // so `GlassOriginIsInSealedMloRoom` never falsely flips to 0 inside a sealed MLO room!
+    uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
     float tMin = 0.01f;
     [loop]
-    for (uint step = 0u; step < 5u; ++step)
+    for (uint step = 0u; step < 8u; ++step)
     {
         if (tMin >= maxT)
             return false;
-        RayDesc uray;
-        uray.Origin = originW;
-        uray.Direction = dir;
-        uray.TMin = tMin;
-        uray.TMax = maxT;
+        RayDesc cr;
+        cr.Origin = originW;
+        cr.Direction = dir;
+        cr.TMin = tMin;
+        cr.TMax = maxT;
 #if DARNER_DXR12_OMM
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> uq;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
 #else
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> uq;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
 #endif
-        uq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, uray);
-        while (uq.Proceed())
+        cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
+        bool hitPortal = false;
+        while (cq.Proceed())
         {
-            if (uq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                uint candRoute = RageRouteIndex(
-                    uq.CandidateInstanceContributionToHitGroupIndex(),
-                    uq.CandidateGeometryIndex());
-                if ((t_RageRouting.Load(candRoute * 116u) & 0x5100u) == 0u)
+                uint cRoute = RageRouteIndex(
+                    cq.CandidateInstanceContributionToHitGroupIndex(),
+                    cq.CandidateGeometryIndex());
+                uint w0 = t_RageRouting.Load(cRoute * 116u);
+                if ((w0 & rejectMask) == 0u)
                 {
-                    if (RageReadSecondaryRoomId(uq.CandidateInstanceIndex()) != 0u)
-                        uq.CommitNonOpaqueTriangleHit();
-                    else if (RageAlphaTest(
-                        uq.CandidateInstanceID(),
-                        uq.CandidateInstanceContributionToHitGroupIndex(),
-                        uq.CandidateGeometryIndex(),
-                        uq.CandidatePrimitiveIndex(),
-                        uq.CandidateTriangleBarycentrics(),
-                        0.25f,
-                        false))
+                    if (allowPortal && (w0 & 0x1000u) != 0u)
                     {
-                        uq.CommitNonOpaqueTriangleHit();
+                        hitPortal = true;
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
+                    }
+                    if (RageReadSecondaryRoomIdFromInstId(cq.CandidateInstanceID()) != 0u)
+                    {
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
                     }
                 }
             }
         }
-        if (uq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-            return false;
-        if (RageReadSecondaryRoomId(uq.CommittedInstanceIndex()) != 0u)
+        if (hitPortal)
             return true;
-        tMin = uq.CommittedRayT() + 0.02f;
+        if (cq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return false;
+        if (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u)
+            return true;
+        tMin = cq.CommittedRayT() + 0.01f;
     }
     return false;
 }
 
-inline bool GlassOriginIsInSealedMloRoom(float3 originW)
+inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
 {
-    if (!GlassRayHitsMloShell(originW, float3(0.0f, 0.0f, 1.0f), 16.0f))
-        return false;
-    // A single vertical `+Z` ray cannot distinguish a sealed MLO room from an outdoor covered
-    // porch/walkway overhang (`ch1-sarc0000`, `ch2-sarc0006`). Require >= 3 of 4 45-degree upward
-    // canopy rays to also hit MLO ceiling/upper-wall geometry (`roomId != 0`): constant across
-    // all screen pixels (100% coherent warp trace) — 4/4 inside sealed rooms, <= 2/4 on open porches!
+    outHitCeil = false;
     uint hits = 0u;
-    if (GlassRayHitsMloShell(originW, float3( 0.70710678f,  0.0f, 0.70710678f), 16.0f)) hits++;
-    if (GlassRayHitsMloShell(originW, float3(-0.70710678f,  0.0f, 0.70710678f), 16.0f)) hits++;
-    if (GlassRayHitsMloShell(originW, float3( 0.0f,  0.70710678f, 0.70710678f), 16.0f)) hits++;
-    if (GlassRayHitsMloShell(originW, float3( 0.0f, -0.70710678f, 0.70710678f), 16.0f)) hits++;
-    return hits >= 3u;
+    [loop]
+    for (uint di = 0u; di < 5u; ++di)
+    {
+        float3 d;
+        bool allowPortal;
+        if (di == 0u)
+        {
+            d = float3(0.0f, 0.0f, 1.0f);
+            allowPortal = false;
+        }
+        else
+        {
+            float ang = float(di - 1u) * 1.57079633f + 0.78539816f;
+            d = float3(0.45f * cos(ang), 0.45f * sin(ang), 0.89302855f);
+            allowPortal = true;
+        }
+        bool hit = CamProbeRayHitsMloShell(posW, d, 16.0f, allowPortal);
+        if (di == 0u)
+        {
+            if (!hit)
+                return false;
+            outHitCeil = true;
+        }
+        else
+        {
+            if (hit)
+            {
+                hits++;
+                if (hits >= 3u)
+                    return true;
+            }
+            if (hits + (4u - di) < 3u)
+                return false;
+        }
+    }
+    return (hits >= 3u);
 }
 
-inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN, bool camInMlo)
+inline bool CamIsInSealedMloRoom()
+{
+    float3 camP = g_Const.ptConsts.camera.PosW;
+    float3 right = float3(
+        g_Const.view.matWorldToView[0][0],
+        g_Const.view.matWorldToView[1][0],
+        g_Const.view.matWorldToView[2][0]);
+    float rl = length(right);
+    float3 rightN = (rl > 1e-4f) ? (right / rl) : float3(1.0f, 0.0f, 0.0f);
+    float3 fwd = -float3(
+        g_Const.view.matWorldToView[0][2],
+        g_Const.view.matWorldToView[1][2],
+        g_Const.view.matWorldToView[2][2]);
+    float fl = length(fwd);
+    float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
+
+    float3 offsets[6] = {
+        float3(0.0f, 0.0f, 0.0f),
+        rightN * 0.25f,
+        -rightN * 0.25f,
+        fwdN * 0.25f,
+        -fwdN * 0.25f,
+        fwdN * 1.1f
+    };
+    bool anyHitCeil = false;
+    [loop]
+    for (uint attempt = 0u; attempt < 6u; ++attempt)
+    {
+        if (attempt == 5u && (!anyHitCeil || fl <= 1e-4f))
+            break;
+        bool hitCeil = false;
+        if (CamProbePointInSealedMloCanopy(camP + offsets[attempt], hitCeil))
+            return true;
+        anyHitCeil = anyHitCeil || hitCeil;
+    }
+    return false;
+}
+
+inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 V, bool camInMlo)
 {
     if (!camInMlo)
         return false;
-    // Camera is inside a sealed MLO room: the camera-facing reflective side of `glassPosW` is
-    // inside that same MLO room unless the line-of-sight from `camera.PosW` to `glassPosW` crosses
-    // a `0x1000` MLO portal (e.g. looking out an open doorway at an outdoor car windshield).
-    // Never shoot `6 m` along curved prop normals `glassN`, which punched through indoor floors
-    // on curved floor props (e.g. `ch2-sarc0001` clear water pitcher) and leaked outdoor cyan sky!
+    // Camera is inside a sealed MLO room: check if `camera.PosW -> glassPosW` crosses a `0x1000`
+    // MLO portal. If NOT, the glass sits in the same sealed room -> fast-path `true`.
+    // If it DOES cross a `0x1000` portal, distinguish an interior-to-interior doorway (e.g. motel
+    // kitchenette -> bedroom in `ch2-sarc0001`) from an interior-to-exterior doorway looking out
+    // at an outdoor car windshield by testing the MLO canopy 5 cm on the camera-facing air side
+    // (`glassPosW + V * 0.05`, never along curved prop normals that can punch through floors!).
     float3 camPos = g_Const.ptConsts.camera.PosW;
     float3 toGlass = glassPosW - camPos;
     float dist = length(toGlass);
@@ -2410,7 +2491,7 @@ inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN, bool camI
 #else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
 #endif
-    pq.TraceRayInline(SceneBVH, RAY_FLAG_FORCE_NON_OPAQUE, 0xFFu, pray);
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pray);
     bool crossedPortal = false;
     while (pq.Proceed())
     {
@@ -2427,7 +2508,10 @@ inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN, bool camI
             }
         }
     }
-    return !crossedPortal;
+    if (!crossedPortal)
+        return true;
+    bool hitCeil = false;
+    return CamProbePointInSealedMloCanopy(glassPosW + V * 0.05f, hitCeil);
 }
 
 // RTXPT v2 Native Path-Traced Forward Glass Reflection Pass (`V2GlassReflCS`).
@@ -2448,8 +2532,8 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     uint gp = gw.x & 0xFFFFFFu;
     bool hasGlassPx = inBounds && (gp != 0u) && (glassDepth > 0.0f) && isfinite(glassDepth);
 
-    // Evaluate frame-uniform `GlassOriginIsInSealedMloRoom(camera.PosW)` ONCE per 8x8 tile
-    // containing glass (0 rays on empty tiles, 64x fewer rays on glass tiles!).
+    // Evaluate frame-uniform `CamIsInSealedMloRoom()` ONCE per 8x8 tile containing glass
+    // (0 rays on empty tiles, 64x fewer rays on glass tiles, 100% identical to `V2CamMloProbeCS`!).
     if (groupIndex == 0u)
     {
         gs_GlassTileHasGlass = 0u;
@@ -2460,7 +2544,12 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
         InterlockedOr(gs_GlassTileHasGlass, 1u);
     GroupMemoryBarrierWithGroupSync();
     if (groupIndex == 0u && gs_GlassTileHasGlass != 0u)
-        gs_GlassTileCamInMlo = GlassOriginIsInSealedMloRoom(g_Const.ptConsts.camera.PosW) ? 1u : 0u;
+    {
+        bool hasStage3CamMlo = (g_MiniConst.params2.z & 16777216u) != 0u;
+        gs_GlassTileCamInMlo = hasStage3CamMlo
+            ? ((u_ProbeBuffer.Load(252u) != 0u) ? 1u : 0u)
+            : (CamIsInSealedMloRoom() ? 1u : 0u);
+    }
     GroupMemoryBarrierWithGroupSync();
 
     if (!inBounds)
@@ -2516,7 +2605,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     // NEVER read behind-glass opaque `t_RageStencil[px]` / `t_RageInteriorMask[px]` to classify
     // exterior-facing MLO windows (on `ch1-sarc0000` the indoor room behind the sliding glass door
     // has stencil bit 3 = 1, and an exterior roof eave hangs right above the door frame!).
-    bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, glassN, gs_GlassTileCamInMlo != 0u);
+    bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, V, gs_GlassTileCamInMlo != 0u);
     float glassIntW = glassInMlo ? 1.0f : 0.0f;
     // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
     // Golden-Ratio sequence so DLSS-RR + our glass temporal EMA converge smoothly over frames.
@@ -2615,148 +2704,8 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
 // Dispatched ONCE right before `BuildLayers`/`PathTracerFill` (`Dispatch(1,1,1)` = ~2 us),
 // eliminating 20M+ per-pixel & per-bounce `FORCE_NON_OPAQUE` BVH walks and stripping the
 // camera canopy loop completely out of `fill_rgs` & `fill_chs` DXIL!
-// Multi-stepped MLO shell probe strictly for 1-thread `V2CamMloProbeCS` (~5 us/frame, 0 cost in Fill):
-// steps past up to 4 `roomId == 0` interior obstructions (ceiling lamps, fans, cabinets, doorframes)
-// so `u_ProbeBuffer[252]` (`RageIsCameraInSealedMloRoom`) never flips to 0 inside an MLO room!
-inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool allowPortal)
-{
-    uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
-    float tMin = 0.01f;
-    [loop]
-    for (uint step = 0u; step < 5u; ++step)
-    {
-        if (tMin >= maxT)
-            return false;
-        RayDesc cr;
-        cr.Origin = originW;
-        cr.Direction = dir;
-        cr.TMin = tMin;
-        cr.TMax = maxT;
-#if DARNER_DXR12_OMM
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
-#else
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
-#endif
-        cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
-        bool hitPortal = false;
-        while (cq.Proceed())
-        {
-            if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            {
-                uint cRoute = RageRouteIndex(
-                    cq.CandidateInstanceContributionToHitGroupIndex(),
-                    cq.CandidateGeometryIndex());
-                uint w0 = t_RageRouting.Load(cRoute * 116u);
-                if ((w0 & rejectMask) == 0u)
-                {
-                    if (allowPortal && (w0 & 0x1000u) != 0u)
-                    {
-                        hitPortal = true;
-                        cq.CommitNonOpaqueTriangleHit();
-                        cq.Abort();
-                        break;
-                    }
-                    if (RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
-                    {
-                        cq.CommitNonOpaqueTriangleHit();
-                        cq.Abort();
-                        break;
-                    }
-                }
-            }
-        }
-        if (hitPortal)
-            return true;
-        if (cq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-            return false;
-        if (RageReadSecondaryRoomId(cq.CommittedInstanceIndex()) != 0u)
-            return true;
-        tMin = cq.CommittedRayT() + 0.01f;
-    }
-    return false;
-}
-
-inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
-{
-    outHitCeil = false;
-    uint hits = 0u;
-    [loop]
-    for (uint di = 0u; di < 5u; ++di)
-    {
-        float3 d;
-        bool allowPortal;
-        if (di == 0u)
-        {
-            d = float3(0.0f, 0.0f, 1.0f);
-            allowPortal = false;
-        }
-        else
-        {
-            float ang = float(di - 1u) * 1.57079633f + 0.78539816f;
-            d = float3(0.45f * cos(ang), 0.45f * sin(ang), 0.89302855f);
-            allowPortal = true;
-        }
-        bool hit = CamProbeRayHitsMloShell(posW, d, 16.0f, allowPortal);
-        if (di == 0u)
-        {
-            if (!hit)
-                return false;
-            outHitCeil = true;
-        }
-        else
-        {
-            if (hit)
-            {
-                hits++;
-                if (hits >= 3u)
-                    return true;
-            }
-            if (hits + (4u - di) < 3u)
-                return false;
-        }
-    }
-    return (hits >= 3u);
-}
-
 [numthreads(1, 1, 1)]
 void V2CamMloProbeCS(uint3 dtid : SV_DispatchThreadID)
 {
-    float3 camP = g_Const.ptConsts.camera.PosW;
-    float3 right = float3(
-        g_Const.view.matWorldToView[0][0],
-        g_Const.view.matWorldToView[1][0],
-        g_Const.view.matWorldToView[2][0]);
-    float rl = length(right);
-    float3 rightN = (rl > 1e-4f) ? (right / rl) : float3(1.0f, 0.0f, 0.0f);
-    float3 fwd = -float3(
-        g_Const.view.matWorldToView[0][2],
-        g_Const.view.matWorldToView[1][2],
-        g_Const.view.matWorldToView[2][2]);
-    float fl = length(fwd);
-    float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
-
-    float3 offsets[6] = {
-        float3(0.0f, 0.0f, 0.0f),
-        rightN * 0.25f,
-        -rightN * 0.25f,
-        fwdN * 0.25f,
-        -fwdN * 0.25f,
-        fwdN * 1.1f
-    };
-    uint inMlo = 0u;
-    bool anyHitCeil = false;
-    [loop]
-    for (uint attempt = 0u; attempt < 6u; ++attempt)
-    {
-        if (attempt == 5u && (!anyHitCeil || fl <= 1e-4f))
-            break;
-        bool hitCeil = false;
-        if (CamProbePointInSealedMloCanopy(camP + offsets[attempt], hitCeil))
-        {
-            inMlo = 1u;
-            break;
-        }
-        anyHitCeil = anyHitCeil || hitCeil;
-    }
-    u_ProbeBuffer.Store(252u, inMlo);
+    u_ProbeBuffer.Store(252u, CamIsInSealedMloRoom() ? 1u : 0u);
 }

@@ -1249,6 +1249,10 @@ pub(crate) struct SubmitPatchTarget {
     pub seen_cpu_start: usize,
     pub seen_inc: usize,
     pub base_slot: u32,
+    pub srv_off: u32,
+    pub mat_tables_off: u32,
+    pub patch_shadow_cards: bool,
+    pub patch_inv_pre_exp: bool,
     pub local_srv_base: Option<u32>,
     pub patch_live_lights: bool,
     pub fallback_cube: ID3D12Resource,
@@ -1257,7 +1261,7 @@ pub(crate) struct SubmitPatchTarget {
 
 static PENDING_LIST_BINDINGS: OnceLock<Mutex<std::collections::HashMap<u64, PendingListBindings>>> =
     OnceLock::new();
-static PENDING_SUBMIT_PATCHES: OnceLock<Mutex<std::collections::HashMap<u64, SubmitPatchTarget>>> =
+static PENDING_SUBMIT_PATCHES: OnceLock<Mutex<std::collections::HashMap<u64, Vec<SubmitPatchTarget>>>> =
     OnceLock::new();
 
 fn stage_binding(list_name: u64, f: impl FnOnce(&mut PendingListBindings)) {
@@ -1294,7 +1298,7 @@ pub(crate) fn register_submit_patch(list_name: u64, target: SubmitPatchTarget) {
         let min_keep = list_name.saturating_sub(64);
         g.retain(|&k, _| k >= min_keep);
     }
-    g.insert(list_name, target);
+    g.entry(list_name).or_default().push(target);
 }
 
 pub(crate) fn append_submit_omm_patches(list_name: u64, patches: Vec<super::omm_baker::OmmCbvPatch>) {
@@ -1302,7 +1306,8 @@ pub(crate) fn append_submit_omm_patches(list_name: u64, patches: Vec<super::omm_
         return;
     }
     if let Some(m) = PENDING_SUBMIT_PATCHES.get()
-        && let Some(target) = m.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&list_name)
+        && let Some(targets) = m.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&list_name)
+        && let Some(target) = targets.last_mut()
     {
         target.omm_patches.extend(patches);
     }
@@ -1361,31 +1366,35 @@ pub(crate) fn on_list_submit(list_name: u64) {
         });
     }
     if let Some(m) = PENDING_SUBMIT_PATCHES.get()
-        && let Some(target) = m.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_name)
+        && let Some(targets) = m.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_name)
     {
         let snap = latest_snapshot();
+        let tlas_opt = super::bridge::tlas::latest_top_level();
+        for target in &targets {
         let cpu = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: target.seen_cpu_start + (slot as usize) * target.seen_inc,
         };
         let slot_cpu = |off: u32| cpu(target.base_slot + off);
+        let srv_off = target.srv_off;
+        let mat_off = target.mat_tables_off;
         let dev = &target.device;
 
-        if let Some(tlas) = super::bridge::tlas::latest_top_level() {
-            super::execute::write_tlas_srv(dev, tlas.tlas_gpu, slot_cpu(super::root_sig::OFF_SRV));
+        if let Some(ref tlas) = tlas_opt {
+            super::execute::write_tlas_srv(dev, tlas.tlas_gpu, slot_cpu(srv_off));
             if let Some(ref inst_buf) = tlas.instance_descs {
-                super::execute::write_raw_srv(dev, &inst_buf.resource, inst_buf.offset, inst_buf.size, slot_cpu(super::root_sig::OFF_SRV + 2));
+                super::execute::write_raw_srv(dev, &inst_buf.resource, inst_buf.offset, inst_buf.size, slot_cpu(srv_off + 2));
             }
             if let Some(ref pool) = tlas.positions_pool {
                 // SAFETY: live pool buffer.
                 let pool_sz = unsafe { pool.GetDesc().Width };
-                super::execute::write_raw_srv(dev, pool, 0, pool_sz.min(u64::from(u32::MAX) * 4), slot_cpu(super::root_sig::OFF_SRV + 5));
+                super::execute::write_raw_srv(dev, pool, 0, pool_sz.min(u64::from(u32::MAX) * 4), slot_cpu(srv_off + 5));
                 if let Some((at, len)) = tlas.instance_offsets {
-                    super::execute::write_raw_srv(dev, pool, at, len, slot_cpu(super::root_sig::OFF_SRV + 7));
+                    super::execute::write_raw_srv(dev, pool, at, len, slot_cpu(srv_off + 7));
                 }
             }
         }
         if let Some(ref routing) = snap.routing {
-            super::execute::write_raw_srv(dev, &routing.resource, routing.offset, routing.size, slot_cpu(super::root_sig::OFF_SRV + 1));
+            super::execute::write_raw_srv(dev, &routing.resource, routing.offset, routing.size, slot_cpu(srv_off + 1));
         }
         for p in &target.omm_patches {
             if snap.routing.is_some()
@@ -1401,20 +1410,22 @@ pub(crate) fn on_list_submit(list_name: u64) {
             }
         }
         if let Some(ref attrs) = snap.attributes {
-            super::execute::write_raw_srv(dev, &attrs.resource, attrs.offset, attrs.size, slot_cpu(super::root_sig::OFF_SRV + 3));
+            super::execute::write_raw_srv(dev, &attrs.resource, attrs.offset, attrs.size, slot_cpu(srv_off + 3));
         }
-        if let Some(ref cards) = snap.shadow_cards {
-            super::execute::write_raw_srv(dev, &cards.resource, cards.offset, cards.size, slot_cpu(super::root_sig::OFF_SRV + 6));
+        if target.patch_shadow_cards
+            && let Some(ref cards) = snap.shadow_cards
+        {
+            super::execute::write_raw_srv(dev, &cards.resource, cards.offset, cards.size, slot_cpu(srv_off + 6));
         }
         if let Some(ref spm) = snap.studio_ped_mat {
-            super::execute::write_raw_srv(dev, &spm.resource, spm.offset, spm.size, slot_cpu(super::root_sig::OFF_SRV + 9));
+            super::execute::write_raw_srv(dev, &spm.resource, spm.offset, spm.size, slot_cpu(srv_off + 9));
         }
         let cube = snap.sky_cube.as_ref().unwrap_or(&target.fallback_cube);
-        super::execute::write_cube_srv(dev, cube, slot_cpu(super::root_sig::OFF_SRV + 10));
+        super::execute::write_cube_srv(dev, cube, slot_cpu(srv_off + 10));
         if let Some(ref cloud) = snap.cloud_shadow {
             // SAFETY: live cloud shadow texture.
             let cfmt = super::execute::concrete_srv_format(unsafe { cloud.GetDesc().Format });
-            super::execute::write_tex2d_srv(dev, cloud, cfmt, slot_cpu(super::root_sig::OFF_SRV + 29));
+            super::execute::write_tex2d_srv(dev, cloud, cfmt, slot_cpu(srv_off + 29));
         }
         let mt = &snap.stage2_mat_tables;
         for (idx, opt) in [
@@ -1431,14 +1442,16 @@ pub(crate) fn on_list_submit(list_name: u64) {
         {
             if let Some(buf) = opt {
                 if idx == 0 {
-                    super::execute::write_raw_srv(dev, &buf.resource, buf.offset, buf.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + idx as u32));
+                    super::execute::write_raw_srv(dev, &buf.resource, buf.offset, buf.size, slot_cpu(mat_off + idx as u32));
                 } else {
-                    super::execute::write_raw_srv_aligned(dev, &buf.resource, buf.offset, buf.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + idx as u32));
+                    super::execute::write_raw_srv_aligned(dev, &buf.resource, buf.offset, buf.size, slot_cpu(mat_off + idx as u32));
                 }
             }
         }
-        if let Some(ref inv_pe) = snap.inv_pre_exposure {
-            super::execute::write_raw_srv(dev, &inv_pe.resource, inv_pe.offset, inv_pe.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + 15));
+        if target.patch_inv_pre_exp
+            && let Some(ref inv_pe) = snap.inv_pre_exposure
+        {
+            super::execute::write_raw_srv(dev, &inv_pe.resource, inv_pe.offset, inv_pe.size, slot_cpu(mat_off + 15));
         }
         if target.patch_live_lights
             && let Some(lp_base) = target.local_srv_base
@@ -1450,6 +1463,7 @@ pub(crate) fn on_list_submit(list_name: u64) {
             if let Some(ref lst) = snap.live_shadow_tbl {
                 super::execute::write_raw_srv(dev, &lst.resource, lst.offset, lst.size, cpu(lp_base + 2));
             }
+        }
         }
     }
 }
