@@ -7,6 +7,8 @@
 //!
 //! Somebody else may have been first all the same (an overlay, a mod). So one program is kept with the others that reads through every sampler of the
 //! list, and has to read what it should before any kept pipeline is used ([`hold`]).
+//!
+//! Under Wine the driver may hear of none of them that way ([`meet`]).
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
@@ -53,12 +55,17 @@ const ORDER: [Words; 27] = [
 ];
 /// 12.0
 const TWELVE: u32 = 0x4140_0000;
+/// The one our own passes read through ([`super::passes`], [`super::screen`], `driver.rs`, `neural.rs`): mixed, to the edge, from any level.
+const OURS: Words = [0x15, 3, 3, 3, 0, 0, 1, 0, 0, f32::MAX.to_bits()];
 /// What each of them reads between the two texels 0 and 1 of the first row, at the upper edge, of a texture whose second row is 1 and 1. (One texel: 1.
 /// Mixed: a half, and that with what is past the edge: itself, black, white or the second row.)
 const READS: [f32; 27] = [
     0.5, 0.75, 1.0, 0.5, 0.75, 0.75, 0.25, 1.0, 0.5, 0.75, 0.75, 1.0, 0.75, 0.75, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
 ];
 const PROBE: &[u8] = include_bytes!("../../shaders/sampler_places.dxil");
+/// Programs that read through one sampler (`s0`): as most do, and one that compares.
+const MIXES: &[u8] = include_bytes!("../../shaders/sampler_mixes.dxil");
+const COMPARES: &[u8] = include_bytes!("../../shaders/sampler_compares.dxil");
 /// The program that is kept: a number, and what the driver made of it.
 const FILE: &str = "places.bin";
 
@@ -138,12 +145,39 @@ pub(super) fn take(device: &ID3D12Device) -> Result<Vec<ID3D12RootSignature>, St
     ORDER.iter().map(|&w| signature(device, &[w], 0)).collect()
 }
 
+/// A pipeline that is only held, with its signature.
+pub(super) type Met = (ID3D12RootSignature, ID3D12PipelineState);
+
+fn compares(w: &Words) -> bool {
+    (w[0] >> 7) & 3 == 1
+}
+
+/// The same places under Wine with NVIDIA's driver: a small pipeline for each sampler of the list, in its order, before any other is made.
+///
+/// Where the driver has `VK_EXT_descriptor_heap`, vkd3d-proton hands it no sampler with a signature, but with each pipeline that has one. Our threads
+/// make those in another order in every run, the places differ, and the driver finds little in its own files: every start compiles again. (Voryn
+/// measured it: of 166 names of what it keeps, 134 were the same in two runs, and all where a layer below made the samplers first, in one order, and
+/// kept them. Classic did it with pipelines, as here.)
+///
+/// One pipeline that has them all does not do: the names differed in runs where one was the first. So this comes before [`hold`], with one sampler
+/// each, and what comes back has to stay until the process ends: a place nobody has any more may be given to another.
+pub(super) fn meet(device: &ID3D12Device, signatures: &[ID3D12RootSignature]) -> Result<Vec<Met>, String> {
+    let ours = signature(device, &[OURS], 0)?;
+    let each = ORDER.iter().zip(signatures).chain([(&OURS, &ours)]);
+    each.map(|(w, signature)| pipeline(device, signature, if compares(w) { COMPARES } else { MIXES }, &[]).map(|state| (signature.clone(), state))).collect()
+}
+
 /// The program that reads through every sampler of the list, with what the driver made of it before, if that is known.
 fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
     let signature = signature(device, &ORDER, number)?;
+    let state = pipeline(device, &signature, PROBE, before)?;
+    Ok((signature, state))
+}
+
+fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8], before: &[u8]) -> Result<ID3D12PipelineState, String> {
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(signature.clone())),
-        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: PROBE.as_ptr().cast(), BytecodeLength: PROBE.len() },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
         ..Default::default()
     };
     if !before.is_empty() {
@@ -153,7 +187,7 @@ fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12Roo
     let made = unsafe { device.CreateComputePipelineState(&desc) };
     // SAFETY: the reference taken above, given back once.
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    made.map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
+    made.map_err(err("a pipeline that reads through samplers"))
 }
 
 /// Memory for the program: for the processor to write, for it to read, or the card's own.
@@ -333,6 +367,17 @@ mod tests {
         }
         println!("{programs} programs; each of the list in so many: {each:?}; others: {others:x?}");
         assert!(others.is_empty());
+    }
+
+    #[test]
+    fn every_sampler_is_met_by_a_pipeline_of_its_own() {
+        // (The two that compare are the ones the probe reads as such.)
+        assert_eq!(ORDER.iter().enumerate().filter(|(_, w)| compares(w)).map(|(i, _)| i).collect::<Vec<_>>(), [4, 8]);
+        let Some(gpu) = Gpu::get() else { return };
+        let signatures = take(&gpu.device).expect("the places");
+        assert!(!ORDER.contains(&OURS));
+        assert_eq!(meet(&gpu.device, &signatures).expect("the pipelines").len(), ORDER.len() + 1);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// A process of its own for `what_is_kept_is_used_only_with_the_same_places`: a device's table lasts as long as its process.

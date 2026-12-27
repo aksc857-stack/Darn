@@ -165,18 +165,22 @@ fn take(s: &mut State) {
     let found = bench::results();
     if let Some(cut) = found.as_deref().and_then(bench::cut) {
         let theirs = matches!(cut, bench::Cut::Cancelled);
-        return if theirs { say(s, told(&cut)) } else { nothing_saved(s, &job, told(&cut)) };
+        return if theirs { say(s, told(&cut)) } else { nothing_saved(s, &job, told(&cut), tr("bench.results.why_cut")) };
     }
     record(&mut job, found.as_deref().unwrap_or_default());
     let name = job.name();
     let Some((picks, m)) = job.winner() else {
-        let note = match job.best_measure() {
+        let (note, why) = match job.best_measure() {
             Some(m) if optimise::is_stable(job.goal) => {
-                fmt("bench.results.stable_fail", &[&format!("{:.1}", m.fps), &format!("{:.1}", m.p99), &format!("{:.1}", m.worst), &optimise::stable_fps(job.goal)])
+                let held = optimise::stable_fps(job.goal);
+                (
+                    fmt("bench.results.stable_fail", &[&format!("{:.1}", m.fps), &format!("{:.1}", m.p99), &format!("{:.1}", m.worst), &held]),
+                    fmt("bench.results.why_goal", &[&held]),
+                )
             }
-            _ => fmt("bench.results.no_result", &[&name]),
+            _ => (fmt("bench.results.no_result", &[&name]), tr("bench.results.why_none").to_owned()),
         };
-        return nothing_saved(s, &job, note);
+        return nothing_saved(s, &job, note, &why);
     };
     let summary = fmt("bench.results.fps", &[&format!("{:.1}", m.fps), &format!("{:.0}", m.p99)]);
     let names: [Option<String>; 6] = std::array::from_fn(|i| menu::value(s, &format!("profile_name_{i}")));
@@ -204,15 +208,17 @@ fn take(s: &mut State) {
 }
 
 /// A run without a result to keep: the page says so. (A notice alone is gone before the world is there, and the page was empty.)
-fn nothing_saved(s: &mut State, job: &Job, note: String) {
+fn nothing_saved(s: &mut State, job: &Job, note: String, why: &str) {
     say(s, note.clone());
-    studio::show_results(s, &rows_without_result(job));
+    studio::show_results(s, &rows_without_result(job, why));
     s.menu.note = Some(note);
 }
 
-fn rows_without_result(job: &Job) -> String {
+/// `why`: in a few words, why there is no profile to load.
+fn rows_without_result(job: &Job, why: &str) -> String {
     let measured = job.best_measure().map(|m| format!("{}\t{}\n", tr("bench.results.measured"), numbers(&m)));
-    format!("{}\t{}\n{}", tr("bench.results.goal"), job.name(), measured.unwrap_or_default())
+    let saved = fmt("bench.results.not_saved_short", &[&why]);
+    format!("{}\t{}\n{}\t{saved}\n{}", tr("bench.results.goal"), job.name(), tr("bench.results.saved_as"), measured.unwrap_or_default())
 }
 
 fn numbers(m: &Measure) -> String {
@@ -299,10 +305,11 @@ mod tests {
     #[test]
     fn a_run_without_a_result_has_a_page_too() {
         let mut job = Job::new(0, false, "", Vec::new(), Vec::new(), Vec::new());
-        let of = |job: &Job| rows_without_result(job).lines().map(|l| l.split_once('\t').unwrap().0.to_owned()).collect::<Vec<_>>();
-        assert_eq!(of(&job), [tr("bench.results.goal")]);
+        let of = |job: &Job| rows_without_result(job, "too slow").lines().map(|l| l.split_once('\t').unwrap().0.to_owned()).collect::<Vec<_>>();
+        assert_eq!(of(&job), [tr("bench.results.goal"), tr("bench.results.saved_as")]);
         job.done.push((Trial::Base, Outcome::Measured(Measure { fps: 34.7, p99: 39.7, worst: 49.5, frames: 0 })));
-        assert_eq!(of(&job), [tr("bench.results.goal"), tr("bench.results.measured")]);
-        assert!(rows_without_result(&job).contains("34.7"));
+        assert_eq!(of(&job), [tr("bench.results.goal"), tr("bench.results.saved_as"), tr("bench.results.measured")]);
+        let page = rows_without_result(&job, "too slow");
+        assert!(page.contains("34.7") && page.contains("too slow"), "{page}");
     }
 }

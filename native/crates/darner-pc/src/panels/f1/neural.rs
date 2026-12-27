@@ -16,6 +16,11 @@ const ROWS: &[(&str, &str, &str)] = &[
         "How many times DLSS 5 goes over each picture, 1 to 10. Every pass works on the result of the one before, so the effect gets stronger; the settings below count for each pass. Each pass costs about as much of the card's time and memory as the first, so frames per second drop with every step. More than 2 can look overdone: lower NR Intensity then. If the card has no room for all of them, the ones that fit are used. Changing it reloads the model, so expect a short hitch. Default: 1.",
     ),
     (
+        "resolution",
+        "NR Resolution",
+        "The size DLSS 5 works at, as a part of your output resolution. Below 100% its model sees a smaller picture, so it needs less of the card's time and you get more frames per second back, most of all at 4K. Your picture keeps its full resolution; only what DLSS 5 changes in it is coarser, so fine detail in faces, hair and fabric gains less. Changing it reloads the model, so expect a short hitch. Default: 100%.",
+    ),
+    (
         "preset",
         "NR Preset",
         "Which of NVIDIA's four neural models (0 to 3) does the work. Darner passes the number straight through and has no names for them, so try each in the same spot and keep the one you like. Changing it reloads the model, so expect a short hitch. If the picture looks wrong, go back to 0. Default: 0.",
@@ -39,6 +44,11 @@ const ROWS: &[(&str, &str, &str)] = &[
         "color",
         "NR Color Tone",
         "How much of DLSS 5's own change to the colors you get. 100% is the model's full color look. Lower it if skin, sky or lights turn too warm, too cold or too strong in color. At 0% the game's own colors stay and DLSS 5 only changes light and fine detail. It does not make DLSS 5 cheaper. Below 100% the picture takes one more small step on the card, and going to or from 100% reloads the model, so expect a short hitch. Default: 100%.",
+    ),
+    (
+        "lights",
+        "NR Keep Lights",
+        "DLSS 5 can turn bright lamps, signs and HDR highlights dimmer and greyer. On: what is bright keeps at least 95% of its own brightness and its color; the rest of the picture stays as DLSS 5 made it. Off: DLSS 5's result is shown as it is. Default: Off.",
     ),
     (
         "structure",
@@ -74,7 +84,8 @@ fn choices(k: &str) -> Vec<String> {
     match k {
         "preset" | "style" => (0..4).map(|i| i.to_string()).collect(),
         "passes" => (1..=nr::MOST_PASSES).map(|i| i.to_string()).collect(),
-        "enabled" | "mask" | "ui" => vec!["Off".into(), "On".into()],
+        "enabled" | "lights" | "mask" | "ui" => vec!["Off".into(), "On".into()],
+        "resolution" => darner_game::settings::SETTINGS.iter().filter(|o| o.key == RESOLUTION).flat_map(|o| o.choices).map(|c| c.text.to_owned()).collect(),
         _ => {
             let mut result = Vec::new();
             if k == "skin" {
@@ -85,11 +96,23 @@ fn choices(k: &str) -> Vec<String> {
         }
     }
 }
-/// Whether it is on is a setting of this program (`neural_rendering`); the rest is in `dlss5.ini`, as Darner has it.
+/// Whether it is on and the size it works at are settings of this program; the rest is in `dlss5.ini`, as Darner has it.
 const ENABLED: &str = "neural_rendering";
-fn enabled() -> usize {
-    crate::settings::shown().iter().find(|o| o.def.key == ENABLED).map_or(0, |o| match &o.fixed {
-        Some((value, _)) => usize::from(value == "on"),
+const RESOLUTION: &str = "neural_rendering_scale";
+fn setting(key: &str) -> Option<&'static str> {
+    match key {
+        "enabled" => Some(ENABLED),
+        "resolution" => Some(RESOLUTION),
+        _ => None,
+    }
+}
+fn shown(setting: &str) -> Option<crate::settings::Shown> {
+    crate::settings::shown().into_iter().find(|o| o.def.key == setting)
+}
+/// Which of the setting's choices counts. (The first is what it is by itself.)
+fn chosen(setting: &str) -> usize {
+    shown(setting).map_or(0, |o| match &o.fixed {
+        Some((value, _)) => o.def.choices.iter().position(|c| c.text == value).unwrap_or(0),
         None => o.pick.unwrap_or(0),
     })
 }
@@ -102,6 +125,7 @@ fn get(o: Options, k: &str) -> usize {
         "intensity" => level(o.intensity),
         "tone" => level(o.tone),
         "color" => level(o.color),
+        "lights" => o.lights as usize,
         "structure" => level(o.structure),
         "skin" => {
             if o.skin < 0. {
@@ -121,13 +145,14 @@ fn put(o: &mut Options, k: &str, i: usize) -> bool {
     }
     let v = i as f32 / 20.;
     match k {
-        "enabled" => {}
+        "enabled" | "resolution" => {}
         "passes" => o.passes = i as u32 + 1,
         "preset" => o.preset = i as u32,
         "style" => o.style = i as u32,
         "intensity" => o.intensity = v,
         "tone" => o.tone = v,
         "color" => o.color = v,
+        "lights" => o.lights = i == 1,
         "structure" => o.structure = v,
         "skin" => o.skin = if i == 0 { -1. } else { (i - 1) as f32 / 20. },
         "mask" => o.mask = i == 1,
@@ -147,13 +172,13 @@ pub(super) fn row(key: &str) -> Row {
     let o = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     Row {
         values: choices(key),
-        at: if key == "enabled" { enabled() } else { get(o, key) },
+        at: setting(key).map_or_else(|| get(o, key), chosen),
         help: ROWS[idx(key)].2.into(),
     }
 }
 fn encode(o: Options) -> String {
     rows()
-        .filter(|k| *k != "enabled")
+        .filter(|k| setting(k).is_none())
         .map(|k| format!("{k} = {}\n", choices(k)[get(o, k)]))
         .collect()
 }
@@ -180,8 +205,8 @@ pub(super) fn load(path: &Path) {
     nr::configure(o);
 }
 pub(super) fn set(path: &Path, key: &str, index: Option<usize>) -> Result<(), String> {
-    if key == "enabled" {
-        return crate::settings::choose(ENABLED, index);
+    if let Some(of) = setting(key) {
+        return crate::settings::choose(of, index);
     }
     let mut guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = *guard;
@@ -196,7 +221,7 @@ pub(super) fn set(path: &Path, key: &str, index: Option<usize>) -> Result<(), St
 }
 #[test]
 fn every_neural_choice_round_trips() {
-    for k in rows().filter(|k| *k != "enabled") {
+    for k in rows().filter(|k| setting(k).is_none()) {
         for i in 0..choices(k).len() {
             let mut o = DEFAULTS;
             assert!(put(&mut o, k, i));
@@ -208,4 +233,13 @@ fn every_neural_choice_round_trips() {
         decode("skin = nan\nintensity = 500%\npreset = 99\npasses = 0\npasses = 11"),
         DEFAULTS
     );
+}
+#[test]
+fn the_size_it_works_at_is_a_row_of_its_card() {
+    assert_eq!(rows().position(|k| k == "resolution"), Some(2));
+    assert_eq!(row("resolution").values, ["100%", "75%", "50%"]);
+    assert_eq!((row("resolution").at, default_index("resolution")), (0, 0));
+    // (It is in `settings.ini`, and has no second row among the others.)
+    assert!(!encode(DEFAULTS).contains("resolution"));
+    assert!(super::base::ours::has_row(RESOLUTION));
 }

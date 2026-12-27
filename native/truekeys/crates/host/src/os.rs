@@ -79,8 +79,27 @@ pub fn sony_pad_connected() -> bool {
         return true;
     }
     // PengVIn has no Windows device list; Wine's may show a mapped controller under another maker.
-    // Both run on Linux, where the kernel's own list has it (system calls: never on Windows).
-    (crate::native::on() || WINE_GET_VERSION.get() != 0) && crate::native::os::sony_pad_in_sysfs()
+    // Both run on Linux, where the kernel's own list has it.
+    if crate::native::on() {
+        return crate::native::os::sony_pad_in_sysfs(crate::native::os::read_directly);
+    }
+    WINE_GET_VERSION.get() != 0 && crate::native::os::sony_pad_in_sysfs(read_by_wine)
+}
+
+/// Reads a file of Linux's with the Windows functions, which Wine lets through under `\\?\unix`.
+fn read_by_wine(path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    // (The kernel says 4096 bytes of each such file, however little is in it.)
+    let data = crate::fs::read_path(wine_path(path).as_ptr(), 1 << 16)?;
+    let n = data.len().min(buf.len());
+    buf[..n].copy_from_slice(&data[..n]);
+    (n > 0).then_some(n)
+}
+
+/// `/sys/class` as Wine has it: `\\?\unix\sys\class`, null-terminated.
+fn wine_path(path: &[u8]) -> alloc::vec::Vec<u16> {
+    let path = path.split(|&c| c == 0).next().unwrap_or_default();
+    let path = path.iter().map(|&c| if c == b'/' { b'\\' } else { c });
+    br"\\?\unix".iter().copied().chain(path).map(u16::from).chain([0]).collect()
 }
 
 fn sony_pad_in_windows_list() -> bool {
@@ -676,6 +695,35 @@ pub fn api() -> Option<&'static Api> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pad_of_sonys_among_the_kernels_devices() {
+        let asked = core::cell::Cell::new(0);
+        let found = |at: &'static [u8], says: &'static [u8]| {
+            asked.set(0);
+            crate::native::os::sony_pad_in_sysfs(|path, buf| {
+                asked.set(asked.get() + 1);
+                assert_eq!(path.iter().position(|&c| c == 0), Some(path.len() - 1), "one null, at the end");
+                (path == at).then(|| {
+                    buf[..says.len()].copy_from_slice(says);
+                    says.len()
+                })
+            })
+        };
+        assert!(found(b"/sys/class/hidraw/hidraw3/device/uevent\0", b"DRIVER=x\nHID_ID=0003:0000054C:00000CE6\n"));
+        assert_eq!(asked.get(), 4);
+        assert!(found(b"/sys/class/hidraw/hidraw17/device/uevent\0", b"HID_ID=0005:0000054C:000009CC\n"));
+        assert!(!found(b"/sys/class/hidraw/hidraw3/device/uevent\0", b"HID_ID=0003:0000045E:000002EA\n"), "an Xbox pad");
+        assert!(!found(b"nowhere\0", b""));
+        assert_eq!(asked.get(), 32);
+    }
+
+    #[test]
+    fn a_path_of_linux_as_wine_has_it() {
+        let path = super::wine_path(b"/sys/class/hidraw/hidraw7/device/uevent\0");
+        let (end, path) = path.split_last().unwrap();
+        assert_eq!((*end, alloc::string::String::from_utf16(path).unwrap().as_str()), (0, r"\\?\unix\sys\class\hidraw\hidraw7\device\uevent"));
+    }
+
     #[test]
     fn the_cursor_is_where_the_interface_has_it() {
         let near = |a: (f32, f32), b: (f32, f32)| assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "{a:?} {b:?}");

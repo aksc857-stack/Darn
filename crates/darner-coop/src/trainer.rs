@@ -883,7 +883,7 @@ pub struct RvaTable {
     pub fn_create_ped_direct: u64,
     pub fn_set_ped_random_variation: u64,
     pub fn_add_ped_to_world: u64,
-    // Schema v8 functions (GTA Survival Cores/Stamina/Special/Clean/Bounty, Vehicle Fuel/Lights/Siren/Mods, Weapon Clean/Strip/AmmoType)
+    // Schema v8 functions (survival, vehicle fuel/lights/mods, and weapon maintenance)
     pub fn_get_ped_metabolism_comp: u64,
     pub fn_get_ped_stamina_comp: u64,
     pub fn_ped_replenish_stamina: u64,

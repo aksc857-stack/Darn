@@ -338,7 +338,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 /// # Safety
 /// `block` is a live `LookInputBlock` the look just filled.
 pub(crate) unsafe fn looked(block: u64, now_ms: u32) -> (bool, bool) {
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check whether the title's `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -967,7 +967,7 @@ fn raw_input(lparam: isize) {
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
         if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
+            crate::pad::note_mouse();
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);

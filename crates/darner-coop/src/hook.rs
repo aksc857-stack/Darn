@@ -51,9 +51,9 @@ pub const LOOP_FREECAM_NOCLIP: u64 = 1 << 10;
 pub const LOOP_SEATBELT: u64 = 1 << 17;
 
 pub const LOOP_SPOONER_ATTACH: u64 = 1 << 30;
-// Schema v8.0 GTA & Classic Menyoo loops
+// Schema v8.0 title and upstream menu loops
 
-// Schema v8.0 GTA & Classic Menyoo loops
+// Schema v8.0 title and upstream menu loops
 pub const LOOP_INF_CORES_SPECIAL: u64 = 1 << 31;
 
 pub const LOOP_PED_SQUAD_AI: u64 = 1 << 44;
@@ -179,7 +179,7 @@ pub enum MainThreadCmd {
     SetVehicleNeonRgb([u8; 3]),
     SetVehicleNeonEnabled(bool),
     SpoonerGrabAimed,
-    // Schema v8.0 GTA Survival, Vehicle Fuel/Lights/Mods & Weapon Maintenance
+    // Schema v8.0 survival, vehicle controls, and weapon maintenance
     ReplenishAllCores,
     CleanPedDamage,
     ClearBountyAndHeat,
@@ -268,7 +268,7 @@ pub enum MainThreadCmd {
         dy: f32,
         dz: f32,
     },
-    // Schema v10.0 Complete MenyooSP + GTA Parity commands
+    // Schema v10.0 expanded menu parity commands
     AutoPilotDriveToWaypoint,
     AutoPilotDriveWander,
     AutoPilotStop,
@@ -16881,7 +16881,7 @@ fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, durati
     true
 }
 
-/// Configures real GTA Ped AI, Relationship Group, Player Group membership, Config Flags,
+/// Configures pedestrian AI, relationship groups, player-group membership, and config flags,
 /// Weapons, and initial Combat/Follow Task for a spawned or selected NPC (`role`: 0=Neutral, 1=Defender, 2=Attacker).
 fn configure_ped_role(
     base: u64,
@@ -18347,7 +18347,7 @@ fn trigger_ped_nm_ragdoll(base: u64, rvas: &RvaTable, ped: u64, min_ms: i32, max
     }
 }
 
-/// Refills GTA real-time vehicle fuel tanks to 100% (`CVehicleFuelComp`) and records live diagnostics!
+/// Refills vehicle fuel tanks to 100% (`CVehicleFuelComp`) and records live diagnostics.
 fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
     if rvas.fn_get_veh_fuel_comp == 0 {
         return;
@@ -18500,7 +18500,7 @@ pub(crate) fn seed_stock_zero_veh_bitfield(field: u8, cur: u32) -> u32 {
 ///   (`0x045f8274`) AND enables `[CVehicleFuelComp + 0x10] |= 4` with safe capacity `>= 100.0`,
 ///   WITHOUT writing bogus bit 23 into `[var_comp + 0x3030]`!
 /// - `bit < 14`: forwards to seeded Bitfield 2 (`0x3fff` stock default preserved!).
-/// - Bogus GTA-V legacy bits `24..=29` are safely ignored on `[var_comp + 0x3030]` so vehicles
+/// - Legacy bits `24..=29` are ignored on `[var_comp + 0x3030]` so vehicles
 ///   never lose stock component flags or burn/break!
 fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
     if bit >= 32 {
@@ -52170,7 +52170,7 @@ pub(crate) fn resolve_story_mission_lifecycle_state(
     (true, script_hash, tid, stage)
 }
 
-/// Walks `g_scr_threads` -> `GtaThread + 0x378` (`CGameScriptHandler*`) -> `[handler + 0x122] & 0x04`
+/// Walks the script-thread list -> thread object `+ 0x378` (`CGameScriptHandler*`) -> `[handler + 0x122] & 0x04`
 /// (`IsMissionScript`), falling back cleanly to `read_active_mission_hash_and_stage` /
 /// `is_real_active_mission_running` (`g_mission_flag`, Replay Sandbox bit 0, `DIAG_W5_LAST_THREAD_ID`,
 /// and `DIAG_W5_ACTIVE_MISSION_HASH`) so BOTH native Story Missions and Story Replay launches emit

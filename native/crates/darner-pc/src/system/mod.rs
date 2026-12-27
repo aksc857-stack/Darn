@@ -19,6 +19,7 @@ pub(crate) mod pieces;
 pub mod program;
 mod reads;
 mod saves;
+pub(crate) mod screens;
 mod services;
 mod skip;
 mod store;

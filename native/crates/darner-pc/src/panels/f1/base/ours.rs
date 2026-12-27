@@ -13,8 +13,8 @@ fn name(row: &str) -> &str {
 
 /// Whether some row of the menu's start options is this setting.
 pub(crate) fn has_row(setting: &str) -> bool {
-    // (The first row of the card for DLSS 5 is the one, and the panel's corner has the side in it.)
-    matches!(setting, "neural_rendering" | "panel_side") || NAMES.iter().any(|(_, name)| *name == setting) || super::super::extra::STARTS.iter().any(|o| o.key == setting)
+    // (Two rows of the card for DLSS 5 are the first two, and the panel's corner has the side in it.)
+    matches!(setting, "neural_rendering" | "neural_rendering_scale" | "panel_side") || NAMES.iter().any(|(_, name)| *name == setting) || super::super::extra::STARTS.iter().any(|o| o.key == setting)
 }
 
 fn shown(row: &str) -> Option<Shown> {
@@ -51,7 +51,6 @@ fn choice(row: &str, value: &str, of: &Setting) -> Option<Option<usize>> {
         let n = word.parse::<f64>().ok()?;
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-6)
     };
-    // (An offset of nought is what the game has: the same as off.)
     switch.or_else(number).map(Some)
 }
 

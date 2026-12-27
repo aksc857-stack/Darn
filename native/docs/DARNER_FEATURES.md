@@ -26,7 +26,7 @@ tests pass, not that it was seen in the game. What other branches bring is named
 | Switch, generic and Stadia pads (SDL3, HID) | missing | `gameinput/{sdl,generic,stadia}.rs` |
 | Pad buttons bound anew, macros, pad hotkeys | there | `darner-input/src/{pad_bindings,hotkeys,chord_gate}.rs`; not seen in the game yet. An action of the trainer: logged only |
 | What F5 to F8 and the sensitivity keys did, on the picture | there | not seen in the game yet |
-| Walk key, keys' push in menus and on the map | there | `Walk`, `WalkScale`; `DARNER_KEY_STICK_MENU` |
+| Walk key, keys' push on the map | there | `Walk`, `WalkScale`; `DARNER_KEY_STICK_MENU` |
 | Keys for one game action each (indicators, radio, holster, phone, ...), puzzle drag, aircraft throttle, roll and fire, radio wheel, left click as melee, wheel turned round | missing | the first group needs the script hook |
 | Vibration and trigger strength, Xbox impulse triggers | missing | `gameinput/{vibration,strength}.rs`, `impulse.rs` |
 | Vibration (strengths, switches), key press strength, L2/R2 strength, Xbox impulse triggers | there | added here; no pad was connected, not seen in the game yet |

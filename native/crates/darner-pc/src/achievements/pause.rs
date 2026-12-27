@@ -1,8 +1,9 @@
-//! Two entries in the game's pause menu, before its Settings row: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings'.
-//! (Darner's `achievements/pause.rs`, GPL-3.0-or-later.) `DARNER_PAUSE_ENTRIES=0`: neither; without achievements only the second.
+//! Three entries in the game's pause menu, before its Settings row: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings',
+//! "Quit game" the same with its "Save and close game" chosen, which waits for a second press.
+//! (Darner's `achievements/pause.rs`, GPL-3.0-or-later.) `DARNER_PAUSE_ENTRIES=0`: none; without achievements the other two.
 //!
 //! Each entry is a copy that the engine's own code makes of the Settings row, with its own memory in place of what it shares with that row and its
-//! text key changed to one of ours; the engine's text lookup, looked at on its way in, answers our two keys. Two callbacks of the page (pointers in
+//! text key changed to one of ours; the engine's text lookup, looked at on its way in, answers our keys. Two callbacks of the page (pointers in
 //! its table) show us its sidebar on the engine's own thread for it. When one of ours is chosen, [`first_look`] keeps the press that confirms it from
 //! the game, which would open its Settings.
 //!
@@ -105,6 +106,7 @@ const RESET_LEAF_CODE: &str = "48 8D 05 D9 C9 63 04 48 8D 15 6A CA 63 04 4C 8D 0
 /// Our text keys (no text of the title's has them).
 const ACH_LABEL: u32 = 0x4D52_4C41;
 const MENU_LABEL: u32 = 0x4452_4E52;
+const QUIT_LABEL: u32 = 0x4452_5155;
 /// How many times a page is looked at before giving up on it.
 const MAX_TRIES: usize = 24;
 
@@ -113,6 +115,7 @@ const MAX_TRIES: usize = 24;
 enum Entry {
     Achievements,
     DarnerMenu,
+    Quit,
 }
 
 impl Entry {
@@ -120,6 +123,7 @@ impl Entry {
         match self {
             Entry::Achievements => ACH_LABEL,
             Entry::DarnerMenu => MENU_LABEL,
+            Entry::Quit => QUIT_LABEL,
         }
     }
 }
@@ -338,7 +342,7 @@ pub(crate) unsafe fn install(base: usize) {
             for j in (0..i).rev() {
                 swap_slot(base + SLOTS[j], hooks[j], base + TARGETS[j]);
             }
-            // (The lookup stays ours: it only answers two keys nobody asks for.)
+            // (The lookup stays ours: it only answers keys nobody asks for.)
             return tracing::warn!("pause menu entries: none: the page's callback {i}");
         }
     }
@@ -384,16 +388,21 @@ unsafe extern "system" fn exit(p: *mut c_void, a: usize, b: usize, c: usize) -> 
     unsafe { forward(1, p, a, b, c) }
 }
 
-/// Our two texts in the player's language, with a nought at the end; kept for good.
+/// Our texts in the player's language, with a nought at the end; kept for good.
 fn label_text(label: u32) -> *const c_char {
-    static TEXTS: OnceLock<[CString; 2]> = OnceLock::new();
+    static TEXTS: OnceLock<[CString; 3]> = OnceLock::new();
     let of = |key: &str| CString::new(super::text(key).replace('\0', "")).unwrap_or_default();
-    let texts = TEXTS.get_or_init(|| ["achievements.pause_entry", "achievements.pause_menu_entry"].map(of));
-    texts[usize::from(label != ACH_LABEL)].as_ptr()
+    let texts = TEXTS.get_or_init(|| ["achievements.pause_entry", "achievements.pause_menu_entry", "achievements.pause_quit_entry"].map(of));
+    let at = match label {
+        ACH_LABEL => 0,
+        MENU_LABEL => 1,
+        _ => 2,
+    };
+    texts[at].as_ptr()
 }
 
 unsafe extern "system" fn text_lookup(ctx: *mut c_void, key: u32, flag: u32) -> *const c_char {
-    if key == ACH_LABEL || key == MENU_LABEL {
+    if matches!(key, ACH_LABEL | MENU_LABEL | QUIT_LABEL) {
         return label_text(key);
     }
     // SAFETY: the detour's copy of the title's function.
@@ -526,7 +535,7 @@ unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
         // SAFETY: forwarded.
         let sub = unsafe { walk(base, node, 128, 8) }.ok_or("row tree incomplete")?;
         let labels: Vec<u32> = sub.iter().filter_map(|&(p, c)| (c == TEXT_WIDGET).then(|| word(p, 0x198)).flatten()).collect();
-        let label = [ACH_LABEL, MENU_LABEL, SETTINGS_LABEL]
+        let label = [ACH_LABEL, MENU_LABEL, QUIT_LABEL, SETTINGS_LABEL]
             .into_iter()
             .find(|l| labels.contains(l))
             .unwrap_or_else(|| labels.first().copied().unwrap_or(0));
@@ -571,8 +580,8 @@ unsafe fn inspect_page(host: usize) {
             return;
         }
     };
-    // (Without achievements only the second.)
-    let wanted: &[u32] = if super::kept() { &[ACH_LABEL, MENU_LABEL] } else { &[MENU_LABEL] };
+    // (Without achievements the other two.)
+    let wanted: &[u32] = if super::kept() { &[ACH_LABEL, MENU_LABEL, QUIT_LABEL] } else { &[MENU_LABEL, QUIT_LABEL] };
     for &label in wanted {
         if scene.rows.iter().any(|r| r.label == label) || CLONE_DISABLED.load(O) {
             continue;
@@ -1045,7 +1054,7 @@ fn selected_entry() -> Result<Entry, &'static str> {
     }
     let id = selected_id(base, &scene).ok_or("selection unreadable")?;
     let row = scene.rows.iter().find(|r| word(r.node, 0x134) == Some(id)).ok_or("selected row not found")?;
-    let entry = [Entry::Achievements, Entry::DarnerMenu].into_iter().find(|e| e.label() == row.label).ok_or("not our row")?;
+    let entry = [Entry::Achievements, Entry::DarnerMenu, Entry::Quit].into_iter().find(|e| e.label() == row.label).ok_or("not our row")?;
     if scene.rows.iter().filter(|r| word(r.node, 0x134) == Some(id)).count() != 1 {
         return Err("row id not unique");
     }
@@ -1079,7 +1088,8 @@ fn confirm() -> Option<Entry> {
     }
 }
 
-/// How the settings' menu opens from here: the press is let go, the game gets Menu and leaves its pause menu, and has a moment for that.
+/// How the settings' menu opens from here: once the press is let go, over the pause menu, so that the world stays still. To close the game it
+/// leaves the pause menu first: the game gets Menu, and has a moment for that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resume {
     LetGo,
@@ -1091,10 +1101,11 @@ const PRESS: Duration = Duration::from_millis(120);
 const SETTLE: Duration = Duration::from_millis(400);
 
 impl Resume {
-    /// What the frame at `now` gets, and what comes after; none: the menu opens.
-    fn step(self, held: bool, now: Instant) -> (Look, Option<Resume>) {
+    /// What the frame at `now` gets, and what comes after; none: the menu opens. `leaves`: the pause menu closes before.
+    fn step(self, held: bool, leaves: bool, now: Instant) -> (Look, Option<Resume>) {
         match self {
             Resume::LetGo if held => (Look::Ours, Some(self)),
+            Resume::LetGo if !leaves => (Look::Ours, None),
             Resume::LetGo => (Look::Menu, Some(Resume::Press(now + PRESS))),
             Resume::Press(until) if now < until => (Look::Menu, Some(self)),
             Resume::Press(_) => (Look::Games, Some(Resume::Settle(now + SETTLE))),
@@ -1107,6 +1118,8 @@ impl Resume {
 struct First {
     confirmed: bool,
     resume: Option<Resume>,
+    /// The menu opens to close the game.
+    quits: bool,
 }
 
 impl First {
@@ -1118,14 +1131,18 @@ impl First {
 
 /// A frame's input before the game has it ([`darner_input::Host::first_look`]): a press that confirms one of our entries is ours.
 pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
-    static FIRST: Mutex<First> = Mutex::new(First { confirmed: false, resume: None });
+    static FIRST: Mutex<First> = Mutex::new(First { confirmed: false, resume: None, quits: false });
     let mut first = FIRST.lock().unwrap_or_else(PoisonError::into_inner);
     let new = first.is_new(confirms);
     if let Some(step) = first.resume {
-        let (look, next) = step.step(held, Instant::now());
+        let (look, next) = step.step(held, first.quits, Instant::now());
         first.resume = next;
         if next.is_none() {
-            crate::panels::open_menu();
+            if std::mem::take(&mut first.quits) {
+                crate::panels::open_menu_to_quit();
+            } else {
+                crate::panels::open_menu();
+            }
         }
         return look;
     }
@@ -1134,7 +1151,7 @@ pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     }
     match confirm() {
         Some(Entry::Achievements) => super::page::open(),
-        Some(Entry::DarnerMenu) => first.resume = Some(Resume::LetGo),
+        Some(entry @ (Entry::DarnerMenu | Entry::Quit)) => (first.resume, first.quits) = (Some(Resume::LetGo), entry == Entry::Quit),
         None => return Look::Games,
     }
     Look::Ours
@@ -1150,7 +1167,7 @@ mod tests {
 
     #[test]
     fn every_press_that_confirms_is_looked_at_once() {
-        let mut first = First { confirmed: false, resume: None };
+        let mut first = First { confirmed: false, resume: None, quits: false };
         let frames = [false, true, true, false, false, true, false, true, true];
         assert_eq!(frames.map(|confirms| first.is_new(confirms)), [false, true, false, false, false, true, false, true, false]);
     }
@@ -1177,16 +1194,18 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_opens_once_the_game_has_left_its_own() {
+    fn the_menu_opens_over_the_pause_menu_and_to_close_the_game_after_it() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
-        assert_eq!(Resume::LetGo.step(true, t), (Look::Ours, Some(Resume::LetGo)));
-        let (look, next) = Resume::LetGo.step(false, t);
+        assert_eq!(Resume::LetGo.step(true, false, t), (Look::Ours, Some(Resume::LetGo)));
+        assert_eq!(Resume::LetGo.step(false, false, t), (Look::Ours, None), "the game never hears of it, and stays paused");
+        assert_eq!(Resume::LetGo.step(true, true, t), (Look::Ours, Some(Resume::LetGo)));
+        let (look, next) = Resume::LetGo.step(false, true, t);
         assert_eq!((look, next), (Look::Menu, Some(Resume::Press(at(120)))));
-        let (look, next) = next.unwrap().step(false, at(120));
+        let (look, next) = next.unwrap().step(false, true, at(120));
         assert_eq!((look, next), (Look::Games, Some(Resume::Settle(at(520)))));
-        assert_eq!(next.unwrap().step(true, at(519)).1, next);
-        assert_eq!(next.unwrap().step(false, at(520)), (Look::Games, None));
+        assert_eq!(next.unwrap().step(true, true, at(519)).1, next);
+        assert_eq!(next.unwrap().step(false, true, at(520)), (Look::Games, None));
     }
 
 }

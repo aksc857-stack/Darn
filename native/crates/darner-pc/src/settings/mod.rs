@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use darner_core::patience::Patience;
 use darner_game::hooks::SettingsManager;
-use darner_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of};
+use darner_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of, value_today};
 
 use crate::engine;
 
@@ -121,7 +121,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         Target::CarDetailDistance => part(text, f64::from(engine::car_detail::LEAST), f64::from(engine::car_detail::MOST)),
         // (Darner's variables take any number of these.)
-        Target::Ours(Ours::Adapter) => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=16.0).contains(n)),
+        Target::Ours(Ours::Adapter | Ours::Monitor) => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=16.0).contains(n)),
         Target::Ours(Ours::Pace) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PreloadWorkers) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PauseIdle) if text.parse::<u32>().is_ok() => text.parse().ok(),
@@ -184,7 +184,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             continue;
         };
-        match choice(o.def, e.value) {
+        match choice(o.def, value_today(e.key, e.value)) {
             Some(pick) => o.pick = pick,
             None if anothers_value(e.key, e.value) => {
                 o.pick = None;
@@ -281,10 +281,11 @@ pub fn load(path: PathBuf) {
     darner_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();
-        tracing::info!("the card was lost lately: this start writes down what it is at, which costs a little speed (DARNER_D3D12_DRED=0: not)");
+        tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (DARNER_D3D12_DRED=0: not)");
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -330,28 +331,28 @@ pub(crate) fn is_one(key: &str) -> bool {
     SETTINGS.iter().any(|d| d.key == key)
 }
 
-/// Beside the settings: how many starts are still to write down what the card is at.
+/// Beside the settings: the next start writes down what the card is at.
 fn watch(path: &Path) -> PathBuf {
     path.with_file_name("watch-the-card.txt")
 }
 
-/// The card's device is gone: the next starts write down what it is at. (The program ends now.)
-pub(crate) fn watch_next_starts() {
-    /// A card that is lost once in a while is not lost in the very next start.
-    const STARTS: &str = "3";
+/// The card's device is gone: the next start writes down what it is at. (The program ends now.)
+///
+/// One start alone: the card needs about a fifth more for a frame with it (four players' runs with it and without: 8 to 50 % more, 21 in the middle). It
+/// was three, and who had lost the card once had a slower game for as long, whatever was tried. A card that is lost again has the next one, too.
+pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
-    if let Err(e) = std::fs::write(&path, STARTS) {
-        tracing::warn!("settings: the next starts do not know that the card was lost: {e}");
+    if let Err(e) = std::fs::write(&path, "1") {
+        tracing::warn!("settings: the next start does not know that the card was lost: {e}");
     }
 }
 
-/// Whether this start is one of those, and one less is to come.
+/// Whether this start is that one. (Versions before wrote how many were to come: that counts as one, too.)
 fn watched_start(path: &Path) -> bool {
     let path = watch(path);
     let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
-    let kept = if left > 1 { std::fs::write(&path, (left - 1).to_string()) } else { std::fs::remove_file(&path) };
-    // (If the count can't go down, no start is one: it would never end.)
-    left > 0 && kept.is_ok()
+    // (If it can't go, no start is one: it would never end.)
+    std::fs::remove_file(&path).is_ok() && left > 0
 }
 
 /// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
@@ -436,6 +437,7 @@ fn tell(o: &Opt) {
 fn tell_ours(what: Ours, value: Option<f64>) {
     match what {
         Ours::Adapter => crate::render::choose_card(value.map(|v| v as usize)),
+        Ours::Monitor => crate::system::screens::choose(value.map(|v| v as usize)),
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
         Ours::KeepAwake => crate::system::comfort::keep_awake(value != Some(0.0)),
@@ -608,6 +610,17 @@ pub(crate) fn say_the_view(on: bool) {
 /// The words for the view that is on now, if the player wants them.
 pub(crate) fn words_for_the_view(first: bool) -> Option<&'static str> {
     SAYS_THE_VIEW.load(Acquire).then_some(if first { "First person" } else { "Third person" })
+}
+
+/// Whether F7 changes the view.
+static F7: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn let_f7(on: bool) {
+    F7.store(on, Release);
+}
+
+pub(crate) fn f7_counts() -> bool {
+    F7.load(Acquire)
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
@@ -1209,6 +1222,8 @@ mod tests {
             ("draw_distance", "50%", Some(0.5)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
+            ("monitor", "#2", Some(2.0)),
+            ("monitor", "", None),
             ("pace", "auto", Some(-1.0)),
             ("pace", "8", Some(8.0)),
             ("pause_idle", "90", Some(90.0)),
@@ -1259,6 +1274,8 @@ mod tests {
         assert_eq!((value("upscaler"), value("frame_generator"), value("frame_generation")), (None, None, Some(5.0)));
         let mut before = opts("upscaler = XeSS\nframe_generator = xess\nframe_generation = 2x\n");
         assert_eq!(["upscaler", "frame_generator", "frame_generation"].map(|key| opt(&mut before, key).value()), [None, Some(5.0), Some(1.0)]);
+        assert_eq!(opt(&mut opts("upscaler = dlss-rr\n"), "upscaler").value(), opt(&mut opts("upscaler = dlss\n"), "upscaler").value());
+        assert!(opt(&mut opts("upscaler = DLSS-RR\n"), "upscaler").value().is_some());
         let mut file = file::File::parse(theirs);
         // (Nobody is warned: each key and value is known here, or known to be another's.)
         for e in file.entries() {
@@ -1474,14 +1491,16 @@ mod tests {
     }
 
     #[test]
-    fn the_starts_after_a_lost_card_are_watched_and_then_no_more() {
+    fn the_start_after_a_lost_card_is_watched_and_then_no_more() {
         let at = std::env::temp_dir().join(format!("hustler-watch-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
         let path = at.join("settings.ini");
         assert!(!watched_start(&path));
-        std::fs::write(watch(&path), "3").unwrap();
-        assert_eq!([(); 5].map(|_| watched_start(&path)), [true, true, true, false, false]);
-        assert!(!watch(&path).exists());
+        for left in ["1", "3"] {
+            std::fs::write(watch(&path), left).unwrap();
+            assert_eq!([(); 3].map(|_| watched_start(&path)), [true, false, false]);
+            assert!(!watch(&path).exists());
+        }
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();

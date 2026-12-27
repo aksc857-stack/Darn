@@ -654,7 +654,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "recording_threads",
         store: Store::Menu,
-        values: &[("", "look.advanced.threads_most"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
+        values: &[("", "menu.choice.auto"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
         first: Some("DARNER_RECORDING_THREADS"),
     },
     Start { key: "bake_flush_narrow", store: Store::Menu, values: ON_OFF, first: Some("DARNER_BAKE_FLUSH_NARROW") },

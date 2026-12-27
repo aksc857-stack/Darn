@@ -753,14 +753,14 @@ mod log_dir_tests {
     #[test]
     fn the_darner_folders_logs_come_first_and_each_folder_once() {
         let home = Path::new(r"C:\Users\u\AppData\Local\darner");
-        let dirs = log_dirs(Some(home), Path::new(r"C:\Games"), Path::new(r"C:\Games\GTA"));
+        let dirs = log_dirs(Some(home), Path::new(r"C:\Games"), Path::new(r"C:\Games\Target"));
         assert_eq!(
             dirs,
             [
                 (home.join("logs"), "logs"),
                 (PathBuf::from(r"C:\Games\logs"), "logs-beside-darner"),
-                (PathBuf::from(r"C:\Games\GTA\logs"), "bin/logs"),
-                (PathBuf::from(r"C:\Games\GTA\native\logs"), "native/logs"),
+                (PathBuf::from(r"C:\Games\Target\logs"), "bin/logs"),
+                (PathBuf::from(r"C:\Games\Target\native\logs"), "native/logs"),
             ]
         );
         // A package whose root is the Darner folder: its logs once, as `logs`.
@@ -1199,7 +1199,7 @@ mod contents_tests {
         let data = scratch("title");
         let title = data.join("7952987A");
         std::fs::create_dir_all(title.join("saves")).unwrap();
-        for name in ["crashes.log", "settings.ini", "menu_style.ini", "trainer.ini", "profile.dat", "saves/SGTA50000"] {
+        for name in ["crashes.log", "settings.ini", "menu_style.ini", "trainer.ini", "profile.dat", "saves/slot00000"] {
             std::fs::write(title.join(name), "[switches]\nskip_cutscenes = on\n").unwrap();
         }
         let mut entries = Vec::new();

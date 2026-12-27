@@ -7,6 +7,7 @@ mod awards_glyphs;
 pub(crate) mod building;
 mod f1;
 pub(crate) use f1::{benchmark_goes_on, set_by_rows};
+pub(crate) use f1::base::folders::home as darner_folder;
 pub(crate) use f1::base::rig::{on_wine, windows_build};
 mod figures;
 mod limits;
@@ -137,6 +138,14 @@ pub(crate) fn open_menu() {
         if !OPEN.load(Relaxed) {
             tell(Event::Menu);
         }
+    }
+}
+
+/// The same, with closing the game chosen.
+pub(crate) fn open_menu_to_quit() {
+    if there_are_any() && !OPEN.load(Relaxed) {
+        f1::asks_to_quit();
+        tell(Event::Menu);
     }
 }
 

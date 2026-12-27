@@ -143,6 +143,26 @@ fn the_search_leads_to_the_benchmark(panels: &mut crate::panels::Panels) {
     assert!(!advisor() && menu_open());
 }
 
+/// (Part of the test below: the menu is open.) In the middle and at a side.
+fn the_logs_zip_is_in_the_simple_footer(output: [u32; 2], pictures: Option<&Path>) {
+    use overlay::dmenu::{BarSpot, Hit, hit_at};
+    for place in ["middle", "left"] {
+        menu::set_value(state().as_mut().unwrap(), "menu_layout", Some(place));
+        menu::show(state().as_ref().unwrap());
+        let pane = overlay::painted((output[0], output[1])).unwrap();
+        if let Some(to) = pictures {
+            png(&to.join(format!("footer-{place}.png")), output, &pane);
+        }
+        let all: Vec<Hit> = (0..pane.size[1]).step_by(6).flat_map(|y| (0..pane.size[0]).step_by(12).map(move |x| (x, y))).filter_map(|(x, y)| hit_at((pane.at[0] + x, pane.at[1] + y))).collect();
+        for button in [Hit::Bar(BarSpot::Zip), Hit::More, Hit::Bar(BarSpot::Close), Hit::Bar(BarSpot::Save), Hit::Bar(BarSpot::SaveMore)] {
+            assert!(all.contains(&button), "{place}: {button:?}");
+        }
+    }
+    menu::set_value(state().as_mut().unwrap(), "menu_layout", None);
+    menu::show(state().as_ref().unwrap());
+    overlay::painted((output[0], output[1])).unwrap();
+}
+
 /// (Part of the test below: the menu is open.)
 fn the_mouse_reaches_the_lines_of_a_list(output: [u32; 2]) {
     use overlay::dmenu::{Hit, hit_at};
@@ -165,6 +185,14 @@ fn the_mouse_reaches_the_lines_of_a_list(output: [u32; 2]) {
     assert_eq!((picked(), note().as_deref()), (Some(1), Some(again)));
     click(0);
     assert_eq!((picked(), note().as_deref()), (Some(0), Some(again)));
+    // Add-ons the game is not told of are said here, by the name of their row, until it is on.
+    let row = extra::start("dlc_owned").unwrap();
+    let says = || tools::list_view(state().as_ref().unwrap()).unwrap().about.contains(i18n::text("look.start.dlc_owned.label"));
+    assert_eq!(extra::current(state().as_ref().unwrap(), row), 0);
+    assert!(says());
+    extra::set(state().as_mut().unwrap(), row, 1);
+    assert!(!says());
+    extra::set(state().as_mut().unwrap(), row, 0);
     // BACK, behind the saves.
     click(2);
     assert_eq!(picked(), None);
@@ -209,6 +237,8 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         press(NEXT_PAGE);
     }
 
+    the_logs_zip_is_in_the_simple_footer(output, pictures.as_deref());
+
     // A key that goes down and up at once counts once, however long nobody looks.
     let mut panels = crate::panels::Panels::default();
     words_of_an_input_method_reach_the_search(&mut panels);
@@ -247,6 +277,15 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             there()
         };
         assert!(there() || (0..500).any(waited), "{}", kept());
+    }
+    // The pause menu's "Quit game" opens it with closing the game chosen; opened again it is as ever.
+    for quits in [true, false] {
+        menu::close(state().as_mut().unwrap());
+        if quits {
+            asks_to_quit();
+        }
+        menu::open_now(state().as_mut().unwrap());
+        assert_eq!(look::quit_is_chosen(state().as_ref().unwrap()), quits);
     }
     // F7 and the game's own prompt switch the view: the row says so when the menu is opened after that.
     let view = option("first_person");
@@ -302,6 +341,28 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     assert!(words()[0].is_some());
     base::begin::rows(&file);
     assert!(words()[0].is_some());
+    // The window that says the picture waits for shaders stays away if the player wants that, now and at the next start.
+    let told = extra::start("building_notice").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(told)).is_none() && crate::panels::building::tells());
+    extra::set(state().as_mut().unwrap(), told, 1);
+    assert!(!crate::panels::building::tells() && menus().contains("building_notice = 0"), "{}", menus());
+    crate::panels::building::tell(true);
+    base::begin::rows(&file);
+    assert!(!crate::panels::building::tells());
+    extra::set(state().as_mut().unwrap(), told, 0);
+    base::begin::rows(&file);
+    assert!(crate::panels::building::tells());
+    // F7 changes the view unless the player wants it left alone, now and at the next start.
+    let switch = extra::start("view_key").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && crate::settings::f7_counts());
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(!crate::settings::f7_counts() && menus().contains("view_key = 0"), "{}", menus());
+    crate::settings::let_f7(true);
+    base::begin::rows(&file);
+    assert!(!crate::settings::f7_counts());
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    base::begin::rows(&file);
+    assert!(crate::settings::f7_counts());
     // The language of its texts is chosen in it, and kept.
     let language = option("language");
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");
