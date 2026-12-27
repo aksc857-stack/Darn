@@ -161,6 +161,9 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 - **Sunlight in pictures more than 4096 pixels wide** (`darner_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
   sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
+- **5.1 with loudspeakers at the back** (native `darner-sound`: `backs.rs`): that the title's side channels are to be handed over as back
+  channels, and where, is the Coroq contributors', from VIctory-Bogdy's NVIDIA engine (branch `src/engine-nvidia-v1.0.2`, commit `a23ad57`,
+  `bogdy-hle/src/modules/media/audio_endpoint.rs`, GPL-3.0-or-later). The code is written anew.
 - **Brazilian Portuguese texts** (`locales/pt-BR.json`): most of the wording is StonecatCollie's.
 
 Darner's own contributors are in the git history.

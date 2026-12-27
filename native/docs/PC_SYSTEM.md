@@ -257,6 +257,9 @@ files with programs leaves the game's working set, 4 MiB at a time. `DARNER_RAM_
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
 
+For 5.1 the engine asks Windows for loudspeakers at the sides. Where the set's rear pair is at the back (channel mask 0x3F), `darner-sound/src/backs.rs`
+hands them over as the back; Windows would spread them over the front as well. `DARNER_SOUND_BACKS=0` leaves them as they are.
+
 `DARNER_AUDIO_HEAP_LOCK=1` holds the block with the sounds' waves in memory (`darner-sound/src/memory.rs`).
 
 ## Files
