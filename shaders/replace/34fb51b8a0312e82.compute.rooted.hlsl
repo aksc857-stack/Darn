@@ -297,6 +297,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
         mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
     float3 pos = rayDir * linearZ;
+    // What the ray is more by, a point further to the right and one further down.
+    const float3 rayRight = 2.0f * screenParams.z * float3(cam8.z, cam24.y, cam40.x);
+    const float3 rayDown = -2.0f * screenParams.w * float3(cam8.w, cam24.z, cam40.y);
 
     // Reprojected UV and gather coordinates.
     float2 prevUV = mad(mvScale, mv, uv);
@@ -488,13 +491,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+            if (surfaceClass != LEAVES && lightFrames <= EARLY)
+            {
+                curComp = light_round(int2(pix), int2(maxCoord), surfaceClass, N, pos, linearZ, rayDir, rayRight, rayDown, cam8.xy, curComp, expCur.x, lightFrames);
+            }
             float3 blended  = lerp(curComp, prevComp, lightFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
         }
     }
     if ((enableReproj != 0u) & !lightFound)
     {
-        diffOut = light_released(light_round(int2(pix), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
+        diffOut = light_released(light_round(int2(pix), int2(maxCoord), surfaceClass, N, pos, linearZ, rayDir, rayRight, rayDown, cam8.xy, light_pressed(curDiff), expCur.x, 1));
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
