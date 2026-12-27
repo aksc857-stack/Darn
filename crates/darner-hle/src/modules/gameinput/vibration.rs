@@ -63,7 +63,7 @@ pub(crate) const SOURCES: [(Source, &str); 8] = [
     (Source::Gunfire, "vibration_gunfire"),
 ];
 
-/// Every switch on: today's behaviour.
+/// Every switch as it is without a setting: all on but gunfire.
 const ALL_ON: u16 = ((1 << SOURCES.len()) - 1) & !(1 << (Source::Gunfire as u8));
 
 /// The strengths now, as `f32` bits of a percentage.
@@ -148,8 +148,10 @@ fn read(get: impl Fn(&str) -> Option<String>) -> (f32, f32, u16) {
     let percent = |key| get(key).as_deref().and_then(parse).unwrap_or(FULL);
     let mut on = ALL_ON;
     for (source, key) in SOURCES {
-        if get(key).as_deref().and_then(parse_switch) == Some(false) {
-            on &= !(1 << source as u8);
+        match get(key).as_deref().and_then(parse_switch) {
+            Some(true) => on |= 1 << source as u8,
+            Some(false) => on &= !(1 << source as u8),
+            None => {}
         }
     }
     (percent(STRENGTH_KEY), percent(TRIGGER_KEY), on)
@@ -256,6 +258,16 @@ mod tests {
         assert_eq!((strength, trigger), (40.0, FULL));
         assert_eq!(on, ALL_ON & !(1 << Source::Shifts as u8) & !(1 << Source::Crashes as u8));
         assert_eq!(read(|_| None), (FULL, FULL, ALL_ON));
+    }
+
+    #[test]
+    fn gunfire_is_off_until_the_file_says_on() {
+        let bit = 1u16 << Source::Gunfire as u8;
+        assert_eq!(read(|_| None).2 & bit, 0);
+        let on = read(|key| (key == "vibration_gunfire").then(|| "1".to_string())).2;
+        assert_eq!(on, ALL_ON | bit);
+        let off = read(|key| (key == "vibration_gunfire").then(|| "0".to_string())).2;
+        assert_eq!(off, ALL_ON);
     }
 
     #[test]
