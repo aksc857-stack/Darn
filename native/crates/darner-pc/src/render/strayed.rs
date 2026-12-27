@@ -103,8 +103,25 @@ impl Drop for Counter {
     }
 }
 
+/// Whether the files' textures move into new memory for what Windows took ([`super::files_card`], `fetch_back`): with `DARNER_FETCH_BACK=1`. Off by
+/// itself: in the logs of 12 players the frames were no shorter after it, one player's took twice as long while it went on, and two of the four lost
+/// NVIDIA cards there hung in the middle of it.
+pub(super) fn comes_back() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| wanted(std::env::var("DARNER_FETCH_BACK").ok().as_deref()))
+}
+
+fn wanted(said: Option<&str>) -> bool {
+    said.is_some_and(|v| v.trim() == "1")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nothing_moves_back_unless_it_is_asked_for() {
+        assert!(!super::wanted(None) && !super::wanted(Some("0")) && !super::wanted(Some("")) && super::wanted(Some(" 1 ")));
+    }
+
     use super::super::testgpu::Gpu;
     use super::*;
 

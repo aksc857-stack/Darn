@@ -420,13 +420,18 @@ again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on coun
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
-Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever
+Windows does not say what it took. With `DARNER_FETCH_BACK=1`, when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever
 limit the player set: what is outside counts as the card's all along), all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
 starts it again, five minutes later at the soonest and after the card was nearly full once more (less than 384 MiB left). The first time takes such a moment too: while a player's game started, 400
 to 656 MiB counted as outside with a quarter of the card in use, and hardly any of it came back. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now, and the F3 panel shows it as MOVED OUT from 64 MiB on. Not under Wine, which has no
-such counter. That new heaps bring it back is not yet measured in the game.
+such counter.
+
+It is off by itself. The logs of 12 players with v2026.12.27.01, which did it always, have 37 such moves that came to an end. About a third of those in play brought most
+of it back, but the frames afterwards were no shorter (many of those players had a limit of 30 fps, where a gain would not show), and some moves came with a pause of half a second or more. One
+player's frames went from 33 to 65 to 75 ms within a second of a move's beginning, and stayed long for 45 seconds. Four of 62 runs lost an NVIDIA card, two of them in the middle of a move,
+which is about 6 % of the time played. That is no proof that the moves did it, and no fault in them was found.
 
 ## A limit for the card's memory
 
