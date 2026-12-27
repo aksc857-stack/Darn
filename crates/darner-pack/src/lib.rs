@@ -287,9 +287,14 @@ const FENCED: u64 = 0x5cf0_0dc3_9042_edaf;
 /// that the depth may be tested first; it does no more (`emit`, `lean_writes_outputs_alone`). One that is not named here is as it was, and right.
 static STOPS: [u64; 674] = include!("stops.rs");
 
+/// The programs that choose the far trees and plants, whose halves wait for each other before a group is taken off the count (the
+/// converter's own rules: `by_hash/code.rs`, "The far trees and plants").
+const PLANTS: [u64; 6] =
+    [0x1c4b_3c05_47e3_e6fa, 0x651c_3e09_4924_61e5, 0x038b_dace_6570_bb21, 0x508b_d37c_5156_bbe2, 0xa808_75c4_2562_d595, 0x6798_8243_e32a_d516];
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || hash == FENCED || STOPS.binary_search(&hash).is_ok()
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || hash == GRID || hash == FENCED || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.
