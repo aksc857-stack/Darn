@@ -52,6 +52,8 @@ pub enum Target {
     HudPlacement,
     /// How large the radar is: 0.5 to 1.5 of its usual size.
     HudScale,
+    /// The interface has a picture of its own also where the picture is as large: 0 off, 1 on.
+    HudLayer,
     /// Memory of the card's the processor writes, from NVIDIA's driver where Windows has none: 0 off, 1 on.
     NvapiCvv,
     /// Which sharpening filter runs on DLSS output (`darner_gpu::sharpen`):
@@ -178,6 +180,7 @@ impl Target {
             Target::Warmth => Some("0%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
+            Target::HudLayer => Some("off"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("m, k at native"),
             Target::RrPreset => Some("auto"),
@@ -226,6 +229,7 @@ impl Target {
             | Target::Warmth
             | Target::HudPlacement
             | Target::HudScale
+            | Target::HudLayer
             | Target::NvapiCvv
             | Target::Sharpener
             | Target::RayReconstruction
@@ -903,7 +907,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160, where the engine draws the interface into the picture itself.",
+        about: "Experimental: the size of the radar, which stays in the lower left corner. At 3840x2160 only with Separate HUD at 4K.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -936,6 +940,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "hud_layer",
+        page: Page::Picture,
+        label: "Separate HUD at 4K",
+        about: "At 3840x2160 the interface gets a picture of its own, as at smaller sizes, so Frame Warp and generated frames leave it alone. 64 MB of video memory.",
+        target: Target::HudLayer,
+        choices: SWITCH,
+        when: When::Start("the title makes its back buffers once, at start"),
+        env: Some("DARNER_HUD_LAYER"),
     },
     Setting {
         key: "exposure",

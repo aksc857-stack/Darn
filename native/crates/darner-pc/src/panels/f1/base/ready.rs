@@ -53,7 +53,8 @@ pub(in crate::panels::f1) fn has_here(row: &str) -> Option<&'static str> {
 fn of_option(key: &str) -> &'static str {
     match key {
         "hud_placement" => "The picture is not wider than 16:9, so the interface is at its edges already.",
-        "hud_scale" => "At 3840x2160 the game draws the interface into the picture itself, so it cannot be scaled.",
+        "hud_scale" => "At 3840x2160 the game draws the interface into the picture itself, so it cannot be scaled. Separate HUD at 4K changes that from the next start.",
+        "hud_layer" => "Only at 3840x2160: at other sizes the interface always has a picture of its own.",
         _ => LATER,
     }
 }

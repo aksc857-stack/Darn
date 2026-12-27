@@ -1302,6 +1302,8 @@
         "setting.hud_placement.label": "Posição do HUD",
         "setting.hud_scale.about": "Tamanho experimental do radar, ancorado no canto inferior esquerdo.",
         "setting.hud_scale.label": "Escala do HUD",
+        "setting.hud_layer.about": "Em 3840x2160 a interface recebe uma imagem própria, como nas outras resoluções, então os quadros gerados e o Frame Warp não mexem nela. Usa 64 MB a mais de memória de vídeo. Em outras resoluções não faz nada. Desativado por padrão. Vale no próximo início.",
+        "setting.hud_layer.label": "HUD separado em 4K",
         "setting.imposter_quality.about": "Qualidade dos impostores (substitutos planos para objetos distantes).",
         "setting.imposter_quality.label": "Qualidade de impostores",
         "setting.language.about": "Idioma de exibição do menu, da sobreposição de desempenho e do advisor. Entra em vigor imediatamente.",

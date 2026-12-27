@@ -1306,6 +1306,8 @@
         "setting.hud_placement.label": "Position du HUD",
         "setting.hud_scale.about": "Taille expérimentale du radar, ancré en bas à gauche.",
         "setting.hud_scale.label": "Échelle du HUD",
+        "setting.hud_layer.about": "En 3840x2160, l'interface reçoit sa propre image, comme aux autres résolutions : les images générées et Frame Warp ne la touchent pas. Prend 64 Mo de mémoire vidéo en plus. Ne fait rien aux autres résolutions. Désactivé par défaut. Prend effet au prochain démarrage.",
+        "setting.hud_layer.label": "HUD séparé en 4K",
         "setting.imposter_quality.about": "Qualité des imposteurs (substituts plats pour objets lointains).",
         "setting.imposter_quality.label": "Qualité imposteurs",
         "setting.language.about": "Langue d'affichage du menu, de l'overlay de performance et du conseiller. Effet immédiat.",

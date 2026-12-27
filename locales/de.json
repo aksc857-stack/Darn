@@ -1306,6 +1306,8 @@
         "setting.hud_placement.label": "HUD-Position",
         "setting.hud_scale.about": "Experimentelle Radarskalierung, unten links verankert.",
         "setting.hud_scale.label": "HUD-Skalierung",
+        "setting.hud_layer.about": "Bei 3840x2160 bekommt die Oberfläche ein eigenes Bild wie bei anderen Auflösungen, sodass erzeugte Bilder und Frame Warp sie in Ruhe lassen. Braucht 64 MB mehr Videospeicher. Bei anderen Auflösungen wirkungslos. Standardmäßig aus. Gilt ab dem nächsten Start.",
+        "setting.hud_layer.label": "Getrenntes HUD bei 4K",
         "setting.imposter_quality.about": "Qualität von Impostern (flache Platzhalter für ferne Objekte).",
         "setting.imposter_quality.label": "Imposter-Qualität",
         "setting.language.about": "Anzeigesprache für Menü, Leistungs-Overlay und Berater. Wirkt sofort.",

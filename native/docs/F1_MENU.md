@@ -356,6 +356,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | --- | --- | --- |
 | HUD placement | `hud_placement` | nat-hud |
 | HUD scale | `hud_scale` | nat-hud |
+| Separate HUD at 4K | `hud_layer` | works, from the next start, at 3840x2160 alone; not in Classic |
 
 ### Language
 

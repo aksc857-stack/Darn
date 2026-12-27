@@ -1326,6 +1326,8 @@
         "setting.hud_placement.label": "HUD placement",
         "setting.hud_scale.about": "Experimental radar size, anchored at the bottom left.",
         "setting.hud_scale.label": "HUD scale",
+        "setting.hud_layer.about": "At 3840x2160 the interface gets a picture of its own, as at other resolutions, so generated frames and Frame Warp leave it alone. Takes 64 MB more video memory. Does nothing at other resolutions. Default off. Takes effect at the next start.",
+        "setting.hud_layer.label": "Separate HUD at 4K",
         "setting.imposter_quality.about": "Quality of imposters (flat stand-ins for distant objects).",
         "setting.imposter_quality.label": "Imposter quality",
         "setting.language.about": "Display language for the menu, performance overlay and advisor. Takes effect immediately.",

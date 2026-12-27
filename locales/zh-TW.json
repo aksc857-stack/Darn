@@ -1305,6 +1305,8 @@
         "setting.hud_placement.label": "HUD 位置",
         "setting.hud_scale.about": "錨定於左下角的實驗性雷達尺寸。",
         "setting.hud_scale.label": "HUD 縮放",
+        "setting.hud_layer.about": "在 3840x2160 下，介面像其他解析度一樣擁有自己的畫面，因此產生的影格和 Frame Warp 不會影響它。多佔用 64 MB 顯示記憶體。在其他解析度下不起作用。預設關閉。下次啟動時生效。",
+        "setting.hud_layer.label": "4K 下獨立的 HUD",
         "setting.imposter_quality.about": "遠景平面替代體（Imposter）的品質。",
         "setting.imposter_quality.label": "遠景替代體品質",
         "setting.language.about": "選單、效能面板與診斷提示的顯示語言。修改後立即生效。",

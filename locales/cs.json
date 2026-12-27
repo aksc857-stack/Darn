@@ -1302,6 +1302,8 @@
         "setting.hud_placement.label": "Umístění HUD",
         "setting.hud_scale.about": "Experimentální nastavení velikosti radaru ukotveného vlevo dole.",
         "setting.hud_scale.label": "Měřítko HUD",
+        "setting.hud_layer.about": "Při 3840x2160 dostane rozhraní vlastní obraz jako při jiných rozlišeních, takže ho generované snímky ani Frame Warp nemění. Zabere o 64 MB videopaměti víc. Při jiných rozlišeních nedělá nic. Ve výchozím stavu vypnuto. Projeví se při příštím spuštění.",
+        "setting.hud_layer.label": "Oddělené HUD ve 4K",
         "setting.imposter_quality.about": "Kvalita plochých náhrad vzdálených objektů.",
         "setting.imposter_quality.label": "Kvalita náhrad vzdálených objektů",
         "setting.language.about": "Jazyk nabídky, ukazatelů výkonu a doporučení Darneru. Změna se projeví ihned.",
