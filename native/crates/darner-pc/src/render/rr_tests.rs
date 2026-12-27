@@ -699,6 +699,8 @@ fn vipt_resolve_limits_an_offscreen_hit_to_its_receiver() {
             6 => vec![0, 255, 15, 128],
             7 if (x, y) == (8, 8) => halves([0x4000, 0, 0, 0xbc00]), // outside the picture
             7 if (x, y) == (24, 8) => halves([0, 0x4000, 0, 0x3c00]), // in the picture
+            7 if (x, y) == (16, 8) => halves([0, 0, 0x6000, 0x3c00]), // isolated blue, 512
+            7 if y < 4 => halves([0, 0, 0x3400, 0x3c00]), // uniform blue, 1/4
             _ => halves([0; 4]),
         });
     }
@@ -727,6 +729,24 @@ fn vipt_resolve_limits_an_offscreen_hit_to_its_receiver() {
             }
             assert_eq!(distance(x, y)[0], 7.0);
         }
+    }
+    // The bright visible sample still reaches the energy bound at its
+    // own receiver. Its neighbours on a flat unit field borrow 1/25.
+    let center = rgb(16, 8)[2];
+    let neighbour = rgb(17, 8)[2];
+    let corner = rgb(18, 10)[2];
+    eprintln!("VIPT screen pulse: center={center}, neighbour={neighbour}, corner={corner}");
+    assert!((center - 1.8).abs() < 0.001);
+    for y in 6..=10 {
+        for x in 14..=18 {
+            if (x, y) != (16, 8) {
+                assert!((rgb(x, y)[2] - 1.04).abs() < 0.001, "at {x},{y}");
+            }
+        }
+    }
+    assert_eq!(rgb(16, 11)[2], 1.0);
+    for x in 0..SIZE[0] {
+        assert_eq!(rgb(x, 1)[2], 1.25);
     }
     assert_eq!(changes, [1, 25]);
     assert!(rgb(8, 8)[0] > 1.7 && rgb(24, 8)[1] > 1.0);

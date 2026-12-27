@@ -197,6 +197,7 @@ void main(uint2 id : SV_DispatchThreadID) {
     if (opaque(id,nr.xyz)) {
         float z = linearDepth(id);
         float3 sum = 0;
+        float4 brightest = 0;
 #if defined(LOCAL_SUN) || defined(CONTROL)
         float3 localSun = 0;
 #endif
@@ -213,7 +214,7 @@ void main(uint2 id : SV_DispatchThreadID) {
                 // Screen samples share the edge-aware filter. A secondary
                 // sun ray estimates irradiance at just its own receiver.
                 // Keep it out of the neighbours' screen-space estimate.
-                sum += w * (bounced.w < 0 ? 0 : bounced.rgb);
+                float3 term = w * (bounced.w < 0 ? 0 : bounced.rgb);
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
                     if (any(id != selected))
@@ -221,11 +222,26 @@ void main(uint2 id : SV_DispatchThreadID) {
                     localSun = bounced.rgb;
                 }
 #else
-                sum += w * diffuseRay[at].rgb;
+                float3 term = w * diffuseRay[at].rgb;
 #endif
+                sum += term;
+                // Only a neighbour can spread an isolated bright hit.
+                if (i != 0 || j != 0) {
+                    float3 received = a.rgb * term;
+                    float power = max(received.r, max(received.g, received.b));
+                    brightest = power > brightest.w ? float4(term, power) : brightest;
+                }
                 weight += w;
             }
         }
+        // Bound one borrowed ray by the other samples and one sample
+        // of the receiver's current brightness. Keep its RGB ratio, the
+        // center sample and the original normalization (including misses).
+        float3 rest = max(sum - brightest.rgb, 0);
+        float3 received = a.rgb * rest;
+        float limit = max(received.r, max(received.g, received.b))
+            + max(0, max(color.r, max(color.g, color.b))) / preExposure;
+        if (brightest.w > limit) sum = rest + brightest.rgb * (limit / brightest.w);
         float4 mirror = mirrorRay[id];
         float3 light = a.rgb * (sum / max(weight,1));
         // 65504 is a miss. Keep a valid current RR distance for that pixel.
