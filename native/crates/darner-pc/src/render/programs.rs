@@ -184,7 +184,7 @@ impl Programs {
             return None;
         }
         // (Until it is made, and if it never is, the usual one goes on.)
-        if let Some(raw) = p.raw.as_ref().filter(|_| super::rr::raw_of(p.of.compute)) {
+        if let Some(raw) = p.raw.as_ref().filter(|_| super::rr::raw()) {
             if self.pipelines.want(raw) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::info!("Ray Reconstruction: the programs behind the reflections run in their raw forms"));

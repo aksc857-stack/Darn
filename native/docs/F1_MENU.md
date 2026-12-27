@@ -88,7 +88,6 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
-| Raw reflections: soft edges | `rr_raw_noise` | works, at once, with Raw reflections on; not in Classic |
 | Water reflections filter | menu `water_filter` | works (`rows::set`, at once): `DARNER_WATER_FILTER`, `render/smooth/water.rs`; nothing while Ray Reconstruction makes the pictures |
 | Reflection quality | `reflection_quality` | works |
 | RT build (hardware) | menu `hw_rt_host` | works (one choice: there is one way) |

@@ -916,8 +916,6 @@
         "look.start.water_filter.about": "An: Was Wasser spiegelt, wird aus den Lichtstrahlen um jeden Punkt zusammengesetzt, entlang seiner eigenen Wellen, statt wie im Spiel nur frühere Bilder zu mischen. Soll Körnung auf bewegtem Wasser verringern. Nur mit Raytracing, und ohne Wirkung, solange Ray Reconstruction die Bilder macht. Standard aus. Wirkt sofort.",
         "look.start.water_filter.label": "Filter für Wasserspiegelungen",
         "look.start.rr_raw.label": "Rohe Spiegelungen (Beer RR)",
-        "setting.rr_raw_noise.about": "Mit den rohen Spiegelungen: Abgenutztes Holz, Leder und Metall zerfallen nicht in glitzernde Flocken mit harter Kante. Ohne sie wirkungslos. Standardmäßig aus. Wirkt sofort.",
-        "setting.rr_raw_noise.label": "Rohe Spiegelungen: weiche Kanten",
         "look.start.dlc_owned.label": "DLC finden",
         "look.start.soft_views.about": "An: Speicher, den das Spiel doppelt einblendet, wird als Kopie gehalten, nicht als Windows-Ansicht, die das Spiel bei Schnitten einfrieren ließ.",
         "look.start.soft_views.label": "Soft Views (kein Einfrieren bei Schnitten)",

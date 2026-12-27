@@ -32,8 +32,6 @@ pub(crate) struct Ours {
     /// The form that takes its views from registers the root signature serves, and the list of those (`.tabled`).
     tabled: Option<&'static [u8]>,
     registers: Option<&'static str>,
-    /// The code of its raw form, if it has one, as it is and with its views at registers (`build.rs`).
-    raw: [Option<&'static [u8]>; 2],
     /// Of one that traces, the same with every ray a miss, for a card that refuses the other (`shaders/replace/no_rays.hlsli`).
     no_rays: Option<&'static [u8]>,
 }
@@ -97,17 +95,6 @@ pub(crate) fn traces(code: &[u8]) -> bool {
     wants.is_some_and(|wants| wants & TIER_1_1 != 0)
 }
 
-/// Whether one of ours for program `hash` has a raw form.
-pub(crate) fn has_raw(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash && o.raw[0].is_some())
-}
-
-/// Whether both raw forms of ours for `hash` are there and other code than the usual ones.
-#[cfg(test)]
-pub(crate) fn raw_differs(hash: u64) -> bool {
-    OURS.iter().filter(|o| o.hash == hash).any(|o| o.raw[0].is_some_and(|raw| raw != o.code) && o.raw[1].is_some() && o.raw[1] != o.tabled)
-}
-
 /// The lines of a file without what is said in them.
 fn lines(text: &str) -> impl Iterator<Item = Vec<&str>> {
     text.lines().map(|l| l.split('#').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>()).filter(|w| !w.is_empty())
@@ -139,12 +126,6 @@ fn declared(code: &[u8]) -> Result<Vec<(u32, u8)>, String> {
 }
 
 impl Ours {
-    /// The same with the code of its raw form; `None` where it has none.
-    pub(crate) fn raw(&self) -> Option<Self> {
-        let [code, tabled] = self.raw;
-        Some(Self { code: code?, tabled: self.tabled.and(tabled), raw: [None; 2], ..*self })
-    }
-
     /// Its code for this card.
     fn code(&self) -> &'static [u8] {
         self.no_rays.filter(|_| !emit::host_ray_queries()).unwrap_or(self.code)

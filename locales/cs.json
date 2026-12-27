@@ -912,8 +912,6 @@
         "look.start.water_filter.about": "Zapnuto: to, co voda odráží, se skládá ze světelných paprsků kolem každého bodu podle jeho vlastních vln, místo prostého míchání dřívějších snímků hrou. Má zmenšit zrnění na pohybující se vodě. Jen s ray tracingem a bez účinku, dokud obraz vytváří Ray Reconstruction. Ve výchozím stavu vypnuto. Platí hned.",
         "look.start.water_filter.label": "Filtr odrazů na vodě",
         "look.start.rr_raw.label": "Surové odrazy (Beer RR)",
-        "setting.rr_raw_noise.about": "Se surovými odrazy: opotřebované dřevo, kůže a kov se nerozpadají na třpytivé vločky s ostrou hranou. Bez nich nedělá nic. Ve výchozím stavu vypnuto. Projeví se hned.",
-        "setting.rr_raw_noise.label": "Surové odrazy: měkké okraje",
         "look.start.dlc_owned.label": "Najít DLC",
         "look.start.soft_views.about": "Zapnuto: paměť, kterou hra mapuje dvakrát, se uchovává jako kopie. Tím se vyhne mapovaným pohledům Windows, které způsobovaly zamrznutí při přechodu mezi scénami.",
         "look.start.soft_views.label": "Kopie paměti (bez zamrznutí při střihu)",

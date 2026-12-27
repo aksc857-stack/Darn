@@ -949,8 +949,6 @@
         "look.start.water_filter.about": "On: what water mirrors is put together from the light rays around each point, following its own waves, instead of the game's plain mix of earlier frames. Meant to take grain off moving water. Only with ray tracing, and does nothing while Ray Reconstruction makes the pictures. Default off. Counts at once.",
         "look.start.water_filter.label": "Water reflections filter",
         "look.start.rr_raw.label": "Raw reflections (Beer RR)",
-        "setting.rr_raw_noise.about": "With Raw reflections: worn wood, leather and metal do not break into sparkling flakes with a hard edge. Does nothing without them. Default off. Counts at once.",
-        "setting.rr_raw_noise.label": "Raw reflections: soft edges",
         "look.start.dlc_owned.label": "Find DLC",
         "look.start.soft_views.about": "On: memory the game maps twice is kept as copies, not as Windows views, which froze the game at cuts.",
         "look.start.soft_views.label": "Soft views (no cut freezes)",

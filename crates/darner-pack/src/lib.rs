@@ -278,7 +278,7 @@ fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
 /// their own for each pixel and frame, and none is left out (`emit::with_raw_rays`; from VODKA, by Beer, GPL-3.0-or-later). The programs of the
 /// light have one whose random numbers go through their places in order.
 pub fn has_raw(hash: u64) -> bool {
-    emit::has_raw_rays(hash) || ours::has_raw(hash)
+    emit::has_raw_rays(hash)
 }
 
 /// The program of `container` as the renderer wants it, a pixel program also with the quad mask. A mesh program that hands on more than a
@@ -319,7 +319,7 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
         let bound = || by_program(hash, || emit::with_unknown_rows(behind_mesh, || bound(rooted, made)));
-        guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
+        guarded(|| if raw { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
     };
     let whole = |stage| -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {
@@ -328,8 +328,10 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             };
             // (With the quad mask it is the translation's: ours leave no pixels out.)
             let own = ours::of(hash, native.stage).filter(|_| stage != Stage::Quad);
-            let of_raw = own.filter(|_| raw).map(|own| own.raw().ok_or("ours has no raw form")).transpose()?;
-            match of_raw.as_ref().or(own) {
+            if raw && own.is_some() {
+                return Err("ours has no raw form".into());
+            }
+            match own {
                 Some(own) => {
                     let (host, structures) = put_own(
                         own,
@@ -1057,10 +1059,10 @@ mod tests {
     #[test]
     fn a_program_without_a_raw_form_gets_none() {
         assert!(raw_program(1, b"no container").iter().all(|m| m.as_ref().is_err_and(|m| m.why == "it has no raw form")));
-        // The four that are translated, and the one of ours, with other code in each of its forms.
-        let all = [0xfd83_93c7_f4e0_e3da, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, 0x03e3_e267_83a5_799b, 0xf0c9_1b4d_2578_f5bf];
+        let all = [0xfd83_93c7_f4e0_e3da, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, 0x03e3_e267_83a5_799b];
         assert!(all.into_iter().all(has_raw) && !has_raw(1));
-        assert!(ours::raw_differs(all[4]));
+        // The material masks have none: with a hard bound in place of their moving pattern, worn surfaces broke into flakes.
+        assert!(!has_raw(0xf0c9_1b4d_2578_f5bf));
         let light = [
             0x1171_43a2_78e9_a631, 0x1990_de5f_0da4_0d2e, 0x20b2_9129_b7ef_19a1, 0x280c_a1bc_1c66_1b09, 0x2dc3_64df_5d32_78b8,
             0x39f0_e9ae_b156_a61c, 0x4ffb_e3ba_14ce_55f2, 0x50d8_d611_c254_e5ed, 0x6a6b_a6d6_4dfa_b671, 0x6edb_bef1_8c70_bf09,

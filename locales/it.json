@@ -913,8 +913,6 @@
         "look.start.water_filter.about": "Attivo: ciò che l'acqua riflette viene composto dai raggi di luce attorno a ogni punto, seguendo le sue onde, invece della semplice miscela di fotogrammi precedenti del gioco. Serve a ridurre la grana sull'acqua in movimento. Solo con il ray tracing, e senza effetto mentre Ray Reconstruction crea le immagini. Disattivato per impostazione predefinita. Ha effetto subito.",
         "look.start.water_filter.label": "Filtro per i riflessi dell'acqua",
         "look.start.rr_raw.label": "Riflessi grezzi (Beer RR)",
-        "setting.rr_raw_noise.about": "Con i riflessi grezzi: legno, pelle e metallo consumati non si spezzano in scaglie scintillanti dal bordo netto. Senza di essi non fa nulla. Disattivato per impostazione predefinita. Ha effetto subito.",
-        "setting.rr_raw_noise.label": "Riflessi grezzi: bordi morbidi",
         "look.start.dlc_owned.label": "Trova DLC",
         "look.start.soft_views.about": "Attivo: la memoria che il gioco mappa due volte è tenuta come copie, non come viste di Windows, che bloccavano il gioco ai tagli.",
         "look.start.soft_views.label": "Viste morbide (niente blocchi ai tagli)",
