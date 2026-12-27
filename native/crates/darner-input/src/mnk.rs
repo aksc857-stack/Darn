@@ -2365,7 +2365,8 @@ fn eval_pad(
     let shoot_fallback_vk = if piloting { b.flight.fire_fallback } else { 0 };
     // While aiming on foot with `NativeActions = 1`, suppress the `SwitchShoulder` key
     // (default `X`) from pressing Xbox pad buttons (e.g. `X = Space, X`) so it only fires
-    // native `INPUT_SWITCH_SHOULDER` without jumping/rolling/reloading.
+    // native `INPUT_SWITCH_SHOULDER` without jumping/rolling/reloading. Not with empty hands
+    // (`shoulder_bound` is false then): somebody looked at is provoked with that X.
     let aiming_on_foot = in_world
         && seat == Seat::None
         && !radial_wheel
@@ -2839,7 +2840,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     };
     let caps = if on_foot {
         gameplay_controls.layout = selected;
-        gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
+        // (With nothing in hand there is no shoulder to swap: the aim button looks at somebody then, and the pad's X answers them.)
+        gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound() && !crate::vehicle::unarmed();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
         foot_caps(selected)
     } else if route_driving {
@@ -5388,6 +5390,22 @@ mod tests {
         );
         assert_eq!(aim_x.left_trigger, 1.0);
         assert_eq!(aim_x.buttons & X, 0, "X must not send Xbox X while aiming on foot");
+
+        // Looking at somebody with empty hands (no shoulder to swap): X is the pad's X, which provokes them.
+        let look_x = eval_pad(
+            &b,
+            |vk| vk == 2 || vk == b'X',
+            ks(b"X"),
+            Seat::None,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls { shoulder_bound: false, ..Default::default() },
+        );
+        assert_eq!((look_x.left_trigger, look_x.buttons & X), (1.0, X));
 
         // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump).
         let aim_space = eval_pad(
