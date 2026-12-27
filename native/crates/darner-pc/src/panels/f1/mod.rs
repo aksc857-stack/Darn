@@ -21,7 +21,7 @@ mod online;
 pub(crate) mod overlay;
 mod picture;
 mod share;
-mod textbox;
+pub(super) mod textbox;
 mod tools;
 mod trainer;
 

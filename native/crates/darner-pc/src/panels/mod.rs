@@ -250,6 +250,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
             if !again {
+                f1::textbox::window_has_a_key();
                 key(true);
             }
             true
