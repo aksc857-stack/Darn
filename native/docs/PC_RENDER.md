@@ -321,14 +321,18 @@ Ours (`shaders/replace/light_nearby.hlsli`; after a description of what another 
 * where none of the four fits, leaves take the light of the frame before from a texel or two further on, by the same tests, counting for 8 frames at most (4 where the point
   mirrors: its reflections go by the same number and have no light from nearby). For leaves a direction up to a right angle off will do;
 * all else, and leaves for which that finds nothing either, take the mean of this frame's light round the point, of its kind and at its depth.
+  What is not leaves does so while its light is of six frames or fewer, less and less in the last two, and takes only what lies in its plane and faces
+  as it does: twenty-five points in the first two frames, then nine. A road a moving car uncovers showed the grain of this frame's few rays
+  beside the car for that long (issue 1270). An unsteady light that never gets older than that is evened out all the time.
 
 In v2026.12.26.01 the second was for every point. Ground that comes out from behind a wheel finds light within two texels only along the wheel's edge as
 it was, so a thin ring stood there. pixzl found the same cause, and saw in the game that
 the ring is gone with the light from nearby for leaves alone and the mean for all else.
 
-`renewed/nearby.rs` runs it on this PC's card with a made-up picture, and, given a player's pack, beside the title's own program: where a light is found and it is not
+`renewed/nearby.rs` runs it on this PC's card with a made-up picture, and, given a player's pack, beside the title's own program: where a light is of more than six frames and it is not
 on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 ms where the translated program took 0.85; with a fifth of the points without a
-light 1.16, with none at all 1.21, against 0.85 for both. NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
+light 1.16, with none at all 1.21, against 0.85 for both. Evening out young light that is not on leaves came later: on a 4070 SUPER a fast turn, a sixth of
+the picture new each frame, takes 1.7 ms where it took 1.1, and a picture that is all new 2.0 where it took 1.2 (`what_new_light_takes_of_the_card`). NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
 at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in the game.
 
 ### Textures nobody writes
