@@ -1728,8 +1728,8 @@ impl Files {
     /// Textures nobody shows go when the card has no room for them, or Windows hardly any memory left to promise: what lies on the card counts there too.
     fn trim(&self) {
         let budget = self.card.budget();
-        if let Some((room, used)) = budget {
-            self.card.fetch_back(super::strayed::bytes(), used, room);
+        if let Some((_, used)) = budget {
+            self.card.fetch_back(super::strayed::bytes(), used, self.card.given());
         }
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)

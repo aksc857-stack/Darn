@@ -646,6 +646,8 @@ pub(super) struct Card {
     back: Mutex<(Back, u64)>,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
+    /// [`Self::given`].
+    given: AtomicU64,
     room: Mutex<Room>,
     snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
@@ -690,6 +692,7 @@ impl Card {
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
+                given: AtomicU64::new(0),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
@@ -862,7 +865,8 @@ impl Card {
         if let (Back::Moving(since, _), _) = *lock(&self.back) { Some(since) } else { None }
     }
 
-    /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` there is. It
+    /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` it gives us.
+    /// (Not of the player's own limit: what comes back counted as the card's all along, and over that limit nothing would ever come back.) It
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
@@ -931,10 +935,16 @@ impl Card {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        self.given.store(info.Budget, Relaxed);
         let (room, used) = (limit::of(info.Budget), info.CurrentUsage);
         self.short.store(used + SHORT > room, Relaxed);
         self.left.store(limit::left([used, room]), Relaxed);
         Some((room, used))
+    }
+
+    /// What Windows gave us of the card's memory when [`Self::budget`] asked last, whatever limit the player set.
+    pub(super) fn given(&self) -> u64 {
+        self.given.load(Relaxed)
     }
 
     fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {
@@ -2328,6 +2338,9 @@ mod tests {
         let (before, _) = card.memory();
         let (much, room) = (900 << 20, 8 << 30);
         let state = |card: &Card| lock(&card.back).0;
+        // (What Windows gives is known, and no limit of the player's makes it less.)
+        let (within, _) = card.budget().expect("the card's memory");
+        assert!(card.given() >= within && card.given() > 0);
         // No room; then too little outside; then room, but not for long yet.
         card.fetch_back(much, room, room);
         card.fetch_back(OUTSIDE - 1, 0, room);

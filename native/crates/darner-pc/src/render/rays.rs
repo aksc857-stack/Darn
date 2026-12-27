@@ -431,6 +431,8 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
     let made = made.ok_or("no buffer for builds")?;
     // SAFETY: a name for whoever looks at a capture.
     let _ = unsafe { made.SetName(w!("the builds' bench")) };
+    // (Every build writes and reads here. Without a word of ours it would leave a full card before what is drawn into.)
+    super::stale::count(&[&made], false);
     Ok(made)
 }
 
