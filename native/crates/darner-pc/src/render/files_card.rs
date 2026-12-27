@@ -648,6 +648,8 @@ pub(super) struct Card {
     left: AtomicI64,
     /// [`Self::given`].
     given: AtomicU64,
+    /// The card was nearly full since the textures moved into new heaps the last time ([`Self::fetch_back`]).
+    was_full: AtomicBool,
     room: Mutex<Room>,
     snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
@@ -693,6 +695,7 @@ impl Card {
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
                 given: AtomicU64::new(0),
+                was_full: AtomicBool::new(false),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
@@ -869,12 +872,20 @@ impl Card {
     /// (Not of the player's own limit: what comes back counted as the card's all along, and over that limit nothing would ever come back.) It
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again.
+    ///
+    /// Windows only moves something out when there is not enough. So it takes a moment with less than [`ROOM`] left, and another one for the next time: that
+    /// way they do not go in circles. (While a player's game started, 400 to 656 MiB counted as outside with a quarter of the card in use, three times of three,
+    /// and hardly any of it came back: that was something else.)
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         if self.keep_heaps.load(Relaxed) {
             return;
         }
+        if used + ROOM > room {
+            self.was_full.store(true, Relaxed);
+        }
+        let was_full = self.was_full.load(Relaxed);
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
+        let wanted = |stayed: u64| was_full && outside >= stayed + OUTSIDE && used + ROOM <= room;
         let (now, stayed) = *back;
         *back = match now {
             Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
@@ -882,6 +893,7 @@ impl Card {
             Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
             Back::Wanted(since) if since.elapsed() >= STEADY => {
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
+                self.was_full.store(false, Relaxed);
                 (Back::Moving(Instant::now(), outside), stayed)
             }
             Back::Over(at, before) if at.elapsed() >= STEADY => {
@@ -2341,6 +2353,9 @@ mod tests {
         // (What Windows gives is known, and no limit of the player's makes it less.)
         let (within, _) = card.budget().expect("the card's memory");
         assert!(card.given() >= within && card.given() > 0);
+        // The card was never full: that is something else.
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::No));
         // No room; then too little outside; then room, but not for long yet.
         card.fetch_back(much, room, room);
         card.fetch_back(OUTSIDE - 1, 0, room);
@@ -2370,6 +2385,10 @@ mod tests {
         card.fetch_back(500 << 20, 0, room);
         card.fetch_back(500 << 20, 0, room);
         assert!(matches!(state(&card), Back::No));
+        // Nor is more, until the card was full once more.
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::No));
+        card.fetch_back(much, room, room);
         card.fetch_back(much, 0, room);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
