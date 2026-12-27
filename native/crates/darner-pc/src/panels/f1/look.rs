@@ -402,9 +402,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.dualsense",
                 &[
-                    "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger", "+ds_brake_trigger",
-                    "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio", "+ds_mute_button", "+ds_lightbar",
-                    "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
+                    "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_speed_limiter", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger",
+                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
+                    "+ds_mute_button", "+ds_lightbar", "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
                 ],
             ),
             (
@@ -1484,6 +1484,11 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
     if key == "aspect_ratio" {
         let size = opt_of(s, "resolution").and_then(value_of).map(crate::panels::f1::base::game::settings::size_of);
         return shape_note(size, super::menu::series_s(s), super::extra::current(s, i));
+    }
+    if key == "ds_speed_limiter" {
+        let triggers = super::extra::start("ds_triggers")?;
+        let shown = super::extra::STARTS[triggers].values.get(super::extra::shown(s, triggers))?.0;
+        return (shown == "0").then_some("look.start.ds_speed_limiter.needs_triggers");
     }
     if super::base::ready::start(key) {
         return None;

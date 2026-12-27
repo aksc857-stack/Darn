@@ -36,6 +36,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `crates/darner-pipeline/`: offline conversion of game data. Topics: asset conversion, conversion cache.
 - `crates/darner-shader/`: shader translation. Topics: DXBC, DXIL, translator, rules by hash, shader cache key, cache invalidation.
 - `crates/darner-tracy/`: profiler hooks. Topics: Tracy, profiling, zones.
+- `native/crates/darner-input/src/engine/`: native input hooks. Topics: PS5 adaptive speed limiter, throttle, braking.
 - `shaders/`: replacement shaders. Topics: replacement HLSL, shaders by hash.
 - `locales/`: translated UI strings. Topics: translations, languages, i18n.
 

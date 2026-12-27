@@ -322,6 +322,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ds_brake_trigger", store: Store::Menu, values: OWN_TRIGGER_STRENGTHS, first: None },
     Start { key: "ds_gas_trigger", store: Store::Menu, values: OWN_TRIGGER_STRENGTHS, first: None },
     Start { key: "ds_stiffness", store: Store::Menu, values: &[("off", "menu.choice.off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"), ("10", "10")], first: None },
+    Start { key: "ds_speed_limiter", store: Store::Menu, values: ON_OFF, first: None },
     Start {
         key: "ds_lightbar",
         store: Store::Menu,

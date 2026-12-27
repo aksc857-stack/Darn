@@ -780,6 +780,10 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     // code is not running yet.
     unsafe {
         darner_loader::vehicle_notch::install(base, size, log, active);
+        match super::engine::ps5_speed_limiter::install(base, size) {
+            Ok(()) => tracing::info!("PlayStation road speed limiter installed"),
+            Err(why) => tracing::warn!(%why, "adaptive speed limiter skipped"),
+        }
         super::ps5_rumble::set_active(active);
         match super::ps5_rumble::install(base, size) {
             Ok(()) => tracing::info!("PS5 rumble: the motors get the PS5 build's levels while a PlayStation pad is connected"),

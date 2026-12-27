@@ -112,6 +112,9 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 - **DualSense haptics over Bluetooth** (`gameinput/playstation.rs`, and `playstation.rs` of the native `darner-input`, `bt_haptics_report`): the
   output report layout follows SAxense by Sdore (https://apps.sdore.me/SAxense, MPL-2.0). No
   code was copied; the report is written from its description.
+- **Adaptive Speed Limiter** (native `darner-input`, `engine/ps5_speed_limiter.rs`): adapted from
+  [StuartVoid's DualSense PS5 Compatibility v1.3.0](https://git.gtahub.st/StuartVoid/dualsense-ps5-compatibility/src/tag/v1.3.0/src/limiter.rs),
+  a port of [Chris346logo's DualSense PS5 Parity 1.3](https://github.com/Chris346logo/dualsense-ps5-parity) (GPL-3.0-or-later).
 - **DualSense speaker** (native `darner-input`: `speaker.rs`, `endpoint.rs`, `haptics.rs`, `playstation.rs`): ported from
   VODKA 0.9.2 (GPL-3.0-or-later), whose controller speaker comes from Chris346logo/dualsense-ps5-parity 1.3
   (GPL-3.0-or-later), with its integration and Bluetooth by twinsticks. The Bluetooth report with sound follows
