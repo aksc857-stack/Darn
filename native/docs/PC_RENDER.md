@@ -989,7 +989,8 @@ when the usual time and the longest of all are taken away, the card's memory aga
 again what it learnt: `DARNER_PC_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames.
+lock; `lines for the log`: the many lines every 300 frames; `waiting for the textures' books`: a thread had to wait for another one that had them, for
+example while textures nobody shows were let go (`files.rs`, `trim`).
 
 If next to nothing is there, the engine itself was slow. `DARNER_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
 and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds

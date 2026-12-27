@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use darner_formats::texture::Layout;
@@ -33,6 +33,7 @@ use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
 use super::lend::Ranks;
 use super::promise;
+use super::slow::{self, On};
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
@@ -62,6 +63,20 @@ const ALONE: u64 = 600;
 const CAPTURE_HEADROOM: u64 = 128 << 20;
 /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
 const CAPTURE_PENDING_MAX: u64 = 256 << 20;
+
+/// As [`lock`]; a wait for who has it is one a long frame's line tells of.
+fn lock_timed<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let began = Instant::now();
+            let guard = lock(m);
+            slow::spent(On::Books, began.elapsed());
+            guard
+        }
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1103,7 +1118,7 @@ impl Files {
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock(&self.books)
+        lock_timed(&self.books)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.

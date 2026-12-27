@@ -979,3 +979,21 @@ fn zero_host_budget_never_allocates_snapshots() {
     assert_eq!(f.card.snapshot_stats(), (0, 0));
     b.quiet();
 }
+
+#[test]
+fn a_wait_for_the_books_is_told_of() {
+    let books = std::sync::Mutex::new(());
+    let told = || super::slow::sums()[super::On::Books as usize];
+    let held = books.lock().unwrap();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| {
+            let before = told();
+            drop(super::lock_timed(&books));
+            told() - before
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(held);
+        // (The thread may have begun late: half of it is enough.)
+        assert!(waits.join().unwrap() >= 30_000_000);
+    });
+}
