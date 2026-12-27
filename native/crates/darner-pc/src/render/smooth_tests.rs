@@ -74,7 +74,7 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     let (after, through) = (texels(&gpu, &lit), texels(&gpu, &clear));
     // The mean of four by four points, of which seven are new.
     let mean = (9.0 + 7.0 * 4.0) / 16.0;
-    for (x, y) in (2..SIZE[1] - 2).flat_map(|y| (2..30).map(move |x| (x, y))) {
+    for (x, y) in (4..SIZE[1] - 4).flat_map(|y| (4..30).map(move |x| (x, y))) {
         let (v, c) = (red(after[y as usize][x as usize]), through[y as usize][x as usize]);
         assert!((v - mean).abs() < 0.02, "{x} {y}: {v}, not {mean}");
         assert!(((c & 1023) as f32 - (9.0 * 800.0 + 7.0 * 400.0) / 16.0).abs() < 2.0, "{x} {y}: {}", c & 1023);
@@ -89,6 +89,58 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     fill(&gpu, &depth, |_, _| 0f32.to_bits());
     gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap());
     assert!(texels(&gpu, &lit).iter().flatten().all(|w| *w == light(0.75)));
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// Bands four points wide have a period of eight: the first round leaves them at +-0.375 around their mean, a second at +-0.219.
+#[test]
+fn a_second_round_smooths_the_blocks_the_first_leaves() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [64, 16];
+    let [lit, clear, depth] = [(0x500, 42), (0x600, 24), (0x700, 41)].map(|(o, f)| made(&all, o, SIZE, f));
+    fill(&gpu, &lit, |x, _| light(if (x / 4) % 2 == 0 { 1.0 } else { 2.0 }));
+    fill(&gpu, &clear, |_, _| 1023);
+    fill(&gpu, &depth, |_, _| 50.0f32.to_bits());
+    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap());
+    let after = texels(&gpu, &lit);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for y in 4..12 {
+        for x in 12..(SIZE[0] as usize - 12) {
+            let v = red(after[y][x]);
+            (lo, hi) = (lo.min(v), hi.max(v));
+        }
+    }
+    assert!(hi - 1.5 < 0.30 && 1.5 - lo < 0.30, "left at {lo} .. {hi}: one round only leaves +-0.375");
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// A light beam eight hundredths of the depth behind a person is not theirs: the tight tolerance keeps it on its own side of the step.
+#[test]
+fn a_beam_behind_a_surface_of_another_depth_stays_behind_it() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [64, 16];
+    const EDGE: u32 = 32;
+    let [lit, clear, depth] = [(0x800, 42), (0x900, 24), (0xa00, 41)].map(|(o, f)| made(&all, o, SIZE, f));
+    // Left: bright beam at 5.4 m. Right: a surface at 5.0 m, 8% nearer: inside the old tenth, outside the new fiftieth.
+    fill(&gpu, &lit, |x, _| light(if x < EDGE { 4.0 } else { 0.01 }));
+    fill(&gpu, &clear, |_, _| 1023);
+    fill(&gpu, &depth, |x, _| if x < EDGE { 5.4f32 } else { 5.0 }.to_bits());
+    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap());
+    let after = texels(&gpu, &lit);
+    for y in 4..12 {
+        for x in 0..64usize {
+            let v = red(after[y][x]);
+            if x < EDGE as usize {
+                assert!(v > 3.8, "{x} {y}: beam lost {v}");
+            } else {
+                assert!(v < 0.05, "{x} {y}: beam leaked onto the nearer surface: {v}");
+            }
+        }
+    }
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
