@@ -6,7 +6,7 @@
 #   - Captures 8-frame static flicker + per-pass GPU timestamps (`DARNER_PROFILE_PASSES=1`).
 #   - Automatically scores `hitT` coverage, SpecularMvec spatial jitter, and PSR depth mismatch.
 param(
-    [ValidateSet("night-interior", "ch2-sarc0001", "ch1-sarc0000", "ch2-sarc0006")]
+    [ValidateSet("night-interior", "ch2-sarc0000", "ch2-sarc0001", "ch1-sarc0000", "ch2-sarc0006", "car-palms")]
     [string]$Scene = "night-interior",
     [string]$Tag = "specmv-before",
     [int]$IntroSettleFrames = 320
@@ -33,6 +33,9 @@ New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
 if ($Scene -eq "night-interior") {
     $srcDir = Join-Path $gameRoot ".tmp\rtxpt-night-interior-save"
+    Copy-Item -Recurse -Force $srcDir $tmpData
+} elseif ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
+    $srcDir = Join-Path $gameRoot ("rr-fixtures\" + $Scene)
     Copy-Item -Recurse -Force $srcDir $tmpData
 } else {
     $dstSave = Join-Path $tmpData "7952987A\saves"

@@ -90,18 +90,32 @@ public static class SpecMvAnalyzer {
         double sumPmvMag = 0, sumParallaxDiff = 0;
         List<float> coplanarJitters = new List<float>(200000);
         List<float> pmvJitters = new List<float>(200000);
+        List<float> skyErrs = new List<float>(200000);
+        List<float> shortHitErrs = new List<float>(200000);
 
         for (int y = 1; y < h - 1; y++) {
             for (int x = 1; x < w - 1; x++) {
                 int i = y * w + x;
                 float d = dep[i];
-                if (!(d > 0.0f) || float.IsNaN(d)) continue;
+                if (!(d > 0.0f) || float.IsNaN(d)) {
+                    float sdx = smvx[i] - pmvx[i];
+                    float sdy = smvy[i] - pmvy[i];
+                    float se = (float)Math.Sqrt(sdx * sdx + sdy * sdy);
+                    if (!float.IsNaN(se) && se < 500.0f) skyErrs.Add(se);
+                    continue;
+                }
                 opaqueCnt++;
                 float pm = (float)Math.Sqrt(pmvx[i] * pmvx[i] + pmvy[i] * pmvy[i]);
                 if (!float.IsNaN(pm) && !float.IsInfinity(pm)) sumPmvMag += pm;
                 if (rdep[i] > 0.0f && Math.Abs(rdep[i] - d) > d * 0.02f) psrMismatch++;
 
                 float r = rgh[i];
+                if (r > 0.50f && hit[i] > 0.05f && hit[i] < 0.35f) {
+                    float mdx = smvx[i] - pmvx[i];
+                    float mdy = smvy[i] - pmvy[i];
+                    float me = (float)Math.Sqrt(mdx * mdx + mdy * mdy);
+                    if (!float.IsNaN(me) && me < 500.0f) shortHitErrs.Add(me);
+                }
                 if (r <= 0.45f) {
                     glossyCnt++;
                     float ht = hit[i];
@@ -114,6 +128,9 @@ public static class SpecMvAnalyzer {
                     if (!float.IsNaN(pd) && pd > 0.15f) {
                         glossyParallax++;
                         sumParallaxDiff += pd;
+                    }
+                    if (!float.IsNaN(ht) && ht > 0.05f && ht < 0.30f && !float.IsNaN(pd) && pd < 500.0f) {
+                        shortHitErrs.Add(pd);
                     }
                     if (r > 0.15f) {
                         semiCnt++;
@@ -161,10 +178,18 @@ public static class SpecMvAnalyzer {
         double avgPmv    = opaqueCnt > 0 ? sumPmvMag / opaqueCnt : 0;
         double avgParPx  = glossyParallax > 0 ? sumParallaxDiff / glossyParallax : 0;
 
+        skyErrs.Sort();
+        shortHitErrs.Sort();
+        float skyP50 = skyErrs.Count > 0 ? skyErrs[skyErrs.Count / 2] : 0;
+        float skyP95 = skyErrs.Count > 0 ? skyErrs[(int)(skyErrs.Count * 0.95)] : 0;
+        float shP50  = shortHitErrs.Count > 0 ? shortHitErrs[shortHitErrs.Count / 2] : 0;
+        float shP95  = shortHitErrs.Count > 0 ? shortHitErrs[(int)(shortHitErrs.Count * 0.95)] : 0;
+
         return string.Format(
-            "fmt={0} avgCamMV={1:F2}px | glossy(r<=0.45)={2} hitValid={3:F1}% (sky={4}) parallax={5:F1}% (avgDelta={6:F2}px) | semigloss(0.15..0.45)={7} hitValid={8:F1}% parallax={9:F1}% | coplanarJitter: specMV mean={10:F3}px p95={11:F3}px p99={12:F3}px (vs primMV mean={13:F3}px) | psrDepthMismatch={14}",
+            "fmt={0} avgCamMV={1:F2}px | glossy(r<=0.45)={2} hitValid={3:F1}% (sky={4}) parallax={5:F1}% (avgDelta={6:F2}px) | semigloss(0.15..0.45)={7} hitValid={8:F1}% parallax={9:F1}% | coplanarJitter: specMV mean={10:F3}px p95={11:F3}px p99={12:F3}px (vs primMV mean={13:F3}px) | syncErr: skyP50={15:F2}px skyP95={16:F2}px shortHitP50={17:F2}px shortHitP95={18:F2}px | psrDepthMismatch={14}",
             smvBpp == 8 ? "RG32F" : "RG16F", avgPmv, glossyCnt, gHitPct, glossySky, gParPct, avgParPx,
-            semiCnt, sHitPct, sParPct, sjMean, sjP95, sjP99, pjMean, psrMismatch
+            semiCnt, sHitPct, sParPct, sjMean, sjP95, sjP99, pjMean, psrMismatch,
+            skyP50, skyP95, shP50, shP95
         );
     }
 }
