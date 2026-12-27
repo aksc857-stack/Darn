@@ -538,6 +538,12 @@ impl Rays {
         self.fading.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Bounds for checked reads from the shared geometry pool.
+    #[cfg(feature = "vipt")]
+    pub(super) fn pool_end(&self) -> u32 {
+        self.pool.end().min(u64::from(u32::MAX)) as u32
+    }
+
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
     pub(super) fn pool(&self) -> u64 {
         self.pool.va

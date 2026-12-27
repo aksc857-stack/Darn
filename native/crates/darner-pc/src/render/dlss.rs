@@ -729,6 +729,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                             let result = make(f, restart, &pt.color);
                             if result.is_ok() {
                                 asked.last_pt = Some((frame, render));
+                                if let Some(sample) = &pt.secondary {
+                                    sample.accepted();
+                                }
                                 light.accepted(frame, render, restart);
                                 return result;
                             }

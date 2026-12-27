@@ -2,14 +2,29 @@
 // Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
 // full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
-// One diffuse bounce and a mirror sample. The current linear HDR picture
-// supplies outgoing radiance at visible hits. No history or material cache.
+// One diffuse bounce and a mirror sample. The optional Experimental variant
+// also evaluates direct sunlight at one supported off-screen material.
+#if defined(SECOND_TRACE) || defined(CONTROL)
+#include "vipt_frame.hlsli"
+RWByteAddressBuffer snapshot : register(u0, space1);
+#endif
+#ifdef SECOND_TRACE
+#define TRACE
+ByteAddressBuffer orderOK : register(t2, space1);
+RWByteAddressBuffer triangles : register(u1, space1);
+#endif
+#ifdef CONTROL
+ByteAddressBuffer orderOK : register(t0, space1);
+#endif
 cbuffer Frame : register(b0) {
     uint2 size; uint tick; float preExposure;
     float3 right; float scaleX;
     float3 up; float scaleY;
     float3 back; uint flags;
     float nearZ; float bias; float2 jitter;
+#ifdef SECOND_TRACE
+    uint records; uint poolBytes; uint highTick; uint verify;
+#endif
 };
 Texture2D<float4> hdr : register(t0);
 Texture2D<float> depth : register(t1);
@@ -73,8 +88,7 @@ float3 cosineSample(float3 n, float2 u)
     return normalize(t * (r * cos(phi)) + k * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
 }
 
-// No material table in this slice. Accept opaque triangles only at the two
-// verified near slots, with the donor's instance mask and backface convention.
+// Distance-only path for visible hits and the specular guide.
 float intersect1(bool second, float3 origin, float3 direction, float farT) {
     RayDesc r = {origin, 0.003, direction, farT};
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
@@ -106,19 +120,41 @@ float4 shown(float3 o, float3 d, float t) {
     return all(isfinite(radiance)) ? float4(radiance,t) : 0;
 }
 
+#ifdef SECOND_TRACE
+#include "vipt_secondary.hlsli"
+#endif
+
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
     if (any(id >= size)) return;
     float4 nr = normal[id];
     float z = linearDepth(id);
     float4 diff = 0, mir = 0;
+#ifdef SECOND_TRACE
+    // An unordered consumer must not touch the capture, even for a diagnostic.
+    [branch] if (!orderOK.Load(0)) {
+        diffuseRay[id] = 0;
+        mirrorRay[id] = 0;
+        return;
+    }
+    uint3 key = snapshot.Load3(0);
+    if (any(key != uint3(tick, highTick, records)) || !snapshot.Load(28)) {
+        diffuseRay[id] = 0;
+        mirrorRay[id] = 0;
+        return;
+    }
+#endif
     if (opaque(id,nr.xyz) && isfinite(z) && z > 0.1 && z < 250) {
         float3 v = viewRay(id), p = v*z, eye = -normalize(v);
         float3 n = normalize(nr.xyz + eye * max(0,0.02 - dot(nr.xyz,eye)));
         float3 o = p + n*(0.008 + 0.0014*z) + eye*(0.006 + 0.0012*z);
         float3 d = cosineSample(n,evenly(id,tick));
         // cos/pi divided by the sampling PDF is one for the diffuse lobe.
+#ifdef SECOND_TRACE
+        diff = secondaryLight(id,o,d);
+#else
         diff = shown(o,d,intersect(o,d));
+#endif
         float3 r = reflect(-eye,n);
         float distance = intersect(o,r);
         if (nr.w < 0.4) mir = shown(o,r,distance);
@@ -139,6 +175,16 @@ RWTexture2D<float> hitOut : register(u4);
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
     if (any(id >= size)) return;
+#ifdef CONTROL
+    // A separate 5x5 resolve of the exact same frame, with only the one
+    // selected off-screen diffuse sample removed. Keep the denominator.
+    [branch] if (!orderOK.Load(0) || any(id >= 5)) return;
+    if (!snapshot.Load(76)) return;
+    uint2 selected = snapshot.Load2(80);
+    uint2 dest = id;
+    id = selected + dest - 2;
+    if (any(id >= size)) return;
+#endif
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
     float dist = flags != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
@@ -152,6 +198,9 @@ void main(uint2 id : SV_DispatchThreadID) {
                 int2 at = clamp(int2(id) + int2(i,j), 0, int2(size)-1);
                 float dz = abs(linearDepth(at)-z);
                 float w = saturate(1 - dz / (0.05 + 0.04*z)) * saturate((dot(nr.xyz,normal[at].xyz)-0.85)/0.15);
+#ifdef CONTROL
+                if (any(uint2(at) != selected))
+#endif
                 sum += w * diffuseRay[at].rgb;
                 weight += w;
             }
@@ -168,6 +217,9 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 addition = min(light * preExposure, max(color.rgb, 0) * 0.8);
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
     }
+#ifdef CONTROL
+    id = dest;
+#endif
     colorOut[id] = color;
     diffuseOut[id] = a;
     specularOut[id] = s;

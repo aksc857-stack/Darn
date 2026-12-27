@@ -147,6 +147,12 @@ pub(crate) trait Lists: Send + Sync {
     fn retain_light(&self, _pair: usize, _keep: Arc<Mutex<lighting::Slot>>) -> bool {
         false
     }
+    #[cfg(feature = "vipt")]
+    fn retain_secondary(&self, _pair: usize, _keep: secondary::Hold) -> bool {
+        false
+    }
+    #[cfg(feature = "vipt")]
+    fn secondary_build(&self, _pair: usize, _build: secondary::Build) {}
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -690,6 +696,9 @@ pub(crate) mod vipt;
 #[cfg(feature = "vipt")]
 #[path = "vipt_lighting.rs"]
 pub(crate) mod lighting;
+#[cfg(feature = "vipt")]
+#[path = "secondary.rs"]
+pub(crate) mod secondary;
 use estimate::{Estimate, Role};
 
 impl Recorder {
@@ -1302,6 +1311,10 @@ impl Recorder {
                 && self.hashes()[0] == Some(vipt::TRACE)
             {
                 light.capture(r, &made.plan, &self.sets[1]);
+            }
+            #[cfg(feature = "vipt")]
+            if let Some(s) = r.lighting.as_ref().and_then(|light| light.secondary.as_ref()) {
+                self.secondary_views(pipe, &made.plan, &list, s);
             }
             #[cfg(feature = "vipt-probe")]
             if let Some(probe) = &r.probe {
