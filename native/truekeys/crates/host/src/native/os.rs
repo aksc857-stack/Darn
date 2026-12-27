@@ -139,19 +139,28 @@ pub fn sony_pad_in_sysfs() -> bool {
         // SAFETY: a null-terminated path; reads go into our own buffer.
         let n = unsafe {
             let fd = syscall(SYS_OPEN, [path.as_ptr() as usize, 0x80000, 0, 0, 0, 0]);
-            if fd < 0 {
-                return false;
-            }
+            let Some(fd) = plausible_fd(fd) else { return false };
             let n = syscall(SYS_READ, [fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]);
-            close(fd as i32);
+            close(fd);
             n
         };
-        n > 0 && uevent_is_sony_pad(&buf[..n as usize])
+        plausible_len(n, buf.len()).is_some_and(|n| uevent_is_sony_pad(&buf[..n]))
     })
 }
 
+/// The result of `open` as a descriptor, if it can be one. A Windows status (what Wine returns for
+/// a `syscall` instruction) is never an fd: nothing to read or close.
+pub(crate) fn plausible_fd(result: isize) -> Option<i32> {
+    i32::try_from(result).ok().filter(|&fd| fd >= 0)
+}
+
+/// The result of `read` as a length of what is in a buffer of `cap` bytes, if it can be one.
+pub(crate) fn plausible_len(result: isize, cap: usize) -> Option<usize> {
+    usize::try_from(result).ok().filter(|&n| n > 0 && n <= cap)
+}
+
 /// A uevent's `HID_ID=0003:0000054C:00000CE6` line names a PlayStation controller.
-fn uevent_is_sony_pad(text: &[u8]) -> bool {
+pub(crate) fn uevent_is_sony_pad(text: &[u8]) -> bool {
     text.split(|&c| c == b'\n').any(|line| {
         let Some(id) = line.strip_prefix(b"HID_ID=") else { return false };
         let mut f = id.split(|&c| c == b':');
@@ -508,6 +517,8 @@ mod tests {
         // A Sony headset, a keyboard.
         assert!(!super::uevent_is_sony_pad(b"HID_ID=0003:0000054C:00000CF0\n"));
         assert!(!super::uevent_is_sony_pad(b"HID_ID=0003:0000258A:00000016\n"));
+        // An AIO cooler's display.
+        assert!(!super::uevent_is_sony_pad(b"HID_ID=0003:00001B1C:00000C17\n"));
     }
 
     #[test]

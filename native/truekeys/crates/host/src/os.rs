@@ -79,8 +79,55 @@ pub fn sony_pad_connected() -> bool {
         return true;
     }
     // PengVIn has no Windows device list; Wine's may show a mapped controller under another maker.
-    // Both run on Linux, where the kernel's own list has it (system calls: never on Windows).
-    (crate::native::on() || WINE_GET_VERSION.get() != 0) && crate::native::os::sony_pad_in_sysfs()
+    // Both run on Linux, where the kernel's own list has it. PengVIn makes Linux system calls.
+    // Under Wine they are not Linux's (Wine takes a `syscall` instruction as a Windows one, and
+    // aborts on the one it lacks), so Wine reads the files through Windows' file functions.
+    if crate::native::on() {
+        crate::native::os::sony_pad_in_sysfs()
+    } else {
+        WINE_GET_VERSION.get() != 0 && sony_pad_in_sysfs_through_wine()
+    }
+}
+
+static CREATE_FILE_W: Lazy = Lazy::new("kernel32.dll", "CreateFileW");
+static READ_FILE: Lazy = Lazy::new("kernel32.dll", "ReadFile");
+static CLOSE_HANDLE: Lazy = Lazy::new("kernel32.dll", "CloseHandle");
+
+/// [`crate::native::os::sony_pad_in_sysfs`] for Wine: the same `uevent` files, opened as `\\?\unix`
+/// paths (Wine's way to Linux's), or under `Z:` where that is the root, through CreateFileW.
+fn sony_pad_in_sysfs_through_wine() -> bool {
+    let (create, read, close) = (CREATE_FILE_W.get(), READ_FILE.get(), CLOSE_HANDLE.get());
+    if create == 0 || read == 0 || close == 0 {
+        return false;
+    }
+    [r"\\?\unix", "Z:"].iter().any(|root| {
+        (0..32u8).any(|i| {
+            // The path as UTF-16, null-terminated, in a buffer of our own.
+            let mut path = [0u16; 64];
+            let mut len = 0;
+            let num = [b'0' + i / 10, b'0' + i % 10];
+            let num = if i >= 10 { &num[..] } else { &num[1..] };
+            for &c in root.as_bytes().iter().chain(br"\sys\class\hidraw\hidraw".iter()).chain(num).chain(br"\device\uevent".iter()) {
+                path[len] = c as u16;
+                len += 1;
+            }
+            let mut buf = [0u8; 512];
+            let mut n = 0u32;
+            // SAFETY: CreateFileW(path, GENERIC_READ, share read and write, no security, OPEN_EXISTING,
+            // no flags, no template): a handle, or INVALID_HANDLE_VALUE (-1). ReadFile into our own
+            // buffer, then CloseHandle.
+            let ok = unsafe {
+                let h = core::mem::transmute::<usize, extern "system" fn(*const u16, u32, u32, usize, u32, u32, usize) -> usize>(create)(path.as_ptr(), 0x8000_0000, 3, 0, 3, 0, 0);
+                if h == usize::MAX {
+                    return false;
+                }
+                let ok = core::mem::transmute::<usize, extern "system" fn(usize, *mut u8, u32, *mut u32, usize) -> i32>(read)(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, 0);
+                core::mem::transmute::<usize, extern "system" fn(usize) -> i32>(close)(h);
+                ok
+            };
+            ok != 0 && n as usize <= buf.len() && crate::native::os::uevent_is_sony_pad(&buf[..n as usize])
+        })
+    })
 }
 
 fn sony_pad_in_windows_list() -> bool {
@@ -700,5 +747,31 @@ mod tests {
         assert!(!super::is_sony_pad(&[32, 2, 0x045E, 0x0B12, 0x100, 1 | 5 << 16, 0, 0]));
         assert!(!super::is_sony_pad(&[32, 2, 0x054C, 0x0CF0, 0x100, 0xC | 1 << 16, 0, 0]));
         assert!(!super::is_sony_pad(&[32, 1, 0x054C, 0, 0, 1 | 5 << 16, 0, 0]));
+    }
+
+    #[test]
+    fn a_result_that_is_not_a_descriptor_or_length_is_refused() {
+        use crate::native::os::{plausible_fd, plausible_len};
+        // What Wine returns for the open and the read: Windows statuses, not Linux results.
+        assert_eq!(plausible_fd(0xc000_0002u32 as isize), None);
+        assert_eq!(plausible_len(0xc000_0005u32 as isize, 512), None);
+        // Linux's own failure (-ENOENT), a descriptor, an empty read, a read, one past the buffer.
+        assert_eq!(plausible_fd(-2), None);
+        assert_eq!(plausible_fd(3), Some(3));
+        assert_eq!(plausible_len(0, 512), None);
+        assert_eq!(plausible_len(-1, 512), None);
+        assert_eq!(plausible_len(100, 512), Some(100));
+        assert_eq!(plausible_len(512, 512), Some(512));
+        assert_eq!(plausible_len(600, 512), None);
+    }
+
+    #[test]
+    fn under_wine_the_hid_list_is_read_without_a_system_call() {
+        // Not under Wine (Windows, or Linux's own): nothing to check.
+        if super::WINE_GET_VERSION.get() == 0 {
+            return;
+        }
+        // The raw system calls abort the process under Wine; the answer itself depends on the pads.
+        let _ = super::sony_pad_connected();
     }
 }
