@@ -723,6 +723,8 @@
         "look.start.early_depth.label": "Teste de profundidade antecipado",
         "look.start.english_keyboard.about": "Ligado: força o layout de teclado inglês (EUA) na janela do jogo para evitar conflitos com acentos ou atalhos de idioma.",
         "look.start.english_keyboard.label": "Layout de teclado inglês (EUA)",
+        "look.start.fast_sim.about": "Atualiza alguns objetos distantes com menos frequência e distribui os cálculos da simulação entre os núcleos da CPU. Pode aumentar o FPS quando a CPU limita o desempenho. É preciso reiniciar o jogo.",
+        "look.start.fast_sim.label": "Simulação rápida (experimental)",
         "look.start.fg_backend.about": "Define quem controla o ritmo da geração de quadros do DLSS: o motor do Darner ou o NVIDIA Streamline (mais estável). Auto usa Streamline se as DLLs estiverem na pasta streamline (ou DARNER_STREAMLINE_DIR); caso contrário, usa o Darner. Requer reiniciar.",
         "look.start.fg_backend.label": "Motor da geração de quadros",
         "look.start.fixed": "Travado por variável de ambiente ou linha de comando: não pode ser alterado aqui.",

@@ -724,6 +724,8 @@
         "look.start.early_depth.label": "Erken derinlik testi",
         "look.start.english_keyboard.about": "Açık: oyun penceresinde İngilizce (ABD) klavye düzeni kullanılır, böylece başka bir dilin girişi tuşları almaz.",
         "look.start.english_keyboard.label": "İngilizce klavye",
+        "look.start.fast_sim.about": "Uzaktaki bazı nesneleri daha seyrek günceller ve simülasyon yükünü işlemci çekirdeklerine dağıtır. Performansı işlemci sınırlıyorsa FPS artabilir. Oyunu yeniden başlatmak gerekir.",
+        "look.start.fast_sim.label": "Hızlı simülasyon (deneysel)",
         "look.start.fg_backend.about": "DLSS’in ürettiği kareleri kimin sunduğu ve ritmini kimin verdiği: darner’ın kendi ritim ayarlayıcısı veya NVIDIA Streamline (daha dengeli kare süreleri). Otomatik: Windows’ta dosyaları tamsa Streamline, değilse darner’ın kendisi (Wine’da da). Streamline’ın DLL’lerine (sl.interposer.dll ve eklentileri) darner.exe’nin yanındaki bir streamline klasöründe veya DARNER_STREAMLINE_DIR’in gösterdiği yerde ihtiyacı vardır. Bir sonraki başlatmada uygulanır.",
         "look.start.fg_backend.label": "Kare üretimi ritmi",
         "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",

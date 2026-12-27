@@ -599,6 +599,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_RAM_TRIM"),
     },
     Start { key: "pipeline_release", store: Store::Menu, values: ON_OFF, first: Some("DARNER_PIPELINE_RELEASE") },
+    Start { key: "fast_sim", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FAST_SIM") },
     // One of two chiplets for the game (`crate::system::cores`).
     Start { key: "cores", store: Store::Menu, values: &[("free", "menu.choice.off"), ("ccd", "menu.choice.on")], first: Some("DARNER_CORES") },
     Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("DARNER_AUDIO_HEAP_LOCK") },
@@ -1019,6 +1020,13 @@ pub(super) fn fixed(i: usize) -> bool {
     }
 }
 
+/// The startup variable stays unchanged when the player edits the saved choice.
+pub(super) fn fast_sim_pending(s: &State, i: usize) -> bool {
+    STARTS[i].key == "fast_sim"
+        && !fixed(i)
+        && (menu::value(s, "fast_sim").as_deref() == Some("1")) != (std::env::var("DARNER_FAST_SIM").as_deref() == Ok("1"))
+}
+
 /// The index of the value row `i` shows: while its variable fixes it
 /// ([`fixed`]), the variable's value when the row offers it, so that a
 /// launcher's `DARNER_RR=1` reads On whatever the menu's file keeps (it
@@ -1064,6 +1072,10 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     let var = o.first?;
     if NO_SWITCHES.contains(&var) {
         return Some(if value == "1" { "0" } else { "1" }.to_owned());
+    }
+    // The Native installer accepts only an exact 1, including when the menu kept On.
+    if var == "DARNER_FAST_SIM" {
+        return Some(if value == "1" { "1" } else { "0" }.to_owned());
     }
     let v = value.trim();
     match var {

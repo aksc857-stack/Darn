@@ -760,6 +760,8 @@
         "look.start.early_depth.label": "Early depth test",
         "look.start.english_keyboard.about": "On: an English (US) keyboard layout is used in the game window, so another language's input does not take the keys.",
         "look.start.english_keyboard.label": "English keyboard",
+        "look.start.fast_sim.about": "Updates some distant objects less often and spreads simulation work across CPU cores. May improve FPS when the CPU is the limit. Restart required.",
+        "look.start.fast_sim.label": "Fast Simulation (Experimental)",
         "look.start.fg_backend.about": "Who presents and paces DLSS's generated frames: darner's own pacer, or NVIDIA Streamline (steadier frame times). Auto: Streamline on Windows when its files are complete, else darner's own (under Wine too). Streamline needs its DLLs (sl.interposer.dll and its plugins) in a streamline folder beside darner.exe or where DARNER_STREAMLINE_DIR says. Takes effect at the next start.",
         "look.start.fg_backend.label": "Frame generation pacing",
         "look.start.fixed": "Fixed by the environment or the command line: not changed here.",

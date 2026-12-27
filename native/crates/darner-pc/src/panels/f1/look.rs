@@ -326,7 +326,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.output", &["+display_mode", "+monitor", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
-            ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores"]),
+            ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores", "+fast_sim"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
             ("look.section.sound", &["+dsp_gain"]),
@@ -1515,6 +1515,13 @@ fn shape_note(chosen: Option<(u32, u32)>, small: bool, at: usize) -> Option<&'st
     } else {
         "Works with Resolution 2560x1440 only. At any other Resolution, that one is the shape: leave this on 16:9."
     })
+}
+
+#[test]
+fn fast_simulation_is_next_to_the_cpu_options() {
+    let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").unwrap();
+    let (_, keys) = sections.iter().find(|(section, _)| *section == "look.section.power").unwrap();
+    assert!(keys.contains(&"+fast_sim"));
 }
 
 #[test]
@@ -3379,6 +3386,8 @@ fn view(s: &State) -> View {
                     let at = here.unwrap_or_else(|| super::extra::shown(s, i));
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
+                    let pending = super::extra::fast_sim_pending(s, i);
+                    pending_any |= pending;
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -3386,7 +3395,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {
@@ -4105,6 +4114,7 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
             Item::Console => {
                 !menu::console_fixed() && menu::series_s(s) != (crate::panels::f1::base::console::current() == crate::panels::f1::base::console::Console::SeriesS)
             }
+            Item::Start(i) => super::extra::fast_sim_pending(s, i),
             Item::Folder(cache) => !super::tools::folder_fixed(cache) && super::tools::folder_pending(cache),
             _ => false,
         };

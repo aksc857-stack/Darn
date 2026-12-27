@@ -725,6 +725,8 @@
         "look.start.early_depth.label": "Prueba de profundidad temprana",
         "look.start.english_keyboard.about": "Sí: la ventana del juego usa una distribución de teclado inglesa (EE. UU.), para que la entrada de otro idioma no tome las teclas.",
         "look.start.english_keyboard.label": "Teclado inglés",
+        "look.start.fast_sim.about": "Actualiza algunos objetos lejanos con menos frecuencia y reparte la simulación entre los núcleos de la CPU. Puede aumentar los FPS si la CPU limita el rendimiento. Requiere reiniciar el juego.",
+        "look.start.fast_sim.label": "Simulación rápida (experimental)",
         "look.start.fg_backend.about": "Quién presenta y reparte los fotogramas generados por DLSS: el reparto propio de darner o NVIDIA Streamline (tiempos de fotograma más estables). Automático: Streamline en Windows si sus archivos están completos; si no, el propio de darner (también en Wine). Streamline necesita sus DLL (sl.interposer.dll y sus complementos) en una carpeta streamline junto a darner.exe o donde diga DARNER_STREAMLINE_DIR. Se aplica en el próximo inicio.",
         "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
         "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",

@@ -723,6 +723,8 @@
         "look.start.early_depth.label": "Wczesny test głębi",
         "look.start.english_keyboard.about": "Wł.: okno gry używa angielskiego (US) układu klawiatury, by wprowadzanie w innym języku nie przejmowało klawiszy.",
         "look.start.english_keyboard.label": "Angielska klawiatura",
+        "look.start.fast_sim.about": "Rzadziej aktualizuje niektóre odległe obiekty i rozdziela obliczenia symulacji między rdzenie procesora. Może zwiększyć liczbę FPS, gdy procesor ogranicza wydajność. Wymaga ponownego uruchomienia gry.",
+        "look.start.fast_sim.label": "Szybka symulacja (eksperymentalna)",
         "look.start.fg_backend.about": "Co wyświetla klatki generowane przez DLSS i rozkłada je w czasie: własny mechanizm darner albo NVIDIA Streamline (równiejsze czasy klatek). Automatycznie: Streamline w systemie Windows, gdy jego pliki są kompletne, w przeciwnym razie własny mechanizm darner (także pod Wine). Streamline potrzebuje swoich bibliotek DLL (sl.interposer.dll i jego wtyczek) w folderze streamline obok darner.exe lub w miejscu wskazanym przez DARNER_STREAMLINE_DIR. Działa od następnego uruchomienia.",
         "look.start.fg_backend.label": "Wyświetlanie generowanych klatek",
         "look.start.fixed": "Ustawione przez środowisko lub wiersz poleceń: nie można tego zmienić tutaj.",

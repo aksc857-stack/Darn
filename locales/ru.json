@@ -721,6 +721,8 @@
     "look.start.early_depth.label": "Ранний тест глубины",
     "look.start.english_keyboard.about": "Вкл: в окне игры используется английская (США) раскладка, чтобы ввод на другом языке не перехватывал клавиши.",
     "look.start.english_keyboard.label": "Английская клавиатура",
+    "look.start.fast_sim.about": "Реже обновляет часть далёких объектов и распределяет расчёты по ядрам CPU. Может повысить FPS при упоре в процессор. Нужен перезапуск игры.",
+    "look.start.fast_sim.label": "Ускоренная симуляция (экспериментальная)",
     "look.start.fg_backend.about": "Кто выводит и синхронизирует кадры DLSS FG: собственный пейсер darner или NVIDIA Streamline (ровнее фреймтаймы). Автоматически: Streamline в Windows, если все его файлы на месте, иначе собственный пейсер darner (в Wine тоже). Для Streamline нужны его DLL (sl.interposer.dll и плагины) в папке streamline рядом с darner.exe или по пути DARNER_STREAMLINE_DIR. Применяется при следующем запуске.",
     "look.start.fg_backend.label": "Бэкенд генерации кадров",
     "look.start.fixed": "Задано переменной среды или командной строкой: здесь не меняется.",

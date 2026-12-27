@@ -723,6 +723,8 @@
         "look.start.early_depth.label": "Časný test hloubky",
         "look.start.english_keyboard.about": "Zapnuto: okno hry používá anglické rozložení klávesnice (USA), aby klávesy nezachytávala vstupní metoda jiného jazyka.",
         "look.start.english_keyboard.label": "Anglická klávesnice",
+        "look.start.fast_sim.about": "Některé vzdálené objekty aktualizuje méně často a rozděluje výpočty simulace mezi jádra procesoru. Pokud výkon omezuje procesor, může se zvýšit snímková frekvence. Vyžaduje restart hry.",
+        "look.start.fast_sim.label": "Rychlá simulace (experimentální)",
         "look.start.fg_backend.about": "Určuje, co zobrazuje a časuje snímky vygenerované DLSS. Vlastní časování Darneru nebo NVIDIA Streamline s rovnoměrnějšími časy snímků. Automaticky: Streamline ve Windows, pokud jsou jeho soubory kompletní, jinak vlastní časování Darneru (také pod Wine). Streamline vyžaduje knihovny DLL (sl.interposer.dll a jeho doplňky) ve složce streamline vedle darner.exe nebo ve složce určené proměnnou DARNER_STREAMLINE_DIR. Projeví se při příštím spuštění.",
         "look.start.fg_backend.label": "Časování generovaných snímků",
         "look.start.fixed": "Hodnotu určuje proměnná prostředí nebo příkazový řádek, proto ji zde nelze změnit.",

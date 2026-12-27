@@ -727,6 +727,8 @@
         "look.start.early_depth.label": "Früher Tiefentest",
         "look.start.english_keyboard.about": "Ein: im Spielfenster wird ein englisches (US-)Tastaturlayout verwendet, damit eine andere Spracheingabe die Tasten nicht abfängt.",
         "look.start.english_keyboard.label": "Englische Tastatur",
+        "look.start.fast_sim.about": "Aktualisiert einige entfernte Objekte seltener und verteilt die Simulation auf mehrere CPU-Kerne. Kann die Bildrate erhöhen, wenn die CPU die Leistung begrenzt. Neustart erforderlich.",
+        "look.start.fast_sim.label": "Schnelle Simulation (experimentell)",
         "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: darners eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Auto: Streamline unter Windows, wenn seine Dateien vollständig sind, sonst darners eigener (auch unter Wine). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben darner.exe oder dort, wohin DARNER_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
         "look.start.fg_backend.label": "Takt der Bildgenerierung",
         "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",

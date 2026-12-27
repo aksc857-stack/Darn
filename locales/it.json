@@ -724,6 +724,8 @@
         "look.start.early_depth.label": "Test di profondità anticipato",
         "look.start.english_keyboard.about": "Attivo: la finestra del gioco usa un layout di tastiera inglese (USA), così l’input di un’altra lingua non prende i tasti.",
         "look.start.english_keyboard.label": "Tastiera inglese",
+        "look.start.fast_sim.about": "Aggiorna meno spesso alcuni oggetti lontani e distribuisce i calcoli della simulazione tra i core della CPU. Può aumentare gli FPS se la CPU limita le prestazioni. Richiede il riavvio del gioco.",
+        "look.start.fast_sim.label": "Simulazione rapida (sperimentale)",
         "look.start.fg_backend.about": "Chi presenta e cadenza i frame generati da DLSS: il cadenzatore di darner o NVIDIA Streamline (tempi dei frame più stabili). Automatico: Streamline su Windows se i suoi file sono completi, altrimenti quello di darner (anche con Wine). Streamline richiede le sue DLL (sl.interposer.dll e i suoi plugin) in una cartella streamline accanto a darner.exe o dove indica DARNER_STREAMLINE_DIR. Ha effetto al prossimo avvio.",
         "look.start.fg_backend.label": "Cadenza della generazione di frame",
         "look.start.fixed": "Fissato dall'ambiente o dalla riga di comando: non modificabile qui.",
