@@ -61,6 +61,7 @@ pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 const LISTED: u32 = 1 << 21;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
+const _: () = assert!(samplers::RAYS >= SAMPLERS && samplers::RAYS + SAMPLERS <= SAMPLER_SLOTS);
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
 /// Frames after which no list reads a view that was written over, or a place that was given back.
@@ -1540,7 +1541,10 @@ impl Views {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
         match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+            Some([seen, by_rays]) if slot < SAMPLERS => {
+                self.sampler(slot, seen);
+                self.sampler(slot + samplers::RAYS, by_rays);
+            }
             _ => self.why("a sampler record that is none"),
         }
     }

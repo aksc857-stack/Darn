@@ -822,7 +822,7 @@
         "look.start.aniso.about": "Mantiene nitide le texture viste da angolazioni strette (strade, decalcomanie, pavimenti). Disattivato lascia il filtro del gioco; da 2x a 16x imposta la forza minima. A 16x costa un po' di GPU. Vale subito per i sampler creati da allora.",
         "look.start.aniso.label": "Filtro anisotropico",
         "look.start.mip_bias.about": "Quale livello di texture leggono i campionatori del titolo: sotto 0 più nitido (e più sfarfallio), sopra 0 più morbido. Auto (DLSS) segue il consiglio di NVIDIA per la scala di rendering, Auto morbido la metà; Off lascia quello del titolo. Ha effetto dopo il riavvio del gioco.",
-        "look.start.mip_bias.about.native": "Quale livello di texture leggono i campionatori del titolo: sotto 0 più nitido (e più sfarfallio), sopra 0 più morbido. Off lascia quello del titolo, con ciò che aggiunge per il suo upscaler; ogni altra scelta ne prende il posto, e 0.00 non aggiunge nulla. Auto (DLSS) segue il consiglio di NVIDIA per la scala di rendering, Auto morbido è un livello in meno. Ha effetto dopo il riavvio del gioco.",
+        "look.start.mip_bias.about.native": "Quale livello di texture leggono i campionatori del titolo: sotto 0 più nitido (e più sfarfallio), sopra 0 più morbido. Off e 0.00 non aggiungono nulla. Auto (DLSS) segue il consiglio di NVIDIA per la scala di rendering: più nitido, ma può costare fotogrammi e far sfarfallare asfalto e tessuti. Auto morbido è un livello in meno. Ha effetto dopo il riavvio del gioco.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto morbido",
         "look.start.mip_bias.label": "Bias LOD delle texture",

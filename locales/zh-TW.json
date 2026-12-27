@@ -824,7 +824,7 @@
         "look.start.aniso.about": "在傾斜角度觀看時保持紋理清晰（道路、貼紙、地面）。關閉則保留遊戲自身的過濾；2x 到 16x 設定最低強度。16x 時會多占用少量 GPU。對之後建立的取樣器立即生效。",
         "look.start.aniso.label": "各向異性過濾",
         "look.start.mip_bias.about": "遊戲取樣器讀取的紋理層級：低於 0 更銳利（閃爍也更多），高於 0 更柔和。自動（DLSS）依 NVIDIA 對算繪比例的建議，自動柔和取其一半；關閉則保留遊戲自己的。重新啟動遊戲後生效。",
-        "look.start.mip_bias.about.native": "遊戲取樣器讀取的紋理層級：低於 0 更銳利（閃爍也更多），高於 0 更柔和。關閉則保留遊戲自己的值，包括它為其放大器加上的部分；其他任何選項都會取代它，0.00 則不加任何偏移。自動（DLSS）依 NVIDIA 對算繪比例的建議，自動柔和則少一個層級。重新啟動遊戲後生效。",
+        "look.start.mip_bias.about.native": "遊戲取樣器讀取的紋理層級：低於 0 更銳利（閃爍也更多），高於 0 更柔和。關閉和 0.00 都不加任何偏移。自動（DLSS）依 NVIDIA 對算繪比例的建議：更銳利，但可能降低幀率，並使柏油路面和布料閃爍。自動柔和則少一個層級。重新啟動遊戲後生效。",
         "look.start.mip_bias.auto": "自動（DLSS）",
         "look.start.mip_bias.auto_soft": "自動柔和",
         "look.start.mip_bias.label": "紋理 LOD 偏移",

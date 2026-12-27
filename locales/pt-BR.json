@@ -821,7 +821,7 @@
         "look.start.aniso.about": "Mantém pisos, ruas e superfícies nítidos quando vistos de lado. Desligado usa o padrão do jogo; 2x a 16x força o nível mínimo (16x pesa muito pouco na GPU). Vale na hora para novas texturas.",
         "look.start.aniso.label": "Filtragem anisotrópica",
         "look.start.mip_bias.about": "Ajusta a nitidez das texturas (LOD Bias): negativo deixa mais nítido (pode cintilar), positivo mais suave. Auto (DLSS) segue a recomendação da NVIDIA; Auto suave aplica metade; Desligado mantém o padrão do jogo. Vale depois de reiniciar o jogo.",
-        "look.start.mip_bias.about.native": "Qual nível de textura os amostradores do título leem: abaixo de 0 mais nítido (e mais cintilação), acima de 0 mais suave. Desligado mantém o do título, com o que ele soma para o seu upscaler; qualquer outra opção fica no lugar disso, e 0.00 não soma nada. Auto (DLSS) segue o conselho da NVIDIA para a escala de renderização, Auto suave é um nível a menos. Vale depois de reiniciar o jogo.",
+        "look.start.mip_bias.about.native": "Qual nível de textura os amostradores do título leem: abaixo de 0 mais nítido (e mais cintilação), acima de 0 mais suave. Desligado e 0.00 não somam nada. Auto (DLSS) segue o conselho da NVIDIA para a escala de renderização: mais nítido, mas pode custar quadros e fazer asfalto e tecidos cintilarem. Auto suave é um nível a menos. Vale depois de reiniciar o jogo.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto suave",
         "look.start.mip_bias.label": "Nitidez de texturas (LOD Bias)",

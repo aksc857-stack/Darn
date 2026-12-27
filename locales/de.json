@@ -825,7 +825,7 @@
         "look.start.aniso.about": "Hält Texturen bei steilem Blickwinkel scharf (Straßen, Aufkleber, Böden). Aus lässt die Filterung des Titels; 2x bis 16x setzen die geringste Stärke. Kostet bei 16x etwas GPU-Zeit. Wirkt sofort für die danach erstellten Sampler.",
         "look.start.aniso.label": "Anisotrope Filterung",
         "look.start.mip_bias.about": "Welche Texturstufe die Sampler des Titels lesen: unter 0 schärfer (und mehr Flimmern), über 0 weicher. Auto (DLSS) folgt NVIDIAs Rat für die Renderskala, Auto weich der Hälfte davon; Aus lässt den des Titels. Wirkt erst nach einem Neustart des Spiels.",
-        "look.start.mip_bias.about.native": "Welche Texturstufe die Sampler des Titels lesen: unter 0 schärfer (und mehr Flimmern), über 0 weicher. Aus lässt den Wert des Titels samt dem, was er für seinen Upscaler hinzufügt; jede andere Wahl tritt an dessen Stelle, und 0.00 fügt nichts hinzu. Auto (DLSS) folgt NVIDIAs Rat für die Renderskala, Auto weich ist eine Stufe weniger. Wirkt erst nach einem Neustart des Spiels.",
+        "look.start.mip_bias.about.native": "Welche Texturstufe die Sampler des Titels lesen: unter 0 schärfer (und mehr Flimmern), über 0 weicher. Aus und 0.00 fügen nichts hinzu. Auto (DLSS) folgt NVIDIAs Rat für die Renderskala: schärfer, kann aber Bildrate kosten und Asphalt und Stoff flimmern lassen. Auto weich ist eine Stufe weniger. Wirkt erst nach einem Neustart des Spiels.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto weich",
         "look.start.mip_bias.label": "Textur-LOD-Bias",

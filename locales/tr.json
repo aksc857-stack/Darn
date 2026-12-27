@@ -822,7 +822,7 @@
         "look.start.aniso.about": "Dar açıdan bakılan dokuları net tutar (yollar, çıkartmalar, zeminler). Kapalı oyunun kendi filtrelemesini korur; 2x ile 16x en düşük gücü belirler. 16x'te biraz GPU harcar. O andan sonra oluşturulan örnekleyicilere hemen uygulanır.",
         "look.start.aniso.label": "Anizotropik filtreleme",
         "look.start.mip_bias.about": "Oyunun örnekleyicilerinin hangi doku seviyesini okuduğu: 0'ın altı daha keskin (ve daha çok titreme), üstü daha yumuşak. Otomatik (DLSS) işleme ölçeği için NVIDIA'nın önerisini, Otomatik yumuşak onun yarısını izler; Kapalı oyununkini bırakır. Oyun yeniden başlatıldıktan sonra etkili olur.",
-        "look.start.mip_bias.about.native": "Oyunun örnekleyicilerinin hangi doku seviyesini okuduğu: 0'ın altı daha keskin (ve daha çok titreme), üstü daha yumuşak. Kapalı, oyununkini ölçekleyicisi için eklediğiyle birlikte bırakır; başka her seçim onun yerine geçer, 0.00 hiçbir şey eklemez. Otomatik (DLSS) işleme ölçeği için NVIDIA'nın önerisini izler, Otomatik yumuşak bir seviye daha azdır. Oyun yeniden başlatıldıktan sonra etkili olur.",
+        "look.start.mip_bias.about.native": "Oyunun örnekleyicilerinin hangi doku seviyesini okuduğu: 0'ın altı daha keskin (ve daha çok titreme), üstü daha yumuşak. Kapalı ve 0.00 hiçbir şey eklemez. Otomatik (DLSS) işleme ölçeği için NVIDIA'nın önerisini izler: daha keskindir, ama kare hızını düşürebilir, asfalt ve kumaşı titretebilir. Otomatik yumuşak bir seviye daha azdır. Oyun yeniden başlatıldıktan sonra etkili olur.",
         "look.start.mip_bias.auto": "Otomatik (DLSS)",
         "look.start.mip_bias.auto_soft": "Otomatik yumuşak",
         "look.start.mip_bias.label": "Doku LOD sapması",

@@ -821,7 +821,7 @@
         "look.start.aniso.about": "Utrzymuje ostrość tekstur oglądanych pod ostrym kątem (drogi, naklejki, podłogi). Wyłączone zostawia filtrowanie gry; od 2x do 16x ustawia najmniejszą siłę. Przy 16x kosztuje trochę GPU. Działa od razu dla samplerów tworzonych od tej chwili.",
         "look.start.aniso.label": "Filtrowanie anizotropowe",
         "look.start.mip_bias.about": "Który poziom tekstur czytają samplery tytułu: poniżej 0 ostrzej (i więcej migotania), powyżej 0 łagodniej. Auto (DLSS) idzie za radą NVIDIA dla skali renderowania, Auto łagodne za jej połową; Wył. zostawia ustawienie tytułu. Działa po ponownym uruchomieniu gry.",
-        "look.start.mip_bias.about.native": "Który poziom tekstur czytają samplery tytułu: poniżej 0 ostrzej (i więcej migotania), powyżej 0 łagodniej. Wył. zostawia ustawienie tytułu razem z tym, co dodaje dla swojego upscalera; każdy inny wybór je zastępuje, a 0.00 nic nie dodaje. Auto (DLSS) idzie za radą NVIDIA dla skali renderowania, Auto łagodne to o jeden poziom mniej. Działa po ponownym uruchomieniu gry.",
+        "look.start.mip_bias.about.native": "Który poziom tekstur czytają samplery tytułu: poniżej 0 ostrzej (i więcej migotania), powyżej 0 łagodniej. Wył. i 0.00 nic nie dodają. Auto (DLSS) idzie za radą NVIDIA dla skali renderowania: ostrzej, ale może kosztować klatki, a asfalt i tkaniny mogą migotać. Auto łagodne to o jeden poziom mniej. Działa po ponownym uruchomieniu gry.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto łagodne",
         "look.start.mip_bias.label": "Przesunięcie LOD tekstur",

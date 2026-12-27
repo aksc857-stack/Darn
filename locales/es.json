@@ -823,7 +823,7 @@
         "look.start.aniso.about": "Mantiene nítidas las texturas vistas en ángulo pronunciado (carreteras, vinilos, suelos). Desactivado deja el filtrado del juego; de 2x a 16x fija la intensidad mínima. A 16x cuesta algo de GPU. Se aplica al momento a los samplers creados desde entonces.",
         "look.start.aniso.label": "Filtrado anisotrópico",
         "look.start.mip_bias.about": "Qué nivel de textura leen los muestreadores del título: por debajo de 0 más nítido (y más parpadeo), por encima más suave. Auto (DLSS) sigue el consejo de NVIDIA para la escala de render, Auto suave la mitad; Desactivado deja el del título. Se aplica al reiniciar el juego.",
-        "look.start.mip_bias.about.native": "Qué nivel de textura leen los muestreadores del título: por debajo de 0 más nítido (y más parpadeo), por encima más suave. Desactivado deja el del título, con lo que añade para su escalador; cualquier otra opción lo sustituye, y 0.00 no añade nada. Auto (DLSS) sigue el consejo de NVIDIA para la escala de render, Auto suave es un nivel menos. Se aplica al reiniciar el juego.",
+        "look.start.mip_bias.about.native": "Qué nivel de textura leen los muestreadores del título: por debajo de 0 más nítido (y más parpadeo), por encima más suave. Desactivado y 0.00 no añaden nada. Auto (DLSS) sigue el consejo de NVIDIA para la escala de render: más nítido, pero puede costar fotogramas y hacer que el asfalto y las telas parpadeen. Auto suave es un nivel menos. Se aplica al reiniciar el juego.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto suave",
         "look.start.mip_bias.label": "Sesgo LOD de texturas",

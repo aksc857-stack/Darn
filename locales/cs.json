@@ -821,7 +821,7 @@
         "look.start.aniso.about": "Udržuje textury ostré při pohledu pod ostrým úhlem (silnice, polepy, podlahy). Vypnuto ponechá filtrování hry; 2x až 16x nastaví nejnižší sílu. Při 16x stojí trochu výkonu GPU. Platí ihned pro nově vytvořené vzorkovače.",
         "look.start.aniso.label": "Anizotropní filtrování",
         "look.start.mip_bias.about": "Posouvá úroveň detailů, kterou vzorkovače textur vybírají. Hodnoty pod 0 zvyšují ostrost i mihotání, hodnoty nad 0 textury zjemňují. Auto (DLSS) se řídí doporučením NVIDIA pro měřítko vykreslování, Auto (jemnější) použije poloviční posun. Vypnuto ponechá hodnotu hry. Projeví se až po restartu hry.",
-        "look.start.mip_bias.about.native": "Kterou úroveň textur čtou vzorkovače hry: pod 0 ostřejší (a více mihotání), nad 0 jemnější. Vypnuto ponechá hodnotu hry i to, co přidává pro svůj upscaler; každá jiná volba ji nahradí a 0.00 nepřidá nic. Auto (DLSS) se řídí doporučením NVIDIA pro měřítko vykreslování, Auto (jemnější) je o jednu úroveň méně. Projeví se až po restartu hry.",
+        "look.start.mip_bias.about.native": "Kterou úroveň textur čtou vzorkovače hry: pod 0 ostřejší (a více mihotání), nad 0 jemnější. Vypnuto a 0.00 nepřidají nic. Auto (DLSS) se řídí doporučením NVIDIA pro měřítko vykreslování: ostřejší, ale může snížit počet snímků a asfalt a látky se mohou mihotat. Auto (jemnější) je o jednu úroveň méně. Projeví se až po restartu hry.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto (jemnější)",
         "look.start.mip_bias.label": "Posun úrovně detailů textur (LOD)",

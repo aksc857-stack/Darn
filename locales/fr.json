@@ -825,7 +825,7 @@
         "look.start.aniso.about": "Garde les textures nettes vues sous un angle rasant (routes, autocollants, sols). Désactivé garde le filtrage du jeu ; de 2x à 16x fixe la force minimale. Coûte un peu de GPU à 16x. S'applique aussitôt aux échantillonneurs créés ensuite.",
         "look.start.aniso.label": "Filtrage anisotrope",
         "look.start.mip_bias.about": "Le niveau de texture que lisent les échantillonneurs du titre : sous 0 plus net (et plus de scintillement), au-dessus plus doux. Auto (DLSS) suit le conseil de NVIDIA pour l'échelle de rendu, Auto doux la moitié ; Désactivé garde celui du titre. Prend effet après un redémarrage du jeu.",
-        "look.start.mip_bias.about.native": "Le niveau de texture que lisent les échantillonneurs du titre : sous 0 plus net (et plus de scintillement), au-dessus plus doux. Désactivé garde celui du titre, avec ce qu'il ajoute pour son upscaler ; tout autre choix le remplace, et 0.00 n'ajoute rien. Auto (DLSS) suit le conseil de NVIDIA pour l'échelle de rendu, Auto doux est un niveau de moins. Prend effet après un redémarrage du jeu.",
+        "look.start.mip_bias.about.native": "Le niveau de texture que lisent les échantillonneurs du titre : sous 0 plus net (et plus de scintillement), au-dessus plus doux. Désactivé et 0.00 n'ajoutent rien. Auto (DLSS) suit le conseil de NVIDIA pour l'échelle de rendu : plus net, mais cela peut coûter des images par seconde et faire scintiller l'asphalte et les tissus. Auto doux est un niveau de moins. Prend effet après un redémarrage du jeu.",
         "look.start.mip_bias.auto": "Auto (DLSS)",
         "look.start.mip_bias.auto_soft": "Auto doux",
         "look.start.mip_bias.label": "Biais LOD des textures",

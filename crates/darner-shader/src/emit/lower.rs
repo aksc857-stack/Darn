@@ -2874,6 +2874,8 @@ thread_local! {
     static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_fenced_lds`].
     static FENCED_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_samplers_for_rays`]: how many places further on they lie (0: the usual ones).
+    static SAMPLERS_FOR_RAYS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// See [`with_first_bits_of_nothing`].
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
@@ -2986,6 +2988,20 @@ pub fn with_fenced_lds<R>(on: bool, f: impl FnOnce() -> R) -> R {
     FENCED_LDS.set(on || was);
     let r = f();
     FENCED_LDS.set(was);
+    r
+}
+
+/// The host's second set of the title's samplers lies so many places behind the first (`darner-pc` `render/samplers.rs`, `RAYS`).
+pub const SAMPLERS_FOR_RAYS_FROM: u32 = 128;
+
+/// Runs `f` with (`on`) the samplers of the title's heap taken from the host's second set, whose level has on top what the title adds for its
+/// upscaler. For the program that lights what a ray hits, which goes by a texture's level whether glass is clear. For the programs the caller names
+/// (the maker of the pack), so that every other program is lowered as before.
+pub fn with_samplers_for_rays<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = SAMPLERS_FOR_RAYS.get();
+    SAMPLERS_FOR_RAYS.set(if on { SAMPLERS_FOR_RAYS_FROM } else { was });
+    let r = f();
+    SAMPLERS_FOR_RAYS.set(was);
     r
 }
 
@@ -10813,7 +10829,13 @@ impl<'a> Lower<'a> {
     /// ([`super::HostShader::slot_views`]).
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
         if sampler {
-            return index;
+            return match SAMPLERS_FOR_RAYS.get() {
+                0 => index,
+                further => {
+                    let further = self.s.m.i32(further);
+                    self.s.m.bin(self.cur, Bin::Add, index, further)
+                }
+            };
         }
         if props != (11, 0) {
             self.note_slot(src);

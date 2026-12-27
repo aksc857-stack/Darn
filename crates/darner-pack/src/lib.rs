@@ -292,9 +292,12 @@ static STOPS: [u64; 674] = include!("stops.rs");
 const PLANTS: [u64; 6] =
     [0x1c4b_3c05_47e3_e6fa, 0x651c_3e09_4924_61e5, 0x038b_dace_6570_bb21, 0x508b_d37c_5156_bbe2, 0xa808_75c4_2562_d595, 0x6798_8243_e32a_d516];
 
+/// The program that lights what a ray hits, whose glass is clear or solid by the level its texture is read at (`emit::with_samplers_for_rays`).
+const GLASS: u64 = 0x2302_56e2_0bfd_61ab;
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || hash == GRID || hash == FENCED || STOPS.binary_search(&hash).is_ok()
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS].contains(&hash) || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -302,7 +305,9 @@ fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
     emit::with_idle_lds_reads(IDLE_READS.contains(&hash), || {
         emit::with_typed_counts(COUNTS.contains(&hash), || {
             emit::with_agreed_branches(AGREED.contains(&hash), || {
-                emit::with_fenced_lds(hash == FENCED, || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+                emit::with_fenced_lds(hash == FENCED, || {
+                    emit::with_samplers_for_rays(hash == GLASS, || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+                })
             })
         })
     })
@@ -1050,7 +1055,7 @@ mod tests {
     #[test]
     fn the_programs_that_stop_at_the_loops_limit_stand_in_order() {
         assert!(STOPS.is_sorted_by(|a, b| a < b));
-        assert!(anew(STOPS[0]) && anew(STOPS[STOPS.len() - 1]) && anew(FENCED) && !anew(TURNS));
+        assert!(anew(STOPS[0]) && anew(STOPS[STOPS.len() - 1]) && anew(FENCED) && anew(GLASS) && !anew(TURNS));
     }
 
     #[test]
