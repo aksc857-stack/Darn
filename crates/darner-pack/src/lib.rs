@@ -269,16 +269,26 @@ const TILES: [u64; 34] = [
 /// The program that writes the light grid, by the view's true size now (the converter's own rules: `by_hash/code.rs`, "Light grid").
 const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 
+/// The program that lights by the lamps: one lane of its group writes the place of a lamp's shadow in the group's memory and all read it, with
+/// nothing between that says they see it (`emit::with_fenced_lds`).
+const FENCED: u64 = 0x5cf0_0dc3_9042_edaf;
+
+/// The pixel programs that discard at the loops' limit alone, as they were found in an NVIDIA card's pack. That discard kept the word from them
+/// that the depth may be tested first; it does no more (`emit`, `lean_writes_outputs_alone`). One that is not named here is as it was, and right.
+static STOPS: [u64; 674] = include!("stops.rs");
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || hash == FENCED || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.
 fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
     emit::with_idle_lds_reads(IDLE_READS.contains(&hash), || {
         emit::with_typed_counts(COUNTS.contains(&hash), || {
-            emit::with_agreed_branches(AGREED.contains(&hash), || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+            emit::with_agreed_branches(AGREED.contains(&hash), || {
+                emit::with_fenced_lds(hash == FENCED, || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+            })
         })
     })
 }
@@ -1020,6 +1030,12 @@ mod tests {
             tables: Default::default(),
         };
         bindings::written(&host, &native, &[]).unwrap()
+    }
+
+    #[test]
+    fn the_programs_that_stop_at_the_loops_limit_stand_in_order() {
+        assert!(STOPS.is_sorted_by(|a, b| a < b));
+        assert!(anew(STOPS[0]) && anew(STOPS[STOPS.len() - 1]) && anew(FENCED) && !anew(TURNS));
     }
 
     #[test]

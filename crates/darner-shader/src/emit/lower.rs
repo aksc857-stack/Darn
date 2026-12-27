@@ -2872,6 +2872,8 @@ thread_local! {
     static TYPED_COUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_agreed_branches`].
     static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_fenced_lds`].
+    static FENCED_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_first_bits_of_nothing`].
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
@@ -2972,6 +2974,18 @@ pub fn with_agreed_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
     AGREED_BRANCHES.set(on || was);
     let r = f();
     AGREED_BRANCHES.set(was);
+    r
+}
+
+/// Runs `f` with (`on`) a fence of the group's memory before each LDS read that no meeting of the halves stands before: one lane of a group that
+/// is a single host wave may have written what the others read, and nothing else says in the host's program that they see it. A fence alone, with
+/// no wait for the group, so it may stand where not every lane comes by. For the programs the caller names (the maker of the pack), so that every
+/// other program is lowered as before.
+pub fn with_fenced_lds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = FENCED_LDS.get();
+    FENCED_LDS.set(on || was);
+    let r = f();
+    FENCED_LDS.set(was);
     r
 }
 
@@ -8652,8 +8666,14 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let fence = !lds_barrier && FENCED_LDS.get() && matches!(lds_use(inst), LdsUse::Read);
+        if live.is_none() || lds_barrier || fence {
             self.close_span();
+        }
+        if fence {
+            let mode = self.s.m.i32(8);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
@@ -16481,6 +16501,7 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.s.kills = true;
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -16930,6 +16951,7 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.s.kills = true;
                 }
                 Term::Ret
             }
