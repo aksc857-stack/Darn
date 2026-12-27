@@ -310,6 +310,7 @@ impl State {
             Some(feature) => Ok(feature),
             None => Feature::new(&self.device, &list, made_for).map(Arc::new),
         };
+        let hudless_tex = if by == Generator::Fsr { super::super::hudless::take_ready(of.picture.resource.as_raw() as usize) } else { None };
         let done = feature.as_ref().map_err(String::clone).and_then(|feature| {
             let field = field.as_ref().map(|f| &f.texture);
             let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).collect();
@@ -330,14 +331,14 @@ impl State {
                     }
                     Library::Fsr(feature) => {
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
-                        feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, earlier: before, milliseconds, reset, bright })
+                        feature.record(&list, &fsrg::Work { swap_chain, picture, hudless: hudless_tex.as_ref(), into, inputs, view, earlier: before, milliseconds, reset, bright })
                     }
                 }
             }
         });
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
-        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
+        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok(), hudless_tex)));
         flight.keeps.append(&mut keeps);
         if let Some(front) = &self.front {
             // (The pictures it writes may be those of a frame that is on its way to the window.)

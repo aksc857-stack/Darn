@@ -576,6 +576,32 @@ impl Views {
         }
     }
 
+    /// Returns the internal `Tex::id` behind a descriptor slot, if it points to one of the engine's textures.
+    pub(crate) fn tex_id(&self, slot: u32) -> Option<u32> {
+        let guard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&slot)? {
+            Keep::Ours(t) => Some(t.id),
+            Keep::File(_) => None,
+        }
+    }
+
+    /// Creates a plain 2D texture SRV in `slot` (both plain and shader-visible heaps) for internal passes.
+    pub(crate) fn srv_texture(&self, slot: u32, tex: &ID3D12Resource, format: DXGI_FORMAT) {
+        self.says(slot, 0, 0, 0, 0);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+            },
+        };
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: live 2D texture in our own descriptor heap.
+            unsafe { self.device.CreateShaderResourceView(tex, Some(&desc), h.at(slot)) };
+        }
+    }
+
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,

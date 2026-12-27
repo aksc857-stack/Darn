@@ -235,6 +235,13 @@ impl State {
         let (picture, format) = texture(&planes[under])?;
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        let planes_info: Vec<(u32, u32, u32, u32)> = planes
+            .iter()
+            .filter_map(|p| {
+                texture(p).ok().map(|(t, f)| (p.colours, f.0 as u32, t.title.width as u32, t.title.height))
+            })
+            .collect();
+        super::hudless::note_present(&picture.resource, &planes_info, under, over.is_some());
         let size = [picture.title.width as u32, picture.title.height];
         super::figures::shows(size);
         let shown = hdr::buffers(format);

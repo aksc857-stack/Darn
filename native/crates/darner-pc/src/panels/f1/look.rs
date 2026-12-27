@@ -243,7 +243,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     // the rows changed this session (`tabs`).
     (
         QUICK,
-        &[("look.section.quick", &["+picture_preset", "resolution", "frame_rate", "upscaler", "upscaler_mode", "frame_generation", "+ray_tracing", "reflex"])],
+        &[("look.section.quick", &["+picture_preset", "resolution", "frame_rate", "upscaler", "upscaler_mode", "frame_generation", "+ray_tracing", "reflex", "+antilag2"])],
     ),
     // Darner's F1 order: picture, screen effects, lighting, memory, frame
     // generation, display and info, stats panel, controls, tools.
@@ -257,7 +257,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.presets", &["+picture_preset"]),
             (
                 "look.section.output",
-                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
+                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+antilag2", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
@@ -1119,6 +1119,10 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             // Frame Warp only where the card offers it (NGX ready).
                             if (k == "frame_warp" || k == "frame_warp_reach") && !crate::panels::f1::base::gpu::dlss::framewarp::offered() {
+                                return None;
+                            }
+                            // AMD Anti-Lag 2 only on Radeon cards.
+                            if k == "antilag2" && !crate::render::antilag::offered() {
                                 return None;
                             }
                             Some(Item::Opt(o))
@@ -3710,6 +3714,19 @@ fn view(s: &State) -> View {
             let mut notes = Vec::new();
             if opt.def.key == "upscaler" {
                 notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
+                if let Some(ver) = crate::render::fsr::active_version() {
+                    notes.push(format!("\tActive FSR: {ver}"));
+                }
+            }
+            if matches!(opt.def.key, "frame_generation" | "frame_generator")
+                && let Some(ver) = crate::render::fsr::active_fg_version()
+            {
+                notes.push(format!("\tActive FSR FG: {ver}"));
+            }
+            if opt.def.key == "antilag2"
+                && let Some(st) = crate::render::antilag::status()
+            {
+                notes.push(format!("\t{st}"));
             }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);

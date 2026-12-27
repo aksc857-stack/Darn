@@ -1086,6 +1086,17 @@ impl Recorder {
             if waits_for_windows(self.hashes()[2], work) {
                 self.tracker.memory();
             }
+            if let Some((views, colours)) = self.targets_of
+                && colours >= 1
+                && let Some(first) = self.bound.first()
+            {
+                let hashes = self.hashes();
+                let triangle = matches!(work, Work::Vertices { count: 3, instances: 1, .. });
+                super::hudless::diag_draw(&first.tex.resource, colours, views[8] != 0, hashes, triangle);
+                if hashes == super::hudless::UI_HDR || hashes == super::hudless::UI_SDR {
+                    super::hudless::capture_before_draw(&r.device, &list, &first.tex.resource, first.tex.id, hashes, colours, views[8] != 0);
+                }
+            }
             self.tracker.emit(&list);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
@@ -1102,6 +1113,34 @@ impl Recorder {
             }
             if !drawn {
                 return;
+            }
+            if self.hashes() == super::hudless::ACES_HDR
+                && let Some((views, 1)) = self.targets_of
+                && views[8] == 0
+                && let Work::Vertices { count: 3, instances: 1, first } = work
+                && let Some(target_bound) = self.bound.first().cloned()
+                && let Some((source_id, pre_tex, out_tex, out_rtv)) = super::hudless::prepare_aces_replay(&r.device, &target_bound.tex.resource)
+            {
+                let srv_slot = self.ring_slots(1);
+                r.views.srv_texture(srv_slot, &pre_tex, DXGI_FORMAT_R11G11B10_FLOAT);
+                let guard = super::hudless::begin_aces_override(source_id, srv_slot);
+                // Force rebind of descriptor tables with `pre_ui` substituted for the scene SRV.
+                self.sets[0].valid = 0;
+                self.arguments(&list, Pipe::Graphics, made, quad);
+                let matched = super::hudless::aces_override_matched();
+                drop(guard);
+                if matched {
+                    super::hudless::transition(&list, &pre_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    super::hudless::transition(&list, &out_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    list.OMSetRenderTargets(1, Some(&out_rtv), false, None);
+                    list.DrawInstanced(3, 1, first, 0);
+                    super::hudless::transition(&list, &out_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+                    super::hudless::transition(&list, &pre_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                    super::hudless::finish_aces_replay(target_bound.tex.resource.as_raw() as usize, out_tex);
+                }
+                // Next draw will cleanly rebind its own render targets and descriptor tables.
+                self.targets_of = None;
+                self.sets[0].valid = 0;
             }
             if listing::on() {
                 let (what, from) = match work {
@@ -1938,6 +1977,12 @@ impl Recorder {
             }
             let slot = self.r.views.of(place);
             if slot != NONE {
+                if super::hudless::aces_override_active()
+                    && let Some(tex_id) = self.r.views.tex_id(slot)
+                    && let Some(replace) = super::hudless::aces_override_tex(tex_id)
+                {
+                    return replace;
+                }
                 return slot;
             }
         }
@@ -1945,14 +1990,21 @@ impl Recorder {
         // SAFETY: the caller's.
         let c = unsafe { self.cell(n, i, entry) };
         // SAFETY: `c` is the cell of this entry, and `last_view` (if any) is the view `cell` just decoded for it.
-        unsafe { self.slot_of_cell(n, i, entry, c) }
+        let slot = unsafe { self.slot_of_cell(n, i, entry, c) };
+        if super::hudless::aces_override_active()
+            && let Some(tex_id) = self.r.views.tex_id(slot)
+            && let Some(replace) = super::hudless::aces_override_tex(tex_id)
+        {
+            return replace;
+        }
+        slot
     }
 
     /// The slot of an entry whose cell is already looked up. A ready table resolves its place anew, as [`Self::slot_of`] did (its
     /// persistent place may borrow another's slot); one put together for the draw reuses `c` and the view its lookup decoded.
     unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
         let run = self.tables[n][i].run;
-        if run != NONE {
+        if run != NONE && !super::hudless::aces_override_active() {
             let place = run + entry;
             if place >= TITLE {
                 return NULL;
@@ -2012,7 +2064,7 @@ impl Recorder {
     unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
         // Ready tables: only the slot's card address is needed, not a whole Cell.
         let run = self.tables[n][i].run;
-        if run != NONE {
+        if run != NONE && !super::hudless::aces_override_active() {
             let place = run + entry;
             if place >= TITLE {
                 return 0;

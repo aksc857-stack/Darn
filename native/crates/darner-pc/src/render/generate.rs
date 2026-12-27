@@ -70,6 +70,16 @@ const UNHEARD: [&str; 3] =
 /// The library refuses pictures like the ones there are now.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Whether frame generation is currently asked for (1+ generated frames per real frame).
+pub(super) fn is_on() -> bool {
+    ASKED.load(Relaxed) > 0
+}
+
+/// Whether FSR is the currently selected frame generator and enabled.
+pub(super) fn fsr_on() -> bool {
+    is_on() && stands().1 == Generator::Fsr
+}
+
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {
     ASKED.store(count.min(MOST), Relaxed);

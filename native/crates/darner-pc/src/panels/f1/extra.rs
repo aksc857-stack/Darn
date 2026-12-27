@@ -604,6 +604,7 @@ pub(super) const STARTS: &[Start] = &[
     // Darner's F1 > Frame generation and Display and info rows the base had not
     // (`darner run` sets their variables: `apps/darner/src/display_rows.rs`).
     Start { key: "fsr4_int8", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FSR4_INT8") },
+    Start { key: "antilag2", store: Store::Menu, values: OFF_ON, first: Some("DARNER_ANTILAG2") },
     Start { key: "movie_gate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_MOVIE_GATE") },
     // The words over the picture when the view changes (`crate::settings::change_first_person`).
     Start { key: "view_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
@@ -1327,6 +1328,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "cutscene_gate" {
         crate::render::generate::rest_in_cutscenes(value == "1");
+        return;
+    }
+    if o.key == "antilag2" {
+        crate::render::antilag::set(value == "1");
+        tracing::info!("settings       menu: antilag2 -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "fg_backend" && value == "streamline" {

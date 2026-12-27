@@ -198,10 +198,29 @@ impl Facts {
             }
             let (rays, missing) = reconstruction(&self.made.reconstruction);
             rows.push(match self.made.upscaler {
-                Some((name, _)) => metric("UPSCALER", name.to_uppercase() + rays, if missing { theme::AMBER } else { theme::CYAN }),
+                Some((name, _)) => {
+                    let shown_name = if name.eq_ignore_ascii_case("fsr") {
+                        match &self.made.fsr_version {
+                            Some(ver) => format!("FSR {ver}"),
+                            None => name.to_uppercase(),
+                        }
+                    } else {
+                        name.to_uppercase()
+                    };
+                    metric("UPSCALER", shown_name + rays, if missing { theme::AMBER } else { theme::CYAN })
+                }
                 None => metric("UPSCALER", "TITLE'S OWN".to_owned() + rays, if missing { theme::AMBER } else { theme::MUTED }),
             });
-            rows.push(metric("REFLEX", ["OFF", "ON", "ON + BOOST"][usize::from(self.made.reflex.min(2))].into(), on(self.made.reflex > 0)));
+            if let Some(ver) = &self.made.fg_version {
+                rows.push(metric("FRAME GEN", format!("FSR {ver}"), theme::CYAN));
+            }
+            if self.made.reflex == 0
+                && let Some(state) = self.made.antilag2
+            {
+                rows.push(metric("ANTI-LAG 2", state.into(), on(state == "ON")));
+            } else {
+                rows.push(metric("REFLEX", ["OFF", "ON", "ON + BOOST"][usize::from(self.made.reflex.min(2))].into(), on(self.made.reflex > 0)));
+            }
             rows.push(if self.made.rays { strong("RAY TRACING", "HARDWARE (DXR)".into(), theme::PINK) } else { metric("RAY TRACING", "OFF".into(), theme::MUTED) });
             parts.push(rows);
         }

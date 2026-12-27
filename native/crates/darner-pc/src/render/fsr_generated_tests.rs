@@ -123,7 +123,7 @@ fn a_frame_is_three_calls_of_one_number_and_a_refusal_says_which() {
     let inputs = Inputs { copies: copies.clone(), said: said(), view: Some(view), consumed: Default::default() };
     let mut answers = Vec::new();
     for reset in [true, false, false] {
-        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset, bright: false };
+        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset, bright: false };
         // SAFETY: an open list; the library of ours records nothing.
         gpu.run(|list| answers.push(unsafe { made.record(list, &work) }));
     }
@@ -175,7 +175,7 @@ fn the_library_makes_the_picture_between_two() {
         filled(&copies.vectors, DXGI_FORMAT_R16G16_FLOAT, &|x, y| if inside(x, y, left) { 0xD000 } else { 0 });
         filled(&picture, format, &|x, y| if inside(x, y, left) { 900 | 900 << 10 | 900 << 20 | 3 << 30 } else { 100 | 100 << 10 | 100 << 20 | 3 << 30 });
         let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
-        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset: n == 0, bright: false };
+        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset: n == 0, bright: false };
         let mut done = Ok(());
         // SAFETY: an open list; everything lives until it has run.
         gpu.run(|list| done = unsafe { made.record(list, &work) });
@@ -338,7 +338,7 @@ fn the_library_draws_no_second_car_on_the_road() {
             let (view, last) = (road.view(0), road.view(1));
             let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
             let earlier = Some(&last).filter(|_| with);
-            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
+            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
             let mut done = Ok(());
             // SAFETY: an open list; everything lives until it has run.
             gpu.run(|list| done = unsafe { made.record(list, &work) });

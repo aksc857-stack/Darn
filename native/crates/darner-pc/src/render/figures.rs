@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Graphics::Dxgi::*;
 
 use super::slow::{self, KINDS};
-use super::{card, frames, handles, hdr, hooks, reflex, rr, upscaler};
+use super::{antilag, card, frames, fsr, handles, hdr, hooks, reflex, rr, upscaler};
 
 /// Counted since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,6 +36,9 @@ pub(crate) struct Made {
     pub(crate) reflex: u8,
     pub(crate) rays: bool,
     pub(crate) reconstruction: rr::State,
+    pub(crate) fsr_version: Option<String>,
+    pub(crate) fg_version: Option<String>,
+    pub(crate) antilag2: Option<&'static str>,
 }
 
 /// The size of the engine's picture shown last (0: none yet).
@@ -53,7 +56,17 @@ pub(crate) fn made(window: [u32; 2]) -> Made {
         0 => window,
         size => [(size >> 32) as u32, size as u32],
     };
-    Made { output, upscaler: upscaler::draws_for(output), hdr: hdr::on(), reflex: reflex::now(), rays: hooks::rays(), reconstruction: rr::state() }
+    Made {
+        output,
+        upscaler: upscaler::draws_for(output),
+        hdr: hdr::on(),
+        reflex: reflex::now(),
+        rays: hooks::rays(),
+        reconstruction: rr::state(),
+        fsr_version: fsr::active_version(),
+        fg_version: fsr::active_fg_version(),
+        antilag2: antilag::overlay_state(),
+    }
 }
 
 /// Bytes of the card's memory by what they are for.

@@ -10,6 +10,13 @@
 //! (GPL-3.0-or-later).
 use std::sync::{LazyLock, Mutex};
 
+static ACTIVE_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+/// The active FSR frame generation version string reported by the library when the context was created.
+pub(super) fn active_version() -> Option<String> {
+    ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 use super::super::dlssg::For;
 use super::super::generate::{self, Copies, Inputs, Said, View};
 use super::super::passes::{self, Is, Pass};
@@ -23,6 +30,7 @@ pub(super) const CREATE: u64 = 0x2_0001;
 const CONFIGURE: u64 = 0x2_0002;
 const GENERATE: u64 = 0x2_0003;
 const MEMORY: u64 = 0x2_0007;
+const REGISTER_DISTORTION: u64 = 0x2_0008;
 const PREPARE: u64 = 0x2_000C;
 const VERSION: u64 = 0x2_000E;
 /// The headers these descriptions are from: 4.0.2.
@@ -102,13 +110,26 @@ struct Generate {
 }
 
 #[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Named,
+}
+
+#[repr(C)]
 struct Memory {
     header: Header,
     /// All of it, and what of that could be shared.
     bytes: *mut [u64; 2],
 }
 
-const _: () = assert!(size_of::<Create>() == 40 && size_of::<Configure>() == 144 && size_of::<Prepare>() == 232 && size_of::<Generate>() == 312);
+const _: () = assert!(
+    size_of::<Create>() == 40
+        && size_of::<Configure>() == 144
+        && size_of::<RegisterDistortion>() == 64
+        && std::mem::offset_of!(RegisterDistortion, resource) == 16
+        && size_of::<Prepare>() == 232
+        && size_of::<Generate>() == 312
+);
 
 /// How the picture's colours are kept, and from how dark to how bright they go in nits. `bright`: it is made for a screen in HDR.
 fn colours(format: DXGI_FORMAT, bright: bool) -> (u32, [f32; 2]) {
@@ -163,9 +184,19 @@ pub(in super::super) struct Generation {
     context: usize,
     format: DXGI_FORMAT,
     size: [u32; 2],
+    inverted: bool,
+    /// Which AMD passes were swapped for patched builds (`fgcar::swap`).
+    patched: super::super::fgcar::swap::Passes,
     /// The next frame's number.
     next: AtomicU64,
     distances: Mutex<Distances>,
+    car_mask: Mutex<CarMask>,
+}
+
+#[derive(Default)]
+struct CarMask {
+    mask: Option<super::super::fgcar::mask::Mask>,
+    broken: bool,
 }
 
 /// A frame's depth as the camera of the frame before saw it, which is what the library takes it for (`shaders/earlier_depth.hlsl`): with a frame's
@@ -285,8 +316,9 @@ fn rows(between: Option<[Edge; 2]>, [wide, high]: [u32; 2]) -> [i32; 4] {
 /// What one frame's picture is made of.
 pub(in super::super) struct Work<'a> {
     pub(in super::super) swap_chain: *mut c_void,
-    /// The engine's picture without the interface, and where the generated ones go.
+    /// The engine's picture (may include baked UI), optional pre-UI HUD-less copy, and where the generated ones go.
     pub(in super::super) picture: &'a ID3D12Resource,
+    pub(in super::super) hudless: Option<&'a ID3D12Resource>,
     pub(in super::super) into: &'a [ID3D12Resource],
     pub(in super::super) inputs: &'a Inputs,
     pub(in super::super) view: &'a View,
@@ -304,17 +336,37 @@ impl Generation {
     }
 
     pub(super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
-        let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
-        let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: HEADERS };
-        let mut create =
-            Create { header: Header { kind: CREATE, next: &mut version.header }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
-        let mut context = std::ptr::null_mut();
-        // SAFETY: a chain of our descriptions, there for the call.
-        let said = unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
+        let inverted = marks & DEPTH_INVERTED != 0;
+        let wanted = super::super::fgcar::wanted();
+        let make = || {
+            let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
+            let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: HEADERS };
+            let mut create =
+                Create { header: Header { kind: CREATE, next: &mut version.header }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
+            let mut context = std::ptr::null_mut();
+            // SAFETY: a chain of our descriptions, there for the call.
+            let said = unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
+            (said, context)
+        };
+        let ((said, mut context), swapped) = if wanted.any() {
+            super::super::fgcar::swap::creating(device, inverted, wanted, make)
+        } else {
+            (make(), Default::default())
+        };
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances: Mutex::default() };
+        let made = Generation {
+            library,
+            context: context as usize,
+            format: of.format,
+            size: of.size,
+            inverted,
+            patched: swapped,
+            next: AtomicU64::new(0),
+            distances: Mutex::default(),
+            car_mask: Mutex::default(),
+        };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -323,6 +375,28 @@ impl Generation {
             (library.query)(&mut context, &mut provider.header) == 0
         };
         let name = text(if named { provider.name } else { std::ptr::null() });
+        if named && name != "?" {
+            *ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
+        }
+        if wanted.any() {
+            use super::super::fgcar::swap::Outcome;
+            match super::super::fgcar::swap::outcome(wanted, swapped) {
+                Outcome::Active => {
+                    tracing::info!(provider = %name, ?wanted, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                }
+                Outcome::CarOff { missing } => tracing::warn!(
+                    provider = %name,
+                    ?wanted,
+                    ?swapped,
+                    edge = wanted.edge && swapped.interpolation,
+                    "FSR frame generation fixes: car fix off, AMD's {} pass was not swapped and the car mask needs both",
+                    missing.name()
+                ),
+                Outcome::NotFound => {
+                    tracing::warn!(provider = %name, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+                }
+            }
+        }
         tracing::info!("frame generation: FSR's is made for {of:?}, marks {marks:#x}: {name}, {} MB of the card's memory", bytes[0] >> 20);
         Ok(made)
     }
@@ -335,16 +409,100 @@ impl Generation {
         let earlier = self.distances(list, work);
         let depth = earlier.as_ref().unwrap_or(&work.inputs.copies.depth);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let reads = [work.picture, depth, &work.inputs.copies.vectors];
+        let mut reads = vec![work.picture, depth, &work.inputs.copies.vectors];
+        if earlier.is_some() && self.patched.car() {
+            reads.push(&work.inputs.copies.depth);
+        }
+        let hudless = work.hudless.filter(|tex| {
+            // SAFETY: plain query about a live committed texture.
+            let desc = unsafe { tex.GetDesc() };
+            let ok = desc.Format == self.format && desc.Width as u32 == self.size[0] && desc.Height == self.size[1];
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                if ok {
+                    tracing::info!(
+                        format = desc.Format.0,
+                        size = ?[desc.Width as u32, desc.Height],
+                        "frame generation: passing pre-UI HUD-less texture to FSR FG Configure::without_interface"
+                    );
+                } else {
+                    tracing::info!(
+                        hudless_format = desc.Format.0,
+                        hudless_size = ?[desc.Width as u32, desc.Height],
+                        fg_format = self.format.0,
+                        fg_size = ?self.size,
+                        "frame generation: HUD-less texture format/size differs from FG backbuffer; skipping"
+                    );
+                }
+            });
+            ok
+        });
+        if let Some(h) = hudless {
+            reads.push(h);
+        }
         let writes: Vec<_> = work.into.iter().collect();
         // SAFETY: the caller's.
         unsafe {
             old(list, &reads, home, read);
             old(list, &writes, home, written);
-            let done = self.calls(list, work, depth);
+            let distortion = self.car_distortion(list, work);
+            let done = self.calls(list, work, depth, hudless, distortion.as_ref());
             old(list, &writes, written, home);
             old(list, &reads, read, home);
             done
+        }
+    }
+
+    /// Records the car/shadow distortion field from `copies.depth` (with stencil) and `copies.vectors`,
+    /// which must already be in `NON_PIXEL_SHADER_RESOURCE` (`fgcar::mask::REST`).
+    fn car_distortion(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<ID3D12Resource> {
+        if !self.patched.car() {
+            return None;
+        }
+        let mut state = self.car_mask.lock().unwrap_or_else(|e| e.into_inner());
+        if state.broken {
+            return None;
+        }
+        let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain query about a live committed texture.
+        if let Err(e) = unsafe { copies.depth.GetDevice(&mut device) } {
+            state.broken = true;
+            tracing::warn!("FSR frame generation car mask: disabled ({e})");
+            return None;
+        }
+        let Some(device) = device else {
+            state.broken = true;
+            tracing::warn!("FSR frame generation car mask: disabled (depth has no device)");
+            return None;
+        };
+        if state.mask.as_ref().is_none_or(|m| m.size() != said.render) {
+            match super::super::fgcar::mask::Mask::new(&device, said.render) {
+                Ok(mask) => state.mask = Some(mask),
+                Err(why) => {
+                    state.broken = true;
+                    tracing::warn!("FSR frame generation car mask: disabled ({why})");
+                    return None;
+                }
+            }
+        }
+        let inputs = super::super::fgcar::mask::Inputs {
+            depth: &copies.depth,
+            vectors: &copies.vectors,
+            render: said.render,
+            vectors_size: said.vectors_size,
+            vectors_scale: scale(said),
+            depth_inverted: self.inverted,
+            reset: work.reset,
+            fov: said.fov,
+        };
+        match state.mask.as_mut().unwrap().record(&device, list, &inputs) {
+            Ok(field) => Some(field),
+            Err(why) => {
+                state.broken = true;
+                tracing::warn!("FSR frame generation car mask: disabled ({why})");
+                None
+            }
         }
     }
 
@@ -365,25 +523,31 @@ impl Generation {
     ///
     /// # Safety
     /// As [`Self::record`], but what the library reads is there for compute programs to read, and what it writes for them to write.
-    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource) -> Result<(), String> {
+    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource, hudless: Option<&ID3D12Resource>, distortion: Option<&ID3D12Resource>) -> Result<(), String> {
         let (said, copies) = (&work.inputs.said, &work.inputs.copies);
         let frame = self.next.fetch_add(1, Relaxed);
         let part = part(self.size);
         let mut context = self.context as *mut c_void;
         let well = |what: &str, said: u32| if said == 0 { Ok(()) } else { Err(format!("FSR refuses {what} ({said})")) };
-        let configure = Configure {
+        let mut register_distortion = distortion.map(|field| RegisterDistortion {
+            header: alone(REGISTER_DISTORTION),
+            resource: describe(field, READ),
+        });
+        let mut configure = Configure {
             header: alone(CONFIGURE),
             swap_chain: work.swap_chain,
             calls: [std::ptr::null_mut(); 4],
             enabled: true,
             aside: false,
-            // (The picture has no interface in it: that is laid over it afterwards.)
-            without_interface: NONE,
+            without_interface: hudless.map_or(NONE, |tex| describe(tex, READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             part,
             frame,
         };
+        if let Some(d) = &mut register_distortion {
+            configure.header.next = &mut d.header;
+        }
         // SAFETY: a context of the library's, a description that is there for the call.
         well("what is wanted of a picture", unsafe { (self.library.configure)(&mut context, &configure.header) })?;
         let [right, up, forward, at] = work.view.axes();
