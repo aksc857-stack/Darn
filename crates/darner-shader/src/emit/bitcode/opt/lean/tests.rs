@@ -366,3 +366,24 @@ fn normalized_codes_by_a_reciprocal_are_one_ulp_off_at_most() {
         }
     }
 }
+
+/// A card may take a subnormal number for 0: one is no lower bound above 0, and "never 0" is not said of it.
+#[test]
+fn a_subnormal_constant_does_not_keep_a_sum_from_zero() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let u32t = m.int(32);
+    let f32t = m.float();
+    let g = m.global("n", u32t, 3);
+    let n = m.load(b, g);
+    let n = m.cast(b, Cast::UiToFp, n, f32t);
+    for (bits, above) in [(1, false), (0x007F_FFFF, false), (f32::MIN_POSITIVE.to_bits(), true), (1e-6f32.to_bits(), true)] {
+        let eps = m.f32(bits);
+        let below = m.f32(bits | 1 << 31);
+        let sum = m.bin(b, Bin::Add, n, eps);
+        assert_eq!(m.lean_min_positive_bound(sum, 8).is_some(), above, "{bits:#x}");
+        for v in [eps, below, sum] {
+            assert_eq!(m.lean_is_provably_nonzero_float(v, 8), above, "{bits:#x}");
+        }
+    }
+}
