@@ -732,7 +732,7 @@
         "look.start.fixed": "Travado por variável de ambiente ou linha de comando: não pode ser alterado aqui.",
         "look.start.fixed_by": "Travado por {0}: esta opção do menu é ignorada.",
         "look.start.follows_controller": "Definido por DualSense (nativo), que sempre mostra ícones PlayStation. Para trocar aqui, mude o Modo de entrada em F1 > Controles e reinicie.",
-        "look.start.fog_filter.about": "Ligado: remove o granulado da névoa e fumaça quando a luz se move. Quase não pesa no FPS. Padrão: Desligado. Vale na hora.",
+        "look.start.fog_filter.about": "Ligado: remove o granulado da névoa e fumaça quando a luz se move. Quase não pesa no FPS. Padrão: Ligado. Vale na hora.",
         "look.start.fog_filter.label": "Suavizar névoa e fumaça",
         "look.start.fog_cap.about": "Limita o brilho máximo da neblina quando o Ray Tracing está desligado. Valores menores evitam neblina estourada. Nenhum mantém o padrão do jogo.",
         "look.start.fog_cap.label": "Limite de brilho da neblina",

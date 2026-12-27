@@ -237,7 +237,7 @@ Set variables in PowerShell before running `darner.exe`, for example `$env:DARNE
 | `DARNER_NO_LENS_FLARE` | `1` | `1` by the F1 menu | F1 > Screen effects > Lens flare: `1` patches the title so no lens flare is drawn (b99f876b executable). |
 | `DARNER_NO_DOF` | `1` | `1` by the F1 menu | F1 > Screen effects > Depth of field: `1` leaves out depth-of-field blur (shader pattern). |
 | `DARNER_NO_HEAT_HAZE` | `1` | unset (shown) | F1 > Screen effects > Heat haze, OFF: `1` leaves out the heat shimmer alone; its programs take their own no-haze path, the sky and the atmosphere stay (it counts at once). Unlike `DARNER_LEAVE_OUT` (Lighting > Heap defrag and heat haze), the heap defrag still runs. |
-| `DARNER_FOG_FILTER` | `0`, `1` | `0` | The native version alone: F1 > Screen effects > Fog and smoke filter. `1`: the pattern of four points that the game leaves in fog and smoke where light moves in them is evened out. Counts at once in the menu. |
+| `DARNER_FOG_FILTER` | `0`, `1` | `1` | The native version alone: F1 > Screen effects > Fog and smoke filter. `1`: the pattern of four points that the game leaves in fog and smoke where light moves in them is evened out. Counts at once in the menu. |
 | `DARNER_WEATHER` | `rain`, `classic` | unset (the title's) | F1 > Screen effects > Weather. GAME + RAIN (`rain`): the title's own weather, with rain falling in the wet weathers that come without it, in free roam only. VARIED (`classic`, with that rain too): the weather walks every weather type when it is stuck; seasons and story chapters are not followed (title patch, b99f876b executable). |
 
 ### Memory (F1 > Memory, from Darner)

@@ -733,7 +733,7 @@
         "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",
         "look.start.fixed_by": "{0} ile sabitlendi: menü seçimi kullanılmaz.",
         "look.start.follows_controller": "Kontroller tarafından belirlenir: DualSense (yerel) her zaman PlayStation tuşlarını gösterir. Simgeleri burada seçmek için F1 > Kontroller > Kontroller'i Otomatik, Klavye ve Fare veya Gamepad yapıp yeniden başlat.",
-        "look.start.fog_filter.about": "Açık: ışığın hareket ettiği yerlerde oyunun sis ve dumanda bıraktığı ince deseni düzeltir. Oyun her karede sisin dört noktasından birini hesaplar, diğerlerini önceki karelerden alır. Maliyeti çok düşüktür. Varsayılan olarak kapalı. Hemen etkili olur.",
+        "look.start.fog_filter.about": "Açık: ışığın hareket ettiği yerlerde oyunun sis ve dumanda bıraktığı ince deseni düzeltir. Oyun her karede sisin dört noktasından birini hesaplar, diğerlerini önceki karelerden alır. Maliyeti çok düşüktür. Varsayılan olarak açık. Hemen etkili olur.",
         "look.start.fog_filter.label": "Sis ve duman filtresi",
         "look.start.fog_cap.about": "Işın izleme kapalıyken sis ve puslun alabileceği en fazla ışık. Daha düşük, sisin fazla parlamasını önler. Yok: yapımın yaptığı gibi.",
         "look.start.fog_cap.label": "Sis sınırı",
