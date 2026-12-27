@@ -222,6 +222,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "開火扳機回饋",
+        "look.start.vibration_gunfire.about": "Xbox 控制器脈衝扳機：步行時單發射擊的後座力、全自動射擊時依武器變化的震動節奏，以及扣過扳機擊發點時的清脆觸感。預設關閉；立即套用。",
         "look.bind.weapon_wheel": "武器輪盤 (LB)",
         "look.cache_folder.about": "存放已轉換的著色器與管線（數 GB）。下次啟動會把快取搬到這裡。Windows 中設定的 DARNER_CACHE_DIR 優先。",
         "look.cache_folder.default": "預設快取資料夾",

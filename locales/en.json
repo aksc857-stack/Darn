@@ -220,6 +220,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "Gunfire feedback",
+        "look.start.vibration_gunfire.about": "Xbox controllers' impulse triggers: recoil on single shots, weapon-aware kicks during automatic fire, and a click at the trigger's break point on foot. Off by default; applies at once.",
         "look.bind.weapon_wheel": "Weapon wheel (LB)",
         "look.cache_folder.about": "Where translated shaders and pipelines are kept (several GB). The next start moves the cache there. A DARNER_CACHE_DIR set in Windows wins over this.",
         "look.cache_folder.default": "Default cache folder",

@@ -219,6 +219,8 @@
         "look.start.vibration_crashes.about": "Gatilhos do controle Xbox: pulso nos dois gatilhos quando o veículo perde velocidade bruscamente em uma batida. Vale na hora.",
         "look.start.vibration_landings.label": "Feedback do veículo: aterrissagens",
         "look.start.vibration_landings.about": "Gatilhos do controle Xbox: pulso nos dois gatilhos quando o veículo cai no chão após um salto. Vale na hora.",
+        "look.start.vibration_gunfire.label": "Vibração de tiros",
+        "look.start.vibration_gunfire.about": "Gatilhos de impulso dos controles Xbox: recuo em tiros únicos, trancos por arma em fogo automático e um clique no ponto de quebra do gatilho a pé. Desativado por padrão; aplica na hora.",
         "look.bind.weapon_wheel": "Roda de armas (LB)",
         "look.cache_folder.about": "Onde ficam salvos os shaders e pipelines convertidos (vários GB). Na próxima inicialização o cache é movido para lá. A variável DARNER_CACHE_DIR no Windows tem prioridade.",
         "look.cache_folder.default": "Pasta de cache padrão",
