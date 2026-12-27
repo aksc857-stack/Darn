@@ -1733,6 +1733,8 @@ impl Files {
         {
             self.card.fetch_back(super::strayed::bytes(), used, self.card.given());
         }
+        // (What Windows moved out comes back by itself when there is room: so much less counts as ours.)
+        let budget = budget.map(|(room, used)| (room.saturating_sub(super::strayed::room_for_it()), used));
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();

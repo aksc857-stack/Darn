@@ -422,6 +422,12 @@ again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on coun
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
+Windows brings it back by itself once there is more room. In another session of that player (v2026.12.27.01) 64 to 380 MiB were outside for a quarter of an
+hour with 10.3 of 11.2 GB in use, up to 2.2 GB of that by textures nobody showed just then; each time the card had 9.5 to 10 GB in use it was gone. So while
+64 MiB or more are outside and three quarters of the card are in use, textures nobody shows leave 256 MiB more free every twelve seconds, 1 GiB more at most
+(an eighth of a smaller card), and take one such step back after ten minutes without any. The log says so each time. Textures that are shown stay as they
+are. `DARNER_MAKE_ROOM=0` turns it off. Seen in logs only so far, not measured in the game.
+
 Windows does not say what it took. With `DARNER_FETCH_BACK=1`, when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever
 limit the player set: what is outside counts as the card's all along), all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
