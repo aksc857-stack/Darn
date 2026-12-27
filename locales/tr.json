@@ -899,7 +899,7 @@
         "look.start.ray_tracing.software": "yazılım",
         "look.start.rebar.about": "İşlemcinin doğrudan yazdığı kart belleği (Resizable BAR). Varsayılan olarak açık; BIOS'ta ReBAR açıkken çalışır. Bir sonraki başlatmada etkili olur.",
         "look.start.rebar.label": "ReBAR",
-        "look.start.rrb.about": "Az video belleği olan kartlar için: kart sınırına yaklaştığında dokular ve diğer oyun verileri PC'nin belleğine gider, böylece kart sınırın biraz altında kalır ve hızını korur. Kartta yer varken hiçbir şey taşınmaz. Varsayılan olarak kapalı. Bir sonraki başlatmada etkili olur.",
+        "look.start.rrb.about": "Az video belleği olan kartlar için: kart sınırına yaklaştığında dokular PC'nin belleğine gider, böylece kart sınırın altında kalır. Kart onları oradan daha yavaş okur ve bu çok şeye mal olabilir: 8 GB'lık bir RTX 3060 Ti'de şehirde sürüş bununla 18 fps, onsuz 24,6 fps idi. İkisini kendi PC'nizde karşılaştırın. Varsayılan olarak kapalı. Hemen etkili olur.",
         "look.start.rrb.label": "Reverse ReBAR",
         "look.start.record_guard.about": "Açık: oyunun kayıt kümeleri taşmaz; taşma belleği bozar ve sonra çökmeye yol açar (oyun kodu düzeltmesi). Varsayılan açık. Bir sonraki başlatmada uygulanır.",
         "look.start.record_guard.label": "Kayıt kümesi koruması",

@@ -902,7 +902,7 @@
         "look.start.ray_tracing.software": "Software",
         "look.start.rebar.about": "Grafikspeicher, in den der Prozessor direkt schreibt (Resizable BAR). Standardmäßig an; wirkt, wenn ReBAR im BIOS an ist. Wirkt beim nächsten Start.",
         "look.start.rebar.label": "ReBAR",
-        "look.start.rrb.about": "Für Karten mit wenig Grafikspeicher: Nähert sich die Karte ihrem Limit, kommen Texturen und weitere Spieldaten in den Speicher des PCs, damit die Karte mit Abstand unter dem Limit bleibt und schnell bleibt. Mit Platz auf der Karte wird nichts verschoben. Standardmäßig aus. Wirkt beim nächsten Start.",
+        "look.start.rrb.about": "Für Karten mit wenig Grafikspeicher: Nähert sich die Karte ihrem Limit, kommen Texturen in den Speicher des PCs, damit die Karte unter dem Limit bleibt. Von dort liest die Karte sie langsamer, und das kann viel kosten: Auf einer RTX 3060 Ti mit 8 GB lief eine Fahrt durch die Stadt damit mit 18 fps, ohne mit 24,6. Vergleiche beides auf deinem PC. Standardmäßig aus. Wirkt sofort.",
         "look.start.rrb.label": "Reverse ReBAR",
         "look.start.record_guard.about": "An: Die Eintragslisten des Spiels laufen nicht über, was Speicher beschädigt und später abstürzt (eine Korrektur am Spielcode). Standard an. Gilt ab dem nächsten Start.",
         "look.start.record_guard.label": "Schutz der Eintragslisten",
