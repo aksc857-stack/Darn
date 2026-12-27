@@ -35,6 +35,7 @@ mod textures;
 pub mod threads;
 mod uploads;
 pub mod view_angle;
+pub(crate) mod water_order;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -123,6 +124,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         uploads::install(base)?;
         object_room::install(base)?;
         shared_shader::install(base)?;
+        water_order::install(base)?;
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
