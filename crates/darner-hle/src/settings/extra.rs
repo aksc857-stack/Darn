@@ -170,6 +170,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vibration_damage", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_crashes", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_landings", store: Store::Controls, values: ON_OFF, first: None },
+    Start { key: "vibration_gunfire", store: Store::Controls, values: ON_OFF, first: Some("off") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("DARNER_WHEEL_SCROLL_INVERT") },
     // No stick acceleration for mouse (live): `crate::mousehook::linearlook`.
     Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("DARNER_MOUSE_LINEAR_LOOK") },

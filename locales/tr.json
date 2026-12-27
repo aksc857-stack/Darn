@@ -220,6 +220,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "Ateş etme geri bildirimi",
+        "look.start.vibration_gunfire.about": "Xbox kumandalarının darbeli tetikleri: tekli atışlarda geri tepme, otomatik ateşte silaha özgü vuruşlar ve yayayken tetik kırılma noktasında tıklama hissi. Varsayılan olarak kapalıdır; anında uygulanır.",
         "look.bind.weapon_wheel": "Silah çarkı (LB)",
         "look.cache_folder.about": "Çevrilmiş gölgelendiricilerin ve işlem hatlarının tutulduğu yer (birkaç GB). Sonraki başlatma önbelleği oraya taşır. Windows'ta ayarlanmış bir DARNER_CACHE_DIR önceliklidir.",
         "look.cache_folder.default": "Varsayılan önbellek klasörü",

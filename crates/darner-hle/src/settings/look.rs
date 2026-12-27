@@ -401,6 +401,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vibration_damage",
                     "+vibration_crashes",
                     "+vibration_landings",
+                    "+vibration_gunfire",
                 ],
             ),
             (PAD_BINDINGS, &[]),

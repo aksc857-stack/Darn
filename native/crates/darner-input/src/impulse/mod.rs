@@ -26,6 +26,7 @@ use crate::feedback::{Feedback, Motors};
 use crate::vibration::{self, Source};
 use crate::{frame, pads};
 
+pub(crate) mod guns;
 mod wheels;
 
 /// The output period (about 80 Hz) and how often the pad is looked for.
@@ -287,9 +288,22 @@ fn levels(now: u64) -> GamepadVibration {
         test_levels(now)
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
-        let heard = frame::pads_are_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
-        let (lt, rt) = if heard { (load(&VEHICLE_LT), load(&VEHICLE_RT)) } else { (0.0, 0.0) };
-        (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)
+        let (low, high) = (f32::from(low) / 65535.0, f32::from(high) / 65535.0);
+        guns::grip(low, high);
+        let heard = frame::pads_are_the_games() && Feedback::current().enabled();
+        let vehicle = heard && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
+        let (mut lt, mut rt) = if vehicle {
+            (load(&VEHICLE_LT), load(&VEHICLE_RT))
+        } else {
+            (0.0, 0.0)
+        };
+        if heard {
+            let pad = frame::pads_now();
+            let kick = guns::kick(now, vehicle, pad.left_trigger, pad.right_trigger);
+            lt = lt.max(vibration::vehicle_trigger(kick.left));
+            rt = rt.max(vibration::vehicle_trigger(kick.right));
+        }
+        (low, high, lt, rt)
     };
     let [low, high, lt, rt] = [low, high, lt, rt].map(|level| f64::from(level.clamp(0.0, 1.0)));
     GamepadVibration { LeftMotor: low, RightMotor: high, LeftTrigger: lt, RightTrigger: rt }

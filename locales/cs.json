@@ -219,6 +219,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "Odezva střelby",
+        "look.start.vibration_gunfire.about": "Impulzní spouště ovladačů Xbox: zpětný ráz jednotlivých výstřelů, rázy podle zbraně při automatické střelbě a cvaknutí v bodě sepnutí spouště pěšky. Ve výchozím nastavení vypnuto; platí ihned.",
         "look.bind.weapon_wheel": "Kruhová nabídka zbraní (LB)",
         "look.cache_folder.about": "Složka s přeloženými shadery a vykreslovacími pipeline (několik GB). Mezipaměť se sem přesune při příštím spuštění. Proměnná DARNER_CACHE_DIR nastavená ve Windows má přednost.",
         "look.cache_folder.default": "Výchozí složka mezipaměti",

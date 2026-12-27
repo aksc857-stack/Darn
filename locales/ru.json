@@ -217,6 +217,8 @@
     "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
     "look.start.vibration_landings.label": "Vehicle feedback: landings",
     "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+    "look.start.vibration_gunfire.label": "Отдача при стрельбе",
+    "look.start.vibration_gunfire.about": "Импульсные курки контроллеров Xbox: отдача при одиночных выстрелах, толчки с учётом оружия при автоматическом огне и щелчок в точке срабатывания курка пешком. По умолчанию выключено; применяется сразу.",
     "look.bind.weapon_wheel": "Колесо оружия (LB)",
     "look.cache_folder.about": "Здесь хранятся переведённые шейдеры и конвейеры (несколько ГБ). Следующий запуск переносит кэш туда. DARNER_CACHE_DIR, заданная в Windows, важнее.",
     "look.cache_folder.default": "Папка кэша по умолчанию",

@@ -219,6 +219,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "Wibracje strzałów",
+        "look.start.vibration_gunfire.about": "Spusty impulsowe kontrolerów Xbox: odrzut przy strzałach pojedynczych, kopnięcia zależne od broni przy ogniu ciągłym oraz kliknięcie w punkcie przełamania spustu pieszo. Domyślnie wyłączone; działa od razu.",
         "look.bind.weapon_wheel": "Koło broni (LB)",
         "look.cache_folder.about": "Tu są przetłumaczone shadery i potoki (kilka GB). Następne uruchomienie przenosi tam pamięć podręczną. DARNER_CACHE_DIR ustawione w Windows ma pierwszeństwo.",
         "look.cache_folder.default": "Domyślny folder pamięci",

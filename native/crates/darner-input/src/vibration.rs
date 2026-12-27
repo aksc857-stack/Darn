@@ -5,7 +5,7 @@
 //! ([`crate::impulse`]). The switches: the game's own rumble with a DualSense's haptics, and one for each case of the vehicle's feedback. All on and
 //! at full without a setting. Read from Darner's `controls.ini` at the start; who changes one writes it down.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 /// Today's strength.
 pub const FULL: f32 = 100.0;
@@ -31,10 +31,11 @@ pub enum Source {
     Crashes = 5,
     /// Impulse triggers: a pulse on landing after a jump (both).
     Landings = 6,
+    Gunfire = 7,
 }
 
 /// Every switch with its `controls.ini` key, in the menu's order.
-pub const SOURCES: [(Source, &str); 7] = [
+pub const SOURCES: [(Source, &str); 8] = [
     (Source::Game, "vibration_game"),
     (Source::Braking, "vibration_braking"),
     (Source::Traction, "vibration_traction"),
@@ -42,16 +43,17 @@ pub const SOURCES: [(Source, &str); 7] = [
     (Source::Damage, "vibration_damage"),
     (Source::Crashes, "vibration_crashes"),
     (Source::Landings, "vibration_landings"),
+    (Source::Gunfire, "vibration_gunfire"),
 ];
 
 /// Every switch on: today's behaviour.
-const ALL_ON: u8 = (1 << SOURCES.len()) - 1;
+const ALL_ON: u16 = ((1 << SOURCES.len()) - 1) & !(1 << (Source::Gunfire as u8));
 
 /// The strengths now, as `f32` bits of a percentage.
 static STRENGTH: AtomicU32 = AtomicU32::new(0x42C8_0000); // 100.0
 static TRIGGER: AtomicU32 = AtomicU32::new(0x42C8_0000);
 /// The switches now, a bit per [`Source`].
-static ON: AtomicU8 = AtomicU8::new(ALL_ON);
+static ON: AtomicU16 = AtomicU16::new(ALL_ON);
 
 /// A strength as written (`60`, `60%`): a whole percent from 0 to 100; none
 /// when it is not a number.
@@ -125,7 +127,7 @@ pub(crate) fn sync(get: impl Fn(&str) -> Option<String>) {
 }
 
 /// The strengths and the switches' bits the file's values (`get`) give.
-fn read(get: impl Fn(&str) -> Option<String>) -> (f32, f32, u8) {
+fn read(get: impl Fn(&str) -> Option<String>) -> (f32, f32, u16) {
     let percent = |key| get(key).as_deref().and_then(parse).unwrap_or(FULL);
     let mut on = ALL_ON;
     for (source, key) in SOURCES {
@@ -241,7 +243,7 @@ mod tests {
 
     #[test]
     fn every_switch_has_a_key_and_its_own_bit() {
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         for (source, key) in SOURCES {
             assert_eq!(key_of(source), key);
             assert_eq!(source_of(key), Some(source));
@@ -249,7 +251,7 @@ mod tests {
             assert_eq!(bits & (1 << source as u8), 0, "{key}: shared bit");
             bits |= 1 << source as u8;
         }
-        assert_eq!(bits, ALL_ON);
+        assert_eq!(bits, (1 << SOURCES.len()) - 1);
         assert_eq!(source_of(STRENGTH_KEY), None);
     }
 

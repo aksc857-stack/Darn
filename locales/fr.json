@@ -223,6 +223,8 @@
         "look.start.vibration_crashes.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle suddenly loses speed in a crash. Applies at once.",
         "look.start.vibration_landings.label": "Vehicle feedback: landings",
         "look.start.vibration_landings.about": "Xbox controllers' impulse triggers: a pulse on both triggers when the vehicle lands after a jump. Applies at once.",
+        "look.start.vibration_gunfire.label": "Retour de tir",
+        "look.start.vibration_gunfire.about": "Gâchettes à impulsion des manettes Xbox : recul au coup par coup, secousses adaptées à l'arme en tir automatique et clic au point de rupture de la gâchette à pied. Désactivé par défaut ; s'applique immédiatement.",
         "look.bind.weapon_wheel": "Roue des armes (LB)",
         "look.cache_folder.about": "Là où sont gardés les shaders et pipelines traduits (plusieurs Go). Le prochain démarrage y déplace le cache. Un DARNER_CACHE_DIR défini dans Windows l’emporte.",
         "look.cache_folder.default": "Dossier de cache par défaut",
