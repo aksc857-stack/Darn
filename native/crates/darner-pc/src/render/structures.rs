@@ -455,7 +455,7 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
@@ -490,6 +490,9 @@ impl Recorder {
                 self.sets[1] = Set::default();
             }
             if !batch.unpacking.is_empty() {
+                // (One geometry's triangles and corners after the other's, another program for nearly every run. None waits for another, and each writes
+                // a place of its own.)
+                batch.unpacking.sort_by_key(|r| r.step as u8);
                 run(&batch.unpacking);
                 rays::barrier(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
