@@ -898,7 +898,7 @@
         "look.start.ray_tracing.software": "软件",
         "look.start.rebar.about": "处理器直接写入的显卡内存（Resizable BAR）。默认开启；在 BIOS 中开启 ReBAR 时生效。下次启动时生效。",
         "look.start.rebar.label": "ReBAR 显存直写",
-        "look.start.rrb.about": "适用于显存较小的显卡：显存接近上限时，纹理和其他游戏数据改放到电脑内存，让显卡保持在上限以下留有余量，不影响速度。显卡还有空间时不移动任何内容。默认关闭。下次启动时生效。",
+        "look.start.rrb.about": "适用于显存较小的显卡：显存接近上限时，纹理改放到电脑内存，让显卡保持在上限以下。显卡从那里读取较慢，代价可能很大：在 8 GB 的 RTX 3060 Ti 上，开车穿过市区时开启为 18 fps，关闭为 24.6 fps。请在自己的电脑上比较两者。默认关闭。立即生效。",
         "look.start.rrb.label": "反向 ReBAR",
         "look.start.record_guard.about": "开：防止游戏的记录集溢出，溢出会破坏内存并在之后导致崩溃（游戏代码修复）。默认开启。下次启动时生效。",
         "look.start.record_guard.label": "记录集保护",

@@ -894,7 +894,7 @@
         "look.start.ray_tracing.software": "softwarový",
         "look.start.rebar.about": "Videopaměť, do které procesor může zapisovat přímo (Resizable BAR). Ve výchozím stavu je zapnutá; funguje, když je ReBAR povolený v BIOSu. Projeví se při příštím spuštění.",
         "look.start.rebar.label": "PAMĚŤ REBAR",
-        "look.start.rrb.about": "Pro karty s malou videopamětí: když se karta blíží svému limitu, textury a další data hry jdou do paměti PC, takže karta zůstane s rezervou pod limitem a neztratí rychlost. Když je na kartě místo, nic se nepřesouvá. Ve výchozím stavu vypnuto. Projeví se při příštím spuštění.",
+        "look.start.rrb.about": "Pro karty s malou videopamětí: když se karta blíží svému limitu, textury jdou do paměti PC, takže karta zůstane pod limitem. Odtud je karta čte pomaleji a to může stát hodně: na RTX 3060 Ti s 8 GB běžela jízda městem s touto volbou na 18 fps a bez ní na 24,6. Porovnejte obojí na svém PC. Ve výchozím stavu vypnuto. Projeví se hned.",
         "look.start.rrb.label": "REVERSE REBAR",
         "look.start.record_guard.about": "Zapnuto: brání přeplnění sad záznamů hry, které může poškodit paměť a způsobit pozdější pád. Jde o opravu kódu hry. Výchozí stav je zapnuto. Projeví se při příštím spuštění.",
         "look.start.record_guard.label": "Ochrana sad záznamů",

@@ -894,7 +894,7 @@
         "look.start.ray_tracing.software": "software",
         "look.start.rebar.about": "Permite que a CPU escreva direto na VRAM da placa (Resizable BAR). Padrão: Ligado (requer ReBAR ativo na BIOS). Requer reiniciar.",
         "look.start.rebar.label": "Resizable BAR (ReBAR)",
-        "look.start.rrb.about": "Para GPUs com pouca VRAM: quando a VRAM quase enche, envia dados do jogo para a RAM do PC para evitar quedas bruscas de FPS. Se houver VRAM sobrando, não faz nada. Padrão: Desligado. Requer reiniciar.",
+        "look.start.rrb.about": "Para GPUs com pouca VRAM: quando a VRAM quase enche, as texturas vão para a RAM do PC, para a GPU ficar abaixo do limite. A GPU as lê mais devagar de lá, e isso pode custar caro: em uma RTX 3060 Ti de 8 GB, dirigir pela cidade rodou a 18 fps com isso e a 24,6 sem. Compare os dois no seu PC. Padrão: Desligado. Vale na hora.",
         "look.start.rrb.label": "Reverse ReBAR",
         "look.start.record_guard.about": "Ligado: evita transbordamento nos registros internos do jogo, prevenindo corrupção de memória e travamentos. Padrão: Ligado. Requer reiniciar.",
         "look.start.record_guard.label": "Proteção de registros (anti-crash)",

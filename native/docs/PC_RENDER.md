@@ -432,7 +432,11 @@ by it: whether a card counts as a small one (at the start only), when textures o
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
 only samples them, and they are far more than anything else. As soon as there is room on the card for a heap, and 512 MiB beside it, one of those outside
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
-"N MiB of heaps beside the card". What it costs in frames is not measured.
+"N MiB of heaps beside the card".
+
+It can cost more than it saves. On an RTX 3060 Ti (8 GB, 7.1 of them for the game; 32 GB in the PC; 2560x1440, DLSS Quality, frame generation 2x) a car drove itself
+through Vice City for 14 minutes, four times, off, on, on, off: 24.4 and 24.9 frames a second without it, 18.3 and 18.1 with it, and 12 and 14 frames of 100 ms or more
+against 55 and 66. With it 1.1 to 1.4 GiB of the textures lay in the PC's memory and the card was never over what Windows gives; without it, about a fifth of the time.
 
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
