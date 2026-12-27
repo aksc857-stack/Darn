@@ -197,6 +197,9 @@ void main(uint2 id : SV_DispatchThreadID) {
     if (opaque(id,nr.xyz)) {
         float z = linearDepth(id);
         float3 sum = 0;
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        float3 localSun = 0;
+#endif
         float weight = 0;
         // A short edge-aware resolve at full render size. Include misses
         // in the denominator to avoid brightening isolated samples.
@@ -205,15 +208,30 @@ void main(uint2 id : SV_DispatchThreadID) {
                 int2 at = clamp(int2(id) + int2(i,j), 0, int2(size)-1);
                 float dz = abs(linearDepth(at)-z);
                 float w = saturate(1 - dz / (0.05 + 0.04*z)) * saturate((dot(nr.xyz,normal[at].xyz)-0.85)/0.15);
+#if defined(LOCAL_SUN) || defined(CONTROL)
+                float4 bounced = diffuseRay[at];
+                // Screen samples share the edge-aware filter. A secondary
+                // sun ray estimates irradiance at just its own receiver.
+                // Keep it out of the neighbours' screen-space estimate.
+                sum += w * (bounced.w < 0 ? 0 : bounced.rgb);
+                if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                if (any(uint2(at) != selected))
+                    if (any(id != selected))
 #endif
+                    localSun = bounced.rgb;
+                }
+#else
                 sum += w * diffuseRay[at].rgb;
+#endif
                 weight += w;
             }
         }
         float4 mirror = mirrorRay[id];
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        float3 light = a.rgb * (sum / max(weight,1) + localSun);
+#else
         float3 light = a.rgb * (sum / max(weight,1));
+#endif
         // 65504 is a miss. Keep a valid current RR distance for that pixel.
         if (mirror.w > 0 && mirror.w < 65504) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);

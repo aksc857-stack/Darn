@@ -251,6 +251,7 @@ pub(crate) struct Slot {
 
 impl Slot {
     fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool) -> Result<Self, String> {
+        const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
         let trace = if secondary {
             const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
             passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
@@ -262,7 +263,7 @@ impl Slot {
             control: None,
             size,
             trace,
-            resolve: passes::Pass::new(device, RESOLVE, 20, 9, 5)?,
+            resolve: passes::Pass::new(device, if secondary { LOCAL_SUN } else { RESOLVE }, 20, 9, 5)?,
             samples: [rgba()?, rgba()?],
             result: Output {
                 secondary: None,
