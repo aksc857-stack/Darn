@@ -298,9 +298,12 @@ const GLASS: u64 = 0x2302_56e2_0bfd_61ab;
 /// The program that evens out the shadows' tiles, whose loop has the bound of its array now (the converter's own rule: `emit/tile_balance.rs`).
 const BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
+/// The first look back of the reflections in glass, where a narrow pane keeps its last picture (the converter's own rules: `by_hash/code.rs`).
+const PANES: u64 = 0x3499_2f2b_65a7_89a5;
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE].contains(&hash) || STOPS.binary_search(&hash).is_ok()
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE, PANES].contains(&hash) || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.

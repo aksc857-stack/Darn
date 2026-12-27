@@ -1270,6 +1270,57 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x1B00_001B,
         ],
     },
+    // 34992f2b65a789a5 again: a pane of glass a few pixels wide keeps its reflection. (By YourDevil54, issue 1309, after
+    // `LARP_GLASS_STEADY` of an earlier Vodka; there it was off by default.)
+    // The glass's reflections are traced at half the size, each texel for one of its 2 x 2 pixels, picked anew every
+    // frame. In narrow glass far away the pick often misses the glass, and that texel has no ray. The program then keeps
+    // 98 % of the pixel's last picture, but holds it first to the colours found around the pixel, which can be another
+    // pane's. And where fewer than five of a group's sixteen 2 x 2 blocks have glass, it reads only every second texel, on
+    // a grid that moves with the frame's number, so a neighbour's ray passes for the pixel's own. Either way the pane goes
+    // dark for one to a few frames. Now a pixel with no ray of its own keeps its last picture as it is, and a group with
+    // little glass is read and filtered as the title's code does one with five to eight blocks.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x184,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0x0002_1A80, // 180 v_cmp_gt_u32 s52, 0, v13 (5), its second word: "fewer than five blocks" is never true
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x92c,
+        every_host: true,
+        words: &[
+            0xD481_0008, // 928 v_cmp_lt_i32 s8, 3, v13 (v_cmp_lt_u32), its first word: unsigned, the filter for more than eight blocks also took fewer than five
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x224c,
+        to: 0x2250,
+        every_host: true,
+        words: &[
+            0xBEEA_0402, // 224c s_mov_b64 vcc, s2 (s_waitcnt, of no use here): had the pixel a ray of its own; vcc is free up to 235c
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x2320,
+        to: 0x232c,
+        every_host: true,
+        words: &[
+            0x0224_0B12, // 2320 v_cndmask_b32 v18, v18, v5 (v_mov_b32 v18, v5): held to the colours around it only then
+            0x0226_2D13, // 2324 v_cndmask_b32 v19, v19, v22 (v_mov_b32 v19, v22)
+            0x0228_0F14, // 2328 v_cndmask_b32 v20, v20, v7 (v_mov_b32 v20, v7)
+        ],
+    },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console
