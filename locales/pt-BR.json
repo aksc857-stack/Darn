@@ -2027,6 +2027,8 @@
         "bench.results.saved_as": "Salvo como",
         "bench.results.slot": "Perfil {0} ({1})",
         "bench.results.stable_fail": "{3} estáveis: nenhum ajuste atingiu a meta (melhor: {0} FPS, p99 {1} ms, pior {2} ms) • nada salvo",
+        "bench.results.still_on": "Ainda ligado",
+        "bench.results.still_on_tip": "Ainda ligado: {0}. O benchmark nunca desliga isso, e custa FPS. Desligue um deles no plano e rode de novo.",
         "bench.results.title": "Resultados do benchmark",
         "bench.results.too_slow": "{0}: lento demais com tudo no máximo • nada salvo. Reduza a resolução ou desligue o Ray Tracing no plano.",
         "bench.results.why_cut": "o teste terminou antes da hora",

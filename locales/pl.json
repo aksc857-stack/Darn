@@ -2027,6 +2027,8 @@
         "bench.results.saved_as": "Zapisano jako",
         "bench.results.slot": "Profil {0} ({1})",
         "bench.results.stable_fail": "Stabilne {3}: żadne ustawienia tego nie utrzymały (najlepiej {0} FPS, p99 {1} ms, najgorsza klatka {2} ms) • nic nie zapisano",
+        "bench.results.still_on": "Nadal włączone",
+        "bench.results.still_on_tip": "Nadal włączone: {0}. Benchmark nigdy tego nie wyłącza, a kosztuje to FPS. Wyłącz coś z tego na stronie planu i uruchom go ponownie.",
         "bench.results.title": "Wyniki benchmarku",
         "bench.results.too_slow": "{0}: gra była zbyt wolna, by przelecieć trasę z ustawieniami na maksimum • nic nie zapisano. Wybierz niższą rozdzielczość albo wyłącz ray tracing na stronie planu.",
         "bench.results.why_cut": "test skończył się za wcześnie",

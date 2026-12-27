@@ -2031,6 +2031,8 @@
         "bench.results.saved_as": "Enregistré sous",
         "bench.results.slot": "Profil {0} ({1})",
         "bench.results.stable_fail": "{3} stables : aucun réglage ne l'a tenu (meilleur {0} FPS, p99 {1} ms, pire image {2} ms) • rien n'est enregistré",
+        "bench.results.still_on": "Toujours activé",
+        "bench.results.still_on_tip": "Toujours activé : {0}. Le benchmark ne le désactive jamais et cela coûte des FPS. Désactivez-en un sur la page du plan et relancez-le.",
         "bench.results.title": "Résultats du benchmark",
         "bench.results.too_slow": "{0} : le jeu était trop lent pour voler la route avec tous les réglages au mieux • rien n'est enregistré. Choisissez une résolution plus basse ou coupez le ray tracing sur la page du plan.",
         "bench.results.why_cut": "le test s'est arrêté trop tôt",

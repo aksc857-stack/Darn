@@ -2028,6 +2028,8 @@
         "bench.results.saved_as": "Salvato come",
         "bench.results.slot": "Profilo {0} ({1})",
         "bench.results.stable_fail": "{3} stabili: nessuna impostazione l'ha tenuto (migliore {0} FPS, p99 {1} ms, fotogramma peggiore {2} ms) • niente salvato",
+        "bench.results.still_on": "Ancora attivo",
+        "bench.results.still_on_tip": "Ancora attivo: {0}. Il benchmark non lo disattiva mai e costa FPS. Disattivane uno nella pagina del piano e rieseguilo.",
         "bench.results.title": "Risultati del benchmark",
         "bench.results.too_slow": "{0}: il gioco era troppo lento per volare il percorso con tutto al massimo • niente salvato. Scegli una risoluzione più bassa o spegni il ray tracing nella pagina del piano.",
         "bench.results.why_cut": "il test è finito in anticipo",
