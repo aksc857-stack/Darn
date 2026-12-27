@@ -624,6 +624,8 @@
         "look.start.chroma_scrub.label": "Yaprak lekesi düzeltmesi",
         "look.start.controls.about": "Katmanın kullandığı giriş aygıtları: Otomatik (oyun kolu ile klavye/fare birlikte), yalnızca Klavye ve Fare veya yalnızca Oyun Kolu.",
         "look.start.controls.label": "Giriş modu",
+        "look.start.fast_sim.about": "Deneme için: oyun, uzaktaki veya görüş dışındaki insanları ve arabaları daha seyrek hesaplar ve bu işi daha fazla işlemci iş parçacığına dağıtır. Fps'yi işlemcinin sınırladığı yerde yardımcı olabilir; ekran kartı sınırlıyorsa bir şey değişmez. İnsanlar, trafik veya sesler tuhaf davranırsa kapatın. Bir sonraki başlatmada etkili olur.",
+        "look.start.fast_sim.label": "Uzaktakiler için daha az iş",
         "look.start.cores.about": "12 veya 16 çekirdekli Ryzen 9 için: açıkken oyunun iş parçacıkları işlemcinin tek yarısında, önbelleği büyük olanda kalır. Şehirdeki takılmaları azaltabilir ya da biraz fps kaybettirebilir: ikisini de deneyin. Kapalı: Windows karar verir. Hemen geçerli olur.",
         "look.start.cores.label": "Oyun için tek yonga",
         "look.start.dark_title.about": "Koyu bir başlık çubuğu; Otomatik, Windows temasını izler.",

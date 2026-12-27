@@ -363,6 +363,18 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(crate::settings::f7_counts());
+    // Less work for the far away: off, until the player wants it; what the engine's mends look at is there at the next start.
+    let switch = extra::start("fast_sim").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none());
+    let given = || std::env::var("DARNER_FAST_SIM").unwrap_or_default();
+    assert_ne!(given(), "1");
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(menus().contains("fast_sim = 1"), "{}", menus());
+    base::begin::rows(&file);
+    assert_eq!(given(), "1");
+    // (A start from the menu begins without what the rows have set, and reads the file again.)
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    assert!(!menus().contains("fast_sim = 1") && crate::panels::set_by_rows().contains(&"DARNER_FAST_SIM"), "{}", menus());
     // The language of its texts is chosen in it, and kept.
     let language = option("language");
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");

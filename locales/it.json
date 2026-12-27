@@ -624,6 +624,8 @@
         "look.start.chroma_scrub.label": "Correzione macchie del fogliame",
         "look.start.controls.about": "Quali dispositivi di input usa il layer: Auto (gamepad e tastiera/mouse funzionano insieme), solo Tastiera e mouse, oppure solo Gamepad.",
         "look.start.controls.label": "Modalità di input",
+        "look.start.fast_sim.about": "Per prove: il gioco calcola meno spesso le persone e le auto lontane o fuori dalla vista, e divide questo lavoro su più thread del processore. Può aiutare dove il processore limita gli fps; se li limita la scheda grafica, non cambia nulla. Se persone, traffico o suoni si comportano in modo strano, disattivalo. Ha effetto dal prossimo avvio.",
+        "look.start.fast_sim.label": "Meno lavoro per ciò che è lontano",
         "look.start.cores.about": "Per un Ryzen 9 con 12 o 16 core: attivo, i thread del gioco restano su una metà del processore, quella con la cache più grande. Può ridurre gli scatti in città o costare qualche fps: prova entrambi. Disattivo: decide Windows. Si applica subito.",
         "look.start.cores.label": "Un chiplet per il gioco",
         "look.start.dark_title.about": "Una barra del titolo scura; Auto segue il tema di Windows.",

@@ -600,6 +600,8 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "pipeline_release", store: Store::Menu, values: ON_OFF, first: Some("DARNER_PIPELINE_RELEASE") },
     // One of two chiplets for the game (`crate::system::cores`).
+    // The engine works less often on people and cars that are far away or out of view (`crate::engine::fast_sim`).
+    Start { key: "fast_sim", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FAST_SIM") },
     Start { key: "cores", store: Store::Menu, values: &[("free", "menu.choice.off"), ("ccd", "menu.choice.on")], first: Some("DARNER_CORES") },
     Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("DARNER_AUDIO_HEAP_LOCK") },
     // Darner's PRECOMPILE WORKERS (Tools): the workers of the next shader preload

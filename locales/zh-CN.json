@@ -627,6 +627,8 @@
         "look.start.chroma_scrub.label": "植被斑点修复",
         "look.start.controls.about": "兼容层使用的输入设备：自动（手柄与键鼠同时可用）、仅键盘和鼠标，或仅手柄。",
         "look.start.controls.label": "输入模式",
+        "look.start.fast_sim.about": "供测试：游戏会降低远处或视野之外的人物和车辆的计算频率，并把这些工作分到更多处理器线程上。在帧率受处理器限制的地方可能有帮助；如果受显卡限制，则没有变化。如果人物、车流或声音表现异常，请关闭。下次启动时生效。",
+        "look.start.fast_sim.label": "减少远处的计算",
         "look.start.cores.about": "适用于 12 或 16 核的 Ryzen 9：开启后，游戏线程只在处理器的一半（缓存较大的那半）上运行。可能减轻城市中的卡顿，也可能损失少量帧数：两种都试试。关闭：由 Windows 决定。立即生效。",
         "look.start.cores.label": "游戏只用一个芯粒",
         "look.start.dark_title.about": "深色窗口标题栏；“自动”跟随 Windows 主题。",

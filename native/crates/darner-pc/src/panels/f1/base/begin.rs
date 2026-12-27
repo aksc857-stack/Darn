@@ -24,6 +24,7 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("ds_haptics", "DARNER_DS_HAPTICS", &[]),
     ("map_key_speed", "DARNER_KEY_STICK_MENU", &[]),
     ("mfg_unlocker", "DARNER_MFG_UNLOCKER", &[]),
+    ("fast_sim", "DARNER_FAST_SIM", &[]),
     ("force_mfg_rtx40", "DARNER_FORCE_MFG_RTX40", &[]),
     ("fg_backend", "DARNER_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("darner", "ngx")]),
 ];

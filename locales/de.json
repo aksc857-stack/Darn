@@ -627,6 +627,8 @@
         "look.start.chroma_scrub.label": "Laub-Fleckenkorrektur",
         "look.start.controls.about": "Welche Eingabegeräte verwendet werden: Auto (Controller sowie Tastatur/Maus gleichzeitig), nur Tastatur & Maus oder nur Controller.",
         "look.start.controls.label": "Eingabemodus",
+        "look.start.fast_sim.about": "Zum Testen: Das Spiel berechnet Menschen und Autos seltener, die weit weg oder nicht im Bild sind, und verteilt diese Arbeit auf mehr Prozessor-Threads. Kann helfen, wo der Prozessor die fps begrenzt; begrenzt die Grafikkarte, ändert es nichts. Verhalten sich Menschen, Verkehr oder Ton seltsam, ausschalten. Wirkt ab dem nächsten Start.",
+        "look.start.fast_sim.label": "Weniger Arbeit für Entferntes",
         "look.start.cores.about": "Für einen Ryzen 9 mit 12 oder 16 Kernen: An hält die Threads des Spiels auf einer Hälfte des Prozessors, der mit dem größeren Cache. Kann Ruckler in der Stadt mildern oder etwas fps kosten: beides ausprobieren. Aus: Windows entscheidet. Wirkt sofort.",
         "look.start.cores.label": "Ein Chiplet für das Spiel",
         "look.start.dark_title.about": "Eine dunkle Titelleiste; Auto folgt dem Windows-Design.",

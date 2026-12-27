@@ -623,6 +623,8 @@
         "look.start.chroma_scrub.label": "Corrigir pontos na folhagem",
         "look.start.controls.about": "Define quais controles o Darner usa: Auto (controle + teclado/mouse juntos), só teclado e mouse, ou só controle.",
         "look.start.controls.label": "Modo de entrada",
+        "look.start.fast_sim.about": "Para testes: o jogo calcula com menos frequência pessoas e carros distantes ou fora da visão, e divide esse trabalho entre mais threads do processador. Pode ajudar onde o processador limita os fps; se o limite é a placa de vídeo, nada muda. Se pessoas, trânsito ou sons ficarem estranhos, desligue. Vale a partir do próximo início.",
+        "look.start.fast_sim.label": "Menos trabalho para o que está longe",
         "look.start.cores.about": "Para Ryzen 9 de 12 ou 16 núcleos: trava o jogo no CCD (metade do processador) com mais cache. Pode reduzir engasgos na cidade ou custar alguns FPS — vale testar. Desligado: o Windows gerencia. Vale na hora.",
         "look.start.cores.label": "Usar um CCD (Ryzen 9)",
         "look.start.dark_title.about": "Deixa a barra superior da janela escura. Auto segue o tema do Windows.",

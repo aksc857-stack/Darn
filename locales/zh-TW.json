@@ -626,6 +626,8 @@
         "look.start.chroma_scrub.label": "植被斑點修復",
         "look.start.controls.about": "相容層使用的輸入裝置：自動（手把與鍵鼠同時可用）、僅鍵盤與滑鼠，或僅手把。",
         "look.start.controls.label": "輸入模式",
+        "look.start.fast_sim.about": "供測試：遊戲會降低遠處或視野之外的人物和車輛的運算頻率，並把這些工作分到更多處理器執行緒上。在幀率受處理器限制的地方可能有幫助；如果受顯示卡限制，則沒有變化。如果人物、車流或聲音表現異常，請關閉。下次啟動時生效。",
+        "look.start.fast_sim.label": "減少遠處的運算",
         "look.start.cores.about": "適用於 12 或 16 核的 Ryzen 9：開啟後，遊戲執行緒只在處理器的一半（快取較大的那半）上執行。可能減輕城市中的卡頓，也可能損失少量幀數：兩種都試試。關閉：由 Windows 決定。立即生效。",
         "look.start.cores.label": "遊戲只用一個晶片塊",
         "look.start.dark_title.about": "深色視窗標題列；「自動」跟隨 Windows 主題。",
