@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
+// Experimental adaptation. See NOTICE.md for the source revision and permission.
 // full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // One diffuse bounce and a mirror sample. The current linear HDR picture

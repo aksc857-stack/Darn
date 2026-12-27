@@ -4,7 +4,10 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 
 ## Where the code comes from
 
-- **Local VIPT experiment** (GPL-3.0, [noasden/VIPT v0.3.4](https://github.com/noasden/VIPT/tree/4d0d78e00983d2db87663c92fe5574123bb2f235), commit 4d0d78e00983d2db87663c92fe5574123bb2f235). The two near queries, sampling and screen-visible secondary lighting adapt full_pt/trace.hlsl and full_pt/path.hlsl. The Native resource and RR integration is local. No maintainer approval for upstream inclusion has been linked.
+- **Experimental path-traced lighting for Darner Native** adapts [noasden/VIPT v0.3.4](https://github.com/noasden/VIPT/tree/4d0d78e00983d2db87663c92fe5574123bb2f235)
+  (commit `4d0d78e00983d2db87663c92fe5574123bb2f235`, GPL-3.0-or-later). [noasden approved this adaptation](https://github.com/noasden/VIPT/discussions/7#discussioncomment-20788789)
+  on condition that it be clearly marked experimental. The two near-scene queries, sampling and screen-visible secondary lighting draw on
+  `crates/larp-gpu/src/full_pt.rs`, `full_pt/trace.hlsl` and `full_pt/path.hlsl`. Darner supplies the Native resource bindings and Ray Reconstruction integration.
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.
