@@ -84,7 +84,16 @@ fn begin(game: &Path) -> std::io::Result<()> {
         if plays.is_some() {
             tracing::info!(file = %file.display(), "keyboard and mouse: I J K L are the right stick in the arcade's games too now");
         }
-        if let Some(text) = plays.or(answers).or(leans).or(turns).or(boosts) {
+        let now = plays.or(answers).or(leans).or(turns).or(boosts);
+        let trunk = trunk(now.as_ref().unwrap_or(&theirs));
+        if trunk.is_some() {
+            tracing::info!(file = %file.display(), "keyboard and mouse: the menu of a car's trunk is on U now, not on R");
+        }
+        let kicks = kicking(trunk.as_ref().or(now.as_ref()).unwrap_or(&theirs));
+        if kicks.is_some() {
+            tracing::info!(file = %file.display(), "keyboard and mouse: without a gun R kicks on a short press now, and held it is the prompt's");
+        }
+        if let Some(text) = kicks.or(trunk).or(now) {
             crate::mnk::save_atomic(&file, &text)?;
         }
         return Ok(());
@@ -269,6 +278,64 @@ fn playing(text: &str) -> Option<String> {
         .collect();
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
     changed.then(|| lines.join(end) + end)
+}
+
+/// A file made before the usual one had it, with a key of its own for the menu of a car's trunk: on R the punches' key kicked the car along with it.
+/// `None`: that line is not as the usual one was then, or U is something in the file already.
+fn trunk(text: &str) -> Option<String> {
+    const TRUNK: &str = "ID_2A7";
+    let new = USUAL.lines().find(|line| named(line, "R").is_some_and(|what| what.starts_with("ID_2AB ")))?;
+    let was = format!("{TRUNK} {}", named(new, "R")?);
+    let (mut section, mut at) = ("", None);
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.split([']', ':']).next().unwrap_or("").trim();
+            continue;
+        }
+        let Some((its, what)) = line.split_once('=') else { continue };
+        // (`key:U` as well, and a setting that is a key.)
+        let mut words = its.split(|c: char| !c.is_ascii_alphanumeric()).chain(what.split_whitespace().map(|w| w.rsplit(':').next().unwrap_or(w)));
+        if words.any(|w| w.eq_ignore_ascii_case("U")) {
+            return None;
+        }
+        if section.eq_ignore_ascii_case("native") && its.trim().eq_ignore_ascii_case("R") && what.split_whitespace().eq(was.split_whitespace()) {
+            at = Some(n);
+        }
+    }
+    let at = at?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    let own = format!("U = {TRUNK}");
+    lines.splice(at..=at, ["# The menu of a car's trunk, put on a key of its own by Darner: on R the car was kicked along with it.", own.as_str(), new]);
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Some(lines.join(end) + end)
+}
+
+/// A file made before the usual one had it, with R as a kick on a short press only while no gun is in hand: held, it is the prompt's. `None`: R is something
+/// else there, or on foot, or the section is not as the usual one was.
+fn kicking(text: &str) -> Option<String> {
+    const KICK: &str = "key:F23";
+    let (mut section, mut at, mut foot) = ("", None, false);
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.split([']', ':']).next().unwrap_or("").trim();
+        } else if section.eq_ignore_ascii_case("melee") {
+            if named(line, "R").is_some() {
+                return None;
+            }
+            if named(line, "Mouse1").is_some_and(|what| what.eq_ignore_ascii_case(KICK)) {
+                at = Some(n + 1);
+            }
+        } else if section.eq_ignore_ascii_case("foot") {
+            foot |= named(line, "R").is_some_and(|what| what.eq_ignore_ascii_case(KICK));
+        }
+    }
+    let at = at.filter(|_| foot)?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.splice(at..at, ["# A short press kicks, held it is only R, for prompts that want it held; put in by Darner.", "R = short:key:F23"]);
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Some(lines.join(end) + end)
 }
 
 /// Whether a key of the file's section `[native]` has an action.
@@ -553,6 +620,27 @@ mod tests {
         // With the nitro key put in just before.
         let new = answering(&boosting("[native]\nG = VEH_HORN\nB = VEH_CAR_BOOST\n[vehicle]\nA = @STEER_LEFT\n").unwrap()).unwrap();
         assert!(new.contains("\nG = VEH_HORN INTERACT_LOCKON_POS INTERACT_POS\n"), "{new}");
+    }
+
+    #[test]
+    fn a_file_from_before_has_the_trunk_on_a_key_of_its_own_and_kicks_on_a_short_press() {
+        let own = with(USUAL, "sensitivity", "2.50");
+        let bare = |text: &str| text.lines().filter(|l| !l.trim_start().starts_with('#')).map(str::to_owned).collect::<Vec<_>>();
+        let old: Vec<String> = own.lines().filter(|l| *l != "U = ID_2A7" && *l != "R = short:key:F23").map(|l| l.replace("R = ID_2AB ", "R = ID_2A7 ID_2AB ")).collect();
+        assert_eq!(old.len() + 2, own.lines().count());
+        let before = old.join("\r\n") + "\r\n";
+        let after = kicking(&trunk(&before).expect("the trunk")).expect("the kick");
+        assert_eq!(bare(&after), bare(&own));
+        assert!(!after.replace("\r\n", "").contains('\n'));
+        // Once, and not in the usual one.
+        assert_eq!((trunk(&after), kicking(&after), trunk(USUAL), kicking(USUAL)), (None, None, None, None));
+        // Not where the player has something of their own on these keys.
+        for theirs in ["[foot]\nU = PHONE\n", "[foot]\nX = key:U\n", "[options]\nmenu_key = u\n"] {
+            assert_eq!(trunk(&(before.clone() + theirs)), None, "{theirs}");
+        }
+        assert_eq!(trunk(&before.replace("R = ID_2A7 ID_2AB ", "R = ID_2A7 PHONE ")), None);
+        assert_eq!(kicking("[foot]\nR = key:F23\n[melee : -]\nMouse1 = key:F23\nR = PHONE\n"), None);
+        assert_eq!(kicking("[foot]\nR = PHONE\n[melee : -]\nMouse1 = key:F23\n"), None);
     }
 
     #[test]
