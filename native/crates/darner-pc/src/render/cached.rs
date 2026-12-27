@@ -21,10 +21,16 @@
 //! copies the last one stays, and that may have begun first. So the job looks after each [`BLOCK`] whether somebody was done with a piece of
 //! it meanwhile, and copies that block again.
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+
+use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
+
+/// `WRITE_WATCH_FLAG_RESET` from `winbase.h`.
+const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
 
 /// A line of a cache, and what the card's memory is best written in.
 const LINE: usize = 64;
@@ -74,13 +80,41 @@ impl LastingShadow {
 
 /// `DARNER_CACHED_LASTING_DIFF`: `0` off (default: to compare took longer than to send, by its contributor's own measurement), `1` skip clean lines,
 /// `2` count dirty bytes while still writing all lines.
-fn lasting_diff_mode() -> u8 {
+pub(super) fn lasting_diff_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("DARNER_CACHED_LASTING_DIFF").ok().as_deref().map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
         _ => 0,
     })
+}
+
+/// `DARNER_CACHED_LASTING_WATCH`: on by default (`0` turns it off). Uses `MEM_WRITE_WATCH` on the ordinary half of the frames' data so
+/// `written_back_lasting` copies only the 4 KiB pages the processor wrote since the previous frame.
+pub(super) fn lasting_watch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DARNER_CACHED_LASTING_WATCH")
+            .is_ok_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+    })
+}
+
+/// Scratch state for `MEM_WRITE_WATCH` incremental copying of `turns.rs` lasting data.
+struct LastingWatch {
+    off: usize,
+    len: usize,
+    page_start: usize,
+    region_len: usize,
+    addrs: Vec<*mut c_void>,
+}
+
+// SAFETY: `addrs` holds raw page addresses returned by `GetWriteWatch`, used solely as integer offsets while guarded by the mutex.
+unsafe impl Send for LastingWatch {}
+
+enum WatchState {
+    Unprimed,
+    Primed(LastingWatch),
+    Disabled,
 }
 
 fn sent_shard() -> usize {
@@ -110,6 +144,12 @@ pub(crate) struct Cached {
     lasting_checked: AtomicU64,
     lasting_dirty: AtomicU64,
     lasting_full: AtomicU64,
+    /// Optional `MEM_WRITE_WATCH` state for `turns.rs` lasting data (`written_back_lasting`).
+    lasting_watch: Option<Mutex<WatchState>>,
+    watch_checked: AtomicU64,
+    watch_dirty: AtomicU64,
+    watch_pages: AtomicU64,
+    watch_full: AtomicU64,
     /// With `DARNER_PC_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -138,7 +178,7 @@ impl Watch {
 pub(crate) type Unsaid = (usize, usize, usize);
 
 /// Whether what the engine never said is looked for.
-fn checked() -> bool {
+pub(super) fn checked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_PC_RENDER_CACHED_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
@@ -146,11 +186,27 @@ fn checked() -> bool {
 impl Cached {
     /// # Safety
     /// Both are `len` bytes of nought, mapped for as long as this lives, and lie alike within a [`LINE`].
+    #[allow(dead_code)]
     pub(crate) unsafe fn new(own: usize, card: usize, len: usize) -> Cached {
+        // SAFETY: caller's contract.
+        unsafe { Self::new_with_watch(own, card, len, false) }
+    }
+
+    /// As [`Self::new`], with `write_watch = true` when `[own, own + len)` was allocated with `MEM_WRITE_WATCH`.
+    ///
+    /// # Safety
+    /// As [`Self::new`]. If `write_watch` is true, `[own, own + len)` must belong to a `MEM_WRITE_WATCH` `VirtualAlloc` region.
+    pub(crate) unsafe fn new_with_watch(own: usize, card: usize, len: usize, write_watch: bool) -> Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let sent = Box::new(std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))));
         let pieces = (0..len.div_ceil(BLOCK)).map(|_| PaddedU64(AtomicU64::new(0))).collect();
+        let watch_ok = write_watch
+            && own.is_multiple_of(PAGE)
+            && len >= PAGE
+            && len.is_multiple_of(PAGE)
+            // SAFETY: `[own, own + len)` is a live `MEM_WRITE_WATCH` region by caller's contract.
+            && unsafe { ResetWriteWatch(own as *const c_void, len) } == 0;
         Cached {
             own,
             card,
@@ -164,8 +220,18 @@ impl Cached {
             lasting_checked: none(),
             lasting_dirty: none(),
             lasting_full: none(),
+            lasting_watch: watch_ok.then(|| Mutex::new(WatchState::Unprimed)),
+            watch_checked: none(),
+            watch_dirty: none(),
+            watch_pages: none(),
+            watch_full: none(),
             watch: checked().then(|| Watch::new(len)),
         }
+    }
+
+    /// Whether `MEM_WRITE_WATCH` incremental copying is active for `written_back_lasting`.
+    pub(super) fn write_watch_active(&self) -> bool {
+        self.lasting_watch.is_some()
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -195,20 +261,170 @@ impl Cached {
         self.whole(at, bytes, |off, n| unsafe { self.copy_nofence(off, n) });
     }
 
-    /// Copies the engine's persistent lasting-data pool (`turns.rs`), using an AVX2 CPU shadow buffer to skip unchanged 64-byte lines on
-    /// blocks that had no `written_back` activity since the previous synchronization.
+    /// Copies the engine's persistent lasting-data pool (`turns.rs`), using `MEM_WRITE_WATCH` when available to copy only dirty 4 KiB pages,
+    /// or the opt-in shadow comparison when `DARNER_CACHED_LASTING_DIFF` is set, otherwise copying the stretch whole.
     ///
     /// # Safety
     /// As [`Self::written_back_whole`].
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
-        let mode = lasting_diff_mode();
-        if mode == 0 || self.watch.is_some() {
+        if self.watch.is_some() {
             // SAFETY: caller's contract.
             unsafe { self.written_back_whole(at, bytes) };
             return;
         }
+        let mode = lasting_diff_mode();
+        if mode != 0 {
+            // SAFETY: caller's contract.
+            unsafe { self.written_back_lasting_with(at, bytes, mode == 1) };
+            return;
+        }
+        if self.lasting_watch.is_some() {
+            // SAFETY: caller's contract.
+            unsafe { self.written_back_lasting_watch(at, bytes) };
+            return;
+        }
         // SAFETY: caller's contract.
-        unsafe { self.written_back_lasting_with(at, bytes, mode == 1) };
+        unsafe { self.written_back_whole(at, bytes) };
+    }
+
+    /// # Safety
+    /// As [`Self::written_back_whole`]; `[self.own, self.own + self.len)` is backed by `MEM_WRITE_WATCH`.
+    unsafe fn written_back_lasting_watch(&self, at: usize, bytes: usize) {
+        // SAFETY: inside; `written_back_lasting_watch_with` executes `_mm_mfence()` after every block/sub-run.
+        unsafe { self.written_back_lasting_watch_with(at, bytes, |o, k| self.copy_nofence(o, k)) };
+    }
+
+    /// # Safety
+    /// As [`Self::written_back_lasting_watch`].
+    unsafe fn written_back_lasting_watch_with(&self, at: usize, bytes: usize, copy: impl Fn(usize, usize)) {
+        let Some((off, n)) = self.inside(at, bytes) else { return };
+        let Some(state) = &self.lasting_watch else {
+            self.whole(at, bytes, copy);
+            return;
+        };
+        let start = self.own + off;
+        let end = start + n;
+        let page_start = start & !(PAGE - 1);
+        let page_end = end.next_multiple_of(PAGE);
+        if page_start < self.own || page_end > self.own + self.len {
+            self.whole(at, bytes, copy);
+            return;
+        }
+        let region_len = page_end - page_start;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_init = match &*guard {
+            WatchState::Disabled => {
+                drop(guard);
+                self.whole(at, bytes, copy);
+                return;
+            }
+            WatchState::Unprimed => true,
+            WatchState::Primed(w) => w.off != off || w.len != n,
+        };
+        if needs_init {
+            // Touch every page before resetting write-watch so demand-zero faults are settled before frame 1.
+            for page in (page_start..page_end).step_by(PAGE) {
+                // SAFETY: readable byte inside `[self.own, self.own + self.len)`.
+                let _ = unsafe { (page as *const u8).read_volatile() };
+            }
+            // Reset BEFORE the full sync so any write made during the initial copy marks its page dirty for the next frame.
+            // SAFETY: `[page_start, page_start + region_len)` lies inside the live `MEM_WRITE_WATCH` region.
+            let rc = unsafe { ResetWriteWatch(page_start as *const c_void, region_len) };
+            if rc != 0 {
+                *guard = WatchState::Disabled;
+                tracing::warn!("PC renderer: ResetWriteWatch failed ({rc}); copying lasting data whole from now on");
+                drop(guard);
+                self.whole(at, bytes, copy);
+                return;
+            }
+            *guard = WatchState::Primed(LastingWatch {
+                off,
+                len: n,
+                page_start,
+                region_len,
+                addrs: vec![std::ptr::null_mut(); region_len / PAGE + 16],
+            });
+            self.whole(at, bytes, copy);
+            drop(guard);
+            self.watch_checked.fetch_add(n as u64, Relaxed);
+            self.watch_dirty.fetch_add(n as u64, Relaxed);
+            self.watch_full.fetch_add(1, Relaxed);
+            return;
+        }
+        let began = Instant::now();
+        let WatchState::Primed(w) = &mut *guard else { unreachable!() };
+        let mut count = w.addrs.len();
+        let mut gran = 0u32;
+        // Reset before copying so any write made while this pass copies re-marks its page for the next call.
+        // SAFETY: `[w.page_start, w.page_start + w.region_len)` is a live `MEM_WRITE_WATCH` sub-range and `w.addrs` has `count` slots.
+        let rc = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, w.page_start as *const c_void, w.region_len, w.addrs.as_mut_ptr(), &mut count, &mut gran) };
+        if rc != 0 || gran as usize != PAGE {
+            *guard = WatchState::Disabled;
+            tracing::warn!("PC renderer: GetWriteWatch failed (rc={rc}, gran={gran}); copying lasting data whole from now on");
+            drop(guard);
+            self.whole(at, bytes, copy);
+            return;
+        }
+        if count > w.region_len / PAGE || count >= w.addrs.len() {
+            // SAFETY: as above.
+            let _ = unsafe { ResetWriteWatch(w.page_start as *const c_void, w.region_len) };
+            self.whole(at, bytes, copy);
+            drop(guard);
+            self.watch_checked.fetch_add(n as u64, Relaxed);
+            self.watch_dirty.fetch_add(n as u64, Relaxed);
+            self.watch_full.fetch_add(1, Relaxed);
+            return;
+        }
+        let pages = &mut w.addrs[..count];
+        if pages.len() > 1 {
+            pages.sort_unstable_by_key(|p| *p as usize);
+        }
+        let mut copied = 0usize;
+        let mut i = 0usize;
+        while i < pages.len() {
+            let run_start = pages[i] as usize;
+            let mut run_end = run_start.saturating_add(PAGE);
+            i += 1;
+            while i < pages.len() {
+                let next = pages[i] as usize;
+                if next == run_end {
+                    run_end = run_end.saturating_add(PAGE);
+                    i += 1;
+                } else if next < run_end {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut from = run_start.max(start);
+            let limit = run_end.min(end);
+            while from < limit {
+                let chunk_off = from - self.own;
+                let b = chunk_off / BLOCK;
+                let block_end = self.own + (b + 1) * BLOCK;
+                let to = limit.min(block_end);
+                let chunk_len = to - from;
+                let block = &self.pieces[b].0;
+                for _ in 0..1000 {
+                    let before = block.load(Acquire);
+                    copy(chunk_off, chunk_len);
+                    // What was copied is there before `pieces[b]` is re-checked: a load does not wait for WC stores ahead of it.
+                    // SAFETY: every x86-64 processor has `_mm_mfence`.
+                    unsafe { std::arch::x86_64::_mm_mfence() };
+                    if block.load(Acquire) == before {
+                        break;
+                    }
+                    self.again.fetch_add(1, Relaxed);
+                }
+                copied += chunk_len;
+                from = to;
+            }
+        }
+        drop(guard);
+        self.watch_checked.fetch_add(n as u64, Relaxed);
+        self.watch_dirty.fetch_add(copied as u64, Relaxed);
+        self.watch_pages.fetch_add(count as u64, Relaxed);
+        self.said(copied, Some(began));
     }
 
     /// # Safety
@@ -424,8 +640,19 @@ impl Cached {
             count += v / ONE;
             bytes += v % ONE;
         }
-        let [large, ns, again, l_checked, l_dirty, l_full] =
-            [&self.large, &self.ns, &self.again, &self.lasting_checked, &self.lasting_dirty, &self.lasting_full].map(|c| c.swap(0, Relaxed));
+        let [large, ns, again, l_checked, l_dirty, l_full, w_checked, w_dirty, w_pages, w_full] = [
+            &self.large,
+            &self.ns,
+            &self.again,
+            &self.lasting_checked,
+            &self.lasting_dirty,
+            &self.lasting_full,
+            &self.watch_checked,
+            &self.watch_dirty,
+            &self.watch_pages,
+            &self.watch_full,
+        ]
+        .map(|c| c.swap(0, Relaxed));
         let mut s = format!(
             "{count} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
              again because somebody was at work there",
@@ -436,6 +663,10 @@ impl Cached {
         if l_checked > 0 {
             use std::fmt::Write;
             let _ = write!(s, "; lasting diff {}/{} MiB ({l_full} full blocks)", l_dirty >> 20, l_checked >> 20);
+        }
+        if w_checked > 0 {
+            use std::fmt::Write;
+            let _ = write!(s, "; lasting watch {}/{} MiB ({w_pages} pages, {w_full} full)", w_dirty >> 20, w_checked >> 20);
         }
         s
     }
@@ -900,5 +1131,151 @@ mod tests {
         assert_eq!(card_slice(&mut card)[BLOCK + 256], orig, "version bump must force full resync");
         assert_eq!(card_slice(&mut card)[BLOCK + 128], own_slice(&mut own)[BLOCK + 128]);
         assert_eq!(c.lasting_full.load(Relaxed), 4);
+    }
+
+    fn alloc_write_watch(len: usize) -> usize {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc};
+        const WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
+        // SAFETY: plain `MEM_WRITE_WATCH` allocation, freed by the test via `free_write_watch`.
+        let at = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    unsafe fn free_write_watch(at: usize) {
+        use windows::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: allocated by `alloc_write_watch` and no longer referenced.
+        let _ = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn written_back_lasting_watch_copies_only_dirty_pages_and_splits_blocks() {
+        const LEN: usize = 4 * BLOCK; // 256 KiB (64 pages)
+        let own = alloc_write_watch(LEN);
+        let card_buf = vec![0x99u8; LEN + LINE];
+        let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
+        // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        assert!(c.write_watch_active());
+
+        // Unaligned subrange inside `[own, own + LEN)`: starts 128 B into page 2, spans 20 pages + 256 B across a 64 KiB BLOCK edge.
+        let sub_off = 2 * PAGE + 128;
+        let sub_len = 20 * PAGE + 256;
+        let sub_at = own + sub_off;
+        unsafe {
+            for i in 0..LEN {
+                ((own + i) as *mut u8).write((i.wrapping_mul(13) & 0xff) as u8);
+            }
+            // Initial call: full sync of subrange, nothing outside subrange touched.
+            c.written_back_lasting_watch(sub_at, sub_len);
+            assert_eq!(std::slice::from_raw_parts((card + sub_off) as *const u8, sub_len), std::slice::from_raw_parts(sub_at as *const u8, sub_len));
+            assert!((0..sub_off).all(|i| *((card + i) as *const u8) == 0x99));
+            assert!((sub_off + sub_len..LEN).all(|i| *((card + i) as *const u8) == 0x99));
+
+            // Clean pass: write outside subrange only -> 0 dirty pages inside subrange, poisoned clean page untouched.
+            ((own + 16) as *mut u32).write(0xdead_beef);
+            ((card + sub_off + 5 * PAGE) as *mut u8).write(0xee);
+            c.written_back_lasting_watch(sub_at, sub_len);
+            assert_eq!(*((card + sub_off + 5 * PAGE) as *const u8), 0xee, "clean page should not be overwritten");
+
+            // Dirty two adjacent pages straddling the 64 KiB BLOCK boundary (pages 15 & 16) plus a distant page near subrange end.
+            let p_before = BLOCK - 64;
+            let p_after = BLOCK + 64;
+            let p_far = sub_off + 19 * PAGE + 100;
+            ((own + p_before) as *mut u32).write(0x1122_3344);
+            ((own + p_after) as *mut u32).write(0x3344_5566);
+            ((own + p_far) as *mut u32).write(0x5566_7788);
+            c.written_back_lasting_watch(sub_at, sub_len);
+            assert_eq!(*((card + p_before) as *const u32), 0x1122_3344);
+            assert_eq!(*((card + p_after) as *const u32), 0x3344_5566);
+            assert_eq!(*((card + p_far) as *const u32), 0x5566_7788);
+            assert_eq!(*((card + sub_off + 5 * PAGE) as *const u8), 0xee, "still clean page untouched");
+
+            let line = c.line();
+            assert!(line.contains("lasting watch ") && line.contains("3 pages, 1 full)"), "{line}");
+            free_write_watch(own);
+        }
+    }
+
+    /// A page written while a pass copies it is either retried immediately (when `written_back` runs) or caught on the next pass (because
+    /// `GetWriteWatch` resets before the copy begins).
+    #[test]
+    fn written_back_lasting_watch_catches_writes_made_mid_copy() {
+        const LEN: usize = 2 * BLOCK;
+        let own = alloc_write_watch(LEN);
+        let card_buf = vec![0u8; LEN + LINE];
+        let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
+        // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        unsafe { c.written_back_lasting_watch(own, LEN) };
+
+        // Dirty page 0 (block 0) and page 16 (block 1).
+        unsafe {
+            ((own + 16) as *mut u32).write_volatile(1);
+            ((own + BLOCK + 16) as *mut u32).write_volatile(10);
+        }
+        let injected = AtomicUsize::new(0);
+        // SAFETY: single thread; simulates a late write completing after `GetWriteWatch(RESET)` and after `own` was read.
+        unsafe {
+            c.written_back_lasting_watch_with(own, LEN, |off, n| {
+                let snapshot = std::slice::from_raw_parts((own + off) as *const u8, n).to_vec();
+                let step = injected.fetch_add(1, Relaxed);
+                if off == 0 && step == 0 {
+                    // Unannounced write for the next frame, after reset and after reading old bytes.
+                    ((own + 16) as *mut u32).write_volatile(2);
+                } else if off == BLOCK && step == 1 {
+                    // Concurrent `written_back` in block 1 while block 1 is mid-copy: must force a retry immediately.
+                    ((own + BLOCK + 16) as *mut u32).write_volatile(20);
+                    c.written_back(own + BLOCK + 16, 4);
+                }
+                std::ptr::copy_nonoverlapping(snapshot.as_ptr(), (card + off) as *mut u8, n);
+            });
+        }
+        // Block 1 had a concurrent `written_back` and was retried immediately, so card already holds 20.
+        assert_eq!(unsafe { ((card + BLOCK + 16) as *const u32).read_volatile() }, 20);
+        assert!(c.again.load(Relaxed) >= 1, "expected block 1 retry after concurrent written_back");
+        // Block 0's unannounced mid-copy write re-marked page 0 dirty, so the next pass must pick up 2.
+        assert_eq!(unsafe { ((card + 16) as *const u32).read_volatile() }, 1);
+        unsafe { c.written_back_lasting_watch(own, LEN) };
+        assert_eq!(unsafe { ((card + 16) as *const u32).read_volatile() }, 2);
+        unsafe { free_write_watch(own) };
+    }
+
+    #[test]
+    fn what_threads_are_done_with_while_unchanged_pages_are_left_out_is_there_in_the_end() {
+        const LEN: usize = 2 * BLOCK;
+        const THREADS: usize = 4;
+        let own = alloc_write_watch(LEN);
+        let card_buf = vec![0u64; LEN / 8 + 8];
+        let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
+        // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        for round in 0..40u32 {
+            let working = AtomicUsize::new(THREADS);
+            std::thread::scope(|s| {
+                for thread in 0..THREADS {
+                    let (c, working) = (&c, &working);
+                    s.spawn(move || {
+                        for n in 0..3000u32 {
+                            let word = (n.wrapping_mul(2654435761) >> 8) as usize % (LEN / 4 / THREADS) * THREADS + thread;
+                            // SAFETY: disjoint words per thread inside `[own, own + LEN)`.
+                            unsafe {
+                                ((own + 4 * word) as *mut u32).write_volatile((n + round) % 3);
+                                c.written_back(own + 4 * word, 4);
+                            }
+                        }
+                        working.fetch_sub(1, SeqCst);
+                    });
+                }
+                while working.load(SeqCst) != 0 {
+                    // SAFETY: as above.
+                    unsafe { c.written_back_lasting_watch(own, LEN) };
+                }
+            });
+            // SAFETY: nobody writes any more; every write above was announced with `written_back`.
+            let [a, b] = [own, card].map(|at| unsafe { std::slice::from_raw_parts(at as *const u8, LEN) });
+            assert!(a == b, "round {round}: old bytes over new ones");
+        }
+        unsafe { free_write_watch(own) };
     }
 }

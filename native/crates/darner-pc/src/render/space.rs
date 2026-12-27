@@ -89,6 +89,8 @@ const BLOCK: u16 = NAMED - 1;
 pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
+/// `MEM_WRITE_WATCH`: asks Windows to track 4 KiB pages written by the processor.
+const WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
 /// We leave alone what lies below this.
 const LOWEST: u64 = 256 << 20;
 /// How much of them we ask for, the first that is to be had.
@@ -1636,13 +1638,38 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let (heaps, on_card) = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        let watch_off: Option<&'static str> = if !super::cached::lasting_watch_on() {
+            Some("off by DARNER_CACHED_LASTING_WATCH=0")
+        } else if crate::panels::on_wine() {
+            Some("off under Wine")
+        } else if super::cached::checked() {
+            Some("off with DARNER_PC_RENDER_CACHED_CHECK=1")
+        } else if super::cached::lasting_diff_mode() != 0 {
+            Some("off with DARNER_CACHED_LASTING_DIFF")
+        } else if self.copies {
+            Some("off without resizable BAR")
+        } else if card == 0 {
+            Some("whole arena in ordinary memory")
+        } else {
+            None
+        };
+        let (heaps, on_card, watched_why) = self.in_a_row(card * GRANULE, own * GRANULE, watch_off.is_none())?;
         let cpu = heaps[0].1.cpu;
         // (All of it the card's: nothing is left that would need a copy there.)
         let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
+        let want_watch = watch_off.is_none() && watched_why.is_none();
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        let cached = copy.as_ref().map(|c| unsafe { Cached::new_with_watch(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize, want_watch) });
+        if let Some(c) = &cached {
+            let mib = (own * GRANULE) >> 20;
+            if c.write_watch_active() {
+                tracing::info!("PC renderer: lasting data uses MEM_WRITE_WATCH ({mib} MiB; DARNER_CACHED_LASTING_WATCH=0 turns it off)");
+            } else {
+                let why = watch_off.or(watched_why).unwrap_or("ResetWriteWatch failed");
+                tracing::info!("PC renderer: lasting data copied whole ({mib} MiB; {why})");
+            }
+        }
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
@@ -1816,10 +1843,10 @@ impl Space {
     /// versions no pair of thirteen lay so: 2 to 4 frames a second less, all the while the game ran.) (Windows gives them rising addresses, and Linux falling ones: there it is the next try's memory of the card
     /// that lies before this one's other.) Else ordinary memory for all of it: slower for the card, and right. Where it is not right
     /// ([`super::alike::ordinary_is_wrong`]), the card's for all of it: much slower for the processor. And how much from its beginning on is the card's.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<(Vec<(u64, Heap)>, u64), String> {
+    fn in_a_row(&self, card: u64, own: u64, want_watch: bool) -> Result<(Vec<(u64, Heap)>, u64, Option<&'static str>), String> {
         let ordinary = cvv::ORDINARY;
         if own == 0 {
-            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }));
+            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }, None));
         }
         if card != 0 && !self.copies {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
@@ -1828,19 +1855,29 @@ impl Space {
             let given_back = |pairs: usize| _ = self.counts.heaps.fetch_sub(pairs as u64 * (card + own), Relaxed);
             while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
                 let first = self.heap(card)?;
-                if ordinary_at(first.cpu + card as usize, own as usize) {
-                    // (It counts with the heaps, as the block that is one does.)
-                    let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
-                    self.counts.heaps_most.fetch_max(now, Relaxed);
-                    given_back(cards.len());
-                    return Ok((vec![(card, first)], card));
+                match ordinary_at(first.cpu + card as usize, own as usize, want_watch) {
+                    OrdinaryAt::Watched => {
+                        // (It counts with the heaps, as the block that is one does.)
+                        let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                        self.counts.heaps_most.fetch_max(now, Relaxed);
+                        given_back(cards.len());
+                        return Ok((vec![(card, first)], card, None));
+                    }
+                    OrdinaryAt::Plain => {
+                        // (It counts with the heaps, as the block that is one does.)
+                        let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                        self.counts.heaps_most.fetch_max(now, Relaxed);
+                        given_back(cards.len());
+                        return Ok((vec![(card, first)], card, want_watch.then_some("MEM_WRITE_WATCH unavailable")));
+                    }
+                    OrdinaryAt::Busy => {}
                 }
                 cards.push(first);
                 others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 let at = |all: &[Heap]| all.iter().map(|h| h.cpu).collect::<Vec<_>>();
                 if let Some((a, b)) = one_after_the_other(&at(&cards), &at(&others), card as usize) {
                     given_back(cards.len() - 1);
-                    return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card));
+                    return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card, Some("ordinary memory came from a heap")));
                 }
             }
             let at = |all: &[Heap]| all.iter().map(|h| format!("{:#x}", h.cpu)).collect::<Vec<_>>().join(" ");
@@ -1848,10 +1885,10 @@ impl Space {
             given_back(cards.len());
             drop((cards, others));
             if super::alike::ordinary_is_wrong(&self.device) {
-                return Ok((vec![(card + own, self.heap(card + own)?)], card + own));
+                return Ok((vec![(card + own, self.heap(card + own)?)], card + own, None));
             }
         }
-        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0))
+        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0, Some("ordinary memory came from a heap")))
     }
 
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
@@ -2055,15 +2092,36 @@ impl Space {
     }
 }
 
-/// Ordinary memory of nought at this very address, for good. `false`: something lies there.
-fn ordinary_at(at: usize, bytes: usize) -> bool {
-    // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
-    unsafe {
-        let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if !got.is_null() && got as usize != at {
-            let _ = VirtualFree(got, 0, MEM_RELEASE);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OrdinaryAt {
+    /// Something already occupies the requested address.
+    Busy,
+    /// Mapped at the requested address without `MEM_WRITE_WATCH`.
+    Plain,
+    /// Mapped at the requested address with `MEM_WRITE_WATCH`.
+    Watched,
+}
+
+/// Ordinary memory of nought at this very address, for good.
+/// When `watch` is true, asks for `MEM_WRITE_WATCH` first and falls back to plain memory if the flag is refused while the address is free.
+fn ordinary_at(at: usize, bytes: usize, watch: bool) -> OrdinaryAt {
+    let take = |flags| {
+        // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
+        unsafe {
+            let got = VirtualAlloc(Some(at as *const _), bytes, flags, PAGE_READWRITE);
+            if !got.is_null() && got as usize != at {
+                let _ = VirtualFree(got, 0, MEM_RELEASE);
+            }
+            got as usize == at
         }
-        got as usize == at
+    };
+    if watch && take(MEM_RESERVE | MEM_COMMIT | WRITE_WATCH) {
+        return OrdinaryAt::Watched;
+    }
+    if take(MEM_RESERVE | MEM_COMMIT) {
+        OrdinaryAt::Plain
+    } else {
+        OrdinaryAt::Busy
     }
 }
 
@@ -3167,5 +3225,87 @@ mod tests {
         assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
         (1..28_000).step_by(2).for_each(|n| s.give(n, 1));
         assert_eq!(s.all(), [(0, 28_000)]);
+    }
+
+    #[test]
+    fn ordinary_at_falls_back_when_address_is_busy() {
+        // SAFETY: plain test reservation, released below.
+        let taken = unsafe { VirtualAlloc(None, 2 * GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(taken, 0);
+        assert_eq!(ordinary_at(taken, GRANULE as usize, true), OrdinaryAt::Busy);
+        assert_eq!(ordinary_at(taken, GRANULE as usize, false), OrdinaryAt::Busy);
+        // SAFETY: releasing the test reservation above.
+        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+        let got = ordinary_at(taken, GRANULE as usize, true);
+        assert!(matches!(got, OrdinaryAt::Watched | OrdinaryAt::Plain), "{got:?}");
+        if got == OrdinaryAt::Watched {
+            // SAFETY: valid `MEM_WRITE_WATCH` allocation from `ordinary_at`.
+            assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(taken as *const _, GRANULE as usize) }, 0);
+        }
+        // SAFETY: freeing the test allocation placed at `taken`.
+        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+
+    /// Writes through `Space::write` into the cached half of `arena` update the processor's own `MEM_WRITE_WATCH` copy before sending to the card,
+    /// so a later `written_back_lasting` pass sees the dirty page and never overwrites those bytes with stale data.
+    #[test]
+    fn arena_lasting_write_watch_updates_cpu_before_card() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if space.copies
+            || crate::panels::on_wine()
+            || !crate::render::cached::lasting_watch_on()
+            || crate::render::cached::checked()
+            || crate::render::cached::lasting_diff_mode() != 0
+        {
+            return;
+        }
+        // Use realistic multi-MiB halves (tiny sub-MiB heaps can be sub-allocated inside a driver VA slab so `ordinary_at` finds the address busy).
+        let (address, len, read) = (0x2ff3_0000u64, 32 << 20, 16 << 20);
+        let before = space.bytes_on_card();
+        let cpu = space.arena(address, len, 4 * GRANULE, read).expect("the arena");
+        let cached = space.cached().expect("cached arena half");
+        assert!(cached.write_watch_active(), "expected MEM_WRITE_WATCH on native Windows arena");
+        assert_eq!(space.bytes_on_card() - before, len);
+        let lasting_off = (read + 4 * GRANULE) as usize;
+        let lasting_len = 8 * GRANULE as usize;
+        let own_cpu = cpu + lasting_off;
+        let own_addr = address + lasting_off as u64;
+
+        // Initial full sync of the lasting subrange.
+        // SAFETY: inside the arena's cached half.
+        unsafe { space.written_back_lasting(own_cpu, lasting_len) };
+        let (window, place) = space.place(own_addr).expect("arena window");
+        assert!(gpu.read_buffer(window, place, lasting_len as u64).iter().all(|&b| b == 0));
+
+        // 1. Write to page 1 via `Space::write` (must update CPU `own` first, mark page 1 dirty, and flush to card via `in_place`).
+        let page1_off = 4096usize;
+        let payload1 = bytes_of(11, 128);
+        // SAFETY: our own vector.
+        unsafe { space.write(own_addr + page1_off as u64, payload1.as_ptr(), payload1.len() as u64) }.expect("written");
+        // SAFETY: inside arena CPU mapping.
+        assert_eq!(unsafe { std::slice::from_raw_parts((own_cpu + page1_off) as *const u8, payload1.len()) }, &payload1[..]);
+        assert_eq!(gpu.read_buffer(window, place + page1_off as u64, payload1.len() as u64), payload1);
+
+        // Now modify a neighbour in the same 4 KiB page directly in CPU memory (without `written_back`) and run `written_back_lasting`.
+        // Re-copying page 1 must deliver the new neighbour AND preserve `payload1` intact.
+        let neighbour = page1_off + 512;
+        // SAFETY: inside arena CPU mapping.
+        unsafe { ((own_cpu + neighbour) as *mut u32).write_volatile(0xCAFE_BABE) };
+        unsafe { space.written_back_lasting(own_cpu, lasting_len) };
+        assert_eq!(gpu.read_buffer(window, place + page1_off as u64, payload1.len() as u64), payload1);
+        assert_eq!(gpu.read_buffer(window, place + neighbour as u64, 4), 0xCAFE_BABEu32.to_le_bytes());
+
+        // 2. Write to page 2 ONLY via `Space::write` (no direct CPU touch afterwards): verify `GetWriteWatch` saw page 2 dirty too.
+        let _ = cached.line(); // reset counters
+        let page2_off = 2 * 4096usize;
+        let payload2 = bytes_of(22, 64);
+        // SAFETY: our own vector.
+        unsafe { space.write(own_addr + page2_off as u64, payload2.as_ptr(), payload2.len() as u64) }.expect("written");
+        unsafe { space.written_back_lasting(own_cpu, lasting_len) };
+        let line = cached.line();
+        assert!(line.contains("lasting watch ") && line.contains("(1 pages, 0 full)"), "{line}");
+        assert_eq!(gpu.read_buffer(window, place + page2_off as u64, payload2.len() as u64), payload2);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

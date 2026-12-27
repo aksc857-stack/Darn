@@ -127,7 +127,11 @@ six frames after the last one went (frames that count, see below). It is card me
   for the caches are small. We say it at the call (`draw_described`). `DARNER_PC_RENDER_CACHED_CHECK=1` finds such things: it keeps what was said, and
   at each turn of the frame heaps looks whether what was written by the turn before has been said since, by whom how much, and now and then
   at all of the memory. What is left there are the links between the free pieces of the transforms' pools, which are the processor's own.
-  Of the lasting data hardly anything changes from one frame to the next (a contributor counted 0.3% on the street). With `DARNER_CACHED_LASTING_DIFF=1` the
+  Of the lasting data hardly anything changes from one frame to the next (a contributor counted 0.3% on the street). When the ordinary half comes from
+  Windows right behind the card's (`ordinary_at`), it is asked for with `MEM_WRITE_WATCH` so Windows notes which 4 KiB pages the processor wrote, and
+  `written_back_lasting` resets and copies only those pages (still block by block against concurrent `written_back`, with a full sync on the first call).
+  Under Wine, without resizable BAR, or if Windows refuses `MEM_WRITE_WATCH` or the address is busy, it falls back to copying whole without error; one
+  line at startup says which path runs. `DARNER_CACHED_LASTING_WATCH=0` turns it off. With `DARNER_CACHED_LASTING_DIFF=1` the
   processor keeps what the card was given last and sends the lines that are others now. A block of 64 KiB that somebody was done with a piece of since then goes whole: his bytes went
   to the card without the processor's note of them. That is off: it sent 73% less, but to
   look for the changes took 0.3 ms a frame longer than to send all of it (the contributor's measurement, 0, 1, 1, 0 in one build). `=2` sends all and counts.
@@ -1042,6 +1046,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `DARNER_PC_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `DARNER_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `DARNER_PC_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
+| `DARNER_CACHED_LASTING_WATCH=0` | the lasting data is copied whole every frame instead of sending only the 4 KiB pages Windows' `MEM_WRITE_WATCH` saw written |
 | `DARNER_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `DARNER_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `DARNER_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
