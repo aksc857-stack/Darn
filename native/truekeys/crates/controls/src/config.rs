@@ -1494,6 +1494,19 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
+    fn space_held_makes_the_parachutes_smoke() {
+        let (c, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        let (space, spare) = (key_code("Space").unwrap(), key_code("F24").unwrap());
+        // The game reads it from one key only, which nothing else is on.
+        let on = |code| c.keybind.iter().filter(|(_, k)| *k == code).map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        assert_eq!(on(spare), ["PARACHUTE_SMOKE"]);
+        assert!(on(space).contains(&"JUMP") && on(space).contains(&"PARACHUTE_DEPLOY") && !on(space).contains(&"PARACHUTE_SMOKE"));
+        let t = c.lookup(&c.chain("foot", false), space).expect("Space on foot");
+        assert!(t.len() == 1 && t[0].hold && matches!(t[0].what, What::Key(k) if k == spare), "{t:?}");
+    }
+
+    #[test]
     fn r_also_melees_on_foot() {
         // Doors and objects: R presses the punches' native key F23 too (on foot and aiming, which
         // falls through to [foot]); vehicles keep R as it was.
