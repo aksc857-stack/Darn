@@ -5,7 +5,7 @@
 //! Menyoo PC themes, typography presets, RGBA colors, and `menyooStuff/menyooConfig.ini`
 //! persistence (matching MAFINS's original MenyooSP `Settings.cpp` & `MenuConfig.cpp`).
 //!
-//! Includes all 12 official MAFINS themes plus 4 GTA / DirectX 12 revamp themes.
+//! Includes twelve themes from the upstream menu and four additional color themes.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -367,20 +367,20 @@ impl Rgba {
     }
 }
 
-/// GTA V / Menyoo font identifiers (`GTAfont` in `MenyooSP/Scripting/enums.h`).
+/// Numeric font slots used by the supported title and the upstream menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MenuFont {
-    /// GTA Font 0 (`ChaletLondon` / "Normalish")
+    /// Font slot 0.
     Arial = 0,
-    /// GTA Font 1 (`HouseScript` / "Italic")
+    /// Font slot 1.
     Italic = 1,
-    /// GTA Font 2 (`Monospace` / "Caps")
+    /// Font slot 2.
     Caps = 2,
-    /// GTA Font 4 (`ChaletComprimeCologne` / "Impactish")
+    /// Font slot 4.
     Impact = 4,
-    /// GTA Font 7 (`Pricedown` — classic GTA heavy display font)
-    Pricedown = 7,
+    /// Font slot 7.
+    Heavy = 7,
 }
 
 impl MenuFont {
@@ -388,16 +388,16 @@ impl MenuFont {
         MenuFont::Arial,
         MenuFont::Impact,
         MenuFont::Italic,
-        MenuFont::Pricedown,
+        MenuFont::Heavy,
         MenuFont::Caps,
     ];
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Arial => "Normalish (Chalet)",
-            Self::Impact => "Impactish (Comprime)",
-            Self::Italic => "Italic (HouseScript)",
-            Self::Pricedown => "Pricedown (GTA)",
+            Self::Arial => "Normalish",
+            Self::Impact => "Impactish",
+            Self::Italic => "Italic",
+            Self::Heavy => "Heavy Display",
             Self::Caps => "Caps (Display)",
         }
     }
@@ -407,7 +407,7 @@ impl MenuFont {
             0 => Self::Arial,
             1 => Self::Italic,
             2 => Self::Caps,
-            7 => Self::Pricedown,
+            7 => Self::Heavy,
             _ => Self::Impact,
         }
     }
@@ -434,7 +434,7 @@ pub struct MenyooTheme {
     pub font_breaks: MenuFont,
 }
 
-/// Full catalog: 1:1 Classic Menyoo Cyan default + GTA Neon themes + all 12 exact `Settings.cpp` MAFINS themes!
+/// Theme catalog based on upstream menu settings, with additional color variations.
 pub const THEMES: &[MenyooTheme] = &[
     // 0: Exact MAFINS Menu.cpp lines 150-158 1:1 original Menyoo PC default!
     MenyooTheme {
@@ -451,14 +451,14 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(255, 255, 255, 255),
         selectionhi: Rgba::new(255, 255, 255, 211),
         accent: Rgba::new(93, 182, 229, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
     },
-    // 1: GTA Neon Revamp (Cyan + Neon magenta accent)
+    // 1: Neon variation (cyan with magenta accent).
     MenyooTheme {
-        name: "GTA Neon Revamp",
+        name: "Neon Revamp",
         gradients: true,
         rainbow: false,
         thin_line_over_footer: true,
@@ -471,7 +471,7 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(255, 255, 255, 255),
         selectionhi: Rgba::new(255, 255, 255, 222),
         accent: Rgba::new(255, 68, 168, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
@@ -491,7 +491,7 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(255, 255, 255, 255),
         selectionhi: Rgba::new(255, 232, 244, 224),
         accent: Rgba::new(255, 178, 72, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
@@ -511,7 +511,7 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(92, 242, 255, 255),
         selectionhi: Rgba::new(88, 236, 255, 220),
         accent: Rgba::new(255, 86, 180, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
@@ -721,7 +721,7 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(255, 51, 0, 255),
         selectionhi: Rgba::new(255, 92, 24, 195),
         accent: Rgba::new(255, 90, 0, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,
@@ -740,7 +740,7 @@ pub const THEMES: &[MenyooTheme] = &[
         optioncount: Rgba::new(255, 255, 255, 255),
         selectionhi: Rgba::new(255, 255, 255, 211),
         accent: Rgba::new(178, 92, 255, 255),
-        font_title: MenuFont::Pricedown,
+        font_title: MenuFont::Heavy,
         font_options: MenuFont::Impact,
         font_selection: MenuFont::Impact,
         font_breaks: MenuFont::Italic,

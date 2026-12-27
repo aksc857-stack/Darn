@@ -23,7 +23,7 @@
 #                               another script of the title's, it has crashed the title once
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
 # ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
-# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away.
+# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is kept away.
 #
 # Run with (an exact build b99f876b only; any other build logs why the scene was not run and plays as usual):
 #   set DARNER_SCENE=WORK\ref\hustler\docs\scenes\test-spot.txt

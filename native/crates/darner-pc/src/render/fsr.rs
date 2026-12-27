@@ -17,6 +17,17 @@ use super::generate::{self, Generator};
 
 #[path = "fsr_files.rs"]
 pub(super) mod files;
+
+/// Whether the player lacks AMD's files and they can be fetched for them from the menu.
+pub(crate) fn to_fetch() -> bool {
+    files::first(&files::places(files::home().as_deref())).is_err() && super::xess::fetcher().is_some()
+}
+
+/// Has them fetched, which takes as long as the download does. The game knows of them from its next start on.
+pub(crate) fn fetch() -> Result<(), String> {
+    super::xess::fetched_by(&super::xess::fetcher().ok_or("darner.exe was not found")?, "get-fsr", super::xess::PATIENCE)?;
+    files::first(&files::places(files::home().as_deref())).map(|_| ()).map_err(|looked| format!("they are not there: {looked}"))
+}
 #[path = "fsr_generated.rs"]
 pub(super) mod generated;
 

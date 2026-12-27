@@ -386,6 +386,19 @@ pub(crate) fn yes_in_box(text: &str) -> bool {
     box_answer(message_box(text, MB_YESNO | MB_ICONWARNING)).unwrap_or(true)
 }
 
+/// The same where only a yes the player gave may count. None: no box could be shown.
+#[cfg(windows)]
+pub(crate) fn answer_in_box(text: &str) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    box_answer(message_box(text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2))
+}
+
+/// Something the player should know before the game comes.
+#[cfg(windows)]
+pub(crate) fn say_in_box(text: &str) {
+    box_says(text, true);
+}
+
 /// Says how a fetch asked in a box went.
 #[cfg(windows)]
 fn box_says(text: &str, failed: bool) {

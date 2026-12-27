@@ -2,7 +2,7 @@
 
 Darner makes a Windows program from an Xbox Series title, on your PC, from files you supply: the title's own x86-64 code and shaders become PC ones, and what the console's system did is done by Windows and Darner.
 
-**This repository contains no game files, code or assets.** You need your own copy of the game. Darner is not affiliated with or endorsed by the game's developer or publisher.
+**This repository contains no game files, code or assets.** Darner is an independent compatibility tool. It is not affiliated with, endorsed by, or sponsored by any game publisher or developer. Game names and other marks, when used, identify compatibility targets or third-party projects; their owners retain all rights. You need your own lawfully obtained copy of any supported game. Darner does not provide or authorize access to game content.
 
 > **Branch `base-next`:** Darner on its new base. It is being set up and has no release yet. Releases and support for players stay on `main` until it switches. See [CARRY.md](CARRY.md) for the features still to bring over and [PARITY.md](PARITY.md) for the checks before the switch.
 

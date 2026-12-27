@@ -40,7 +40,7 @@ Releases ship `darner.exe` alone. The `.cmd` files, `launch.ps1`, `options.ini`,
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **No.** When NVIDIA's shader heap is below 1024 MiB, the start sets it to 2048 MiB itself (Windows asks for administrator permission once). By hand: `& "C:\path\to\darner.exe" nv-profile --mb 2048` from an **Administrator PowerShell**; `nv-profile` alone shows the value.
+- **No.** When NVIDIA's shader heap is below 1024 MiB, the start sets it to 2048 MiB (1024 MiB on an 8 GB card) itself (Windows asks for administrator permission once). By hand: `& "C:\path\to\darner.exe" nv-profile --mb 2048` from an **Administrator PowerShell**; `nv-profile` alone shows the value.
 - **Why manual Profile Inspector failed for many people:** guides copied from older builds added another port's exe instead of **`darner.exe`**, which leaves `darner.exe` at the default 512 MiB heap (the start-up advisor warns you if it still is).
 - **Manual NVIDIA Profile Inspector steps (if you want them):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `darner`.

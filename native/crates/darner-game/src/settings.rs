@@ -132,6 +132,8 @@ pub enum Target {
 pub enum Ours {
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
+    /// The screen the window opens on, by its place in the list of them (1 to 4).
+    Monitor,
     /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 as few as it keeps up with.
     Pace,
     /// The window's title bar: 0 bright, 1 dark, 2 as Windows has it.
@@ -264,6 +266,7 @@ impl Ours {
     pub const fn usual(self) -> &'static str {
         match self {
             Ours::Adapter => "Windows' choice",
+            Ours::Monitor => "Windows' main one",
             Ours::DarkTitle => "auto",
             Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
@@ -353,6 +356,8 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// The same: nothing, not even what the engine itself adds for its upscaler ("off" leaves that as it is).
+pub const MIP_NONE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -572,6 +577,7 @@ const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
+    c("0", MIP_NONE),
     c("-3", -3.0),
     c("-2.75", -2.75),
     c("-2.5", -2.5),
@@ -680,6 +686,11 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
         _ => &[],
     };
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
+}
+
+/// What a value of an earlier version is called today: Ray Reconstruction was a choice of the upscaler's, and is a row of its own beside DLSS now.
+pub fn value_today<'a>(key: &str, value: &'a str) -> &'a str {
+    if key == "upscaler" && value.eq_ignore_ascii_case("dlss-rr") { "dlss" } else { value }
 }
 
 /// Every option, in the order of the file and the menu. Left out of the
@@ -1593,6 +1604,15 @@ pub const SETTINGS: &[Setting] = &[
         Some("DARNER_ADAPTER"),
     ),
     ours(
+        "monitor",
+        "Monitor",
+        "Which screen the game opens on; the main one if that is not there.",
+        Ours::Monitor,
+        &[c("#1", 1.0), c("#2", 2.0), c("#3", 3.0), c("#4", 4.0)],
+        When::Start("the window opens there"),
+        None,
+    ),
+    ours(
         "pace",
         "Frame pacing",
         "Each frame stays for the same number of screen refreshes. Auto: for as few as the PC keeps up with.",
@@ -1670,7 +1690,7 @@ pub const SETTINGS: &[Setting] = &[
         "Aspect ratio",
         "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.",
         Ours::AspectRatio,
-        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0)],
+        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0), c("3:2", 5.0)],
         When::Start("the title makes its window and back buffers at this size once, at start"),
         Some("DARNER_ASPECT"),
     ),

@@ -20,13 +20,15 @@ Delete the file to start again. A damaged line is skipped, not the whole file.
 
 ## The pause menu
 
-On build b99f876b the title's pause menu gets two more entries, next to its own
+On build b99f876b the title's pause menu gets three more entries, next to its own
 Settings entry:
 
 - **Achievements** opens the achievements page.
-- **Darner menu** closes the pause menu (back to the game) and opens Darner's F1 menu.
+- **Darner menu** opens Darner's F1 menu over the pause menu; the game stays paused.
+- **Quit game** closes the pause menu and opens the F1 menu with **Save and close game**
+  chosen: one more press closes the game. Progress since your last game save is lost. It works with a gamepad.
 
-Both entries are copies of the title's own Settings entry, made with the title's
+All three are copies of the title's own Settings entry, made with the title's
 own menu code. Darner checks the code bytes at each address it uses before it
 adds them. On any other build, or if a check fails, the pause menu is left as it
 is. The log then says why (`pause menu entries: not added`), and when another mod

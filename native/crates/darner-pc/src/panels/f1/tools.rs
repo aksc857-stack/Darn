@@ -220,6 +220,13 @@ pub(super) struct ListView {
     pub(super) about: String,
 }
 
+/// What the import says besides while the game is told of no add-ons: a save from elsewhere may wear what one of them brought, and then it is not there.
+fn without_add_ons(s: &State) -> String {
+    let Some(row) = super::extra::start("dlc_owned").filter(|&row| super::extra::current(s, row) == 0) else { return String::new() };
+    let row = t(&format!("look.start.{}.label", super::extra::STARTS[row].key)).to_owned();
+    format!(" {}", crate::panels::f1::base::core::i18n::format("look.import_save.add_ons", &[&row]))
+}
+
 /// The list shown, if one is.
 pub(super) fn list_view(s: &State) -> Option<ListView> {
     let guard = list();
@@ -236,7 +243,7 @@ pub(super) fn list_view(s: &State) -> Option<ListView> {
                 rows,
                 picked: if names.is_empty() { back } else { *at },
                 about_title: t("look.import_save.title").to_owned(),
-                about: t("look.import_save.pick_about").to_owned(),
+                about: format!("{}{}", t("look.import_save.pick_about"), without_add_ons(s)),
             })
         }
         List::Auto(done) => {

@@ -15,7 +15,7 @@ Thank you for helping improve `darner`! Because this project moves fast across W
    and `cargo test --workspace` in `native/`, the workspace of the game's Windows program. (A `darner.exe` that can start the game needs it built first: [README](README.md#building-from-source).)
    Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
 5. **Respect `blobs.rs` scoping.** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
-6. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
+6. **Do not add proprietary game material or binaries.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. Third-party code or material may be included only when its license permits the use and redistribution; preserve the required license text and attribution in `NOTICE.md` or the applicable third-party notice. All original contributions are licensed under **GPL-3.0-or-later**.
 7. **Keep `MAP.md` current.** A PR that adds, moves or removes a crate, folder or doc updates `MAP.md` in the same PR; `crates/darner-core/tests/repo_map.rs` checks it.
 
 ## Becoming a Triage or Subsystem Maintainer

@@ -6,7 +6,7 @@
 //! driver and is called through its exports (`nvsdk_ngx.h`); nothing of it is in this program. From Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,13 @@ pub(super) fn there() -> bool {
     NGX.get().is_some()
 }
 
+/// Its file alone is missing: the card could have it.
+static FILE_MISSING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_file_missing() -> bool {
+    FILE_MISSING.load(Relaxed)
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -204,6 +211,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     if there != Some(1) {
         let missing = missing(why, models.iter().any(|m| m.join(super::nvidia_files::UPSCALER).is_file()));
         if let Some(missing) = &missing {
+            FILE_MISSING.store(true, Relaxed);
             super::generate::offered(super::generate::Generator::Dlss, Err(missing.clone()));
         }
         return Err(missing.unwrap_or_else(|| format!("this card or driver has none ({why:x?})")));

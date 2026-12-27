@@ -31,7 +31,7 @@ You can also start it from PowerShell, for example to choose the console:
 `--console` on the command line wins over the F1 menu's **Console** row.
 
 ### Step 2: Say yes to the questions of the first start
-- **NVIDIA shader heap (NVIDIA cards).** The driver keeps the game's shaders in a 512 MiB heap by default, which leads to `0x887A0005` "device removed" crashes. When the heap is below 1024 MiB, the start sets it to 2048 MiB: Windows asks for administrator permission, and the game then starts again by itself. If you say no, a file `nv-heap-declined` is left in the Darner folder (`%LOCALAPPDATA%\darner`) and later starts only warn; delete it to be asked again. You can also set it yourself from an **Administrator** PowerShell:
+- **NVIDIA shader heap (NVIDIA cards).** The driver keeps the game's shaders in a 512 MiB heap by default, which leads to `0x887A0005` "device removed" crashes. When the heap is below 1024 MiB, the start sets it to 2048 MiB (1024 MiB on an 8 GB card): Windows asks for administrator permission, and the game then starts again by itself. If you say no, a file `nv-heap-declined` is left in the Darner folder (`%LOCALAPPDATA%\darner`) and later starts only warn; delete it to be asked again. You can also set it yourself from an **Administrator** PowerShell:
   ```powershell
   & "C:\path\to\darner.exe" nv-profile --mb 2048
   ```

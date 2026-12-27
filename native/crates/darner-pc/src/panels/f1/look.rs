@@ -8,6 +8,7 @@
 //! classic panel is shown instead.
 
 use super::base::ready::not_ready;
+use super::extra::Files;
 use std::sync::Arc;
 #[path = "studio.rs"]
 pub(super) mod studio;
@@ -306,13 +307,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             // detail (one row); the rest from `extra::STARTS`.
             ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
             ("look.section.texture_memory", &["texture_detail", "sharper_textures", "+texture_pass_budget"]),
-            ("look.section.ram", &["+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
+            ("look.section.ram", &["+host_cache", "+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "*fetch_xess", "stay_under_screen", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "*fetch", "stay_under_screen", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
             ("look.section.compat", &["+mfg_unlocker", "+force_mfg_rtx40"]),
         ],
     ),
@@ -323,7 +324,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.output", &["+display_mode", "+monitor", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
@@ -338,6 +339,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.panels",
                 &[
                     "+panel_shown",
+                    "+building_notice",
                     "+perf_overlay",
                     "+stats_see",
                     "+stats_fps",
@@ -377,6 +379,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &[
                     "first_person",
                     "+view_notice",
+                    "+view_key",
                     "first_person_fov",
                     "first_person_vehicle_fov",
                     "third_person_fov",
@@ -384,7 +387,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vehicle_auto_center",
                 ],
             ),
-            ("look.section.vehicle", &["*keyboard_driving", "+wheel_hold"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+gas_rise", "+wheel_hold"]),
             ("look.section.binding_options", &["+bindings_only"]),
             (
                 "look.section.pad",
@@ -402,9 +405,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.dualsense",
                 &[
-                    "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger", "+ds_brake_trigger",
-                    "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio", "+ds_mute_button", "+ds_lightbar",
-                    "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
+                    "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_speed_limiter", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger",
+                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
+                    "+ds_mute_button", "+ds_lightbar", "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
                 ],
             ),
             (
@@ -1081,9 +1084,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*text" {
                                 return Some(Item::Text);
                             }
-                            if k == "*fetch_xess" {
-                                let picked = opt_of(s, "frame_generator").and_then(value_of) == Some(5.0);
-                                return (picked && crate::render::xess::to_fetch()).then_some(Item::Restart("look.fetch_xess"));
+                            if k == "*fetch" {
+                                return lacks(s).map(|files| Item::Restart(files.restart()));
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
@@ -1355,7 +1357,7 @@ fn label_of(s: &State, item: Item) -> String {
     match item {
         Item::Opt(o) => menu::setting_label(s.opts[o].def).to_owned(),
         Item::Start(i) => super::extra::words(super::extra::STARTS[i].key, "label").to_owned(),
-        Item::Bind(i) => t(&format!("look.bind.{}", mouse::CONTROLS[i].key)).to_owned(),
+        Item::Bind(i) => t(&mouse::name_key(mouse::CONTROLS[i].key)).to_owned(),
         Item::Text => t("look.text.label").to_owned(),
         Item::Neural(k) => neural::label(k),
         Item::Online(r) => online::label(&s.path, r),
@@ -1484,6 +1486,11 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
     if key == "aspect_ratio" {
         let size = opt_of(s, "resolution").and_then(value_of).map(crate::panels::f1::base::game::settings::size_of);
         return shape_note(size, super::menu::series_s(s), super::extra::current(s, i));
+    }
+    if key == "ds_speed_limiter" {
+        let triggers = super::extra::start("ds_triggers")?;
+        let shown = super::extra::STARTS[triggers].values.get(super::extra::shown(s, triggers))?.0;
+        return (shown == "0").then_some("look.start.ds_speed_limiter.needs_triggers");
     }
     if super::base::ready::start(key) {
         return None;
@@ -1670,10 +1677,10 @@ fn profile_spot() -> BarSpot {
 }
 
 /// The simple view's footer, left to right: the profile playing (its menu: switch, add),
-/// the tools, Close, Save changes and its chevron (save and restart, save and quit).
-fn footer() -> [dmenu::Hit; 6] {
+/// the save data, the zip of the logs, the tools, Close, Save changes and its chevron (save and restart, save and quit).
+fn footer() -> [dmenu::Hit; 7] {
     use dmenu::Hit::{Bar, More};
-    [Bar(profile_spot()), Bar(save_data_spot()), More, Bar(BarSpot::Close), Bar(BarSpot::Save), Bar(BarSpot::SaveMore)]
+    [Bar(profile_spot()), Bar(save_data_spot()), Bar(BarSpot::Zip), More, Bar(BarSpot::Close), Bar(BarSpot::Save), Bar(BarSpot::SaveMore)]
 }
 
 /// The Save data menu's place: in the simple footer too, so importing a save is found
@@ -1688,6 +1695,24 @@ fn open_footer_menu(s: &mut State, spot: BarSpot) {
     s.menu.look.shortcut = None;
     s.menu.look.footer_menu = true;
     open_menu(s, spot);
+}
+
+/// The menu beside SAVE, with "Save and close game" chosen: one more press closes the game, and its text says what is lost.
+pub(super) fn ask_to_quit(s: &mut State) {
+    let spot = BarSpot::SaveMore;
+    if s.menu.look.expert {
+        s.menu.look.choosing = None;
+        open_menu(s, spot);
+    } else {
+        open_footer_menu(s, spot);
+    }
+    let at = entries_of(spot).iter().position(|e| matches!(e, Some(Entry::Run(Item::SaveQuit))));
+    s.menu.look.open = at.map(|at| (spot, at));
+}
+
+#[cfg(test)]
+pub(super) fn quit_is_chosen(s: &State) -> bool {
+    s.menu.look.open.is_some_and(|(from, at)| matches!(entries_of(from).get(at), Some(Some(Entry::Run(Item::SaveQuit)))))
 }
 
 /// A footer menu that closed (picked, back, clicked shut): the footer has the focus again
@@ -1773,31 +1798,56 @@ fn pick(s: &mut State, entry: Option<Entry>, armed: bool) {
     }
 }
 
+/// The files that what is picked for frame generation needs and that are still to be fetched.
+fn lacks(s: &State) -> Option<Files> {
+    let picked = opt_of(s, "frame_generator").and_then(value_of);
+    if picked == Some(2.0) && crate::render::fsr::to_fetch() {
+        Some(Files::Amd)
+    } else if picked == Some(5.0) && crate::render::xess::to_fetch() {
+        Some(Files::Intel)
+    } else {
+        None
+    }
+}
+
+/// The restart an entry stands for. Who picks FSR or XeSS and takes the usual one wants its files as well (one player restarted, and had none);
+/// once they could not be fetched, the usual one is the usual one again.
+fn restart_of(key: &'static str, lacks: Option<Files>, failed: fn(Files) -> bool) -> &'static str {
+    match lacks {
+        Some(files) if key == "look.save_restart" && !failed(files) => files.restart(),
+        _ => key,
+    }
+}
+
 /// Does what the action's old button did; `armed`: a restart was pressed once already.
 fn run_action(s: &mut State, item: Item, armed: bool) {
     if let Some(why) = not_ready(s, item) {
         s.menu.note = Some(why.to_owned());
         return;
     }
+    let item = match item {
+        Item::Restart(key) => Item::Restart(restart_of(key, lacks(s), Files::failed)),
+        other => other,
+    };
     match item {
         Item::Export => s.menu.note = Some(super::share::export(s)),
         Item::Import => s.menu.note = Some(super::share::start_import(s)),
         Item::ExportControls => s.menu.note = Some(super::share::export_controls(s)),
         Item::ImportControls => s.menu.note = Some(super::share::start_import_controls(s)),
-        Item::Restart("look.fetch_xess") if super::extra::fetches_xess() => s.menu.note = Some(t("look.fetch_xess.running").to_owned()),
+        Item::Restart(key) if Files::of(key).is_some() && super::extra::fetches() => s.menu.note = Some(t(&format!("{key}.running")).to_owned()),
         Item::Restart(key) if !armed => s.menu.note = Some(t(&format!("{key}.again")).to_owned()),
         Item::Restart(key) => {
             let done = match key {
-                "look.preload" => super::extra::restart_to_preload(),
-                "look.clear_shaders" => super::extra::restart_to_clear_shaders(),
-                "look.fetch_xess" => {
+                key if let Some(files) = Files::of(key) => {
                     super::tools::save_now(s);
-                    let begun = super::extra::fetch_xess_and_restart();
+                    let begun = super::extra::fetch_and_restart(files);
                     if begun {
-                        s.menu.note = Some(t("look.fetch_xess.running").to_owned());
+                        s.menu.note = Some(t(&format!("{key}.running")).to_owned());
                     }
                     begun
                 }
+                "look.preload" => super::extra::restart_to_preload(),
+                "look.clear_shaders" => super::extra::restart_to_clear_shaders(),
                 "look.save_restart" => {
                     super::tools::save_now(s);
                     super::extra::restart()
@@ -2206,7 +2256,7 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
                 changed = true;
             }
         }
-        Some(target @ (dmenu::Hit::Optimize | dmenu::Hit::More | dmenu::Hit::Bar(BarSpot::Close | BarSpot::Save | BarSpot::SaveMore | BarSpot::Menu(_))))
+        Some(target @ (dmenu::Hit::Optimize | dmenu::Hit::More | dmenu::Hit::Bar(BarSpot::Zip | BarSpot::Close | BarSpot::Save | BarSpot::SaveMore | BarSpot::Menu(_))))
             if !s.menu.look.expert && s.menu.look.bar.is_none() && !searching(s) => {
                 changed |= s.menu.look.shortcut != Some(target);
                 s.menu.look.shortcut = Some(target);
@@ -2380,7 +2430,7 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
                 s.menu.note = None;
             }
             if !s.menu.look.expert && s.menu.look.bar.is_none() && !searching(s)
-                && matches!(spot, BarSpot::Close | BarSpot::Save)
+                && matches!(spot, BarSpot::Zip | BarSpot::Close | BarSpot::Save)
             {
                 s.menu.look.choosing = None;
                 run_action(s, spot_item(spot).unwrap(), false);
@@ -2517,7 +2567,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // A restart (on the bar) or the controls' reset pressed once: its "press again" note stands.
     let subject = if s.menu.look.bar.is_some() { bar_subject(s) } else { list.get(at).copied() };
     let armed = match subject {
-        Some(Item::Restart(key)) => s.menu.note.as_deref() == Some(t(&format!("{key}.again"))),
+        Some(Item::Restart(key)) => {
+            let key = restart_of(key, lacks(s), Files::failed);
+            s.menu.note.as_deref() == Some(t(&format!("{key}.again")))
+        }
         Some(Item::ResetControls) => s.menu.note.as_deref() == Some(t("look.reset_controls.again")),
         _ => false,
     };
@@ -2556,8 +2609,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         let footer = footer();
         if act & CONFIRM != 0 {
             click(s, target);
-            // The switch and the save button keep the focus, so a second press is at hand.
-            if matches!(target, Expert | Bar(BarSpot::Save)) && s.menu.look.bar.is_none() {
+            // The switch, the zip and the save button keep the focus, so a second press is at hand.
+            if matches!(target, Expert | Bar(BarSpot::Zip | BarSpot::Save)) && s.menu.look.bar.is_none() {
                 s.menu.look.shortcut = Some(target);
             }
         } else if act & (PREV_PAGE | NEXT_PAGE) != 0 {
@@ -3202,7 +3255,7 @@ fn view(s: &State) -> View {
                 Item::Bind(i) => {
                     let value = if menu::rebinding(s) == Some(i) { t("look.bind.press").to_owned() } else { binding_shown(i) };
                     Line::Row {
-                        label: t(&format!("look.bind.{}", mouse::CONTROLS[i].key)).to_owned(),
+                        label: t(&mouse::name_key(mouse::CONTROLS[i].key)).to_owned(),
                         values: vec![value.clone()],
                         value,
                         control: Control::Choice,
@@ -3520,11 +3573,14 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Bind(i)) => {
             let mut notes = vec![t("look.bind.saved").to_owned()];
+            if let Some(other) = mouse::shares_with(mouse::CONTROLS[i].key) {
+                notes.insert(0, crate::panels::f1::base::core::i18n::format("look.bind.shared", &[&t(&mouse::name_key(other))]));
+            }
             if !mouse::live_enabled() {
                 notes.push(t("look.bind.needs_mnk").to_owned());
             }
             (
-                t(&format!("look.bind.{}", mouse::CONTROLS[i].key)).to_owned(),
+                t(&mouse::name_key(mouse::CONTROLS[i].key)).to_owned(),
                 t("look.bind.about").to_owned(),
                 vec![(binding_shown(i), true)],
                 notes,
@@ -3599,7 +3655,7 @@ fn view(s: &State) -> View {
                     | "map_key_speed"
                     | "perf_overlay"
                     | "lt_strength" | "rt_strength" | "strength_step"
-                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "wheel_invert" | "lmb_melee"
+                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "gas_rise" | "wheel_invert" | "lmb_melee"
                     | "mouse_linear_look"
             ) || o.key.starts_with("panel_")
                 || o.key.starts_with("stats_")
@@ -3815,7 +3871,7 @@ fn view(s: &State) -> View {
                     j != i && bound[j] == bound[i] && mouse::CONTROLS[j].default_text != mouse::CONTROLS[i].default_text
                 });
                 if let Some(j) = clash {
-                    let other = t(&format!("look.bind.{}", mouse::CONTROLS[j].key)).to_owned();
+                    let other = t(&mouse::name_key(mouse::CONTROLS[j].key)).to_owned();
                     row.push((upper(&crate::panels::f1::base::core::i18n::format("look.tag.same_key", &[&other]), chinese), dmenu::Mark::Bad));
                 }
             }
@@ -3965,6 +4021,7 @@ fn view(s: &State) -> View {
         let (name, help) = match target {
             dmenu::Hit::Optimize => ("Auto Optimize", "Choose a graphics goal or test which quality setting can hold 30 FPS."),
             dmenu::Hit::More => ("More actions", "Open the settings advisor, profiles, history and other tools."),
+            dmenu::Hit::Bar(BarSpot::Zip) => (t("look.zip_logs.label"), t("look.zip_logs.about")),
             dmenu::Hit::Bar(BarSpot::Close) => ("Close", "Return to the game."),
             dmenu::Hit::Expert => ("Expert", "Show every setting, or only the main ones. Search always finds every setting."),
             dmenu::Hit::Bar(BarSpot::SaveMore) => ("Save options", "Save and restart the game, or save and close it."),
@@ -4380,7 +4437,19 @@ fn text_box_view(s: &State) -> Option<dmenu::TextBox> {
 
 #[cfg(test)]
 mod memory_tests {
-    use super::memory_full;
+    use super::{Files, memory_full, restart_of};
+
+    #[test]
+    fn the_usual_restart_fetches_the_files_what_is_picked_needs() {
+        for files in [Files::Amd, Files::Intel] {
+            assert_eq!(restart_of("look.save_restart", Some(files), |_| false), files.restart());
+            assert_eq!(restart_of("look.save_restart", Some(files), |_| true), "look.save_restart");
+            assert_eq!(restart_of("look.clear_shaders", Some(files), |_| false), "look.clear_shaders");
+            assert_eq!(Files::of(files.restart()), Some(files));
+        }
+        assert_eq!(restart_of("look.save_restart", None, |_| false), "look.save_restart");
+        assert_eq!(Files::of("look.save_restart"), None);
+    }
 
     #[test]
     fn what_stays_for_later_does_not_fill_the_card() {
