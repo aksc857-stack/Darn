@@ -20,6 +20,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 
 ## Code
 
+- `native/crates/darner-pc/src/engine/fast_sim/` holds opt-in Fast Simulation, including entity update rates, crowds, vehicles, the sound clock, simulation jobs and hook checks.
 - `apps/darner/`: the `darner` command and app. Topics: commands, start, preload, F1 rows, profiles, mods, translate, zip-logs, play log, update check, SDK downloads.
 - `crates/darner-archive/`: every shader of the title out of the player's own game files. Topics: shader archive, shader containers.
 - `crates/darner-core/`: shared plumbing. Topics: config, user folders, cache folders, source-tree guard, logging, switches, switch registry, locales loading, supersampling, run info.
@@ -36,6 +37,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `crates/darner-pipeline/`: offline conversion of game data. Topics: asset conversion, conversion cache.
 - `crates/darner-shader/`: shader translation. Topics: DXBC, DXIL, translator, rules by hash, shader cache key, cache invalidation.
 - `crates/darner-tracy/`: profiler hooks. Topics: Tracy, profiling, zones.
+- `native/crates/darner-input/src/engine/`: native input hooks. Topics: PS5 adaptive speed limiter, throttle, braking.
 - `shaders/`: replacement shaders. Topics: replacement HLSL, shaders by hash.
 - `locales/`: translated UI strings. Topics: translations, languages, i18n.
 

@@ -35,6 +35,7 @@ fn allocation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
 }
 
 pub(in crate::render) struct Lighting {
+    pub(super) secondary: Option<Mutex<secondary::State>>,
     scenes: Mutex<Option<Scenes>>,
     pool: Mutex<Vec<Arc<Mutex<Slot>>>>,
     disabled: AtomicBool,
@@ -50,6 +51,7 @@ impl Lighting {
             let exercise = std::env::var_os("DARNER_VIPT_TEST_RESET").as_deref() == Some(std::ffi::OsStr::new("1"));
             tracing::info!("VIPT lighting: requested, requires current near TLAS and RR, reset test={exercise}");
             Box::new(Self {
+                secondary: secondary::State::enabled(),
                 scenes: Mutex::default(),
                 pool: Mutex::default(),
                 disabled: AtomicBool::new(false),
@@ -116,7 +118,7 @@ impl Lighting {
         if pool.len() == SLOTS {
             return Ok(None);
         }
-        let slot = Arc::new(Mutex::new(Slot::new(device, size)?));
+        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some())?));
         pool.push(slot.clone());
         Ok(Some(slot))
     }
@@ -208,23 +210,38 @@ impl Lighting {
         if !scene.current(r.space.frames(), allocation(r, scene.addresses)) || !r.lists.retain_light(pair, keep.clone()) {
             return self.stock(7, "frame or allocation changed before recording", frame);
         }
+        let sample = if let Some(state) = &self.secondary {
+            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair);
+            let Some(s) = capture else {
+                return self.stock(8, "missing or changed secondary inputs", frame);
+            };
+            Some(s)
+        } else {
+            None
+        };
         let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = &sample && let Err(why) = slot.prepare_secondary(&r.device, s.verify()) {
+            self.disabled.store(true, Relaxed);
+            return self.stock(6, &why, frame);
+        }
         let mut words = found.lighting_words(size, frame as u32, exposure);
         words[15] = u32::from(missing == 0);
-        // The title already consumed the allocations for the lighting feeding
-        // this upscaler. Order the inline reads after AS writes in this list.
+        clock::part("VIPT trace");
+        // Order inline reads after the AS writes that fed this picture.
         rays::barrier(list);
         self.counts.lock().unwrap_or_else(|e| e.into_inner())[12] += 1;
-        Some(slot.record(&r.device, list, &words, reads, scene.addresses))
+        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample))
     }
 }
 
 pub(in crate::render) struct Output {
+    pub(in crate::render) secondary: Option<secondary::Sample>,
     pub(in crate::render) color: ID3D12Resource,
     pub(in crate::render) guides: rr::Guides,
 }
 
 pub(crate) struct Slot {
+    control: Option<Control>,
     size: [u32; 2],
     trace: passes::Pass,
     resolve: passes::Pass,
@@ -233,18 +250,34 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, size: [u32; 2]) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool) -> Result<Self, String> {
+        const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let trace = if secondary {
+            const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
+            passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
+        } else {
+            passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
+        };
         let rgba = || texture(device, size, FLOAT);
         Ok(Self {
+            control: None,
             size,
-            trace: passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?,
-            resolve: passes::Pass::new(device, RESOLVE, 20, 9, 5)?,
+            trace,
+            resolve: passes::Pass::new(device, if secondary { LOCAL_SUN } else { RESOLVE }, 20, 9, 5)?,
             samples: [rgba()?, rgba()?],
             result: Output {
+                secondary: None,
                 color: rgba()?,
                 guides: [rgba()?, rgba()?, rgba()?, texture(device, size, rr::FORMATS[3])?],
             },
         })
+    }
+
+    fn prepare_secondary(&mut self, device: &ID3D12Device, verify: bool) -> Result<(), String> {
+        if verify && self.control.is_none() {
+            self.control = Some(Control::new(device)?);
+        }
+        Ok(())
     }
 
     fn record(
@@ -254,6 +287,7 @@ impl Slot {
         words: &[u32; 20],
         reads: [Option<passes::Seen<'_>>; 7],
         scenes: [u64; 2],
+        sample: Option<secondary::Sample>,
     ) -> Output {
         let groups = self.size.map(|n| n.div_ceil(8));
         let [a, b] = &self.samples;
@@ -266,7 +300,20 @@ impl Slot {
         for (t, _) in rays {
             turn(list, t, Is::Home, Is::Written)
         }
-        self.trace.run_with(device, list, words, &reads, &rays, &scenes, groups);
+        if let Some(s) = &sample {
+            let p = match &mut self.control {
+                Some(control) if s.verify() => &mut control.trace,
+                _ => &mut self.trace,
+            };
+            let mut params = [0; 24];
+            params[..20].copy_from_slice(words);
+            params[20..].copy_from_slice(&s.params);
+            let [gate, data, pool] = s.buffers;
+            p.run_with(device, list, &params, &reads, &rays, &[scenes[0], scenes[1], gate, data, pool], groups);
+            if s.verify() { rays::barrier(list); }
+        } else {
+            self.trace.run_with(device, list, words, &reads, &rays, &scenes, groups);
+        }
         for (t, _) in rays {
             turn(list, t, Is::Written, Is::Read)
         }
@@ -277,17 +324,75 @@ impl Slot {
         all[..7].copy_from_slice(&reads);
         all[7] = Some(rays[0]);
         all[8] = Some(rays[1]);
+        clock::part("VIPT resolve");
         self.resolve.run(device, list, words, &all, &writes, groups);
+        if let Some((control, s)) = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify())) {
+            clock::part("VIPT single-ray control");
+            control.measure(device, list, words, &all, &writes, s);
+        } else {
+            for (t, _) in writes {
+                turn(list, t, Is::Written, Is::Home)
+            }
+        }
         for &(t, _) in all.iter().flatten() {
             turn(list, t, Is::Read, Is::Home)
         }
-        for (t, _) in writes {
-            turn(list, t, Is::Written, Is::Home)
-        }
         Output {
+            secondary: sample,
             color: self.result.color.clone(),
             guides: self.result.guides.clone(),
         }
+    }
+}
+
+/// Diagnostic only. Two 5×5 passes read back the difference caused by
+/// one off-screen sample and check all four guides before NGX sees them.
+struct Control {
+    trace: passes::Pass,
+    resolve: passes::Pass,
+    compare: passes::Pass,
+    targets: [ID3D12Resource; 5],
+}
+
+impl Control {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
+        const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
+        const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
+        let rgba = || texture(device, [5, 5], FLOAT);
+        Ok(Self {
+            trace: passes::Pass::with_buffers(device, MEASURE, 24, 7, 2, [3, 2])?,
+            resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
+            compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
+            targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],
+        })
+    }
+
+    fn measure(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        words: &[u32; 20],
+        inputs: &[Option<passes::Seen<'_>>; 9],
+        result: &[passes::Seen<'_>; 5],
+        sample: &secondary::Sample,
+    ) {
+        let control: [_; 5] = std::array::from_fn(|i| (&self.targets[i], result[i].1));
+        for (t, _) in control {
+            turn(list, t, Is::Home, Is::Written);
+        }
+        let buffers = &sample.buffers[..2];
+        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1, 1]);
+        rays::barrier(list);
+        let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
+        for &(t, _) in both.iter().flatten() {
+            turn(list, t, Is::Written, Is::Read);
+        }
+        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1, 1]);
+        for &(t, _) in both.iter().flatten() {
+            turn(list, t, Is::Read, Is::Home);
+        }
+        sample.copy(list);
     }
 }
 

@@ -43,6 +43,10 @@ use crate::d3d::err;
 use crate::system::pieces;
 use crate::title::get;
 
+#[cfg(feature = "vipt")]
+#[path = "vipt_files.rs"]
+pub(super) mod vipt_files;
+
 /// Slots of the title's records (`view_heap_layout.hlsli`: the numbers are built into the programs).
 pub(crate) const TITLE: u32 = 606_782;
 /// A view of nothing.
@@ -295,13 +299,17 @@ enum Keep {
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 50 });
+/// And how long for one the title writes again and again (a film's picture, its own small map of depths): the slot shows the one before, which
+/// is a frame old, and the next frame has it.
+const BRING_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 8 });
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
-/// the title writes itself. Above these the slot counts what came to it.
+/// the title writes itself, or has written [`COUNTED`] times since the slot shows it. Above these the slot counts what came to it.
 const COMING: u8 = 1;
 const WORTH: u8 = 2;
 const WRITTEN: u8 = 4;
-const CAME: u8 = 8;
+const OFTEN: u8 = 8;
+const CAME: u8 = 16;
 const COUNTED: u8 = u8::MAX / CAME + 1;
 
 /// A slot that shows a texture of the files' kind.
@@ -409,6 +417,8 @@ pub(crate) struct Views {
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    #[cfg(feature = "vipt")]
+    captured_files: vipt_files::Watchers,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -465,6 +475,8 @@ impl Views {
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            #[cfg(feature = "vipt")]
+            captured_files: Default::default(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -869,6 +881,10 @@ impl Views {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
         };
+        #[cfg(feature = "vipt")]
+        if matches!(before, Some(Keep::File(_))) {
+            self.captured_files.changed(slot, &before);
+        }
         drop(shard);
         if let Some(k) = before {
             self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
@@ -1436,7 +1452,8 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        self.waits[slot as usize].fetch_and(!WRITTEN, Release);
+        // (What came is counted anew: another texture, as a rule.)
+        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
             no_view();
@@ -1459,7 +1476,8 @@ impl Views {
         let waits = &self.waits[slot as usize];
         let w = waits.load(Relaxed);
         let came = (w / CAME + 1) % COUNTED * CAME;
-        waits.store(came | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+        let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+        waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1482,10 +1500,13 @@ impl Views {
         }
         let before = {
             let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-            match what {
+            let before = match what {
                 Some(t) => shard.insert(slot, Keep::File(t)),
                 None => shard.remove(&slot),
-            }
+            };
+            #[cfg(feature = "vipt")]
+            self.captured_files.changed(slot, &before);
+            before
         };
         self.waits_for(slot, coming);
         if let Some(k) = before {
@@ -1501,15 +1522,17 @@ impl Views {
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
-    /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not.
+    /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not. One the title keeps writing is no such work: it is waited
+    /// for no longer than [`BRING_AGAIN`].
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
-        let first = waits.load(Acquire) / CAME;
+        let now = waits.load(Acquire);
+        let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(BRING, &For::Slot(slot), || there(waits.load(Acquire)));
+        let came = self.files.wait(limit, &For::Slot(slot), || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
@@ -2275,6 +2298,24 @@ mod tests {
         assert_eq!((v.is_coming(54), counts()), (true, [2, 0]));
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
+        // One written again and again is waited for a short time only, and the slot shows the one before.
+        let often = || v.waits[54].load(Acquire) & OFTEN != 0;
+        assert!(!often());
+        for _ in 0..COUNTED {
+            files.memory_written(at);
+            files.settle();
+        }
+        assert!(often());
+        files.memory_written(at);
+        let began = Instant::now();
+        v.bring(54);
+        assert!((BRING_AGAIN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
+        assert_eq!((v.is_coming(54), counts(), reads(54)), (false, [2, 1], row(0)));
+        files.settle();
+        // Another texture in its place: from the beginning.
+        v.describe(54, &record(at, 1));
+        files.settle();
+        assert_eq!((often(), reads(54)), (false, row(1)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

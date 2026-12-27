@@ -3,8 +3,8 @@
 //! The view is the title's actual mode (2 first person, 0 third person); in a vehicle is
 //! `darner_input::player_in_vehicle`, read only when the two angles of that view differ.
 //!
-//! References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
-//! 83a740dc, README (nominal vertical FOV and lens scaling), and
+//! References (MIT, no code imported): ChuangHoward902's FOV-wheel study,
+//! commit 83a740dc, README (nominal vertical FOV and lens scaling), and
 //! erfet/VI-FirstPerson, 03f6642e, src/main.cpp (final frame vs feedback).
 //! The director selection and stack call site below come from the local build.
 //! See also larpcity/larp#490 for the horizontal 16:9 convention.

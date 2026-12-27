@@ -705,12 +705,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
-            if s.menu.values.is_none(){ s.menu.values=Some(super::menu_values(&s.path)); }
-            super::renew(s);
-            super::look::studio::opened(s);
-            s.menu.open = true;
-            super::set_menu_open(true);
-            s.menu.swallow = None;
+            open_now(s);
             show(s);
         }
         return true;
@@ -780,6 +775,9 @@ pub(super) fn open_now(s: &mut State) {
     s.menu.open = true;
     super::set_menu_open(true);
     s.menu.swallow = None;
+    if super::QUITS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        super::look::ask_to_quit(s);
+    }
 }
 
 pub(super) fn close(s: &mut State) {
@@ -855,7 +853,7 @@ pub(super) fn setting_about(def: &crate::panels::f1::base::game::settings::Setti
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+pub(super) fn show(s: &State) {
     super::look::show(s);
 }
 

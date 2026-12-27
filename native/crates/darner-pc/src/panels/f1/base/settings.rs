@@ -421,6 +421,7 @@ const DARNERS: &[Setting] = &[
         // value, so 0 is not one). The game clock's least step follows the cap, so the title
         // keeps time at any of them.
         choices: &[
+            c("20", 20.0),
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
@@ -643,7 +644,7 @@ const DARNERS: &[Setting] = &[
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
+        about: "Only for NVIDIA cards with Resizable BAR on. Lets the processor write straight into the card's memory through NVIDIA's driver where Windows doesn't offer that: on Windows older than 11 24H2, or for a card Windows leaves out, such as an RTX 20. Does nothing where Windows already offers it. Off by default; takes effect at the next start.",
         target: Target::NvapiCvv,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),

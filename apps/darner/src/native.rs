@@ -14,6 +14,7 @@
 //! - what this card's driver makes of the pipelines goes into the cache folder before the first play ([`prepare`]).
 //!
 //! Files the game itself lacks are named before all that, and the player decides ([`files`]).
+//! None of that can be put there while an earlier game has not ended; where that would leave out a new version, the player is asked to end it ([`still`]).
 //! Where any of this cannot be, the game does not start, and the player is told why.
 
 mod card;
@@ -23,6 +24,7 @@ mod making;
 mod parts;
 mod prepare;
 mod programs;
+mod still;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -137,7 +139,13 @@ fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &
     let named = |what: &str| log.map(|log| log.with_file_name(format!("{}-{what}.log", log.file_stem().unwrap_or_default().to_string_lossy())));
     let job = prepare::Job { program: program.clone(), threads, log: named("native-pipelines"), card, cache: config.cache_dir.clone() };
     // (Closed a moment ago, it is still there for a little. All that is done before play would be left out.)
-    if gone(&program, CLOSING) {
+    let renew = gone(&program, CLOSING)
+        || match still::ask(&program, parts::outdated(folder, parts::PARTS)) {
+            still::Then::Renew => true,
+            still::Then::Old => false,
+            still::Then::Nothing => return Ok(()),
+        };
+    if renew {
         // (Before the long work, so that nobody has to wait for the question; so is the next.)
         if !files::go_on(game, folder) {
             return Ok(());

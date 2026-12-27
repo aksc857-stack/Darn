@@ -254,6 +254,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_VEHICLE_AUTO_CENTER"),
     },
     Start {
+        key: "gas_rise",
+        store: Store::Controls,
+        values: &[("0", "menu.choice.off"), ("250", "0.25 s"), ("500", "0.5 s"), ("750", "0.75 s"), ("1000", "1 s"), ("1500", "1.5 s"), ("2000", "2 s")],
+        first: None,
+    },
+    Start {
         key: "sensitivity",
         store: Store::Controls,
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
@@ -302,6 +308,7 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("auto", "menu.choice.auto"),
+            ("nomouse", "look.prompts.no_mouse"),
             ("xbox", "Xbox"),
             ("playstation", "PlayStation"),
             ("nintendo", "Nintendo"),
@@ -322,6 +329,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ds_brake_trigger", store: Store::Menu, values: OWN_TRIGGER_STRENGTHS, first: None },
     Start { key: "ds_gas_trigger", store: Store::Menu, values: OWN_TRIGGER_STRENGTHS, first: None },
     Start { key: "ds_stiffness", store: Store::Menu, values: &[("off", "menu.choice.off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"), ("10", "10")], first: None },
+    Start { key: "ds_speed_limiter", store: Store::Menu, values: OFF_ON, first: None },
     Start {
         key: "ds_lightbar",
         store: Store::Menu,
@@ -561,6 +569,25 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_TEXSPK_PASS_MS"),
     },
     Start {
+        key: "host_cache",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("0", "menu.choice.off"),
+            ("256", "256 MB"),
+            ("512", "512 MB"),
+            ("1024", "1 GB"),
+            ("2048", "2 GB"),
+            ("3072", "3 GB"),
+            ("4096", "4 GB"),
+            ("6144", "6 GB"),
+            ("8192", "8 GB"),
+            ("12288", "12 GB"),
+            ("16384", "16 GB"),
+        ],
+        first: None,
+    },
+    Start {
         key: "ram_trim",
         store: Store::Menu,
         values: &[
@@ -607,6 +634,9 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "movie_gate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_MOVIE_GATE") },
     // The words over the picture when the view changes (`crate::settings::change_first_person`).
     Start { key: "view_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
+    Start { key: "view_key", store: Store::Menu, values: ON_OFF, first: None },
+    // The small window while the picture waits for shaders (`crate::panels::building`).
+    Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_CUTSCENE_GATE") },
     Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FORCE_MFG_RTX40") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("DARNER_ADVISOR") },
@@ -696,6 +726,7 @@ pub(super) const STARTS: &[Start] = &[
             ("16:10", "16:10 (2304 × 1440)"),
             ("21:9", "21:9 (3440 × 1440)"),
             ("32:9", "32:9 (5120 × 1440)"),
+            ("3:2", "3:2 (2160 × 1440)"),
             ("4:3", "4:3 (1920 × 1440)"),
         ],
         first: Some("DARNER_ASPECT"),
@@ -731,6 +762,19 @@ pub(super) const STARTS: &[Start] = &[
             ("#4", "look.start.adapter.card4"),
         ],
         first: Some("DARNER_ADAPTER"),
+    },
+    // Which screen the window opens on (`crate::system::screens`).
+    Start {
+        key: "monitor",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.choice.auto"),
+            ("#1", "look.start.monitor.one"),
+            ("#2", "look.start.monitor.one"),
+            ("#3", "look.start.monitor.one"),
+            ("#4", "look.start.monitor.one"),
+        ],
+        first: None,
     },
     Start {
         key: "sharpener",
@@ -806,11 +850,11 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "thin", store: Store::Menu, values: ON_OFF, first: Some("DARNER_THIN") },
     Start { key: "join_parts", store: Store::Menu, values: &[("8", "8"), ("1", "look.advanced.join_parts_off")], first: Some("DARNER_JOIN_PARTS") },
     Start { key: "async_submit", store: Store::Menu, values: OFF_ON, first: Some("DARNER_ASYNC_SUBMIT") },
-    // The base's added recording threads: its default (the most the build allows) stays.
+    // The base's added recording threads: by default half of the processor's, 6 to 8.
     Start {
         key: "recording_threads",
         store: Store::Menu,
-        values: &[("", "look.advanced.threads_most"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
+        values: &[("", "menu.choice.auto"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
         first: Some("DARNER_RECORDING_THREADS"),
     },
     Start { key: "bake_flush_narrow", store: Store::Menu, values: ON_OFF, first: Some("DARNER_BAKE_FLUSH_NARROW") },
@@ -903,6 +947,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
             }
             "invert_y" => return usize::from(mouse::look_invert_y()),
             "lt_strength" | "rt_strength" | "strength_step" => return nearest(o, strength_now(o.key)),
+            "gas_rise" => return nearest(o, f32::from(mouse::gas_rise())),
             key if key.starts_with("vibration_") || key == "trigger_vibration_strength" => {
                 return vibration_now(o, key);
             }
@@ -1115,6 +1160,8 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "cutscene_bars",
     "cutscene_gate",
     "view_notice",
+    "view_key",
+    "building_notice",
     "pace",
     "screenshot_folder",
     "pause_idle",
@@ -1253,6 +1300,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                     mouse::set_vibration_option(key, value)
                 }
                 "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()),
+                "gas_rise" => mouse::set_gas_rise(value.parse().unwrap_or(0)),
                 "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(
                     mouse::AutoCenterMode::parse(value).unwrap_or(mouse::AutoCenterMode::On)),
                 _ => return,
@@ -1321,8 +1369,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::engine::cutscene_bars::show(value == "1");
         return;
     }
+    if o.key == "building_notice" {
+        crate::panels::building::tell(value == "1");
+        return;
+    }
     if o.key == "view_notice" {
         crate::settings::say_the_view(value == "1");
+        return;
+    }
+    if o.key == "view_key" {
+        crate::settings::let_f7(value == "1");
         return;
     }
     if o.key == "cutscene_gate" {
@@ -1364,33 +1420,64 @@ pub(super) fn restart() -> bool {
     restart_then(None)
 }
 
-/// Whether Intel's files are on their way ([`fetch_xess_and_restart`]).
-static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Files of somebody else's that a choice in the menu needs, and that `darner.exe` fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Files {
+    Amd,
+    Intel,
+}
 
-pub(super) fn fetches_xess() -> bool {
+impl Files {
+    /// The restart that fetches them first.
+    pub(super) const fn restart(self) -> &'static str {
+        match self {
+            Files::Amd => "look.fetch_fsr",
+            Files::Intel => "look.fetch_xess",
+        }
+    }
+
+    pub(super) fn of(restart: &str) -> Option<Files> {
+        [Files::Amd, Files::Intel].into_iter().find(|files| files.restart() == restart)
+    }
+
+    /// Whether that was tried in this run, and nothing came of it.
+    pub(super) fn failed(self) -> bool {
+        FETCH_FAILED[self as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Whether files are on their way ([`fetch_and_restart`]), and by kind whether that came to nothing.
+static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FETCH_FAILED: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+pub(super) fn fetches() -> bool {
     FETCHING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Has Intel's files for XeSS fetched behind the game and starts it again once they are there. Without them it goes on, and the player is told.
+/// Has the files fetched behind the game and starts it again once they are there. Without them it goes on, and the player is told.
 /// False if there is nobody to do it.
-pub(super) fn fetch_xess_and_restart() -> bool {
+pub(super) fn fetch_and_restart(files: Files) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if FETCHING.swap(true, Relaxed) {
         return true;
     }
-    let work = || {
-        let said = crate::render::xess::fetch();
+    let work = move || {
+        let (said, name) = match files {
+            Files::Amd => (crate::render::fsr::fetch(), "FSR"),
+            Files::Intel => (crate::render::xess::fetch(), "XeSS"),
+        };
         match &said {
-            Ok(()) => tracing::info!("settings       menu: Intel's files for XeSS were fetched"),
-            Err(why) => tracing::warn!("settings       menu: Intel's files for XeSS were not fetched: {why}"),
+            Ok(()) => tracing::info!("settings       menu: the files for {name} were fetched"),
+            Err(why) => tracing::warn!("settings       menu: the files for {name} were not fetched: {why}"),
         }
+        FETCH_FAILED[files as usize].store(said.is_err(), Relaxed);
         FETCHING.store(false, Relaxed);
         if said.is_err() || !restart() {
-            let key = if said.is_err() { "look.fetch_xess.failed" } else { "look.save_restart.failed" };
-            crate::panels::lasting_notice("XeSS", crate::panels::f1::base::core::i18n::text(key));
+            let key = if said.is_err() { format!("{}.failed", files.restart()) } else { "look.save_restart.failed".to_owned() };
+            crate::panels::lasting_notice(name, crate::panels::f1::base::core::i18n::text(&key));
         }
     };
-    let begun = std::thread::Builder::new().name("fetches XeSS".into()).spawn(work).is_ok();
+    let begun = std::thread::Builder::new().name("fetches files".into()).spawn(work).is_ok();
     if !begun {
         FETCHING.store(false, Relaxed);
     }

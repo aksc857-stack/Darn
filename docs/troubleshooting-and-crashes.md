@@ -32,7 +32,7 @@ Both are in the Darner folder: `%LOCALAPPDATA%\darner`, unless you picked anothe
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
 - **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up.
-  - **Fix:** the start sets it for you. With the heap below 1024 MiB, darner raises it to 2048 MiB (Windows asks for an administrator's yes) and starts again. If you answered no, a `nv-heap-declined` file in the Darner folder stops further tries: delete it, or set **F1 > Memory > NVIDIA shader heap** (it also asks for Administrator rights; takes effect at the next start).
+  - **Fix:** the start sets it for you. With the heap below 1024 MiB, darner raises it to 2048 MiB, or 1024 MiB on an 8 GB card (Windows asks for an administrator's yes) and starts again. If you answered no, a `nv-heap-declined` file in the Darner folder stops further tries: delete it, or set **F1 > Memory > NVIDIA shader heap** (it also asks for Administrator rights; takes effect at the next start).
   - By hand, from **PowerShell as Administrator**:
     ```powershell
     & "C:\path\to\game\darner.exe" nv-profile --mb 2048

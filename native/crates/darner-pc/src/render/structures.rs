@@ -2,6 +2,7 @@
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
+use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
@@ -50,6 +51,8 @@ struct Batch {
 }
 
 struct Build {
+    #[cfg(feature = "vipt")]
+    top: Option<secondary::Build>,
     to: u64,
     of: Inputs,
     again: bool,
@@ -185,7 +188,11 @@ impl Recorder {
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
-                    r.why(&why);
+                    if r.rays.at(job.to).is_none() {
+                        r.why_of(&why, || format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" }));
+                    } else {
+                        r.why(&why);
+                    }
                     // Rays may come to it nevertheless: then there is nothing in it.
                     if let Some((room, None)) = r.rays.at(job.to)
                         && room >= r.rays.least
@@ -240,7 +247,15 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        self.reach("a ray structure's input", address, len);
+        if address != 0 && !space.backed(address, len) && pieces::around(address as usize).is_none() {
+            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
+            if let Err(why) = space.copy_for_now(address, len) {
+                self.shared().why_of("a ray structure's input is gone", || why.clone());
+                return 0;
+            }
+        } else {
+            self.reach("a ray structure's input", address, len);
+        }
         space.va(address)
     }
 
@@ -299,7 +314,11 @@ impl Recorder {
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        let mut build = Build {
+            #[cfg(feature = "vipt")]
+            top: None,
+            to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None,
+        };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         #[cfg(feature = "vipt")]
@@ -314,6 +333,19 @@ impl Recorder {
             small: again && before.is_some_and(|b| b.small),
         };
         let place = all.built(job.to, is, kept, top);
+        #[cfg(feature = "vipt")]
+        if top && let Some(state) = r.lighting.as_ref().and_then(|l| l.secondary.as_ref()) {
+            if self.compute_queue {
+                // This slice only proves ordering on the one direct queue.
+                state.lock().unwrap_or_else(|e| e.into_inner()).async_top = true;
+            } else {
+                // 'is' still carries the serial of this build. Rays::built
+                // preserves a separate, stable allocation ID in the renderer.
+                build.top = Some(secondary::Build {
+                    address: job.to, frame: r.space.frames(), serial: is.allocation, place, count: job.of.count,
+                });
+            }
+        }
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -438,8 +470,13 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
+            let counts = &r.rays.counts;
+            counts.bench_bytes.fetch_add(bytes, Relaxed);
             if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+                counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.no_longer(old.buffer);
+            } else {
+                counts.benches.fetch_add(1, Relaxed);
             }
         }
         Ok(())
@@ -509,6 +546,10 @@ impl Recorder {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                #[cfg(feature = "vipt")]
+                if let (Some(top), Some(open)) = (b.top, &self.open) {
+                    r.lists.secondary_build(open.number, top);
+                }
             }
             rays::barrier(&list);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {

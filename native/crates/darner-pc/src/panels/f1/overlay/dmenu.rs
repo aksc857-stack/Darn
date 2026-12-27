@@ -1818,24 +1818,27 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
             let m = &bar.menus[i];
             format!("{} {}", m.prefix.clone().unwrap_or_default(), m.label)
         });
-        let mut buttons: Vec<(Hit, f32, f32, String, f32)> = Vec::with_capacity(5);
-        // The column: the profile and More on the upper line, Close and Save under them.
+        let mut buttons: Vec<(Hit, f32, f32, String, f32)> = Vec::with_capacity(7);
+        // The column: the profile, the save data and More on the upper line; Close, the zip and Save under them.
         let (t1, t2) = (g.menus_top, g.bar_top);
         let at = |x0: f32, x1: f32, dx0: f32, dx1: f32| if g.dock { (dx0, dx1) } else { (x0, x1) };
         if let (Some(i), Some(label)) = (profile, profile_label) {
-            let (x0, x1) = at(28., 300., 24., 206.);
+            let (x0, x1) = at(28., 240., 24., 206.);
             buttons.push((Hit::Bar(BarSpot::Menu(i)), x0, x1, label, t1));
         }
         // Save data (import, export) as a button of its own (Albagon, 12-17).
         if let Some(i) = bar.save_data.filter(|&i| i < bar.menus.len()) {
-            let (x0, x1) = at(310., 480., 214., 372.);
+            let (x0, x1) = at(248., 398., 214., 372.);
             buttons.push((Hit::Bar(BarSpot::Menu(i)), x0, x1, bar.menus[i].label.clone(), t1));
         }
-        let (x0, x1) = at(490., 680., 380., w - 24.);
+        // The logs' zip too: players asked for it by a helper didn't find it at the end of Advanced.
+        let (x0, x1) = at(406., 512., 128., 232.);
+        buttons.push((Hit::Bar(BarSpot::Zip), x0, x1, "Zip logs".to_owned(), if g.dock { t2 } else { t1 }));
+        let (x0, x1) = at(520., 680., 380., w - 24.);
         buttons.push((Hit::More, x0, x1, "More actions".to_owned(), t1));
-        let (x0, x1) = at(700., 830., 24., 160.);
+        let (x0, x1) = at(700., 830., 24., 120.);
         buttons.push((Hit::Bar(BarSpot::Close), x0, x1, "Close".to_owned(), t2));
-        let (x0, x1) = at(840., 1098., 170., w - 78.);
+        let (x0, x1) = at(840., 1098., 240., w - 78.);
         buttons.push((Hit::Bar(BarSpot::Save), x0, x1, "Save changes".to_owned(), t2));
         let (x0, x1) = at(1102., 1152., w - 74., w - 24.);
         buttons.push((Hit::Bar(BarSpot::SaveMore), x0, x1, String::new(), t2));

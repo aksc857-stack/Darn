@@ -1,5 +1,5 @@
-//! Private, opt-in near-scene diagnostic. See NOTICE.md for the experimental
-//! adaptation (GPL-3.0-or-later) of full_pt.rs:491-501 and
+//! Private, opt-in near-scene diagnostic. noasden/VIPT v0.3.4 (GPL-3.0,
+//! 4d0d78e00983d2db87663c92fe5574123bb2f235), full_pt.rs:491-501 and
 //! full_pt/trace.hlsl:251-262. No pass suppression, material or history path.
 //! Build darner-native with --features darner-pc/vipt-probe and set
 //! DARNER_VIPT_PROBE=1 for the experiment. Remove the switch with the experiment.

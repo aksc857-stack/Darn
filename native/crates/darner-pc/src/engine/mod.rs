@@ -13,10 +13,12 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod fast_sim;
 pub mod first_person;
 mod instance_list;
 pub(crate) mod jobs;
 pub mod map_cursor;
+pub(crate) mod object_room;
 pub(crate) mod order;
 pub mod rain;
 mod rain_range;
@@ -67,6 +69,22 @@ unsafe fn change(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) ->
     unsafe { darner_loader::patch(base + rva, old, new) }.map_err(|e| format!("the engine: {what} at +{rva:#x}: {e}"))
 }
 
+/// The same for what only keeps the engine from an error of its own, and on which nothing else of ours rests. Where a mod has changed the place already
+/// (some mend the same errors), its change stays, and the game starts.
+///
+/// # Safety
+/// As [`change`].
+unsafe fn mend(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) -> Result<(), String> {
+    // SAFETY: by contract; the bytes are compared.
+    match unsafe { darner_loader::patch(base + rva, old, new) } {
+        Err(darner_loader::DetourError::OtherCode(_)) => {
+            tracing::warn!("the engine: {what}: something, a mod perhaps, has changed the place at +{rva:#x} before us; that stays, ours is left out");
+            Ok(())
+        }
+        done => done.map_err(|e| format!("the engine: {what} at +{rva:#x}: {e}")),
+    }
+}
+
 /// The calling thread's block of the program's thread-local data (nought: it has none).
 pub(crate) fn thread_block() -> usize {
     let array: usize;
@@ -103,6 +121,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         weathers::install(base)?;
         requests::install(base)?;
         uploads::install(base)?;
+        object_room::install(base)?;
         shared_shader::install(base)?;
     }
     cutscene_bars::install(base);
@@ -112,6 +131,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
+    // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
+    unsafe { fast_sim::install(base)? };
     // (These two only if they are asked for: `DARNER_WEATHER_FIX=1`, `DARNER_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

@@ -124,7 +124,10 @@ pub(super) fn exe_path(buf: &mut [u8]) -> &[u8] {
 /// Whether Linux lists a PlayStation controller (DualShock 4, DualSense, DualSense Edge) among its
 /// HID devices: `HID_ID=bus:vendor:product` in `/sys/class/hidraw/hidrawN/device/uevent`. For hosts
 /// on Linux that have no Windows device list (PengVIn) or don't show the controller's maker (Wine).
-pub fn sony_pad_in_sysfs() -> bool {
+///
+/// `read` puts what the file at a null-terminated path has into the buffer and says how much that
+/// was: [`read_directly`], or under Wine the Windows functions.
+pub fn sony_pad_in_sysfs(read: impl Fn(&[u8], &mut [u8]) -> Option<usize>) -> bool {
     (0..32u8).any(|i| {
         let mut path = *b"/sys/class/hidraw/hidraw\0\0\0/device/uevent\0";
         let tail = b"/device/uevent\0";
@@ -136,18 +139,28 @@ pub fn sony_pad_in_sysfs() -> bool {
         path[at] = b'0' + i % 10;
         path[at + 1..at + 1 + tail.len()].copy_from_slice(tail);
         let mut buf = [0u8; 512];
-        // SAFETY: a null-terminated path; reads go into our own buffer.
-        let n = unsafe {
-            let fd = syscall(SYS_OPEN, [path.as_ptr() as usize, 0x80000, 0, 0, 0, 0]);
-            if fd < 0 {
-                return false;
-            }
-            let n = syscall(SYS_READ, [fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]);
-            close(fd as i32);
-            n
-        };
-        n > 0 && uevent_is_sony_pad(&buf[..n as usize])
+        let end = path.iter().position(|&c| c == 0).map_or(path.len(), |z| z + 1);
+        read(&path[..end], &mut buf).is_some_and(|n| uevent_is_sony_pad(&buf[..n.min(buf.len())]))
     })
+}
+
+/// Reads a file by Linux's own system calls. Never under Wine: there a system call out of a Windows
+/// program is taken for one of Windows' (the game ended at the first button of a controller).
+pub fn read_directly(path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    if path.last() != Some(&0) {
+        return None;
+    }
+    // SAFETY: a null-terminated path; reads go into the caller's buffer.
+    let n = unsafe {
+        let fd = syscall(SYS_OPEN, [path.as_ptr() as usize, 0x80000, 0, 0, 0, 0]);
+        if fd < 0 {
+            return None;
+        }
+        let n = syscall(SYS_READ, [fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]);
+        close(fd as i32);
+        n
+    };
+    usize::try_from(n).ok().filter(|&n| n > 0)
 }
 
 /// A uevent's `HID_ID=0003:0000054C:00000CE6` line names a PlayStation controller.

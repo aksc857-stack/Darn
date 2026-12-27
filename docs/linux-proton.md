@@ -13,6 +13,13 @@ Tested on v2026.12.14.08 with an NVIDIA RTX 5080 (driver 620.85), Arch Linux, Pr
    ```
    The game's driver shader cache is about 1.7 GB, over the driver's default limit (about 1 GB). Without this the
    driver can drop it and every start compiles again. 4294967295 is the largest value the driver reads.
+   That limit counts for everything in the folder, and all your games share one. If every start still compiles again, look
+   how large the folder is (`du -sh ~/.cache/nvidia`): near 4.3 GB, give Darner one of its own. Make it first
+   (`mkdir -p ~/.cache/darner-nvidia`), then, with your own name:
+   ```
+   __GL_SHADER_DISK_CACHE_PATH=/home/<name>/.cache/darner-nvidia __GL_SHADER_DISK_CACHE_SIZE=4294967295 %command%
+   ```
+   The first start with it compiles once more. (One player's starts went from minutes of compiling to under 3 seconds that way.)
 5. **Compatibility** (Properties > Compatibility): tick "Force the use of a specific Steam Play compatibility tool"
    and pick **Proton Experimental**.
 6. **Play.** The first start preloads every shader in its window (about 20 minutes on a fast CPU). Let it finish.

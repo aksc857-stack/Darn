@@ -145,6 +145,8 @@ fn set(event: usize) -> bool {
 /// A list and the memory its commands are in.
 struct Pair {
     #[cfg(feature = "vipt")]
+    secondary: super::recorder::secondary::Commands,
+    #[cfg(feature = "vipt")]
     light: Option<Arc<Mutex<super::recorder::lighting::Slot>>>,
     #[cfg(feature = "vipt-probe")]
     probe: Option<super::recorder::vipt::Sample>,
@@ -160,6 +162,8 @@ struct Pair {
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
+    #[cfg(feature = "vipt")]
+    secondary: super::recorder::secondary::History,
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
@@ -259,12 +263,17 @@ impl Submission {
         for order in orders {
             match order {
                 Order::Run(open) => {
+                    let list = open.list.cast::<ID3D12CommandList>();
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
+                        #[cfg(feature = "vipt")]
+                        if which == 0 && pair.kind == card.kind && list.is_ok() {
+                            pair.secondary.execute(&mut g.secondary);
+                        }
                         pair.kind
                     };
-                    match open.list.cast::<ID3D12CommandList>() {
+                    match list {
                         Ok(list) if kind == card.kind => {
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
@@ -434,6 +443,8 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize, _completed: bool) {
+        #[cfg(feature = "vipt")]
+        let secondary;
         #[cfg(feature = "vipt-probe")]
         let sample;
         #[cfg(feature = "vipt")]
@@ -443,6 +454,7 @@ impl Submission {
             #[cfg(feature = "vipt")]
             {
                 _keep = pair.light.take();
+                secondary = pair.secondary.retire();
             }
             #[cfg(feature = "vipt-probe")]
             {
@@ -452,6 +464,10 @@ impl Submission {
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
             pair.kind
         };
+        #[cfg(feature = "vipt")]
+        if _completed && let Some(s) = secondary {
+            s.completed();
+        }
         #[cfg(feature = "vipt-probe")]
         if _completed && let Some(sample) = sample {
             sample.landed();
@@ -549,6 +565,21 @@ impl Submission {
 
 impl Lists for Submission {
     #[cfg(feature = "vipt")]
+    fn retain_secondary(&self, number: usize, keep: super::recorder::secondary::Hold) -> bool {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        pair.begun && !pair.sent && pair.kind == 0 && pair.secondary.retain(keep)
+    }
+
+    #[cfg(feature = "vipt")]
+    fn secondary_build(&self, number: usize, build: super::recorder::secondary::Build) {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        if pair.begun && !pair.sent && pair.kind == 0 {
+            pair.secondary.builds.push(build);
+        }
+    }
+    #[cfg(feature = "vipt")]
     fn retain_light(&self, number: usize, slot: Arc<Mutex<super::recorder::lighting::Slot>>) -> bool {
         let mut pairs = lock(&self.pairs);
         let pair = &mut pairs[number];
@@ -604,6 +635,8 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair {
+            #[cfg(feature = "vipt")]
+            secondary: Default::default(),
             #[cfg(feature = "vipt-probe")]
             probe: None,
             #[cfg(feature = "vipt")]

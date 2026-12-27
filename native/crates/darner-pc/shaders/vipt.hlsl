@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Experimental adaptation of intersect1 and intersect from full_pt/trace.hlsl.
-// See NOTICE.md for the source revision and permission.
+// Adapted from noasden/VIPT v0.3.4, 4d0d78e00983d2db87663c92fe5574123bb2f235,
+// crates/larp-gpu/src/full_pt/trace.hlsl (intersect1, intersect).
 // Diagnostic only. Trace the near structures independently, treat triangles as
 // opaque instead of evaluating materials, and keep both distances. No far scene.
 cbuffer Frame : register(b0) {
