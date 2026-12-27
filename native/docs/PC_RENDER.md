@@ -441,7 +441,7 @@ gives its textures back and they come again into the card. 2 GiB of the PC's mem
 "N MiB of heaps beside the card".
 
 It can cost more than it saves. On an RTX 3060 Ti (8 GB, 7.1 of them for the game; 32 GB in the PC; 2560x1440, DLSS Quality, frame generation 2x) a car drove itself
-through Vice City for 14 minutes, four times, off, on, on, off: 24.4 and 24.9 frames a second without it, 18.3 and 18.1 with it, and 12 and 14 frames of 100 ms or more
+through the city for 14 minutes, four times, off, on, on, off: 24.4 and 24.9 frames a second without it, 18.3 and 18.1 with it, and 12 and 14 frames of 100 ms or more
 against 55 and 66. With it 1.1 to 1.4 GiB of the textures lay in the PC's memory and the card was never over what Windows gives; without it, about a fifth of the time.
 
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
