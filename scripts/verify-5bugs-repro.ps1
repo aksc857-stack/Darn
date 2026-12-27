@@ -14,16 +14,22 @@ $ErrorActionPreference = "Stop"
 $wsRoot    = "C:\Users\paale\Downloads\GTA.6.Recomp-InsaneRamZes"
 $repoRoot  = Join-Path $wsRoot "Darner-rtxpt-v2"
 $gameRoot  = Join-Path $wsRoot "Game"
-$darnerExe = Join-Path $repoRoot "target\release\darner.exe"
-$gameExe   = Join-Path $gameRoot "game_scarlett_master.exe"
+$darnerExe = Join-Path $gameRoot "native\darner.exe"
+$nativeDir = Join-Path $gameRoot "native"
 $dxilDir12 = Join-Path $repoRoot "target\rtxpt-v2-shaders-dxr12"
 $workDir   = Join-Path $gameRoot (".tmp\rtxpt-repro-5bugs-" + $Tag)
 $tmpData   = Join-Path $workDir "data"
 $testHome  = Join-Path $gameRoot ".tmp\rtxpt-test-home"
 $cacheDir  = Join-Path $env:LOCALAPPDATA "darner\cache-next"
 if (-not (Test-Path $cacheDir)) { $cacheDir = Join-Path $env:LOCALAPPDATA "darner\cache" }
-$dlssDir   = Join-Path $env:LOCALAPPDATA "darner\nvidia-sdk\Streamline\bin\x64"
-if (-not (Test-Path $dlssDir)) { $dlssDir = Join-Path $gameRoot "nvidia-rt\Streamline\bin\x64" }
+$rrDebugDir = Join-Path $gameRoot ".tmp\dlss-rr-debug"
+$dlssDir   = if (Test-Path (Join-Path $rrDebugDir "nvngx_dlssd.dll")) {
+    $rrDebugDir
+} else {
+    $d = Join-Path $env:LOCALAPPDATA "darner\nvidia-sdk\Streamline\bin\x64"
+    if (-not (Test-Path $d)) { $d = Join-Path $gameRoot "nvidia-rt\Streamline\bin\x64" }
+    $d
+}
 $profSrc   = Join-Path $gameRoot ".tmp\rtxpt-clean-saves\0009000000000001\00000000-0000-0000-0000-00007952987a\SettingsProfileSettings~0b4e25fca06268d0"
 $ch2Saves  = Join-Path $wsRoot "Chapter 2 - Can control both characters\saves"
 
@@ -54,20 +60,24 @@ $errPath  = Join-Path $workDir "repro.err.log"
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $darnerExe
-$psi.Arguments = "run --execute `"$gameExe`""
-$psi.WorkingDirectory = $gameRoot
+$psi.Arguments = ""
+$psi.WorkingDirectory = $nativeDir
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 
+$psi.EnvironmentVariables.Remove("DARNER_ENGINE")
+$psi.EnvironmentVariables["DARNER_GAME_DIR"] = $gameRoot
 $psi.EnvironmentVariables["DARNER_HOME"] = $testHome
 $psi.EnvironmentVariables["DARNER_DATA_DIR"] = $tmpData
 if (Test-Path $cacheDir) { $psi.EnvironmentVariables["DARNER_CACHE_DIR"] = $cacheDir }
 $psi.EnvironmentVariables["DARNER_FIRST_START_PRELOAD"] = "0"
 $psi.EnvironmentVariables["DARNER_WARM_SHARED"] = "0"
 $psi.EnvironmentVariables.Remove("DARNER_GPU_UPLOAD")
-$psi.EnvironmentVariables["DARNER_FRAME_RATE"] = "unlimited"
+$psi.EnvironmentVariables["DARNER_FRAME_RATE"] = "1000"
+$psi.EnvironmentVariables["DARNER_SKIP_START"] = "1"
+$psi.EnvironmentVariables["DARNER_SKIP_INTRO"] = "2"
 $psi.EnvironmentVariables["DARNER_POSTFX_GRID"] = "1"
 $psi.EnvironmentVariables["DARNER_RR"] = "1"
 $psi.EnvironmentVariables["DARNER_UPSCALER"] = "dlss"
@@ -140,14 +150,12 @@ try {
     $seq++
 
     # 2. BUG 1 (frosted window boiling), BUG 2 (microwave white outline), BUG 4 (kitchen lamp shape):
-    #    Freeze time at kitchen view for exact pixel-aligned NEE-AT / Stock / Reference + 8-frame flicker + binary dumps
+    #    Keep LIVE (unfrozen) at kitchen view for real temporal boiling + NEE-AT / Stock / Reference + 8-frame flicker!
     $null = Send-Batch -Proc $proc -Seq $seq -Sec 120 -Lines @(
-        "freeze on",
         "profile neeat",
         "wait 35",
         "shot $(Join-Path $workDir 'kitchen_neeat.png')",
-        "flicker 8 $(Join-Path $workDir 'flicker_neeat')",
-        "dump $(Join-Path $workDir 'dump_neeat')"
+        "flicker 8 $(Join-Path $workDir 'flicker_neeat')"
     )
     $seq++
 
@@ -155,16 +163,14 @@ try {
         "profile stock",
         "wait 45",
         "shot $(Join-Path $workDir 'kitchen_stock.png')",
-        "flicker 8 $(Join-Path $workDir 'flicker_stock')",
-        "dump $(Join-Path $workDir 'dump_stock')"
+        "flicker 8 $(Join-Path $workDir 'flicker_stock')"
     )
     $seq++
 
     $null = Send-Batch -Proc $proc -Seq $seq -Sec 180 -Lines @(
         "profile reference",
         "wait 18",
-        "shot $(Join-Path $workDir 'kitchen_ref.png')",
-        "freeze off"
+        "shot $(Join-Path $workDir 'kitchen_ref.png')"
     )
     $seq++
 
