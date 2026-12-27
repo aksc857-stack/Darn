@@ -1,0 +1,429 @@
+//! One-bounce local experiment for the Native DLSS-RR path. Only bindings
+//! are captured at screen probe trace; writes and consumption are on the
+//! very same aside list as NGX. No CPU readback or per-frame diagnostics.
+use super::*;
+use crate::render::{
+    desc::Stage,
+    passes::{self, Is, plain, texture, turn},
+    rays,
+};
+
+const TRACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_TRACE.dxil"));
+const RESOLVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RESOLVE.dxil"));
+const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const SLOTS: usize = 4;
+
+pub(super) fn requested() -> bool {
+    std::env::var_os("DARNER_VIPT").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+#[derive(Clone, Copy)]
+struct Scenes {
+    frame: u64,
+    addresses: [u64; 2],
+    allocations: [u64; 2],
+}
+
+impl Scenes {
+    fn current(self, frame: u64, allocations: [u64; 2]) -> bool {
+        self.frame == frame && !allocations.contains(&0) && self.allocations == allocations
+    }
+}
+
+fn allocation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
+    addresses.map(|a| r.rays.at(a).and_then(|(_, b)| b).map_or(0, |b| if b.instances > 0 { b.allocation } else { 0 }))
+}
+
+pub(in crate::render) struct Lighting {
+    pub(super) secondary: Option<Mutex<secondary::State>>,
+    scenes: Mutex<Option<Scenes>>,
+    pool: Mutex<Vec<Arc<Mutex<Slot>>>>,
+    disabled: AtomicBool,
+    reasons: AtomicU64,
+    counts: Mutex<[u32; 13]>,
+    made: AtomicU64,
+    exercise: bool,
+}
+
+impl Lighting {
+    pub(super) fn enabled() -> Option<Box<Self>> {
+        requested().then(|| {
+            let exercise = std::env::var_os("DARNER_VIPT_TEST_RESET").as_deref() == Some(std::ffi::OsStr::new("1"));
+            tracing::info!("VIPT lighting: requested, requires current near TLAS and RR, reset test={exercise}");
+            Box::new(Self {
+                secondary: secondary::State::enabled(),
+                scenes: Mutex::default(),
+                pool: Mutex::default(),
+                disabled: AtomicBool::new(false),
+                reasons: AtomicU64::new(0),
+                counts: Mutex::default(),
+                made: AtomicU64::new(0),
+                exercise,
+            })
+        })
+    }
+
+    pub(super) fn capture(&self, r: &Renderer, plan: &Plan, set: &Set) {
+        let frame = r.space.frames();
+        let mut saved = self.scenes.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.is_some_and(|s| s.frame > frame) {
+            return;
+        }
+        *saved = None;
+        let [stage] = &plan.stages[..] else { return };
+        if stage.stage != Stage::Compute || !r.rays.on() {
+            return;
+        }
+        let Some((addresses, _)) = vipt::near(&stage.structures, set, r.rays.nothing, |address| Some(r.rays.at(address)?.1?.instances)) else {
+            return;
+        };
+        *saved = Some(Scenes {
+            frame,
+            addresses,
+            allocations: allocation(r, addresses),
+        });
+    }
+
+    fn stock(&self, reason: u32, why: &str, frame: u64) -> Option<Output> {
+        if reason == 5 || reason == 7 {
+            self.counts.lock().unwrap_or_else(|e| e.into_inner())[if reason == 5 { 10 } else { 11 }] += 1;
+        }
+        if self.reasons.fetch_or(1 << reason, Relaxed) & (1 << reason) == 0 {
+            tracing::info!("VIPT lighting: stock frame={frame} reason={why}");
+        }
+        None
+    }
+
+    pub(in crate::render) fn refused(&self) {
+        self.disabled.store(true, Relaxed);
+        tracing::warn!("VIPT lighting: RR refused private inputs, restoring stock");
+    }
+
+    pub(in crate::render) fn accepted(&self, frame: u64, render: [u32; 2], reset: bool) {
+        let n = self.made.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n % 300 == 0 || (reset && self.exercise) {
+            tracing::info!(
+                "VIPT lighting: RR accepted PT color, diffuse, specular, normal/roughness and specular hit distance; frame={frame} size={render:?} count={n} reset={reset}"
+            );
+        }
+    }
+
+    // Only the pool and an in-flight allocator pair can own a slot.
+    fn acquire(&self, device: &ID3D12Device, size: [u32; 2]) -> Result<Option<Arc<Mutex<Slot>>>, String> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|slot| Arc::strong_count(slot) > 1 || slot.lock().unwrap_or_else(|e| e.into_inner()).size == size);
+        if let Some(slot) = pool.iter().find(|s| Arc::strong_count(s) == 1) {
+            return Ok(Some(slot.clone()));
+        }
+        if pool.len() == SLOTS {
+            return Ok(None);
+        }
+        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some())?));
+        pool.push(slot.clone());
+        Ok(Some(slot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::render) fn render(
+        &self,
+        r: &Renderer,
+        list: &ID3D12GraphicsCommandList7,
+        pair: usize,
+        found: &rr::Found,
+        guides: &rr::Guides,
+        color: &Tex,
+        depth: &Tex,
+        clean: Option<&ID3D12Resource>,
+        size: [u32; 2],
+        frame: u64,
+        exposure: f32,
+        reset: bool,
+    ) -> Option<Output> {
+        if self.disabled.load(Relaxed) {
+            return None;
+        }
+        let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let missing = found.missing(frame, size);
+        let valid = scene.is_some_and(|s| s.current(frame, allocation(r, s.addresses)));
+        let simulated = self.exercise && frame % 240 < 60;
+        {
+            let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            c[0] += 1;
+            c[1] += u32::from(scene.is_none());
+            c[2] += u32::from(scene.is_some_and(|s| s.frame != frame));
+            c[3] += u32::from(scene.is_some_and(|s| s.frame == frame && !valid));
+            for i in 0..5 {
+                c[4 + i] += (missing >> i) & 1;
+            }
+            c[9] += u32::from(reset || simulated);
+            if c[0] % 300 == 0 {
+                tracing::info!(
+                    "VIPT lighting: frame={frame} accepted={} counts [RR, absent, old, reallocated, camera, surfaces, mirrored, glass, water, reset, busy, race, submitted]={:?}",
+                    self.made.load(Relaxed),
+                    *c
+                );
+            }
+        }
+        if reset || simulated {
+            return self.stock(0, "reset", frame);
+        }
+        let Some(scene) = scene.filter(|_| valid) else {
+            return self.stock(1, "no current pair of built near scenes", frame);
+        };
+        // Only camera and opaque MRTs are required for our secondary rays.
+        // The guide textures are generated anew on *this* list. A stale
+        // mirror/overlay descriptor must never supply a PT hit distance.
+        if missing & 3 != 0 {
+            return self.stock(2, "incomplete current RR inputs", frame);
+        }
+        let exposure = if exposure == 0.0 { 1.0 } else { exposure };
+        let fits = |t: &Tex| [t.title.width as u32, t.title.height] == size && t.title.samples <= 1;
+        if size.contains(&0) || !fits(depth) || !fits(color) || !exposure.is_finite() || exposure <= 0.0 {
+            return self.stock(3, "size or exposure", frame);
+        }
+        let format = |t: &Tex| t.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32)));
+        let picture = match clean {
+            Some(tex) => (tex, FLOAT),
+            None => (&color.resource, format(color)?),
+        };
+        let face = &found.surfaces[1];
+        if face.view_format(28, false, 0) != Some(28) {
+            return self.stock(4, "opaque surface format", frame);
+        }
+        let reads = [
+            Some(picture),
+            Some((&depth.resource, format(depth)?)),
+            Some((&guides[0], FLOAT)),
+            Some((&guides[1], FLOAT)),
+            Some((&guides[2], FLOAT)),
+            Some((&guides[3], rr::FORMATS[3])),
+            Some((&face.resource, DXGI_FORMAT_R8G8B8A8_UNORM)),
+        ];
+        let keep = match self.acquire(&r.device, size) {
+            Ok(Some(s)) => s,
+            Ok(None) => return self.stock(5, "all slots in flight", frame),
+            Err(why) => {
+                self.disabled.store(true, Relaxed);
+                return self.stock(6, &why, frame);
+            }
+        };
+        if !scene.current(r.space.frames(), allocation(r, scene.addresses)) || !r.lists.retain_light(pair, keep.clone()) {
+            return self.stock(7, "frame or allocation changed before recording", frame);
+        }
+        let sample = if let Some(state) = &self.secondary {
+            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair);
+            let Some(s) = capture else {
+                return self.stock(8, "missing or changed secondary inputs", frame);
+            };
+            Some(s)
+        } else {
+            None
+        };
+        let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = &sample && let Err(why) = slot.prepare_secondary(&r.device, s.verify()) {
+            self.disabled.store(true, Relaxed);
+            return self.stock(6, &why, frame);
+        }
+        let mut words = found.lighting_words(size, frame as u32, exposure);
+        words[15] = u32::from(missing == 0);
+        clock::part("VIPT trace");
+        // Order inline reads after the AS writes that fed this picture.
+        rays::barrier(list);
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())[12] += 1;
+        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample))
+    }
+}
+
+pub(in crate::render) struct Output {
+    pub(in crate::render) secondary: Option<secondary::Sample>,
+    pub(in crate::render) color: ID3D12Resource,
+    pub(in crate::render) guides: rr::Guides,
+}
+
+pub(crate) struct Slot {
+    control: Option<Control>,
+    size: [u32; 2],
+    trace: passes::Pass,
+    resolve: passes::Pass,
+    samples: [ID3D12Resource; 2],
+    result: Output,
+}
+
+impl Slot {
+    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool) -> Result<Self, String> {
+        const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let trace = if secondary {
+            const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
+            passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
+        } else {
+            passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
+        };
+        let rgba = || texture(device, size, FLOAT);
+        Ok(Self {
+            control: None,
+            size,
+            trace,
+            resolve: passes::Pass::new(device, if secondary { LOCAL_SUN } else { RESOLVE }, 20, 9, 5)?,
+            samples: [rgba()?, rgba()?],
+            result: Output {
+                secondary: None,
+                color: rgba()?,
+                guides: [rgba()?, rgba()?, rgba()?, texture(device, size, rr::FORMATS[3])?],
+            },
+        })
+    }
+
+    fn prepare_secondary(&mut self, device: &ID3D12Device, verify: bool) -> Result<(), String> {
+        if verify && self.control.is_none() {
+            self.control = Some(Control::new(device)?);
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        words: &[u32; 20],
+        reads: [Option<passes::Seen<'_>>; 7],
+        scenes: [u64; 2],
+        sample: Option<secondary::Sample>,
+    ) -> Output {
+        let groups = self.size.map(|n| n.div_ceil(8));
+        let [a, b] = &self.samples;
+        let rays = [(a, FLOAT), (b, FLOAT)];
+        let [diff, spec, norm, hit] = &self.result.guides;
+        let writes = [(&self.result.color, FLOAT), (diff, FLOAT), (spec, FLOAT), (norm, FLOAT), (hit, rr::FORMATS[3])];
+        for &(t, _) in reads.iter().flatten() {
+            turn(list, t, Is::Home, Is::Read)
+        }
+        for (t, _) in rays {
+            turn(list, t, Is::Home, Is::Written)
+        }
+        if let Some(s) = &sample {
+            let p = match &mut self.control {
+                Some(control) if s.verify() => &mut control.trace,
+                _ => &mut self.trace,
+            };
+            let mut params = [0; 24];
+            params[..20].copy_from_slice(words);
+            params[20..].copy_from_slice(&s.params);
+            let [gate, data, pool] = s.buffers;
+            p.run_with(device, list, &params, &reads, &rays, &[scenes[0], scenes[1], gate, data, pool], groups);
+            if s.verify() { rays::barrier(list); }
+        } else {
+            self.trace.run_with(device, list, words, &reads, &rays, &scenes, groups);
+        }
+        for (t, _) in rays {
+            turn(list, t, Is::Written, Is::Read)
+        }
+        for (t, _) in writes {
+            turn(list, t, Is::Home, Is::Written)
+        }
+        let mut all = [None; 9];
+        all[..7].copy_from_slice(&reads);
+        all[7] = Some(rays[0]);
+        all[8] = Some(rays[1]);
+        clock::part("VIPT resolve");
+        self.resolve.run(device, list, words, &all, &writes, groups);
+        if let Some((control, s)) = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify())) {
+            clock::part("VIPT single-ray control");
+            control.measure(device, list, words, &all, &writes, s);
+        } else {
+            for (t, _) in writes {
+                turn(list, t, Is::Written, Is::Home)
+            }
+        }
+        for &(t, _) in all.iter().flatten() {
+            turn(list, t, Is::Read, Is::Home)
+        }
+        Output {
+            secondary: sample,
+            color: self.result.color.clone(),
+            guides: self.result.guides.clone(),
+        }
+    }
+}
+
+/// Diagnostic only. Two 5×5 passes read back the difference caused by
+/// one off-screen sample and check all four guides before NGX sees them.
+struct Control {
+    trace: passes::Pass,
+    resolve: passes::Pass,
+    compare: passes::Pass,
+    targets: [ID3D12Resource; 5],
+}
+
+impl Control {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
+        const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
+        const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
+        let rgba = || texture(device, [5, 5], FLOAT);
+        Ok(Self {
+            trace: passes::Pass::with_buffers(device, MEASURE, 24, 7, 2, [3, 2])?,
+            resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
+            compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
+            targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],
+        })
+    }
+
+    fn measure(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        words: &[u32; 20],
+        inputs: &[Option<passes::Seen<'_>>; 9],
+        result: &[passes::Seen<'_>; 5],
+        sample: &secondary::Sample,
+    ) {
+        let control: [_; 5] = std::array::from_fn(|i| (&self.targets[i], result[i].1));
+        for (t, _) in control {
+            turn(list, t, Is::Home, Is::Written);
+        }
+        let buffers = &sample.buffers[..2];
+        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1, 1]);
+        rays::barrier(list);
+        let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
+        for &(t, _) in both.iter().flatten() {
+            turn(list, t, Is::Written, Is::Read);
+        }
+        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1, 1]);
+        for &(t, _) in both.iter().flatten() {
+            turn(list, t, Is::Read, Is::Home);
+        }
+        sample.copy(list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn in_place_rebuild_keeps_the_allocation_but_reuse_does_not() {
+        let top = |allocation| rays::Built {
+            allocation,
+            instances: 2,
+            flags: 0,
+            sum: 0,
+            small: false,
+        };
+        let original = top(1).in_allocation(None);
+        assert_eq!(top(2).in_allocation(Some(original)).allocation, 1);
+        assert_eq!(top(3).in_allocation(None).allocation, 3);
+        assert_eq!(top(0).in_allocation(Some(original)).allocation, 0);
+    }
+
+    #[test]
+    fn only_current_frame_and_both_allocations_are_valid() {
+        let scenes = Scenes {
+            frame: 12,
+            addresses: [256, 512],
+            allocations: [3, 9],
+        };
+        assert!(scenes.current(12, [3, 9]));
+        for (frame, allocations) in [(13, [3, 9]), (11, [3, 9]), (12, [3, 10]), (12, [4, 9]), (12, [0, 9])] {
+            assert!(!scenes.current(frame, allocations));
+        }
+    }
+}

@@ -257,6 +257,42 @@ fn main() {
         println!("cargo:rustc-cfg=darner_profile_train");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("CARGO_FEATURE_VIPT_PROBE").is_some() {
+        let source = "shaders/vipt.hlsl";
+        println!("cargo:rerun-if-changed={source}");
+        let output = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("vipt.dxil");
+        let status = std::process::Command::new("dxc")
+            .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"])
+            .arg(output)
+            .arg(source)
+            .status()
+            .expect("vipt-probe needs dxc on PATH");
+        assert!(status.success(), "could not compile {source}");
+    }
+    if std::env::var_os("CARGO_FEATURE_VIPT").is_some() {
+        let source = "shaders/vipt_lighting.hlsl";
+        println!("cargo:rerun-if-changed={source}");
+        let capture = "shaders/vipt_capture.hlsl";
+        println!("cargo:rerun-if-changed={capture}");
+        println!("cargo:rerun-if-changed=shaders/vipt_secondary.hlsli");
+        println!("cargo:rerun-if-changed=shaders/vipt_frame.hlsli");
+        println!("cargo:rerun-if-changed=shaders/vipt_witness.hlsl");
+        for step in ["TRACE", "RESOLVE", "RECORDS", "SUN", "SECOND_TRACE", "PROOF_TRACE", "LOCAL_SUN", "CONTROL", "WITNESS"] {
+            let source = match step {
+                "RECORDS" | "SUN" => capture,
+                "WITNESS" => "shaders/vipt_witness.hlsl",
+                _ => source,
+            };
+            let output = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join(format!("vipt_{step}.dxil"));
+            let status = std::process::Command::new("dxc")
+                .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-D", step, "-Fo"])
+                .arg(output)
+                .arg(source)
+                .status()
+                .expect("vipt needs dxc on PATH");
+            assert!(status.success(), "could not compile {source} {step}");
+        }
+    }
     build_pictures::write();
     forwarder();
     usual();

@@ -66,6 +66,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         };
         plan.raw_srvs = b.raw_srvs.iter().map(raw).collect();
         let structure = |s: &Structure| TableStructure {
+            #[cfg(feature = "vipt-probe")]
+            register: s.register,
             slot: s.slot,
             entry: s.entry,
             param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_SRV, s.register),

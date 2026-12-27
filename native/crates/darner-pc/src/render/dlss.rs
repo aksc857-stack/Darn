@@ -289,6 +289,8 @@ struct Asked {
     refused: Option<([u32; 2], [u32; 2], u32)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    #[cfg(feature = "vipt")]
+    last_pt: Option<(u64, [u32; 2])>,
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -631,7 +633,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
-    let record = |list: &ID3D12GraphicsCommandList7| {
+    let record = |list: &ID3D12GraphicsCommandList7, _pair: usize| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
@@ -719,7 +721,40 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
                     let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
                     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
-                    make(f, asked.last != Some(true), clean.as_ref().map_or(&color.resource, |c| &c[0]))
+                    let picture = clean.as_ref().map_or(&color.resource, |c| &c[0]);
+                    let fresh = asked.last != Some(true);
+                    #[cfg(feature = "vipt")]
+                    if let Some(light) = &renderer.lighting {
+                        let frame = renderer.space.frames();
+                        let previous = asked.last_pt.take();
+                        let exposure = number(0x194);
+                        let pt = light.render(&renderer, list, _pair, found, &guides, &color, &depth,
+                            clean.as_ref().map(|c| &c[0]), render, frame, exposure, reset);
+                        if let Some(pt) = pt {
+                            names.iter().zip(&pt.guides).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+                            map.resource(c"GBuffer.SpecularMvec", std::ptr::null_mut());
+                            let restart = fresh || previous != Some((frame.wrapping_sub(1), render));
+                            let result = make(f, restart, &pt.color);
+                            if result.is_ok() {
+                                asked.last_pt = Some((frame, render));
+                                if let Some(sample) = &pt.secondary {
+                                    sample.accepted();
+                                }
+                                light.accepted(frame, render, restart);
+                                return result;
+                            }
+                            // The same list still owns the original guides and color.
+                            names.iter().zip(&guides).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+                            if let Some(m) = &motion {
+                                map.resource(c"GBuffer.SpecularMvec", m.as_raw());
+                                map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                            }
+                            light.refused();
+                            return make(f, true, picture);
+                        }
+                        return make(f, fresh || previous.is_some(), picture);
+                    }
+                    make(f, fresh, picture)
                 })();
                 match made {
                     Ok(()) => {
@@ -780,7 +815,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside_numbered(&used, record) };
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }

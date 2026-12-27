@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
+// full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
+// full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
+// One diffuse bounce and a mirror sample. The optional Experimental variant
+// also evaluates direct sunlight at one supported off-screen material.
+#ifdef PROOF_TRACE
+#define SECOND_TRACE
+#endif
+#if defined(SECOND_TRACE) || defined(CONTROL)
+#include "vipt_frame.hlsli"
+RWByteAddressBuffer snapshot : register(u0, space1);
+#endif
+#ifdef SECOND_TRACE
+#define TRACE
+ByteAddressBuffer orderOK : register(t2, space1);
+RWByteAddressBuffer triangles : register(u1, space1);
+#endif
+#ifdef CONTROL
+ByteAddressBuffer orderOK : register(t0, space1);
+#endif
+cbuffer Frame : register(b0) {
+    uint2 size; uint tick; float preExposure;
+    float3 right; float scaleX;
+    float3 up; float scaleY;
+    float3 back; uint flags;
+    float nearZ; float bias; float2 jitter;
+#ifdef SECOND_TRACE
+    uint records; uint poolBytes; uint highTick; uint verify;
+#endif
+};
+Texture2D<float4> hdr : register(t0);
+Texture2D<float> depth : register(t1);
+Texture2D<float4> albedo : register(t2);
+Texture2D<float4> specular : register(t3);
+Texture2D<float4> normal : register(t4);
+Texture2D<float> distanceIn : register(t5);
+Texture2D<float4> surface : register(t6);
+
+float linearDepth(int2 p) { return nearZ / (depth[p] + bias); }
+float3 viewRay(uint2 id) {
+    float2 ndc = (id + 0.5) / size * float2(2, -2) + float2(-1, 1) + jitter;
+    return right * (ndc.x / scaleX) + up * (ndc.y / scaleY) - back;
+}
+
+// Compare to the underlying opaque surface. RR can replace its guides at glass
+// and water, and uses an unwritten normal at sky pixels (Darner guides.hlsl).
+bool opaque(int2 id, float3 n) {
+    uint3 b = uint3(round(saturate(surface[id].gba) * 255));
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2(p & 4095, p >> 12) / 2047.5 - 1;
+    float3 g = float3(e, 1 - abs(e.x) - abs(e.y));
+    g.xy -= sign(g.xy) * saturate(-g.z);
+    return depth[id] > 0 && dot(normalize(g), n) > 0.995 && abs(1 - surface[id].r - normal[id].w) < 0.01;
+}
+
+#ifdef TRACE
+RaytracingAccelerationStructure scene : register(t0, space1);
+RaytracingAccelerationStructure scene1 : register(t1, space1);
+RWTexture2D<float4> diffuseRay : register(u0);
+RWTexture2D<float4> mirrorRay : register(u1);
+
+uint hilbert(uint2 p)
+{
+    uint i = 0;
+    p &= 63u;
+    [unroll] for (uint s = 32u; s > 0u; s >>= 1)
+    {
+        uint rx = (p.x & s) ? 1u : 0u, ry = (p.y & s) ? 1u : 0u;
+        i += s * s * ((3u * rx) ^ ry);
+        if (ry == 0u)
+        {
+            if (rx == 1u) p = 63u - p;
+            p = p.yx;
+        }
+    }
+    return i;
+}
+float2 evenly(uint2 p, uint t, uint2 shift = 0u)
+{
+    uint i = hilbert(p) + 288u * (t & 1023u);
+    return float2(i * 3242174889u + shift.x, i * 2447445414u + shift.y) * (1.0 / 4294967296.0);
+}
+float3 cosineSample(float3 n, float2 u)
+{
+    float phi = 6.28318530718 * u.y, r = sqrt(u.x);
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z), b = n.x * n.y * a;
+    float3 t = float3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    float3 k = float3(b, s + n.y * n.y * a, -n.y);
+    return normalize(t * (r * cos(phi)) + k * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+// Distance-only path for visible hits and the specular guide.
+float intersect1(bool second, float3 origin, float3 direction, float farT) {
+    RayDesc r = {origin, 0.003, direction, farT};
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    if (second) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
+    else q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
+    while (q.Proceed()) {}
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : 0;
+}
+float intersect(float3 origin, float3 d) {
+    float t = intersect1(true, origin, d, 250);
+    float s = intersect1(false, origin, d, t > 0 ? t : 250);
+    return s > 0 ? s : t;
+}
+
+// Project the actual world hit. Only accept radiance from the same
+// surface; an occluded or off-screen point contributes no extra light.
+float4 shownAt(float3 d, float t, float2 ndc, float z) {
+    float2 uv = ndc * float2(0.5,-0.5) + 0.5;
+    if (any(uv <= 0) || any(uv >= 1)) return 0;
+    int2 at = int2(uv * size);
+    float3 n = normal[at].xyz;
+    if (abs(linearDepth(at) - z) > 0.02 + 0.012 * z || dot(n,-d) < 0.05 || !opaque(at,n)) return 0;
+    float3 radiance = max(hdr[at].rgb, 0) / preExposure;
+    return all(isfinite(radiance)) ? float4(radiance,t) : 0;
+}
+
+float4 shown(float3 o, float3 d, float t) {
+    if (t <= 0.03) return 0;
+    float3 q = o + d * t;
+    float z = -dot(back, q);
+    if (z <= 0.1) return 0;
+    float2 ndc = float2(dot(q,right) * scaleX, dot(q,up) * scaleY) / z - jitter;
+    return shownAt(d,t,ndc,z);
+}
+
+#ifdef SECOND_TRACE
+#include "vipt_secondary.hlsli"
+#endif
+
+[numthreads(8,8,1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (any(id >= size)) return;
+    float4 nr = normal[id];
+    float z = linearDepth(id);
+    float4 diff = 0, mir = 0;
+#ifdef SECOND_TRACE
+    // An unordered consumer must not touch the capture, even for a diagnostic.
+    [branch] if (!orderOK.Load(0)) {
+        diffuseRay[id] = 0;
+        mirrorRay[id] = 0;
+        return;
+    }
+    uint3 key = snapshot.Load3(0);
+    if (any(key != uint3(tick, highTick, records)) || !snapshot.Load(28)) {
+        diffuseRay[id] = 0;
+        mirrorRay[id] = 0;
+        return;
+    }
+#endif
+    if (opaque(id,nr.xyz) && isfinite(z) && z > 0.1 && z < 250) {
+        float3 v = viewRay(id), p = v*z, eye = -normalize(v);
+        float3 n = normalize(nr.xyz + eye * max(0,0.02 - dot(nr.xyz,eye)));
+        float3 o = p + n*(0.008 + 0.0014*z) + eye*(0.006 + 0.0012*z);
+        float3 d = cosineSample(n,evenly(id,tick));
+        // cos/pi divided by the sampling PDF is one for the diffuse lobe.
+#ifdef SECOND_TRACE
+        diff = secondaryLight(id,o,d);
+#else
+        diff = shown(o,d,intersect(o,d));
+#endif
+        float3 r = reflect(-eye,n);
+        float distance = intersect(o,r);
+        if (nr.w < 0.4) mir = shown(o,r,distance);
+        mir.w = distance > 0 ? distance : 65504;
+    }
+    diffuseRay[id] = diff;
+    mirrorRay[id] = mir;
+}
+#else
+Texture2D<float4> diffuseRay : register(t7);
+Texture2D<float4> mirrorRay : register(t8);
+RWTexture2D<float4> colorOut : register(u0);
+RWTexture2D<float4> diffuseOut : register(u1);
+RWTexture2D<float4> specularOut : register(u2);
+RWTexture2D<float4> normalOut : register(u3);
+RWTexture2D<float> hitOut : register(u4);
+
+[numthreads(8,8,1)]
+void main(uint2 id : SV_DispatchThreadID) {
+    if (any(id >= size)) return;
+#ifdef CONTROL
+    // A separate 5x5 resolve of the exact same frame, with only the one
+    // selected off-screen diffuse sample removed. Keep the denominator.
+    [branch] if (!orderOK.Load(0) || any(id >= 5)) return;
+    if (!snapshot.Load(76)) return;
+    uint2 selected = snapshot.Load2(80);
+    uint2 dest = id;
+    id = selected + dest - 2;
+    if (any(id >= size)) return;
+#endif
+    float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
+    float dist = flags != 0 ? distanceIn[id] : 65504;
+    if (opaque(id,nr.xyz)) {
+        float z = linearDepth(id);
+        float3 sum = 0;
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        float3 localSun = 0;
+#endif
+        float weight = 0;
+        // A short edge-aware resolve at full render size. Include misses
+        // in the denominator to avoid brightening isolated samples.
+        [unroll] for (int j = -2; j <= 2; ++j) {
+            [unroll] for (int i = -2; i <= 2; ++i) {
+                int2 at = clamp(int2(id) + int2(i,j), 0, int2(size)-1);
+                float dz = abs(linearDepth(at)-z);
+                float w = saturate(1 - dz / (0.05 + 0.04*z)) * saturate((dot(nr.xyz,normal[at].xyz)-0.85)/0.15);
+#if defined(LOCAL_SUN) || defined(CONTROL)
+                float4 bounced = diffuseRay[at];
+                // Screen samples share the edge-aware filter. A secondary
+                // sun ray estimates irradiance at just its own receiver.
+                // Keep it out of the neighbours' screen-space estimate.
+                sum += w * (bounced.w < 0 ? 0 : bounced.rgb);
+                if (i == 0 && j == 0 && bounced.w < 0) {
+#ifdef CONTROL
+                    if (any(id != selected))
+#endif
+                    localSun = bounced.rgb;
+                }
+#else
+                sum += w * diffuseRay[at].rgb;
+#endif
+                weight += w;
+            }
+        }
+        float4 mirror = mirrorRay[id];
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        float3 light = a.rgb * (sum / max(weight,1) + localSun);
+#else
+        float3 light = a.rgb * (sum / max(weight,1));
+#endif
+        // 65504 is a miss. Keep a valid current RR distance for that pixel.
+        if (mirror.w > 0 && mirror.w < 65504) {
+            light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
+            dist = mirror.w;
+        }
+        // Keep stock direct lighting; bound the extra indirect energy in
+        // camera space. Reapply the same exposure once, before RR.
+#ifdef CONTROL
+        // Retain the three terms needed to independently reconstruct the
+        // two resolved colors, including the exposure and energy bound.
+        if (all(id == selected)) {
+            snapshot.Store3(44, asuint(a.rgb));
+            snapshot.Store3(232, asuint(color.rgb));
+            snapshot.Store3(244, asuint(light * preExposure));
+        }
+#endif
+        float3 addition = min(light * preExposure, max(color.rgb, 0) * 0.8);
+        if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
+    }
+#ifdef CONTROL
+    id = dest;
+#endif
+    colorOut[id] = color;
+    diffuseOut[id] = a;
+    specularOut[id] = s;
+    normalOut[id] = nr;
+    hitOut[id] = dist;
+}
+#endif
