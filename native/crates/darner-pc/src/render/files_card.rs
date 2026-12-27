@@ -45,6 +45,8 @@ const REST: Duration = Duration::from_secs(20);
 const OUTSIDE: u64 = 192 << 20;
 const ROOM: u64 = 384 << 20;
 const STEADY: Duration = Duration::from_secs(10);
+/// They do not move again sooner than that after they began to. (Without it a player's session of 47 minutes had eight times.)
+const APART: Duration = Duration::from_secs(300);
 /// The card is short of memory when Windows lets us have less than so much more.
 const SHORT: u64 = 768 << 20;
 /// Textures beside the card come back when there is room for them and so much more.
@@ -650,6 +652,8 @@ pub(super) struct Card {
     given: AtomicU64,
     /// The card was nearly full since the textures moved into new heaps the last time ([`Self::fetch_back`]).
     was_full: AtomicBool,
+    /// When they began to, the last time.
+    moved: Mutex<Option<Instant>>,
     room: Mutex<Room>,
     snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
@@ -696,6 +700,7 @@ impl Card {
                 left: AtomicI64::new(i64::MAX),
                 given: AtomicU64::new(0),
                 was_full: AtomicBool::new(false),
+                moved: Mutex::default(),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
@@ -883,9 +888,9 @@ impl Card {
         if used + ROOM > room {
             self.was_full.store(true, Relaxed);
         }
-        let was_full = self.was_full.load(Relaxed);
+        let may = self.was_full.load(Relaxed) && lock(&self.moved).is_none_or(|m| m.elapsed() >= APART);
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| was_full && outside >= stayed + OUTSIDE && used + ROOM <= room;
+        let wanted = |stayed: u64| may && outside >= stayed + OUTSIDE && used + ROOM <= room;
         let (now, stayed) = *back;
         *back = match now {
             Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
@@ -894,6 +899,7 @@ impl Card {
             Back::Wanted(since) if since.elapsed() >= STEADY => {
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
                 self.was_full.store(false, Relaxed);
+                *lock(&self.moved) = Some(Instant::now());
                 (Back::Moving(Instant::now(), outside), stayed)
             }
             Back::Over(at, before) if at.elapsed() >= STEADY => {
@@ -2389,6 +2395,9 @@ mod tests {
         card.fetch_back(much, 0, room);
         assert!(matches!(state(&card), Back::No));
         card.fetch_back(much, room, room);
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::No), "so soon after the last time");
+        *lock(&card.moved) = Instant::now().checked_sub(APART);
         card.fetch_back(much, 0, room);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
