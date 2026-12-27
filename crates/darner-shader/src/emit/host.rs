@@ -66,6 +66,23 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Whether the device runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query fails.
+pub fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked
+        .is_ok()
+        .then_some(options.Native16BitShaderOpsSupported.as_bool())
+}
+
 impl Host {
     /// The default adapter, or WARP with `DARNER_WARP=1`.
     pub fn new() -> Result<Self, String> {

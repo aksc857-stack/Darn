@@ -125,13 +125,14 @@ pub(in super::super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>
                                 Bin::UDiv => x.checked_div(y).unwrap_or(u64::MAX),
                                 Bin::URem => x.checked_rem(y).unwrap_or(u64::MAX),
                                 Bin::SDiv => panic!("no division with sign here"),
+                                Bin::ExactAdd => panic!("ExactAdd is floating-point only"),
                             };
                             r & mask(bits)
                         }
                         None => {
                             let (x, y) = (float(x), float(y));
                             let r = match op {
-                                Bin::Add => x + y,
+                                Bin::Add | Bin::ExactAdd => x + y,
                                 Bin::Sub => x - y,
                                 Bin::SDiv => x / y,
                                 _ => x * y,

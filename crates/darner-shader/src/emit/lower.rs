@@ -2807,6 +2807,105 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU supports native SM 6.2 16-bit shader ops (`Native16BitShaderOpsSupported`).
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_F32TOF16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_FPTRUNC_RNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `DARNER_HOST_NATIVE16` allows native 16-bit shader ops (on by default;
+/// `0` / `off` / `false` / `no` disables). Read once.
+pub fn host_native16_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| super::on_by_default(std::env::var("DARNER_HOST_NATIVE16").ok().as_deref()))
+}
+
+/// Records whether the host device supports native SM 6.2 16-bit shader ops (`OPTIONS4`).
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether native SM 6.2 16-bit shader ops are allowed by `DARNER_HOST_NATIVE16`
+/// and reported supported by the host device.
+pub fn host_native16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE16.with(std::cell::Cell::get) {
+        return on;
+    }
+    host_native16_asked() && HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn with_host_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NATIVE16.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_NATIVE16.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Whether `DARNER_HOST_F32TOF16` allows the host's own f32 to f16 conversion where the console
+/// narrows toward zero ([`host_f32tof16`]; on by default; `0` / `off` / `false` / `no` disables).
+/// Read once.
+pub fn host_f32tof16_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| super::on_by_default(std::env::var("DARNER_HOST_F32TOF16").ok().as_deref()))
+}
+
+/// Records whether the host device's native `fptrunc float -> half` matched exact RNE
+/// in [`super::fp16_probe::check`].
+pub fn set_host_fptrunc_rne(passed: bool) {
+    HOST_FPTRUNC_RNE.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `fptrunc float -> half` on the host device is verified exact RNE.
+pub fn host_fptrunc_rne() -> bool {
+    HOST_FPTRUNC_RNE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the host device passed [`super::fp16_probe::check_f32tof16`].
+pub fn set_host_f32tof16(passed: bool) {
+    HOST_F32TOF16.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_F32TOF16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether toward-zero f32-to-f16 lowering may use the host's `legacyF32ToF16`
+/// (requires `DARNER_HOST_F32TOF16` not disabled and a passing device check).
+pub fn host_f32tof16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F32TOF16.with(std::cell::Cell::get) {
+        return on;
+    }
+    host_f32tof16_asked() && HOST_F32TOF16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn with_host_f32tof16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_F32TOF16.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_F32TOF16.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Whether the host has no inline ray queries; see [`set_host_ray_queries`].
 static HOST_WITHOUT_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -5931,9 +6030,25 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    ///
+    /// When `fp16_probe::check` / `check_f32tof16` have verified the active device:
+    /// - RNE uses verified direct native SM 6.2 `fptrunc` (`f16_hw_verified`).
+    /// - RTZ uses verified `legacyF32ToF16` with overflow/NaN fixes (`host_rtz_half`).
+    /// Otherwise `DARNER_FAST_FP` uses `f16_legacy`, and exact mode uses the compact 17-op
+    /// `f16_bits_rne` (with `Bin::ExactAdd`) for RNE or the bit path for RTZ.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && host_native16() && host_fptrunc_rne() {
+            return self.f16_hw_verified(f);
+        }
+        if rtz && host_f32tof16() {
+            let bits = self.as_int(f);
+            return host_rtz_half(&mut self.s, self.cur, f, bits, true);
+        }
         if super::fast_fp() {
             return self.f16_legacy(f);
+        }
+        if !rtz {
+            return self.f16_bits_rne(f);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -6039,6 +6154,76 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
+    }
+
+    /// Verified direct native SM 6.2 `fptrunc` to `half` (used once `fp16_probe::check`
+    /// has confirmed exact RNE rounding, denormals, and fused `FMad` on the host device).
+    /// NaN payloads are preserved (quieted, sign kept) to match the console.
+    fn f16_hw_verified(&mut self, f: V) -> V {
+        if matches!(f, V::Const(_)) {
+            return self.f16_bits_rne(f);
+        }
+        let c = self.cur;
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        self.s.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let word = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let (payload, quiet, sign) = (k(self, 0x3FF), k(self, 0x7E00), k(self, 0x8000));
+        let t = self.s.m.bin(c, Bin::LShr, x, k13);
+        let t = self.s.m.bin(c, Bin::And, t, payload);
+        let t = self.s.m.bin(c, Bin::Or, t, quiet);
+        let s = self.s.m.bin(c, Bin::LShr, x, k16);
+        let s = self.s.m.bin(c, Bin::And, s, sign);
+        let nan = self.s.m.bin(c, Bin::Or, t, s);
+        let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+        self.s.m.select(c, is_nan, nan, word)
+    }
+
+    /// Compact conversion-free exact round-to-nearest-even `f32 -> f16` (17 DXIL ops vs
+    /// 42 in the bit path, ported from LarpCity v1.4-rc.4). Uses [`Bin::ExactAdd`] so
+    /// `DARNER_FAST_FP` never alters the rounding add.
+    fn f16_bits_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let top = k(self, F16_RNE_OVERFLOW);
+        let ac = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]); // UMin
+        let k23 = k(self, 23);
+        let n = self.s.m.bin(c, Bin::LShr, ac, k23);
+        let lo = k(self, F16_RNE_MIN_EXP);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, lo]); // UMax
+        let cb = self.s.m.bin(c, Bin::Shl, n, k23);
+        let k13_bias = k(self, F16_RNE_BIAS);
+        let cb = self.s.m.bin(c, Bin::Add, cb, k13_bias);
+        let (af, cf) = (self.as_float(ac), self.as_float(cb));
+        let s = self.s.m.bin(c, Bin::ExactAdd, af, cf);
+        let s = self.as_int(s);
+        let step = k(self, F16_RNE_STEP);
+        let h = self.s.m.bin(c, Bin::Mul, n, step);
+        let h = self.s.m.bin(c, Bin::Add, h, s);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let p = self.s.m.bin(c, Bin::LShr, a, k13);
+        let quiet = k(self, 0x200);
+        let p = self.s.m.bin(c, Bin::Or, p, quiet);
+        let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
+        let nan = self.s.m.bin(c, Bin::Add, p, nk);
+        let h = self.s.m.select(c, is_nan, nan, h);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
+        let mk = k(self, F16_RNE_K.wrapping_neg());
+        let sign = self.s.m.bin(c, Bin::Add, sign, mk);
+        self.s.m.bin(c, Bin::Add, h, sign)
     }
 
     /// `DARNER_FAST_FP`: [`Self::f16_bits`] as one `legacyF32ToF16` (`f32tof16`), rounded
@@ -18732,4 +18917,67 @@ mod uav_write_tests {
             assert_eq!(writes_uavs(&p), writes, "{name}");
         }
     }
+}
+
+/// `f` (whose bits are `bits`) toward zero as an f16 in the low bits of a dword, as the console
+/// converts it, in block `c`: the host's `legacyF32ToF16`, then two fixes. A finite `f` from
+/// 65504 on, the largest half, gives the largest half of its sign (`0x7BFF`), as toward zero
+/// does, where a host may give infinity. With `keep_nan`, a NaN keeps the top of its payload,
+/// quieted, with its sign, where a host gives a NaN of its own.
+/// [`super::fp16_probe::check_f32tof16`] runs this on the device; the lowering uses it
+/// only on one that gave the console's bits for every value there.
+pub(in crate::emit) fn host_rtz_half(s: &mut Shader, c: usize, f: V, bits: V, keep_nan: bool) -> V {
+    let i32t = s.t.i32;
+    let h = s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let magnitude = k(s, 0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, bits, magnitude);
+    let k16 = k(s, 16);
+    let sign = s.m.bin(c, Bin::LShr, bits, k16);
+    let m = k(s, 0x8000);
+    let sign = s.m.bin(c, Bin::And, sign, m);
+    // Finite from the largest half on: |f| - 65504 below infinity - 65504, unsigned.
+    let largest = k(s, 0x477F_E000);
+    let past = s.m.bin(c, Bin::Sub, a, largest);
+    let span = k(s, 0x7F80_0000 - 0x477F_E000);
+    let over = s.m.cmp(c, pred::IULT, past, span);
+    let big = k(s, 0x7BFF);
+    let big = s.m.bin(c, Bin::Or, sign, big);
+    let h = s.m.select(c, over, big, h);
+    if !keep_nan {
+        return h;
+    }
+    let infinity = k(s, 0x7F80_0000);
+    let is_nan = s.m.cmp(c, pred::IUGT, a, infinity);
+    let k13 = k(s, 13);
+    let payload = s.m.bin(c, Bin::LShr, a, k13);
+    let low = k(s, 0x3FF);
+    let payload = s.m.bin(c, Bin::And, payload, low);
+    let quiet = k(s, 0x7E00);
+    let nan = s.m.bin(c, Bin::Or, payload, quiet);
+    let nan = s.m.bin(c, Bin::Or, nan, sign);
+    s.m.select(c, is_nan, nan, h)
+}
+
+const F16_RNE_MIN_EXP: u32 = 113;
+const F16_RNE_BIAS: u32 = 13 << 23;
+const F16_RNE_OVERFLOW: u32 = 0x477F_F000;
+/// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
+const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
+/// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
+const F16_RNE_K: u32 = F16_RNE_BIAS + (F16_RNE_MIN_EXP << 10);
+
+/// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
+#[cfg(test)]
+pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+    let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
+    let a = x & 0x7FFF_FFFF;
+    let ac = a.min(F16_RNE_OVERFLOW);
+    let n = (ac >> 23).max(F16_RNE_MIN_EXP);
+    let cb = (n << 23).wrapping_add(F16_RNE_BIAS);
+    let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
+    let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
+    let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
+    let h = if a > 0x7F80_0000 { nan } else { h };
+    h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
 }

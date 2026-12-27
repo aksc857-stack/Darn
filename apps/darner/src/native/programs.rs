@@ -13,8 +13,59 @@ use super::making::Task;
 /// The programs that could not be made, each with its reason; beside the pack, for a report of a fault.
 const MISSING: &str = "render.pack.missing.txt";
 
+#[cfg(windows)]
+fn probe_fp16() {
+    use darner_shader::emit::{
+        fp16_probe, host, host_f32tof16_asked, host_native16_asked,
+        set_host_f32tof16, set_host_fptrunc_rne, set_host_native16,
+    };
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+
+    if !host_native16_asked() && !host_f32tof16_asked() {
+        return;
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain D3D12 device creation on the default adapter for startup capability probing.
+    let hr = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) };
+    let Some(device) = hr.ok().and(device) else {
+        println!("native         fp16_probe: skipped (no D3D12 device)");
+        return;
+    };
+    if host_native16_asked() && host::native_16bit_supported(&device) == Some(true) {
+        match fp16_probe::check(&device, None) {
+            Ok(res) => {
+                let rne = res.fptrunc_non_rne.is_none();
+                set_host_native16(true);
+                set_host_fptrunc_rne(rne);
+                if let Some(detail) = res.fptrunc_non_rne {
+                    println!(
+                        "native         fp16_probe: native 16-bit ops verified; fptrunc non-RNE ({detail}), using compact exact RNE fallback"
+                    );
+                } else {
+                    println!("native         fp16_probe: native 16-bit ops + exact RNE fptrunc verified");
+                }
+            }
+            Err(why) => println!("native         fp16_probe: native 16-bit disabled ({why})"),
+        }
+    }
+    if host_f32tof16_asked() {
+        match fp16_probe::check_f32tof16(&device, None) {
+            Ok(()) => {
+                set_host_f32tof16(true);
+                println!("native         fp16_probe: hardware f32tof16 (RTZ) verified");
+            }
+            Err(why) => println!("native         fp16_probe: hardware f32tof16 disabled ({why})"),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_fp16() {}
+
 pub(super) fn make(task: &Task) -> Result<()> {
     darner_hle::runtime::keep_full_speed();
+    probe_fp16();
     let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
     // (One thread is left to the window, and to whatever else the player does meanwhile.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);

@@ -58,7 +58,7 @@ pub(super) const STEPS: [Step; 1] = [
     // lists of lighting tiles, the pixel program that writes the light grid, and the shadow mask builders, which go by one answer for both halves of
     // a console wave; and our own programs, among them now the one that gathers the indirect light on NVIDIA's cards too, for the leaves at night. Every
     // other is taken from the file before.)
-    Step { file: "render.pack", tag: b"HUSTLER2", version: 4, nvidia: 5, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
+    Step { file: "render.pack", tag: b"HUSTLER2", version: 5, nvidia: 5, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
 /// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it

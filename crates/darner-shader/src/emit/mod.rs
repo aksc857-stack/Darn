@@ -109,6 +109,8 @@ mod container;
 mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
@@ -129,8 +131,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
 pub use lower::{with_agreed_branches, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
-    host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_ray_queries,
+    host_amd, host_f32tof16, host_f32tof16_asked, host_float_bits, host_fptrunc_rne, host_native16, host_native16_asked, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_f32tof16, set_host_fptrunc_rne, set_host_max_wave,
+    set_host_native16, set_host_nvidia, set_host_ray_queries,
 };
 pub use lower::raw_rays::{has_raw_rays, with_raw_rays};
 pub use lower::reflection_color::raw_reflection_for;
