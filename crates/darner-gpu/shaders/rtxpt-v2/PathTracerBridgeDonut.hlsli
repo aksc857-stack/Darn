@@ -1219,7 +1219,11 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
         return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
     }
     float hitT = rq.CommittedRayT();
-    if (hitT < (isBacklitThin ? 0.16f : 0.02f))
+    uint qHitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+    bool qHitThinOrFoliage = g_DarnerPathInMloRoom
+        || ((qHitMask & 0x10u) != 0u)
+        || ((rq.CommittedInstanceID() & 0x800000u) != 0u);
+    if (hitT < ((isBacklitThin && qHitThinOrFoliage) ? 0.16f : 0.02f))
         return false;
     if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
         return false;
@@ -1640,21 +1644,21 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             if (dot(ray.Direction, pN) < -0.02f)
             {
                 isPrimaryBacklitThin = true;
-                if (ray.TMax <= 250.0f)
+                if (ray.TMax <= 250.0f && g_DarnerPathInMloRoom)
                     ray.TMin = max(ray.TMin, 0.045f);
                 else
-                    ray.TMin = min(ray.TMin, 0.01f);
+                    ray.TMin = min(ray.TMin, 0.005f);
             }
         }
     }
     // Secondary (or primary) backlit thin-sheet visibility rays leaving a translucent curtain,
     // lampshade, or bamboo blind (`matId 5/2/27`) must clear the thin double-sided cloth mesh.
-    // For distant outdoor sun/sky (`ray.TMax > 250 m`), keep `ray.TMin = 0.01f` so window `0x1000`
-    // MLO portals sitting 1-5 cm behind the curtain are ALWAYS detected in `lastPortalT`, and
-    // skip pleated self-fold hits `< 0.16 m` inside the continuation loop below!
+    // For distant outdoor sun/sky (`ray.TMax > 250 m`) or outdoor ground leaves, keep `ray.TMin <= 0.005f`
+    // so solid concrete curbs/walls 1 cm beneath fallen leaves are NEVER skipped, while indoor
+    // `0x1000` MLO portals and pleated curtain self-folds `< 0.16 m` are handled in the loop below!
     const bool isBacklitThinVis = isPrimaryBacklitThin
         || (g_DarnerCurVertexThinTrans && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f);
-    if (isBacklitThinVis && ray.TMax <= 250.0f)
+    if (isBacklitThinVis && ray.TMax <= 250.0f && g_DarnerPathInMloRoom)
         ray.TMin = max(ray.TMin, 0.045f);
     if (ray.TMin >= ray.TMax)
         return true;
@@ -1791,11 +1795,16 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             bool skipBit13 = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
-            bool skipThinSelf = isBacklitThinVis && hitT < 0.16f;
+            uint hitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+            bool hitIsThinOrFoliage = g_DarnerPathInMloRoom
+                || ((hitMask & 0x10u) != 0u)
+                || ((rq.CommittedInstanceID() & 0x800000u) != 0u);
+            // BUG-12: Restrict `< 16 cm` backlit self-fold skip strictly to foliage/MLO curtains,
+            // NEVER solid opaque concrete sidewalks/curbs/walls beneath outdoor fallen leaves!
+            bool skipThinSelf = isBacklitThinVis && hitIsThinOrFoliage && hitT < 0.16f;
             bool skipFoliageSelf = false;
             if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.22f)
             {
-                uint hitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
                 if ((hitMask & 0x10u) != 0u)
                     skipFoliageSelf = true;
             }
@@ -2175,10 +2184,9 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
                 if (path.wasScatterTransmission() || dot(ray.Direction, tN) < -0.02f)
                 {
                     isBacklitThinScatter = true;
-                    if (!g_DarnerPathInMloRoom)
-                        ray.TMin = max(ray.TMin, 0.045f);
-                    else
-                        ray.TMin = min(ray.TMin, 0.005f);
+                    // BUG-12: Never inflate `ray.TMin` to 4.5 cm outdoors (punches through 1-sided
+                    // concrete curbs/sidewalks right under fallen leaves into the bright sky below!).
+                    ray.TMin = min(ray.TMin, 0.005f);
                 }
             }
         }
@@ -2253,10 +2261,17 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         bool isGlassHit = ((t_RageRouting.Load((hitRoute & 0x3FFFu) * 116u) & 0x4000u) != 0u);
         if (isBacklitThinScatter && !isGlassHit && hitT < 0.16f)
         {
-            ray.TMin = hitT + 0.002f;
-            if (ray.TMin >= ray.TMax)
-                break;
-            continue;
+            uint sHitMask = (t_RageInstances.Load(rayQuery.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+            bool sHitThinOrFoliage = g_DarnerPathInMloRoom
+                || ((sHitMask & 0x10u) != 0u)
+                || ((rayQuery.CommittedInstanceID() & 0x800000u) != 0u);
+            if (sHitThinOrFoliage)
+            {
+                ray.TMin = hitT + 0.002f;
+                if (ray.TMin >= ray.TMax)
+                    break;
+                continue;
+            }
         }
         // Escape uncut horizontal countertop/cabinet planes on `g_DarnerUncutLidInstance` when EITHER
         // going upward (`ray.Direction.z > 0`, clears front-facing `-Z` slab underside `route=72` at 8 mm)

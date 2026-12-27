@@ -825,7 +825,14 @@ struct DarnerFalcorBSDF
                 float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
-                    float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
+                    // BUG-12: Exact retail `a9a0b814cd938ec0` applies `burleyT * phaseHG * v66`
+                    // (which peaks at 2.4x-16x along forward scatter) ONLY on direct analytic lights
+                    // (`g_DarnerNeeIsDirectLight`). Indirect sky/bounce rays use energy-conserving
+                    // isotropic thin Lambertian transmission so shaded leaves never create energy
+                    // while sunlit/sky-lit curtains stay cleanly luminous!
+                    float backGain = g_DarnerNeeIsDirectLight
+                        ? (burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale)
+                        : (min(burleyT * 0.70f, 0.55f) * g_DarnerNeeTranslucentScale);
                     return float4(baseAlbedo * (backGain * K_1_PI * abs(wo.z)), 0.0f);
                 }
                 if (base.pDiffuseTransmission > 0.0f)
