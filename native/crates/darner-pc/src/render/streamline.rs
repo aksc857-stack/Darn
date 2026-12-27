@@ -766,6 +766,26 @@ impl Calm {
     }
 }
 
+/// The width, height and format of a frame's depth and movements ([`Copies::of`]).
+type Of = [(u64, u32, i32); 2];
+
+/// What the engine's pictures were at the last present: how often it had begun with its upscaler ([`super::dlss::begun`]), and the sizes of the
+/// textures pictures are made of. (Not of the part that is drawn: that may change with each frame.)
+#[derive(Default)]
+struct Pictures {
+    begun: Option<usize>,
+    of: Option<Of>,
+}
+
+impl Pictures {
+    /// Whether they are others now. Many settings have them made anew in the same size. `of`: none for a frame without any.
+    fn change(&mut self, begun: usize, of: Option<Of>) -> bool {
+        let anew = self.begun.replace(begun).is_some_and(|before| before != begun);
+        let other = of.is_some_and(|of| self.of.replace(of).is_some_and(|before| before != of));
+        anew || other
+    }
+}
+
 /// (A test's window has no load before it.)
 fn at_once() -> bool {
     #[cfg(test)]
@@ -863,6 +883,7 @@ impl Fewer {
 
 struct State {
     focus: Focus,
+    pictures: Pictures,
     calm: Calm,
     on: bool,
     generated: u32,
@@ -893,6 +914,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     focus: Focus { held: false, returns: false },
+    pictures: Pictures { begun: None, of: None },
     calm: Calm { first: None, last: None, since: None, over: false },
     on: false,
     generated: 0,
@@ -1006,6 +1028,11 @@ pub(super) fn before_present(shows: &Shows) {
     if s.presents == u64::from(ENOUGH) {
         tries(|t| t.starts = 0);
     }
+    // (NVIDIA wants it off while the resolution changes. Left on, it had a frame of up to two seconds and the upscaler's new start in the middle of its
+    // work, and after some of those the card did not come back.)
+    if s.pictures.change(super::dlss::begun(), shows.inputs.map(|i| i.copies.of)) && !at_once() {
+        s.begin_anew(f, shows.size);
+    }
     let rests = wanted > 0 && s.focus.holds(in_foreground());
     let earlier = s.earlier.take();
     // (A menu, a film, a load: there is nothing to make pictures of, and nothing is wrong.)
@@ -1093,6 +1120,17 @@ impl State {
 
     fn tired(&self, enough: u32) -> Option<String> {
         (self.troubles >= enough).then(|| format!("{enough} frames one after the other without its pictures, the last: {}", held(&TROUBLE)))
+    }
+
+    /// The engine makes its pictures anew: it goes off with all it has for the old ones, and comes when the world has been calm for a while, as at
+    /// the start. (What was tagged for the last presents stays kept: they may still be at it.)
+    fn begin_anew(&mut self, f: &Functions, size: [u32; 2]) {
+        if self.on || self.retained {
+            let code = self.set(f, 0, false, size);
+            tracing::info!("Streamline: frame generation off, the engine makes its pictures anew ({})", abi::result_name(code));
+        }
+        (self.on, self.generated, self.retained, self.earlier) = (false, 0, false, None);
+        self.calm = Calm::default();
     }
 
     fn set(&mut self, f: &Functions, count: u32, retain: bool, size: [u32; 2]) -> i32 {

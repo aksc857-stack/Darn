@@ -340,6 +340,11 @@ unsafe fn field<T: Copy>(desc: *const u8, at: usize) -> T {
     unsafe { desc.add(at).cast::<T>().read_unaligned() }
 }
 
+/// How often the engine began with its upscaler so far: at the start, and whenever a setting wants its pictures made anew.
+pub(super) fn begun() -> usize {
+    NEXT.load(Relaxed)
+}
+
 extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) -> u32 {
     if context.is_null() || desc.is_null() {
         return WRONG;
