@@ -66,6 +66,28 @@ unsafe fn reflections(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The engine keeps the light that bounces about in cells, each a small picture of what comes from every side. How many points wide one is, is the
+/// quality's own number (+0xF0): 16 for every quality but the finest, 32 for that, which neither console has. With 32 the mirrors of rooms the sun shines
+/// into were pink and blue, by the way a surface faces (issue 1304). One function reads the number, the one that makes the cells' pictures (+0xcd3b40).
+/// So the finest quality has 16, too. (Found by larp-more-better and Tequila, GPL-3.0; brought here by Zenka.)
+mod cells {
+    pub(super) const FINESTS: usize = super::reflections::FINEST + 0xF0;
+    pub(super) const HAS: u32 = 32;
+    pub(super) const GETS: u32 = 16;
+}
+
+/// # Safety
+/// See [`super::install`].
+unsafe fn cells(base: usize) -> Result<(), String> {
+    use cells::*;
+    // SAFETY: the engine's own table, which nobody reads yet. (Somebody may have mended it before us.)
+    if unsafe { ((base + FINESTS) as *const u32).read_unaligned() } == GETS {
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { super::mend(base, FINESTS, &HAS.to_le_bytes(), &GETS.to_le_bytes(), "how wide the cells of bounced light are") }
+}
+
 /// The probes that light is gathered with have two grids: rays go out from one, and the filters behind them work on another that may be finer. How
 /// far apart the second one's are is the quality's own number, but no more than a limit; and the engine writes the outcome over the limit (+0x6b4dc88).
 /// The limit is 32, which is what every quality has but the finest, with 8. So once the finest had been chosen the second grid stayed at 8 for good,
@@ -152,6 +174,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         // turn. (Found by SASKOMANDO: SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0.)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
         reflections(base)?;
+        cells(base)?;
         probes::install(base)?;
     }
     if !crate::settings::screen_effect_kept(ScreenEffect::AimVignette) {
@@ -230,5 +253,25 @@ mod tests {
         image[row(3, 0x90)] ^= 1;
         // SAFETY: as above.
         assert!(unsafe { reflections(base) }.is_err());
+    }
+
+    #[test]
+    fn the_finest_cells_of_light_are_as_wide_as_the_others() {
+        let mut image = vec![0u8; reflections::TABLE + 0x400];
+        let base = image.as_mut_ptr() as usize;
+        let at = |quality: usize| reflections::TABLE + quality * 0x100 + 0xF0;
+        let wide = |image: &[u8]| [0, 1, 2, 3].map(|q| u32::from_le_bytes(image[at(q)..][..4].try_into().unwrap()));
+        (0..4).for_each(|q| image[at(q)..][..4].copy_from_slice(&[16u32, 16, 16, 32][q].to_le_bytes()));
+        let before = image.clone();
+        // SAFETY: this test's own memory. (Twice: the second time there is nothing left to do.)
+        unsafe { cells(base).and_then(|()| cells(base)) }.unwrap();
+        assert_eq!(wide(&image), [16; 4]);
+        image[at(3)] = 32;
+        assert!(image == before, "nothing else changes");
+        // What a mod has put there stays, and the game starts.
+        image[at(3)] = 24;
+        // SAFETY: as above.
+        unsafe { cells(base) }.unwrap();
+        assert_eq!(wide(&image), [16, 16, 16, 24]);
     }
 }
