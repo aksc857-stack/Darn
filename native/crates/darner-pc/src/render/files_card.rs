@@ -1024,6 +1024,14 @@ impl Card {
         unsafe { self.device.GetAdapterLuid() }
     }
 
+    /// It has no memory of its own but the PC's (graphics inside a processor).
+    pub(super) fn is_inside_the_processor(&self) -> bool {
+        let mut said = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        // SAFETY: a plain question, into a structure of the size that goes with it.
+        let asked = unsafe { self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut said).cast(), size_of_val(&said) as u32) };
+        asked.is_ok() && said.UMA.as_bool()
+    }
+
     /// Bytes of the heaps on the card, and how many of them nobody has.
     pub(super) fn memory(&self) -> (u64, u64) {
         self.memory_of(false)

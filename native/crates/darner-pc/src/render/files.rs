@@ -1655,7 +1655,10 @@ impl Files {
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
         self.ranks.join();
-        super::strayed::begin(self.card.luid());
+        // (Where the card's memory is the PC's, all of it would pass for moved out: textures would move, and go, for ever.)
+        if !self.card.is_inside_the_processor() {
+            super::strayed::begin(self.card.luid());
+        }
         let mut worker = Worker::default();
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {

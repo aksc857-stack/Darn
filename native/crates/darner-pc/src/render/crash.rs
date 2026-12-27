@@ -267,6 +267,11 @@ fn known(device: &ID3D12Device) -> String {
 
 const COULD_NOT_READ: &str = "; it could not read ";
 
+/// An address as the device gives it. Intel's begin above bit 47, which is repeated above there, and the one its card could not read comes without that.
+fn whole(at: u64) -> u64 {
+    if at >> 47 == 1 { at | 0xffff << 48 } else { at }
+}
+
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return "; the runtime keeps nothing".into() };
@@ -278,7 +283,7 @@ fn fault(device: &ID3D12Device) -> String {
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
         let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
-        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
+        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA).or_else(|| says(whole(found.PageFaultVA)))) {
             let _ = write!(text, ": {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
@@ -366,6 +371,14 @@ fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_without_its_upper_bits_is_made_whole() {
+        assert_eq!(super::whole(0xb803_06e2_5000), 0xffff_b803_06e2_5000);
+        for as_it_is in [0, 0x12_3456_7890, 0x7fff_ffff_ffff, 0xffff_8004_0403_0000] {
+            assert_eq!(super::whole(as_it_is), as_it_is);
+        }
+    }
 
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {

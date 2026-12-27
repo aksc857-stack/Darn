@@ -434,6 +434,8 @@ hour with 10.3 of 11.2 GB in use, up to 2.2 GB of that by textures nobody showed
 (an eighth of a smaller card), and take one such step back after ten minutes without any. The log says so each time. Textures that are shown stay as they
 are. `DARNER_MAKE_ROOM=0` turns it off. Seen in logs only so far, not measured in the game.
 
+Graphics inside a processor has no memory but the PC's, and all of it would pass for moved out: nothing of this runs there.
+
 Windows does not say what it took. With `DARNER_FETCH_BACK=1`, when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever
 limit the player set: what is outside counts as the card's all along), all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
