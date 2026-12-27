@@ -342,7 +342,25 @@ pub fn set_lean(on: bool) {
 }
 
 pub fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = TEST_LEAN.get() {
+        return asked && !PLAIN.get();
+    }
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `f` gives with [`lean`] as said, on this thread alone.
+#[cfg(test)]
+pub(crate) fn with_lean<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = TEST_LEAN.replace(Some(on));
+    let given = f();
+    TEST_LEAN.set(before);
+    given
 }
 
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).

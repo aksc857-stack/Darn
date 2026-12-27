@@ -1082,6 +1082,8 @@ impl Shader {
             if self.pixel && super::radeon().is_some() {
                 self.m.views_of_the_first_lane(VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
             }
+            #[cfg(test)]
+            TEST_FLAGS.set(self.flags);
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
@@ -1617,6 +1619,12 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The flags of the program last finished on this thread.
+    pub(super) static TEST_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
