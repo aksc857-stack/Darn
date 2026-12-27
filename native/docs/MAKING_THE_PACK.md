@@ -109,7 +109,7 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 ## How it is made
 
 `crates/darner-pack`, called by the first start (`apps/darner/src/native/programs.rs`) or by itself:
-`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
+`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of four programs
 of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
 
 Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does

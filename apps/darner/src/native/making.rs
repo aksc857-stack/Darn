@@ -63,8 +63,8 @@ pub(super) const STEPS: [Step; 1] = [
 ];
 
 /// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it
-/// is, so nobody waits for that again.
-const RAW: [Step; 1] = [Step { file: "render.raw.pack", tag: b"HUSTLER2", version: 2, nvidia: 2, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw) }];
+/// is, so nobody waits for that again. (3: without the material masks, which stay in their usual form.)
+const RAW: [Step; 1] = [Step { file: "render.raw.pack", tag: b"HUSTLER2", version: 3, nvidia: 3, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw) }];
 
 /// Whether the raw forms are still to be made.
 pub(super) fn wants_raw(folder: &Path, build: &str) -> bool {

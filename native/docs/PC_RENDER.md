@@ -1095,7 +1095,7 @@ list of ours where they stand.
 | `upscaler_mode` | `DARNER_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `ray_reconstruction` | `DARNER_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `DARNER_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
-| `rr_raw` | `DARNER_RR_RAW` | from the next start, with that: the five programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
+| `rr_raw` | `DARNER_RR_RAW` | from the next start, with that: the four programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
 | `dlss_preset` | `DARNER_DLSS_PRESET` | DLSS's model, a letter: M if not set, and K at the full size |
 | `fsr4_int8` | `DARNER_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the Darner folder (`DARNER_HOME`, else `%LOCALAPPDATA%\darner`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `DARNER_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
@@ -1146,10 +1146,10 @@ What the model gets besides, each found by a program of the engine's and each by
 * **Light under skin** (`rr/skin.rs`, `rr_skin.hlsl`): the engine lays its scattering over the lit picture in draws of their own. How bright the picture is
   is measured before the first and behind the last of them, and the difference goes to DLSS. `DARNER_RR_SSS_GUIDE=0` leaves it out. The log: `knows of skin`.
   Nobody has yet seen the game run with it.
-* **Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Five programs run in another form while the engine's filters are off
+* **Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Four programs run in another form while the engine's filters are off
   (`rr::raw`): the three that begin rays take their two random numbers from a hash of the pixel and the frame in place of a table of 128 by 128 that repeats
-  (`darner-shader`, `emit/lower/raw_rays.rs`), the one that leaves rays out for the budget keeps all of them, and the one that says which points get a ray takes
-  those that are certain in place of a moving pattern (`darner-pack`, `build.rs`). They bind what the usual ones bind. `darner.exe` makes them into
+  (`darner-shader`, `emit/lower/raw_rays.rs`), and the one that leaves rays out for the budget keeps all of them. The one that says which points take the light probes in place of a ray (`f0c91b4d2578f5bf`)
+  stays as it is: its moving pattern keeps worn wood, leather and metal from breaking into flakes with a hard edge. The four bind what the usual ones bind. `darner.exe` makes them into
   `render.raw.pack` at the first start with both rows on, within seconds; `render.pack` stays. With them go twenty-one programs of the light
   (`emit/lower/raw_light.rs`). The engine's filters average its random places over many frames; without them the darkest corners and small shadows move by themselves,
   because a pixel draws from the same few places again and again. In the raw form the light's probes look at the 64 places of their tile one after another, sixteen

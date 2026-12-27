@@ -24,17 +24,12 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, Some(ext.as_str()), Path::is_file).unwrap_or_else(|| name.into())
 }
 
-/// Of the program that says which pixels get a ray of the reflections, for its raw form (from VODKA, whose raw reflections are by Beer; GPL-3.0-or-later):
-/// how likely one is stands against a pattern that moves with the frames, and in the raw form only what is certain gets one.
-const RAW: (&str, &str, &str) = ("f0c91b4d2578f5bf.compute", "return max(t2, t1) > ign;", "return max(t2, t1) >= 1.0f;");
-
 /// The forms a source of ours is compiled in.
 struct Job<'a> {
     name: String,
     from: &'a Path,
     /// Its views at registers.
     tabled: bool,
-    raw: bool,
     /// Its rays all miss (`no_rays.hlsli`), for a card that refuses a program that traces.
     no_rays: bool,
 }
@@ -54,19 +49,16 @@ fn main() {
         .collect();
     sources.sort();
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, no_rays: false }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, no_rays: false }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, no_rays: false }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, no_rays: false }));
     // And those that trace once more without.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
-    jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays"), from, tabled: false, raw: false, no_rays: true }));
-    let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(RAW.0)).map(|j| Job { name: format!("{}.raw", j.name), raw: true, ..*j }).collect();
-    assert!(!raw.is_empty(), "{} is not there for its raw form", RAW.0);
-    jobs.extend(raw);
+    jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays"), from, tabled: false, no_rays: true }));
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some(Job { name, from, tabled, raw, no_rays }) = jobs.get(next.fetch_add(1, Relaxed)) {
+                while let Some(Job { name, from, tabled, no_rays }) = jobs.get(next.fetch_add(1, Relaxed)) {
                     let profile = match name.split('.').nth(1).expect("two parts") {
                         "compute" => "cs_6_6",
                         "pixel" => "ps_6_6",
@@ -78,12 +70,6 @@ fn main() {
                     // (What Darner's ray programs count for its log: nobody binds a place for that here.)
                     let text = std::fs::read_to_string(from).expect("a source");
                     let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
-                    let kept = if *raw {
-                        assert_eq!(kept.matches(RAW.1).count(), 1, "{name}: the place of its raw form");
-                        kept.replace(RAW.1, RAW.2)
-                    } else {
-                        kept
-                    };
                     let kept = if *no_rays { "#include \"no_rays.hlsli\"\n".to_owned() + &kept } else { kept };
                     let source = out.join(format!("{name}.hlsl"));
                     std::fs::write(&source, kept).expect("a source without its counts");
@@ -126,17 +112,12 @@ fn main() {
             let at = root.join(format!("{name}.{kind}"));
             if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() }
         };
-        let mut raw = |form: &str| match name == RAW.0 && jobs.iter().any(|j| j.name == format!("{name}{form}")) {
-            true => format!("Some({})", put(format!("{name}{form}"))),
-            false => "None".to_owned(),
-        };
-        let raw = format!("[{}, {}]", raw(".raw"), raw(".tabled.raw"));
         let no_rays = match traces(name) {
             true => format!("Some({})", put(format!("{name}.no-rays"))),
             false => "None".to_owned(),
         };
         let code = put(name.clone());
-        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
+        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, no_rays: {no_rays}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
     }
     list += "    ]\n}\n";
     let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
