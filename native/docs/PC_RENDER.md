@@ -759,14 +759,17 @@ of the line of counts and the engine's light stays.
 
 `smooth.rs`, after PengVIn's filters. Two of the engine's steps make a picture of a few rays a frame and lean on the frames before for the rest. Ours run
 right behind them, over what they wrote, in a list by itself (`Recorder::aside`). Whatever is not as it has to be (a texture that is not found, another
-size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Both are off until the player asks (F1) and count
-at once.
+size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Fog and smoke is on by default (F1 or
+`DARNER_FOG_FILTER=0` turns it off); what water mirrors is off until the player asks (F1). Both count at once.
 
 * **Fog and smoke** (`smooth/fog.rs`, `fog_even.hlsl`). The engine traces one point in four of them in a frame. Where the light in them moves, new points
   and old ones differ in a pattern that comes again every four points. Five points in a row with the shares 1, 2, 2, 2, 1 of 8 have it no more, along rows
-  and then along columns; points far before or behind count for nothing. Only the picture the engine goes on with is changed, not the one it keeps for the
-  next frame. The program is found by its hash: `db967f7b25eba39a` and `e1a4af1d3785a7ab` for the whole picture, `982f3cccd5c04294` for tiles, which runs
-  behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all textures are one entry further in the table.
+  and then along columns; a neighbour whose depth is more than two hundredths of a point's apart counts for nothing, and less than that for less the
+  farther it is, so edges of what stands in the fog (or what hides part of a beam) stay and a beam does not spill onto a person in front of it. Two
+  rounds run: the second evens out what the first leaves in the beams of local lights, which one round left as blocks. Only the picture the engine goes
+  on with is changed, not the one it keeps for the next frame. The program is found by its hash: `db967f7b25eba39a` and `e1a4af1d3785a7ab` for the
+  whole picture, `982f3cccd5c04294` for tiles, which runs behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all
+  textures are one entry further in the table.
 * **What water mirrors** (`smooth/water.rs`, `water_gather.hlsl`). The engine sends one ray for each four points of water and blends the frames before over
   them (`9a33a94e28209a2f`). Ours takes for each point the rays around it that fit the slope of its own wave, and its own light of the frames before from
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8
@@ -774,7 +777,7 @@ at once.
   (`441c0b3940ddfa2d`); that one is left alone.
 
 What they take of the card at 2560x1440 (`what_the_filters_cost`, a measurement to run by name): 0.04 ms for fog, 0.05 ms for a picture without water, 1.1 ms
-where all of it is water. Neither has been looked at in the game yet.
+where all of it is water. Fog and smoke has been looked at in the game; what water mirrors has not yet.
 
 ## Copies
 
@@ -1027,7 +1030,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `DARNER_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `DARNER_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `DARNER_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
-| `DARNER_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
+| `DARNER_FOG_FILTER=0` | the pattern in fog and smoke is left as the engine makes it (`smooth/fog.rs`; on by default) |
 | `DARNER_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |

@@ -4,9 +4,14 @@
 //
 // The engine traces one point in four of its fog in a frame and takes the others from the frames before. Where the light in it moves, new and old
 // differ in a pattern that comes again every four points. Five points in a row with these shares have it no more. Run twice: along a row, then
-// down a column. A point far before or behind counts for nothing, so the edges of what stands in the fog stay.
+// down a column, and the same two again for the blocks that remain in beams.
+//
+// A point far before or behind counts for nothing, so the edges of what stands in the fog stay: each neighbour is weighted by how close its
+// depth is to this point's, `strict` of the depth (0.02 is a fiftieth), and falls to nothing at that difference. A weight of all or nothing
+// cut the beams' own smoothing at every change of depth; the smooth fall-off keeps them evened out and still keeps a beam behind a person off them.
 cbuffer Constants : register(b0) {
     int2 along;
+    float strict;
 };
 Texture2D<uint> light : register(t0);
 Texture2D<float4> clear : register(t1);
@@ -15,8 +20,7 @@ RWTexture2D<uint> light_out : register(u0);
 RWTexture2D<float4> clear_out : register(u1);
 
 static const float SHARES[5] = { 0.125, 0.25, 0.25, 0.25, 0.125 };
-// How far a point may be before or behind, as a part of how far away it is, and at least (metres).
-static const float FURTHER = 0.1;
+// At least this far apart (metres) a point counts as another surface, whatever `strict` says.
 static const float LEAST = 0.05;
 // So far away it is the sky, wherever it is.
 static const float SKY = 1e4;
@@ -41,18 +45,26 @@ void main(uint2 id : SV_DispatchThreadID) {
     light.GetDimensions(size.x, size.y);
     if (any(id >= size)) return;
     int2 q = int2(id), last = int2(size) - 1;
-    float depth = depths[q], reach = max(depth * FURTHER, LEAST);
+    float depth = depths[q], reach = max(depth * strict, LEAST);
     float4 own = clear[q];
     float3 lit = 0.0, through = 0.0;
     float total = 0.0;
     [unroll] for (int i = -2; i <= 2; ++i) {
         int2 p = clamp(q + along * i, int2(0, 0), last);
         float there = depths[p];
-        // (One that is no number is near nothing.)
-        if (i != 0 && !(abs(there - depth) < reach || min(there, depth) > SKY)) continue;
-        lit += SHARES[i + 2] * unpacked(light[p]);
-        through += SHARES[i + 2] * clear[p].rgb;
-        total += SHARES[i + 2];
+        float weight = 1.0;
+        if (i != 0 && !(min(there, depth) > SKY))
+        {
+            // (One that is no number is near nothing.)
+            float apart = abs(there - depth);
+            if (!(apart < reach)) continue;
+            float x = apart / reach;
+            weight = 1.0 - x * x;
+        }
+        float share = SHARES[i + 2] * weight;
+        lit += share * unpacked(light[p]);
+        through += share * clear[p].rgb;
+        total += share;
     }
     light_out[q] = packed(lit / total);
     // (The last number says how sure the engine is of a point, and is its own.)

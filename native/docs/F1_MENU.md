@@ -161,7 +161,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Lens flare | menu `lens_flare` | works |
 | Depth of field | menu `depth_of_field` | works |
 | Heat haze | menu `heat_haze` | works |
-| Fog and smoke filter | menu `fog_filter` | works (`rows::set`, at once): `DARNER_FOG_FILTER`, `render/smooth/fog.rs` |
+| Fog and smoke filter | menu `fog_filter` | works (`rows::set`, at once): `DARNER_FOG_FILTER`, `render/smooth/fog.rs`, on by default |
 | Weather | menu `weather` | works |
 
 ### Motion blur
