@@ -741,7 +741,7 @@
         "look.start.fog_cap.about": "Das meiste Licht, das Nebel und Dunst haben dürfen, solange Raytracing aus ist. Niedriger verhindert zu hell leuchtenden Nebel. Keine: wie der Titel ihn macht.",
         "look.start.fog_cap.label": "Nebelgrenze",
         "look.start.fog_cap.none": "keine",
-        "look.start.force_mfg_rtx40.about": "RTX 40: 3X DLSS FRAME GEN ÜBER MFG UNLOCKER (EINE MOD). KEIN FLIP METERING AUF RTX 40: DIE FRAMES KOMMEN UNGLEICHMÄSSIGER ALS BEI 2X. LIEFERT DIE KARTE WENIGER, BLEIBT 2X. GILT AB DEM NÄCHSTEN START.",
+        "look.start.force_mfg_rtx40.about": "RTX 40: 3X DLSS FRAME GEN ÜBER MFG UNLOCKER (EINE MOD). AUS 2X WIRD 3X. KEIN FLIP METERING AUF RTX 40: DIE FRAMES KOMMEN UNGLEICHMÄSSIGER ALS BEI 2X. LIEFERT DIE KARTE WENIGER, BLEIBT 2X. GILT AB DEM NÄCHSTEN START.",
         "look.start.force_mfg_rtx40.label": "3X AUF RTX 40 ERZWINGEN (MOD)",
         "look.start.fps_line.about": "DIE ZEILE OBEN AM BILDSCHIRM MIT DER FRAMERATE UND DER ZEIT PRO FRAME. F4 SCHALTET SIE IM SPIEL EIN ODER AUS.",
         "look.start.fps_line.label": "FPS OBEN (F4)",

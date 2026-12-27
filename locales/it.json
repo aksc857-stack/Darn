@@ -738,7 +738,7 @@
         "look.start.fog_cap.about": "La luce massima di nebbia e foschia, mentre il ray tracing è spento. Più basso evita che la nebbia brilli troppo. Nessuno: come la crea il titolo.",
         "look.start.fog_cap.label": "Limite nebbia",
         "look.start.fog_cap.none": "nessuno",
-        "look.start.force_mfg_rtx40.about": "RTX 40: FRAME GEN DLSS 3X TRAMITE MFG UNLOCKER (UNA MOD). NIENTE FLIP METERING SU RTX 40: IL RITMO È MENO REGOLARE CHE A 2X. SE LA SCHEDA NE DÀ MENO, RESTA 2X. SI APPLICA AL PROSSIMO AVVIO.",
+        "look.start.force_mfg_rtx40.about": "RTX 40: FRAME GEN DLSS 3X TRAMITE MFG UNLOCKER (UNA MOD). 2X DIVENTA 3X. NIENTE FLIP METERING SU RTX 40: IL RITMO È MENO REGOLARE CHE A 2X. SE LA SCHEDA NE DÀ MENO, RESTA 2X. SI APPLICA AL PROSSIMO AVVIO.",
         "look.start.force_mfg_rtx40.label": "FORZA 3X SU RTX 40 (MOD)",
         "look.start.fps_line.about": "LA RIGA IN ALTO SULLO SCHERMO CON IL FRAME RATE E IL TEMPO DI OGNI FOTOGRAMMA. F4 LA ATTIVA O DISATTIVA MENTRE GIOCHI.",
         "look.start.fps_line.label": "FPS IN ALTO (F4)",

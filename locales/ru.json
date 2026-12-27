@@ -735,7 +735,7 @@
     "look.start.fog_cap.about": "Наибольший свет тумана и дымки, пока трассировка выключена. Ниже — туман не светится слишком ярко. Нет: как делает игра.",
     "look.start.fog_cap.label": "Предел тумана",
     "look.start.fog_cap.none": "нет",
-    "look.start.force_mfg_rtx40.about": "RTX 40: 3X DLSS FRAME GEN ЧЕРЕЗ MFG UNLOCKER (МОД). НА RTX 40 НЕТ FLIP METERING: КАДРЫ ИДУТ МЕНЕЕ РОВНО, ЧЕМ ПРИ 2X. ЕСЛИ КАРТА ДАЁТ МЕНЬШЕ, ОСТАЁТСЯ 2X. ПРИМЕНЯЕТСЯ ПРИ СЛЕДУЮЩЕМ ЗАПУСКЕ.",
+    "look.start.force_mfg_rtx40.about": "RTX 40: 3X DLSS FRAME GEN ЧЕРЕЗ MFG UNLOCKER (МОД). 2X СТАНОВИТСЯ 3X. НА RTX 40 НЕТ FLIP METERING: КАДРЫ ИДУТ МЕНЕЕ РОВНО, ЧЕМ ПРИ 2X. ЕСЛИ КАРТА ДАЁТ МЕНЬШЕ, ОСТАЁТСЯ 2X. ПРИМЕНЯЕТСЯ ПРИ СЛЕДУЮЩЕМ ЗАПУСКЕ.",
     "look.start.force_mfg_rtx40.label": "3X НА RTX 40 ПРИНУДИТЕЛЬНО (МОД)",
     "look.start.fps_line.about": "СТРОКА ВВЕРХУ ЭКРАНА С ЧАСТОТОЙ КАДРОВ И ВРЕМЕНЕМ КАЖДОГО КАДРА. F4 ВКЛЮЧАЕТ И ВЫКЛЮЧАЕТ ЕЁ ВО ВРЕМЯ ИГРЫ.",
     "look.start.fps_line.label": "FPS ВВЕРХУ (F4)",

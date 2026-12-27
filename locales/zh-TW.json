@@ -740,7 +740,7 @@
         "look.start.fog_cap.about": "光線追蹤關閉時霧和薄霧可擁有的最大光照。越低霧氣越不會過亮。無：保持作品原樣。",
         "look.start.fog_cap.label": "霧氣上限",
         "look.start.fog_cap.none": "無",
-        "look.start.force_mfg_rtx40.about": "RTX 40：透過 MFG UNLOCKER（模組）使用 3X DLSS 畫格生成。RTX 40 沒有 Flip Metering，畫格節奏比 2X 更不均勻。若顯示卡支援較少，則維持 2X。下次啟動時生效。",
+        "look.start.force_mfg_rtx40.about": "RTX 40：透過 MFG UNLOCKER（模組）使用 3X DLSS 畫格生成。選擇 2X 時會變為 3X。RTX 40 沒有 Flip Metering，畫格節奏比 2X 更不均勻。若顯示卡支援較少，則維持 2X。下次啟動時生效。",
         "look.start.force_mfg_rtx40.label": "RTX 40 強制 3X 畫格生成（模組）",
         "look.start.fps_line.about": "螢幕頂部顯示幀率與每個畫格耗時的那一行。遊玩時按 F4 可開啟或關閉。",
         "look.start.fps_line.label": "頂部 FPS 顯示 (F4)",

@@ -737,7 +737,7 @@
         "look.start.fog_cap.about": "Limita o brilho máximo da neblina quando o Ray Tracing está desligado. Valores menores evitam neblina estourada. Nenhum mantém o padrão do jogo.",
         "look.start.fog_cap.label": "Limite de brilho da neblina",
         "look.start.fog_cap.none": "nenhum",
-        "look.start.force_mfg_rtx40.about": "Para RTX 40: ativa geração de quadros DLSS 3x via mod MFG Unlocker. Sem Flip Metering nas RTX 40, o ritmo fica menos suave que em 2x. Requer reiniciar.",
+        "look.start.force_mfg_rtx40.about": "Para RTX 40: ativa geração de quadros DLSS 3x via mod MFG Unlocker. 2x passa a ser 3x. Sem Flip Metering nas RTX 40, o ritmo fica menos suave que em 2x. Requer reiniciar.",
         "look.start.force_mfg_rtx40.label": "Forçar 3x na RTX 40 (Mod)",
         "look.start.fps_line.about": "Exibe uma barra fina no topo da tela com FPS e tempo de quadro (ms). Atalho no jogo: F4.",
         "look.start.fps_line.label": "Barra de FPS no topo (F4)",

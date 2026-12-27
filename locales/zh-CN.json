@@ -741,7 +741,7 @@
         "look.start.fog_cap.about": "光线追踪关闭时雾和薄雾可拥有的最大光照。越低雾气越不会过亮。无：保持作品原样。",
         "look.start.fog_cap.label": "雾气上限",
         "look.start.fog_cap.none": "无",
-        "look.start.force_mfg_rtx40.about": "通过 MFG 解锁模组在 RTX 40 系列上使用 3 倍 DLSS 帧生成。 RTX 40 系列没有 Flip Metering，帧间隔可能比 2 倍模式更不均匀。 显卡不支持 3 倍时保留 2 倍。下次启动生效。",
+        "look.start.force_mfg_rtx40.about": "通过 MFG 解锁模组在 RTX 40 系列上使用 3 倍 DLSS 帧生成。选择 2 倍时会变为 3 倍。 RTX 40 系列没有 Flip Metering，帧间隔可能比 2 倍模式更不均匀。 显卡不支持 3 倍时保留 2 倍。下次启动生效。",
         "look.start.force_mfg_rtx40.label": "RTX 40 强制 3 倍帧生成（模组）",
         "look.start.fps_line.about": "在屏幕顶部显示帧率 以及单帧耗时。游戏中按 F4 可以切换显示。",
         "look.start.fps_line.label": "顶部帧率显示 (F4)",

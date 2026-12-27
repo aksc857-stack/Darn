@@ -739,7 +739,7 @@
         "look.start.fog_cap.about": "La mayor luz que pueden tener la niebla y la bruma, mientras el trazado de rayos está desactivado. Más bajo evita que la niebla brille demasiado. Ninguno: como la hace el título.",
         "look.start.fog_cap.label": "Límite de niebla",
         "look.start.fog_cap.none": "ninguno",
-        "look.start.force_mfg_rtx40.about": "RTX 40: FRAME GEN DLSS 3X MEDIANTE MFG UNLOCKER (UN MOD). SIN FLIP METERING EN RTX 40: EL RITMO ES MENOS UNIFORME QUE CON 2X. SI LA TARJETA DA MENOS, SE QUEDA EN 2X. SE APLICA EN EL PRÓXIMO INICIO.",
+        "look.start.force_mfg_rtx40.about": "RTX 40: FRAME GEN DLSS 3X MEDIANTE MFG UNLOCKER (UN MOD). 2X PASA A SER 3X. SIN FLIP METERING EN RTX 40: EL RITMO ES MENOS UNIFORME QUE CON 2X. SI LA TARJETA DA MENOS, SE QUEDA EN 2X. SE APLICA EN EL PRÓXIMO INICIO.",
         "look.start.force_mfg_rtx40.label": "FORZAR 3X EN RTX 40 (MOD)",
         "look.start.fps_line.about": "LA LÍNEA EN LA PARTE SUPERIOR DE LA PANTALLA CON LA TASA DE FOTOGRAMAS Y EL TIEMPO DE CADA FOTOGRAMA. F4 LA ACTIVA O DESACTIVA MIENTRAS JUEGAS.",
         "look.start.fps_line.label": "FPS ARRIBA (F4)",
