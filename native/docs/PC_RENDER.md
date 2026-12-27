@@ -1033,6 +1033,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `DARNER_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`DARNER_CVV=1`), or copies in their place |
+| `DARNER_PC_RENDER_GPU_UPLOAD=buffers` | only buffers are written into the card's memory in place, the frames' data lies beside it: tells which of the two a wrong picture comes from |
 | `DARNER_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `DARNER_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh; pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `DARNER_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |

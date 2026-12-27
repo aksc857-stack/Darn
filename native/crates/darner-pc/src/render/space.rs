@@ -385,6 +385,8 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
+    /// The frames' data goes by copies, whatever the buffers do ([`Self::copies`]; `DARNER_PC_RENDER_GPU_UPLOAD=buffers`).
+    frames_by_copies: bool,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -659,6 +661,7 @@ impl Space {
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
+            frames_by_copies: copies || cvv::buffers_alone(),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -1640,7 +1643,11 @@ impl Space {
         let cpu = heaps[0].1.cpu;
         // (All of it the card's: nothing is left that would need a copy there.)
         let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
-        let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
+        let kind = if self.frames_by_copies { cvv::ORDINARY } else { UPLOAD };
+        let copy = (own != 0).then(|| self.heap_of(own * GRANULE, kind, D3D12_HEAP_FLAG_NONE)).transpose()?;
+        if copy.is_some() && self.copies {
+            self.counts.beside.fetch_add(own * GRANULE, Relaxed);
+        }
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
@@ -1819,9 +1826,12 @@ impl Space {
     fn in_a_row(&self, card: u64, own: u64) -> Result<(Vec<(u64, Heap)>, u64), String> {
         let ordinary = cvv::ORDINARY;
         if own == 0 {
-            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }));
+            if self.frames_by_copies {
+                return Ok((vec![(card, self.heap_of(card, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0));
+            }
+            return Ok((vec![(card, self.heap(card)?)], card));
         }
-        if card != 0 && !self.copies {
+        if card != 0 && !self.frames_by_copies {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
             let (mut cards, mut others) = (Vec::new(), Vec::new());
             // (What is given back is not counted on.)
@@ -2577,6 +2587,32 @@ mod tests {
         assert_eq!((found(given(false, &[])), found(given(true, &[]))), (Some((0, 0)), Some((1, 0))));
         assert_eq!((found(given(false, &[1])), found(given(true, &[2]))), (Some((1, 1)), Some((2, 1))));
         assert_eq!((found(given(false, &[1, 3, 5])), found(given(true, &[2, 4]))), (None, None));
+    }
+
+    /// To tell apart what goes wrong on a card: the buffers alone are written in place.
+    #[test]
+    fn the_frames_data_goes_beside_the_card_where_only_buffers_are_written_in_place() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::new(&gpu.device).expect("the space");
+        space.frames_by_copies = true;
+        let (frames, len, read) = (3u64 << 34, 300 * GRANULE, 200 * GRANULE);
+        let cpu = space.arena(frames, len, GRANULE, read).expect("the arena");
+        assert_eq!(space.arena.get().map(|b| b.on_card), Some(0));
+        for at in [8, read - 8, read + 8, len - 8] {
+            // SAFETY: inside the block, which is mapped for good.
+            unsafe {
+                ((cpu + at as usize) as *mut u64).write_volatile(at ^ 0x55);
+                space.written_back(cpu + at as usize, 8);
+            }
+            let (window, place) = space.place(frames + at).expect("a window");
+            assert_eq!(gpu.read_buffer(window, place, 8), (at ^ 0x55).to_le_bytes(), "the frames' data at {at:#x}");
+        }
+        let (bytes, address) = (bytes_of(5, 70_000), 5u64 << 30);
+        // SAFETY: our own vector.
+        unsafe { space.write(address, bytes.as_ptr(), 70_000) }.expect("written");
+        let (window, at) = space.place(address).expect("a window");
+        assert!(gpu.read_buffer(window, at, 70_000) == bytes && space.pointer(address).is_some(), "buffers are the card's, written in place");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
