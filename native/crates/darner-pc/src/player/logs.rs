@@ -18,6 +18,7 @@ fn sanitize_text(input: &str) -> String {
         // Only absolute paths. Leave ordinary asset folders like data/users/ intact.
         if input[..i]
             .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
+            && !at_a_drives_top(&input[..i])
         {
             continue;
         }
@@ -49,6 +50,26 @@ fn sanitize_text(input: &str) -> String {
     }
     out.push_str(&input[copied..]);
     out
+}
+
+/// Whether a folder that comes right behind `before` lies at the top of a drive all the same: Git Bash writes `/c/Users/name`, WSL `/mnt/c/Users/name`,
+/// Cygwin `/cygdrive/c/Users/name`, and some Linux systems have `/var/home/name`.
+fn at_a_drives_top(before: &str) -> bool {
+    let sep = ['/', '\\'];
+    let last = |path: &str| -> Option<(usize, String)> {
+        let at = path.rfind(sep)?;
+        Some((path[..at].trim_end_matches(sep).len(), path[at + 1..].to_ascii_lowercase()))
+    };
+    let begins = |path: &str| !path.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let Some((rest, folder)) = last(before) else { return false };
+    let above = &before[..rest];
+    if folder == "var" {
+        return begins(above);
+    }
+    if folder.len() != 1 || !folder.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    begins(above) || last(above).is_some_and(|(rest, folder)| matches!(folder.as_str(), "mnt" | "cygdrive") && begins(&above[..rest]))
 }
 
 /// The components of a profile folder's path (`D:\Profiles\Alice` gives
@@ -208,6 +229,12 @@ fn is_log_text(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
 }
 
+/// Whether a log is one of Darner's own, by its name. In any other folder than Darner's, other programs' lie beside them.
+fn is_ours(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    name.starts_with("darner-") || matches!(name.as_str(), "play.log" | "native.log")
+}
+
 /// Writes them into a new file `<name>.zip` in `folder`, or one with a number behind the name: none that is there is written over.
 fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
@@ -235,7 +262,8 @@ pub fn keys(home: &Path) -> Vec<(String, PathBuf)> {
     all.filter(|(path, _)| path.is_file()).map(|(path, name)| (name, path)).collect()
 }
 
-/// Zips what is in the folders of logs (`logs`: each with its name in the zip) and `files` (the same). Where the zip is.
+/// Zips what is in the folders of logs (`logs`: each with its name in the zip) and `files` (the same). Where the zip is. All of Darner's own folder,
+/// `logs`, goes in; of any other only what is Darner's.
 pub fn collect(logs: &[(&str, PathBuf)], files: &[(&str, PathBuf)], to: &Path, stamp: &str, when: (u16, u16)) -> io::Result<PathBuf> {
     let (mut entries, mut seen) = (Vec::new(), Vec::new());
     for (name, folder) in logs {
@@ -244,7 +272,7 @@ pub fn collect(logs: &[(&str, PathBuf)], files: &[(&str, PathBuf)], to: &Path, s
             continue;
         }
         seen.push(is);
-        let mut there: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_log_text(p)).collect();
+        let mut there: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_log_text(p) && (*name == "logs" || is_ours(p))).collect();
         there.sort();
         for path in there {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
@@ -285,6 +313,20 @@ mod tests {
     }
 
     #[test]
+    fn other_programs_logs_beside_the_game_stay_out() {
+        let at = std::env::temp_dir().join(format!("darner-zip-others-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&at);
+        for name in ["own/a.txt", "beside/Darner-play-1.log", "beside/native.log", "beside/server.log", "beside/notes.txt"] {
+            fs::create_dir_all(at.join(name).parent().unwrap()).unwrap();
+            fs::write(at.join(name), name).unwrap();
+        }
+        let zip = collect(&[("logs", at.join("own")), ("logs-beside-the-game", at.join("beside"))], &[], &at, "t", (0, 0)).unwrap();
+        let names: Vec<String> = zip::read(&fs::read(zip).unwrap()).unwrap().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["logs/a.txt", "logs-beside-the-game/Darner-play-1.log", "logs-beside-the-game/native.log"]);
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
     fn the_keys_and_the_last_two_runs_of_them_are_taken() {
         let at = std::env::temp_dir().join(format!("darner-zip-keys-{}", std::process::id()));
         let _ = fs::remove_dir_all(&at);
@@ -321,6 +363,23 @@ mod redaction_tests {
         ] {
             assert_eq!(sanitize_text(input), expected);
             assert_eq!(sanitize_text(expected), expected);
+        }
+    }
+
+    #[test]
+    fn masks_profiles_written_as_other_shells_and_systems_do() {
+        for (input, expected) in [
+            ("/c/Users/Alice/x", "/c/Users/<user>/x"),
+            ("cd /mnt/c/Users/Alice/x", "cd /mnt/c/Users/<user>/x"),
+            ("at=/cygdrive/d/users/Alice/x", "at=/cygdrive/d/users/<user>/x"),
+            ("/var/home/alice/games", "/var/home/<user>/games"),
+            (r"Z:\var\home\alice\games", r"Z:\var\home\<user>\games"),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
+            assert_eq!(sanitize_text(expected), expected);
+        }
+        for input in ["data/c/users/mesh/a", "x/var/home/mesh/a", "ab/users/mesh/a"] {
+            assert_eq!(sanitize_text(input), input);
         }
     }
 
