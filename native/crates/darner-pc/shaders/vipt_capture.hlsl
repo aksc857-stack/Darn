@@ -32,34 +32,96 @@ void main() {
     capture.Store4(16, uint4(asuint(ok ? normalize(d) : 0), ok));
     capture.Store3(32, asuint(ok ? max(energy,0) : 0));
 }
+#elif defined(EXPOSURE)
+ByteAddressBuffer exposure : register(t0);
+
+// VIPT gather.hlsl::begin and Native's Final Gather read element 23
+// of table 0. Use the actual word pair, including the root SRV shift.
+[RootSignature("RootConstants(num32BitConstants=4,b0), UAV(u0), SRV(t0)")]
+[numthreads(1,1,1)]
+void main() {
+    capture.Store2(200, exposure.Load2(params.x));
+    capture.Store(172, params.y);
+}
+#elif defined(ALBEDO)
+// The generic diffuse branch of full_pt/trace.hlsl uses the texture
+// at +52 and, if present, a vertex-selected palette at +60. Limit this
+// estimate to unpaletted records with an independently matching base
+// texture in the current material list (full_pt/colour.hlsli::layered).
+// Integrate the last small mip in linear space for a broad diffuse lobe.
+// No reconstruction of per-vertex tints, layer masks, or high-frequency UVs.
+ByteAddressBuffer lists : register(t0);
+ByteAddressBuffer indices : register(t1);
+Texture2D<float4> pictures[65536] : register(t0, space1);
+
+[RootSignature("RootConstants(num32BitConstants=4,b0), UAV(u0), SRV(t0), SRV(t1), DescriptorTable(SRV(t0,space=1,numDescriptors=65536,flags=DESCRIPTORS_VOLATILE | DATA_VOLATILE))")]
+[numthreads(64,1,1)]
+void main(uint id : SV_DispatchThreadID) {
+    if (id >= params.x) return;
+    uint at = MATERIAL_IDS + 16 * id;
+    uint4 candidate = capture.Load4(at);
+    uint number = candidate.y, slot = candidate.z, offset = candidate.w;
+    if (number != 36 && number != 98) return;
+    if (!slot || slot >= 606782 || !offset || (offset & 3) || params.z < 4 || offset > params.z - 4) return;
+    if ((lists.Load(offset + params.y) & 0x7ffffffu) != slot) return;
+    uint index = indices.Load(4 * slot);
+    if (!index || index >= 65536) return;
+    Texture2D<float4> image = pictures[NonUniformResourceIndex(index)];
+    uint width, height, levels;
+    image.GetDimensions(0, width, height, levels);
+    if (!width || !height || !levels || levels > 16) return;
+    uint mip = levels - 1;
+    width = max(1u, width >> mip);
+    height = max(1u, height >> mip);
+    if (max(width,height) > 8) return;
+    float3 sum = 0;
+    [loop] for (uint y = 0; y < height; ++y)
+        [loop] for (uint x = 0; x < width; ++x)
+            sum += image.Load(int3(x,y,mip)).rgb;
+    float3 base = sum / (width * height);
+    if (!all(isfinite(base)) || any(base < 0) || any(base > 1) || !any(base > 0)) return;
+    // Publish only after every check. Zero in word zero means not shaded.
+    uint tag = 0x80000000u | (mip << 24) | (width << 16) | (height << 10) | number;
+    capture.Store4(at, uint4(tag, asuint(base)));
+}
 #else
 ByteAddressBuffer source : register(t0);
-uint tyre(uint id) {
+uint4 identify(uint id, bool wide) {
     if (id >= params.x) return 0;
-    uint at = params.y + id * 116;
+    uint at = (params.y & 15u) + id * 116;
     uint head = source.Load(at);
     uint number = head >> 22;
-    if (number != 16 && number != 147) return 0;
+    bool tyre = number == 16 || number == 147;
     uint family = head & 7;
-    bool cut = (head & 256) && (family == 0 || family == 2) && asfloat(source.Load(at + 84)) > 0;
-    bool solid = !cut && family != 3 && !(head & (4096 | 2048 | 245760 | 512));
-    return solid ? number : 0;
+    if (!tyre && (!wide || family != 0 || (number != 36 && number != 98))) return 0;
+    if (family == 3 || (head & (4096 | 2048 | 245760 | 512))) return 0;
+    if ((head & 256) && (family == 0 || family == 2) && !(asfloat(source.Load(at + 84)) <= 0)) return 0;
+    if (tyre) return uint4(number,0,0,0);
+    if ((source.Load(at + 60) & 0x7ffffffu) != 0) return 0;
+    uint base = source.Load(at + 52) & 0x7ffffffu;
+    return uint4(0, number, base, source.Load(at + 64));
 }
 
 [RootSignature("RootConstants(num32BitConstants=4,b0), UAV(u0), SRV(t0)")]
 [numthreads(64,1,1)]
 void main(uint id : SV_DispatchThreadID) {
-    if (id * 4 >= params.x) return;
+    if ((params.y & 32u) && id < 512) {
+        capture.Store4(METRICS + 24*id, 0);
+        capture.Store2(METRICS + 24*id + 16, 0);
+    }
     if (!id) {
         capture.Store4(0, uint4(params.zw, params.x, 0));
         [unroll] for (uint k = 16; k < MEASUREMENTS; k += 16) capture.Store4(k, 0);
     }
-    // A tyre has a distinct identifier in the raytracing material record.
-    // No texture, instance palette or fallback tint is involved in this
-    // branch of full_pt/colour.hlsli (painted).
-    // Four byte-sized identifiers share a word. Each lane owns its word.
-    uint first = 4 * id;
-    uint ids = tyre(first) | (tyre(first+1) << 8) | (tyre(first+2) << 16) | (tyre(first+3) << 24);
-    capture.Store(MATERIAL_IDS + first, ids);
+    if (params.y & 16u) {
+        if (id < params.x) capture.Store4(MATERIAL_IDS + id*16, identify(id,true));
+    } else {
+        // Preserve the compact, texture-independent tyre-only path.
+        uint i = 4*id;
+        if (i >= params.x) return;
+        uint packed = identify(i,false).x | (identify(i+1,false).x << 8) |
+            (identify(i+2,false).x << 16) | (identify(i+3,false).x << 24);
+        capture.Store(MATERIAL_IDS + i, packed);
+    }
 }
 #endif

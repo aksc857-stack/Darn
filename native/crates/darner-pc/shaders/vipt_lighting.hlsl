@@ -3,7 +3,7 @@
 // full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // One diffuse bounce and a mirror sample. The optional Experimental variant
-// also evaluates direct sunlight at one supported off-screen material.
+// also evaluates direct sunlight at supported off-screen surfaces.
 #ifdef PROOF_TRACE
 #define SECOND_TRACE
 #endif
@@ -26,7 +26,7 @@ cbuffer Frame : register(b0) {
     float3 back; uint flags;
     float nearZ; float bias; float2 jitter;
 #ifdef SECOND_TRACE
-    uint records; uint poolBytes; uint highTick; uint verify;
+    uint records; uint poolBytes; uint highTick; uint mode;
 #endif
 };
 Texture2D<float4> hdr : register(t0);
@@ -227,11 +227,7 @@ void main(uint2 id : SV_DispatchThreadID) {
             }
         }
         float4 mirror = mirrorRay[id];
-#if defined(LOCAL_SUN) || defined(CONTROL)
-        float3 light = a.rgb * (sum / max(weight,1) + localSun);
-#else
         float3 light = a.rgb * (sum / max(weight,1));
-#endif
         // 65504 is a miss. Keep a valid current RR distance for that pixel.
         if (mirror.w > 0 && mirror.w < 65504) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
@@ -248,7 +244,12 @@ void main(uint2 id : SV_DispatchThreadID) {
             snapshot.Store3(244, asuint(light * preExposure));
         }
 #endif
-        float3 addition = min(light * preExposure, max(color.rgb, 0) * 0.8);
+        float3 addition = light * preExposure;
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        // The off-screen term already includes Final Gather's exposure.
+        addition += a.rgb * localSun;
+#endif
+        addition = min(addition, max(color.rgb, 0) * 0.8);
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
     }
 #ifdef CONTROL

@@ -1,15 +1,23 @@
-//! Experimental off-screen lighting. Snapshot only the selected opaque
-//! material and the direct sun on the graphics list that uses the views.
+//! Experimental off-screen lighting. Snapshot supported materials, the
+//! direct sun and the current exposure on their original graphics list.
 //! An allocator on each side keeps the snapshot until its own fence.
 //! See NOTICE.md for the source contract. No title descriptor survives here.
 use super::*;
-use crate::render::{desc::Stage, rays, sheet, space};
+use crate::render::{desc::Stage, rays, sheet, space, views::vipt_files::Images};
 
+const MATERIALS: u64 = 0x3273_8648_a576_fea0;
+const GATHER_A: u64 = 0x2dc3_64df_5d32_78b8;
+const GATHER_B: u64 = 0x940c_2635_dc13_12f4;
+const EXPOSURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_EXPOSURE.dxil"));
+const ALBEDO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_ALBEDO.dxil"));
 const SUN: u64 = 0xa53a_7977_fe76_2268;
 const MAX_RECORDS: u32 = 32768;
 // 64 header words followed by the two colors of the 25 pixels affected
-// by one diffuse ray. Material identifiers follow these bytes on the GPU.
+// by one diffuse ray. Counters and private materials follow on the GPU.
 const PROOF: usize = 256 + 25 * 32;
+// Per material (0..512): selected, geometry matched, facing the sun,
+// visible to it, visible in near scene zero and in near scene one.
+const MEASURED: usize = PROOF + 512 * 24;
 const MAX_SLOTS: usize = 4;
 const RECORD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RECORDS.dxil"));
 const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SUN.dxil"));
@@ -42,7 +50,7 @@ impl Kernel {
 
     fn set(&self, list: &ID3D12GraphicsCommandList7, slot: &Slot, words: [u32; 4]) {
         rays::barrier(list);
-        // SAFETY: the pair retains both PSO and UAV. The engine's heap stays set.
+        // SAFETY: the pair retains both PSO and UAV. The albedo kernel additionally binds a private heap.
         unsafe {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.pipeline);
@@ -87,8 +95,8 @@ impl Writer {
 }
 
 impl Witness {
-    fn due(&self, frame: u64) -> bool {
-        self.writer.lock().unwrap_or_else(|e| e.into_inner()).due(frame)
+    fn sample(&self, frame: u64) -> bool {
+        frame % 60 == 0 || self.writer.lock().unwrap_or_else(|e| e.into_inner()).due(frame)
     }
 }
 
@@ -99,21 +107,27 @@ struct Measurement {
     ordered: AtomicBool,
 }
 
+struct Colors {
+    images: Images,
+    kernel: Kernel,
+}
+
 struct Slot {
+    colors: Mutex<Option<Colors>>,
     data: ID3D12Resource,
     gate: ID3D12Resource,
     measurement: Option<Measurement>,
-    kernels: Arc<[Kernel; 2]>,
+    kernels: Arc<[Kernel; 3]>,
     built: Mutex<Option<[Build; 2]>>,
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 2]>, witness: Option<Arc<Witness>>) -> Result<Self, String> {
-        let data = rays::own_buffer(device, PROOF as u64 + u64::from(MAX_RECORDS))?;
+    fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 3]>, witness: Option<Arc<Witness>>, opaque: bool) -> Result<Self, String> {
+        let data = rays::own_buffer(device, MEASURED as u64 + u64::from(MAX_RECORDS) * if opaque { 16 } else { 1 })?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
-                back: sheet::buffer(device, PROOF as u64, D3D12_HEAP_TYPE_READBACK)?,
+                back: sheet::buffer(device, MEASURED as u64, D3D12_HEAP_TYPE_READBACK)?,
                 accepted: false.into(),
                 ordered: false.into(),
             })
@@ -138,6 +152,7 @@ impl Slot {
         }
         .map_err(err("secondary gate"))?;
         Ok(Self {
+            colors: Mutex::default(),
             data,
             measurement,
             gate: gate.ok_or("no gate")?,
@@ -258,6 +273,18 @@ pub(crate) struct Hold {
     reader: bool,
 }
 
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Lists retire on the direct fence, or are returned unsubmitted.
+        // Only the producer reads file views. RR reads private values.
+        if !self.reader
+            && let Some(c) = &*self.slot.colors.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            c.images.completed();
+        }
+    }
+}
+
 impl Hold {
     fn queued(&self, history: &History) {
         let current = history.current(self.frame, self.near);
@@ -289,26 +316,37 @@ impl Hold {
             return;
         }
         let Some(m) = &self.slot.measurement else { return };
-        if !m.accepted.load(Acquire) || !m.ordered.load(Acquire) || !m.witness.due(self.frame) {
+        if !m.accepted.load(Acquire) || !m.ordered.load(Acquire) || !m.witness.sample(self.frame) {
             return;
         }
         let mut mapped = std::ptr::null_mut();
         // SAFETY: consumer fence completed. Keep this slot out of the pool until Unmap.
-        let mut words = [0u32; PROOF / 4];
+        let mut report = [0u32; MEASURED / 4];
         unsafe {
             let back = &m.back;
-            if back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: PROOF }), Some(&mut mapped)).is_err() {
+            if back
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: MEASURED }), Some(&mut mapped))
+                .is_err()
+            {
                 return;
             }
-            std::ptr::copy_nonoverlapping(mapped.cast::<u32>(), words.as_mut_ptr(), words.len());
+            std::ptr::copy_nonoverlapping(mapped.cast::<u32>(), report.as_mut_ptr(), report.len());
             back.Unmap(0, Some(&D3D12_RANGE::default()));
         }
+        let (words, metrics) = report.split_first_chunk::<{ PROOF / 4 }>().expect("measurement header");
         if [words[0], words[1]] != [self.frame as u32, (self.frame >> 32) as u32] {
             return;
         }
-        if self.frame % 120 == 0 {
+        if self.frame % 60 == 0 {
+            use std::fmt::Write;
+            let mut rows = String::new();
+            for (id, counts) in metrics.chunks_exact(6).enumerate() {
+                if counts[0] != 0 {
+                    let _ = write!(rows, " {id}={counts:?}");
+                }
+            }
             tracing::info!(
-                "VIPT secondary frame={} sun={} offscreen={} tyres/facing/lit={:?} changed={} guide_errors={}",
+                "VIPT secondary frame={} sun={} offscreen={} matched/facing/lit={:?} changed={} guide_errors={} materials={rows}",
                 self.frame,
                 words[7],
                 words[55],
@@ -325,14 +363,14 @@ impl Hold {
                 words[18]
             );
         }
-        if !valid_witness(&words) {
+        if !valid_witness(words) {
             return;
         }
         let mut writer = m.witness.writer.lock().unwrap_or_else(|e| e.into_inner());
         if !writer.due(self.frame) {
             return;
         }
-        match writer.append(&m.witness.file, self.frame, &words) {
+        match writer.append(&m.witness.file, self.frame, words) {
             Ok(()) => tracing::info!(
                 "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true",
                 self.frame,
@@ -353,19 +391,26 @@ impl Hold {
 // Word layout shared with the three private shaders:
 // 0..4 frame, record count, exposure, 4..14 sun and receiver albedo,
 // 14..20 counts and selection, 20..32 pixel, material, hit and projection,
-// 32..48 secondary reflectance, radiance, normal and instance identity,
-// 48..58 size, submitted build IDs and counts, 58..64 base color and light.
+// 32..48 secondary reflectance, mip tag, radiance, normal, exposure
+// source and instance identity. 48..58 size, inverse and current exposure,
+// submitted build IDs and counts. 58..64 base color and light.
 // The remaining 25 rows each contain the control and actual RR input.
 fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     if w[7] != 1
+        || w[14] < w[15]
+        || w[15] < w[16]
+        || w[14] > w[55]
         || w[16] == 0
         || w[17] != 1
         || w[18] != 0
         || w[19] != 1
         || w[52] != 1
+        || w[53] == 0
+        || w[54] == 0
         || w[56] == 0
         || w[57] == 0
-        || !matches!(w[22], 16 | 147)
+        || !matches!(w[22], 16 | 147 | 36 | 98)
+        || !matches!(w[43], 1 | 2)
         || w[23] > 1
         || w[47] != w[56 + w[23] as usize]
         || w[24] >= w[47]
@@ -382,11 +427,14 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     }
     let f = |i: usize| f32::from_bits(w[i]);
     if ![
-        3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38, 40, 41, 42, 46, 58, 59, 60, 61, 62, 63,
+        3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38, 40, 41, 42, 46, 50, 51, 58, 59, 60, 61, 62, 63,
     ]
     .into_iter()
     .all(|i| f(i).is_finite())
         || f(3) <= 0.0
+        || f(50) <= 0.0
+        || f(51) <= 0.0
+        || (f(50) * f(51) - 1.0).abs() > 0.01
         || f(30) <= 0.1
         || f(31) <= 0.0
         || f(46) <= 0.03
@@ -400,11 +448,27 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     {
         return false;
     }
+    if matches!(w[22], 16 | 147) {
+        if w[35] != 0 || !(32..35).all(|i| f(i) == 0.05) {
+            return false;
+        }
+    } else {
+        let tag = w[35];
+        if (tag & 0x8000_03ff) != (0x8000_0000 | w[22])
+            || ((tag >> 24) & 127) > 15
+            || !(1..=8).contains(&((tag >> 16) & 255))
+            || !(1..=8).contains(&((tag >> 10) & 63))
+            || !(32..35).all(|i| (0.0..=1.0).contains(&f(i)))
+            || !(32..35).any(|i| f(i) > 0.0)
+        {
+            return false;
+        }
+    }
     let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
     if (cosine - f(31)).abs() > 1e-4
         || !(0..3).all(|i| {
-            let expected = 0.05 * f(8 + i) * cosine / std::f32::consts::PI;
-            f(32 + i) == 0.05 && (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
+            let expected = f(32 + i) * f(8 + i) * cosine / std::f32::consts::PI;
+            (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
         })
     {
         return false;
@@ -427,6 +491,7 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
 
 #[derive(Default)]
 pub(super) struct State {
+    opaque: bool,
     pool: Vec<Arc<Slot>>,
     pending: Option<Frame>,
     pub(super) async_top: bool,
@@ -440,6 +505,24 @@ struct Frame {
     near: [u64; 2],
     records: u32,
     sun: bool,
+    exposure: u32,
+    colors: bool,
+    wide: bool,
+    claimed: bool,
+}
+
+impl Frame {
+    fn gather(&self, frame: u64, list: u64) -> bool {
+        self.frame == frame && self.list == list && self.exposure == 0
+    }
+
+    fn claim(&mut self, frame: u64, near: [u64; 2]) -> bool {
+        if self.claimed || self.frame != frame || !self.sun || self.near != near {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
 }
 
 pub(in crate::render) struct Sample {
@@ -459,11 +542,13 @@ impl State {
                 writer: Mutex::default(),
             })
         });
+        let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
         tracing::info!(
-            "VIPT secondary: Experimental tyre lighting, one sun, single-ray control={}",
+            "VIPT secondary: Experimental tyre lighting, opaque={opaque}, one sun, single-ray control={}",
             witness.is_some()
         );
         Some(Mutex::new(Self {
+            opaque,
             witness,
             ..Self::default()
         }))
@@ -479,9 +564,13 @@ impl State {
             }
             let kernels = match self.pool.first() {
                 Some(s) => s.kernels.clone(),
-                None => Arc::new([Kernel::new(device, RECORD)?, Kernel::new(device, LIGHT)?]),
+                None => Arc::new([
+                    Kernel::new(device, RECORD)?,
+                    Kernel::new(device, LIGHT)?,
+                    Kernel::new(device, EXPOSURE)?,
+                ]),
             };
-            let s = Arc::new(Slot::new(device, kernels, self.witness.clone())?);
+            let s = Arc::new(Slot::new(device, kernels, self.witness.clone(), self.opaque)?);
             self.pool.push(s.clone());
             s
         };
@@ -497,11 +586,11 @@ impl State {
     }
 
     pub(super) fn take(&mut self, r: &Renderer, frame: u64, near: [u64; 2], pair: usize) -> Option<Sample> {
-        if self.pending.as_ref()?.frame != frame {
-            return None;
-        }
-        let a = self.pending.take()?;
-        if self.async_top || !a.sun || a.near != near {
+        // RR can be recorded before the producer finishes recording Final
+        // Gather. Keep the writer reachable for that same list and frame.
+        // The direct queue and the GPU header decide whether it may be read.
+        let a = self.pending.as_mut()?;
+        if self.async_top || !a.claim(frame, near) {
             return None;
         }
         let end = r.rays.pool_end();
@@ -527,10 +616,10 @@ impl State {
                 r.rays.pool(),
             ]
         };
-        let verify = self.witness.as_ref().is_some_and(|w| w.due(frame));
+        let verify = self.witness.as_ref().is_some_and(|w| w.sample(frame));
         Some(Sample {
-            slot: a.slot,
-            params: [a.records, end, (frame >> 32) as u32, u32::from(verify)],
+            slot: a.slot.clone(),
+            params: [a.records, end, (frame >> 32) as u32, u32::from(verify) | (u32::from(a.wide) << 1)],
             buffers,
         })
     }
@@ -538,7 +627,7 @@ impl State {
 
 impl Sample {
     pub(super) fn verify(&self) -> bool {
-        self.params[3] != 0
+        self.params[3] & 1 != 0
     }
 
     pub(in crate::render) fn accepted(&self) {
@@ -551,9 +640,9 @@ impl Sample {
 
     pub(super) fn copy(&self, list: &ID3D12GraphicsCommandList7) {
         rays::barrier(list);
-        // SAFETY: both buffers are private, sized for PROOF and retained until the fence.
+        // SAFETY: both buffers are private, sized for MEASURED and retained until the fence.
         if let Some(m) = &self.slot.measurement {
-            unsafe { list.CopyBufferRegion(&m.back, 0, &self.slot.data, 0, PROOF as u64) };
+            unsafe { list.CopyBufferRegion(&m.back, 0, &self.slot.data, 0, MEASURED as u64) };
         }
         rays::barrier(list);
     }
@@ -621,7 +710,7 @@ impl Recorder {
         if self.compute_queue {
             return;
         }
-        let Some(hash @ (vipt::TRACE | SUN)) = self.hashes()[0] else {
+        let Some(hash @ (vipt::TRACE | MATERIALS | SUN | GATHER_A | GATHER_B)) = self.hashes()[0] else {
             return;
         };
         let [stage] = &plan.stages[..] else { return };
@@ -673,9 +762,14 @@ impl Recorder {
                     return;
                 }
                 self.mark(0x5649_5054_0000_0001, || "VIPT material IDs".into());
-                slot.kernels[0].set(list, &slot, [records, shift, frame as u32, (frame >> 32) as u32]);
+                // The low nibble is the byte shift. The other bits describe
+                // the layout of our private output, never the source buffer.
+                let measure = state.witness.is_some();
+                let mode = shift | (u32::from(state.opaque) << 4) | (u32::from(measure) << 5);
+                slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
-                list.Dispatch(records.div_ceil(256), 1, 1);
+                let lanes = if state.opaque { records } else { records.div_ceil(4) };
+                list.Dispatch(lanes.max(if measure { 512 } else { 1 }).div_ceil(64), 1, 1);
                 state.pending = Some(Frame {
                     slot,
                     frame,
@@ -683,7 +777,67 @@ impl Recorder {
                     near,
                     records,
                     sun: false,
+                    exposure: 0,
+                    colors: false,
+                    wide: state.opaque,
+                    claimed: false,
                 });
+            } else if matches!(hash, GATHER_A | GATHER_B) {
+                let source = if hash == GATHER_A { 1 } else { 2 };
+                let Some(p) = state.pending.as_mut().filter(|p| p.gather(frame, self.number)) else {
+                    return;
+                };
+                let Some((from, shift, _)) = self.secondary_raw(pipe, stage, 0, 23, 8) else {
+                    return;
+                };
+                self.mark(0x5649_5054_0000_0004, || "VIPT exposure".into());
+                p.slot.kernels[2].set(list, &p.slot, [shift, source, 0, 0]);
+                list.SetComputeRootShaderResourceView(2, from);
+                list.Dispatch(1, 1, 1);
+                p.exposure = source;
+            } else if hash == MATERIALS {
+                if !state.opaque {
+                    return;
+                }
+                let Some(p) = state
+                    .pending
+                    .as_mut()
+                    .filter(|p| p.frame == frame && p.list == self.number && !p.sun && !p.colors)
+                else {
+                    return;
+                };
+                let Some((from, shift, bytes)) = self.secondary_raw(pipe, stage, 0, 81, 16) else {
+                    return;
+                };
+                let mut colors = p.slot.colors.lock().unwrap_or_else(|e| e.into_inner());
+                if colors.is_none() {
+                    let make = || -> Result<_, String> {
+                        Ok(Colors {
+                            kernel: Kernel::new(&r.device, ALBEDO)?,
+                            images: Images::watch(&r.views)?,
+                        })
+                    };
+                    match make() {
+                        Ok(c) => *colors = Some(c),
+                        Err(why) => {
+                            tracing::warn!("VIPT secondary: no opaque materials: {why}");
+                            drop(colors);
+                            state.opaque = false;
+                            return;
+                        }
+                    }
+                }
+                let c = colors.as_mut().expect("initialized above");
+                c.images.freeze(&r.views);
+                self.mark(0x5649_5054_0000_0003, || "VIPT albedo".into());
+                c.kernel.set(list, &p.slot, [p.records, shift, bytes, 0]);
+                list.SetComputeRootShaderResourceView(2, from);
+                c.images.bind(list);
+                list.Dispatch(p.records.div_ceil(64), 1, 1);
+                // Changing heaps invalidates graphics as well as compute tables.
+                list.SetDescriptorHeaps(&r.views.heaps());
+                self.sets[0].anew(0);
+                p.colors = true;
             } else {
                 let Some(p) = state.pending.as_mut().filter(|p| p.frame == frame && p.list == self.number) else {
                     return;
@@ -835,6 +989,37 @@ mod tests {
     }
 
     #[test]
+    fn claiming_the_rr_input_once_leaves_the_same_list_writable_for_gather() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut state = State::default();
+        let slot = state.acquire(&gpu.device).unwrap();
+        let near = [256, 512];
+        let mut p = Frame {
+            slot,
+            frame: 17,
+            list: 101,
+            near,
+            records: 64,
+            sun: false,
+            exposure: 0,
+            colors: false,
+            wide: false,
+            claimed: false,
+        };
+        assert!(!p.claim(17, near));
+        p.sun = true;
+        assert!(!p.claim(18, near));
+        assert!(!p.claim(17, [512, 256]));
+        assert!(p.claim(17, near));
+        assert!(!p.claim(17, near));
+        assert!(p.gather(17, 101));
+        assert!(!p.gather(18, 101));
+        assert!(!p.gather(17, 102));
+        p.exposure = 1;
+        assert!(!p.gather(17, 101));
+    }
+
+    #[test]
     fn material_capture_rejects_non_tyres_cutouts_glass_and_foliage_on_gpu() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let slot = State::default().acquire(&gpu.device).unwrap();
@@ -867,8 +1052,91 @@ mod tests {
             }
             rays::barrier(list);
         });
-        let result = gpu.read_buffer(&slot.data, PROOF as u64, 8);
+        let result = gpu.read_buffer(&slot.data, MEASURED as u64, 8);
         assert_eq!(result, [16u8, 147, 0, 0, 0, 0, 0, 16]);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn a_real_texture_can_only_color_a_matched_opaque_hit() {
+        use crate::render::{passes, testgpu::Gpu};
+        let Some(gpu) = Gpu::get() else { return };
+        let slot = State {
+            opaque: true,
+            ..State::default()
+        }
+        .acquire(&gpu.device)
+        .unwrap();
+        let shader = Kernel::new(&gpu.device, ALBEDO).unwrap();
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let texture = passes::texture(&gpu.device, [1, 1], format).unwrap();
+        let upload = rays::own_buffer(&gpu.device, 256).unwrap();
+        gpu.write_buffer(&upload, 0, &[64, 128, 192, 255]);
+        gpu.copy_rows(&texture, &upload, format, [1, 1], 256, true);
+        let images = Images::synthetic(&gpu.device, 41, &texture);
+
+        // Matching diffuse, mismatched base, slot not ready, palette,
+        // cutout, truncated list, unsupported family, 36 and a tyre.
+        let mut records = vec![0u8; 9 * 116];
+        let mut lists = vec![0u8; 64];
+        for i in 0..9 {
+            let at = i * 116;
+            let number: u32 = if i == 7 {
+                36
+            } else if i == 8 {
+                147
+            } else {
+                98
+            };
+            let head = (number << 22)
+                | match i {
+                    4 => 256,
+                    6 => 3,
+                    _ => 0,
+                };
+            let pic: u32 = if i == 2 { 42 } else { 41 };
+            let offset = if i == 5 { 64u32 } else { 4 + 4 * i as u32 };
+            let palette = u32::from(i == 3);
+            for (p, value) in [(0, head), (52, pic), (60, palette), (64, offset), (84, 0.5f32.to_bits())] {
+                records[at + p..at + p + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            if offset < 64 {
+                let v = if i == 1 { 42 } else { pic };
+                lists[offset as usize..offset as usize + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let input = |bytes: &[u8]| {
+            let b = rays::own_buffer(&gpu.device, bytes.len() as u64).unwrap();
+            gpu.write_buffer(&b, 0, bytes);
+            b
+        };
+        let (src, constants) = (input(&records), input(&lists));
+        gpu.run(|list| {
+            // SAFETY: synthetic SRVs are each sized for the given extent,
+            // the list is waited on before any of the resources are dropped.
+            unsafe {
+                slot.kernels[0].set(list, &slot, [9, 16, 42, 0]);
+                list.SetComputeRootShaderResourceView(2, src.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                shader.set(list, &slot, [9, 0, 64, 0]);
+                list.SetComputeRootShaderResourceView(2, constants.GetGPUVirtualAddress());
+                images.bind(list);
+                list.Dispatch(1, 1, 1);
+            }
+            rays::barrier(list);
+        });
+        let result = gpu.read_buffer(&slot.data, MEASURED as u64, 9 * 16);
+        let word = |at: usize| u32::from_le_bytes(result[at * 4..at * 4 + 4].try_into().unwrap());
+        for i in [0, 7] {
+            assert_eq!(word(i * 4), 0x80010400 | if i == 7 { 36 } else { 98 });
+            for (j, c) in [64.0, 128.0, 192.0].into_iter().enumerate() {
+                assert!((f32::from_bits(word(i * 4 + j + 1)) - c / 255.0).abs() < 1e-5);
+            }
+        }
+        for i in 1..7 {
+            assert_eq!(word(i * 4), 0, "record {i}");
+        }
+        assert_eq!(word(8 * 4), 147);
         assert!(gpu.complaints().is_empty());
     }
 
@@ -880,6 +1148,8 @@ mod tests {
             rootsig,
         };
         let pack = Pack::open(&real()).unwrap();
+        // The Native guide pass keeps an RGBA8 fifth target.
+        assert_eq!(rr::SURFACES[4], DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
         let trace = pack.find(vipt::TRACE, Stage::Compute).unwrap();
         let trace = rootsig::build(&[(Stage::Compute, trace.bindings.as_ref())], false).unwrap();
         let t = &trace.plan.stages[0];
@@ -889,6 +1159,21 @@ mod tests {
             t.structures.iter().map(|s| (s.register, s.slot, s.entry)).collect::<Vec<_>>(),
             [(248, 1, 1), (249, 1, 3), (250, 1, 6)]
         );
+        for hash in [GATHER_A, GATHER_B] {
+            let input = pack.find(hash, Stage::Compute).unwrap();
+            let input = rootsig::build(&[(Stage::Compute, input.bindings.as_ref())], false).unwrap();
+            assert!(
+                input.plan.stages[0]
+                    .raw_srvs
+                    .iter()
+                    .any(|r| (r.slot, r.entry) == (0, 23) && r.max_bytes >= 8)
+            );
+        }
+        let material = pack.find(MATERIALS, Stage::Compute).unwrap();
+        let material = rootsig::build(&[(Stage::Compute, material.bindings.as_ref())], false).unwrap();
+        let m = &material.plan.stages[0];
+        assert!(view(m, 0, 81, 11).is_some());
+        assert!(view(m, 0, 81, 2).is_none());
         let light = pack.find(SUN, Stage::Compute).unwrap();
         let light = rootsig::build(&[(Stage::Compute, light.bindings.as_ref())], false).unwrap();
         let l = &light.plan.stages[0];
@@ -903,13 +1188,14 @@ mod tests {
     #[test]
     fn witness_rejects_bad_projection_stale_geometry_and_changed_neighbours() {
         let mut w = [0; PROOF / 4];
-        for i in [2, 7, 16, 17, 19, 47, 52, 56, 57] {
+        for i in [2, 7, 14, 15, 16, 17, 19, 47, 52, 53, 54, 55, 56, 57] {
             w[i] = 1;
         }
-        for i in [3, 6, 30, 31, 42, 46] {
+        for i in [3, 6, 30, 31, 42, 46, 50, 51] {
             w[i] = 1f32.to_bits();
         }
         w[8] = std::f32::consts::PI.to_bits();
+        w[43] = 1;
         w[20..24].copy_from_slice(&[4, 4, 147, 1]);
         w[28] = (-2.0f32).to_bits();
         w[32..35].fill(0.05f32.to_bits());
@@ -923,7 +1209,31 @@ mod tests {
             }
         }
         assert!(valid_witness(&w));
+        let mut colored = w;
+        colored[22] = 98;
+        colored[35] = 0x8804_1000 | 98;
+        colored[32] = 0.25f32.to_bits();
+        colored[36] = 0.25f32.to_bits();
+        assert!(valid_witness(&colored));
+        for (word, bad) in [
+            (35, 0),
+            (35, 0x8804_1000 | 36),
+            (35, 0x8809_1000 | 98),
+            (32, f32::NAN.to_bits()),
+            (32, 0),
+        ] {
+            let mut other = colored;
+            other[word] = bad;
+            assert!(!valid_witness(&other));
+        }
         for (index, value) in [
+            (53, 0),
+            (54, 0),
+            (55, 0),
+            (35, 1),
+            (43, 0),
+            (50, 0),
+            (51, 0.5f32.to_bits()),
             (28, 0),
             (31, 0),
             (46, f32::NAN.to_bits()),

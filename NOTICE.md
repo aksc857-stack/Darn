@@ -8,9 +8,10 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 
 - **Experimental path-traced lighting for Darner Native** adapts [noasden/VIPT v0.3.4](https://github.com/noasden/VIPT/tree/4d0d78e00983d2db87663c92fe5574123bb2f235)
   (commit `4d0d78e00983d2db87663c92fe5574123bb2f235`, GPL-3.0-or-later). [noasden approved this adaptation](https://github.com/noasden/VIPT/discussions/7#discussioncomment-20788789)
-  on condition that it be clearly marked experimental. The near queries, sampling, surface lookup, tyre reflectance and direct sun draw on
-  `crates/larp-gpu/src/full_pt.rs` and its `full_pt/{trace.hlsl,path.hlsl,scene.hlsl,colour.hlsli,lamps.hlsl}`.
-  Darner supplies the Native bindings, queue ordering, frame snapshots, single-ray measurements and Ray Reconstruction integration.
+  on condition that it be clearly marked experimental. The near queries, sampling, material lookup, tyre reflectance, exposure and direct sun draw on
+  `crates/larp-gpu/src/full_pt.rs` and its `full_pt/{trace.hlsl,path.hlsl,scene.hlsl,colour.hlsli,gather.hlsl,lamps.hlsl}`.
+  Darner supplies the Native bindings, queue ordering, typed file snapshots, single-ray measurements and Ray Reconstruction integration.
+  The experimental diffuse estimate uses the average of a small resident base mip. It omits layer masks and vertex tints.
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.

@@ -3,7 +3,8 @@
 struct SurfaceHit {
     float distance;
     uint sceneIndex, instance, instanceId, geometry, primitive, contribution, record;
-    float3 geometric;
+    float3 geometric, reflectance;
+    uint tag;
 };
 
 typedef RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> NearQuery;
@@ -19,9 +20,25 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     h.contribution = q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu;
     h.record = h.contribution + h.geometry;
     if (h.record >= records) return h;
-    uint four = snapshot.Load(MATERIAL_IDS + (h.record & ~3u));
-    material = (four >> (8*(h.record & 3u))) & 255u;
-    if (material == 0) return h;
+    uint id;
+    if (mode & 2u) {
+        uint4 row = snapshot.Load4(MATERIAL_IDS + h.record*16);
+        id = row.x & 1023;
+        if ((row.x & 0x80000000u) && (id == 36 || id == 98)) {
+            h.reflectance = asfloat(row.yzw);
+            if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
+                any(h.reflectance > 1) || !any(h.reflectance > 0)) return h;
+            h.tag = row.x;
+        }
+    } else {
+        uint four = snapshot.Load(MATERIAL_IDS + (h.record & ~3u));
+        id = (four >> (8*(h.record & 3u))) & 255u;
+    }
+    // full_pt/colour.hlsli::painted has a separate constant response
+    // for tyres. No other material can borrow it.
+    if (id == 16 || id == 147) h.reflectance = 0.05;
+    else if (!h.tag) return h;
+    material = id;
     h.instance = q.CommittedInstanceIndex();
     h.primitive = q.CommittedPrimitiveIndex();
 #ifdef PROOF_TRACE
@@ -88,40 +105,54 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     uint previous;
     snapshot.InterlockedAdd(220,1,previous);
 #endif
+    // Only the off-screen sun starts in world radiance. The DLSS
+    // pre-exposure parameter is not the game's current exposure.
+    float2 pair = asfloat(snapshot.Load2(200));
+    if (!all(isfinite(pair)) || any(pair <= 0) || abs(pair.x*pair.y - 1) > 0.01) return 0;
     uint material;
     SurfaceHit hit;
     if (second) hit = readSurface(b,true,o,d,material);
     else hit = readSurface(a,false,o,d,material);
-    if (material != 16 && material != 147) return 0;
+    if (!material) return 0;
 #ifdef PROOF_TRACE
+    uint bin = METRICS + material * 24;
+    snapshot.InterlockedAdd(bin,1,previous);
+    if (any(hit.geometric != 0)) snapshot.InterlockedAdd(bin+4,1,previous);
     snapshot.InterlockedAdd(56,1,previous);
 #endif
     float3 l = asfloat(snapshot.Load3(16));
     float cosine = dot(hit.geometric,l);
     if (!(cosine > 0)) return 0;
 #ifdef PROOF_TRACE
+    snapshot.InterlockedAdd(bin+8,1,previous);
     snapshot.InterlockedAdd(60,1,previous);
 #endif
     if (occluded(p + 0.012 * hit.geometric, l)) return 0;
 
-    // full_pt/colour.hlsli painted(): the measured hit must actually name a
-    // tyre. Its diffuse response is independent of paint and texture data.
-    float3 reflectance = 0.05;
+    float3 reflectance = hit.reflectance;
     float3 outgoing = reflectance * asfloat(snapshot.Load3(32)) * (cosine / 3.14159265);
-    if (!all(isfinite(outgoing)) || !any(outgoing > 0)) return 0;
+    float3 exposed = outgoing * pair.y;
+    if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
 #ifdef PROOF_TRACE
     {
+        snapshot.InterlockedAdd(bin+12,1,previous);
+        snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
         snapshot.InterlockedAdd(64,1,previous);
         // Prefer a hit in front of the camera but outside the frustum, with
         // a complete 5x5 resolve neighbourhood for the control measurement.
-        if (z > 0.1 && all(pixel >= 2) && all(pixel+2 < size)) {
+        // In the extended diagnostic rotate between both base textures
+        // and the independent tyre control. The rendered path is identical.
+        uint pick = (tick / 240) % 3;
+        bool selectHit = !(mode & 2u) || (pick == 0 ? material == 98 :
+                         pick == 1 ? material == 36 : hit.tag == 0);
+        if (selectHit && z > 0.1 && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
                 snapshot.Store(12,asuint(preExposure));
                 snapshot.Store4(80,uint4(pixel,material,hit.sceneIndex));
                 snapshot.Store4(96,uint4(hit.instance,hit.geometry,hit.primitive,hit.record));
                 snapshot.Store4(112,uint4(asuint(ndc),asuint(z),asuint(cosine)));
-                snapshot.Store3(128,asuint(reflectance));
+                snapshot.Store4(128,uint4(asuint(reflectance),hit.tag));
                 snapshot.Store3(144,asuint(outgoing));
                 snapshot.Store3(160,asuint(hit.geometric));
                 uint4 geometry = orderOK.Load4(16);
@@ -133,5 +164,5 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         }
     }
 #endif
-    return float4(min(outgoing,65000),-1);
+    return float4(min(exposed,65000),-1);
 }
