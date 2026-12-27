@@ -4,6 +4,9 @@
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // One diffuse bounce and a mirror sample. The optional Experimental variant
 // also evaluates direct sunlight at one supported off-screen material.
+#ifdef PROOF_TRACE
+#define SECOND_TRACE
+#endif
 #if defined(SECOND_TRACE) || defined(CONTROL)
 #include "vipt_frame.hlsli"
 RWByteAddressBuffer snapshot : register(u0, space1);
@@ -105,12 +108,7 @@ float intersect(float3 origin, float3 d) {
 
 // Project the actual world hit. Only accept radiance from the same
 // surface; an occluded or off-screen point contributes no extra light.
-float4 shown(float3 o, float3 d, float t) {
-    if (t <= 0.03) return 0;
-    float3 q = o + d * t;
-    float z = -dot(back, q);
-    if (z <= 0.1) return 0;
-    float2 ndc = float2(dot(q,right) * scaleX, dot(q,up) * scaleY) / z - jitter;
+float4 shownAt(float3 d, float t, float2 ndc, float z) {
     float2 uv = ndc * float2(0.5,-0.5) + 0.5;
     if (any(uv <= 0) || any(uv >= 1)) return 0;
     int2 at = int2(uv * size);
@@ -118,6 +116,15 @@ float4 shown(float3 o, float3 d, float t) {
     if (abs(linearDepth(at) - z) > 0.02 + 0.012 * z || dot(n,-d) < 0.05 || !opaque(at,n)) return 0;
     float3 radiance = max(hdr[at].rgb, 0) / preExposure;
     return all(isfinite(radiance)) ? float4(radiance,t) : 0;
+}
+
+float4 shown(float3 o, float3 d, float t) {
+    if (t <= 0.03) return 0;
+    float3 q = o + d * t;
+    float z = -dot(back, q);
+    if (z <= 0.1) return 0;
+    float2 ndc = float2(dot(q,right) * scaleX, dot(q,up) * scaleY) / z - jitter;
+    return shownAt(d,t,ndc,z);
 }
 
 #ifdef SECOND_TRACE

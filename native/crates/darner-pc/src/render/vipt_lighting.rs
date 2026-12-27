@@ -118,7 +118,7 @@ impl Lighting {
         if pool.len() == SLOTS {
             return Ok(None);
         }
-        let slot = Arc::new(Mutex::new(Slot::new(device, size)?));
+        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some())?));
         pool.push(slot.clone());
         Ok(Some(slot))
     }
@@ -241,7 +241,6 @@ pub(in crate::render) struct Output {
 }
 
 pub(crate) struct Slot {
-    secondary_trace: Option<passes::Pass>,
     control: Option<Control>,
     size: [u32; 2],
     trace: passes::Pass,
@@ -251,13 +250,18 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, size: [u32; 2]) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool) -> Result<Self, String> {
+        let trace = if secondary {
+            const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
+            passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
+        } else {
+            passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
+        };
         let rgba = || texture(device, size, FLOAT);
         Ok(Self {
-            secondary_trace: None,
             control: None,
             size,
-            trace: passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?,
+            trace,
             resolve: passes::Pass::new(device, RESOLVE, 20, 9, 5)?,
             samples: [rgba()?, rgba()?],
             result: Output {
@@ -269,10 +273,6 @@ impl Slot {
     }
 
     fn prepare_secondary(&mut self, device: &ID3D12Device, verify: bool) -> Result<(), String> {
-        if self.secondary_trace.is_none() {
-            const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
-            self.secondary_trace = Some(passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?);
-        }
         if verify && self.control.is_none() {
             self.control = Some(Control::new(device)?);
         }
@@ -299,13 +299,17 @@ impl Slot {
         for (t, _) in rays {
             turn(list, t, Is::Home, Is::Written)
         }
-        if let Some((p, s)) = self.secondary_trace.as_mut().zip(sample.as_ref()) {
+        if let Some(s) = &sample {
+            let p = match &mut self.control {
+                Some(control) if s.verify() => &mut control.trace,
+                _ => &mut self.trace,
+            };
             let mut params = [0; 24];
             params[..20].copy_from_slice(words);
             params[20..].copy_from_slice(&s.params);
             let [gate, data, pool] = s.buffers;
             p.run_with(device, list, &params, &reads, &rays, &[scenes[0], scenes[1], gate, data, pool], groups);
-            rays::barrier(list);
+            if s.verify() { rays::barrier(list); }
         } else {
             self.trace.run_with(device, list, words, &reads, &rays, &scenes, groups);
         }
@@ -343,6 +347,7 @@ impl Slot {
 /// Diagnostic only. Two 5×5 passes read back the difference caused by
 /// one off-screen sample and check all four guides before NGX sees them.
 struct Control {
+    trace: passes::Pass,
     resolve: passes::Pass,
     compare: passes::Pass,
     targets: [ID3D12Resource; 5],
@@ -350,10 +355,12 @@ struct Control {
 
 impl Control {
     fn new(device: &ID3D12Device) -> Result<Self, String> {
+        const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
         const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
         const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
         let rgba = || texture(device, [5, 5], FLOAT);
         Ok(Self {
+            trace: passes::Pass::with_buffers(device, MEASURE, 24, 7, 2, [3, 2])?,
             resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
             compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
             targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],

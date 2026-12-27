@@ -74,7 +74,7 @@ struct Slot {
 
 impl Slot {
     fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 2]>, witness: Option<Arc<Witness>>) -> Result<Self, String> {
-        let data = rays::own_buffer(device, PROOF as u64 + u64::from(MAX_RECORDS) * 4)?;
+        let data = rays::own_buffer(device, PROOF as u64 + u64::from(MAX_RECORDS))?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
@@ -599,7 +599,7 @@ impl Recorder {
                 self.mark(0x5649_5054_0000_0001, || "VIPT material IDs".into());
                 slot.kernels[0].set(list, &slot, [records, shift, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
-                list.Dispatch(records.div_ceil(64), 1, 1);
+                list.Dispatch(records.div_ceil(256), 1, 1);
                 state.pending = Some(Frame {
                     slot,
                     frame,
@@ -791,8 +791,8 @@ mod tests {
             }
             rays::barrier(list);
         });
-        let result = gpu.read_buffer(&slot.data, PROOF as u64, 32);
-        assert_eq!(result, [16u32, 147, 0, 0, 0, 0, 0, 16].map(u32::to_le_bytes).concat());
+        let result = gpu.read_buffer(&slot.data, PROOF as u64, 8);
+        assert_eq!(result, [16u8, 147, 0, 0, 0, 0, 0, 16]);
         assert!(gpu.complaints().is_empty());
     }
 

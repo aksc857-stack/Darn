@@ -34,10 +34,22 @@ void main() {
 }
 #else
 ByteAddressBuffer source : register(t0);
+uint tyre(uint id) {
+    if (id >= params.x) return 0;
+    uint at = params.y + id * 116;
+    uint head = source.Load(at);
+    uint number = head >> 22;
+    if (number != 16 && number != 147) return 0;
+    uint family = head & 7;
+    bool cut = (head & 256) && (family == 0 || family == 2) && asfloat(source.Load(at + 84)) > 0;
+    bool solid = !cut && family != 3 && !(head & (4096 | 2048 | 245760 | 512));
+    return solid ? number : 0;
+}
+
 [RootSignature("RootConstants(num32BitConstants=4,b0), UAV(u0), SRV(t0)")]
 [numthreads(64,1,1)]
 void main(uint id : SV_DispatchThreadID) {
-    if (id >= params.x) return;
+    if (id * 4 >= params.x) return;
     if (!id) {
         capture.Store4(0, uint4(params.zw, params.x, 0));
         [unroll] for (uint k = 16; k < MEASUREMENTS; k += 16) capture.Store4(k, 0);
@@ -45,12 +57,9 @@ void main(uint id : SV_DispatchThreadID) {
     // A tyre has a distinct identifier in the raytracing material record.
     // No texture, instance palette or fallback tint is involved in this
     // branch of full_pt/colour.hlsli (painted).
-    uint at = params.y + id * 116;
-    uint head = source.Load(at);
-    uint number = head >> 22;
-    uint family = head & 7;
-    bool cut = (head & 256) && (family == 0 || family == 2) && asfloat(source.Load(at + 84)) > 0;
-    bool solid = !cut && family != 3 && !(head & (4096 | 2048 | 245760 | 512));
-    capture.Store(MATERIAL_IDS + id * 4, solid && (number == 16 || number == 147) ? number : 0);
+    // Four byte-sized identifiers share a word. Each lane owns its word.
+    uint first = 4 * id;
+    uint ids = tyre(first) | (tyre(first+1) << 8) | (tyre(first+2) << 16) | (tyre(first+3) << 24);
+    capture.Store(MATERIAL_IDS + first, ids);
 }
 #endif
