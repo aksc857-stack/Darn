@@ -18,20 +18,38 @@
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
 //!
+//! And one the player can turn off (`steady_light`, on by default, at the next start; [`ask`]):
+//! * the temporal resolve of the indirect light, with the steady and hold rules that keep it from flickering in the dark while the view rests
+//!   (`shaders/replace/gi_steady.hlsli`, after Beer; GPL-3.0-or-later). Off, the pack's own program runs.
+//!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DDARNER_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DDARNER_PACK_TABLES` too, as `crates/darner-pack/build.rs` makes them.
+//! The resolve's two have `-DDARNER_STEADY` as well.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 use super::desc::Stage;
 
 const AMD: u32 = 0x1002;
 
+/// The temporal resolve of the indirect light.
+const RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
+
+/// Whether [`RESOLVE`] is ours with the steady rules, as the settings said at the start.
+static STEADY: OnceLock<bool> = OnceLock::new();
+
+/// The player's `steady_light`. The first word counts: the pipelines are made with it.
+pub(crate) fn ask(steady: bool) {
+    let _ = STEADY.set(steady);
+}
+
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 9] = [
+static RENEWED: [(u64, &[&[u8]]); 10] = [
     (0x002e_93a6_cc2a_a355, &[include_bytes!("../../shaders/programs/002e93a6cc2aa355.dxil")]),
     (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.dxil")]),
     (0x0e64_f14f_ae06_0d04, &[include_bytes!("../../shaders/programs/0e64f14fae060d04.dxil")]),
     (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
+    (RESOLVE, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.tabled.dxil"), include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
     (0x96cc_b14e_f981_fd85, &[include_bytes!("../../shaders/programs/96ccb14ef981fd85.dxil")]),
     (0xdbdb_f362_9872_7135, &[include_bytes!("../../shaders/programs/dbdbf36298727135.dxil")]),
     (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/programs/b1eb5db361c10621.tabled.dxil"), include_bytes!("../../shaders/programs/b1eb5db361c10621.dxil")]),
@@ -94,6 +112,14 @@ fn declared(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    with(hash, stage, code, *STEADY.get().unwrap_or(&true))
+}
+
+/// [`of`] with `steady_light` as `steady`.
+fn with(hash: u64, stage: Stage, code: &[u8], steady: bool) -> Option<&'static [u8]> {
+    if hash == RESOLVE && !steady {
+        return None;
+    }
     on(RADV.load(Relaxed), hash, stage, code)
 }
 
@@ -114,6 +140,8 @@ mod nearby;
 mod rounds;
 #[cfg(test)]
 mod skin;
+#[cfg(test)]
+mod steady;
 #[cfg(test)]
 mod tiles;
 
@@ -183,6 +211,24 @@ mod tests {
         for n in 0..forms[0].len().min(4096) {
             let _ = declared(&forms[0][..n]);
         }
+    }
+
+    #[test]
+    fn steady_light_off_leaves_the_packs_resolve_and_on_takes_ours() {
+        let forms = RENEWED.iter().find(|r| r.0 == RESOLVE).unwrap().1;
+        for form in forms {
+            assert!(with(RESOLVE, Stage::Compute, form, false).is_none());
+            assert_eq!(with(RESOLVE, Stage::Compute, form, true).unwrap().as_ptr(), form.as_ptr());
+        }
+        // The two forms bind differently: each pack gets the one made for it.
+        assert_ne!(declared(forms[0]), declared(forms[1]));
+        // Root constants b128 to b131 and textures in space 2 (the form for NVIDIA's cards), and the lists alone.
+        let has = |form: &[u8], kind: u32, space: u32, register: u32| declared(form).unwrap().iter().any(|r| r[..3] == [kind, space, register]);
+        assert!(has(forms[0], 2, 1, 131) && has(forms[0], 3, 2, 19) && has(forms[0], 6, 2, 7) && !has(forms[0], 4, 1, 253));
+        assert!(has(forms[1], 4, 1, 253) && !has(forms[1], 2, 1, 128));
+        // The others do not ask.
+        let (hash, others) = RENEWED[0];
+        assert!(with(hash, Stage::Compute, others[0], false).is_some());
     }
 
     /// The pack of this PC has every one of them in a form there is a newer one for.

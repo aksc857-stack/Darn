@@ -775,6 +775,8 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
         first: Some("DARNER_RR_PRESET"),
     },
+    // The indirect light's steady and hold rules (`render::renewed`): on by default, at the next start.
+    Start { key: "steady_light", store: Store::Menu, values: ON_OFF, first: None },
     // Its raw reflections (`DARNER_RR_RAW`): off by default, at the next start.
     Start { key: "rr_raw", store: Store::Menu, values: OFF_ON, first: Some("DARNER_RR_RAW") },
     // What water mirrors gathered from its rays (`crate::render::smooth`): off by default, at once.

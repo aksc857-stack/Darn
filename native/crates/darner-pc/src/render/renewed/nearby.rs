@@ -26,7 +26,7 @@ const PREV_LIGHT: usize = 1;
 const PREV_THROUGH: usize = 2;
 const PREV_NORMAL: usize = 5;
 const KIND: usize = 7;
-const MOTION: usize = 8;
+pub(super) const MOTION: usize = 8;
 const DEPTH: usize = 9;
 const PREV_DEPTH: usize = 10;
 const NORMAL: usize = 11;
@@ -42,8 +42,8 @@ const LIGHT: usize = 19;
 const SAYS_LIGHT: usize = 8;
 const SAYS_META: usize = 4;
 
-const OTHER: u32 = 0;
-const LEAVES: u32 = 3;
+pub(super) const OTHER: u32 = 0;
+pub(super) const LEAVES: u32 = 3;
 
 fn words(format: DXGI_FORMAT) -> usize {
     match format {
@@ -55,34 +55,34 @@ fn words(format: DXGI_FORMAT) -> usize {
 
 /// A point now: how far away, of what kind, how bright, how steady its probe's light is (of 15), and whether it mirrors.
 #[derive(Clone, Copy)]
-struct Now {
-    away: f32,
-    kind: u32,
-    light: f32,
-    steady: u32,
-    mirrors: bool,
+pub(super) struct Now {
+    pub(super) away: f32,
+    pub(super) kind: u32,
+    pub(super) light: f32,
+    pub(super) steady: u32,
+    pub(super) mirrors: bool,
 }
 
 /// And what the frame before says at its place.
 #[derive(Clone, Copy)]
-struct Before {
-    away: f32,
-    kind: u32,
-    light: f32,
-    frames: u32,
-    turned: bool,
+pub(super) struct Before {
+    pub(super) away: f32,
+    pub(super) kind: u32,
+    pub(super) light: f32,
+    pub(super) frames: u32,
+    pub(super) turned: bool,
 }
 
-const NOW: Now = Now { away: 10.0, kind: OTHER, light: 9.0, steady: 15, mirrors: false };
-const BEFORE: Before = Before { away: 10.0, kind: OTHER, light: 1.0, frames: 7, turned: false };
+pub(super) const NOW: Now = Now { away: 10.0, kind: OTHER, light: 9.0, steady: 15, mirrors: false };
+pub(super) const BEFORE: Before = Before { away: 10.0, kind: OTHER, light: 1.0, frames: 7, turned: false };
 
-struct Scene {
+pub(super) struct Scene {
     size: [u32; 2],
     read: Vec<Vec<u32>>,
 }
 
 impl Scene {
-    fn of(size: [u32; 2], now: impl Fn(u32, u32) -> Now, before: impl Fn(u32, u32) -> Before) -> Scene {
+    pub(super) fn of(size: [u32; 2], now: impl Fn(u32, u32) -> Now, before: impl Fn(u32, u32) -> Before) -> Scene {
         let count = (size[0] * size[1]) as usize;
         let mut s = Scene { size, read: READ.iter().map(|&f| vec![0; count * words(f)]).collect() };
         for i in 0..count {
@@ -103,13 +103,13 @@ impl Scene {
         s
     }
 
-    fn put(&mut self, texture: usize, at: usize, texel: &[u32]) {
+    pub(super) fn put(&mut self, texture: usize, at: usize, texel: &[u32]) {
         let n = words(READ[texture]);
         self.read[texture][at * n..][..texel.len()].copy_from_slice(texel);
     }
 
     /// What `code` makes of it, run `times`: each texture it writes, and the milliseconds a run took.
-    fn run(&self, gpu: &Gpu, code: &[u8], times: u32) -> (Vec<Vec<u32>>, f32) {
+    pub(super) fn run(&self, gpu: &Gpu, code: &[u8], times: u32) -> (Vec<Vec<u32>>, f32) {
         let buffer = |words: &[u32]| {
             let b = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, words.len().max(64) as u64 * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             gpu.write_buffer(&b, 0, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
@@ -158,7 +158,7 @@ impl Scene {
     }
 
     /// The light of a point, and of how many frames it is said to be.
-    fn says(&self, said: &[Vec<u32>], [x, y]: [u32; 2]) -> (f32, u32) {
+    pub(super) fn says(&self, said: &[Vec<u32>], [x, y]: [u32; 2]) -> (f32, u32) {
         let i = (y * self.size[0] + x) as usize;
         (f32::from_bits(said[SAYS_LIGHT][i * 4]), said[SAYS_META][i] & 15)
     }
@@ -253,7 +253,7 @@ fn launch(
 }
 
 /// The program with its views at registers, compiled here.
-fn ours() -> Option<Vec<u8>> {
+pub(super) fn ours() -> Option<Vec<u8>> {
     let shared = include_str!("../../../../../../shaders/replace/view_heap_layout.hlsli");
     let nearby = include_str!("../../../../../../shaders/replace/light_nearby.hlsli");
     let program = include_str!("../../../../../../shaders/replace/34fb51b8a0312e82.compute.hlsl");
@@ -261,7 +261,7 @@ fn ours() -> Option<Vec<u8>> {
     compiled("cs_6_6", &format!("#define DARNER_PACK_TABLES\n{program}"))
 }
 
-const SIZE: [u32; 2] = [64, 32];
+pub(super) const SIZE: [u32; 2] = [64, 32];
 
 #[track_caller]
 fn about((light, frames): (f32, u32), want: f32, of: u32, what: &str) {

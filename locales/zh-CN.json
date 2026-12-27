@@ -395,6 +395,8 @@
         "look.start.menu_graphs.about": "列表下方的 Frame ms、GPU % 和 VRAM % 图表（专家模式）。关闭后空间留给说明和选项。",
         "look.start.bindings_only.label": "仅使用已绑定的按键",
         "look.start.bindings_only.about": "Darner 布局：仅使用已绑定的按键。关闭后，未被绑定占用的原始模拟手柄按键也可使用。",
+        "look.start.steady_light.about": "开启：视角静止时，暗处的间接光会在更多帧上取平均，因而不再闪烁。光照变化的响应稍慢一些。仅限原生版本。默认开启。下次启动时生效。",
+        "look.start.steady_light.label": "稳定间接光",
         "look.start.supersampling.about": "Renders the title's output above the window's size, then Darner scales it down to the window with its own filter (each window pixel is the average of the pixels it covers), for a sharper and calmer picture. 1.5x at a 2560x1440 Resolution renders 3840x2160; 2x at 1920x1080 renders 3840x2160. It costs about as much as running at that larger output. Needs a 16:9 Resolution (and Aspect ratio 16:9). Capped at 3840x2160, the title's largest output (2560x1440 with Series S, the profile of 8 GB cards): 2x at 2560x1440 gives 3840x2160. Works with DLSS and DLAA (they work at the larger output), with Upscaler off, with HDR and with darner's frame generation; left out with Streamline's frame generation. F3 shows the output and window sizes. Takes effect at the next start.",
         "look.start.supersampling.label": "Supersampling",
         "look.start.wheel_hold.label": "驾驶时保持电台轮盘打开",
