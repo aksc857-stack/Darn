@@ -323,6 +323,8 @@ fn sweep(ngx: &Ngx) {
     held(&LEFT).retain(|&(since, handle, params)| {
         let stays = since.elapsed() < GONE;
         if !stays {
+            // (Said before it is done: a card that is lost right after it is to be told from one that is lost by the change itself.)
+            tracing::info!("the upscaler's instance left {:.1} s ago is let go", since.elapsed().as_secs_f32());
             // SAFETY: made by the library for us; the card is long through with what used them.
             unsafe {
                 (ngx.release)(handle as *mut c_void);
