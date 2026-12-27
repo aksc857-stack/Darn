@@ -119,6 +119,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod tile_balance;
 pub mod validator;
 mod wave;
 
@@ -899,6 +900,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut native = translated_program(&c)?;
     // The PostFX effects F1 leaves out, as this thread is asked ([`with_postfx_strips`]).
     postfx::apply(&mut native);
+    tile_balance::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

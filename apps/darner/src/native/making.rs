@@ -59,7 +59,7 @@ pub(super) const STEPS: [Step; 1] = [
     // a console wave; and our own programs, among them now the one that gathers the indirect light on NVIDIA's cards too, for the leaves at night. Every
     // other is taken from the file before. 5 and 6: our own programs, for the one that gathers the indirect light, which borrows light for leaves
     // alone. 6 and 7: the program that lights by the lamps, with a fence before it reads what one lane wrote, the pixel programs that discard
-    // at the loops' limit alone, which test the depth first now, and the one that gathers the indirect light again, which evens a light of few frames
+    // at the loops' limit alone, which test the depth first now, the one that evens out the shadows' tiles, whose loop ends with its array, and the one that gathers the indirect light again, which evens a light of few frames
     // out.)
     Step { file: "render.pack", tag: b"HUSTLER2", version: 6, nvidia: 7, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];

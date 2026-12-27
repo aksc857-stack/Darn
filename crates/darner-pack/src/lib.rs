@@ -295,9 +295,12 @@ const PLANTS: [u64; 6] =
 /// The program that lights what a ray hits, whose glass is clear or solid by the level its texture is read at (`emit::with_samplers_for_rays`).
 const GLASS: u64 = 0x2302_56e2_0bfd_61ab;
 
+/// The program that evens out the shadows' tiles, whose loop has the bound of its array now (the converter's own rule: `emit/tile_balance.rs`).
+const BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS].contains(&hash) || STOPS.binary_search(&hash).is_ok()
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE].contains(&hash) || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.
