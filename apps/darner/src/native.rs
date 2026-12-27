@@ -125,10 +125,17 @@ pub(crate) fn is_on(asked: Option<&str>, kept: Option<&str>) -> bool {
 
 fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &Path, log: Option<&Path>, threads: usize, cvv: bool) -> Result<()> {
     let program = folder.join(PROGRAM);
-    let build = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex();
+    let bytes = std::fs::read(game).with_context(|| format!("reading {}", game.display()))?;
+    let build = blake3::hash(&bytes).to_hex();
     if build.as_str() != BUILD {
-        bail!("this is another version of the game than the native program is for (its BLAKE3 is {build})");
+        // (Which file it was tells a second copy of the game from one that something changed.)
+        bail!(
+            "{} is another version of the game than the native program is for, or was changed ({} bytes, its BLAKE3 is {build})",
+            game.display(),
+            bytes.len()
+        );
     }
+    drop(bytes);
     let card = card::ask(cvv)?;
     if let Some(why) = card::without_resizable_bar(&card, cvv) {
         println!("native         no Resizable BAR ({why}): what the processor writes goes to the card by copies, which is slower");

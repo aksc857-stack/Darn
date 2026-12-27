@@ -110,11 +110,11 @@ pub(super) fn offered(who: Generator, most: Result<u32, String>) {
     match &most {
         // (Streamline asks its own, and may be told another number.)
         Ok(most) if who == Generator::Dlss && super::streamline::has_reflex() => {
-            tracing::info!("frame generation: {who} without Streamline makes up to {most} to a frame here; Streamline says how many it makes once it begins");
+            tracing::info!("frame generation: {who} without Streamline makes up to {most} for each of the engine's here ({}x); Streamline says how many it makes once it begins", most + 1);
         }
         // (Intel's says it of this card only once its swap chain is there: `xess::most`. The number here is what any card may get.)
-        Ok(_) if who == Generator::Xess => tracing::info!("frame generation: {who} is there; it says how many it makes to a frame here once it begins"),
-        Ok(most) => tracing::info!("frame generation: {who} makes up to {most} to a frame here"),
+        Ok(_) if who == Generator::Xess => tracing::info!("frame generation: {who} is there; it says how many it makes for each of the engine's here once it begins"),
+        Ok(most) => tracing::info!("frame generation: {who} makes up to {most} for each of the engine's here ({}x)", most + 1),
         Err(why) => tracing::info!("frame generation: none by {who} here: {why}"),
     }
     let _ = OFFERED[who.place()].set(most);

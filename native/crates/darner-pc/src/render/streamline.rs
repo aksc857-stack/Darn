@@ -1117,7 +1117,7 @@ impl State {
             self.most.number = if code == abi::RESULT_OK { said.num_frames_to_generate_max.clamp(1, generate::MOST) } else { 1 };
             MOST.store(self.most.number, Relaxed);
             self.can_wait = code == abi::RESULT_OK && said.is_vsync_support_available == abi::TRUE;
-            tracing::info!("Streamline: it makes up to {} pictures to a frame here, which {} wait for the screen's refresh ({})", self.most.number, if self.can_wait { "can" } else { "cannot" }, abi::result_name(code));
+            tracing::info!("Streamline: it makes up to {} pictures for each of the engine's here, which {} wait for the screen's refresh ({})", self.most.number, if self.can_wait { "can" } else { "cannot" }, abi::result_name(code));
             if first {
                 tries(|t| t.pictures += 1);
             }
