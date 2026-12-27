@@ -54,13 +54,49 @@ impl Kernel {
 
 struct Witness {
     file: std::path::PathBuf,
-    done: AtomicBool,
+    writer: Mutex<Writer>,
+}
+
+// A single capture can fall during streaming. In witness mode, sample
+// across the scene without keeping a per-frame log or any game resources.
+#[derive(Default)]
+struct Writer {
+    stream: Option<std::fs::File>,
+    next: u64,
+    count: usize,
+}
+
+impl Writer {
+    const LIMIT: usize = 16;
+
+    fn due(&self, frame: u64) -> bool {
+        self.count < Self::LIMIT && self.next <= frame
+    }
+
+    fn append(&mut self, path: &std::path::Path, frame: u64, words: &[u32; PROOF / 4]) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.stream.is_none() {
+            self.stream = Some(std::fs::OpenOptions::new().create_new(true).write(true).open(path)?);
+        }
+        let bytes: Vec<_> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.stream.as_mut().expect("opened above").write_all(&bytes)?;
+        self.next = frame.saturating_add(240);
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl Witness {
+    fn due(&self, frame: u64) -> bool {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner()).due(frame)
+    }
 }
 
 struct Measurement {
     witness: Arc<Witness>,
     back: ID3D12Resource,
     accepted: AtomicBool,
+    ordered: AtomicBool,
 }
 
 struct Slot {
@@ -69,7 +105,6 @@ struct Slot {
     measurement: Option<Measurement>,
     kernels: Arc<[Kernel; 2]>,
     built: Mutex<Option<[Build; 2]>>,
-    read: AtomicBool,
 }
 
 impl Slot {
@@ -80,6 +115,7 @@ impl Slot {
                 witness,
                 back: sheet::buffer(device, PROOF as u64, D3D12_HEAP_TYPE_READBACK)?,
                 accepted: false.into(),
+                ordered: false.into(),
             })
         } else {
             None
@@ -107,7 +143,6 @@ impl Slot {
             gate: gate.ok_or("no gate")?,
             kernels,
             built: Mutex::default(),
-            read: false.into(),
         })
     }
 
@@ -235,7 +270,9 @@ impl Hold {
                 .slot
                 .gate([1, a.serial as u32, b.serial as u32, 0, a.place, b.place, a.count, b.count])
         {
-            self.slot.read.store(true, Release);
+            if let Some(m) = &self.slot.measurement {
+                m.ordered.store(true, Release);
+            }
         } else if self.slot.measurement.is_some() && self.frame % 120 == 0 {
             let at = |address| history.last.iter().find(|e| e.address == address).map(|e| (e.frame, e.serial));
             tracing::info!(
@@ -248,11 +285,11 @@ impl Hold {
     }
 
     pub(crate) fn completed(self) {
-        if !self.reader || !self.slot.read.load(Acquire) {
+        if !self.reader {
             return;
         }
         let Some(m) = &self.slot.measurement else { return };
-        if !m.accepted.load(Acquire) || m.witness.done.load(Acquire) {
+        if !m.accepted.load(Acquire) || !m.ordered.load(Acquire) || !m.witness.due(self.frame) {
             return;
         }
         let mut mapped = std::ptr::null_mut();
@@ -271,25 +308,31 @@ impl Hold {
         }
         if self.frame % 120 == 0 {
             tracing::info!(
-                "VIPT secondary frame={} sun={} offscreen/tyres/facing/lit={:?} changed={} guide_errors={}",
+                "VIPT secondary frame={} sun={} offscreen={} tyres/facing/lit={:?} changed={} guide_errors={}",
                 self.frame,
                 words[7],
-                &words[13..17],
+                words[55],
+                &words[14..17],
                 words[17],
                 words[18]
             );
         }
-        if !valid_witness(&words) || m.witness.done.swap(true, Acquire) {
+        if words[18] != 0 || words[17] > 1 {
+            tracing::warn!(
+                "VIPT secondary control mismatch frame={} changed={} guide_errors={}",
+                self.frame,
+                words[17],
+                words[18]
+            );
+        }
+        if !valid_witness(&words) {
             return;
         }
-        use std::io::Write;
-        let bytes: Vec<_> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&m.witness.file)
-            .and_then(|mut f| f.write_all(&bytes))
-        {
+        let mut writer = m.witness.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !writer.due(self.frame) {
+            return;
+        }
+        match writer.append(&m.witness.file, self.frame, &words) {
             Ok(()) => tracing::info!(
                 "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true",
                 self.frame,
@@ -299,19 +342,32 @@ impl Hold {
                 words[23],
                 words[17]
             ),
-            Err(why) => tracing::warn!("VIPT secondary witness: {why}"),
+            Err(why) => {
+                writer.count = Writer::LIMIT;
+                tracing::warn!("VIPT secondary witness: {why}");
+            }
         }
     }
 }
 
+// Word layout shared with the three private shaders:
+// 0..4 frame, record count, exposure, 4..14 sun and receiver albedo,
+// 14..20 counts and selection, 20..32 pixel, material, hit and projection,
+// 32..48 secondary reflectance, radiance, normal and instance identity,
+// 48..58 size, submitted build IDs and counts, 58..64 base color and light.
+// The remaining 25 rows each contain the control and actual RR input.
 fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     if w[7] != 1
         || w[16] == 0
-        || w[17] == 0
+        || w[17] != 1
         || w[18] != 0
         || w[19] != 1
+        || w[52] != 1
+        || w[56] == 0
+        || w[57] == 0
         || !matches!(w[22], 16 | 147)
         || w[23] > 1
+        || w[47] != w[56 + w[23] as usize]
         || w[24] >= w[47]
         || w[27] >= w[2]
         || w[45].checked_add(w[25]) != Some(w[27])
@@ -325,9 +381,11 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
         return false;
     }
     let f = |i: usize| f32::from_bits(w[i]);
-    if ![3, 4, 5, 6, 8, 9, 10, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38, 40, 41, 42, 46]
-        .into_iter()
-        .all(|i| f(i).is_finite())
+    if ![
+        3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38, 40, 41, 42, 46, 58, 59, 60, 61, 62, 63,
+    ]
+    .into_iter()
+    .all(|i| f(i).is_finite())
         || f(3) <= 0.0
         || f(30) <= 0.1
         || f(31) <= 0.0
@@ -336,10 +394,28 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     {
         return false;
     }
+    if [4, 40]
+        .into_iter()
+        .any(|offset| ((0..3).map(|i| f(offset + i).powi(2)).sum::<f32>() - 1.0).abs() > 1e-3)
+    {
+        return false;
+    }
+    let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
+    if (cosine - f(31)).abs() > 1e-4
+        || !(0..3).all(|i| {
+            let expected = 0.05 * f(8 + i) * cosine / std::f32::consts::PI;
+            f(32 + i) == 0.05 && (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
+        })
+    {
+        return false;
+    }
     let mut changed = 0;
     for (i, p) in w[64..].chunks_exact(8).enumerate() {
         let xy = (w[20] - 2 + i as u32 % 5) | ((w[21] - 2 + i as u32 / 5) << 16);
         if p[0] != xy || p[4] != xy || !(1..4).all(|c| f32::from_bits(p[c]).is_finite() && f32::from_bits(p[c + 4]).is_finite()) {
+            return false;
+        }
+        if (i != 12 && p[1..4] != p[5..8]) || (1..4).any(|c| f32::from_bits(p[c + 4]) < f32::from_bits(p[c])) {
             return false;
         }
         if (1..4).any(|c| f32::from_bits(p[c + 4]) > f32::from_bits(p[c])) {
@@ -380,7 +456,7 @@ impl State {
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
                 file: file.into(),
-                done: false.into(),
+                writer: Mutex::default(),
             })
         });
         tracing::info!(
@@ -411,9 +487,9 @@ impl State {
         };
         if let Some(m) = &slot.measurement {
             m.accepted.store(false, Release);
+            m.ordered.store(false, Release);
         }
         *slot.built.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        slot.read.store(false, Release);
         if !slot.gate([0; 8]) {
             return Err("could not reset secondary gate".into());
         }
@@ -451,7 +527,7 @@ impl State {
                 r.rays.pool(),
             ]
         };
-        let verify = self.witness.as_ref().is_some_and(|w| !w.done.load(Acquire));
+        let verify = self.witness.as_ref().is_some_and(|w| w.due(frame));
         Some(Sample {
             slot: a.slot,
             params: [a.records, end, (frame >> 32) as u32, u32::from(verify)],
@@ -822,5 +898,61 @@ mod tests {
         assert!(l.raw_srvs.iter().any(|r| (r.slot, r.entry) == (1, 1) && r.max_bytes >= 328));
         assert!(l.raw_srvs.iter().any(|r| (r.slot, r.entry) == (0, 26) && r.max_bytes >= 184));
         assert!(l.cbvs.iter().any(|c| (c.slot, c.entry) == (1, 15)));
+    }
+
+    #[test]
+    fn witness_rejects_bad_projection_stale_geometry_and_changed_neighbours() {
+        let mut w = [0; PROOF / 4];
+        for i in [2, 7, 16, 17, 19, 47, 52, 56, 57] {
+            w[i] = 1;
+        }
+        for i in [3, 6, 30, 31, 42, 46] {
+            w[i] = 1f32.to_bits();
+        }
+        w[8] = std::f32::consts::PI.to_bits();
+        w[20..24].copy_from_slice(&[4, 4, 147, 1]);
+        w[28] = (-2.0f32).to_bits();
+        w[32..35].fill(0.05f32.to_bits());
+        w[36] = 0.05f32.to_bits();
+        w[48..50].fill(9);
+        for (i, p) in w[64..].chunks_exact_mut(8).enumerate() {
+            p[0] = (2 + i as u32 % 5) | ((2 + i as u32 / 5) << 16);
+            p[4] = p[0];
+            if i == 12 {
+                p[5] = 0.05f32.to_bits();
+            }
+        }
+        assert!(valid_witness(&w));
+        for (index, value) in [
+            (28, 0),
+            (31, 0),
+            (46, f32::NAN.to_bits()),
+            (7, 0),
+            (18, 1),
+            (52, 0),
+            (56, 0),
+            (24, 1),
+            (25, 1),
+            (27, 1),
+            (22, 2),
+            (36, 0),
+            (40, 1f32.to_bits()),
+            (69, 1f32.to_bits()),
+        ] {
+            let mut bad = w;
+            bad[index] = value;
+            assert!(!valid_witness(&bad), "word {index}");
+        }
+    }
+
+    #[test]
+    fn optional_measurements_are_spaced_and_bounded() {
+        let mut writer = Writer::default();
+        assert!(writer.due(12));
+        writer.next = 252;
+        assert!(!writer.due(251));
+        assert!(writer.due(252));
+        writer.count = Writer::LIMIT;
+        assert!(!writer.due(10000));
     }
 }

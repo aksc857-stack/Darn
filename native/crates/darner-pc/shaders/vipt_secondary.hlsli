@@ -86,7 +86,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
 
 #ifdef PROOF_TRACE
     uint previous;
-    snapshot.InterlockedAdd(52,1,previous);
+    snapshot.InterlockedAdd(220,1,previous);
 #endif
     uint material;
     SurfaceHit hit;

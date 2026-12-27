@@ -383,6 +383,7 @@ impl Control {
         }
         let buffers = &sample.buffers[..2];
         self.resolve.run_with(device, list, words, inputs, &control, buffers, [1, 1]);
+        rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
         for &(t, _) in both.iter().flatten() {
             turn(list, t, Is::Written, Is::Read);

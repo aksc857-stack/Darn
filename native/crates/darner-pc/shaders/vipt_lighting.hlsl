@@ -239,6 +239,15 @@ void main(uint2 id : SV_DispatchThreadID) {
         }
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
+#ifdef CONTROL
+        // Retain the three terms needed to independently reconstruct the
+        // two resolved colors, including the exposure and energy bound.
+        if (all(id == selected)) {
+            snapshot.Store3(44, asuint(a.rgb));
+            snapshot.Store3(232, asuint(color.rgb));
+            snapshot.Store3(244, asuint(light * preExposure));
+        }
+#endif
         float3 addition = min(light * preExposure, max(color.rgb, 0) * 0.8);
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
     }
