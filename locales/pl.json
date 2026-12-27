@@ -898,7 +898,7 @@
         "look.start.ray_tracing.software": "programowo",
         "look.start.rebar.about": "Pamięć karty, do której procesor pisze bezpośrednio (Resizable BAR). Domyślnie włączone; działa, gdy ReBAR jest włączony w BIOS. Działa od następnego uruchomienia.",
         "look.start.rebar.label": "ReBAR",
-        "look.start.rrb.about": "Dla kart z małą ilością pamięci: gdy karta zbliża się do swojego limitu, tekstury trafiają do pamięci komputera, żeby karta została poniżej limitu. Stamtąd karta czyta je wolniej, a to może dużo kosztować: na RTX 3060 Ti z 8 GB jazda po mieście miała z tym 18 fps, a bez tego 24,6. Porównaj oba na swoim PC. Domyślnie wyłączone. Działa od razu.",
+        "look.start.rrb.about": "Dla kart z małą ilością pamięci: gdy karta zbliża się do swojego limitu, tekstury trafiają do pamięci komputera, żeby karta została poniżej limitu. Stamtąd karta czyta je wolniej, a to może dużo kosztować: na RTX 3060 Ti z 8 GB jazda po mieście miała z tym 18 fps, a bez tego 24,6. Porównaj oba na swoim PC. Domyślnie wyłączone. Włączenie działa od razu, wyłączenie w pełni dopiero po ponownym uruchomieniu gry.",
         "look.start.rrb.label": "Reverse ReBAR",
         "look.start.record_guard.about": "Wł.: zbiory rekordów gry nie przepełniają się, co psuje pamięć i później powoduje awarię (poprawka kodu gry). Domyślnie wł. Działa od następnego uruchomienia.",
         "look.start.record_guard.label": "Ochrona zbiorów rekordów",

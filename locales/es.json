@@ -900,7 +900,7 @@
         "look.start.ray_tracing.software": "software",
         "look.start.rebar.about": "Memoria de la tarjeta en la que el procesador escribe directamente (Resizable BAR). Activado por defecto; funciona con ReBAR activado en la BIOS. Se aplica en el próximo inicio.",
         "look.start.rebar.label": "ReBAR",
-        "look.start.rrb.about": "Para tarjetas con poca memoria de vídeo: cuando la tarjeta se acerca a su límite, las texturas van a la memoria del PC, para que la tarjeta quede bajo su límite. Desde ahí la tarjeta las lee más despacio, y eso puede costar mucho: en una RTX 3060 Ti de 8 GB, un recorrido por la ciudad iba a 18 fps con esto y a 24,6 sin ello. Compara ambos en tu PC. Desactivado por defecto. Se aplica al instante.",
+        "look.start.rrb.about": "Para tarjetas con poca memoria de vídeo: cuando la tarjeta se acerca a su límite, las texturas van a la memoria del PC, para que la tarjeta quede bajo su límite. Desde ahí la tarjeta las lee más despacio, y eso puede costar mucho: en una RTX 3060 Ti de 8 GB, un recorrido por la ciudad iba a 18 fps con esto y a 24,6 sin ello. Compara ambos en tu PC. Desactivado por defecto. Activarlo se aplica al instante; desactivarlo, del todo solo tras reiniciar el juego.",
         "look.start.rrb.label": "Reverse ReBAR",
         "look.start.record_guard.about": "Sí: los conjuntos de registros del juego no se desbordan, lo que daña la memoria y cuelga el juego más tarde (un arreglo del código del juego). Por defecto sí. Se aplica en el próximo inicio.",
         "look.start.record_guard.label": "Protección de conjuntos de registros",

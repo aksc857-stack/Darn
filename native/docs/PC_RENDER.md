@@ -469,6 +469,9 @@ It can cost more than it saves. On an RTX 3060 Ti (8 GB, 7.1 of them for the gam
 through the city for 14 minutes, four times, off, on, on, off: 24.4 and 24.9 frames a second without it, 18.3 and 18.1 with it, and 12 and 14 frames of 100 ms or more
 against 55 and 66. With it 1.1 to 1.4 GiB of the textures lay in the PC's memory and the card was never over what Windows gives; without it, about a fifth of the time.
 
+A player's log from an RTX 3050 Laptop (4 GB, 3.3 of them for the game) shows the same: within a minute all 812 MiB of heaps on the card went outside, and 30 frames a
+second became 23. Turned off while the game runs, it brings nothing back by force: the textures come as there is room, which on a full card is never. To compare, start anew.
+
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
 
