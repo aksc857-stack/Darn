@@ -67,12 +67,14 @@ const PER: u64 = STEP / GRANULE;
 /// One live granule keeps the entire heap. Deal from small heaps to limit unused space.
 /// Whole allocations such as the lasting copies of constants keep their own sizes.
 const HEAP: u64 = 1 << 20;
+/// Under Wine they are as large as they were before: with the small ones about 1 GiB of the buffers lay beside the card's memory, not in it.
+const HEAP_ON_WINE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and up to 48 MiB of empty heaps stay for reuse.
-const SPARE: usize = (48 << 20) / HEAP as usize;
+const SPARE: u64 = 48 << 20;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -127,9 +129,14 @@ struct Heap {
     cpu: usize,
 }
 
-/// Empty heaps above the reserve, regardless of their age.
-fn excess_heaps(empty: usize) -> usize {
-    empty.saturating_sub(SPARE)
+/// How large the heaps are whose granules are dealt out.
+fn dealt_from(wine: bool) -> u64 {
+    if wine { HEAP_ON_WINE } else { HEAP }
+}
+
+/// Empty heaps of `each` bytes above the reserve, regardless of their age.
+fn excess_heaps(empty: usize, each: u64) -> usize {
+    empty.saturating_sub((SPARE / each) as usize)
 }
 
 /// A heap by its number.
@@ -147,8 +154,8 @@ impl Tiles {
     fn whole(heap: Heap) -> Tiles {
         Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
     }
-    fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+    fn dealt(heap: Heap, bytes: u64) -> Tiles {
+        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (bytes / GRANULE) as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -389,6 +396,8 @@ pub(crate) struct Space {
     copies: bool,
     /// The frames' data goes by copies, whatever the buffers do ([`Self::copies`]; `DARNER_PC_RENDER_GPU_UPLOAD=buffers`).
     frames_by_copies: bool,
+    /// How large the heaps are whose granules are dealt out ([`dealt_from`]).
+    dealt: u64,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -664,6 +673,7 @@ impl Space {
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             frames_by_copies: copies || cvv::buffers_alone(),
+            dealt: dealt_from(crate::panels::on_wine()),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -1429,7 +1439,7 @@ impl Space {
         if more {
             let heap = self.heap_to_deal()?;
             self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+            self.deal(&mut self.lock(), heap);
         }
         Ok(true)
     }
@@ -1445,18 +1455,18 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
-        self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
+        self.counts.heaps.fetch_sub(self.dealt * gone.len() as u64, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
 
     /// The granules of a heap are there for whoever needs some.
-    fn deal(b: &mut Backing, heap: Heap) {
+    fn deal(&self, b: &mut Backing, heap: Heap) {
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
         match b.heaps.get_mut(n as usize) {
-            Some(t) => *t = Tiles::dealt(heap),
-            None => b.heaps.push(Tiles::dealt(heap)),
+            Some(t) => *t = Tiles::dealt(heap, self.dealt),
+            None => b.heaps.push(Tiles::dealt(heap, self.dealt)),
         }
-        b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        b.free.extend((0..(self.dealt / GRANULE) as u32).map(|t| (n, t)));
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
@@ -1474,7 +1484,7 @@ impl Space {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps(*empty) == 0 {
+            if excess_heaps(*empty, self.dealt) == 0 {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1530,7 +1540,7 @@ impl Space {
                 if !b.places.contains_key(&g) {
                     if b.free.is_empty() {
                         let hurry = std::time::Instant::now();
-                        Self::deal(b, self.heap_to_deal()?);
+                        self.deal(b, self.heap_to_deal()?);
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
@@ -1913,7 +1923,7 @@ impl Space {
 
     /// Memory of the card's for buffers, whose granules are dealt out.
     fn heap_to_deal(&self) -> Result<Heap, String> {
-        self.heap_of(HEAP, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+        self.heap_of(self.dealt, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
     }
 
     fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS) -> Result<Heap, String> {
@@ -2059,7 +2069,7 @@ impl Space {
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
-                (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2))
+                (n + (self.dealt >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < self.dealt / 2))
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
         };
@@ -2496,6 +2506,13 @@ mod tests {
         }
     }
 
+    /// ... and the reserve is as large with either.
+    #[test]
+    fn heaps_are_larger_under_wine() {
+        assert_eq!([false, true].map(dealt_from), [1 << 20, 4 << 20]);
+        assert_eq!([false, true].map(|wine| excess_heaps(50, dealt_from(wine))), [2, 38]);
+    }
+
     #[test]
     fn sparse_buffers_leave_one_mib_per_live_heap_and_48_mib_spare() {
         // Fill 128 MiB in order, then leave only the first granule of each 4 MiB in use.
@@ -2516,9 +2533,9 @@ mod tests {
         }
         assert_eq!(unused, 30 << 20);
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        let returned = excess_heaps(empty);
-        assert_eq!(excess_heaps(empty - returned), 0);
-        assert_eq!(excess_heaps(empty - returned + 1), 1);
+        let returned = excess_heaps(empty, HEAP);
+        assert_eq!(excess_heaps(empty - returned, HEAP), 0);
+        assert_eq!(excess_heaps(empty - returned + 1, HEAP), 1);
         assert_eq!(returned as u64 * HEAP, 48 << 20);
         assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
     }
@@ -2529,8 +2546,8 @@ mod tests {
         let space = Space::new(&gpu.device).expect("the space");
         // So many stay in any case: they are used by something, and let go at the end only.
         let spare = 60u64 << 30;
-        space.hold(spare, SPARE as u64 * HEAP).expect("held");
-        let there = || (space.counts.heaps.load(Relaxed) / HEAP - SPARE as u64, space.counts.heaps_gone.load(Relaxed));
+        space.hold(spare, SPARE).expect("held");
+        let there = || (space.counts.heaps.load(Relaxed) / HEAP - SPARE / HEAP, space.counts.heaps_gone.load(Relaxed));
         let frames = |n: u64| (0..n).for_each(|_| space.frame());
         let put = |address: u64, seed: usize, len: u32| {
             space.hold(address, len.into()).expect("held");
@@ -2564,7 +2581,7 @@ mod tests {
         assert_eq!(space.short(c, 64), Some(short), "a second address is used again");
         assert!(seen(short, 64) == of_c[..64]);
         assert!(seen(b + GRANULE, 64) == of_b[GRANULE as usize..][..64], "nobody reads there, but it is still to be seen");
-        space.let_go(spare, SPARE as u64 * HEAP);
+        space.let_go(spare, SPARE);
         frames(FRAMES + KEPT - 1);
         assert_eq!(there(), (3, 0));
         frames(FRAMES + 1);
@@ -2579,13 +2596,13 @@ mod tests {
         assert_eq!(gpu.read_buffer(twelve, at, 24), vec![0; 24]);
         assert!(seen(short, 64) == of_c[..64] && seen(c, 100) == of_c, "what leads elsewhere by now stays");
         // Used again, they have memory again, and a new heap has the number of one that went.
-        let more = 2 + SPARE as u64;
+        let more = 2 + SPARE / HEAP;
         let of_b = put(b, 4, (more * HEAP) as u32);
         assert!(seen(b, 3 * HEAP / 2) == of_b[..(3 * HEAP / 2) as usize]);
         assert!(seen(before, 1 << 20) == of_b[1 << 20..2 << 20]);
         assert!(seen(b + (more - 1) * HEAP, 64) == of_b[((more - 1) * HEAP) as usize..][..64]);
         assert!(seen(short, 64) == of_c[..64]);
-        assert_eq!((there(), space.lock().heaps.len()), ((3, 2), SPARE + 3));
+        assert_eq!((there(), space.lock().heaps.len()), ((3, 2), (SPARE / HEAP) as usize + 3));
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
@@ -2620,7 +2637,7 @@ mod tests {
         space.frame();
         assert_eq!(now(), [2 * low, 1, 0]);
         work();
-        assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
+        assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE / HEAP]);
         assert_eq!(c.heaps.load(Relaxed), 48 << 20);
         println!("{}", space.line());
         let said = gpu.complaints();
