@@ -93,7 +93,11 @@ fn begin(game: &Path) -> std::io::Result<()> {
         if kicks.is_some() {
             tracing::info!(file = %file.display(), "keyboard and mouse: without a gun R kicks on a short press now, and held it is the prompt's");
         }
-        if let Some(text) = kicks.or(trunk).or(now) {
+        let stows = stowing(kicks.as_ref().or(trunk.as_ref()).or(now.as_ref()).unwrap_or(&theirs));
+        if stows.is_some() {
+            tracing::info!(file = %file.display(), "keyboard and mouse: a bag goes into a trunk with something in it with U now, not with R");
+        }
+        if let Some(text) = stows.or(kicks).or(trunk).or(now) {
             crate::mnk::save_atomic(&file, &text)?;
         }
         return Ok(());
@@ -283,9 +287,9 @@ fn playing(text: &str) -> Option<String> {
 /// A file made before the usual one had it, with a key of its own for the menu of a car's trunk: on R the punches' key kicked the car along with it.
 /// `None`: that line is not as the usual one was then, or U is something in the file already.
 fn trunk(text: &str) -> Option<String> {
-    const TRUNK: &str = "ID_2A7";
+    const TRUNK: &str = "ID_2A7 ID_2B7";
     let new = USUAL.lines().find(|line| named(line, "R").is_some_and(|what| what.starts_with("ID_2AB ")))?;
-    let was = format!("{TRUNK} {}", named(new, "R")?);
+    let was = format!("ID_2A7 {}", named(new, "R")?.replacen("ID_2AB ", "ID_2AB ID_2B7 ", 1));
     let (mut section, mut at) = ("", None);
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -307,6 +311,31 @@ fn trunk(text: &str) -> Option<String> {
     let mut lines: Vec<&str> = text.lines().collect();
     let own = format!("U = {TRUNK}");
     lines.splice(at..=at, ["# The menu of a car's trunk, put on a key of its own by Darner: on R the car was kicked along with it.", own.as_str(), new]);
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Some(lines.join(end) + end)
+}
+
+/// A file made before the usual one had it, with a bag that goes into a trunk with something in it on the trunk's own key: on R the car was kicked, and the
+/// bag stayed. `None`: one of the two keys is not as the usual one was then.
+fn stowing(text: &str) -> Option<String> {
+    let new = ["U", "R"].map(|key| USUAL.lines().find(|line| named(line, key).is_some_and(|what| what.starts_with(if key == "U" { "ID_2A7 " } else { "ID_2AB " }))));
+    let [Some(own), Some(rest)] = new else { return None };
+    let was = ["ID_2A7".to_owned(), named(rest, "R")?.replacen("ID_2AB ", "ID_2AB ID_2B7 ", 1)];
+    let (mut native, mut at) = (false, [None; 2]);
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[') {
+            native = name.split([']', ':']).next().unwrap_or("").trim().eq_ignore_ascii_case("native");
+        }
+        for (i, key) in ["U", "R"].into_iter().enumerate() {
+            if native && named(line, key).is_some_and(|what| what.split_whitespace().eq(was[i].split_whitespace())) {
+                at[i] = Some(n);
+            }
+        }
+    }
+    let [Some(u), Some(r)] = at else { return None };
+    let mut lines: Vec<&str> = text.lines().collect();
+    (lines[u], lines[r]) = (own, rest);
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
     Some(lines.join(end) + end)
 }
@@ -626,7 +655,7 @@ mod tests {
     fn a_file_from_before_has_the_trunk_on_a_key_of_its_own_and_kicks_on_a_short_press() {
         let own = with(USUAL, "sensitivity", "2.50");
         let bare = |text: &str| text.lines().filter(|l| !l.trim_start().starts_with('#')).map(str::to_owned).collect::<Vec<_>>();
-        let old: Vec<String> = own.lines().filter(|l| *l != "U = ID_2A7" && *l != "R = short:key:F23").map(|l| l.replace("R = ID_2AB ", "R = ID_2A7 ID_2AB ")).collect();
+        let old: Vec<String> = own.lines().filter(|l| *l != "U = ID_2A7 ID_2B7" && *l != "R = short:key:F23").map(|l| l.replace("R = ID_2AB ", "R = ID_2A7 ID_2AB ID_2B7 ")).collect();
         assert_eq!(old.len() + 2, own.lines().count());
         let before = old.join("\r\n") + "\r\n";
         let after = kicking(&trunk(&before).expect("the trunk")).expect("the kick");
@@ -641,6 +670,19 @@ mod tests {
         assert_eq!(trunk(&before.replace("R = ID_2A7 ID_2AB ", "R = ID_2A7 PHONE ")), None);
         assert_eq!(kicking("[foot]\nR = key:F23\n[melee : -]\nMouse1 = key:F23\nR = PHONE\n"), None);
         assert_eq!(kicking("[foot]\nR = PHONE\n[melee : -]\nMouse1 = key:F23\n"), None);
+    }
+
+    #[test]
+    fn a_file_from_before_stows_a_bag_with_the_trunks_key() {
+        let own = with(USUAL, "sensitivity", "2.50");
+        let before = own.replace("U = ID_2A7 ID_2B7", "U = ID_2A7").replace("R = ID_2AB ", "R = ID_2AB ID_2B7 ");
+        assert_ne!(before, own);
+        assert_eq!(stowing(&before), Some(own.clone()));
+        // Once, not in the usual one, and not where the player has something of their own on either key.
+        assert_eq!((stowing(&own), stowing(USUAL)), (None, None));
+        for (was, theirs) in [("U = ID_2A7", "U = ID_2A7 PHONE"), ("U = ID_2A7", "K = ID_2A7"), ("R = ID_2AB ", "R = PHONE ")] {
+            assert_eq!(stowing(&before.replace(was, theirs)), None, "{theirs}");
+        }
     }
 
     #[test]
