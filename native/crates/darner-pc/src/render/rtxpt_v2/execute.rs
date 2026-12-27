@@ -90,6 +90,7 @@ pub(crate) struct Stage3OpaqueInputs {
     pub gbuf_wetness: Option<ID3D12Resource>,
     pub gbuf_stencil: Option<ID3D12Resource>,
     pub gbuf_interior_mask: Option<ID3D12Resource>,
+    pub gbuf_bent_cones: Option<ID3D12Resource>,
     pub s3_light_recs: Option<frame_inputs::BufferSlice>,
     pub s3_light_cols: Option<frame_inputs::BufferSlice>,
     pub s3_shadow_tbl: Option<frame_inputs::BufferSlice>,
@@ -2540,6 +2541,7 @@ fn run_frame_inner(
         gbuf_wetness,
         gbuf_stencil,
         gbuf_interior_mask,
+        gbuf_bent_cones,
         water_surface,
         glass_layer,
         glass_trans,
@@ -2564,6 +2566,7 @@ fn run_frame_inner(
             s3.gbuf_wetness,
             s3.gbuf_stencil,
             s3.gbuf_interior_mask,
+            s3.gbuf_bent_cones,
             None,
             None,
             None,
@@ -2585,6 +2588,7 @@ fn run_frame_inner(
             frz.gbuf_extra3,
             frz.gbuf_extra4,
             frz.gbuf_wetness,
+            None,
             None,
             None,
             frz.water_surface,
@@ -2692,6 +2696,7 @@ fn run_frame_inner(
             gbuf_wetness,
             gbuf_stencil,
             gbuf_interior_mask,
+            None,
             water_surface,
             glass_layer,
             glass_trans,
@@ -2990,19 +2995,14 @@ fn run_frame_inner(
         }
     }
 
-    // Run official upstream EnvMapImportanceSamplingBaker (used by both NEE-AT and ReSTIR DI/PT)
-    // + LightsBaker::UpdateBegin (100% GPU-native Frame-N local light builder; skipped only in ReSTIR PT).
-    let (light_clips_off, lod_clips_count, light_clips_count) = if !restir.use_pt() {
+    // Run official upstream EnvMapImportanceSamplingBaker + LightsBaker::UpdateBegin
+    // (100% GPU-native Frame-N local light builder, unified across ALL 6 modes including ReSTIR DI/GI & ReSTIR PT!).
+    let (light_clips_off, lod_clips_count, light_clips_count) = {
         build_sun_and_lod_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
         let (off, lod_cnt) = engine.persistent.write_light_clips(ring, &engine.light_scratch.lod_clips);
         let total_clips = super::lights_baker::GPU_LOCAL_SLOTS + lod_cnt;
         engine.light_scratch.last_light_clips_count = total_clips;
         (off, lod_cnt, total_clips)
-    } else {
-        build_analytic_lights_into(&mut engine.light_scratch, &snap, eye_world, pre_exp, cloud_base);
-        let (off, cnt) = engine.persistent.write_light_clips(ring, &engine.light_scratch.light_clips);
-        engine.light_scratch.last_light_clips_count = cnt;
-        (off, 0, cnt)
     };
     // Bind GTA VI's live shader-visible descriptor heap ONCE for the entire RTXPT v2 pass graph
     // (`EnvMapIS`, `LightsBaker`, `OMMBake`, `BuildLayers`, `SHaRC`, `Fill`, `RTXDI`, `SkyHandoff`, `SyncHdr`),
@@ -3162,7 +3162,7 @@ fn run_frame_inner(
         write_struct_uav(device, &engine.persistent.sharc_accumulation, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 1));
         write_struct_uav(device, &engine.persistent.sharc_resolved, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 2));
         for i in 0..MAT_TABLES_COUNT {
-            if i == 8 || i == 10 || i == 11 {
+            if i == 8 || i == 10 || i == 11 || i == 18 {
                 write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
             } else if i == 12 {
                 write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_MAT_TABLES + i));
@@ -3299,7 +3299,7 @@ fn run_frame_inner(
         } else {
             write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + 15));
         }
-        if !restir.use_pt() {
+        {
             let lp_base = engine.lights_baker.local_live_srv_slot(ring);
             if let (Some(lr), Some(lc)) = (eff_live_recs, eff_live_cols) {
                 write_raw_srv(device, &lr.resource, lr.offset, lr.size, view_heap.cpu(lp_base));
@@ -3328,7 +3328,7 @@ fn run_frame_inner(
                 seen_cpu_start,
                 seen_inc,
                 base_slot,
-                local_srv_base: (!restir.use_pt()).then(|| engine.lights_baker.local_live_srv_slot(ring)),
+                local_srv_base: Some(engine.lights_baker.local_live_srv_slot(ring)),
                 patch_live_lights: !using_s3_direct_lights,
                 fallback_cube: engine.persistent.fallback_cube.clone(),
                 omm_patches: Vec::new(),
@@ -3361,7 +3361,7 @@ fn run_frame_inner(
             sky_cube,
             u64::from(frame_idx),
         );
-        if !restir.use_pt() {
+        {
             super::bridge::cardzone_own(list, "layer: RTXPT v2 LightsBakerBegin");
             let lb_env_params = LightsBakerEnvMapParams {
                 transform: sky_xform,
@@ -3390,6 +3390,11 @@ fn run_frame_inner(
                 eye_world,
                 live_eye_delta,
             };
+            // In ReSTIR PT mode, run `LightsBaker::update_begin` with `NeeMode::Uniform` so
+            // `V2BuildLocalLightsCS` populates Frame-N GPU `lights_buf`/`lights_ex_buf`/
+            // `light_clips_gpu`/`remap_c2p`/`remap_p2c`/`compact_refl_lights` (`t66`) for ReSTIR PT
+            // & forward glass/water without running NEE-AT screen-space feedback passes.
+            let lb_nee_mode = if restir.use_pt() { super::NeeMode::Uniform } else { nee_mode };
             if let Err(e) = engine.lights_baker.update_begin(
                 list,
                 device,
@@ -3400,7 +3405,7 @@ fn run_frame_inner(
                 lb_env_params,
                 s48_rep_scale,
                 env_updated,
-                nee_mode,
+                lb_nee_mode,
                 engine.light_scratch.sun_light,
                 &engine.light_scratch.lod_lights,
                 &engine.light_scratch.lod_lights_ex,
@@ -3417,49 +3422,16 @@ fn run_frame_inner(
                 tracing::error!(error = %e, "RTXPT v2 LightsBaker::update_begin failed");
                 return None;
             }
-            // Only transition LightsBaker buffers to SRV now when `LightsBakerEnd` won't run before
-            // the first LightSampler consumer (e.g. `NeeMode::Uniform` or `Mode::Reference` without NEE-AT).
-            // Under `NeeMode::NeeAt`, `BuildLayers` never reads LightsBaker and `update_end` runs
-            // immediately after `BuildLayers`, eliminating 16 redundant UAV<->SRV buffer barriers/frame!
-            if nee_mode != super::NeeMode::NeeAt {
+            // Transition LightsBaker buffers to SRV now when `LightsBakerEnd` won't run before
+            // the first consumer (`NeeMode::Uniform`, `Mode::Reference`, or `ReSTIR PT`).
+            if lb_nee_mode != super::NeeMode::NeeAt {
                 engine.lights_baker.transition_for_path_tracer(list);
             } else {
                 engine.lights_baker.ensure_emissive_hash_srv(list);
             }
-        } else {
-            engine.lights_baker.ensure_emissive_hash_srv(list);
-            // ReSTIR PT skips `LightsBaker::update_begin`, so copy `light_clips_buf` -> `light_clips_gpu` directly.
-            let clips_bytes =
-                u64::from(light_clips_count.max(1)) * (std::mem::size_of::<RageLightClipData>() as u64);
-            // SAFETY: open command list; both buffers live for the process.
-            unsafe {
-                super::bridge::emit_enhanced_from_legacy(list, &[transition(
-                    &engine.persistent.light_clips_gpu,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
-                list.raw().CopyBufferRegion(
-                    &engine.persistent.light_clips_gpu,
-                    0,
-                    &engine.persistent.light_clips_buf,
-                    light_clips_off,
-                    clips_bytes,
-                );
-                super::bridge::emit_enhanced_from_legacy(list, &[transition(
-                    &engine.persistent.light_clips_gpu,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
-            }
-            list.keep(&engine.persistent.light_clips_buf);
-            list.keep(&engine.persistent.light_clips_gpu);
         }
     }
-    let light_count = if restir.use_pt() {
-        engine.light_scratch.lights.len() as u32
-    } else {
-        engine.lights_baker.total_light_count()
-    };
+    let light_count = engine.lights_baker.total_light_count();
 
     // Volumetric cloud shadow + live sun parameters (`t30`: 6 x float4 = 96B):
     // - `[0..3]`: cloud shadow projection rows + `(fallback, minShadow, active, 1/cloud_base)`
@@ -3590,9 +3562,25 @@ fn run_frame_inner(
     } else {
         [0.15, 1.0, 0.05, 0.0]
     };
+    let bent_cone_params = if snap.has_bent_cone_spec_strength && snap.has_bent_cone_spec_curve {
+        [
+            snap.bent_cone_spec_strength,
+            snap.bent_cone_spec_curve[0],
+            snap.bent_cone_spec_curve[1],
+            snap.bent_cone_spec_curve[2],
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
-        .write_cloud_params(ring, &engine.light_scratch.distant_cloud_params, pom_params, mat_tuning);
+        .write_cloud_params(
+            ring,
+            &engine.light_scratch.distant_cloud_params,
+            bent_cone_params,
+            pom_params,
+            mat_tuning,
+        );
 
     let sharc_hash_slot = base_slot + OFF_SHARC_BINDLESS;
     let sharc_accum_slot = base_slot + OFF_SHARC_BINDLESS + 1;
@@ -4075,6 +4063,16 @@ fn run_frame_inner(
         }
     }
 
+    // t67 (`OFF_MAT_TABLES + 18`): live GTA VI Screen-Space Bent Cones (`*scene + 0x10C0`, `fd6bee808eca9976`).
+    if let Some(ref bc) = gbuf_bent_cones {
+        // SAFETY: live Texture2D resource captured from GTA VI Stage 3 `*scene + 0x10C0`.
+        let fmt = concrete_srv_format(unsafe { bc.GetDesc().Format });
+        write_tex2d_srv(device, bc, fmt, slot_cpu(OFF_MAT_TABLES + 18));
+        list.keep(bc);
+    } else {
+        write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + 18));
+    }
+
     // u65: `u_NativeHdrSync` — binds GTA VI's live `primary_color` UAV.
     // SAFETY: live D3D12 resource from `dlss.rs`.
     let pcol_desc = unsafe { primary_color.GetDesc() };
@@ -4449,20 +4447,15 @@ fn run_frame_inner(
             bind_common();
         }
 
-        // 4b-2. Official Upstream NVIDIA RTXDI Presampling (`PresampleLights` + `PresampleEnvironmentMap`)
-        // Route the directional sun into `infiniteLightBufferRegion` (`kDirectional`) and true
-        // local point/spot/rect emitters into `localLightBufferRegion`, matching `PrepareLightsPass.cpp:318-321`.
+        // 4b-2. Official Upstream NVIDIA RTXDI Presampling (`V2RtxdiImportGpuLightsCS` + `V2RtxdiPdfMipCS`
+        //       + `PresampleLights` + `PresampleEnvironmentMap`): imports 100% GPU-built Frame-N local + LOD
+        //       lights directly from `LightsBaker` (`lights_buf`, `lights_ex_buf`, `remap_c2p`, `remap_p2c`)
+        //       with zero CPU readback, unifying `ReSTIR DI/GI` and `ReSTIR PT` with `NEE-AT` & `Reference`!
         if mode != Mode::Reference
             && restir.any()
             && let Some(ref mut rtxdi) = engine.rtxdi
         {
             super::bridge::cardzone_own(list, "layer: RTXPT v2 RTXDI Begin");
-            let has_sun_at_zero = engine
-                .light_scratch
-                .hashes
-                .first()
-                .is_some_and(|&h| h == 0x554E_0000_0000_0001u64 || h == 0x554E_0000_0000_0002u64);
-            let local_start = usize::from(has_sun_at_zero);
             let sun_raw = snap.sun_dir_to;
             let sun_len = (sun_raw[0] * sun_raw[0] + sun_raw[1] * sun_raw[1] + sun_raw[2] * sun_raw[2]).sqrt();
             let infinite_sun = if snap.sun_valid
@@ -4488,9 +4481,13 @@ fn run_frame_inner(
             } else {
                 None
             };
+            let baker_local_and_lod = super::lights_baker::GPU_LOCAL_LIGHT_COUNT
+                + (engine.light_scratch.lod_lights.len() as u32);
             rtxdi.begin_frame(
                 list,
+                device,
                 view_heap,
+                view_heap_ptr,
                 base_slot,
                 cb_gpu,
                 &rt_mini,
@@ -4499,9 +4496,8 @@ fn run_frame_inner(
                 snap.sky_cube.is_some(),
                 ENV_IMP_MIPS,
                 restir,
-                &engine.light_scratch.lights[local_start..],
-                &engine.light_scratch.lights_ex[local_start..],
-                &engine.light_scratch.hashes[local_start..],
+                &engine.lights_baker,
+                baker_local_and_lod,
                 infinite_sun,
                 delta_cam,
                 prev_delta_cam,
@@ -6664,108 +6660,10 @@ pub(crate) fn record_glass_reflections(
         [1.0, 1.0, 1.0]
     };
     gparams.extend_from_slice(&[0.0, glass_int_tint[0], glass_int_tint[1], glass_int_tint[2]]);
-    // In all standard modes (`!restir.use_pt()`), `V2GlassReflCS` reads 100% GPU-built Frame-N
-    // local lights directly from `t_LiveReflLights[513..]` (`t66`) with exact `clipIdxPlusOne = s + 1`,
-    // zero CPU readback, and zero `glass_clip_lookup` matching! Only ReSTIR PT falls back to CPU packing.
-    let mut packed_lights = 0u32;
-    if super::restir_mode().use_pt() {
-        let eye_len2 = eye_world[0] * eye_world[0] + eye_world[1] * eye_world[1] + eye_world[2] * eye_world[2];
-        let cam_shift = snap.local_lights_copy_eye.and_then(|ce| {
-            let s = [ce[0] - eye_world[0], ce[1] - eye_world[1], ce[2] - eye_world[2]];
-            let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-            (s2.is_finite() && s2 < 2500.0).then_some(s)
-        });
-        let mut glass_lights: Vec<(super::rage_decode::RageLocalLight, [f32; 3])> =
-            Vec::with_capacity(snap.local_lights.len());
-        for pl in &snap.local_lights {
-            if (pl.flags_r18 & 0x0002_0000) != 0 {
-                continue;
-            }
-            let raw_d2 = pl.pos_raw[0] * pl.pos_raw[0] + pl.pos_raw[1] * pl.pos_raw[1] + pl.pos_raw[2] * pl.pos_raw[2];
-            let is_world_pos = eye_len2 > 250_000.0 && {
-                let d = [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]];
-                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < raw_d2
-            };
-            let mut pos_rel = if is_world_pos {
-                [pl.pos_raw[0] - eye_world[0], pl.pos_raw[1] - eye_world[1], pl.pos_raw[2] - eye_world[2]]
-            } else if let Some(sh) = cam_shift {
-                [pl.pos_raw[0] + sh[0], pl.pos_raw[1] + sh[1], pl.pos_raw[2] + sh[2]]
-            } else {
-                pl.pos_raw
-            };
-            if pl.kind == 1 && pl.emitter_shift > 1e-4 {
-                pos_rel[0] += pl.dir[0] * pl.emitter_shift;
-                pos_rel[1] += pl.dir[1] * pl.emitter_shift;
-                pos_rel[2] += pl.dir[2] * pl.emitter_shift;
-            }
-            glass_lights.push((*pl, pos_rel));
-        }
-        for (pl, pos_rel) in &glass_lights {
-            if packed_lights >= 64 { break; }
-            let d2 = pos_rel[0] * pos_rel[0] + pos_rel[1] * pos_rel[1] + pos_rel[2] * pos_rel[2];
-            if !d2.is_finite() || d2 > 140.0 * 140.0 { continue; }
-            let inv_r2 = 1.0 / (pl.r_max.clamp(1.0, 260.0) * pl.r_max.clamp(1.0, 260.0));
-            let w58 = if pl.w58.is_finite() && pl.w58 > 0.0 { pl.w58 } else { 1.0 };
-            let flux_scale = if pl.kind == 3 && pl.hs_lo > 0.01 && pl.hs_hi > 0.01 {
-                let hw = pl.hs_lo.clamp(0.01, 50.0);
-                let hh = pl.hs_hi.clamp(0.01, 50.0);
-                (w58 * 4.0 * hw * hh / std::f32::consts::PI).clamp(0.01, 100.0)
-            } else {
-                let r_raw = if pl.raw_radius.is_finite() && pl.raw_radius > 1e-4 {
-                    pl.raw_radius
-                } else {
-                    pl.radius.clamp(0.015, 0.85)
-                };
-                (w58 * r_raw * r_raw).clamp(0.01, 100.0)
-            };
-            let col = [
-                (pl.color_intensity[0] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-                (pl.color_intensity[1] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-                (pl.color_intensity[2] * flux_scale * pre_exp).clamp(0.0, 50_000.0),
-            ];
-            if col[0] + col[1] + col[2] < 1e-4 { continue; }
-            let is_capsule = pl.kind == 2 && pl.shadow_hi > 0.01;
-            let (dir, cos_o, inv_cd) = if pl.kind == 1 && pl.outer_cos > -0.95 && pl.outer_cos < 0.995 {
-                let co = pl.outer_cos.clamp(-0.99, 0.995);
-                let ci = pl.inner_cos.clamp(co + 1e-3, 1.0);
-                (pl.dir, co, 1.0 / (ci - co).max(1e-3))
-            } else if is_capsule {
-                (pl.dir, -1.0, 0.5 * pl.shadow_hi)
-            } else if pl.kind == 3 {
-                (pl.dir, 0.0, 1.0)
-            } else {
-                ([0.0, 0.0, 0.0], -1.0, 0.0)
-            };
-            let has_rt_shadow = (pl.flags_r18 & (1 << 28)) != 0;
-            let no_shadow = !has_rt_shadow && (pl.shadow_strength == 0 || pl.shadow_idx == 0x1FF);
-            let r18_gate = pack_glass_light_gate(pl.flags_r18, no_shadow, is_capsule) as f32;
-            let clip_idx_plus_one = scratch
-                .glass_clip_lookup
-                .iter()
-                .find(|(s, p, _)| {
-                    (*s == pl.slot_idx && {
-                        let dx = p[0] - pos_rel[0];
-                        let dy = p[1] - pos_rel[1];
-                        let dz = p[2] - pos_rel[2];
-                        dx * dx + dy * dy + dz * dz < 1.5 * 1.5
-                    }) || {
-                        let dx = p[0] - pos_rel[0];
-                        let dy = p[1] - pos_rel[1];
-                        let dz = p[2] - pos_rel[2];
-                        dx * dx + dy * dy + dz * dz < 0.25 * 0.25
-                    }
-                })
-                .map_or(0u32, |(_, _, c)| *c);
-            gparams.extend_from_slice(&[
-                pos_rel[0], pos_rel[1], pos_rel[2], inv_r2,
-                col[0], col[1], col[2], cos_o + r18_gate * 10.0,
-                dir[0], dir[1], dir[2], inv_cd,
-                f32::from_bits(clip_idx_plus_one), 0.0, 0.0, 0.0,
-            ]);
-            packed_lights += 1;
-        }
-    }
-    gparams[header_idx] = f32::from_bits(packed_lights);
+    // In ALL modes (including ReSTIR DI/GI & ReSTIR PT), `V2GlassReflCS` reads 100% GPU-built
+    // Frame-N local lights directly from `t_LiveReflLights[513..]` (`t66`) with exact
+    // `clipIdxPlusOne = s + 1`, zero CPU readback, and zero `glass_clip_lookup` matching!
+    gparams[header_idx] = f32::from_bits(0u32);
     // Append live `5dc3b25986622949` ocean optical parameters (`cb27` near/far bounds + `cb14`
     // `scale_s/scale_t/flags/ovr/g_rgb`, 7x float4) right after the packed glass lights so
     // `V2GlassReflCS` evaluates exact retail underwater seabed transparency & Leonida scattering!

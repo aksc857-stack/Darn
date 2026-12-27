@@ -127,6 +127,9 @@ StructuredBuffer<EmissiveGeomHashEntry> t_EmissiveGeomHash : register(t65);
 // [0] = asfloat(uint4(glassCount, waterCount, distCount, movingCount)),
 // [1..513) = active 512B positions, [513..1025) = glass (128x4), [1025..1409) = water (128x3), [1409..1601) = distant (64x3).
 StructuredBuffer<float4>                t_LiveReflLights   : register(t66);
+// GTA VI live Screen-Space Bent Cones (`*scene + 0x10C0`, `fd6bee808eca9976`, RGB = B_world*0.5+0.5):
+// exact retail `1cd9bc63`/`d45b2b89` cone-cone micro-crevice & POM specular/cavity occlusion!
+Texture2D<float4>                       t_RageBentCones    : register(t67);
 
 // Optional 1-pixel forensic readback probe (256 bytes = 64 floats/uints; u60/u61 reserved for ReSTIR GI),
 // plus native water reflection outputs (`u63` = RAGE `441c0b3940ddfa2d` RGB9E5 output, `u64` = DLSS-RR hitT).

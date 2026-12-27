@@ -10,7 +10,6 @@
 //! Shares GTA VI's live shader-visible `HostHeap` so `ResourceDescriptorHeap` bindless alpha-test
 //! and DXR 1.2 Hardware OMM work natively on every single ReSTIR visibility ray.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -20,6 +19,7 @@ use super::abi::{
     LIGHT_TYPE_SPHERE, LIGHT_TYPE_TRIANGLE, POLYMORPHIC_LIGHT_MAX_LOG2_RADIANCE,
     POLYMORPHIC_LIGHT_MIN_LOG2_RADIANCE, PolymorphicLightInfo, PolymorphicLightInfoEx,
 };
+use super::lights_baker::{GPU_LOCAL_LIGHT_OFFSET, LightsBaker, MAX_BAKER_LIGHTS};
 use super::root_sig::{
     self, OFF_MAT_TABLES, OFF_RTXDI_SRVS, OFF_RTXDI_UAVS, OFF_SRV, OFF_UAV_DEBUG, OFF_UAV_DEBUG_OUT,
     OFF_UAV_LAYERS, OFF_UAV_LIGHT_FB, OFF_UAV_OUT, OFF_UAV_PROBE, OFF_UAV_RR_GUIDES,
@@ -27,9 +27,13 @@ use super::root_sig::{
 use super::RestirMode;
 use super::bridge::{V2Heap as HostHeap, V2List as HostList};
 
-const MAX_RTXDI_LIGHTS: u32 = 1024; // per frame (double-buffered -> 2048 total slots; mip0 is 32x32 = 1024)
-const PDF_TEX_DIM: u32 = 32; // 32x32 = 1024 texels (covers all 1024 current-frame local/LOD lights)
-const PDF_TEX_MIPS: u32 = 6; // 32 -> 16 -> 8 -> 4 -> 2 -> 1
+const MAX_RTXDI_LIGHTS: u32 = 4096; // per frame (double-buffered -> 8192 total slots; mip0 is 64x64 = 4096, holds all 2048 GPU local + 384 LOD + sun + env)
+const PDF_TEX_DIM: u32 = 64; // 64x64 = 4096 texels
+const PDF_TEX_MIPS: u32 = 7; // 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1
+const IMPORT_SLOT_SRVS: u32 = 0; // t0..t3: baker.{lights_buf, lights_ex_buf, remap_c2p, remap_p2c}
+const IMPORT_SLOT_UAVS: u32 = 4; // u0..u2: self.{light_data_buf, light_index_mapping_buf, local_light_pdf_tex mip0}
+const IMPORT_SLOT_MIPS: u32 = 7; // 6 mip levels x 2 descriptors (src_srv, dst_uav) = 12
+const IMPORT_HEAP_CAPACITY: u32 = IMPORT_SLOT_MIPS + (PDF_TEX_MIPS - 1) * 2; // 19
 const NEIGHBOR_OFFSET_COUNT: u32 = 8192;
 const RIS_TILE_SIZE: u32 = 1024;
 const RIS_TILE_COUNT: u32 = 128;
@@ -41,7 +45,9 @@ const DI_RESERVOIR_STRIDE: u32 = 24; // sizeof(RTXDI_PackedDIReservoir)
 const GI_RESERVOIR_STRIDE: u32 = 32; // sizeof(RTXDI_PackedGIReservoir)
 const PT_RESERVOIR_STRIDE: u32 = 64; // sizeof(RTXDI_PackedPTReservoir) = 4 x uint4
 const LIGHT_FULL_STRIDE: u32 = 48; // sizeof(PolymorphicLightInfoFull) = 32 + 16
+#[cfg(test)]
 const LIGHT_TYPE_ENVIRONMENT: u32 = 3; // PolymorphicLightType::kEnvironment (PolymorphicLight.h:39)
+#[cfg(test)]
 const POLYMORPHIC_LIGHT_TYPE_SHIFT: u32 = 24;
 
 // Exact 1:1 ABI matching `RTXPT/External/Rtxdi/Include/Rtxdi/` + `ShaderParameters.h` (1936 bytes).
@@ -410,11 +416,7 @@ const _: () = assert!(std::mem::size_of::<RestirPtConstants>() == 256);
 
 const CB_SLOT_BYTES: u64 = 2048; // 256B aligned >= 1936B
 const PT_CB_SLOT_BYTES: u64 = 256; // 256B aligned == sizeof(RestirPtConstants)
-const UPLOAD_LIGHT_DATA_BYTES: u64 = (MAX_RTXDI_LIGHTS as u64) * (LIGHT_FULL_STRIDE as u64);
-const UPLOAD_MAP_BYTES: u64 = (MAX_RTXDI_LIGHTS as u64) * 2 * 4;
-const UPLOAD_PDF_MIP0_PITCH: u64 = 256; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
-const UPLOAD_PDF_TOTAL_BYTES: u64 = 32 * 256 + 16 * 256 + 8 * 256 + 4 * 256 + 2 * 256 + 256; // 6 mips, each row 256B aligned
-const UPLOAD_RING_STRIDE: u64 = CB_SLOT_BYTES + PT_CB_SLOT_BYTES + UPLOAD_LIGHT_DATA_BYTES + UPLOAD_MAP_BYTES + UPLOAD_PDF_TOTAL_BYTES + 512;
+const UPLOAD_RING_STRIDE: u64 = CB_SLOT_BYTES + PT_CB_SLOT_BYTES;
 
 fn create_buf(
     device: &ID3D12Device,
@@ -487,8 +489,9 @@ fn uav_barrier(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-fn transition(
+fn transition_sub(
     res: &ID3D12Resource,
+    subresource: u32,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
@@ -499,12 +502,166 @@ fn transition(
             Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 // SAFETY: non-owning clone during barrier call.
                 pResource: unsafe { std::mem::transmute_copy(res) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
     }
+}
+
+fn transition(
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    transition_sub(res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)
+}
+
+fn create_simple_rs(
+    device: &ID3D12Device,
+    desc: &D3D12_ROOT_SIGNATURE_DESC,
+    label: &str,
+) -> Result<ID3D12RootSignature, String> {
+    let mut blob = None;
+    let mut err = None;
+    // SAFETY: `desc` references valid root signature parameters for serialization.
+    unsafe {
+        D3D12SerializeRootSignature(desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))
+            .map_err(|e| {
+                let msg = err
+                    .as_ref()
+                    .map(|b| {
+                        let ptr = b.GetBufferPointer().cast::<u8>();
+                        let len = b.GetBufferSize();
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                    })
+                    .unwrap_or_default();
+                format!("{label}: D3D12SerializeRootSignature failed: {e} {msg}")
+            })?;
+    }
+    let blob = blob.ok_or_else(|| format!("{label}: empty serialized root signature"))?;
+    // SAFETY: `blob` is a valid serialized root signature.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+    // SAFETY: `device` is live and `bytes` is valid.
+    unsafe { device.CreateRootSignature(0, bytes) }
+        .map_err(|e| format!("{label}: CreateRootSignature failed: {e}"))
+}
+
+fn create_import_lights_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 4, // t0..t3: lights, lights_ex, remap_c2p, remap_p2c
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 3, // u0..u2: light_data, light_map, pdf_mip0
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 24,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_simple_rs(device, &desc, "rtxpt_v2.rtxdi.import_lights_rs")
+}
+
+fn create_pdf_mip_rs(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let srv_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1, // t0: src mip
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let uav_range = [D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1, // u0: dst mip
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: srv_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: uav_range.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    create_simple_rs(device, &desc, "rtxpt_v2.rtxdi.pdf_mip_rs")
 }
 
 fn load_pso(
@@ -532,6 +689,7 @@ fn load_pso(
 }
 
 /// Exact Morton / Z-curve decoder matching `RTXDI_LinearIndexToZCurve` in `RTXDI`.
+#[cfg(test)]
 fn linear_to_z_curve(idx: u32) -> (u32, u32) {
     let mut x = 0u32;
     let mut y = 0u32;
@@ -658,6 +816,10 @@ impl PerResRtxdi {
 
 pub(crate) struct RtxdiPass {
     rs: ID3D12RootSignature,
+    import_rs: ID3D12RootSignature,
+    pdf_mip_rs: ID3D12RootSignature,
+    pso_import_gpu_lights: ID3D12PipelineState,
+    pso_pdf_mip: ID3D12PipelineState,
     pso_presample_lights: ID3D12PipelineState,
     pso_presample_env: ID3D12PipelineState,
     pso_di_initial: ID3D12PipelineState,
@@ -685,13 +847,14 @@ pub(crate) struct RtxdiPass {
     upload_ptr: *mut u8,
     upload_gpu: u64,
 
+    import_heap_ptr: usize,
+    import_heap_base: u32,
     per_res: Option<PerResRtxdi>,
     per_res_gen: u64,
-    prev_hashes: HashMap<u64, u32>,
-    curr_hashes: HashMap<u64, u32>,
-    full_lights_scratch: Vec<PolymorphicLightInfoFull>,
-    map_scratch: Vec<u32>,
-    pdf_mips_scratch: Vec<(u32, Vec<f32>)>,
+    prev_local_count: u32,
+    prev_has_sun: bool,
+    prev_has_env: bool,
+    has_prev_frame: bool,
     last_cb_gpu: u64,
     last_pt_cb_gpu: u64,
     last_local_count: u32,
@@ -702,7 +865,7 @@ pub(crate) struct RtxdiPass {
 unsafe impl Send for RtxdiPass {}
 
 impl RtxdiPass {
-    /// Hot-reloads all 15 RTXDI / ReSTIR PT compute PSOs from disk while keeping old PSOs alive on `list`.
+    /// Hot-reloads all 17 RTXDI / ReSTIR PT compute PSOs from disk while keeping old PSOs alive on `list`.
     pub(crate) fn reload_pipelines(
         &mut self,
         device: &ID3D12Device,
@@ -710,7 +873,7 @@ impl RtxdiPass {
         list: &HostList,
     ) -> Result<(), String> {
         #[allow(dead_code)]
-        struct HeldPsos([ID3D12PipelineState; 15]);
+        struct HeldPsos([ID3D12PipelineState; 17]);
         // SAFETY: D3D12 COM objects are only dropped once `list` retires on the GPU.
         unsafe impl Send for HeldPsos {}
         // SAFETY: `HeldPsos` is never shared across threads after move into `list.hold`.
@@ -718,6 +881,8 @@ impl RtxdiPass {
 
         let rs = &self.rs;
         let fresh = [
+            load_pso(device, &self.import_rs, shader_dir, "rtxdi_import_gpu_lights")?,
+            load_pso(device, &self.pdf_mip_rs, shader_dir, "rtxdi_pdf_mip")?,
             load_pso(device, rs, shader_dir, "rtxdi_presample_lights")?,
             load_pso(device, rs, shader_dir, "rtxdi_presample_env")?,
             load_pso(device, rs, shader_dir, "rtxdi_di_initial")?,
@@ -734,8 +899,10 @@ impl RtxdiPass {
             load_pso(device, rs, shader_dir, "rtxdi_pt_spatial")?,
             load_pso(device, rs, shader_dir, "rtxdi_pt_final")?,
         ];
-        let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14] = fresh;
+        let [pi0, pi1, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14] = fresh;
         let old = [
+            std::mem::replace(&mut self.pso_import_gpu_lights, pi0),
+            std::mem::replace(&mut self.pso_pdf_mip, pi1),
             std::mem::replace(&mut self.pso_presample_lights, p0),
             std::mem::replace(&mut self.pso_presample_env, p1),
             std::mem::replace(&mut self.pso_di_initial, p2),
@@ -758,26 +925,70 @@ impl RtxdiPass {
 
     pub(crate) fn new(device: &ID3D12Device, shader_dir: &Path) -> Result<Self, String> {
         let rs = root_sig::create_rtxdi_root_signature(device)?;
-        let pso_presample_lights = load_pso(device, &rs, shader_dir, "rtxdi_presample_lights")?;
-        let pso_presample_env = load_pso(device, &rs, shader_dir, "rtxdi_presample_env")?;
-        let pso_di_initial = load_pso(device, &rs, shader_dir, "rtxdi_di_initial")?;
-        let pso_di_temporal = load_pso(device, &rs, shader_dir, "rtxdi_di_temporal")?;
-        let pso_di_spatial = load_pso(device, &rs, shader_dir, "rtxdi_di_spatial")?;
-        let pso_di_final = load_pso(device, &rs, shader_dir, "rtxdi_di_final")?;
-        let pso_gi_temporal = load_pso(device, &rs, shader_dir, "rtxdi_gi_temporal")?;
-        let pso_gi_spatial = load_pso(device, &rs, shader_dir, "rtxdi_gi_spatial")?;
-        let pso_gi_final = load_pso(device, &rs, shader_dir, "rtxdi_gi_final")?;
-        let pso_fused_digi_final = load_pso(device, &rs, shader_dir, "rtxdi_fused_digi_final")?;
-        let pso_pt_initial = load_pso(device, &rs, shader_dir, "rtxdi_pt_initial")?;
-        let pso_pt_duplication = load_pso(device, &rs, shader_dir, "rtxdi_pt_duplication")?;
-        let pso_pt_temporal = load_pso(device, &rs, shader_dir, "rtxdi_pt_temporal")?;
-        let pso_pt_spatial = load_pso(device, &rs, shader_dir, "rtxdi_pt_spatial")?;
-        let pso_pt_final = load_pso(device, &rs, shader_dir, "rtxdi_pt_final")?;
+        let import_rs = create_import_lights_rs(device)?;
+        let pdf_mip_rs = create_pdf_mip_rs(device)?;
+        // Compile all 17 compute PSOs in parallel (`CreateComputePipelineState` is free-threaded),
+        // cutting cold driver DXIL->SASS shader-cache compilation from >30s down to ~4s so lazy
+        // live switches to ReSTIR never trip Native Darner's 30-second hang watchdog!
+        let specs: [(&ID3D12RootSignature, &str); 17] = [
+            (&import_rs, "rtxdi_import_gpu_lights"),
+            (&pdf_mip_rs, "rtxdi_pdf_mip"),
+            (&rs, "rtxdi_presample_lights"),
+            (&rs, "rtxdi_presample_env"),
+            (&rs, "rtxdi_di_initial"),
+            (&rs, "rtxdi_di_temporal"),
+            (&rs, "rtxdi_di_spatial"),
+            (&rs, "rtxdi_di_final"),
+            (&rs, "rtxdi_gi_temporal"),
+            (&rs, "rtxdi_gi_spatial"),
+            (&rs, "rtxdi_gi_final"),
+            (&rs, "rtxdi_fused_digi_final"),
+            (&rs, "rtxdi_pt_initial"),
+            (&rs, "rtxdi_pt_duplication"),
+            (&rs, "rtxdi_pt_temporal"),
+            (&rs, "rtxdi_pt_spatial"),
+            (&rs, "rtxdi_pt_final"),
+        ];
+        let psos: Vec<ID3D12PipelineState> = std::thread::scope(|s| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|&(sig, name)| {
+                    let dev = device.clone();
+                    let sig = sig.clone();
+                    s.spawn(move || load_pso(&dev, &sig, shader_dir, name))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| "rtxdi PSO compile thread panicked".to_owned())?)
+                .collect::<Result<Vec<_>, String>>()
+        })?;
+        let [
+            pso_import_gpu_lights,
+            pso_pdf_mip,
+            pso_presample_lights,
+            pso_presample_env,
+            pso_di_initial,
+            pso_di_temporal,
+            pso_di_spatial,
+            pso_di_final,
+            pso_gi_temporal,
+            pso_gi_spatial,
+            pso_gi_final,
+            pso_fused_digi_final,
+            pso_pt_initial,
+            pso_pt_duplication,
+            pso_pt_temporal,
+            pso_pt_spatial,
+            pso_pt_final,
+        ]: [ID3D12PipelineState; 17] = psos
+            .try_into()
+            .map_err(|_| "unexpected RTXDI PSO count".to_owned())?;
 
         let light_data_buf = create_buf(
             device, D3D12_HEAP_TYPE_DEFAULT,
             u64::from(MAX_RTXDI_LIGHTS) * 2 * u64::from(LIGHT_FULL_STRIDE),
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             "rtxpt_v2.rtxdi.light_data",
         )?;
         // Place neighbor offsets in ReBAR VRAM (`GPU_UPLOAD`) when available (falls back to UPLOAD).
@@ -796,12 +1007,12 @@ impl RtxdiPass {
         let light_index_mapping_buf = create_buf(
             device, D3D12_HEAP_TYPE_DEFAULT,
             u64::from(MAX_RTXDI_LIGHTS) * 2 * 4,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             "rtxpt_v2.rtxdi.light_index_map",
         )?;
         let local_light_pdf_tex = create_tex2d(
             device, PDF_TEX_DIM, PDF_TEX_DIM, PDF_TEX_MIPS as u16, DXGI_FORMAT_R32_FLOAT,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             "rtxpt_v2.rtxdi.local_light_pdf",
         )?;
         let ris_buf = create_buf(
@@ -827,6 +1038,10 @@ impl RtxdiPass {
 
         Ok(Self {
             rs,
+            import_rs,
+            pdf_mip_rs,
+            pso_import_gpu_lights,
+            pso_pdf_mip,
             pso_presample_lights,
             pso_presample_env,
             pso_di_initial,
@@ -851,23 +1066,142 @@ impl RtxdiPass {
             upload_ring,
             upload_ptr: upload_ptr.cast(),
             upload_gpu,
+            import_heap_ptr: 0,
+            import_heap_base: 0,
             per_res: None,
             per_res_gen: 0,
-            prev_hashes: HashMap::new(),
-            curr_hashes: HashMap::new(),
-            full_lights_scratch: vec![PolymorphicLightInfoFull::default(); MAX_RTXDI_LIGHTS as usize],
-            map_scratch: vec![0u32; (MAX_RTXDI_LIGHTS * 2) as usize],
-            pdf_mips_scratch: (0..PDF_TEX_MIPS)
-                .map(|m| {
-                    let d = (PDF_TEX_DIM >> m).max(1);
-                    (d, vec![0.0f32; (d * d) as usize])
-                })
-                .collect(),
+            prev_local_count: 0,
+            prev_has_sun: false,
+            prev_has_env: false,
+            has_prev_frame: false,
             last_cb_gpu: 0,
             last_pt_cb_gpu: 0,
             last_local_count: 0,
             last_env_present: false,
         })
+    }
+
+    fn ensure_import_heap_slice(
+        &mut self,
+        device: &ID3D12Device,
+        view_heap: &HostHeap,
+        view_heap_ptr: usize,
+        baker: &LightsBaker,
+    ) -> bool {
+        if self.import_heap_ptr == view_heap_ptr {
+            return true;
+        }
+        let Some(base) = view_heap.dynamic(IMPORT_HEAP_CAPACITY) else {
+            return false;
+        };
+        if self.import_heap_ptr != 0 {
+            view_heap.release(self.import_heap_base, IMPORT_HEAP_CAPACITY);
+        }
+        self.import_heap_ptr = view_heap_ptr;
+        self.import_heap_base = base;
+
+        let cpu = |off: u32| view_heap.cpu(base + off);
+        let s_l = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: MAX_BAKER_LIGHTS,
+                    StructureByteStride: std::mem::size_of::<PolymorphicLightInfo>() as u32,
+                    ..Default::default()
+                },
+            },
+        };
+        let s_lx = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: MAX_BAKER_LIGHTS,
+                    StructureByteStride: std::mem::size_of::<PolymorphicLightInfoEx>() as u32,
+                    ..Default::default()
+                },
+            },
+        };
+        let s_remap = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: MAX_BAKER_LIGHTS + 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let u_ldata = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: MAX_RTXDI_LIGHTS * 2,
+                    StructureByteStride: LIGHT_FULL_STRIDE,
+                    ..Default::default()
+                },
+            },
+        };
+        let u_lmap = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: MAX_RTXDI_LIGHTS * 2,
+                    ..Default::default()
+                },
+            },
+        };
+        let u_pdf0 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        // SAFETY: all resources are persistent for process lifetime and descriptor slots are valid.
+        unsafe {
+            device.CreateShaderResourceView(&baker.lights_buf, Some(&s_l), cpu(IMPORT_SLOT_SRVS + 0));
+            device.CreateShaderResourceView(&baker.lights_ex_buf, Some(&s_lx), cpu(IMPORT_SLOT_SRVS + 1));
+            device.CreateShaderResourceView(&baker.remap_c2p, Some(&s_remap), cpu(IMPORT_SLOT_SRVS + 2));
+            device.CreateShaderResourceView(&baker.remap_p2c, Some(&s_remap), cpu(IMPORT_SLOT_SRVS + 3));
+
+            device.CreateUnorderedAccessView(&self.light_data_buf, None::<&ID3D12Resource>, Some(&u_ldata), cpu(IMPORT_SLOT_UAVS + 0));
+            device.CreateUnorderedAccessView(&self.light_index_mapping_buf, None::<&ID3D12Resource>, Some(&u_lmap), cpu(IMPORT_SLOT_UAVS + 1));
+            device.CreateUnorderedAccessView(&self.local_light_pdf_tex, None::<&ID3D12Resource>, Some(&u_pdf0), cpu(IMPORT_SLOT_UAVS + 2));
+
+            for mip in 1..PDF_TEX_MIPS {
+                let mslot = IMPORT_SLOT_MIPS + (mip - 1) * 2;
+                let s_mip = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: mip - 1, MipLevels: 1, ..Default::default() },
+                    },
+                };
+                let u_mip = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 },
+                    },
+                };
+                device.CreateShaderResourceView(&self.local_light_pdf_tex, Some(&s_mip), cpu(mslot + 0));
+                device.CreateUnorderedAccessView(&self.local_light_pdf_tex, None::<&ID3D12Resource>, Some(&u_mip), cpu(mslot + 1));
+            }
+        }
+        true
     }
 
     pub(crate) fn ensure_per_res(
@@ -1098,15 +1432,17 @@ impl RtxdiPass {
         }
     }
 
-    /// Uploads current frame local lights, infinite directional sun, Z-curve PDF mip pyramid,
-    /// light index mapping, and `RtxdiBridgeConstants`, then dispatches `PresampleLights` +
-    /// `PresampleEnvironmentMap` matching upstream `PrepareLightsPass.cpp:318-321` &
-    /// `RtxdiApplicationSettings.cpp:22-25`.
+    /// Imports current-frame GPU local + LOD lights directly from `LightsBaker` (`lights_buf`,
+    /// `lights_ex_buf`, `remap_c2p`, `remap_p2c`), builds the 64x64 7-mip Morton Z-curve PDF
+    /// pyramid on GPU (zero CPU readbacks!), uploads `RtxdiBridgeConstants` + `RestirPtConstants`,
+    /// and dispatches `PresampleLights` + `PresampleEnvironmentMap`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_frame(
         &mut self,
         list: &HostList,
+        device: &ID3D12Device,
         view_heap: &HostHeap,
+        view_heap_ptr: usize,
         base_slot: u32,
         sample_cb_gpu: u64,
         rt_mini: &[u32; 16],
@@ -1115,112 +1451,31 @@ impl RtxdiPass {
         env_present: bool,
         env_mips: u32,
         restir_mode: RestirMode,
-        local_lights: &[PolymorphicLightInfo],
-        local_lights_ex: &[PolymorphicLightInfoEx],
-        local_hashes: &[u64],
+        baker: &LightsBaker,
+        baker_local_and_lod_count: u32,
         infinite_sun: Option<(PolymorphicLightInfo, PolymorphicLightInfoEx)>,
         delta_cam: [f32; 3],
         prev_delta_cam: [f32; 3],
         reset_history: bool,
     ) {
-        let Some(ref pr) = self.per_res else { return };
-        if reset_history {
-            self.prev_hashes.clear();
+        if self.per_res.is_none() {
+            return;
         }
+        if !self.ensure_import_heap_slice(device, view_heap, view_heap_ptr, baker) {
+            return;
+        }
+        let Some(ref pr) = self.per_res else { return };
+        let has_prev_history = self.has_prev_frame && !reset_history;
         let ring = (frame_idx as usize) % RING_SLOTS;
         let ring_base = (ring as u64) * UPLOAD_RING_STRIDE;
 
         let cur_offset = if frame_idx.is_multiple_of(2) { 0u32 } else { MAX_RTXDI_LIGHTS };
+        let prev_offset = MAX_RTXDI_LIGHTS - cur_offset;
         let inf_count = u32::from(infinite_sun.is_some());
-        let max_local = (MAX_RTXDI_LIGHTS - 1 - inf_count) as usize; // reserve slots for infinite sun + kEnvironment
-        let local_count = local_lights.len().min(local_lights_ex.len()).min(max_local);
-        let inf_first_idx = cur_offset + local_count as u32;
+        let max_local = MAX_RTXDI_LIGHTS - 1 - inf_count; // reserve slots for infinite sun + kEnvironment
+        let local_count = baker_local_and_lod_count.min(max_local);
+        let inf_first_idx = cur_offset + local_count;
         let env_light_idx = inf_first_idx + inf_count;
-
-        // Build current-frame light array + cross-frame index remap (`mapped + 1`, `0` = invalid)
-        // reusing persistent scratch buffers (zero per-frame Vec allocations).
-        self.full_lights_scratch.fill(PolymorphicLightInfoFull::default());
-        self.map_scratch.fill(0u32);
-        let full_lights = &mut self.full_lights_scratch;
-        let map_buf = &mut self.map_scratch;
-        self.curr_hashes.clear();
-        for i in 0..local_count {
-            full_lights[i] = PolymorphicLightInfoFull {
-                base: local_lights[i],
-                extended: local_lights_ex[i],
-            };
-            let cur_idx = cur_offset + i as u32;
-            let h = local_hashes.get(i).copied().unwrap_or(i as u64);
-            if let Some(&past_idx) = self.prev_hashes.get(&h)
-                && (past_idx as usize) < map_buf.len()
-            {
-                map_buf[cur_idx as usize] = past_idx + 1;
-                map_buf[past_idx as usize] = cur_idx + 1;
-            }
-            self.curr_hashes.insert(h, cur_idx);
-        }
-        // Append directional sun into `infiniteLightBufferRegion` (`kDirectional`, sampled deterministically).
-        if let Some((sun_base, sun_ex)) = infinite_sun {
-            full_lights[local_count] = PolymorphicLightInfoFull {
-                base: sun_base,
-                extended: sun_ex,
-            };
-            let sun_h = 0x554E_0000_0000_0001u64;
-            if let Some(&past_idx) = self.prev_hashes.get(&sun_h)
-                && (past_idx as usize) < map_buf.len()
-            {
-                map_buf[inf_first_idx as usize] = past_idx + 1;
-                map_buf[past_idx as usize] = inf_first_idx + 1;
-            }
-            self.curr_hashes.insert(sun_h, inf_first_idx);
-        }
-        // Append environment light record (`PolymorphicLightType::kEnvironment = 3`).
-        if env_present {
-            let mut env_l = PolymorphicLightInfo::default();
-            env_l.color_type_and_flags = LIGHT_TYPE_ENVIRONMENT << POLYMORPHIC_LIGHT_TYPE_SHIFT;
-            full_lights[local_count + inf_count as usize] = PolymorphicLightInfoFull {
-                base: env_l,
-                extended: PolymorphicLightInfoEx::default(),
-            };
-            let env_h = 0x454E_564D_4150_0001u64;
-            if let Some(&past_idx) = self.prev_hashes.get(&env_h)
-                && (past_idx as usize) < map_buf.len()
-            {
-                map_buf[env_light_idx as usize] = past_idx + 1;
-                map_buf[past_idx as usize] = env_light_idx + 1;
-            }
-            self.curr_hashes.insert(env_h, env_light_idx);
-        }
-        std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
-
-        // Build 32x32 Z-curve `LocalLightPdfTexture` + 6-level average mip pyramid on CPU (< 5 us).
-        // Apply strong unbiased sub-linear compression (`flux^0.05`) so high-wattage distant
-        // streetlamps (10,000+ cd) never starve dim local/LOD lamps (e.g. 15 cd dock piling and
-        // porch lamps on `night-deck`) out of the 1024-slot RIS presampling tiles; RTXDI divides
-        // by exact `pdf(light)` from `t_LocalLightPdfTexture`, so the estimator stays 100% unbiased.
-        self.pdf_mips_scratch[0].1.fill(0.0f32);
-        for i in 0..local_count {
-            let (zx, zy) = linear_to_z_curve(i as u32);
-            if zx < PDF_TEX_DIM && zy < PDF_TEX_DIM {
-                self.pdf_mips_scratch[0].1[(zy * PDF_TEX_DIM + zx) as usize] =
-                    polymorphic_light_flux_weight(&local_lights[i]).powf(0.05);
-            }
-        }
-        for m in 1..(PDF_TEX_MIPS as usize) {
-            let (left, right) = self.pdf_mips_scratch.split_at_mut(m);
-            let (prev_dim, ref prev_data) = left[m - 1];
-            let (d, ref mut cur) = right[0];
-            for y in 0..d {
-                for x in 0..d {
-                    let s = prev_data[((y * 2) * prev_dim + (x * 2)) as usize]
-                        + prev_data[((y * 2) * prev_dim + (x * 2 + 1)) as usize]
-                        + prev_data[((y * 2 + 1) * prev_dim + (x * 2)) as usize]
-                        + prev_data[((y * 2 + 1) * prev_dim + (x * 2 + 1)) as usize];
-                    cur[(y * d + x) as usize] = 0.25 * s;
-                }
-            }
-        }
-        let mips = &self.pdf_mips_scratch;
 
         // Exact upstream reservoir ping-pong indices (`ReSTIRDI.cpp` / `ReSTIRGI.cpp`).
         let di_prev = frame_idx % 2;
@@ -1244,7 +1499,7 @@ impl RtxdiPass {
             light_buffer_params: RtxdiLightBufferParams {
                 local_light_buffer_region: RtxdiLightBufferRegion {
                     first_light_index: cur_offset,
-                    num_lights: local_count as u32,
+                    num_lights: local_count,
                     pad1: 0,
                     pad2: 0,
                 },
@@ -1276,10 +1531,6 @@ impl RtxdiPass {
             restir_di: RtxdiDiParameters {
                 reservoir_buffer_params: res_buf_params,
                 buffer_indices: RtxdiDiBufferIndices {
-                    // Spatiotemporal ping-pong (`Initial -> 2`, `Temporal(2, di_prev) -> 2` in-place
-                    // per-pixel, `Spatial(2) -> di_cur`, `Shading = di_cur`): spatial reuse AND final
-                    // visibility purge both feed back into next frame's temporal history (`di_prev`),
-                    // letting tiny distant props (e.g. 2-px dock pilings) lock onto dim lamps in <10 frames.
                     initial_sampling_output: 2,
                     temporal_input: di_prev,
                     temporal_output: 2,
@@ -1290,11 +1541,6 @@ impl RtxdiPass {
                     pad2: 0,
                 },
                 initial_sampling_params: RtxdiDiInitialSamplingParams {
-                    // GTA VI analytic `kSphere` local/LOD lights do not exist as emissive geometry in
-                    // `SceneBVH`, while upstream `RAB_IsAnalyticLightSample` only exempts `kPoint` and
-                    // `kDirectional` from BRDF MIS (`RtxdiApplicationBridge.hlsli:405`). Keeping
-                    // `num_brdf_samples = 0` prevents `RTXDI_LightBrdfMisWeight` from losing 30-75% of
-                    // analytic sphere-light energy while avoiding a wasted BRDF ray per pixel in DI Initial.
                     num_local_light_samples: if local_count > 0 { 32 } else { 0 },
                     num_infinite_light_samples: if inf_count > 0 { 1 } else { 0 },
                     num_environment_samples: if env_present { 2 } else { 0 },
@@ -1319,10 +1565,6 @@ impl RtxdiPass {
                     permutation_sampling_threshold: 0.9,
                 },
                 boiling_filter_params: RtxdiBoilingFilterParams {
-                    // Disabled for analytic `<= 1024` lights: `RTXDI_BoilingFilter` tests raw
-                    // `reservoir.weightSum` (`1/pdf`, NOT luminance!) against the 8x8 tile mean,
-                    // which deletes legitimate dim local/LOD lamps (`W ~ 30-100`, e.g. 15 cd dock
-                    // pilings on `night-deck`) whenever adjacent pixels picked moonlight/sky (`W = 1`).
                     enable_boiling_filter: 0,
                     boiling_filter_strength: 0.2,
                     pad1: 0,
@@ -1378,10 +1620,6 @@ impl RtxdiPass {
                     uniform_random_number: frame_idx.wrapping_mul(2_269_547).wrapping_add(1),
                 },
                 boiling_filter_params: RtxdiBoilingFilterParams {
-                    // Disabled for analytic `<= 1024` lights: `RTXDI_BoilingFilter` tests raw
-                    // `reservoir.weightSum` (`1/pdf`, NOT luminance!) against the 8x8 tile mean,
-                    // which deletes legitimate dim local/LOD lamps (`W ~ 30-100`, e.g. 15 cd dock
-                    // pilings on `night-deck`) whenever adjacent pixels picked moonlight/sky (`W = 1`).
                     enable_boiling_filter: 0,
                     boiling_filter_strength: 0.2,
                     pad1: 0,
@@ -1421,8 +1659,6 @@ impl RtxdiPass {
             pad2: 0,
         };
 
-        // Exact upstream ReSTIR PT Enhanced constants (`ReSTIRPT.cpp` + Footprint Reconnection +
-        // Duplication-Based History Reduction + 2-slice ping-pong buffers).
         let pt_prev = frame_idx % 2;
         let pt_cur = 1 - pt_prev;
         let pt_cb = RestirPtConstants {
@@ -1476,10 +1712,6 @@ impl RtxdiPass {
                     pad2: 0,
                 },
                 boiling_filter: RtxdiBoilingFilterParams {
-                    // Disabled because `V2RestirPtPass` Stage 4 applies RTXPT's calibrated
-                    // `fireflyFilterThreshold` and `duplication_based_history_reduction = 1` stops
-                    // spatial flash propagation; the 8x8 tile boiling filter (`41x` cutoff) was
-                    // deleting legitimate high-contrast warm bounce GI on `night-deck`.
                     enable_boiling_filter: 0,
                     boiling_filter_strength: 0.2,
                     pad1: 0,
@@ -1508,10 +1740,6 @@ impl RtxdiPass {
 
         let off_cb = ring_base;
         let off_pt_cb = off_cb + CB_SLOT_BYTES;
-        let off_lights = off_pt_cb + PT_CB_SLOT_BYTES;
-        let off_map = off_lights + UPLOAD_LIGHT_DATA_BYTES;
-        let off_pdf = (off_map + UPLOAD_MAP_BYTES).div_ceil(512) * 512;
-
         // SAFETY: `upload_ptr` is mapped for `RING_SLOTS * UPLOAD_RING_STRIDE`.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -1524,87 +1752,95 @@ impl RtxdiPass {
                 self.upload_ptr.add(off_pt_cb as usize),
                 std::mem::size_of::<RestirPtConstants>(),
             );
-            std::ptr::copy_nonoverlapping(
-                full_lights.as_ptr().cast::<u8>(),
-                self.upload_ptr.add(off_lights as usize),
-                UPLOAD_LIGHT_DATA_BYTES as usize,
-            );
-            std::ptr::copy_nonoverlapping(
-                map_buf.as_ptr().cast::<u8>(),
-                self.upload_ptr.add(off_map as usize),
-                UPLOAD_MAP_BYTES as usize,
-            );
-            let mut cur_pdf = off_pdf as usize;
-            for (dim, data) in mips {
-                for row in 0..(*dim as usize) {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(row * (*dim as usize)).cast::<u8>(),
-                        self.upload_ptr.add(cur_pdf + row * (UPLOAD_PDF_MIP0_PITCH as usize)),
-                        (*dim as usize) * 4,
-                    );
-                }
-                cur_pdf += (*dim as usize) * (UPLOAD_PDF_MIP0_PITCH as usize);
-            }
         }
         self.last_cb_gpu = self.upload_gpu + off_cb;
         self.last_pt_cb_gpu = self.upload_gpu + off_pt_cb;
-        self.last_local_count = local_count as u32;
+        self.last_local_count = local_count;
         self.last_env_present = env_present;
 
-        // Copy light data, light index mapping, and 6-mip PDF texture to default heap.
-        super::bridge::cardzone_own(list, "layer: RTXPT v2 RTXDI Upload");
-        // SAFETY: open command list; all buffers/textures are live and kept on `list`.
+        let (sun_base, sun_ex) = infinite_sun.unwrap_or_default();
+        let import_flags = u32::from(infinite_sun.is_some())
+            | (u32::from(env_present) << 1)
+            | (u32::from(has_prev_history) << 2)
+            | (u32::from(self.prev_has_sun) << 3)
+            | (u32::from(self.prev_has_env) << 4);
+        let import_consts: [u32; 24] = [
+            GPU_LOCAL_LIGHT_OFFSET,
+            local_count,
+            self.prev_local_count,
+            cur_offset,
+            prev_offset,
+            import_flags,
+            MAX_RTXDI_LIGHTS,
+            PDF_TEX_DIM,
+            sun_base.center[0].to_bits(),
+            sun_base.center[1].to_bits(),
+            sun_base.center[2].to_bits(),
+            sun_base.color_type_and_flags,
+            sun_base.direction1,
+            sun_base.direction2,
+            sun_base.scalars,
+            sun_base.log_radiance,
+            sun_ex.ies_profile_index,
+            sun_ex.primary_axis,
+            sun_ex.cos_cone_angle_and_softness,
+            sun_ex.cluster_index_and_count,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.prev_local_count = local_count;
+        self.prev_has_sun = infinite_sun.is_some();
+        self.prev_has_env = env_present;
+        self.has_prev_frame = true;
+
+        // 100% GPU-native import from `LightsBaker` (`lights_buf`, `lights_ex_buf`, `remap_c2p`,
+        // `remap_p2c`) into RTXDI buffers + 7-mip Morton Z-curve PDF pyramid (zero CPU readbacks!).
+        super::bridge::cardzone_own(list, "layer: RTXPT v2 RTXDI GpuImport");
+        let imp_base = self.import_heap_base;
+        // SAFETY: open command list with `view_heap` already bound; all resources live and kept on `list`.
         unsafe {
             super::bridge::emit_enhanced_from_legacy(list, &[
-                transition(&self.light_data_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&self.light_index_mapping_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&self.local_light_pdf_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&baker.remap_c2p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&baker.remap_p2c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.light_data_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.light_index_mapping_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.local_light_pdf_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
-            list.raw().CopyBufferRegion(
-                &self.light_data_buf,
-                u64::from(cur_offset) * u64::from(LIGHT_FULL_STRIDE),
-                &self.upload_ring,
-                off_lights,
-                UPLOAD_LIGHT_DATA_BYTES,
-            );
-            list.raw().CopyBufferRegion(
-                &self.light_index_mapping_buf,
-                0,
-                &self.upload_ring,
-                off_map,
-                UPLOAD_MAP_BYTES,
-            );
-            let mut cur_pdf = off_pdf;
-            for (mip_idx, (dim, _)) in mips.iter().enumerate() {
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&self.local_light_pdf_tex),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip_idx as u32 },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&self.upload_ring),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: cur_pdf,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R32_FLOAT,
-                                Width: *dim,
-                                Height: *dim,
-                                Depth: 1,
-                                RowPitch: UPLOAD_PDF_MIP0_PITCH as u32,
-                            },
-                        },
-                    },
-                };
-                list.raw().CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                cur_pdf += u64::from(*dim) * UPLOAD_PDF_MIP0_PITCH;
-            }
+
+            list.raw().SetComputeRootSignature(&self.import_rs);
+            list.raw().SetPipelineState(&self.pso_import_gpu_lights);
+            list.raw().SetComputeRoot32BitConstants(0, 24, import_consts.as_ptr().cast(), 0);
+            list.raw().SetComputeRootDescriptorTable(1, view_heap.gpu_handle(imp_base + IMPORT_SLOT_SRVS));
+            list.raw().SetComputeRootDescriptorTable(2, view_heap.gpu_handle(imp_base + IMPORT_SLOT_UAVS));
+            list.raw().Dispatch(MAX_RTXDI_LIGHTS.div_ceil(64), 1, 1);
+
             super::bridge::emit_enhanced_from_legacy(list, &[
-                transition(&self.light_data_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(&self.light_index_mapping_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(&self.local_light_pdf_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&baker.remap_c2p, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&baker.remap_p2c, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.light_data_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&self.light_index_mapping_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition_sub(&self.local_light_pdf_tex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
+
+            list.raw().SetComputeRootSignature(&self.pdf_mip_rs);
+            list.raw().SetPipelineState(&self.pso_pdf_mip);
+            for mip in 1..PDF_TEX_MIPS {
+                let dst_dim = (PDF_TEX_DIM >> mip).max(1);
+                let mip_consts: [u32; 4] = [dst_dim, 0, 0, 0];
+                let mslot = imp_base + IMPORT_SLOT_MIPS + (mip - 1) * 2;
+                list.raw().SetComputeRoot32BitConstants(0, 4, mip_consts.as_ptr().cast(), 0);
+                list.raw().SetComputeRootDescriptorTable(1, view_heap.gpu_handle(mslot + 0));
+                list.raw().SetComputeRootDescriptorTable(2, view_heap.gpu_handle(mslot + 1));
+                list.raw().Dispatch(dst_dim.div_ceil(8), dst_dim.div_ceil(8), 1);
+                super::bridge::emit_enhanced_from_legacy(list, &[transition_sub(
+                    &self.local_light_pdf_tex,
+                    mip,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
 
             if restir_mode.use_di() {
                 self.bind_rtxdi(list, view_heap, base_slot, sample_cb_gpu, rt_mini);
@@ -1629,6 +1865,10 @@ impl RtxdiPass {
             }
         }
 
+        list.keep(&baker.lights_buf);
+        list.keep(&baker.lights_ex_buf);
+        list.keep(&baker.remap_c2p);
+        list.keep(&baker.remap_p2c);
         list.keep(&self.upload_ring);
         list.keep(&self.light_data_buf);
         list.keep(&self.neighbor_offsets_buf);
@@ -1861,6 +2101,7 @@ impl RtxdiPass {
     }
 }
 
+#[cfg(test)]
 fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
     let exp = u32::from((bits >> 10) & 0x1F);
@@ -1887,6 +2128,7 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 
 /// Computes a positive physical luminous-flux weight (`luma * area`) for `LocalLightPdfTexture`
 /// so RTXDI presampling concentrates candidates on dominant lamps while keeping dim lights live.
+#[cfg(test)]
 fn polymorphic_light_flux_weight(l: &PolymorphicLightInfo) -> f32 {
     let log_u16 = l.log_radiance & 0xFFFF;
     if log_u16 == 0 {

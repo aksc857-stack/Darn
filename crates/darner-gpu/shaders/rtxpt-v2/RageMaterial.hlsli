@@ -688,7 +688,11 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         {
             m.darnerMatClass = DARNER_BSDF_CLASS_SHEEN;
             m.darnerAux = mat5Trans;
-            m.darnerParam6 = clamp(rawRough, 0.045f, 1.0f);
+            // `matId == 5` (`TL_PS_PBR_MATERIAL_TRANSLUCENCY`) has zero Charlie sheen; store `0.0f`
+            // (matching `PathTracerSurfaceBridgeDonut.hlsli:811`) so matte `rawRough == 1.0` (`g1.r <= 2`,
+            // 97% of motel curtains & 62% of outdoor cloth/foliage!) NEVER collides with the `63u`
+            // `SHEEN_IRIDESCENCE` (`matId == 20`) sentinel!
+            m.darnerParam6 = 0.0f;
             transCol = float3(0.0f, 0.0f, 0.0f);
             trans = 0.0f;
         }

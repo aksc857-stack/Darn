@@ -776,11 +776,10 @@ struct DarnerFalcorBSDF
                 float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 float omV = 1.0f - saturate(wi.z);
                 float omV2 = omV * omV;
-                float omL = 1.0f - saturate(-wo.z);
-                float omL2 = omL * omL;
-                // Exact retail `a9a0b814:@004968..@004b00`: `v66 = (1 - 0.5*(1 - NoL_back)^5) * (1 - 0.5*(1 - NoV)^5)`
-                // scaled by per-light `translucent_scale = rec[+0x3C][23:16] / 255` (`@004870`).
-                float v66 = 0.5f * (1.0f - 0.5f * (omL2 * omL2 * omL)) * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                // Exact retail `a9a0b814:@004968..@004b00` (`%3304`/`%7490`):
+                // `(1 - 0.5*(1 - saturate(NoL))^5) * (1 - 0.5*(1 - saturate(NoV))^5)`
+                // For backlit (`NoL <= 0`), `saturate(NoL) == 0` -> first factor is identically `0.5f`!
+                float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
                     float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
@@ -1072,9 +1071,7 @@ struct StandardBSDF
                 float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
                 float omV = 1.0f - saturate(wiLocal.z);
                 float omV2 = omV * omV;
-                float omL = 1.0f - saturate(-woLocal.z);
-                float omL2 = omL * omL;
-                float v66 = 0.5f * (1.0f - 0.5f * (omL2 * omL2 * omL)) * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
                 return float4(float3(data.Diffuse()) * (backGain * K_1_PI * abs(woLocal.z)), 0.0f);
             }

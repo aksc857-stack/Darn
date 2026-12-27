@@ -56,17 +56,25 @@ unsafe fn read_tex(rec: &mut Recorder, pipe: Pipe, slot: u8, entry: u32) -> Opti
     }
 }
 
-/// Reads raw CPU bytes from a CBV `(slot, entry)` via `r.space.read`.
+/// Reads raw CPU bytes from a CBV or buffer descriptor `(slot, entry)` via `r.space.read`.
+///
+/// GTA VI binds several scene constant tables (`*scene + 0x2C0`, `*scene + 0x300`) as raw/buffer
+/// descriptors rather than `Says::Constant`, so fall back to `rec.bytes_said` matching Classic
+/// `draw.rs:9920-9940` 1:1.
 ///
 /// # Safety
 /// Must be called inside `Recorder::dispatch` / `draw` while the current context's tables are live.
 unsafe fn read_cbv_bytes(rec: &mut Recorder, pipe: Pipe, slot: u8, entry: u32, dst: &mut [u8]) -> bool {
     let r = rec.shared();
     // SAFETY: caller's contract.
-    let Some(Says::Constant { address, size }) = (unsafe { rec.says(pipe, slot, entry) }) else {
-        return false;
+    let (address, size) = match unsafe { rec.says(pipe, slot, entry) } {
+        Some(Says::Constant { address, size }) => (address, u64::from(size)),
+        _ => match unsafe { rec.bytes_said(pipe, slot, entry) } {
+            Some((a, s)) if a != 0 && s > 0 => (a, s),
+            _ => return false,
+        },
     };
-    if (size as usize) < dst.len() {
+    if size < dst.len() as u64 {
         return false;
     }
     // SAFETY: caller guarantees the CBV range in `Space` is valid for `dst.len()` bytes.
@@ -698,8 +706,9 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     // Read live G-buffer textures & `*scene` material/shadow buffers.
     let r = rec.shared();
     // SAFETY: caller's contract.
-    let (g0, g1, g2, e3, e4, w5, st, im, scene_depth, shadow_tbl, sss_prof, s3_light_recs, s3_light_cols, hair_luts) = unsafe {
-        // Capture mat tuning (+0x2C0 = entry 22) & POM depth scale (+0x300 = entry 24)
+    let (g0, g1, g2, e3, e4, w5, st, im, bent_cones, scene_depth, shadow_tbl, sss_prof, s3_light_recs, s3_light_cols, hair_luts) = unsafe {
+        // Capture mat tuning (+0x2C0 = entry 22, +0x124..+0x148), BentCones specOccStrength (+0x228),
+        // and POM depth scale (+0x300 = entry 24, +0x134).
         let mut mt_buf = [0u8; 0x150];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut mt_buf) {
             let rr = f32::from_le_bytes(mt_buf[0x124..0x128].try_into().unwrap());
@@ -707,17 +716,27 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             let ir = f32::from_le_bytes(mt_buf[0x144..0x148].try_into().unwrap());
             frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
         }
+        let mut bc_buf = [0u8; 0x22C];
+        if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut bc_buf) {
+            let bc_str = f32::from_le_bytes(bc_buf[0x228..0x22C].try_into().unwrap());
+            frame_inputs::note_bent_cone_spec_strength(bc_str);
+        }
         let mut pom_buf = [0u8; 0x140];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 24, &mut pom_buf) {
             let pom = f32::from_le_bytes(pom_buf[0x134..0x138].try_into().unwrap());
             frame_inputs::note_pom_depth_scale(pom);
         }
         // Capture retail `TL_PS_PBR_MATERIAL_STANDARD` (`1cd9bc634417a981:0x4dbc-0x4df8`) live
-        // albedo-free neutral diffuse reference reflectance `s0 = CBV[*scene + 0x1640][+0x40]` (entry 178).
-        let mut alum_buf = [0u8; 0x44];
+        // albedo-free neutral diffuse reference reflectance `s0 = CBV[*scene + 0x1640][+0x40]` AND
+        // BentCones specOcc curve `[roughSlope, visMin, visMax]` at `[+0x44..+0x50]` (entry 178).
+        let mut alum_buf = [0u8; 0x50];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 178, &mut alum_buf) {
             let s0 = f32::from_le_bytes(alum_buf[0x40..0x44].try_into().unwrap());
+            let rough_slope = f32::from_le_bytes(alum_buf[0x44..0x48].try_into().unwrap());
+            let vis_min = f32::from_le_bytes(alum_buf[0x48..0x4C].try_into().unwrap());
+            let vis_max = f32::from_le_bytes(alum_buf[0x4C..0x50].try_into().unwrap());
             frame_inputs::note_albedo_free_ref_scale(s0);
+            frame_inputs::note_bent_cone_spec_curve(rough_slope, vis_min, vis_max);
         }
         (
             read_tex(rec, Pipe::Graphics, 0, 73),  // +0x0920 GBuffer0
@@ -728,6 +747,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             read_tex(rec, Pipe::Graphics, 0, 109), // +0x0DA0 GBuffer5 Wetness
             read_tex(rec, Pipe::Graphics, 0, 54),  // +0x06C0 Stencil
             read_tex(rec, Pipe::Graphics, 0, 160), // +0x1400 InteriorMask
+            read_tex(rec, Pipe::Graphics, 0, 134), // +0x10C0 ScreenSpaceBentCones
             read_tex(rec, Pipe::Graphics, 0, 124), // +0x0F80 Depth
             read_buf_slice(rec, Pipe::Graphics, 0, 0),  // +0x0000 136B raster shadow table
             read_buf_slice(rec, Pipe::Graphics, 0, 45), // +0x05A0 48B SSS profiles
@@ -743,6 +763,20 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     };
     if hair_luts.iter().any(Option::is_some) {
         frame_inputs::note_hair_luts(hair_luts);
+    }
+    if let Some(ref bc) = bent_cones {
+        static ONCE_BC_TEX: std::sync::Once = std::sync::Once::new();
+        ONCE_BC_TEX.call_once(|| {
+            // SAFETY: live D3D12 texture resource.
+            let d = unsafe { bc.resource.GetDesc() };
+            tracing::info!(
+                bc_id = bc.id,
+                width = d.Width,
+                height = d.Height,
+                fmt = d.Format.0,
+                "RTXPT v2 captured live *scene+0x10C0 ScreenSpaceBentCones texture"
+            );
+        });
     }
 
     let Some(g0_tex) = g0 else {
@@ -813,7 +847,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     push_unique(&color_tex);
     push_unique(&depth_tex);
     push_unique(&g0_tex);
-    for opt in [&g1, &g2, &e3, &e4, &w5, &st, &im, &motion_tex] {
+    for opt in [&g1, &g2, &e3, &e4, &w5, &st, &im, &bent_cones, &motion_tex] {
         if let Some(t) = opt {
             push_unique(t);
         }
@@ -840,6 +874,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
         gbuf_wetness: w5.as_ref().map(|t| t.resource.clone()),
         gbuf_stencil: st.as_ref().map(|t| t.resource.clone()),
         gbuf_interior_mask: im.as_ref().map(|t| t.resource.clone()),
+        gbuf_bent_cones: bent_cones.as_ref().map(|t| t.resource.clone()),
         s3_light_recs,
         s3_light_cols,
         s3_shadow_tbl: s3_shadow_valid,
@@ -941,13 +976,18 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
             if h1.is_some() || h3.is_some() || h4.is_some() || h5.is_some() {
                 frame_inputs::note_hair_luts([h1, h3, h4, h5]);
             }
-            // Material tuning CBV (*scene + 0x2C0 = entry 22) + POM depth scale (*scene + 0x300 = entry 24)
+            // Material tuning CBV (*scene + 0x2C0 = entry 22) + BentCones specOccStrength (+0x228) + POM depth scale (*scene + 0x300 = entry 24)
             let mut mt_buf = [0u8; 0x150];
             if read_cbv_bytes(rec, pipe, 0, 22, &mut mt_buf) {
                 let rr = f32::from_le_bytes(mt_buf[0x124..0x128].try_into().unwrap());
                 let ri = f32::from_le_bytes(mt_buf[0x12C..0x130].try_into().unwrap());
                 let ir = f32::from_le_bytes(mt_buf[0x144..0x148].try_into().unwrap());
                 frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
+            }
+            let mut bc_buf = [0u8; 0x22C];
+            if read_cbv_bytes(rec, pipe, 0, 22, &mut bc_buf) {
+                let bc_str = f32::from_le_bytes(bc_buf[0x228..0x22C].try_into().unwrap());
+                frame_inputs::note_bent_cone_spec_strength(bc_str);
             }
             let mut pom_buf = [0u8; 0x140];
             if read_cbv_bytes(rec, pipe, 0, 24, &mut pom_buf) {

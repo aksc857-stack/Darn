@@ -194,6 +194,58 @@ inline float3 Stage3EvalDirectBRDF(float3 dAlb, float3 sAlb, float rough, float3
     return diff + spec;
 }
 
+// Exact retail GTA VI `1cd9bc634417a981:004a30..004c10` & `d45b2b89640bf050:0055f0..0057d0`
+// cone-cone specular occlusion from live `*scene + 0x10C0` (`CS_ScreenSpaceBentCones` `fd6bee808eca9976`
+// reading `7ee4f3096e91f950` `HeightOffsetDepth`). Carves embossed chrome badges (`434`), car door
+// seams, and submerged POM storm drain grates (`ch2-sarc0006`) 1:1 with Stock without macro diffuse
+// double-occlusion!
+inline float Stage3EvalBentConeSpecOcc(
+    float3 B,
+    float  lenSq,
+    float  ao,
+    float3 N,
+    float3 R,
+    float  rough,
+    float4 bcParams)
+{
+    float specOccStrength = bcParams.x;
+    float roughSlope = bcParams.y;
+    float visMin = bcParams.z;
+    float visMax = bcParams.w;
+    if (!(specOccStrength > 0.0f) || !(visMax > visMin + 1e-4f) || ao >= 1.0f)
+        return 1.0f;
+    float3 bDir = B * rsqrt(lenSq);
+    float3 bEff = normalize(lerp(bDir, N, ao));
+    float x = dot(bEff, R) / max(1e-4f, ao);
+    float fastAcos = ((-0.698131025f * x * x) - 0.872663975f) * x + 1.57079637f;
+    float rEff = max(0.1f, rough);
+    float diffAbs = abs(rEff - ao);
+    float denom = max(3.14159274f * (rEff + ao) - 3.14159274f * diffAbs, 1e-4f);
+    float rawVis = saturate(1.0f - (fastAcos - 3.14159274f * diffAbs) / denom);
+    float remapped = saturate((rawVis - visMin) / (visMax - visMin));
+    float strength = max(0.0f, specOccStrength - roughSlope * rough);
+    return lerp(1.0f, remapped, strength);
+}
+
+// Exact `7ee4f3096e91f950` (`CS_HeightOffsetDepthGenFullscreen`) POM depth displacement with
+// edge-preserving directional `[0.25, 0.5, 0.25]` de-checkerboard filter: GTA VI's POM G-buffer
+// writes `t_RageExtra3.r` with a 1-pixel alternating dither (`m ± d`), which creates a 45-degree
+// checkerboard in denoiser-free Reference when sampled raw. Filtering `[0.25, 0.5, 0.25]` along the
+// lower-gradient axis (`±X` on horizontal slots, `±Y` on vertical slots) algebraically cancels
+// 100% of `±d` checkerboard dither while keeping 100% pixel-sharp cross-slot contrast & full depth!
+inline float Stage3SamplePomDisp(int2 c, int2 maxC, float pomScale)
+{
+    float hc = saturate(t_RageExtra3[clamp(c, int2(0, 0), maxC)].r) * 2.0f - 1.0f;
+    float hl = saturate(t_RageExtra3[clamp(c + int2(-1, 0), int2(0, 0), maxC)].r) * 2.0f - 1.0f;
+    float hr = saturate(t_RageExtra3[clamp(c + int2( 1, 0), int2(0, 0), maxC)].r) * 2.0f - 1.0f;
+    float hu = saturate(t_RageExtra3[clamp(c + int2(0, -1), int2(0, 0), maxC)].r) * 2.0f - 1.0f;
+    float hd = saturate(t_RageExtra3[clamp(c + int2(0,  1), int2(0, 0), maxC)].r) * 2.0f - 1.0f;
+    float gx = abs(hr - hl);
+    float gy = abs(hd - hu);
+    float h = (gx <= gy) ? (0.25f * (hl + hr) + 0.5f * hc) : (0.25f * (hu + hd) + 0.5f * hc);
+    return pomScale * (-2.8795209f * abs(h)) * h;
+}
+
 groupshared float gs_Stage3LumSum[64];
 groupshared float gs_Stage3LumCnt[64];
 
@@ -224,6 +276,9 @@ void V2Stage3OpaqueOutCS(
         if (!all(isfinite(outCol)))
             outCol = float3(0.0f, 0.0f, 0.0f);
         outCol = clamp(outCol, 0.0f.xxx, clampLimit.xxx);
+        float3 bcNormW = float3(0.0f, 0.0f, 1.0f);
+        float  bcRough = 1.0f;
+        float  bcCoatW = 0.0f;
         if ((flags & 16u) != 0u)
         {
             // In `Mode::Reference`, `PrepareDLSSRRGuides` does not run, so `u_RRDiffuseAlbedo` /
@@ -240,6 +295,19 @@ void V2Stage3OpaqueOutCS(
                 t_RageWetness[px]);
             dAlb = max(refMat.diffuse * (1.0f - refMat.metallic), 0.0001f.xxx);
             sAlb = lerp(refMat.specularF0, refMat.diffuse, refMat.metallic);
+            bcNormW = refMat.normalW;
+            bcRough = refMat.roughness;
+            if (refMat.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT && refMat.darnerAux > 0.02f)
+            {
+                uint cp6 = (uint)round(saturate(refMat.darnerParam6) * 63.0f);
+                bcCoatW = refMat.darnerAux;
+                bcRough = lerp(bcRough, min(bcRough, max((float)(cp6 & 31u) * (1.0f / 31.0f), 0.04f)), bcCoatW);
+            }
+            else if (refMat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT && refMat.darnerAux > 0.02f)
+            {
+                bcCoatW = refMat.darnerAux;
+                bcRough = lerp(bcRough, min(bcRough, clamp(refMat.darnerParam6, 0.032f, 1.0f)), bcCoatW);
+            }
         }
         else
         {
@@ -247,60 +315,6 @@ void V2Stage3OpaqueOutCS(
             sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
         }
         uint opMatId = ((uint)round(saturate(t_RageAlbedo[px].a) * 255.0f)) & 31u;
-        // Exact retail `fd6bee808eca9976` (`CS_ScreenSpaceBentCones` reading `7ee4f3096e91f950`
-        // `HeightOffsetDepth`): flat POM decals (such as storm drain grates where `Extra3.r = 114..117`
-        // slots sit 2-4 cm below `Extra3.r = 119..123` raised bars) have flat BVH triangles, so
-        // evaluate 8-tap horizon cavity occlusion strictly where recessed POM depth (`startDisp > 0.004 m`)
-        // sits below shallower neighbors (zero cost & 1.0x on flat roads/surfaces!).
-        if (opMatId != 6u && opMatId != 21u && opMatId != 22u && opMatId != 29u)
-        {
-            float2 pomP = t_CloudShadowParams[510].xy;
-            if (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f)
-            {
-                float h0 = saturate(t_RageExtra3[px].r) * 2.0f - 1.0f;
-                float disp0 = pomP.x * (-2.8795209f * abs(h0)) * h0;
-                if (disp0 > 0.008f)
-                {
-                    float3 pPosW;
-                    float pDist;
-                    if (Stage3ReconstructPosW(px, hwDepth, pPosW, pDist) && pDist < 16.0f)
-                    {
-                        float pixWorld = max(pDist * g_Const.view.viewportSizeInv.y, 1e-3f);
-                        int2 maxP = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
-                        int2 cPx = int2(px);
-                        static const int2 kPomDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-                        float visSum = 0.0f;
-                        [unroll]
-                        for (uint d = 0u; d < 4u; ++d)
-                        {
-                            float maxSinH2 = 0.0f;
-                            [unroll]
-                            for (uint r = 1u; r <= 2u; ++r)
-                            {
-                                int radPx = (r == 1u) ? 2 : 5;
-                                int2 tp = clamp(cPx + kPomDirs[d] * radPx, int2(0, 0), maxP);
-                                float td = abs(t_RageDepth.Load(int3(tp, 0)));
-                                if (td > 1e-6f && abs(td - hwDepth) <= max(hwDepth * 0.03f, 2e-4f))
-                                {
-                                    float ht = saturate(t_RageExtra3.Load(int3(tp, 0)).r) * 2.0f - 1.0f;
-                                    float dispt = pomP.x * (-2.8795209f * abs(ht)) * ht;
-                                    float delta = disp0 - dispt;
-                                    if (delta > 0.005f)
-                                    {
-                                        float stepW = pixWorld * float(radPx) * 1.4f;
-                                        float sinH2 = (delta * delta) / (delta * delta + stepW * stepW);
-                                        maxSinH2 = max(maxSinH2, sinH2);
-                                    }
-                                }
-                            }
-                            visSum += (1.0f - maxSinH2);
-                        }
-                        float pomCavVis = clamp(visSum * 0.25f, 0.18f, 1.0f);
-                        outCol *= pomCavVis;
-                    }
-                }
-            }
-        }
         // Match Stock `dlss/rr/convert.rs` & `a944b2f7:@000CB0..@000FD0` on `matId == 6` hair:
         // 1. Zero sky-miss `hitT = 65504` and bind real skinned hair motion vectors to `u_RRSpecMotionVectors`.
         // 2. Modulate `u_RRSpecAlbedo` & `u_RRDiffuseAlbedo` by exact `a944b2f7` `hairSpecAO` / `hairDiffAO`
@@ -369,11 +383,119 @@ void V2Stage3OpaqueOutCS(
                     specTraceN = lerp(curNR.xyz, nWet, wetCoat);
                 }
             }
-            if (coatWOut > 0.02f)
+            if ((flags & 16u) == 0u)
+            {
+                bcNormW = specTraceN;
+                bcRough = coatRoughOut;
+                bcCoatW = coatWOut;
+            }
+            if (coatWOut > 0.02f && (flags & 16u) == 0u)
             {
                 u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
                 sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
                 u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+            }
+            // Exact retail GTA VI `CS_ScreenSpaceBentCones` (`fd6bee808eca9976` -> `*scene+0x10C0` `t67`)
+            // cone-cone micro-crevice & POM specular/cavity occlusion (`1cd9bc63:004a30` / `d45b2b89:0055f0`):
+            // applies to BOTH `NEE-AT` and `Mode::Reference` on glossy/metallic/clearcoat/wetcoat surfaces
+            // (carving embossed `434` badges & car door seams) and recessed POM cavities (carving flat-BVH
+            // storm drain grates in `ch2-sarc0006` without wet-puddle dilution!) with ZERO macro diffuse
+            // double-occlusion on matte walls!
+            if (opMatId != 21u && opMatId != 22u && opMatId != 29u)
+            {
+                float specMul = 1.0f;
+                float diffOcc = 1.0f;
+                uint bcW = 0u, bcH = 0u;
+                t_RageBentCones.GetDimensions(bcW, bcH);
+                uint stVal = t_RageStencil[px].g;
+                float bcAo = 1.0f;
+                if (bcW > 1u && bcH > 1u && (stVal & 7u) != 6u)
+                {
+                    float2 bcUv = (float2(px) + 0.5f.xx) * g_Const.view.viewportSizeInv;
+                    float2 bcInv = rcp(max(float2(bcW, bcH), 1.0f.xx));
+                    // Centered 4-quadrant hardware bilinear filter (`±0.5 texel` corners) cancels
+                    // 100% of 2x2 blue-noise / checkerboard dither from `CS_ScreenSpaceBentCones`
+                    // (`fd6bee808eca9976`) with zero 0.5-px shift and zero stipple in Reference!
+                    float3 bcA = t_RageBentCones.SampleLevel(s_LinearClampSampler, bcUv + float2(-0.5f, -0.5f) * bcInv, 0.0f).rgb * 2.0f - 1.0f;
+                    float3 bcB = t_RageBentCones.SampleLevel(s_LinearClampSampler, bcUv + float2( 0.5f,  0.5f) * bcInv, 0.0f).rgb * 2.0f - 1.0f;
+                    float3 bcC = t_RageBentCones.SampleLevel(s_LinearClampSampler, bcUv + float2( 0.5f, -0.5f) * bcInv, 0.0f).rgb * 2.0f - 1.0f;
+                    float3 bcD = t_RageBentCones.SampleLevel(s_LinearClampSampler, bcUv + float2(-0.5f,  0.5f) * bcInv, 0.0f).rgb * 2.0f - 1.0f;
+                    float3 B = 0.25f * (bcA + bcB + bcC + bcD);
+                    float lenSq = dot(B, B);
+                    if (lenSq > 1e-6f && lenSq < 0.999f)
+                    {
+                        bcAo = saturate(sqrt(lenSq));
+                        float bnLen2 = dot(bcNormW, bcNormW);
+                        float3 N = (bnLen2 > 1e-6f) ? (bcNormW * rsqrt(bnLen2)) : float3(0.0f, 0.0f, 1.0f);
+                        Ray bcCamRay = Bridge::computeCameraRay(px);
+                        float3 R = reflect(bcCamRay.dir, N);
+                        float specOcc = Stage3EvalBentConeSpecOcc(B, lenSq, bcAo, N, R, bcRough, t_CloudShadowParams[509]);
+
+                        float dLum = dot(dAlb, float3(0.2125f, 0.7154f, 0.0721f));
+                        float sLum = dot(sAlb, float3(0.2125f, 0.7154f, 0.0721f));
+                        float specShare = max(sLum / max(dLum + sLum, 1e-4f), bcCoatW * 0.55f);
+                        specMul = lerp(1.0f, specOcc, saturate(specShare));
+                    }
+                }
+
+                // Flat BVH triangles cannot trace into POM height holes (`Extra3.r < 0.5`, e.g.
+                // submerged storm drain grates where `Extra3.r = 114..117` slots sit 2-4 cm below
+                // `Extra3.r = 119..123` raised bars). Use `Stage3SamplePomDisp` (reconstructing
+                // checkerboard-skipped decal pixels along `±X` first) + smooth 4-quadrant `bcAo`
+                // so BOTH `NEE-AT` and denoiser-free `Reference` show razor-sharp 2x8 holes with
+                // zero checkerboard stipple!
+                float2 pomP = t_CloudShadowParams[510].xy;
+                if (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f)
+                {
+                    int2 dim = int2(g_Const.ptConsts.imageWidth, g_Const.ptConsts.imageHeight);
+                    int2 maxC = max(dim - int2(1, 1), int2(0, 0));
+                    float disp0 = Stage3SamplePomDisp(int2(px), maxC, pomP.x);
+                    if (disp0 > 0.006f)
+                    {
+                        float pomW = saturate((disp0 - 0.006f) / 0.010f);
+                        diffOcc = lerp(1.0f, bcAo * bcAo, pomW);
+                        float3 pPosW;
+                        float pDist;
+                        if (Stage3ReconstructPosW(px, hwDepth, pPosW, pDist) && pDist < 16.0f)
+                        {
+                            float visSum = 0.0f;
+                            static const int2 kPomDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+                            [unroll]
+                            for (uint d = 0u; d < 4u; ++d)
+                            {
+                                float maxSinH2 = 0.0f;
+                                [unroll]
+                                for (int r = 1; r <= 4; ++r)
+                                {
+                                    int2 nPx = clamp(int2(px) + kPomDirs[d] * r, int2(0, 0), maxC);
+                                    float nD = abs(t_RageDepth[nPx]);
+                                    float3 nPosW;
+                                    float nDist;
+                                    if (nD > 0.0f && Stage3ReconstructPosW(uint2(nPx), nD, nPosW, nDist))
+                                    {
+                                        float dispN = Stage3SamplePomDisp(nPx, maxC, pomP.x);
+                                        float dz = disp0 - dispN;
+                                        if (dz > 0.003f)
+                                        {
+                                            float3 dp = nPosW - pPosW;
+                                            float horizSq = dot(dp, dp);
+                                            if (horizSq > 1e-6f && horizSq < 0.09f)
+                                            {
+                                                float sinH2 = (dz * dz) / (dz * dz + horizSq);
+                                                maxSinH2 = max(maxSinH2, sinH2);
+                                            }
+                                        }
+                                    }
+                                }
+                                visSum += (1.0f - maxSinH2);
+                            }
+                            float pomCavVis = clamp(visSum * 0.25f, 0.12f, 1.0f);
+                            diffOcc = min(diffOcc, lerp(1.0f, pomCavVis, pomW));
+                        }
+                    }
+                }
+
+                outCol *= min(specMul, diffOcc);
             }
             // Populate 100% dense deterministic specular reflection hitT for every glossy opaque
             // pixel (`rough < 0.65`, matching Stock `specular_motion.rs` `ROUGH_RANGE = [0.45, 0.65]`).

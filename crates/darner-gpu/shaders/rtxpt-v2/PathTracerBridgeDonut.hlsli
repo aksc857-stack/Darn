@@ -207,7 +207,7 @@ inline float RageEvalSsHairVis(uint2 px)
 // `max(((stencil >> 3) & 1) ? 1.0 : 0.0, t_RageInteriorMask[px].r)`.
 inline float RageReadPrimaryInteriorWeightRaw(uint2 px)
 {
-#if defined(NON_PATH_TRACING_PASS)
+#if defined(NON_PATH_TRACING_PASS) && !defined(DARNER_RTXDI_PASS)
     return 0.0f;
 #else
     float w = 0.0f;
@@ -365,7 +365,7 @@ inline bool RagePointInSealedMloCanopy(float3 posW)
 // camera canopy loop completely out of `fill_rgs` & `fill_chs` DXIL!
 inline bool RageIsCameraInSealedMloRoom()
 {
-#if defined(NON_PATH_TRACING_PASS)
+#if defined(NON_PATH_TRACING_PASS) && !defined(DARNER_RTXDI_PASS)
     return false;
 #else
     return (u_ProbeBuffer.Load(252u) != 0u);
@@ -425,7 +425,7 @@ inline bool RageReadPrimaryInMloRoom(
     bool hasOrigin = false,
     uint instanceIndex = 0xFFFFFFFFu)
 {
-#if defined(NON_PATH_TRACING_PASS)
+#if defined(NON_PATH_TRACING_PASS) && !defined(DARNER_RTXDI_PASS)
     return false;
 #else
     if (t_CloudShadowParams[8].y > 0.5f && (((t_RageStencil[px].g >> 3u) & 1u) != 0u))
@@ -1198,7 +1198,7 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
         return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
     }
     float hitT = rq.CommittedRayT();
-    if (hitT < (isBacklitThin ? 0.14f : 0.02f))
+    if (hitT < (isBacklitThin ? 0.16f : 0.02f))
         return false;
     if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
         return false;
@@ -1461,6 +1461,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
     bool isHairReceiver = false;
     bool isFoliageReceiver = false;
     bool isSkinReceiver = false;
+    bool isPrimaryBacklitThin = false;
     ray.TMin = max(ray.TMin, 0.0f);
     if ((pathVertexIndex == 1 || pathVertexIndex == 2) && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
@@ -1599,22 +1600,31 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         {
             // Back-side transmission shadow ray through thin translucent foliage/cloth/blinds/curtains
             // (including vertical blinds behind primary glass at `pathVertexIndex == 2`):
-            // clear the camera-side `snapPush` + thin leaf/slat thickness ONLY on back-hemisphere
-            // rays (`dot(ray.Direction, pN) < -0.02f`), keeping front-lit leaf shadows 100% crisp!
+            // For local lights (`TMax <= 250 m`), clear camera-side `snapPush` + thin cloth at 4.5 cm;
+            // for distant sun/sky (`TMax > 250 m`), keep `TMin = 0.01f` so exterior `0x1000` window
+            // portals sitting 1-5 cm behind pleated curtains are ALWAYS detected in `lastPortalT`,
+            // while `skipThinSelf` (`< 0.16 m`) clears the curtain's own pleat folds cleanly!
             float3 pN = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
             float3 camV = -normalize(ray.Origin - g_Const.ptConsts.camera.PosW);
             if (dot(pN, camV) < 0.0f)
                 pN = -pN;
             if (dot(ray.Direction, pN) < -0.02f)
-                ray.TMin = max(ray.TMin, 0.045f);
+            {
+                isPrimaryBacklitThin = true;
+                if (ray.TMax <= 250.0f)
+                    ray.TMin = max(ray.TMin, 0.045f);
+                else
+                    ray.TMin = min(ray.TMin, 0.01f);
+            }
         }
     }
     // Secondary (or primary) backlit thin-sheet visibility rays leaving a translucent curtain,
     // lampshade, or bamboo blind (`matId 5/2/27`) must clear the thin double-sided cloth mesh.
     // For distant outdoor sun/sky (`ray.TMax > 250 m`), keep `ray.TMin = 0.01f` so window `0x1000`
-    // MLO portals sitting 5-10 cm behind the curtain are ALWAYS detected in `lastPortalT`, and
-    // skip pleated self-fold hits `< 0.14 m` inside the continuation loop below!
-    const bool isBacklitThinVis = g_DarnerCurVertexThinTrans && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f;
+    // MLO portals sitting 1-5 cm behind the curtain are ALWAYS detected in `lastPortalT`, and
+    // skip pleated self-fold hits `< 0.16 m` inside the continuation loop below!
+    const bool isBacklitThinVis = isPrimaryBacklitThin
+        || (g_DarnerCurVertexThinTrans && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f);
     if (isBacklitThinVis && ray.TMax <= 250.0f)
         ray.TMin = max(ray.TMin, 0.045f);
     if (ray.TMin >= ray.TMax)
@@ -1752,7 +1762,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             bool skipBit13 = (pathVertexIndex == 1) && !g_DarnerInsideSealedBox && isBack && hitT < 0.04f && RageHasBackfaceSkipBit13(hitContrib, hitGeom);
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
-            bool skipThinSelf = isBacklitThinVis && hitT < 0.14f;
+            bool skipThinSelf = isBacklitThinVis && hitT < 0.16f;
             bool skipFoliageSelf = false;
             if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.22f)
             {
@@ -2117,8 +2127,10 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
 
     // Backlit thin-shell scatter clearance (`matId 5/2/27` lampshades, curtains, bamboo blinds):
     // read primary G-buffer directly in `RayGen` (DXIL `static` globals do NOT cross `SER_INVOKE_HIT`
-    // from `ClosestHit` back into `RayGen`!), mirroring `traceVisibilityRay` (`0.045 m`) so indirect
-    // backlit transmission rays clear the 5-15 mm back face of thin double-sided frosted lampshades!
+    // from `ClosestHit` back into `RayGen`!). Inside an MLO room, keep `ray.TMin = 0.005f` so
+    // `0x1000` window portals sitting 1-5 cm behind pleated curtains are ALWAYS detected in
+    // `lastPortalT`, and skip `< 0.16 m` self-fold pleat hits in the continuation loop below!
+    bool isBacklitThinScatter = false;
     if (!isPrimary && path.getVertexIndex() == 1 && (g_MiniConst.params2.z & 1u) != 0u)
     {
         const uint2 tpx = path.GetPixelPos();
@@ -2128,8 +2140,17 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
             if (RageIsThinTranslucentMat(tMatId) && t_RageSpecular[tpx].a > 0.004f)
             {
                 float3 tN = RageDecodeGbufOct24Local(t_RageNormals[tpx].gba);
+                float3 camV = -normalize(ray.Origin - g_Const.ptConsts.camera.PosW);
+                if (dot(tN, camV) < 0.0f)
+                    tN = -tN;
                 if (path.wasScatterTransmission() || dot(ray.Direction, tN) < -0.02f)
-                    ray.TMin = max(ray.TMin, 0.045f);
+                {
+                    isBacklitThinScatter = true;
+                    if (!g_DarnerPathInMloRoom)
+                        ray.TMin = max(ray.TMin, 0.045f);
+                    else
+                        ray.TMin = min(ray.TMin, 0.005f);
+                }
             }
         }
     }
@@ -2167,7 +2188,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     const bool passThroughGlassBounce = (!isPrimary && (!isSpec || (path.wasScatterTransmission() && !path.wasScatterDelta())) && glassSkipMaxT <= 0.0f);
     const bool allowUncutLidEscape = (!isPrimary && path.getVertexIndex() == 1
         && g_DarnerUncutLidInstance != 0xFFFFFFFFu);
-    const uint maxTries = (glassSkipMaxT > 0.0f) ? 4u : ((passThroughGlassBounce || allowUncutLidEscape) ? 4u : 1u);
+    const uint maxTries = (glassSkipMaxT > 0.0f) ? 4u : ((passThroughGlassBounce || allowUncutLidEscape || isBacklitThinScatter) ? 4u : 1u);
     float lastPortalT = -1.0f;
     [loop]
     for (uint gTry = 0u; gTry < maxTries; ++gTry)
@@ -2201,6 +2222,13 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         float hitT = rayQuery.CommittedRayT();
         uint hitRoute = RageRouteIndex(rayQuery.CommittedInstanceContributionToHitGroupIndex(), rayQuery.CommittedGeometryIndex());
         bool isGlassHit = ((t_RageRouting.Load((hitRoute & 0x3FFFu) * 116u) & 0x4000u) != 0u);
+        if (isBacklitThinScatter && !isGlassHit && hitT < 0.16f)
+        {
+            ray.TMin = hitT + 0.002f;
+            if (ray.TMin >= ray.TMax)
+                break;
+            continue;
+        }
         // Escape uncut horizontal countertop/cabinet planes on `g_DarnerUncutLidInstance` when EITHER
         // going upward (`ray.Direction.z > 0`, clears front-facing `-Z` slab underside `route=72` at 8 mm)
         // OR hitting a back-face (`!FrontFace`, clears downward horizontal cabinet baffle `route=76` at 22 mm
@@ -2328,7 +2356,7 @@ inline float3 RageEvalSkyModifiers(float3 originRelW, float interiorWeight)
 inline EnvMapSceneParams RageEffectiveEnvMapParams()
 {
     EnvMapSceneParams p = g_Const.envMapSceneParams;
-#if !defined(NON_PATH_TRACING_PASS)
+#if !defined(NON_PATH_TRACING_PASS) || defined(DARNER_RTXDI_PASS)
     if (g_DarnerScatterBlockedInteriorSky)
     {
         p.ColorMultiplier = float3(0.0f, 0.0f, 0.0f);

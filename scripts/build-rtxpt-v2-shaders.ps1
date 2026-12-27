@@ -193,6 +193,7 @@ $patchLSrc = Join-Path $bridgeDir "V2PatchLocalLights.hlsl"
 $emExtSrc  = Join-Path $bridgeDir "V2EmissiveExtract.hlsl"
 $subCmpSrc = Join-Path $bridgeDir "V2SubSamplingCompaction.hlsl"
 $rtxdiSrc  = Join-Path $bridgeDir "V2RtxdiPass.hlsl"
+$rtxdiGpuL = Join-Path $bridgeDir "V2RtxdiGpuLights.hlsl"
 $ptSrc     = Join-Path $bridgeDir "V2RestirPtPass.hlsl"
 $lbSrc     = Join-Path $RtxptDir "Rtxpt\Shaders\Libraries\LightsBaker\LightsBaker.hlsl"
 $lbWrapSrc = Join-Path $bridgeDir "V2LightsBaker.hlsl"
@@ -343,7 +344,9 @@ foreach ($p in $lbPasses) {
     Invoke-DxcBuild -Name $p[0] -Source $srcFile -Profile "cs_6_6" -Entry $p[1] -ExtraDefines @("-DNEEAT_QUALITY_PRESET=0")
 }
 
-# 10. Official Upstream NVIDIA RTXDI (ReSTIR DI + ReSTIR GI + FusedDIGIFinalShading)
+# 10. Official Upstream NVIDIA RTXDI (ReSTIR DI + ReSTIR GI + FusedDIGIFinalShading + 100% GPU Light Import)
+Invoke-DxcBuild -Name "rtxdi_import_gpu_lights" -Source $rtxdiGpuL -Profile "cs_6_6" -Entry "V2RtxdiImportGpuLightsCS" -ExtraDefines @()
+Invoke-DxcBuild -Name "rtxdi_pdf_mip"           -Source $rtxdiGpuL -Profile "cs_6_6" -Entry "V2RtxdiPdfMipCS" -ExtraDefines @()
 $rtxdiOverrideInc = @(
     "-I", $bridgeDir,
     "-I", (Join-Path $RtxptDir "Rtxpt\Shaders"),

@@ -1167,8 +1167,11 @@ pub(crate) fn classify_rage_shader(
     } else {
         0
     };
-    // Whitelist live lighting/capture anchors AND GTA VI's self-contained 5-pass 3D Alpha
-    // Irradiance Volume (`t135` `*scene+0x800`: near-camera `< 128 m` water SSS & alpha/smoke).
+    // Whitelist live lighting/capture anchors, GTA VI's self-contained 5-pass 3D Alpha
+    // Irradiance Volume (`t135` `*scene+0x800`: near-camera `< 128 m` water SSS & alpha/smoke),
+    // and GTA VI's 3 Screen-Space Bent Cones producers (`*scene+0x10C0`, reading `7ee4f309`
+    // `HeightOffsetDepth` for exact retail `1cd9bc63`/`d45b2b89` micro-crevice & POM `specOcc`,
+    // while keeping `3811b0734e389cd6` `DisocclusionDilate` skipped).
     if matches!(
         hash,
         "7c1419b5888b6d38"
@@ -1181,6 +1184,9 @@ pub(crate) fn classify_rage_shader(
             | "b80cd30e37e3fa05"
             | "5964b734c70b91eb"
             | "0b922bb75dab88ed"
+            | "fd6bee808eca9976"
+            | "117143a278e9a631"
+            | "6edbbef18c70bf09"
     ) {
         return capture_bit;
     }
@@ -1490,6 +1496,13 @@ mod tests {
             let bits = classify_rage_shader("compute", h, &[], false);
             assert_eq!(bits & DECOMM_COMPUTE_REDUNDANT, 0, "alpha irradiance volume pass {h} must stay whitelisted");
         }
+        // GTA VI Screen-Space Bent Cones producers must stay active for exact retail micro-crevice/POM specOcc.
+        for h in ["fd6bee808eca9976", "117143a278e9a631", "6edbbef18c70bf09"] {
+            let bits = classify_rage_shader("compute", h, b"CS_ScreenSpaceBentCones_d66945e6_Wrapped", false);
+            assert_eq!(bits & DECOMM_COMPUTE_REDUNDANT, 0, "bent cones producer {h} must stay whitelisted");
+        }
+        let dilate_bits = classify_rage_shader("compute", "3811b0734e389cd6", b"CS_ScreenSpaceBentCones_DisocclusionDilate", false);
+        assert_ne!(dilate_bits & DECOMM_COMPUTE_REDUNDANT, 0, "DisocclusionDilate must stay skipped");
     }
 
     #[test]

@@ -792,7 +792,7 @@ void main(uint2 pixelPos : SV_DispatchThreadID)
     // offsets DI shadow rays strictly along `+faceN`, self-occluding lights on the back hemisphere.
     // Evaluate ONLY back-hemisphere (`dot(toLight, faceN) < 0`) direct light here with `-faceN` origin
     // (zero double-counting with ReSTIR DI's front hemisphere).
-    if (surface._data.DiffuseTransmission() > 0.001f)
+    if (surface._data.DiffuseTransmission() > 0.001f || g_DarnerCurVertexThinTrans)
     {
         const RTXDI_LightBufferRegion localReg = g_RtxdiBridgeConst.lightBufferParams.localLightBufferRegion;
         const RTXDI_LightBufferRegion infReg = g_RtxdiBridgeConst.lightBufferParams.infiniteLightBufferRegion;

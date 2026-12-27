@@ -250,6 +250,13 @@ pub struct FrameSnapshot {
     /// (`TL_PS_PBR_MATERIAL_STANDARD` `1cd9bc634417a981:0x4dbc-0x4ec8`: `out.a = dot(L_spec + s0 * E_diff, luma)`).
     pub albedo_free_ref_scale: f32,
     pub has_albedo_free_ref_scale: bool,
+    /// Live GTA VI retail BentCones cone-cone specular occlusion parameters
+    /// (`1cd9bc63:004a04..004c10` / `d45b2b89:0055c4..0057d0`):
+    /// `[specOccStrength (*scene+0x2C0[+0x228]), roughSlope (+0x1640[+0x44]), visMin (+0x48), visMax (+0x4C)]`.
+    pub bent_cone_spec_strength: f32,
+    pub has_bent_cone_spec_strength: bool,
+    pub bent_cone_spec_curve: [f32; 3],
+    pub has_bent_cone_spec_curve: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1140,6 +1147,51 @@ pub(crate) fn note_albedo_free_ref_scale(s0: f32) {
     with_state_mut(|s| {
         s.albedo_free_ref_scale = s0;
         s.has_albedo_free_ref_scale = true;
+    });
+}
+
+/// Captures retail `CS_ScreenSpaceBentCones` cone-cone specular occlusion strength
+/// `CBV[*scene + 0x2C0][+0x228]` (`1cd9bc63:004a04` / `d45b2b89:0055c4`).
+pub(crate) fn note_bent_cone_spec_strength(strength: f32) {
+    if super::freeze::is_frozen() || !strength.is_finite() || !(0.0..=4.0).contains(&strength) {
+        return;
+    }
+    static ONCE_STR: std::sync::Once = std::sync::Once::new();
+    ONCE_STR.call_once(|| {
+        tracing::info!(
+            spec_occ_strength = strength,
+            "RTXPT v2 captured live *scene+0x2C0[+0x228] BentCones specOccStrength"
+        );
+    });
+    with_state_mut(|s| {
+        s.bent_cone_spec_strength = strength;
+        s.has_bent_cone_spec_strength = true;
+    });
+}
+
+/// Captures retail `CS_ScreenSpaceBentCones` specular occlusion curve `[roughSlope, visMin, visMax]`
+/// from `CBV[*scene + 0x1640][+0x44..+0x50]` (`1cd9bc63:004b08` / `d45b2b89:0056c8`).
+pub(crate) fn note_bent_cone_spec_curve(rough_slope: f32, vis_min: f32, vis_max: f32) {
+    if super::freeze::is_frozen()
+        || !rough_slope.is_finite()
+        || !vis_min.is_finite()
+        || !vis_max.is_finite()
+        || (vis_max - vis_min).abs() < 1e-4
+    {
+        return;
+    }
+    static ONCE_CURVE: std::sync::Once = std::sync::Once::new();
+    ONCE_CURVE.call_once(|| {
+        tracing::info!(
+            rough_slope,
+            vis_min,
+            vis_max,
+            "RTXPT v2 captured live *scene+0x1640[+0x44..+0x50] BentCones specOcc curve"
+        );
+    });
+    with_state_mut(|s| {
+        s.bent_cone_spec_curve = [rough_slope, vis_min, vis_max];
+        s.has_bent_cone_spec_curve = true;
     });
 }
 

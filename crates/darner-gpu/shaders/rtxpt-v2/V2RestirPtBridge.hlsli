@@ -160,6 +160,54 @@ inline RAB_Surface RAB_GetGBufferSurface(int2 pixelPosition, bool previousFrame)
     {
         s._posW += g_RestirPtConst.prevCameraPos.xyz; // prevCameraPos.xyz = -deltaCam
     }
+    else if (!previousFrame && !s.isEmpty())
+    {
+        uint2 upx = uint2(pixelPosition);
+        float iw = RageReadPrimaryInteriorWeight(upx);
+        g_DarnerPathOriginW = s.GetPosW();
+        bool inMlo = RageReadPrimaryInMloRoom(upx, iw, g_DarnerPathOriginW, true);
+        g_DarnerPathInMloRoom = inMlo;
+        g_DarnerPathInteriorWeight = inMlo ? max(iw, 1.0f) : iw;
+        g_DarnerScatterBlockedInteriorSky = false;
+        g_DarnerCurVertexThinTrans = (s._data.DiffuseTransmission() > 0.004f);
+        g_DarnerCurVertexN = s.GetFaceNCorrected();
+        // `RunCompress`/`RunDecompress` strips custom `DARNER_BSDF_CLASS_SHEEN` metadata on
+        // `matId == 5` translucent lampshades/curtains (`trans = 0`, `darnerAux = mat5Trans`).
+        // Restore the exact retail backlit BSDF from live primary G-buffer so ReSTIR PT lights
+        // lampshades & curtains identically to `NEE-AT` and `Reference`!
+        if ((g_MiniConst.params2.z & 1u) != 0u)
+        {
+            float4 pG0 = t_RageAlbedo[upx];
+            uint pMatId = (uint)round(saturate(pG0.a) * 255.0f) & 31u;
+            if (pMatId == 5u && t_RageSpecular[upx].a > 0.004f)
+            {
+                RageDecodedMaterial pm = RageDecodeGBufferMaterial(
+                    pG0,
+                    t_RageNormals[upx],
+                    t_RageSpecular[upx],
+                    t_RageExtra3[upx],
+                    t_RageExtra4[upx],
+                    s.GetView(),
+                    t_RageWetness[upx]);
+                if (pm.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && pm.darnerAux > 0.004f)
+                {
+                    // `PathTracerCollectedSurfaceData::Eval()` & `FalcorBSDF::sample()` in ReSTIR PT
+                    // read `diffTrans` & `transmissionColor`: map exact retail `a9a0b814` Burley
+                    // backlit transmission `burleyT * 1.5` so curtains & lampshades match NEE-AT/Ref!
+                    float t5 = pm.darnerAux;
+                    float t52 = saturate(2.0f * t5);
+                    float u5 = exp2((0.09137069f * t52 * t52 - 0.09617967f) / max(1e-4f, 0.2f * t5));
+                    float burley5 = 0.25f * u5 * (u5 * u5 + 3.0f);
+                    pm.darnerMatClass = DARNER_BSDF_CLASS_STANDARD;
+                    pm.translucency = saturate(burley5 * 1.5f);
+                    pm.transmissionColor = pm.diffuse;
+                }
+                s._data = RageMakeStandardBSDF(pm);
+                s._mtl.packedData = DarnerPackShadingClass(s._mtl.packedData, pm.darnerMatClass, pm.darnerAux, pm.darnerParam6);
+                g_DarnerCurVertexThinTrans = true;
+            }
+        }
+    }
     return s;
 }
 
@@ -207,13 +255,25 @@ inline RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_S
         ls.position = surface.GetPosW() + toLight * DISTANT_LIGHT_DISTANCE;
         ls.normal = -toLight;
         pls.Radiance *= RageEvalCloudShadow(surface.GetPosW());
+        if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f)
+            && RageIsInteriorDistantLightBlocked(surface.GetPosW(), toLight, false))
+        {
+            pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+        }
     }
-    else if (ls.lightType == PolymorphicLightType::kEnvironmentQuad)
+    else if (ls.lightType == PolymorphicLightType::kEnvironmentQuad || ls.lightType == PolymorphicLightType::kEnvironment)
     {
         g_DarnerVisLightClipIdx = 0u;
         RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
         ls.position = pls.Position;
         ls.normal = pls.Normal;
+        pls.Radiance *= RageEvalSkyModifiers(surface.GetPosW(), g_DarnerPathInteriorWeight);
+        float3 skyDir = (ls.lightType == PolymorphicLightType::kEnvironment) ? (-pls.Normal) : normalize(pls.Position - surface.GetPosW());
+        if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f)
+            && RageIsInteriorDistantLightBlocked(surface.GetPosW(), skyDir, true))
+        {
+            pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+        }
     }
     else
     {
@@ -319,6 +379,9 @@ inline bool PtTraceVisibilityRay(RayDesc ray, bool isSunDirectional, bool isPrim
             bool skipBit13 = !rq.CommittedTriangleFrontFace()
                 && rq.CommittedRayT() < 0.40f
                 && RageHasBackfaceSkipBit13(rq.CommittedInstanceContributionToHitGroupIndex(), rq.CommittedGeometryIndex());
+            bool skipThinBacklit = g_DarnerCurVertexThinTrans
+                && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f
+                && rq.CommittedRayT() < 0.16f;
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f)
                 && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
@@ -329,7 +392,7 @@ inline bool PtTraceVisibilityRay(RayDesc ray, bool isSunDirectional, bool isPrim
                 if ((hitMask & 0x10u) != 0u)
                     skipThinLeaf = (RageShadowStochasticRand(ray.Origin, 0x3D91C47Bu ^ attempt) < 0.42f);
             }
-            if (skipBit13 || skipGlass || skipThinLeaf)
+            if (skipBit13 || skipThinBacklit || skipGlass || skipThinLeaf)
             {
                 curRay.TMin = rq.CommittedRayT() + 0.002f;
                 if (curRay.TMin >= curRay.TMax)
@@ -389,10 +452,13 @@ inline bool PtTraceVisibilityRay(RayDesc ray, bool isSunDirectional, bool isPrim
         bool lSkipBackSelf = lBack && (lHitT < 0.04f
             || (lHitT < 0.40f && RageHasBackfaceSkipBit13(lq.CommittedInstanceContributionToHitGroupIndex(), lq.CommittedGeometryIndex())));
         bool lSkipBackFixture = lBack && ((curLoc.TMax - lHitT) < 0.12f);
+        bool lSkipThinBacklit = g_DarnerCurVertexThinTrans
+            && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f
+            && lHitT < 0.28f;
         uint lRoute = RageRouteIndex(lq.CommittedInstanceContributionToHitGroupIndex(), lq.CommittedGeometryIndex());
         float lGlassT = RageGlassShadowTransmittance(lRoute, lq.CommittedPrimitiveIndex(), lq.CommittedTriangleBarycentrics());
         bool lSkipGlass = (lGlassT > 0.0f) && (RageShadowStochasticRand(ray.Origin, 0x62B8F3AEu ^ lAttempt) < lGlassT);
-        if (lSkipOwner || lSkipBackSelf || lSkipBackFixture || lSkipGlass)
+        if (lSkipOwner || lSkipBackSelf || lSkipBackFixture || lSkipThinBacklit || lSkipGlass)
         {
             curLoc.TMin = lHitT + 0.002f;
             if (curLoc.TMin >= curLoc.TMax)
@@ -787,6 +853,8 @@ inline RAB_RayPayload PtTraceScatterRay(RayDesc ray, bool isSpecular)
     // against outdoor sky leakage while skipping coarse `0x20` 2D billboard tree shadow cards,
     // and excludes `0x01` hair cards when leaving a primary `matId == 6` dithered hair pixel.
     uint mask = isSpecular ? 0xDFu : 0xDAu;
+    if (g_DarnerPathInMloRoom)
+        mask |= 0x0Au;
     if (RageIsPrimaryHairOrigin(ray.Origin))
     {
         ray.TMin = max(ray.TMin, 0.005f);
@@ -798,24 +866,39 @@ inline RAB_RayPayload PtTraceScatterRay(RayDesc ray, bool isSpecular)
 #else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
 #endif
+    float lastPortalT = -1.0f;
     rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, mask, ray);
     while (rq.Proceed())
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            [branch] if (RageAlphaTest(
-                rq.CandidateInstanceID(),
+            uint cRoute = RageRouteIndex(
                 rq.CandidateInstanceContributionToHitGroupIndex(),
-                rq.CandidateGeometryIndex(),
-                rq.CandidatePrimitiveIndex(),
-                rq.CandidateTriangleBarycentrics(),
-                0.25f,
-                false))
+                rq.CandidateGeometryIndex());
+            uint cW0 = t_RageRouting.Load(cRoute * 116u);
+            if ((cW0 & 0x1000u) != 0u)
             {
-                rq.CommitNonOpaqueTriangleHit();
+                lastPortalT = max(lastPortalT, rq.CandidateTriangleRayT());
+            }
+            else
+            {
+                [branch] if (RageAlphaTest(
+                    rq.CandidateInstanceID(),
+                    rq.CandidateInstanceContributionToHitGroupIndex(),
+                    rq.CandidateGeometryIndex(),
+                    rq.CandidatePrimitiveIndex(),
+                    rq.CandidateTriangleBarycentrics(),
+                    0.25f,
+                    false))
+                {
+                    rq.CommitNonOpaqueTriangleHit();
+                }
             }
         }
     }
+    bool exitedExterior = (g_DarnerPathInMloRoom && lastPortalT >= 0.0f)
+        ? RagePortalExitsExterior(ray.Origin, ray.Direction, lastPortalT)
+        : (lastPortalT >= 0.0f);
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         rp.hit = 1u;
@@ -828,6 +911,24 @@ inline RAB_RayPayload PtTraceScatterRay(RayDesc ray, bool isSpecular)
         rp.frontFace = rq.CommittedTriangleFrontFace() ? 1u : 0u;
         rp.barycentrics = rq.CommittedTriangleBarycentrics();
         rp.objToWorld = rq.CommittedObjectToWorld3x4();
+        g_DarnerScatterBlockedInteriorSky = false;
+        g_DarnerPathOriginW = ray.Origin + ray.Direction * rp.committedRayT;
+        uint hitRoom = RageReadSecondaryRoomId(rp.instanceIndex);
+        if (exitedExterior)
+        {
+            g_DarnerPathInMloRoom = (hitRoom != 0u);
+            g_DarnerPathInteriorWeight = (hitRoom != 0u) ? 1.0f : 0.0f;
+        }
+        else if (hitRoom != 0u)
+        {
+            g_DarnerPathInMloRoom = true;
+            g_DarnerPathInteriorWeight = 1.0f;
+        }
+    }
+    else
+    {
+        g_DarnerScatterBlockedInteriorSky = g_DarnerPathInMloRoom
+            && (!exitedExterior || RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f));
     }
     return rp;
 }

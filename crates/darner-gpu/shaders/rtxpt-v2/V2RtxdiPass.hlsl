@@ -24,6 +24,7 @@
 #include "Bindings/ReSTIRBindings.hlsli"
 #include "Misc/GBufferHelpers.hlsli"
 #include "PathTracerBridgeDonut.hlsli"
+#include "RageMaterial.hlsli"
 
 // Non-invasive cloud-shadow & light-clip wrapper around upstream `PolymorphicLight` (zero edits to
 // `RTXPT/` or `RTXPT-v2/`):
@@ -87,11 +88,23 @@ struct DarnerPolymorphicLight
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
             pls.Radiance *= RageEvalCloudShadow(surfacePos);
+            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f)
+                && RageIsInteriorDistantLightBlocked(surfacePos, normalize(pls.Position), false))
+            {
+                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+            }
         }
-        else if (lt == PolymorphicLightType::kEnvironmentQuad)
+        else if (lt == PolymorphicLightType::kEnvironmentQuad || lt == PolymorphicLightType::kEnvironment)
         {
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(false, 0.0f, 0u, 1e5f);
+            pls.Radiance *= RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
+            float3 skyDir = (lt == PolymorphicLightType::kEnvironment) ? (-pls.Normal) : normalize(pls.Position - surfacePos);
+            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f)
+                && RageIsInteriorDistantLightBlocked(surfacePos, skyDir, true))
+            {
+                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+            }
         }
         else
         {
@@ -135,6 +148,69 @@ struct DarnerPolymorphicLight
 #define PolymorphicLight DarnerPolymorphicLight
 
 #if DARNER_RTXDI_STAGE >= 2
+#include "RTXDI/SurfaceData.hlsli"
+// Wraps `getGBufferSurface` so every ReSTIR DI/GI stage automatically initializes live GTA VI
+// interior weight (`t_RageStencil`/`t_RageInteriorMask`), MLO room membership, and thin-sheet
+// translucent metadata (unlocking `INTERIOR_ONLY` lamps and backlit lampshade pass-through 1:1
+// with `NEE-AT` and `Reference`!).
+inline PathTracerCollectedSurfaceData DarnerRtxdiGetGBufferSurface(int2 pixelPos, bool previousFrame)
+{
+    PathTracerCollectedSurfaceData s = getGBufferSurface(pixelPos, previousFrame);
+    if (!previousFrame && !s.isEmpty()
+        && pixelPos.x >= 0 && pixelPos.y >= 0
+        && (uint)pixelPos.x < g_Const.ptConsts.imageWidth
+        && (uint)pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        uint2 upx = uint2(pixelPos);
+        float iw = RageReadPrimaryInteriorWeight(upx);
+        g_DarnerPathOriginW = s.GetPosW();
+        bool inMlo = RageReadPrimaryInMloRoom(upx, iw, g_DarnerPathOriginW, true);
+        g_DarnerPathInMloRoom = inMlo;
+        g_DarnerPathInteriorWeight = inMlo ? max(iw, 1.0f) : iw;
+        g_DarnerScatterBlockedInteriorSky = false;
+        g_DarnerCurVertexThinTrans = (s._data.DiffuseTransmission() > 0.004f);
+        g_DarnerCurVertexN = s.GetFaceNCorrected();
+        // `RunCompress`/`RunDecompress` strips custom `DARNER_BSDF_CLASS_SHEEN` metadata on
+        // `matId == 5` translucent lampshades/curtains (`trans = 0`, `darnerAux = mat5Trans`).
+        // Restore the exact retail backlit BSDF from live primary G-buffer so ReSTIR DI/GI lights
+        // lampshades & curtains identically to `NEE-AT` and `Reference`!
+        if ((g_MiniConst.params2.z & 1u) != 0u)
+        {
+            float4 pG0 = t_RageAlbedo[upx];
+            uint pMatId = (uint)round(saturate(pG0.a) * 255.0f) & 31u;
+            if (pMatId == 5u && t_RageSpecular[upx].a > 0.004f)
+            {
+                RageDecodedMaterial pm = RageDecodeGBufferMaterial(
+                    pG0,
+                    t_RageNormals[upx],
+                    t_RageSpecular[upx],
+                    t_RageExtra3[upx],
+                    t_RageExtra4[upx],
+                    s.GetView(),
+                    t_RageWetness[upx]);
+                if (pm.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && pm.darnerAux > 0.004f)
+                {
+                    // `PathTracerCollectedSurfaceData::Eval()` calls upstream `FalcorBSDF` (which
+                    // reads `diffTrans` & `transmissionColor`, not `darnerAux`): map exact retail
+                    // `a9a0b814` Burley isotropic backlit transmission `burleyT * 1.5` cleanly!
+                    float t5 = pm.darnerAux;
+                    float t52 = saturate(2.0f * t5);
+                    float u5 = exp2((0.09137069f * t52 * t52 - 0.09617967f) / max(1e-4f, 0.2f * t5));
+                    float burley5 = 0.25f * u5 * (u5 * u5 + 3.0f);
+                    pm.darnerMatClass = DARNER_BSDF_CLASS_STANDARD;
+                    pm.translucency = saturate(burley5 * 1.5f);
+                    pm.transmissionColor = pm.diffuse;
+                }
+                s._data = RageMakeStandardBSDF(pm);
+                s._mtl.packedData = DarnerPackShadingClass(s._mtl.packedData, pm.darnerMatClass, pm.darnerAux, pm.darnerParam6);
+                g_DarnerCurVertexThinTrans = true;
+            }
+        }
+    }
+    return s;
+}
+#define getGBufferSurface DarnerRtxdiGetGBufferSurface
+
 // Continues an RTXDI visibility ray (`GetConservativeVisibility` / `GetFinalVisibility`) across
 // up to 3 transparent-glass (`RageGlassShadowTransmittance`) or bit-13 back-face layers so
 // ReSTIR DI, ReSTIR GI, and ReSTIR PT match `NEE-AT` and `Reference` 1:1 (zero edits to `RTXPT-v2/`).
@@ -163,10 +239,13 @@ inline bool DarnerRtxdiGlassContinuationOccluded(
     bool skipBit13 = !frontFace && hitT < 0.40f
         && RageHasBackfaceSkipBit13(instContrib, geomIdx);
     bool skipLocBack = !isSun && !frontFace && (hitT < 0.04f || (ray.TMax - hitT) < 0.12f);
+    bool skipThinBacklit = g_DarnerCurVertexThinTrans
+        && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f
+        && hitT < (isSun ? 0.16f : 0.28f);
     float glassT = RageGlassShadowTransmittance(hitRoute, primIdx, bary);
     bool skipGlass = (glassT > 0.0f)
         && (RageShadowStochasticRand(ray.Origin, isSun ? 0x51A7E29Du : 0x62B8F3AEu) < glassT);
-    if (!skipOwner && !skipBit13 && !skipLocBack && !skipGlass)
+    if (!skipOwner && !skipBit13 && !skipLocBack && !skipThinBacklit && !skipGlass)
         return true;
 
     bool isHairReceiver = RageIsPrimaryHairOrigin(ray.Origin);
@@ -230,10 +309,13 @@ inline bool DarnerRtxdiGlassContinuationOccluded(
         bool cBit13 = cBack && cHitT < 0.40f
             && RageHasBackfaceSkipBit13(cq.CommittedInstanceContributionToHitGroupIndex(), cq.CommittedGeometryIndex());
         bool cLocBack = !isSun && cBack && (cHitT < 0.04f || (ray.TMax - cHitT) < 0.12f);
+        bool cThinBacklit = g_DarnerCurVertexThinTrans
+            && dot(ray.Direction, g_DarnerCurVertexN) < -0.02f
+            && cHitT < (isSun ? 0.16f : 0.28f);
         float cGlassT = RageGlassShadowTransmittance(cRoute, cq.CommittedPrimitiveIndex(), cq.CommittedTriangleBarycentrics());
         bool cSkip = (cGlassT > 0.0f)
             && (RageShadowStochasticRand(ray.Origin, (isSun ? 0x51A7E29Du : 0x62B8F3AEu) ^ attempt) < cGlassT);
-        if (cOwner || cBit13 || cLocBack || cSkip)
+        if (cOwner || cBit13 || cLocBack || cThinBacklit || cSkip)
         {
             curRay.TMin = cHitT + 0.002f;
             if (curRay.TMin >= curRay.TMax)
