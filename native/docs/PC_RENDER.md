@@ -1136,7 +1136,7 @@ What the model gets besides, each found by a program of the engine's and each by
   Nobody has yet seen the game run with it.
 * **Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Four programs run in another form while the engine's filters are off
   (`rr::raw`): the three that begin rays take their two random numbers from a hash of the pixel and the frame in place of a table of 128 by 128 that repeats
-  (`darner-shader`, `emit/lower/raw_rays.rs`), and the one that leaves rays out for the budget keeps all of them. The one that says which points get a ray (`f0c91b4d2578f5bf`)
+  (`darner-shader`, `emit/lower/raw_rays.rs`), and the one that leaves rays out for the budget keeps all of them. The one that says which points take the light probes in place of a ray (`f0c91b4d2578f5bf`)
   stays as it is: its moving pattern keeps worn wood, leather and metal from breaking into flakes with a hard edge. The four bind what the usual ones bind. `darner.exe` makes them into
   `render.raw.pack` at the first start with both rows on, within seconds; `render.pack` stays. With them go twenty-one programs of the light
   (`emit/lower/raw_light.rs`). The engine's filters average its random places over many frames; without them the darkest corners and small shadows move by themselves,
