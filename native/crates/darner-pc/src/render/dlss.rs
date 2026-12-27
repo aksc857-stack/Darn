@@ -682,6 +682,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
         };
         done = (|| {
+            super::rtxpt_v2::stability_probe::note_3d_active();
             if super::rtxpt_v2::is_armed()
                 && let Some(ref exp_tex) = exposure
             {

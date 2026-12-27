@@ -693,28 +693,53 @@ void V2SyncNativeHdrCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupI
         col = clamp(col, 0.0f.xxx, 65000.0f.xxx);
     }
 
-    float invPre = asfloat(g_MiniConst.params.x);
-    if (!isfinite(invPre) || !(invPre > 1e-4f))
-        invPre = 1.0f;
-    float siLum = clamp(dot(col, float3(0.2125f, 0.7154f, 0.0721f)) * invPre, 0.0f, 262144.0f);
+    float cpuInvPre = asfloat(g_MiniConst.params.x);
+    if (!isfinite(cpuInvPre) || !(cpuInvPre > 1e-4f))
+        cpuInvPre = 1.0f;
+    float liveInvPre = cpuInvPre;
+    {
+        uint liveInvBytes = 0u;
+        t_LiveInvPreExp.GetDimensions(liveInvBytes);
+        if (liveInvBytes >= 4u)
+        {
+            float v = asfloat(t_LiveInvPreExp.Load(0u));
+            if (isfinite(v) && v > 1e-4f)
+                liveInvPre = v;
+        }
+    }
+    float expSyncRatio = clamp(cpuInvPre / liveInvPre, 1e-4f, 64.0f);
 
-    // Exact retail GTA VI `TL_PS_PBR_MATERIAL_STANDARD` + `ComputeSceneHistogramCS` contract:
-    // Stock meters ALBEDO-FREE luminance (`lerp(rgbLum, L_spec + s0 * E_diff, cb[+0x78])`), NOT raw
-    // reflected RGB luminance! On shaded dark-albedo scenes (`bridge-water`, `ch2-sarc0000`, `car-palms`),
-    // raw RGB is 2-4x darker than albedo-free irradiance, which caused +0.6..0.9 EV overexposure.
-    // On sky (`hwDepth <= 0`), keep `1.0x` `siLum` unchanged (`CS_SkyMain`).
-    float meterLum = siLum;
+    // Exact retail GTA VI `TL_PS_PBR_MATERIAL_STANDARD` + `LuminanceMinMaxDownsampleInitCS` contract:
+    // Rescale opaque pixels from CPU-readback pre-exposure into Frame-0 live GPU `g_LuxCompressionInfo[0].x`
+    // (`t64`) so Frame 0 never snaps `tex_B_0x80[2,0]` (`DarkEdges`) with 250x-blown-out opaque radiance,
+    // and compute `primary_color.a = dot(L_spec + s0 * E_diff, luma)` using live `*scene+0x1640[+0x40]`.
+    // On sky (`hwDepth <= 0`), keep `col` untouched (already in `liveInvPre`) and write `1.0x` `rgbLum`.
+    float meterLum = 0.0f;
     if (inBounds)
     {
         float hwDepth = t_RageDepth[px];
-        if (hwDepth > 0.0f && siLum > 1e-5f)
+        if (hwDepth > 0.0f && abs(expSyncRatio - 1.0f) > 1e-4f)
         {
+            col = clamp(col * expSyncRatio, 0.0f.xxx, 65000.0f.xxx);
+            u_OutputColor[px] = float4(col, 1.0f);
+        }
+        float rgbLum = dot(col, float3(0.2125f, 0.7154f, 0.0721f));
+        float outAlpha = rgbLum;
+        if (hwDepth > 0.0f && rgbLum > 1e-5f)
+        {
+            float s0 = t_CloudShadowParams[510].z;
+            if (!isfinite(s0) || !(s0 > 1e-3f) || s0 > 4.0f)
+                s0 = 0.18f;
             float3 dAlb = max(u_RRDiffuseAlbedo[px].rgb, 0.0f.xxx);
             float3 sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
-            float effAlb = clamp(dot(dAlb + sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.14f, 1.0f);
-            float albedoFreeLum = clamp(siLum * (0.78f / effAlb), siLum, min(siLum * 5.0f, 262144.0f));
-            meterLum = lerp(siLum, albedoFreeLum, 0.75f);
+            float diffAlbLum = max(dot(dAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.0f);
+            float specAlbLum = max(dot(sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.0f);
+            float effAlb = clamp(diffAlbLum + specAlbLum, 0.09f, 1.0f);
+            float s0Eff = s0 * saturate(diffAlbLum * 50.0f);
+            float targetAlb = specAlbLum + s0Eff;
+            outAlpha = clamp(rgbLum * (targetAlb / effAlb), 0.0f, min(rgbLum * 8.0f, 65000.0f));
         }
+        meterLum = clamp(outAlpha * liveInvPre, 0.0f, 262144.0f);
         if ((g_MiniConst.params.y & 1u) != 0u)
         {
             // Keep `primary_color.rgb` zeroed on opaque pixels (`hwDepth > 0`) once `RTXPT_AVG_LUM`
@@ -724,7 +749,7 @@ void V2SyncNativeHdrCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupI
             // after `Stock -> NEE-AT`, keep `col` populated so `00fae01469d3945d` never meters black!
             bool zeroOpaque = (g_MiniConst.params.y & 2u) != 0u;
             float3 syncRgb = (zeroOpaque && hwDepth > 0.0f) ? float3(0.0f, 0.0f, 0.0f) : col;
-            u_NativeHdrSync[px] = float4(syncRgb, clamp(meterLum / invPre, 0.0f, 65000.0f));
+            u_NativeHdrSync[px] = float4(syncRgb, clamp(outAlpha, 0.0f, 65000.0f));
         }
     }
     gs_AvgLin[groupIndex] = inBounds ? meterLum : 0.0f;

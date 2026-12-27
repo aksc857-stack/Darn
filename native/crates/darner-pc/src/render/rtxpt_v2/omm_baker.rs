@@ -34,6 +34,8 @@ const SCRATCH_OMM_INDEX_BYTES: u64 = (MAX_OMM_BLAS_TRIS as u64) * 4;
 const SCRATCH_VERTEX_BYTES: u64 = 4 * 1024 * 1024;
 const SCRATCH_BUILD_BYTES: u64 = 8 * 1024 * 1024;
 const COMPACT_SIZE_SLOTS: usize = 512; // 512 x 8B = 4 KiB post-build compacted-size readback ring
+const BAKE_CBV_SLOTS: usize = 4096; // 4096 x 256B = 1 MiB submit-patchable BakeOmmConstants CBV ring
+const BAKE_CBV_STRIDE: usize = 256;
 const GPU_COMPLETION_FRAME_DELAY: u64 = 6; // >= 2x max CPU-ahead-of-GPU swapchain depth
 
 #[repr(C)]
@@ -118,6 +120,12 @@ struct BakeOmmConstants {
 }
 
 const _: () = assert!(size_of::<BakeOmmConstants>() == 32);
+
+pub(crate) struct OmmCbvPatch {
+    pub cbv_cpu_ptr: usize,
+    pub title_blas_va: u64,
+    pub geom_idx: u32,
+}
 
 pub(crate) struct OmmBakeTask {
     pub title_blas_va: u64,
@@ -206,17 +214,74 @@ struct BakerGpu {
     compact_size_rb: ID3D12Resource,
     compact_size_rb_ptr: usize,
     compact_cursor: usize,
+    bake_cbv_upload: ID3D12Resource,
+    bake_cbv_ptr: usize,
+    bake_cbv_gpu: u64,
+    bake_cbv_cursor: usize,
+}
+
+impl BakerGpu {
+    fn alloc_cbv(&mut self, val: &BakeOmmConstants) -> (u64, usize) {
+        let slot = self.bake_cbv_cursor % BAKE_CBV_SLOTS;
+        self.bake_cbv_cursor = self.bake_cbv_cursor.wrapping_add(1);
+        let byte_off = slot * BAKE_CBV_STRIDE;
+        let cpu_ptr = self.bake_cbv_ptr + byte_off;
+        // SAFETY: `bake_cbv_upload` is persistently mapped for `BAKE_CBV_SLOTS * BAKE_CBV_STRIDE` bytes,
+        // and `BakeOmmConstants` (32 B) fits inside the 256 B aligned slot.
+        unsafe {
+            std::ptr::write(cpu_ptr as *mut BakeOmmConstants, *val);
+        }
+        (self.bake_cbv_gpu + byte_off as u64, cpu_ptr)
+    }
 }
 
 // SAFETY: D3D12 COM objects are synchronized behind `GPU_STATE`.
 unsafe impl Send for BakerGpu {}
 
 static QUEUE: OnceLock<Mutex<BakerQueue>> = OnceLock::new();
+static SUBMITTED_ROUTES: OnceLock<Mutex<HashMap<u64, (u32, u32)>>> = OnceLock::new();
 static GPU_STATE: OnceLock<Mutex<Option<BakerGpu>>> = OnceLock::new();
 static OMM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OMM_FORCE_2STATE: AtomicBool = AtomicBool::new(false);
 static OMM_BAKED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_BAKE_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Commits the exact `(title_blas_va, inst_contrib, inst_id)` map of the Near TLAS whose
+/// command list just submitted on the GPU timeline (`frame_inputs::on_list_submit`), keeping
+/// `V2BakeOmmCS`'s `g_RouteIndex` 100% lockstep with submit-time `t_RageRouting`.
+pub(crate) fn commit_submitted_routes(routes: &[(u64, u32, u32)]) {
+    if routes.is_empty() {
+        return;
+    }
+    let m = SUBMITTED_ROUTES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.clear();
+    g.reserve(routes.len());
+    for &(blas_va, inst_contrib, inst_id) in routes {
+        g.insert(blas_va, (inst_contrib, inst_id));
+    }
+}
+
+pub(crate) fn lookup_submitted_route(title_blas_va: u64) -> Option<(u32, u32)> {
+    let m = SUBMITTED_ROUTES.get()?;
+    m.lock().unwrap_or_else(|e| e.into_inner()).get(&title_blas_va).copied()
+}
+
+/// Patches `route_index` and `instance_id` inside a recorded `BakeOmmConstants` upload CBV slot
+/// strictly at submit time (`on_list_submit`) right before `ExecuteCommandLists`.
+pub(crate) fn patch_cbv_route(cbv_cpu_ptr: usize, route_index: u32, instance_id: u32) {
+    if cbv_cpu_ptr == 0 {
+        return;
+    }
+    // SAFETY: `cbv_cpu_ptr` points into the persistently-mapped `bake_cbv_upload` ring slot
+    // recorded for this command list before `ExecuteCommandLists`.
+    unsafe {
+        let dst = cbv_cpu_ptr as *mut BakeOmmConstants;
+        std::ptr::addr_of_mut!((*dst).route_index).write(route_index);
+        std::ptr::addr_of_mut!((*dst).instance_id).write(instance_id);
+    }
+}
 
 /// Returns true unless `DARNER_RTXPT_V2_OMM=0` explicitly disables hardware OMM baking.
 pub fn is_omm_config_enabled() -> bool {
@@ -252,9 +317,11 @@ pub(crate) fn wants_scan(bottoms_gen: u64) -> bool {
     if g.baked_count >= MAX_BAKED_BLASES || g.vram_bytes >= MAX_OMM_VRAM_BYTES {
         return false;
     }
-    // Keep scanning while pending tasks need fresh `latest_route` indices, or until this
-    // `rt::BOTTOMS` generation has converged with zero newly-discovered BLASes.
-    if !g.pending.is_empty() {
+    // Keep scanning while pending tasks or recently-recorded OMM bakes need fresh submit-time routes,
+    // or until this `rt::BOTTOMS` generation has converged with zero newly-discovered BLASes.
+    let cur = CURRENT_FRAME.load(Ordering::Relaxed);
+    let last_bake = LAST_BAKE_FRAME.load(Ordering::Relaxed);
+    if !g.pending.is_empty() || (last_bake != 0 && cur.saturating_sub(last_bake) <= 4) {
         return true;
     }
     g.last_scanned_bottoms != bottoms_gen || g.same_bottoms_scans < 2
@@ -311,6 +378,9 @@ pub(crate) fn on_mode_switch() {
     g.pending_compact.clear();
     g.staged.clear();
     g.latest_route.clear();
+    if let Some(m) = SUBMITTED_ROUTES.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     let q_mut = &mut *g;
     let baked = &q_mut.baked_vram;
     q_mut.seen.retain(|va| baked.contains_key(va));
@@ -436,17 +506,7 @@ fn create_bake_root_sig(device: &ID3D12Device) -> Result<ID3D12RootSignature, St
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
     let params = [
-        D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                    Num32BitValues: (size_of::<BakeOmmConstants>() / 4) as u32,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
+        mk_desc(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
         D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -575,6 +635,43 @@ fn init_gpu(device: &ID3D12Device, shader_dir: &std::path::Path) -> Result<Baker
         std::ptr::write_bytes(rb_ptr.cast::<u8>(), 0, compact_bytes as usize);
     }
 
+    let cbv_bytes = (BAKE_CBV_SLOTS * BAKE_CBV_STRIDE) as u64;
+    let cbv_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let cbv_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: cbv_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut cbv_out: Option<ID3D12Resource> = None;
+    // SAFETY: creating a 1 MiB persistent upload CBV ring on a live D3D12 device.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &cbv_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &cbv_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut cbv_out,
+            )
+            .map_err(|e| format!("OMM create bake_cbv_upload: {e}"))?;
+    }
+    let bake_cbv_upload = cbv_out.ok_or_else(|| "OMM bake_cbv_upload returned null".to_owned())?;
+    super::bridge::set_res_name(&bake_cbv_upload, || "rtxpt_v2.omm.bake_cbv_upload".to_owned());
+    let mut cbv_ptr = std::ptr::null_mut();
+    // SAFETY: permanently mapping upload CBV ring for record/submit writes.
+    let bake_cbv_gpu = unsafe {
+        bake_cbv_upload
+            .Map(0, None, Some(&mut cbv_ptr))
+            .map_err(|e| format!("OMM map bake_cbv_upload: {e}"))?;
+        bake_cbv_upload.GetGPUVirtualAddress()
+    };
+
     Ok(BakerGpu {
         root_sig,
         pso,
@@ -587,6 +684,10 @@ fn init_gpu(device: &ID3D12Device, shader_dir: &std::path::Path) -> Result<Baker
         compact_size_rb,
         compact_size_rb_ptr: rb_ptr as usize,
         compact_cursor: 0,
+        bake_cbv_upload,
+        bake_cbv_ptr: cbv_ptr as usize,
+        bake_cbv_gpu,
+        bake_cbv_cursor: 0,
     })
 }
 
@@ -617,11 +718,11 @@ pub(crate) fn bake_pending(
     view_shifts_gpu: u64,
     view_heap_limit: u32,
     frame_index: u64,
-) -> usize {
+) -> (usize, Vec<OmmCbvPatch>) {
     if !OMM_ACTIVE.load(Ordering::Acquire) || rage_routing_srv_gpu.ptr == 0 || view_shifts_gpu == 0 {
-        return 0;
+        return (0, Vec::new());
     }
-    let Ok(device5) = device.cast::<ID3D12Device5>() else { return 0 };
+    let Ok(device5) = device.cast::<ID3D12Device5>() else { return (0, Vec::new()) };
     CURRENT_FRAME.store(frame_index, Ordering::Relaxed);
 
     // 0a. Publish OMM BLASes whose GPU builds/compactions completed >= 2 frames ago into `rt.rs`.
@@ -810,7 +911,7 @@ pub(crate) fn bake_pending(
         }
     }
     if batch.is_empty() {
-        return installed;
+        return (installed, Vec::new());
     }
 
     let gpu_lock = GPU_STATE.get_or_init(|| match init_gpu(device, shader_dir) {
@@ -822,7 +923,7 @@ pub(crate) fn bake_pending(
         }
     });
     let mut gpu_guard = gpu_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(gpu) = gpu_guard.as_mut() else { return installed };
+    let Some(gpu) = gpu_guard.as_mut() else { return (installed, Vec::new()) };
 
     // SAFETY: live GPU buffers.
     let (in_gpu, desc_gpu, idx_gpu, vert_gpu, scratch_gpu, compact_uav_gpu) = unsafe {
@@ -838,6 +939,8 @@ pub(crate) fn bake_pending(
 
     let bake_flags = u32::from(OMM_FORCE_2STATE.load(Ordering::Relaxed));
     let mut newly_compact: Vec<PendingCompactBlas> = Vec::with_capacity(batch.len());
+    let mut omm_patches: Vec<OmmCbvPatch> = Vec::new();
+    let defer_route_patch = host_list.list_name() != 0;
     let mut any_baked = false;
 
     for task in batch {
@@ -1026,7 +1129,8 @@ pub(crate) fn bake_pending(
                 view_heap_limit: 0,
                 flags: 0,
             };
-            list4.SetComputeRoot32BitConstants(0, 8, (&raw const copy_consts).cast(), 0);
+            let (copy_cbv_gpu, _) = gpu.alloc_cbv(&copy_consts);
+            list4.SetComputeRootConstantBufferView(0, copy_cbv_gpu);
             list4.Dispatch((total_tris as u32).div_ceil(64), 1, 1);
 
             let mut base_idx = 0u32;
@@ -1039,12 +1143,24 @@ pub(crate) fn bake_pending(
                     omm_base_idx: base_idx,
                     omm_byte_stride: byte_stride,
                     subdiv_level: subdiv,
-                    route_index: (task.inst_contrib.wrapping_add(g as u32)) & 0x3FFF,
+                    route_index: if defer_route_patch {
+                        0xFFFF_FFFF
+                    } else {
+                        (task.inst_contrib.wrapping_add(g as u32)) & 0x3FFF
+                    },
                     instance_id: task.inst_id,
                     view_heap_limit,
                     flags: bake_flags,
                 };
-                list4.SetComputeRoot32BitConstants(0, 8, (&raw const consts).cast(), 0);
+                let (cbv_gpu, cbv_cpu) = gpu.alloc_cbv(&consts);
+                if defer_route_patch {
+                    omm_patches.push(OmmCbvPatch {
+                        cbv_cpu_ptr: cbv_cpu,
+                        title_blas_va: task.title_blas_va,
+                        geom_idx: g as u32,
+                    });
+                }
+                list4.SetComputeRootConstantBufferView(0, cbv_gpu);
                 list4.Dispatch(tri_count.div_ceil(64), 1, 1);
                 base_idx += tri_count;
             }
@@ -1071,11 +1187,10 @@ pub(crate) fn bake_pending(
             };
             let size_slot = gpu.compact_cursor % COMPACT_SIZE_SLOTS;
             gpu.compact_cursor = gpu.compact_cursor.wrapping_add(1);
-            // Zero the readback slot before submitting so a non-zero readback value is a 100%
-            // hardware proof that `BuildRaytracingAccelerationStructure` + `CopyBufferRegion` completed.
-            // (Ring has 512 slots >= 32 frames of headroom, so this slot is never in flight.)
-            let dst_zero = (gpu.compact_size_rb_ptr as *mut u64).add(size_slot);
-            std::ptr::write_volatile(dst_zero, 0u64);
+            // Zero the 8B post-build UAV slot on the GPU timeline (NEVER CPU-write to READBACK heap!)
+            // before `BuildRaytracingAccelerationStructure` writes the compacted byte size into it.
+            super::bridge::zero_buffer_range(host_list, &gpu.compact_size_uav, (size_slot as u64) * 8, 8);
+            host_list.as_build_barrier();
             let post_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: compact_uav_gpu + (size_slot as u64) * 8,
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
@@ -1105,11 +1220,13 @@ pub(crate) fn bake_pending(
     }
 
     if any_baked {
+        LAST_BAKE_FRAME.store(frame_index, Ordering::Relaxed);
         host_list.keep(&gpu.omm_input_uav);
         host_list.keep(&gpu.omm_desc_uav);
         host_list.keep(&gpu.omm_index_uav);
         host_list.keep(&gpu.vertex_uav);
         host_list.keep(&gpu.scratch_buf);
+        host_list.keep(&gpu.bake_cbv_upload);
     }
 
     if !newly_compact.is_empty() {
@@ -1130,7 +1247,7 @@ pub(crate) fn bake_pending(
         g.pending_compact.extend(newly_compact);
     }
 
-    installed
+    (installed, omm_patches)
 }
 
 #[cfg(test)]

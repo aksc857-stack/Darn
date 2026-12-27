@@ -25,6 +25,7 @@ pub mod rage_decode;
 pub mod resources;
 pub mod root_sig;
 pub mod rtxdi_pass;
+pub mod stability_probe;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -544,7 +545,13 @@ pub fn config_generation() -> u64 {
     CONFIG_GEN.load(Ordering::Acquire)
 }
 
-/// Returns true once after a live mode switch so DLSS-RR / DLSS-SR flushes temporal history.
+/// Requests a one-shot DLSS-RR / DLSS-SR temporal history reset on the next upscaler dispatch
+/// (e.g., on abrupt exterior<->interior cutscene camera teleports where GTA VI keeps `reset = 0`).
+pub fn request_dlss_reset() {
+    DLSS_RESET_PENDING.store(true, Ordering::Release);
+}
+
+/// Returns true once after a live mode switch or camera cut so DLSS-RR / DLSS-SR flushes temporal history.
 pub fn take_dlss_reset() -> bool {
     DLSS_RESET_PENDING.swap(false, Ordering::AcqRel)
 }

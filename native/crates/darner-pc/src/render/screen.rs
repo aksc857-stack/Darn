@@ -340,6 +340,17 @@ impl State {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
+            super::rtxpt_v2::stability_probe::on_present_picture(
+                &self.device,
+                &list,
+                turned.as_ref().unwrap_or(texture),
+                format_of_it,
+                picture_is,
+                frame,
+                air.fence.GetCompletedValue(),
+                air.n + 1,
+                &mut flight.keeps,
+            );
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, white: chain.white };
                 target(&list, plain, true);
@@ -499,6 +510,7 @@ impl Drop for State {
     fn drop(&mut self) {
         // (Nothing goes while the card has it. Of a device that is gone nobody has anything.)
         let _ = self.settle();
+        super::rtxpt_v2::stability_probe::flush_on_exit();
     }
 }
 

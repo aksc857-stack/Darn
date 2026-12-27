@@ -119,6 +119,13 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint byteOff = ommIdx * g_OmmByteStride;
     WriteDesc(ommIdx, byteOff, g_SubdivLevel);
 
+    // Unpatched or culled submit-time route: never bake against a stale routing slot.
+    if (g_RouteIndex == 0xFFFFFFFFu)
+    {
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
+        return;
+    }
+
     uint routeBase  = (g_RouteIndex & 0x3FFFu) * 116u;
     uint word0      = t_RageRouting.Load(routeBase + 0u);
     uint routeFlags = t_RageRouting.Load(routeBase + 4u);
@@ -189,6 +196,12 @@ void main(uint3 tid : SV_DispatchThreadID)
     {
         ByteAddressBuffer ib = ResourceDescriptorHeap[NonUniformResourceIndex(ibSlot)];
         uint2 hdr = ib.Load2(ibShift);
+        if (hdr.y > 0u && hdr.y != g_TriCount)
+        {
+            // Packed IB triangle count disagrees with BLAS geometry: route mismatch -> safe AnyHit fallback.
+            u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
+            return;
+        }
         if (hdr.y > 0u && tri < hdr.y)
         {
             uint triArrayOff = ((hdr.x << 4u) & 0x1FFFF0u) | 12u;
@@ -288,6 +301,12 @@ void main(uint3 tid : SV_DispatchThreadID)
     float triTexelSpan = max(
         length((uv1 - uv0) * texDims),
         max(length((uv2 - uv1) * texDims), length((uv0 - uv2) * texDims)));
+    if (triTexelSpan < 1e-4f && (g_InstanceId & 0x800000u) == 0u)
+    {
+        // Guard degenerate zero-span UVs on non-foliage props against collapsing solid geometry to transparent.
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
+        return;
+    }
     float microTexelSpan = triTexelSpan / (float)(1u << g_SubdivLevel);
     float mip = clamp(log2(max(microTexelSpan * 0.5f, 1.0f)), 0.0f, max((float)texMips - 1.0f, 0.0f));
 

@@ -649,7 +649,7 @@ void V2Stage3OpaqueOutCS(
                 float liveInvPreExp = asfloat(t_LiveInvPreExp.Load(0u));
                 if (isfinite(liveInvPreExp) && liveInvPreExp > 1e-4f)
                 {
-                    float expSyncRatio = clamp(cpuInvPreExp / liveInvPreExp, 0.25f, 4.0f);
+                    float expSyncRatio = clamp(cpuInvPreExp / liveInvPreExp, 1e-4f, 64.0f);
                     float clampK = g_Const.ptConsts.DLSSRRBrightnessClampK;
                     outCol = clamp(outCol * expSyncRatio, 0.0f.xxx, clampK.xxx);
                     u_OutputColor[px] = float4(outCol, 1.0f);
@@ -668,12 +668,21 @@ void V2Stage3OpaqueOutCS(
     if (validOpaque)
     {
         float rgbLum = dot(outCol, float3(0.2125f, 0.7154f, 0.0721f));
-        // Match retail `TL_PS_PBR_MATERIAL_*` irradiance metering across BOTH dark outdoor asphalt /
-        // foliage (`effAlb ~ 0.06..0.12`, needing 6-8x demodulation to avoid daylight overexposure)
-        // and indoor motel walls/floors (`effAlb ~ 0.14..0.50`, avoiding >8x pitch-wall spikes).
-        float effAlb = clamp(dot(dAlb + sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.09f, 1.0f);
+        // Exact retail `TL_PS_PBR_MATERIAL_STANDARD` (`1cd9bc634417a981:0x4dbc-0x4ec8`):
+        // `primary_color.a = dot(L_spec + s0 * E_diff, luma)` where `s0 = CBV[*scene+0x1640][+0x40]`
+        // (`t_CloudShadowParams[510].z`). Replacing `dAlb` with retail reference reflectance `s0`
+        // (with NO `rgbLum` floor clamp) keeps opaque vs sky (`1.0x`) contrast identical to Stock
+        // across both `ComputeSceneHistogramCS` and `LuminanceMinMaxDownsampleInitCS` (`DarkEdges`).
+        float s0 = t_CloudShadowParams[510].z;
+        if (!isfinite(s0) || !(s0 > 1e-3f) || s0 > 4.0f)
+            s0 = 0.18f;
+        float diffAlbLum = max(dot(dAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.0f);
+        float specAlbLum = max(dot(sAlb, float3(0.2125f, 0.7154f, 0.0721f)), 0.0f);
+        float effAlb = clamp(diffAlbLum + specAlbLum, 0.09f, 1.0f);
+        float s0Eff = s0 * saturate(diffAlbLum * 50.0f);
+        float targetAlb = specAlbLum + s0Eff;
         albedoFreeLum = (rgbLum > 1e-5f)
-            ? lerp(rgbLum, clamp(rgbLum * (0.78f / effAlb), rgbLum, min(rgbLum * 8.0f, 65000.0f)), 0.80f)
+            ? clamp(rgbLum * (targetAlb / effAlb), 0.0f, min(rgbLum * 8.0f, 65000.0f))
             : 0.0f;
     }
     gs_Stage3LumSum[groupIndex] = validOpaque ? clamp(albedoFreeLum, 0.0f, 65000.0f) : 0.0f;

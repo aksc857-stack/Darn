@@ -262,6 +262,7 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
+                            super::rtxpt_v2::frame_inputs::on_list_submit(open.name);
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);

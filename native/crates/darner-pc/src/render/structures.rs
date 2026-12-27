@@ -47,6 +47,8 @@ struct Batch {
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
+    /// Submit-order `(title_blas_va, inst_contrib, inst_id)` routes for DXR 1.2 OMM baking.
+    omm_routes: Vec<(u64, u32, u32)>,
 }
 
 struct Build {
@@ -420,10 +422,13 @@ impl Recorder {
                                 continue;
                             }
                             if let Some((pool_gpu, geoms)) = all.omm_bake_info(blas_va) {
+                                let inst_contrib = d[13] & 0x00FF_FFFF;
+                                let inst_id = d[12] & 0x00FF_FFFF;
+                                batch.omm_routes.push((blas_va, inst_contrib, inst_id));
                                 tasks.push(super::super::rtxpt_v2::omm_baker::OmmBakeTask {
                                     title_blas_va: blas_va,
-                                    inst_contrib: d[13] & 0x00FF_FFFF,
-                                    inst_id: d[12] & 0x00FF_FFFF,
+                                    inst_contrib,
+                                    inst_id,
                                     pool_gpu,
                                     range_hold: Arc::new(()),
                                     geoms,
@@ -586,10 +591,14 @@ impl Recorder {
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
             rays::barrier(&list);
+            if !batch.omm_routes.is_empty() && super::super::rtxpt_v2::is_armed() {
+                super::super::rtxpt_v2::frame_inputs::stage_list_omm_routes(self.last(), batch.omm_routes);
+            }
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
                 if super::super::rtxpt_v2::is_armed() {
-                    super::super::rtxpt_v2::bridge::tlas::on_tlas_build(
+                    super::super::rtxpt_v2::bridge::tlas::on_tlas_build_named(
                         r,
+                        self.last(),
                         b.to,
                         b.of.count,
                         b.title_instances,

@@ -1481,9 +1481,17 @@ inline void TraceWaterRadianceSample(
                             lw2 = t_LiveReflLights[base2 + 2u];
                             cIdx2 = hasGlassClips ? asuint(t_LiveReflLights[base2 + 3u].x) : 0u;
                         }
+                        else if (clampHorizon && li2 < gpuLocalCount)
+                        {
+                            uint base2 = 1025u + li2 * 3u;
+                            lw0 = t_LiveReflLights[base2 + 0u];
+                            lw1 = t_LiveReflLights[base2 + 1u];
+                            lw2 = t_LiveReflLights[base2 + 2u];
+                        }
                         else
                         {
-                            uint base2 = 7u + li2 * lightStride;
+                            uint pIdx2 = clampHorizon ? (li2 - gpuLocalCount) : li2;
+                            uint base2 = 7u + pIdx2 * lightStride;
                             lw0 = t_CloudShadowParams[base2 + 0u];
                             lw1 = t_CloudShadowParams[base2 + 1u];
                             lw2 = t_CloudShadowParams[base2 + 2u];
@@ -2573,29 +2581,148 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
 // Dispatched ONCE right before `BuildLayers`/`PathTracerFill` (`Dispatch(1,1,1)` = ~2 us),
 // eliminating 20M+ per-pixel & per-bounce `FORCE_NON_OPAQUE` BVH walks and stripping the
 // camera canopy loop completely out of `fill_rgs` & `fill_chs` DXIL!
+// Multi-stepped MLO shell probe strictly for 1-thread `V2CamMloProbeCS` (~5 us/frame, 0 cost in Fill):
+// steps past up to 4 `roomId == 0` interior obstructions (ceiling lamps, fans, cabinets, doorframes)
+// so `u_ProbeBuffer[252]` (`RageIsCameraInSealedMloRoom`) never flips to 0 inside an MLO room!
+inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool allowPortal)
+{
+    uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
+    float tMin = 0.01f;
+    [loop]
+    for (uint step = 0u; step < 5u; ++step)
+    {
+        if (tMin >= maxT)
+            return false;
+        RayDesc cr;
+        cr.Origin = originW;
+        cr.Direction = dir;
+        cr.TMin = tMin;
+        cr.TMax = maxT;
+#if DARNER_DXR12_OMM
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
+#else
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
+#endif
+        cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
+        bool hitPortal = false;
+        while (cq.Proceed())
+        {
+            if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                uint cRoute = RageRouteIndex(
+                    cq.CandidateInstanceContributionToHitGroupIndex(),
+                    cq.CandidateGeometryIndex());
+                uint w0 = t_RageRouting.Load(cRoute * 116u);
+                if ((w0 & rejectMask) == 0u)
+                {
+                    if (allowPortal && (w0 & 0x1000u) != 0u)
+                    {
+                        hitPortal = true;
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
+                    }
+                    if (RageReadSecondaryRoomId(cq.CandidateInstanceIndex()) != 0u)
+                    {
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
+                    }
+                }
+            }
+        }
+        if (hitPortal)
+            return true;
+        if (cq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return false;
+        if (RageReadSecondaryRoomId(cq.CommittedInstanceIndex()) != 0u)
+            return true;
+        tMin = cq.CommittedRayT() + 0.01f;
+    }
+    return false;
+}
+
+inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
+{
+    outHitCeil = false;
+    uint hits = 0u;
+    [loop]
+    for (uint di = 0u; di < 5u; ++di)
+    {
+        float3 d;
+        bool allowPortal;
+        if (di == 0u)
+        {
+            d = float3(0.0f, 0.0f, 1.0f);
+            allowPortal = false;
+        }
+        else
+        {
+            float ang = float(di - 1u) * 1.57079633f + 0.78539816f;
+            d = float3(0.45f * cos(ang), 0.45f * sin(ang), 0.89302855f);
+            allowPortal = true;
+        }
+        bool hit = CamProbeRayHitsMloShell(posW, d, 16.0f, allowPortal);
+        if (di == 0u)
+        {
+            if (!hit)
+                return false;
+            outHitCeil = true;
+        }
+        else
+        {
+            if (hit)
+            {
+                hits++;
+                if (hits >= 3u)
+                    return true;
+            }
+            if (hits + (4u - di) < 3u)
+                return false;
+        }
+    }
+    return (hits >= 3u);
+}
+
 [numthreads(1, 1, 1)]
 void V2CamMloProbeCS(uint3 dtid : SV_DispatchThreadID)
 {
     float3 camP = g_Const.ptConsts.camera.PosW;
+    float3 right = float3(
+        g_Const.view.matWorldToView[0][0],
+        g_Const.view.matWorldToView[1][0],
+        g_Const.view.matWorldToView[2][0]);
+    float rl = length(right);
+    float3 rightN = (rl > 1e-4f) ? (right / rl) : float3(1.0f, 0.0f, 0.0f);
     float3 fwd = -float3(
         g_Const.view.matWorldToView[0][2],
         g_Const.view.matWorldToView[1][2],
         g_Const.view.matWorldToView[2][2]);
     float fl = length(fwd);
-    float3 fwdStep = (fl > 1e-4f) ? ((fwd / fl) * 1.1f) : float3(0.0f, 0.0f, 0.0f);
+    float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
+
+    float3 offsets[6] = {
+        float3(0.0f, 0.0f, 0.0f),
+        rightN * 0.25f,
+        -rightN * 0.25f,
+        fwdN * 0.25f,
+        -fwdN * 0.25f,
+        fwdN * 1.1f
+    };
     uint inMlo = 0u;
+    bool anyHitCeil = false;
     [loop]
-    for (uint attempt = 0u; attempt < 2u; ++attempt)
+    for (uint attempt = 0u; attempt < 6u; ++attempt)
     {
-        float3 p = (attempt == 0u) ? camP : (camP + fwdStep);
+        if (attempt == 5u && (!anyHitCeil || fl <= 1e-4f))
+            break;
         bool hitCeil = false;
-        if (RagePointInSealedMloCanopy(p, hitCeil))
+        if (CamProbePointInSealedMloCanopy(camP + offsets[attempt], hitCeil))
         {
             inMlo = 1u;
             break;
         }
-        if (!hitCeil || fl <= 1e-4f)
-            break;
+        anyHitCeil = anyHitCeil || hitCeil;
     }
     u_ProbeBuffer.Store(252u, inMlo);
 }

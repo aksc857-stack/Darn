@@ -1208,7 +1208,7 @@ inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLig
     uint r = hitRoute & 0x3FFFu;
     uint routeBase = r * 116u;
     if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
-        return false;
+        return !(RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics()) > 0.0f);
     float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
     if (rawCutoff > 0.0f && isfinite(rawCutoff))
         return false;
@@ -1263,7 +1263,7 @@ inline bool RageIsInteriorLocalLightBlocked(float3 surfacePos, float3 dirToLight
     uint r = hitRoute & 0x3FFFu;
     uint routeBase = r * 116u;
     if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
-        return false;
+        return !(RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics()) > 0.0f);
     float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
     if (rawCutoff > 0.0f && isfinite(rawCutoff))
         return false;

@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::abi::SampleConstants;
 
-pub(crate) const RING_SLOTS: usize = 4;
+pub(crate) const RING_SLOTS: usize = 6;
 pub(crate) const MAX_V2_LIGHTS: usize = 4096;
 pub(crate) const MAX_V2_PROXIES: usize = 4096;
 pub(crate) const DENOISING_LAYER_STRIDE: u32 = 80;

@@ -90,7 +90,7 @@ const LLB_THREADS_2D: u32 = 8;
 const LLB_LOCAL_BLOCK_SIZE: u32 = 32;
 const LLB_MAX_PROXIES_PER_TASK: u32 = 32;
 const NEEAT_INVALID_LIGHT_INDEX: u32 = 0xFFFF_FFFF;
-const RING_SLOTS: usize = 3;
+const RING_SLOTS: usize = 6;
 
 // Private shader-visible descriptor heap layout (`HEAP_CAPACITY = 128` descriptors):
 //   0..20   : LightsBaker UAVs u0..u19
@@ -107,16 +107,16 @@ const SLOT_LB_DBG_UAVS: u32 = 28;
 const SLOT_ENV_CUBE_SRV: u32 = 30;
 const SLOT_ENV_IMP_UAVS: u32 = 31;
 const SLOT_ENV_MIP_BASE: u32 = 34;
-const LOCAL_SRV_RING_SLOTS: u32 = 4;
-const SLOT_LOCAL_SRVS_BASE: u32 = 74;      // 4-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: live_shadow_tbl) -> 74..86
-const SLOT_LOCAL_PREV_HASH_0: u32 = 86;    // t3: local_hash_table[0]
-const SLOT_LOCAL_PREV_HASH_1: u32 = 87;    // t3: local_hash_table[1]
-const SLOT_LOCAL_UAVS_0: u32 = 88;         // u0..u7 (u5 = local_hash_table[0]) -> 88..96
-const SLOT_LOCAL_UAVS_1: u32 = 96;         // u0..u7 (u5 = local_hash_table[1]) -> 96..104
-const SLOT_EMISSIVE_PREV_SRV_0: u32 = 104; // t70: emissive_stable_hash[0]
-const SLOT_EMISSIVE_PREV_SRV_1: u32 = 105; // t70: emissive_stable_hash[1]
-const SLOT_EMISSIVE_UAVS_0: u32 = 106;     // u0..u7 (u5 = emissive_stable_hash[0]) -> 106..114
-const SLOT_EMISSIVE_UAVS_1: u32 = 114;     // u0..u7 (u5 = emissive_stable_hash[1]) -> 114..122
+const LOCAL_SRV_RING_SLOTS: u32 = 6;
+const SLOT_LOCAL_SRVS_BASE: u32 = 74;      // 6-frame ring x 3 SRVs (t0: live_recs, t1: live_cols, t2: live_shadow_tbl) -> 74..92
+const SLOT_LOCAL_PREV_HASH_0: u32 = 92;    // t3: local_hash_table[0]
+const SLOT_LOCAL_PREV_HASH_1: u32 = 93;    // t3: local_hash_table[1]
+const SLOT_LOCAL_UAVS_0: u32 = 94;         // u0..u7 (u5 = local_hash_table[0]) -> 94..102
+const SLOT_LOCAL_UAVS_1: u32 = 102;        // u0..u7 (u5 = local_hash_table[1]) -> 102..110
+const SLOT_EMISSIVE_PREV_SRV_0: u32 = 110; // t70: emissive_stable_hash[0]
+const SLOT_EMISSIVE_PREV_SRV_1: u32 = 111; // t70: emissive_stable_hash[1]
+const SLOT_EMISSIVE_UAVS_0: u32 = 112;     // u0..u7 (u5 = emissive_stable_hash[0]) -> 112..120
+const SLOT_EMISSIVE_UAVS_1: u32 = 120;     // u0..u7 (u5 = emissive_stable_hash[1]) -> 120..128
 const HEAP_CAPACITY: u32 = 128;
 
 const UPLOAD_CTRL_OFFSET: u64 = 0;

@@ -698,7 +698,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     // Read live G-buffer textures & `*scene` material/shadow buffers.
     let r = rec.shared();
     // SAFETY: caller's contract.
-    let (g0, g1, g2, e3, e4, w5, st, im, scene_depth, shadow_tbl, sss_prof, hair_luts) = unsafe {
+    let (g0, g1, g2, e3, e4, w5, st, im, scene_depth, shadow_tbl, sss_prof, s3_light_recs, s3_light_cols, hair_luts) = unsafe {
         // Capture mat tuning (+0x2C0 = entry 22) & POM depth scale (+0x300 = entry 24)
         let mut mt_buf = [0u8; 0x150];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut mt_buf) {
@@ -712,6 +712,13 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             let pom = f32::from_le_bytes(pom_buf[0x134..0x138].try_into().unwrap());
             frame_inputs::note_pom_depth_scale(pom);
         }
+        // Capture retail `TL_PS_PBR_MATERIAL_STANDARD` (`1cd9bc634417a981:0x4dbc-0x4df8`) live
+        // albedo-free neutral diffuse reference reflectance `s0 = CBV[*scene + 0x1640][+0x40]` (entry 178).
+        let mut alum_buf = [0u8; 0x44];
+        if read_cbv_bytes(rec, Pipe::Graphics, 0, 178, &mut alum_buf) {
+            let s0 = f32::from_le_bytes(alum_buf[0x40..0x44].try_into().unwrap());
+            frame_inputs::note_albedo_free_ref_scale(s0);
+        }
         (
             read_tex(rec, Pipe::Graphics, 0, 73),  // +0x0920 GBuffer0
             read_tex(rec, Pipe::Graphics, 0, 146), // +0x1240 GBuffer1
@@ -724,6 +731,8 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             read_tex(rec, Pipe::Graphics, 0, 124), // +0x0F80 Depth
             read_buf_slice(rec, Pipe::Graphics, 0, 0),  // +0x0000 136B raster shadow table
             read_buf_slice(rec, Pipe::Graphics, 0, 45), // +0x05A0 48B SSS profiles
+            read_buf_slice(rec, Pipe::Graphics, 0, 60).filter(|b| b.size >= 32 * 1024), // +0x0780 512B local lights
+            read_buf_slice(rec, Pipe::Graphics, 0, 63).filter(|b| b.size >= 1024),      // +0x07E0 16B light colors
             [
                 read_tex(rec, Pipe::Graphics, 0, 75).map(|t| t.resource.clone()),
                 read_tex(rec, Pipe::Graphics, 0, 78).map(|t| t.resource.clone()),
@@ -810,6 +819,11 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
         }
     }
 
+    let has_s3_lights = s3_light_recs.is_some() && s3_light_cols.is_some();
+    let s3_shadow_valid = shadow_tbl
+        .as_ref()
+        .filter(|b| b.size >= 136 && b.size.is_multiple_of(136))
+        .cloned();
     let inputs = Stage3OpaqueInputs {
         render,
         view: cam_view,
@@ -826,14 +840,17 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
         gbuf_wetness: w5.as_ref().map(|t| t.resource.clone()),
         gbuf_stencil: st.as_ref().map(|t| t.resource.clone()),
         gbuf_interior_mask: im.as_ref().map(|t| t.resource.clone()),
+        s3_light_recs,
+        s3_light_cols,
+        s3_shadow_tbl: s3_shadow_valid,
     };
 
     let mut ok = false;
-    // SAFETY: caller's contract; `aside` brings all `used` textures to `Layout::Home` (`COMMON`)
-    // and keeps them alive for the GPU list.
+    // SAFETY: caller's contract; `aside_named` brings all `used` textures to `Layout::Home` (`COMMON`)
+    // and passes the exact monotonic `Open::name` for submit-order descriptor patching.
     unsafe {
-        rec.aside(&used, |aside_list| {
-            let v2 = V2List::new(aside_list, &r.device, &r.views);
+        rec.aside_named(&used, |aside_list, aside_name| {
+            let v2 = V2List::new_named(aside_list, aside_name, &r.device, &r.views);
             if let Some(ref st_buf) = shadow_tbl
                 && st_buf.size >= 136
                 && st_buf.size.is_multiple_of(136)
@@ -858,6 +875,7 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             tracing::info!(
                 ?render,
                 depth_src,
+                has_s3_lights,
                 g0_id = g0_tex.id,
                 depth_id = depth_tex.id,
                 depth_fmt = ddesc.Format.0,
@@ -888,7 +906,8 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
         return;
     };
     let r = rec.shared();
-    let v2list = V2List::new(list, &r.device, &r.views);
+    let list_name = rec.last();
+    let v2list = V2List::new_named(list, list_name, &r.device, &r.views);
 
     // 1a. Deferred G-buffer / *scene readers: Extra3 (+0x0FA0 = entry 125), Extra4 (+0x13C0 = entry 158),
     // GBuffer5 wetness (+0x0DA0 = entry 109), Stencil (+0x06C0 = entry 54), InteriorMask (+0x1400 = entry 160),
@@ -945,7 +964,7 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     ) {
         // SAFETY: caller's contract.
         if let Some(buf) = unsafe { read_buf_slice(rec, pipe, 0, 4) } {
-            frame_inputs::note_inv_pre_exposure(buf.clone());
+            frame_inputs::note_inv_pre_exposure_named(list_name, buf.clone());
             frame_inputs::capture_inv_pre_exposure(&v2list, &buf);
             rec.note_worked();
         }
@@ -955,12 +974,12 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     if hash == 0x06bb_6e72_8c7c_99bf {
         // SAFETY: caller's contract.
         if let Some(sky) = unsafe { read_tex(rec, pipe, 0, 126) } {
-            frame_inputs::note_sky_cube(sky.resource.clone());
+            frame_inputs::note_sky_cube_named(list_name, sky.resource.clone());
         }
     } else if hash == 0xb48d_48f8_304e_5bd3 {
         // SAFETY: caller's contract.
         if let Some(sky) = unsafe { read_tex(rec, pipe, 0, 117) } {
-            frame_inputs::note_sky_cube(sky.resource.clone());
+            frame_inputs::note_sky_cube_named(list_name, sky.resource.clone());
         }
     }
 
@@ -1205,7 +1224,7 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
                 rec.note_worked();
             }
             if let Some(cloud_tex) = read_tex(rec, pipe, 0, 172) {
-                frame_inputs::note_cloud_shadow(cloud_tex.resource.clone());
+                frame_inputs::note_cloud_shadow_named(list_name, cloud_tex.resource.clone());
                 frame_inputs::capture_cloud_shadow_probe(&v2list, &cloud_tex.resource);
                 rec.note_worked();
             }

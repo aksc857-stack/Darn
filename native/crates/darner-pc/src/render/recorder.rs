@@ -899,6 +899,15 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: forwarded from caller.
+        unsafe { self.aside_named(textures, |list, _| f(list)) }
+    }
+
+    /// Like [`Self::aside`], also passing the new list's monotonic [`Open::name`] for submit-order sync.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn aside_named(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7, u64)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -907,8 +916,9 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
+        let name = self.number;
         self.tracker.emit(&list);
-        f(&list);
+        f(&list, name);
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;

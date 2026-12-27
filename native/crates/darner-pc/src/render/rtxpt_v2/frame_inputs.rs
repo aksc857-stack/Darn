@@ -246,6 +246,10 @@ pub struct FrameSnapshot {
     /// Live GTA VI `*scene + 0x300` `[+0x134]` `s0` POM height-offset depth scale (`7ee4f3096e91f950`).
     pub pom_depth_scale: f32,
     pub has_pom_depth_scale: bool,
+    /// Live GTA VI `*scene + 0x1640` `[+0x40]` `s0` neutral albedo-free luminance reference reflectance
+    /// (`TL_PS_PBR_MATERIAL_STANDARD` `1cd9bc634417a981:0x4dbc-0x4ec8`: `out.a = dot(L_spec + s0 * E_diff, luma)`).
+    pub albedo_free_ref_scale: f32,
+    pub has_albedo_free_ref_scale: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -267,6 +271,19 @@ pub fn note_sky_cube(tex: ID3D12Resource) {
     with_state_mut(|s| s.sky_cube = Some(tex));
 }
 
+pub(crate) fn note_sky_cube_named(list_name: u64, tex: ID3D12Resource) {
+    if list_name != 0 {
+        stage_binding(list_name, |b| b.sky_cube = Some(tex.clone()));
+        with_state_mut(|s| {
+            if s.sky_cube.is_none() {
+                s.sky_cube = Some(tex);
+            }
+        });
+    } else {
+        note_sky_cube(tex);
+    }
+}
+
 pub fn note_sky_cubes_extra(cubes: Vec<(u32, ID3D12Resource)>) {
     if super::dump_dir().is_none() {
         return;
@@ -276,6 +293,19 @@ pub fn note_sky_cubes_extra(cubes: Vec<(u32, ID3D12Resource)>) {
 
 pub fn note_cloud_shadow(tex: ID3D12Resource) {
     with_state_mut(|s| s.cloud_shadow = Some(tex));
+}
+
+pub(crate) fn note_cloud_shadow_named(list_name: u64, tex: ID3D12Resource) {
+    if list_name != 0 {
+        stage_binding(list_name, |b| b.cloud_shadow = Some(tex.clone()));
+        with_state_mut(|s| {
+            if s.cloud_shadow.is_none() {
+                s.cloud_shadow = Some(tex);
+            }
+        });
+    } else {
+        note_cloud_shadow(tex);
+    }
 }
 
 pub fn note_aerial_trans_2d(tex: ID3D12Resource) {
@@ -339,6 +369,19 @@ pub fn note_title_exposure(tex: ID3D12Resource) {
 
 pub fn note_inv_pre_exposure(slice: BufferSlice) {
     with_state_mut(|s| s.inv_pre_exposure = Some(slice));
+}
+
+pub(crate) fn note_inv_pre_exposure_named(list_name: u64, slice: BufferSlice) {
+    if list_name != 0 {
+        stage_binding(list_name, |b| b.inv_pre_exposure = Some(slice.clone()));
+        with_state_mut(|s| {
+            if s.inv_pre_exposure.is_none() {
+                s.inv_pre_exposure = Some(slice);
+            }
+        });
+    } else {
+        note_inv_pre_exposure(slice);
+    }
 }
 
 static RTXPT_AVG_LUM: Mutex<Option<[f32; 3]>> = Mutex::new(None);
@@ -720,7 +763,7 @@ pub(crate) fn probe_stock_avg_lum(list: &super::bridge::V2List<'_>, avg_lum_hand
     st.copies = 1;
 }
 
-const ROUTING_RING_SLOTS: usize = 12;
+const ROUTING_RING_SLOTS: usize = 24;
 const ROUTING_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits >18,000 x 116B records)
 const ATTR_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits >30,800 x 68B attribute records)
 const SHADOW_CARD_SLOT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (fits 65,536 x 32B 2xfloat4 shadow cards)
@@ -901,21 +944,51 @@ fn snapshot_buf_ring(
 /// so frame `N+1` can never overwrite frame `N`'s `t_RageRouting` while `N` is still in flight.
 pub(crate) fn snapshot_routing(list: &super::bridge::V2List<'_>, src: &BufferSlice) {
     if let Some(slice) = snapshot_buf_ring(list, src, &ROUTING_RING, ROUTING_SLOT_BYTES, 116, "routing") {
-        note_routing_and_attributes(slice, None);
+        let ln = list.list_name();
+        if ln != 0 {
+            stage_binding(ln, |b| b.routing = Some(slice.clone()));
+            with_state_mut(|s| {
+                if s.routing.is_none() {
+                    s.routing = Some(slice);
+                }
+            });
+        } else {
+            note_routing_and_attributes(slice, None);
+        }
     }
 }
 
 /// Snapshots GTA VI's 68B RT instance attribute buffer (`1250dc0656b3c091:227`, `roots[0] + 1*32`).
 pub(crate) fn snapshot_attributes(list: &super::bridge::V2List<'_>, src: &BufferSlice) {
     if let Some(slice) = snapshot_buf_ring(list, src, &ATTR_RING, ATTR_SLOT_BYTES, 68, "attributes") {
-        with_state_mut(|s| s.attributes = Some(slice));
+        let ln = list.list_name();
+        if ln != 0 {
+            stage_binding(ln, |b| b.attributes = Some(slice.clone()));
+            with_state_mut(|s| {
+                if s.attributes.is_none() {
+                    s.attributes = Some(slice);
+                }
+            });
+        } else {
+            with_state_mut(|s| s.attributes = Some(slice));
+        }
     }
 }
 
 /// Snapshots GTA VI's 32B tree shadow-card world-to-UV matrix buffer (`1250dc0656b3c091:236`, `roots[0] + 21*32`).
 pub(crate) fn snapshot_shadow_cards(list: &super::bridge::V2List<'_>, src: &BufferSlice) {
     if let Some(slice) = snapshot_buf_ring(list, src, &SHADOW_CARDS_RING, SHADOW_CARD_SLOT_BYTES, 32, "shadow_cards") {
-        with_state_mut(|s| s.shadow_cards = Some(slice));
+        let ln = list.list_name();
+        if ln != 0 {
+            stage_binding(ln, |b| b.shadow_cards = Some(slice.clone()));
+            with_state_mut(|s| {
+                if s.shadow_cards.is_none() {
+                    s.shadow_cards = Some(slice);
+                }
+            });
+        } else {
+            with_state_mut(|s| s.shadow_cards = Some(slice));
+        }
     }
 }
 
@@ -925,7 +998,17 @@ pub(crate) fn note_studio_ped_mat(list: &super::bridge::V2List<'_>, slice: Buffe
         return;
     }
     list.keep(&slice.resource);
-    with_state_mut(|s| s.studio_ped_mat = Some(slice));
+    let ln = list.list_name();
+    if ln != 0 {
+        stage_binding(ln, |b| b.studio_ped_mat = Some(slice.clone()));
+        with_state_mut(|s| {
+            if s.studio_ped_mat.is_none() {
+                s.studio_ped_mat = Some(slice);
+            }
+        });
+    } else {
+        with_state_mut(|s| s.studio_ped_mat = Some(slice));
+    }
 }
 
 /// Notes GTA VI's live 1D vertex-color tint indirection tables from RTGI gather passes
@@ -1039,13 +1122,284 @@ pub(crate) fn note_pom_depth_scale(pom_scale: f32) {
     });
 }
 
+/// Captures live neutral reference diffuse reflectance `s0` from `*scene + 0x1640` `[+0x40]`
+/// (`TL_PS_PBR_MATERIAL_STANDARD` `1cd9bc634417a981:0x4dbc-0x4ec8`), used to compute exact retail
+/// `primary_color.a = dot(L_spec + s0 * E_diff, luma)` for both `ComputeSceneHistogramCS` and
+/// `LuminanceMinMaxDownsampleInitCS` (`ScreenEffect::DarkEdges` vertical contrast).
+pub(crate) fn note_albedo_free_ref_scale(s0: f32) {
+    if super::freeze::is_frozen() || !s0.is_finite() || s0 <= 1e-4 || s0 > 4.0 {
+        return;
+    }
+    static ONCE_S0: std::sync::Once = std::sync::Once::new();
+    ONCE_S0.call_once(|| {
+        tracing::info!(
+            albedo_free_ref_scale = s0,
+            "RTXPT v2 captured live *scene+0x1640[+0x40] albedo-free luminance reference reflectance s0"
+        );
+    });
+    with_state_mut(|s| {
+        s.albedo_free_ref_scale = s0;
+        s.has_albedo_free_ref_scale = true;
+    });
+}
+
 /// Notes GTA VI's unified Stage-2 RT material resolve live GPU tables captured zero-copy from `*scene`.
 pub(crate) fn note_stage2_mat_tables(list: &super::bridge::V2List<'_>, tables: Stage2MatTables) {
     if super::freeze::is_frozen() {
         return;
     }
     tables.keep_on(list);
-    with_state_mut(|s| s.stage2_mat_tables.merge_from(&tables));
+    let ln = list.list_name();
+    if ln != 0 {
+        stage_binding(ln, |b| b.stage2_mat_tables.merge_from(&tables));
+        with_state_mut(|s| {
+            if s.stage2_mat_tables.mat_heap.is_none() {
+                s.stage2_mat_tables.merge_from(&tables);
+            }
+        });
+    } else {
+        with_state_mut(|s| s.stage2_mat_tables.merge_from(&tables));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Submit-Order Binding Commit & Descriptor Patching (Zero Cross-Thread Races)
+// ---------------------------------------------------------------------------
+//
+// Native Darner records command lists across 8 parallel CPU threads (`Recorder` instances).
+// Publishing `snapshot_buf_ring` slots or TLAS builds to `FRAME_INPUTS` at record time lets
+// Frame N+1's compute thread overwrite Frame N's descriptors with unexecuted ring slots!
+// Instead, every Compute snapshot is staged under its monotonic `Open::name` (`list_name`)
+// and committed strictly in exact GPU submission order inside `submit.rs::Order::Run(open)`,
+// which then patches each Stage-3 Graphics list's dedicated descriptor ring right before
+// `ID3D12CommandQueue::ExecuteCommandLists`.
+
+#[derive(Default)]
+struct PendingListBindings {
+    routing: Option<BufferSlice>,
+    attributes: Option<BufferSlice>,
+    shadow_cards: Option<BufferSlice>,
+    studio_ped_mat: Option<BufferSlice>,
+    sky_cube: Option<ID3D12Resource>,
+    cloud_shadow: Option<ID3D12Resource>,
+    inv_pre_exposure: Option<BufferSlice>,
+    stage2_mat_tables: Stage2MatTables,
+    live_light_recs: Option<BufferSlice>,
+    live_light_cols: Option<BufferSlice>,
+    live_shadow_tbl: Option<BufferSlice>,
+    live_light_compute_eye: Option<[f32; 3]>,
+    tlas: Vec<TlasSnapshot>,
+    omm_routes: Vec<(u64, u32, u32)>,
+}
+
+pub(crate) struct SubmitPatchTarget {
+    pub device: ID3D12Device,
+    pub seen_cpu_start: usize,
+    pub seen_inc: usize,
+    pub base_slot: u32,
+    pub local_srv_base: Option<u32>,
+    pub patch_live_lights: bool,
+    pub fallback_cube: ID3D12Resource,
+    pub omm_patches: Vec<super::omm_baker::OmmCbvPatch>,
+}
+
+static PENDING_LIST_BINDINGS: OnceLock<Mutex<std::collections::HashMap<u64, PendingListBindings>>> =
+    OnceLock::new();
+static PENDING_SUBMIT_PATCHES: OnceLock<Mutex<std::collections::HashMap<u64, SubmitPatchTarget>>> =
+    OnceLock::new();
+
+fn stage_binding(list_name: u64, f: impl FnOnce(&mut PendingListBindings)) {
+    if list_name == 0 {
+        return;
+    }
+    let m = PENDING_LIST_BINDINGS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 256 {
+        let min_keep = list_name.saturating_sub(128);
+        g.retain(|&k, _| k >= min_keep);
+    }
+    f(g.entry(list_name).or_default());
+}
+
+pub(crate) fn stage_list_tlas(list_name: u64, snap: TlasSnapshot) {
+    stage_binding(list_name, |b| b.tlas.push(snap));
+}
+
+pub(crate) fn stage_list_omm_routes(list_name: u64, routes: Vec<(u64, u32, u32)>) {
+    if routes.is_empty() {
+        return;
+    }
+    stage_binding(list_name, |b| b.omm_routes = routes);
+}
+
+pub(crate) fn register_submit_patch(list_name: u64, target: SubmitPatchTarget) {
+    if list_name == 0 {
+        return;
+    }
+    let m = PENDING_SUBMIT_PATCHES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 128 {
+        let min_keep = list_name.saturating_sub(64);
+        g.retain(|&k, _| k >= min_keep);
+    }
+    g.insert(list_name, target);
+}
+
+pub(crate) fn append_submit_omm_patches(list_name: u64, patches: Vec<super::omm_baker::OmmCbvPatch>) {
+    if list_name == 0 || patches.is_empty() {
+        return;
+    }
+    if let Some(m) = PENDING_SUBMIT_PATCHES.get()
+        && let Some(target) = m.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&list_name)
+    {
+        target.omm_patches.extend(patches);
+    }
+}
+
+/// Called from `submit.rs::Submission::go` (`Order::Run(open)`) strictly in exact GPU submission
+/// order BEFORE `ExecuteCommandLists`.
+pub(crate) fn on_list_submit(list_name: u64) {
+    if list_name == 0 {
+        return;
+    }
+    if let Some(m) = PENDING_LIST_BINDINGS.get()
+        && let Some(b) = m.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_name)
+    {
+        for t in b.tlas {
+            super::bridge::tlas::commit_submitted_tlas(t);
+        }
+        if !b.omm_routes.is_empty() {
+            super::omm_baker::commit_submitted_routes(&b.omm_routes);
+        }
+        with_state_mut(|s| {
+            if let Some(v) = b.routing {
+                s.routing = Some(v);
+            }
+            if let Some(v) = b.attributes {
+                s.attributes = Some(v);
+            }
+            if let Some(v) = b.shadow_cards {
+                s.shadow_cards = Some(v);
+            }
+            if let Some(v) = b.studio_ped_mat {
+                s.studio_ped_mat = Some(v);
+            }
+            if let Some(v) = b.sky_cube {
+                s.sky_cube = Some(v);
+            }
+            if let Some(v) = b.cloud_shadow {
+                s.cloud_shadow = Some(v);
+            }
+            if let Some(v) = b.inv_pre_exposure {
+                s.inv_pre_exposure = Some(v);
+            }
+            s.stage2_mat_tables.merge_from(&b.stage2_mat_tables);
+            if let Some(v) = b.live_light_recs {
+                s.live_light_recs = Some(v);
+            }
+            if let Some(v) = b.live_light_cols {
+                s.live_light_cols = Some(v);
+            }
+            if let Some(v) = b.live_shadow_tbl {
+                s.live_shadow_tbl = Some(v);
+            }
+            if let Some(v) = b.live_light_compute_eye {
+                s.live_light_compute_eye = Some(v);
+            }
+        });
+    }
+    if let Some(m) = PENDING_SUBMIT_PATCHES.get()
+        && let Some(target) = m.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_name)
+    {
+        let snap = latest_snapshot();
+        let cpu = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: target.seen_cpu_start + (slot as usize) * target.seen_inc,
+        };
+        let slot_cpu = |off: u32| cpu(target.base_slot + off);
+        let dev = &target.device;
+
+        if let Some(tlas) = super::bridge::tlas::latest_top_level() {
+            super::execute::write_tlas_srv(dev, tlas.tlas_gpu, slot_cpu(super::root_sig::OFF_SRV));
+            if let Some(ref inst_buf) = tlas.instance_descs {
+                super::execute::write_raw_srv(dev, &inst_buf.resource, inst_buf.offset, inst_buf.size, slot_cpu(super::root_sig::OFF_SRV + 2));
+            }
+            if let Some(ref pool) = tlas.positions_pool {
+                // SAFETY: live pool buffer.
+                let pool_sz = unsafe { pool.GetDesc().Width };
+                super::execute::write_raw_srv(dev, pool, 0, pool_sz.min(u64::from(u32::MAX) * 4), slot_cpu(super::root_sig::OFF_SRV + 5));
+                if let Some((at, len)) = tlas.instance_offsets {
+                    super::execute::write_raw_srv(dev, pool, at, len, slot_cpu(super::root_sig::OFF_SRV + 7));
+                }
+            }
+        }
+        if let Some(ref routing) = snap.routing {
+            super::execute::write_raw_srv(dev, &routing.resource, routing.offset, routing.size, slot_cpu(super::root_sig::OFF_SRV + 1));
+        }
+        for p in &target.omm_patches {
+            if snap.routing.is_some()
+                && let Some((inst_contrib, inst_id)) = super::omm_baker::lookup_submitted_route(p.title_blas_va)
+            {
+                super::omm_baker::patch_cbv_route(
+                    p.cbv_cpu_ptr,
+                    (inst_contrib.wrapping_add(p.geom_idx)) & 0x3FFF,
+                    inst_id,
+                );
+            } else {
+                super::omm_baker::patch_cbv_route(p.cbv_cpu_ptr, 0xFFFF_FFFF, 0);
+            }
+        }
+        if let Some(ref attrs) = snap.attributes {
+            super::execute::write_raw_srv(dev, &attrs.resource, attrs.offset, attrs.size, slot_cpu(super::root_sig::OFF_SRV + 3));
+        }
+        if let Some(ref cards) = snap.shadow_cards {
+            super::execute::write_raw_srv(dev, &cards.resource, cards.offset, cards.size, slot_cpu(super::root_sig::OFF_SRV + 6));
+        }
+        if let Some(ref spm) = snap.studio_ped_mat {
+            super::execute::write_raw_srv(dev, &spm.resource, spm.offset, spm.size, slot_cpu(super::root_sig::OFF_SRV + 9));
+        }
+        let cube = snap.sky_cube.as_ref().unwrap_or(&target.fallback_cube);
+        super::execute::write_cube_srv(dev, cube, slot_cpu(super::root_sig::OFF_SRV + 10));
+        if let Some(ref cloud) = snap.cloud_shadow {
+            // SAFETY: live cloud shadow texture.
+            let cfmt = super::execute::concrete_srv_format(unsafe { cloud.GetDesc().Format });
+            super::execute::write_tex2d_srv(dev, cloud, cfmt, slot_cpu(super::root_sig::OFF_SRV + 29));
+        }
+        let mt = &snap.stage2_mat_tables;
+        for (idx, opt) in [
+            &mt.mat_heap,
+            &mt.veh_paint_mat,
+            &mt.veh_paint_flags,
+            &mt.veh_inst,
+            &mt.veh_decal,
+            &mt.entity_emissive,
+            &mt.ped_tint_2d,
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(buf) = opt {
+                if idx == 0 {
+                    super::execute::write_raw_srv(dev, &buf.resource, buf.offset, buf.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + idx as u32));
+                } else {
+                    super::execute::write_raw_srv_aligned(dev, &buf.resource, buf.offset, buf.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + idx as u32));
+                }
+            }
+        }
+        if let Some(ref inv_pe) = snap.inv_pre_exposure {
+            super::execute::write_raw_srv(dev, &inv_pe.resource, inv_pe.offset, inv_pe.size, slot_cpu(super::root_sig::OFF_MAT_TABLES + 15));
+        }
+        if target.patch_live_lights
+            && let Some(lp_base) = target.local_srv_base
+        {
+            if let (Some(lr), Some(lc)) = (&snap.live_light_recs, &snap.live_light_cols) {
+                super::execute::write_raw_srv(dev, &lr.resource, lr.offset, lr.size, cpu(lp_base));
+                super::execute::write_raw_srv(dev, &lc.resource, lc.offset, lc.size, cpu(lp_base + 1));
+            }
+            if let Some(ref lst) = snap.live_shadow_tbl {
+                super::execute::write_raw_srv(dev, &lst.resource, lst.offset, lst.size, cpu(lp_base + 2));
+            }
+        }
+    }
 }
 
 pub fn note_routing_and_attributes(routing: BufferSlice, attributes: Option<BufferSlice>) {
@@ -1979,13 +2333,33 @@ pub(crate) fn capture_lighting_buffers(
             snapshot_buf_ring(list, r, &LIVE_LIGHT_RECS_RING, LIGHT_RECS_STRIDE, 512, "live_light_recs"),
             snapshot_buf_ring(list, c, &LIVE_LIGHT_COLS_RING, LIGHT_COLS_STRIDE, 16, "live_light_cols"),
         ) {
-            with_state_mut(|s| {
-                s.live_light_recs = Some(lr);
-                s.live_light_cols = Some(lc);
-                if compute_eye.is_some() {
-                    s.live_light_compute_eye = compute_eye;
-                }
-            });
+            let ln = list.list_name();
+            if ln != 0 {
+                stage_binding(ln, |b| {
+                    b.live_light_recs = Some(lr.clone());
+                    b.live_light_cols = Some(lc.clone());
+                    if compute_eye.is_some() {
+                        b.live_light_compute_eye = compute_eye;
+                    }
+                });
+                with_state_mut(|s| {
+                    if s.live_light_recs.is_none() {
+                        s.live_light_recs = Some(lr);
+                        s.live_light_cols = Some(lc);
+                    }
+                    if compute_eye.is_some() && s.live_light_compute_eye.is_none() {
+                        s.live_light_compute_eye = compute_eye;
+                    }
+                });
+            } else {
+                with_state_mut(|s| {
+                    s.live_light_recs = Some(lr);
+                    s.live_light_cols = Some(lc);
+                    if compute_eye.is_some() {
+                        s.live_light_compute_eye = compute_eye;
+                    }
+                });
+            }
         }
         let need_cpu_local_readback = super::restir_mode().use_pt()
             || super::dump_dir().is_some()
@@ -2024,9 +2398,19 @@ pub(crate) fn note_shadow_table(list: &super::bridge::V2List<'_>, st: &BufferSli
         if let Some(lst) =
             snapshot_buf_ring(list, st, &LIVE_SHADOW_TBL_RING, SHADOW_TBL_STRIDE, 136, "live_shadow_tbl")
         {
-            with_state_mut(|s| {
-                s.live_shadow_tbl = Some(lst);
-            });
+            let ln = list.list_name();
+            if ln != 0 {
+                stage_binding(ln, |b| b.live_shadow_tbl = Some(lst.clone()));
+                with_state_mut(|s| {
+                    if s.live_shadow_tbl.is_none() {
+                        s.live_shadow_tbl = Some(lst);
+                    }
+                });
+            } else {
+                with_state_mut(|s| {
+                    s.live_shadow_tbl = Some(lst);
+                });
+            }
         }
         let need_cpu_local_readback = super::restir_mode().use_pt()
             || super::dump_dir().is_some()

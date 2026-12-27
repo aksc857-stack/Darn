@@ -222,7 +222,7 @@ inline void InsertCurrHash(uint2 h, uint curLightIdx, uint slotIdx, float3 world
 {
     uint start = (h.x ^ h.y) & LOCAL_HASH_MASK;
     [loop]
-    for (uint p = 0u; p < 16u; ++p)
+    for (uint p = 0u; p < 32u; ++p)
     {
         uint idx = (start + p) & LOCAL_HASH_MASK;
         uint prev = 0u;
@@ -236,6 +236,18 @@ inline void InsertCurrHash(uint2 h, uint curLightIdx, uint slotIdx, float3 world
             return;
         }
     }
+}
+
+inline bool ClaimRemapPair(uint curIdx, uint pastIdx)
+{
+    uint prevP2c = 0u;
+    InterlockedCompareExchange(u_RemapP2C[pastIdx], LOCAL_INVALID_IDX, curIdx, prevP2c);
+    if (prevP2c == LOCAL_INVALID_IDX)
+    {
+        u_RemapC2P[curIdx] = pastIdx;
+        return true;
+    }
+    return false;
 }
 
 inline bool LookupPrevHash(
@@ -255,7 +267,7 @@ inline bool LookupPrevHash(
     float bestD2 = (hasStableOwner && !isInteriorLight) ? 4.0f : 1e20f;
     bool found = false;
     [loop]
-    for (uint p = 0u; p < 16u; ++p)
+    for (uint p = 0u; p < 32u; ++p)
     {
         uint idx = (start + p) & LOCAL_HASH_MASK;
         LocalLightHashEntry e = t_PrevHashTable[idx];
@@ -697,10 +709,8 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
             InsertCurrHash(h, curIdx, s, worldPos);
             uint pastIdx;
             float3 prevWp;
-            if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights)
+            if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights && ClaimRemapPair(curIdx, pastIdx))
             {
-                u_RemapC2P[curIdx] = pastIdx;
-                u_RemapP2C[pastIdx] = curIdx;
                 if (sub == 0u && hasStableOwner && !isInteriorLight)
                 {
                     float3 dw = worldPos - prevWp;
@@ -725,10 +735,8 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         InsertCurrHash(h, lightBase, s, worldPos);
         uint pastIdx;
         float3 prevWp;
-        if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights)
+        if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights && ClaimRemapPair(lightBase, pastIdx))
         {
-            u_RemapC2P[lightBase] = pastIdx;
-            u_RemapP2C[pastIdx] = lightBase;
             if (hasStableOwner && !isInteriorLight)
             {
                 float3 dw = worldPos - prevWp;
@@ -761,10 +769,8 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
             InsertCurrHash(h, curIdx, s, worldPos);
             uint pastIdx;
             float3 prevWp;
-            if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights)
+            if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights && ClaimRemapPair(curIdx, pastIdx))
             {
-                u_RemapC2P[curIdx] = pastIdx;
-                u_RemapP2C[pastIdx] = curIdx;
                 if (k == 0u && hasStableOwner && !isInteriorLight)
                 {
                     float3 dw = worldPos - prevWp;
@@ -788,10 +794,8 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         InsertCurrHash(h, lightBase, s, worldPos);
         uint pastIdx;
         float3 prevWp;
-        if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights)
+        if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights && ClaimRemapPair(lightBase, pastIdx))
         {
-            u_RemapC2P[lightBase] = pastIdx;
-            u_RemapP2C[pastIdx] = lightBase;
             if (hasStableOwner && !isInteriorLight)
             {
                 float3 dw = worldPos - prevWp;

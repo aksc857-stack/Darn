@@ -62,6 +62,7 @@ pub(crate) fn request_screenshot(path: &Path) {
 /// Direct wrapper around an open Native `ID3D12GraphicsCommandList7` + `Views` lifetime keeper.
 pub(crate) struct V2List<'a> {
     list: &'a ID3D12GraphicsCommandList7,
+    list_name: u64,
     device: &'a ID3D12Device,
     views: &'a Views,
 }
@@ -72,7 +73,16 @@ impl<'a> V2List<'a> {
         device: &'a ID3D12Device,
         views: &'a Views,
     ) -> Self {
-        Self { list, device, views }
+        Self { list, list_name: 0, device, views }
+    }
+
+    pub(crate) fn new_named(
+        list: &'a ID3D12GraphicsCommandList7,
+        list_name: u64,
+        device: &'a ID3D12Device,
+        views: &'a Views,
+    ) -> Self {
+        Self { list, list_name, device, views }
     }
 
     #[inline]
@@ -104,9 +114,21 @@ impl<'a> V2List<'a> {
     #[inline]
     pub(crate) fn hold<T>(&self, _val: T) {}
 
+    /// Monotonic command-list submission ID (`Open::name`) when known, avoiding recycled-COM-pointer
+    /// collisions in `snapshot_buf_ring` and enabling submit-order binding commits.
     #[inline]
     pub(crate) fn id(&self) -> u64 {
-        self.list.as_raw() as usize as u64
+        if self.list_name != 0 {
+            self.list_name
+        } else {
+            self.list.as_raw() as usize as u64
+        }
+    }
+
+    /// Returns the monotonic `Open::name` (0 if created outside a tracked `Recorder` list).
+    #[inline]
+    pub(crate) fn list_name(&self) -> u64 {
+        self.list_name
     }
 
     #[inline]
@@ -217,6 +239,14 @@ fn state_to_enhanced(
         (
             D3D12_BARRIER_SYNC_COPY,
             D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_LAYOUT_COMMON,
+        )
+    } else if bits == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 {
+        // Compute/raytracing only — never emit `ALL_SHADING` (which includes Pixel/Vertex sync bits
+        // and is invalid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` queues).
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_COMMON,
         )
     } else if (bits
@@ -548,6 +578,69 @@ pub(crate) fn clear_buffer_to_zero(list: &V2List<'_>, dst: &ID3D12Resource, byte
     );
 }
 
+/// Zeroes a small byte range `[offset .. offset + bytes)` of a GPU buffer via GPU copy from the
+/// persistent zero upload buffer (avoiding illegal CPU writes to `D3D12_HEAP_TYPE_READBACK`).
+pub(crate) fn zero_buffer_range(list: &V2List<'_>, dst: &ID3D12Resource, offset: u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let chunk = bytes.min(4 * 1024 * 1024);
+    let slot = ZERO_SRC.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let need_alloc = match guard.as_ref() {
+        // SAFETY: `r` is a live buffer resource.
+        Some(r) => unsafe { r.GetDesc().Width < chunk },
+        None => true,
+    };
+    if need_alloc {
+        let hp = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: chunk.next_multiple_of(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        // SAFETY: upload heap buffer zeroed via `Map`.
+        unsafe {
+            if list
+                .device()
+                .CreateCommittedResource(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buf,
+                )
+                .is_ok()
+                && let Some(b) = buf
+            {
+                let mut ptr = std::ptr::null_mut();
+                if b.Map(0, None, Some(&mut ptr)).is_ok() {
+                    std::ptr::write_bytes(ptr.cast::<u8>(), 0, desc.Width as usize);
+                    b.Unmap(0, None);
+                }
+                *guard = Some(b);
+            }
+        }
+    }
+    let Some(src) = guard.as_ref() else { return };
+    list.keep(src);
+    // SAFETY: `dst` and `src` are live buffers with valid ranges.
+    unsafe { list.raw().CopyBufferRegion(dst, offset, src, 0, chunk) };
+}
+
 // ---------------------------------------------------------------------------
 // Live Texture Registry (`tex.id as u64 -> Arc<Tex>`) + GBuffer MRT6 + View
 // ---------------------------------------------------------------------------
@@ -727,8 +820,9 @@ pub(crate) mod tlas {
     }
 
     /// Called from `structures.rs::Recorder::finish` after every `TOP` (TLAS) build.
-    pub(crate) fn on_tlas_build(
+    pub(crate) fn on_tlas_build_named(
         r: &Renderer,
+        list_name: u64,
         gpu_va: u64,
         instance_count: u32,
         title_instances: u64,
@@ -759,6 +853,27 @@ pub(crate) mod tlas {
             instance_offsets: offsets,
             instance_offsets_bytes: u64::from(pool_place),
         };
+        if list_name != 0 {
+            super::super::frame_inputs::stage_list_tlas(list_name, snap.clone());
+            // Only bootstrap `STATE` if this VA has never been seen yet; otherwise wait for
+            // `on_list_submit` to commit in exact GPU submission order!
+            let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+            if !s.by_va.contains_key(&gpu_va) {
+                s.by_va.insert(gpu_va, snap.clone());
+                let hero = HERO_VA_ATOMIC.load(Ordering::Relaxed);
+                let far = FAR_VA_ATOMIC.load(Ordering::Relaxed);
+                if hero == gpu_va || (hero == 0 && gpu_va != far && instance_count >= 16) {
+                    s.latest_near = Some(snap);
+                }
+            }
+            return;
+        }
+        commit_submitted_tlas(snap);
+    }
+
+    pub(crate) fn commit_submitted_tlas(snap: TlasSnapshot) {
+        let gpu_va = snap.gpu_va;
+        let instance_count = snap.instance_count;
         let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         s.by_va.insert(gpu_va, snap.clone());
         let hero = HERO_VA_ATOMIC.load(Ordering::Relaxed);
@@ -1506,6 +1621,20 @@ pub(crate) fn emit_enhanced_from_legacy(list: &V2List<'_>, barriers: &[D3D12_RES
                             Size: u64::MAX,
                         });
                     } else {
+                        let subres = if tr.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                            D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: u32::MAX,
+                                ..Default::default()
+                            }
+                        } else {
+                            // `NumMipLevels == 0` selects the single subresource `IndexOrFirstMipLevel`
+                            // (matching `D3D12_RESOURCE_TRANSITION_BARRIER.Subresource` 1:1).
+                            D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: tr.Subresource,
+                                NumMipLevels: 0,
+                                ..Default::default()
+                            }
+                        };
                         tex_barriers.push(D3D12_TEXTURE_BARRIER {
                             SyncBefore: sb,
                             SyncAfter: sa,
@@ -1515,10 +1644,7 @@ pub(crate) fn emit_enhanced_from_legacy(list: &V2List<'_>, barriers: &[D3D12_RES
                             LayoutAfter: la,
                             // SAFETY: `res` lives through the `Barrier` call below.
                             pResource: unsafe { std::mem::transmute_copy(res) },
-                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                                IndexOrFirstMipLevel: u32::MAX,
-                                ..Default::default()
-                            },
+                            Subresources: subres,
                             Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
                         });
                     }

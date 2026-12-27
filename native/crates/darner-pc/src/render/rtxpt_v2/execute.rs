@@ -90,6 +90,9 @@ pub(crate) struct Stage3OpaqueInputs {
     pub gbuf_wetness: Option<ID3D12Resource>,
     pub gbuf_stencil: Option<ID3D12Resource>,
     pub gbuf_interior_mask: Option<ID3D12Resource>,
+    pub s3_light_recs: Option<frame_inputs::BufferSlice>,
+    pub s3_light_cols: Option<frame_inputs::BufferSlice>,
+    pub s3_shadow_tbl: Option<frame_inputs::BufferSlice>,
 }
 
 /// Frame state handed from Stage 3 (`run_stage3_opaque`) to `dlss.rs` (`finalize_rr_guides`).
@@ -540,6 +543,7 @@ struct Engine {
     sharc_origin: Option<[f32; 3]>,
     sharc_ref_pre_exp: f32,
     avg_lum_warmup_frames: u32,
+    cut_warmup_frames: u32,
     last_probe_frame: u64,
     last_config_gen: u64,
     last_mode: Mode,
@@ -2430,6 +2434,7 @@ fn run_frame_inner(
                 sharc_origin: None,
                 sharc_ref_pre_exp: 0.0,
                 avg_lum_warmup_frames: 0,
+                cut_warmup_frames: 0,
                 last_probe_frame: 0,
                 last_config_gen: super::config_generation(),
                 last_mode: mode,
@@ -2513,6 +2518,9 @@ fn run_frame_inner(
     }
     let (view_heap_ptr, view_heap_val) = (list.views().seen_heap().as_raw() as usize, super::bridge::V2Heap::new(list.views()));
     let view_heap = &view_heap_val;
+    let s3_direct_lights = stage3_inputs
+        .as_ref()
+        .map(|s| (s.s3_light_recs.clone(), s.s3_light_cols.clone(), s.s3_shadow_tbl.clone()));
 
     let (
         view,
@@ -2809,10 +2817,58 @@ fn run_frame_inner(
     } else {
         super::restir_mode()
     };
+    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
+    frame_inputs::note_frame_eye(super::bridge::presented_frame() + 1, eye_world);
+    // Exact GTA VI HDR working-space pre-exposure (`1.0 / inv_pre_exposure` from `93cbd0fbe56c13e3`).
+    // Scales sun, sky cubemap, and local lights 1:1 into GTA VI's `stock_color` HDR units!
+    let inv_pre_exp = if snap.inv_pre_exposure_val > 1e-4 {
+        snap.inv_pre_exposure_val
+    } else if pre_exposure_param.is_finite() && pre_exposure_param > 1e-4 {
+        1.0 / pre_exposure_param
+    } else {
+        1.0
+    };
+    let pre_exp = 1.0 / inv_pre_exp;
+
+    // Detect abrupt cutscene/interior camera teleports (e.g. exterior motel sign -> indoor kitchen
+    // where GTA VI does NOT assert `desc[0x198]` DLSS reset!) and cleanly flush NEE-AT feedback,
+    // SHaRC, glass/water histories, and NGX DLSS-RR (`Reset = 1`) on that exact frame so stale
+    // exterior sunlight weights never explode into rainbow fireflies in a dark interior!
+    // Trigger strictly on true geometric camera teleports (never on initial boot exposure ramps).
+    let (cam_cut, cam_jump_m, pre_exp_ratio) = if !is_frozen && engine.prev_view.is_some() {
+        let dx = eye_world[0] - engine.prev_camera_pos[0];
+        let dy = eye_world[1] - engine.prev_camera_pos[1];
+        let dz = eye_world[2] - engine.prev_camera_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let dir_dot = engine.prev_cam_data.map_or(1.0f32, |pc| {
+            cam_data.direction_w[0] * pc.direction_w[0]
+                + cam_data.direction_w[1] * pc.direction_w[1]
+                + cam_data.direction_w[2] * pc.direction_w[2]
+        });
+        let exp_ratio = if engine.prev_output_pre_exp > 1e-6 && pre_exp > 1e-6 {
+            (pre_exp / engine.prev_output_pre_exp).max(engine.prev_output_pre_exp / pre_exp)
+        } else {
+            1.0
+        };
+        let is_cut = !d2.is_finite()
+            || d2 > 9.0
+            || (d2 > 1.0 && dir_dot < 0.25);
+        (is_cut, if d2.is_finite() { d2.sqrt() } else { 999.0 }, exp_ratio)
+    } else {
+        (false, 0.0, 1.0)
+    };
+    if cam_cut {
+        super::request_dlss_reset();
+        engine.cut_warmup_frames = 1;
+    } else if engine.cut_warmup_frames > 0 && !is_frozen {
+        engine.cut_warmup_frames -= 1;
+    }
+
     let cur_gen = super::config_generation();
     let switched_live = engine.last_config_gen != cur_gen;
     let reset_history = switched_live
         || hot_reloaded
+        || cam_cut
         || engine.last_mode != mode
         || engine.last_restir_mode != restir
         || needs_resize;
@@ -2845,13 +2901,14 @@ fn run_frame_inner(
             mode = ?mode,
             restir = ?restir,
             switched_live,
+            cam_cut,
+            cam_jump_m = format_args!("{cam_jump_m:.2}"),
+            pre_exp_ratio = format_args!("{pre_exp_ratio:.2}"),
             needs_resize,
             "RTXPT v2 temporal history reset (NEE-AT + ReSTIR DI/GI/PT + SHaRC + Reference)"
         );
     }
 
-    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
-    frame_inputs::note_frame_eye(super::bridge::presented_frame() + 1, eye_world);
     let had_prev_view = engine.prev_view.is_some();
     let prev_eye_world = engine.prev_camera_pos;
     let delta_cam = if had_prev_view {
@@ -2882,17 +2939,6 @@ fn run_frame_inner(
     engine.prev_cam_data = Some(cam_data);
     engine.prev_camera_pos = eye_world;
     engine.prev_delta_cam = delta_cam;
-
-    // Exact GTA VI HDR working-space pre-exposure (`1.0 / inv_pre_exposure` from `93cbd0fbe56c13e3`).
-    // Scales sun, sky cubemap, and local lights 1:1 into GTA VI's `stock_color` HDR units!
-    let inv_pre_exp = if snap.inv_pre_exposure_val > 1e-4 {
-        snap.inv_pre_exposure_val
-    } else if pre_exposure_param.is_finite() && pre_exposure_param > 1e-4 {
-        1.0 / pre_exposure_param
-    } else {
-        1.0
-    };
-    let pre_exp = 1.0 / inv_pre_exp;
     let cloud_active = snap.cloud_shadow.is_some() && snap.cloud_shadow_params.valid;
     // Upload full unattenuated sun radiance and evaluate exact Beer-Lambert `RageEvalCloudShadow(posW)`
     // continuously at every primary & secondary bounce vertex (never clamp distant sunlit bounces to a
@@ -2982,12 +3028,195 @@ fn run_frame_inner(
     } else {
         sky_global_scale
     };
-    // Dirty-chunk incremental patch for `t_RageMaterialSidecar` (`t8`, fixed offset 0 in DEFAULT VRAM)
-    // Write all live Frame-N SRVs (`t0..t10`, `t49..t64`, and `V2PatchLocalLights` live light
-    // SRVs) BEFORE `LightsBaker::update_begin` so `V2ScanEmissiveGeomsCS` and `V2PatchLocalLightsCS`
+    // Initialize `LightsBaker`'s descriptor slice AND this ring's static/null descriptors FIRST
+    // (BEFORE writing live Frame-N SRVs `t0..t10`, `t49..t64`, `local_live_srv_slot`, and BEFORE
+    // `V2ScanEmissiveGeomsCS` / `OMMBake`!), eliminating both Frame-0 heap-slot-0 clobber AND
+    // Frames 0..3 NULL-TLAS / NULL-routing wipeout!
+    engine.lights_baker.ensure_heap_slice(device, view_heap, view_heap_ptr);
+    let slot_cpu = |off: u32| view_heap.cpu(base_slot + off);
+    if !engine.ring_static_init[ring] {
+        for i in 0..super::root_sig::SRV_TABLE_COUNT {
+            write_null_raw_srv(device, slot_cpu(OFF_SRV + i));
+        }
+        // t4: t_ViewShifts
+        if let Some(shifts) = view_heap.shifts_buffer() {
+            write_raw_srv(device, shifts, 0, u64::from(view_heap.count()) * 4, slot_cpu(OFF_SRV + 4));
+        }
+        // t8: t_RageMaterialSidecar (fixed offset 0 in DEFAULT VRAM)
+        write_struct_srv(
+            device,
+            &engine.persistent.material_sidecar_buf,
+            0,
+            super::material_sidecar::SIDECAR_TOTAL_SLOTS as u32,
+            std::mem::size_of::<super::material_sidecar::RageMaterialSidecar>() as u32,
+            slot_cpu(OFF_SRV + 8),
+        );
+        // t11: t_EnvironmentMapImportanceMap
+        write_tex2d_srv(device, &engine.lights_baker.env_importance_map, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_SRV + 11));
+        // t12..t16, t18..t19: LightsBaker static GPU buffers & lookup map
+        write_struct_srv(
+            device,
+            &engine.lights_baker.control_buf,
+            0,
+            1,
+            std::mem::size_of::<NeeatControlData>() as u32,
+            slot_cpu(OFF_SRV + 12),
+        );
+        write_struct_srv(
+            device,
+            &engine.lights_baker.lights_buf,
+            0,
+            MAX_BAKER_LIGHTS,
+            std::mem::size_of::<PolymorphicLightInfo>() as u32,
+            slot_cpu(OFF_SRV + 13),
+        );
+        write_struct_srv(
+            device,
+            &engine.lights_baker.lights_ex_buf,
+            0,
+            MAX_BAKER_LIGHTS,
+            std::mem::size_of::<PolymorphicLightInfoEx>() as u32,
+            slot_cpu(OFF_SRV + 14),
+        );
+        write_typed_srv(
+            device,
+            &engine.lights_baker.proxy_counters,
+            0,
+            MAX_BAKER_LIGHTS + 1,
+            DXGI_FORMAT_R32_UINT,
+            slot_cpu(OFF_SRV + 15),
+        );
+        write_typed_srv(
+            device,
+            &engine.lights_baker.proxy_indices,
+            0,
+            MAX_BAKER_PROXIES,
+            DXGI_FORMAT_R32_UINT,
+            slot_cpu(OFF_SRV + 16),
+        );
+        write_tex2d_srv(device, &engine.lights_baker.env_lookup_map, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_SRV + 18));
+        write_typed_srv(
+            device,
+            &engine.lights_baker.light_weights_boost,
+            0,
+            MAX_BAKER_LIGHTS + 1,
+            DXGI_FORMAT_R32_FLOAT,
+            slot_cpu(OFF_SRV + 19),
+        );
+        // t30: cloud params + sun/ped-cone + up to 128 distant LOD lights at this ring slot's 8192B offset (512 x float4)
+        write_struct_srv(
+            device,
+            &engine.persistent.cloud_params_buf,
+            (ring as u64) * 8192,
+            512,
+            16,
+            slot_cpu(OFF_SRV + 30),
+        );
+        // Null defaults for UAV tables
+        for i in 0..super::root_sig::UAV_OUT_COUNT {
+            write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_OUT + i));
+        }
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_LIGHT_FB + 0));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_LIGHT_FB + 1));
+        for i in 0..super::root_sig::UAV_LAYERS_COUNT {
+            write_null_uav_buf(device, slot_cpu(OFF_UAV_LAYERS + i));
+        }
+        for i in 0..super::root_sig::UAV_DEBUG_COUNT {
+            write_null_uav_buf(device, slot_cpu(OFF_UAV_DEBUG + i));
+        }
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32G32B32A32_FLOAT, slot_cpu(OFF_UAV_PROBE + 0));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_PROBE + 1));
+        {
+            let pdesc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (PROBE_BYTES / 4) as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live probe buffer and valid heap slot.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &engine.persistent.probe_gpu,
+                    None::<&ID3D12Resource>,
+                    Some(&pdesc),
+                    slot_cpu(OFF_UAV_PROBE + 2),
+                );
+            }
+        }
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_PROBE + 3));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_UAV_PROBE + 4));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_PROBE + 5));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_PROBE + 6));
+        for i in 0..super::root_sig::UAV_RR_GUIDES_COUNT {
+            write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + i));
+        }
+        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(super::root_sig::OFF_UAV_DEBUG_OUT));
+        // SHaRC persistent bindless UAVs
+        write_struct_uav(device, &engine.persistent.sharc_hash_entries, SHARC_CAPACITY, 8, slot_cpu(OFF_SHARC_BINDLESS + 0));
+        write_struct_uav(device, &engine.persistent.sharc_accumulation, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 1));
+        write_struct_uav(device, &engine.persistent.sharc_resolved, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 2));
+        for i in 0..MAT_TABLES_COUNT {
+            if i == 8 || i == 10 || i == 11 {
+                write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i == 12 {
+                write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i == 13 || i == 14 {
+                write_null_tex3d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            } else if i == 9 {
+                let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: valid device and descriptor heap slot.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(OFF_MAT_TABLES + i)) };
+            } else if i == 16 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.emissive_geom_hash,
+                    0,
+                    super::lights_baker::EMISSIVE_HASH_SIZE,
+                    16,
+                    slot_cpu(OFF_MAT_TABLES + 16),
+                );
+            } else if i == 17 {
+                write_struct_srv(
+                    device,
+                    &engine.lights_baker.compact_refl_lights,
+                    0,
+                    super::lights_baker::COMPACT_REFL_LIGHTS_ELEMS,
+                    16,
+                    slot_cpu(OFF_MAT_TABLES + 17),
+                );
+            } else {
+                write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
+            }
+        }
+        engine.ring_static_init[ring] = true;
+    }
+
+    // Prefer same-list Stage-3 `*scene[60]`/`*scene[63]`/`*scene[0]` direct Graphics-queue light
+    // buffers when present (zero copy, zero cross-thread race, zero eye skew!); fall back to
+    // submit-ordered `2561af95` live snapshots otherwise.
+    let (s3_lr_opt, s3_lc_opt, s3_st_opt) = s3_direct_lights.unwrap_or((None, None, None));
+    let using_s3_direct_lights = s3_lr_opt.is_some() && s3_lc_opt.is_some();
+    let eff_live_recs = if using_s3_direct_lights { s3_lr_opt.as_ref() } else { snap.live_light_recs.as_ref() };
+    let eff_live_cols = if using_s3_direct_lights { s3_lc_opt.as_ref() } else { snap.live_light_cols.as_ref() };
+    let eff_shadow_tbl = s3_st_opt.as_ref().or(snap.live_shadow_tbl.as_ref());
+
+    // Write all live Frame-N SRVs (`t0..t10`, `t49..t64`, and `V2BuildLocalLights` live light
+    // SRVs) BEFORE `LightsBaker::update_begin` so `V2ScanEmissiveGeomsCS` and `V2BuildLocalLightsCS`
     // read valid Frame-N descriptors on every frame including Frame 0!
     {
-        let slot_cpu = |off: u32| view_heap.cpu(base_slot + off);
         write_tlas_srv(device, tlas.tlas_gpu, slot_cpu(OFF_SRV));
         tlas.keep_on(list);
         if let Some(ref routing) = snap.routing {
@@ -3072,7 +3301,7 @@ fn run_frame_inner(
         }
         if !restir.use_pt() {
             let lp_base = engine.lights_baker.local_live_srv_slot(ring);
-            if let (Some(lr), Some(lc)) = (&snap.live_light_recs, &snap.live_light_cols) {
+            if let (Some(lr), Some(lc)) = (eff_live_recs, eff_live_cols) {
                 write_raw_srv(device, &lr.resource, lr.offset, lr.size, view_heap.cpu(lp_base));
                 write_raw_srv(device, &lc.resource, lc.offset, lc.size, view_heap.cpu(lp_base + 1));
                 list.keep(&lr.resource);
@@ -3081,13 +3310,30 @@ fn run_frame_inner(
                 write_null_raw_srv(device, view_heap.cpu(lp_base));
                 write_null_raw_srv(device, view_heap.cpu(lp_base + 1));
             }
-            if let Some(lst) = &snap.live_shadow_tbl {
+            if let Some(lst) = eff_shadow_tbl {
                 write_raw_srv(device, &lst.resource, lst.offset, lst.size, view_heap.cpu(lp_base + 2));
                 list.keep(&lst.resource);
             } else {
                 write_null_raw_srv(device, view_heap.cpu(lp_base + 2));
             }
         }
+    }
+    if !is_frozen && list.list_name() != 0 {
+        let seen_cpu_start = view_heap.cpu(0).ptr;
+        let seen_inc = view_heap.cpu(1).ptr - seen_cpu_start;
+        frame_inputs::register_submit_patch(
+            list.list_name(),
+            frame_inputs::SubmitPatchTarget {
+                device: device.clone(),
+                seen_cpu_start,
+                seen_inc,
+                base_slot,
+                local_srv_base: (!restir.use_pt()).then(|| engine.lights_baker.local_live_srv_slot(ring)),
+                patch_live_lights: !using_s3_direct_lights,
+                fallback_cube: engine.persistent.fallback_cube.clone(),
+                omm_patches: Vec::new(),
+            },
+        );
     }
 
     // BEFORE `LightsBaker::update_begin` so `V2ScanEmissiveGeomsCS` sees Frame-N sidecar `emissiveSrv`!
@@ -3131,10 +3377,14 @@ fn run_frame_inner(
             } else {
                 None
             };
-            let live_eye_delta = compute_live_eye_delta(snap.live_light_compute_eye, eye_world);
+            let live_eye_delta = if using_s3_direct_lights {
+                [0.0; 3]
+            } else {
+                compute_live_eye_delta(snap.live_light_compute_eye, eye_world)
+            };
             let gpu_local_args = super::lights_baker::GpuLocalLightArgs {
-                has_live_recs: snap.live_light_recs.is_some() && snap.live_light_cols.is_some(),
-                has_shadow_tbl: snap.live_shadow_tbl.is_some(),
+                has_live_recs: eff_live_recs.is_some() && eff_live_cols.is_some(),
+                has_shadow_tbl: eff_shadow_tbl.is_some(),
                 cam_is_moving: engine.light_scratch.cam_is_moving,
                 pre_exp,
                 eye_world,
@@ -3320,10 +3570,15 @@ fn run_frame_inner(
         eye_world,
         pre_exp,
     );
-    let pom_params = if snap.has_pom_depth_scale {
-        [snap.pom_depth_scale, 1.0, 0.0, 0.0]
+    let albedo_free_s0 = if snap.has_albedo_free_ref_scale {
+        snap.albedo_free_ref_scale
     } else {
-        [0.0, 0.0, 0.0, 0.0]
+        0.18
+    };
+    let pom_params = if snap.has_pom_depth_scale {
+        [snap.pom_depth_scale, 1.0, albedo_free_s0, f32::from(u8::from(snap.has_albedo_free_ref_scale))]
+    } else {
+        [0.0, 0.0, albedo_free_s0, f32::from(u8::from(snap.has_albedo_free_ref_scale))]
     };
     let mat_tuning = if snap.has_mat_tuning {
         [
@@ -3365,45 +3620,26 @@ fn run_frame_inner(
     let gray_luma = (0.18 / eff_post_exp).clamp(0.05, 50.0);
     // Exact upstream `Sample::FireflyFilterThreshold(uiThreshold, preExposedGrayLuminance)`
     // (`RTXPT-v2/Rtxpt/Sample.cpp:2202-2208`: `ui * gray * (1e3 / sqrt(0.18))`).
-    // Main Fill uses a higher threshold so sunlit indoor curtains (`sun_irrad * pre_exp ~ 2500`)
-    // stay bright, while SHaRC training uses upstream's tight realtime threshold (~0.12) so
-    // persistent 10-frame spatial voxels never accumulate multi-bounce firefly bloat indoors.
+    // Scaling strictly by live `gray_luma` (with NO unconditional outdoor-sun floor indoors!)
+    // keeps bright outdoor sunlight (`gray_luma ~ 3.5 -> ff ~ 2060` vs sun `~312`) and sunlit
+    // indoor curtains (`PathTracerNEE` scales `fireflyFilterK` by sample PDF) 100% intact while
+    // eliminating 3,000-15,000 cd/m^2 1-px indoor sky/sun fireflies & 10-frame SHaRC voxel bloat!
     const FF_GRAY_SCALE: f32 = 2357.0227; // 1000.0 / sqrt(0.18)
     let preset_cfg = super::active_preset_config(mode);
-    // Match NVIDIA `SampleUI.cpp:56-76` preset firefly scaling: tighter clamp on sub-sampled modes
-    // (`Half` / `ThreeQuarters`) keeps sparse 1/rate-boosted specular hits clean for DLSS-RR while
-    // `Full` keeps `1.5` so sunlit indoor curtains stay bright.
     let ff_ui_scale = match preset_cfg.sub_sampling {
-        SubSamplingMode::Off => 1.5,
-        SubSamplingMode::ThreeQuarters => 0.35,
-        SubSamplingMode::Half | SubSamplingMode::Quarter => 0.20,
+        SubSamplingMode::Off => 0.25,
+        SubSamplingMode::ThreeQuarters => 0.20,
+        SubSamplingMode::Half | SubSamplingMode::Quarter => 0.15,
     };
-    let sun_peak_pre_exp = if snap.sun_valid && snap.sun_dir_to[2] > 0.0 {
-        let s_rad = snap.sun_radiance_si[0].max(snap.sun_radiance_si[1]).max(snap.sun_radiance_si[2]);
-        let s_tr = if snap.sun_trans_rgb.iter().any(|&v| v > 1e-4) {
-            snap.sun_trans_rgb[0].max(snap.sun_trans_rgb[1]).max(snap.sun_trans_rgb[2])
-        } else {
-            1.0
-        };
-        (s_rad * s_tr * pre_exp * cloud_base).clamp(0.0, 20_000.0)
-    } else {
-        0.0
-    };
-    let sun_bounce_floor = sun_peak_pre_exp * 0.22;
-    let ff_sun_floor = match preset_cfg.sub_sampling {
-        SubSamplingMode::Off => sun_bounce_floor * 1.1,
-        SubSamplingMode::ThreeQuarters => sun_bounce_floor * 0.75,
-        SubSamplingMode::Half | SubSamplingMode::Quarter => sun_bounce_floor * 0.55,
-    };
-    let ff_thresh = (ff_ui_scale * gray_luma * FF_GRAY_SCALE)
-        .max(ff_sun_floor)
-        .clamp(80.0, 8000.0);
-    // Keep SHaRC's firefly clamp above direct sunlit exterior bounce (`sun_peak_pre_exp * 0.30`,
-    // ~1450 when looking out an indoor window into 93k-lux daylight) so warm sunlit outdoor walls
-    // are not hard-clipped down while Fill's tighter `ff_sun_floor` suppresses indoor ceiling specks.
-    let sharc_ff_thresh = (0.85 * gray_luma * FF_GRAY_SCALE)
-        .max(sun_peak_pre_exp * 0.30)
-        .clamp(150.0, 6000.0);
+    let mut ff_thresh = (ff_ui_scale * gray_luma * FF_GRAY_SCALE).clamp(40.0, 4000.0);
+    let mut sharc_ff_thresh = (0.12 * gray_luma * FF_GRAY_SCALE).clamp(25.0, 2500.0);
+    // On the exact camera-cut teleport frame (where DLSS-RR resets and NEE-AT local feedback is
+    // empty while GTA VI's auto-exposure still reflects the previous scene), tightly clamp 1/pdf
+    // un-denoised spikes so dark interiors never flash rainbow confetti on frame 0 of the cut!
+    if cam_cut {
+        ff_thresh = ff_thresh.min(4.0);
+        sharc_ff_thresh = sharc_ff_thresh.min(4.0);
+    }
     let sharc_w = render[0].div_ceil(6).max(1);
     let sharc_h = render[1].div_ceil(6).max(1);
     let _ = &engine.pipelines.subsampling_compact;
@@ -3576,181 +3812,8 @@ fn run_frame_inner(
     sharc_cb.pt_consts.firefly_filter_threshold = sharc_ff_thresh;
     let sharc_cb_gpu = engine.persistent.write_sharc_sample_cb(ring, &sharc_cb);
 
-    // 3. Populate descriptors in this ring's persistent slice: invariant SRVs/UAVs are written ONCE
-    //    on init/resize, and the 11 submit-patched SRVs are skipped here when `!is_frozen`.
-    let slot_cpu = |off: u32| view_heap.cpu(base_slot + off);
-
-    if !engine.ring_static_init[ring] {
-        for i in 0..super::root_sig::SRV_TABLE_COUNT {
-            write_null_raw_srv(device, slot_cpu(OFF_SRV + i));
-        }
-        // t4: t_ViewShifts
-        if let Some(shifts) = view_heap.shifts_buffer() {
-            write_raw_srv(device, shifts, 0, u64::from(view_heap.count()) * 4, slot_cpu(OFF_SRV + 4));
-        }
-        // t8: t_RageMaterialSidecar (fixed offset 0 in DEFAULT VRAM)
-        write_struct_srv(
-            device,
-            &engine.persistent.material_sidecar_buf,
-            0,
-            super::material_sidecar::SIDECAR_TOTAL_SLOTS as u32,
-            std::mem::size_of::<super::material_sidecar::RageMaterialSidecar>() as u32,
-            slot_cpu(OFF_SRV + 8),
-        );
-        // t11: t_EnvironmentMapImportanceMap
-        write_tex2d_srv(device, &engine.lights_baker.env_importance_map, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_SRV + 11));
-        // t12..t16, t18..t19: LightsBaker static GPU buffers & lookup map
-        write_struct_srv(
-            device,
-            &engine.lights_baker.control_buf,
-            0,
-            1,
-            std::mem::size_of::<NeeatControlData>() as u32,
-            slot_cpu(OFF_SRV + 12),
-        );
-        write_struct_srv(
-            device,
-            &engine.lights_baker.lights_buf,
-            0,
-            MAX_BAKER_LIGHTS,
-            std::mem::size_of::<PolymorphicLightInfo>() as u32,
-            slot_cpu(OFF_SRV + 13),
-        );
-        write_struct_srv(
-            device,
-            &engine.lights_baker.lights_ex_buf,
-            0,
-            MAX_BAKER_LIGHTS,
-            std::mem::size_of::<PolymorphicLightInfoEx>() as u32,
-            slot_cpu(OFF_SRV + 14),
-        );
-        write_typed_srv(
-            device,
-            &engine.lights_baker.proxy_counters,
-            0,
-            MAX_BAKER_LIGHTS + 1,
-            DXGI_FORMAT_R32_UINT,
-            slot_cpu(OFF_SRV + 15),
-        );
-        write_typed_srv(
-            device,
-            &engine.lights_baker.proxy_indices,
-            0,
-            MAX_BAKER_PROXIES,
-            DXGI_FORMAT_R32_UINT,
-            slot_cpu(OFF_SRV + 16),
-        );
-        write_tex2d_srv(device, &engine.lights_baker.env_lookup_map, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_SRV + 18));
-        write_typed_srv(
-            device,
-            &engine.lights_baker.light_weights_boost,
-            0,
-            MAX_BAKER_LIGHTS + 1,
-            DXGI_FORMAT_R32_FLOAT,
-            slot_cpu(OFF_SRV + 19),
-        );
-        // t30: cloud params + sun/ped-cone + up to 128 distant LOD lights at this ring slot's 8192B offset (512 x float4)
-        write_struct_srv(
-            device,
-            &engine.persistent.cloud_params_buf,
-            (ring as u64) * 8192,
-            512,
-            16,
-            slot_cpu(OFF_SRV + 30),
-        );
-
-        // Null defaults for UAV tables
-        for i in 0..super::root_sig::UAV_OUT_COUNT {
-            write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_OUT + i));
-        }
-        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_LIGHT_FB + 0));
-        write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_LIGHT_FB + 1));
-        for i in 0..super::root_sig::UAV_LAYERS_COUNT {
-            write_null_uav_buf(device, slot_cpu(OFF_UAV_LAYERS + i));
-        }
-        for i in 0..super::root_sig::UAV_DEBUG_COUNT {
-            write_null_uav_buf(device, slot_cpu(OFF_UAV_DEBUG + i));
-        }
-        write_null_uav_tex2d(device, DXGI_FORMAT_R32G32B32A32_FLOAT, slot_cpu(OFF_UAV_PROBE + 0));
-        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_PROBE + 1));
-        {
-            let pdesc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: (PROBE_BYTES / 4) as u32,
-                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                        ..Default::default()
-                    },
-                },
-            };
-            // SAFETY: live probe buffer and valid heap slot.
-            unsafe {
-                device.CreateUnorderedAccessView(
-                    &engine.persistent.probe_gpu,
-                    None::<&ID3D12Resource>,
-                    Some(&pdesc),
-                    slot_cpu(OFF_UAV_PROBE + 2),
-                );
-            }
-        }
-        write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_PROBE + 3));
-        write_null_uav_tex2d(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_UAV_PROBE + 4));
-        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_PROBE + 5));
-        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_PROBE + 6));
-        for i in 0..super::root_sig::UAV_RR_GUIDES_COUNT {
-            write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(OFF_UAV_RR_GUIDES + i));
-        }
-        write_null_uav_tex2d(device, DXGI_FORMAT_R16G16B16A16_FLOAT, slot_cpu(super::root_sig::OFF_UAV_DEBUG_OUT));
-        // SHaRC persistent bindless UAVs
-        write_struct_uav(device, &engine.persistent.sharc_hash_entries, SHARC_CAPACITY, 8, slot_cpu(OFF_SHARC_BINDLESS + 0));
-        write_struct_uav(device, &engine.persistent.sharc_accumulation, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 1));
-        write_struct_uav(device, &engine.persistent.sharc_resolved, SHARC_CAPACITY, 16, slot_cpu(OFF_SHARC_BINDLESS + 2));
-        for i in 0..MAT_TABLES_COUNT {
-            if i == 8 || i == 10 || i == 11 {
-                write_null_tex2d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
-            } else if i == 12 {
-                write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(OFF_MAT_TABLES + i));
-            } else if i == 13 || i == 14 {
-                write_null_tex3d_srv(device, slot_cpu(OFF_MAT_TABLES + i));
-            } else if i == 9 {
-                let null_u2 = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32G32_UINT,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-                    },
-                };
-                // SAFETY: valid device and descriptor heap slot.
-                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_u2), slot_cpu(OFF_MAT_TABLES + i)) };
-            } else if i == 16 {
-                write_struct_srv(
-                    device,
-                    &engine.lights_baker.emissive_geom_hash,
-                    0,
-                    super::lights_baker::EMISSIVE_HASH_SIZE,
-                    16,
-                    slot_cpu(OFF_MAT_TABLES + 16),
-                );
-            } else if i == 17 {
-                write_struct_srv(
-                    device,
-                    &engine.lights_baker.compact_refl_lights,
-                    0,
-                    super::lights_baker::COMPACT_REFL_LIGHTS_ELEMS,
-                    16,
-                    slot_cpu(OFF_MAT_TABLES + 17),
-                );
-            } else {
-                write_null_raw_srv(device, slot_cpu(OFF_MAT_TABLES + i));
-            }
-        }
-        engine.ring_static_init[ring] = true;
-    }
-
+    // 3. Populate per-resolution & per-frame descriptors in this ring's persistent slice
+    //    (static/null initialization already ran BEFORE `LightsBaker::update_begin` above!).
     let cur_per_res_gen = engine.per_res_gen ^ engine.lights_baker.per_res_gen().rotate_left(17);
     if engine.ring_per_res_gen[ring] != cur_per_res_gen {
         if let Some((local_buf, local_elems)) = engine.lights_baker.local_sampling_buf() {
@@ -4162,7 +4225,7 @@ fn run_frame_inner(
         super::bridge::cardzone_own(list, "layer: RTXPT v2 OMMBake");
         // SAFETY: `shifts` is a live buffer; `view_heap.heap` is already bound on `list.list`.
         let shifts_gpu = unsafe { shifts.GetGPUVirtualAddress() };
-        super::omm_baker::bake_pending(
+        let (_omm_installed, omm_patches) = super::omm_baker::bake_pending(
             list,
             &list4,
             device,
@@ -4172,6 +4235,9 @@ fn run_frame_inner(
             view_heap.count(),
             u64::from(frame_idx),
         );
+        if !omm_patches.is_empty() && list.list_name() != 0 {
+            frame_inputs::append_submit_omm_patches(list.list_name(), omm_patches);
+        }
     }
 
     bind_common();
@@ -5114,6 +5180,13 @@ fn run_frame_inner(
         );
     }
 
+    super::stability_probe::note_pipeline_frame(
+        pre_exp,
+        live_exp,
+        tlas.instance_count,
+        reset_history,
+    );
+
     if frame_idx == 60 || frame_idx == 265 {
         tracing::info!(
             frame_idx,
@@ -5710,6 +5783,7 @@ pub(crate) fn record_water_reflections(
                 sharc_origin: None,
                 sharc_ref_pre_exp: 0.0,
                 avg_lum_warmup_frames: 0,
+                cut_warmup_frames: 0,
                 last_probe_frame: 0,
                 last_config_gen: super::config_generation(),
                 last_mode: super::mode(),

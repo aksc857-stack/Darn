@@ -35,7 +35,7 @@ const RIS_TILE_SIZE: u32 = 1024;
 const RIS_TILE_COUNT: u32 = 128;
 const RIS_SEGMENT_ELEMS: u32 = RIS_TILE_SIZE * RIS_TILE_COUNT; // 131,072
 const RIS_TOTAL_ELEMS: u32 = RIS_SEGMENT_ELEMS * 2; // local + env = 262,144
-const RING_SLOTS: usize = 3;
+const RING_SLOTS: usize = 6;
 const SURFACE_DATA_STRIDE: u32 = 64; // sizeof(PackedPathTracerSurfaceData)
 const DI_RESERVOIR_STRIDE: u32 = 24; // sizeof(RTXDI_PackedDIReservoir)
 const GI_RESERVOIR_STRIDE: u32 = 32; // sizeof(RTXDI_PackedGIReservoir)
