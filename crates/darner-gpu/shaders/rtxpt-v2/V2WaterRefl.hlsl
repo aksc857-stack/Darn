@@ -2428,6 +2428,40 @@ inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
     return (hits >= 3u);
 }
 
+inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
+{
+    float3 delta = b - a;
+    float dist = length(delta);
+    if (!(dist > 1e-4f) || !isfinite(dist))
+        return false;
+    RayDesc pr;
+    pr.Origin = a;
+    pr.Direction = delta / dist;
+    pr.TMin = 0.0005f;
+    pr.TMax = dist + 0.002f;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
+#else
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
+#endif
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pr);
+    while (pq.Proceed())
+    {
+        if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint cRoute = RageRouteIndex(
+                pq.CandidateInstanceContributionToHitGroupIndex(),
+                pq.CandidateGeometryIndex());
+            if ((t_RageRouting.Load(cRoute * 116u) & 0x1000u) != 0u)
+            {
+                pq.Abort();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline bool CamIsInSealedMloRoom()
 {
     float3 camP = g_Const.ptConsts.camera.PosW;
@@ -2458,8 +2492,13 @@ inline bool CamIsInSealedMloRoom()
     {
         if (attempt == 5u && (!anyHitCeil || fl <= 1e-4f))
             break;
+        float3 probeP = camP + offsets[attempt];
+        // BUG-14: Never allow offset probes (`-fwdN * 0.25f`, etc.) to reach backward across a
+        // `0x1000` doorway/window portal after `camera.PosW` has stepped outdoors!
+        if (attempt > 0u && CamOffsetCrossesMloPortal(camP, probeP))
+            continue;
         bool hitCeil = false;
-        if (CamProbePointInSealedMloCanopy(camP + offsets[attempt], hitCeil))
+        if (CamProbePointInSealedMloCanopy(probeP, hitCeil))
             return true;
         anyHitCeil = anyHitCeil || hitCeil;
     }

@@ -421,9 +421,16 @@ impl Recorder {
                             {
                                 continue;
                             }
+                            let inst_id = d[12] & 0x00FF_FFFF;
+                            // BUG-10: Restrict Hardware OMM baking strictly to foliage/vegetation
+                            // (`inst_id & 0x800000`). Non-foliage architectural props & doors
+                            // (e.g. closed motel entrance door) never benefit from leaf micro-triangle
+                            // alpha-masking and must never risk being baked transparent during boot.
+                            if (inst_id & 0x0080_0000) == 0 {
+                                continue;
+                            }
                             if let Some((pool_gpu, geoms)) = all.omm_bake_info(blas_va) {
                                 let inst_contrib = d[13] & 0x00FF_FFFF;
-                                let inst_id = d[12] & 0x00FF_FFFF;
                                 batch.omm_routes.push((blas_va, inst_contrib, inst_id));
                                 tasks.push(super::super::rtxpt_v2::omm_baker::OmmBakeTask {
                                     title_blas_va: blas_va,

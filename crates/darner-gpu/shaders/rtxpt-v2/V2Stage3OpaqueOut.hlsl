@@ -547,8 +547,13 @@ void V2Stage3OpaqueOutCS(
         float3 sunDir = t_CloudShadowParams[4].xyz;
         float3 sunIrr = t_CloudShadowParams[5].xyz;
         float sunLen2 = dot(sunDir, sunDir);
+        // BUG-10 defense-in-depth: if a near (<40m) MLO interior pixel misses the TLAS
+        // (`hwDepth > 0 && ptDepth == 0`), never blast it with unblocked outdoor sun & sky!
+        bool nearMloMiss = hasPos && (distLen < 40.0f) && (
+            (t_CloudShadowParams[8].y > 0.5f && (((t_RageStencil[px].g >> 3u) & 1u) != 0u)) ||
+            (t_CloudShadowParams[8].z > 0.5f && t_RageInteriorMask[px].x > 0.5f));
         float3 direct = float3(0.0f, 0.0f, 0.0f);
-        if (hasPos && sunLen2 > 0.25f && any(sunIrr > 0.0f))
+        if (hasPos && !nearMloMiss && sunLen2 > 0.25f && any(sunIrr > 0.0f))
         {
             sunDir *= rsqrt(sunLen2);
             float rawNoL = dot(N, sunDir);
@@ -666,11 +671,12 @@ void V2Stage3OpaqueOutCS(
                 dirSky *= (zenL * 2.5f) / dirL;
             float3 hemiSky = lerp(zenSky, dirSky, 0.55f);
             float hemiVis = saturate(0.5f + 0.5f * N.z);
-            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * s48Scale);
+            float mloSkyAtten = nearMloMiss ? 0.04f : 1.0f;
+            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * s48Scale * mloSkyAtten);
             float3 reflDir = reflect(camRay.dir, N);
             if (reflDir.z < 0.02f)
                 reflDir = normalize(float3(reflDir.xy, 0.02f));
-            skySpec = env.Eval(reflDir, clamp(mat.roughness * 5.0f, 0.0f, 5.0f)) * envBrdf * s48Scale;
+            skySpec = env.Eval(reflDir, clamp(mat.roughness * 5.0f, 0.0f, 5.0f)) * envBrdf * (s48Scale * mloSkyAtten);
             if (coatW > 0.02f)
             {
                 float cNoV = max(dot(coatN, V), 1e-4f);

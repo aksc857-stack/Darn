@@ -391,8 +391,9 @@ inline bool RageRayCrossesMloPortal(float3 a, float3 b, out bool blockedOpaque)
     RayDesc pr;
     pr.Origin = a;
     pr.Direction = delta / dist;
-    pr.TMin = 0.02f;
-    pr.TMax = max(dist - 0.06f, 0.025f);
+    // BUG-14: 1 mm TMin removes the 2 cm doorway deadzone when `camera.PosW` is right at a `0x1000` portal.
+    pr.TMin = 0.001f;
+    pr.TMax = max(dist - 0.04f, 0.005f);
 #if DARNER_DXR12_OMM
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
 #else
@@ -443,14 +444,21 @@ inline bool RageReadPrimaryInMloRoom(
     if (hasOrigin && RageIsCameraInSealedMloRoom())
     {
         bool dummyBlocked = false;
-        if (!RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, originW, dummyBlocked))
-            return true;
-        // Crossed a `0x1000` portal: distinguish an interior room-to-room archway (Living Room ->
-        // Kitchen) from an exterior window (outdoor palms/porch) using the 5-ray sealed MLO canopy
-        // test nudged 5 cm toward `camera.PosW` into visible room air!
         float3 toCam = g_Const.ptConsts.camera.PosW - originW;
         float toCamLen = length(toCam);
         float3 probeP = (toCamLen > 0.08f) ? (originW + toCam * (0.05f / toCamLen)) : originW;
+        if (!RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, originW, dummyBlocked))
+        {
+            // BUG-14 safety guard: even if a doorway lacked a `0x1000` portal quad, distant
+            // unmarked outdoor terrain/buildings (>18m away with `interiorW < 0.05`) must verify
+            // an overhead MLO canopy instead of blindly inheriting `inMlo = true`!
+            if (interiorW < 0.05f && toCamLen > 18.0f)
+                return RagePointInSealedMloCanopy(probeP);
+            return true;
+        }
+        // Crossed a `0x1000` portal: distinguish an interior room-to-room archway (Living Room ->
+        // Kitchen) from an exterior window (outdoor palms/porch) using the 5-ray sealed MLO canopy
+        // test nudged 5 cm toward `camera.PosW` into visible room air!
         return RagePointInSealedMloCanopy(probeP);
     }
     if (interiorW > 0.5f && hasOrigin)

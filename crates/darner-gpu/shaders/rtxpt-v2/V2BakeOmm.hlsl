@@ -377,8 +377,10 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     if (allOpaque)
         u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_OPAQUE);
-    else if (allTransparent)
+    else if (allTransparent && (g_InstanceId & 0x800000u) != 0u)
         u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_TRANSPARENT);
+    else if (allTransparent)
+        u_OmmIndex.Store(ommIdx * 4u, OMM_SPECIAL_UNKNOWN_OPAQUE);
     else
         u_OmmIndex.Store(ommIdx * 4u, ommIdx);
 }
