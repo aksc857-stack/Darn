@@ -1518,6 +1518,13 @@ fn shape_note(chosen: Option<(u32, u32)>, small: bool, at: usize) -> Option<&'st
 }
 
 #[test]
+fn fast_simulation_is_next_to_the_cpu_options() {
+    let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").unwrap();
+    let (_, keys) = sections.iter().find(|(section, _)| *section == "look.section.power").unwrap();
+    assert!(keys.contains(&"+fast_sim"));
+}
+
+#[test]
 fn another_shape_is_offered_where_the_start_makes_one() {
     assert_eq!(shape_note(Some((2560, 1440)), false, 0), None);
     assert!(shape_note(Some((3840, 1600)), false, 0).is_some());
@@ -3379,6 +3386,8 @@ fn view(s: &State) -> View {
                     let at = here.unwrap_or_else(|| super::extra::shown(s, i));
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
+                    let pending = super::extra::fast_sim_pending(s, i);
+                    pending_any |= pending;
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -3386,7 +3395,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {
@@ -4105,6 +4114,7 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
             Item::Console => {
                 !menu::console_fixed() && menu::series_s(s) != (crate::panels::f1::base::console::current() == crate::panels::f1::base::console::Console::SeriesS)
             }
+            Item::Start(i) => super::extra::fast_sim_pending(s, i),
             Item::Folder(cache) => !super::tools::folder_fixed(cache) && super::tools::folder_pending(cache),
             _ => false,
         };

@@ -396,7 +396,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | KEEP SCREEN ON | menu `keep_awake` | works |
 | IDLE POWER SAVER | menu `pause_idle` | works: fewer frames, nothing of the card's is touched |
 | RENDER THREAD PRIORITY BOOST | menu `record_side` | works |
-| Less work for the far away | menu `fast_sim` | works from the next start: `DARNER_FAST_SIM` (`panels/f1/base/begin.rs`), `engine/fast_sim`; off by default |
+| Fast Simulation (Experimental) | menu `fast_sim` | works from the next start: `DARNER_FAST_SIM` (`panels/f1/base/begin.rs`), `engine/fast_sim`; off by default |
 | One chiplet for the game | menu `cores` | works (`rows::set`, at once): `DARNER_CORES`, `system/cores.rs`; dim on a processor that is not made of two pieces of six cores or more |
 
 ### Achievements

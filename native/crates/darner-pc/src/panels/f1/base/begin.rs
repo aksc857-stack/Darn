@@ -13,6 +13,7 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("tearing", "DARNER_NO_TEARING", &[("0", "1"), ("1", "0")]),
     ("achievements", "DARNER_ACHIEVEMENTS", &[]),
     ("pause_entries", "DARNER_PAUSE_ENTRIES", &[]),
+    ("fast_sim", "DARNER_FAST_SIM", &[]),
     ("dlc_owned", "DARNER_DLC_OWNED", &[]),
     ("record_guard", "DARNER_RECORD_GUARD", &[]),
     ("recording_threads", "DARNER_SUBRENDER_WORKERS", &[("title", "5")]),
@@ -24,7 +25,6 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("ds_haptics", "DARNER_DS_HAPTICS", &[]),
     ("map_key_speed", "DARNER_KEY_STICK_MENU", &[]),
     ("mfg_unlocker", "DARNER_MFG_UNLOCKER", &[]),
-    ("fast_sim", "DARNER_FAST_SIM", &[]),
     ("force_mfg_rtx40", "DARNER_FORCE_MFG_RTX40", &[]),
     ("fg_backend", "DARNER_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("darner", "ngx")]),
 ];

@@ -38,6 +38,81 @@ fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
 }
 
 #[test]
+fn fast_simulation_respects_the_exact_startup_override() {
+    let i = extra::start("fast_sim").expect("Fast Simulation in F1");
+    let row = &extra::STARTS[i];
+    assert!(base::ready::start(row.key) && !extra::live_row(row.key));
+    assert_eq!(row.first, Some("DARNER_FAST_SIM"));
+    assert_eq!(row.values, &[("0", "menu.choice.off"), ("1", "menu.choice.on")]);
+    for kept in [0, 1] {
+        assert_eq!(extra::shown_of(row, None, kept), kept);
+        for value in ["1", "0", "true", " 1", "1 "] {
+            assert_eq!(extra::shown_of(row, Some(value), kept), usize::from(value == "1"));
+        }
+    }
+}
+
+#[test]
+fn fast_simulation_round_trip() {
+    const VAR: &str = "DARNER_FAST_SIM";
+    const CHILD: &str = "FAST_SIM_TEST_START";
+    let i = extra::start("fast_sim").expect("Fast Simulation in F1");
+    let state = |path| State { file: file::File::parse(""), path, opts: Vec::new(), menu: menu::Menu::default(), live: true };
+    // Run the real startup reader in a fresh process, away from other tests' environment.
+    if let Ok(expected) = std::env::var(CHILD) {
+        let outside = std::env::var_os(VAR).is_some();
+        base::begin::rows(Path::new("settings.ini"));
+        assert_eq!(std::env::var(VAR).ok().as_deref().unwrap_or("0"), expected);
+        assert_eq!(extra::fixed(i), outside);
+        assert_eq!(set_by_rows().contains(&VAR), !outside && expected == "1");
+        let mut s = state(PathBuf::from("settings.ini"));
+        let started = usize::from(expected == "1");
+        assert_eq!(extra::shown(&s, i), started);
+        assert!(!extra::fast_sim_pending(&s, i));
+        if !outside {
+            extra::pick(&mut s, i, 1 - started);
+            assert!(extra::fast_sim_pending(&s, i));
+            assert_eq!(std::env::var(VAR).ok().as_deref().unwrap_or("0"), expected);
+            extra::pick(&mut s, i, started);
+            assert!(!extra::fast_sim_pending(&s, i));
+        }
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("darner-fast-sim-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut s = state(dir.join("settings.ini"));
+    let launch = |outside: Option<&str>, expected: &str| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(&dir).args(["--exact", "panels::f1::tests::fast_simulation_round_trip"]);
+        cmd.env_remove(VAR).env(CHILD, expected);
+        if let Some(value) = outside {
+            cmd.env(VAR, value);
+        }
+        let output = cmd.output().unwrap();
+        let result = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && result.contains("1 passed"), "{result}");
+    };
+    // A file predating the option. Keep the controls choice local to the fixture.
+    std::fs::write(menu_path(&s.path), "controls = mnk\n").unwrap();
+    assert_eq!(extra::current(&s, i), 0);
+    launch(None, "0");
+    launch(Some("1"), "1");
+    for to in [1, 0, 1, 0] {
+        extra::pick(&mut s, i, to);
+        assert_eq!(extra::current(&s, i), to);
+        assert_eq!(menu_value(&s.path, "fast_sim").as_deref(), (to == 1).then_some("1"));
+        assert_eq!(menu_value(&s.path, "controls").as_deref(), Some("mnk"));
+        launch(None, if to == 1 { "1" } else { "0" });
+        if to == 1 {
+            launch(Some("0"), "0");
+        }
+    }
+    std::fs::remove_file(menu_path(&s.path)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn the_pacing_row_shows_what_the_variable_makes_the_program_do() {
     let row = &extra::STARTS[extra::start("fg_backend").unwrap()];
     let shows = |variable, kept| row.values[extra::shown_of(row, variable, kept)].0;
@@ -363,7 +438,7 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(crate::settings::f7_counts());
-    // Less work for the far away: off, until the player wants it; what the engine's mends look at is there at the next start.
+    // Fast Simulation: off, until the player wants it; what the engine's mends look at is there at the next start.
     let switch = extra::start("fast_sim").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none());
     let given = || std::env::var("DARNER_FAST_SIM").unwrap_or_default();
