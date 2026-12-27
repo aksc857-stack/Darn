@@ -77,7 +77,7 @@ struct State {
     opts: Vec<Opt>,
     /// The size of the pictures the engine makes, once its first settings are current.
     output: Option<(u32, u32)>,
-    /// The interface has a picture of its own at every size: as it was chosen at the start, for the engine makes its pictures once.
+    /// The interface has a picture of its own at every size, for Frame Warp to leave alone: as it was at the start, for the engine makes its pictures once.
     layered: bool,
     /// What of the engine's own the player changed, and the engine has not heard of.
     changed: Vec<&'static str>,
@@ -293,7 +293,7 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
-    let layered = layered(&opts);
+    let layered = crate::render::warp::meant();
     *state() = Some(State { path, unread, turned_off, opts, output: None, layered, changed: Vec::new(), applied_lod: None });
 }
 
@@ -472,11 +472,6 @@ pub(crate) fn wanted(target: Target) -> Option<f64> {
     state().as_ref()?.opts.iter().find(|o| o.def.target == target)?.value()
 }
 
-/// Whether the interface is to have a picture of its own at every size.
-fn layered(opts: &[Opt]) -> bool {
-    opts.iter().find(|o| o.def.target == Target::HudLayer).and_then(Opt::value) == Some(1.0)
-}
-
 /// Whether one of the engine's effects of the screen stays.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)) != Some(0.0)
@@ -544,8 +539,6 @@ fn in_vain(target: Target, (width, height): (u32, u32), layered: bool) -> bool {
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == INTERFACE && !layered,
-        // (Everywhere else it has one anyway.)
-        Target::HudLayer => (width, height) != INTERFACE,
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -871,7 +864,7 @@ unsafe fn rate(block: Block) -> Option<u32> {
 const INTERFACE: (u32, u32) = (3840, 2160);
 
 /// Keep the interface dimensions in agreement with the back buffer allocation. An output of [`INTERFACE`] has no picture for the interface alone
-/// unless the player asks for one (`layered`).
+/// unless Frame Warp was on at the start (`layered`), which would turn it with the scene.
 ///
 /// # Safety
 /// As for [`applying`].
@@ -1376,9 +1369,8 @@ mod tests {
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
-            // Unless the player asked for one there too, before the start: a choice made later waits for the next.
-            assert!(layered(&opts("hud_layer = on\n")) && !layered(&opts("hud_layer = off\n")) && !layered(&opts("")));
-            opt(&mut s.opts, "hud_layer").pick = Some(1);
+            // Unless Frame Warp was on at the start: turned on later it waits for the next, as the engine has made its pictures.
+            opt(&mut s.opts, "frame_warp").pick = Some(1);
             applying(&mut s, b);
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
             s.layered = true;
@@ -1571,7 +1563,6 @@ mod tests {
         assert!(in_vain(Target::HudPlacement, (2560, 1440), false) && !in_vain(Target::HudPlacement, (3440, 1440), false));
         assert!(in_vain(Target::HudScale, (3840, 2160), false) && !in_vain(Target::HudScale, (2560, 1440), false));
         assert!(!in_vain(Target::HudScale, (3840, 2160), true));
-        assert!(in_vain(Target::HudLayer, (2560, 1440), false) && !in_vain(Target::HudLayer, (3840, 2160), false));
     }
 
     #[test]

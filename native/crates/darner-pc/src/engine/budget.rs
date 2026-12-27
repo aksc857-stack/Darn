@@ -2,7 +2,7 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own except at 3840x2160 (there only if the player asks for one: `layered`). Wide output keeps a separate plane even when both sizes match.
+//! of its own except at 3840x2160 (there only for Frame Warp: `layered`). Wide output keeps a separate plane even when both sizes match.
 
 /// The default interface size.
 const INTERFACE: (u32, u32) = (3840, 2160);
@@ -136,7 +136,7 @@ pub unsafe fn fit(base: usize, width: u32, height: u32, layered: bool) -> Result
     if u64::from(ui.0) * 9 < u64::from(ui.1) * 16 {
         NARROW.store(u64::from(ui.0) << 32 | u64::from(ui.1), std::sync::atomic::Ordering::Relaxed);
     }
-    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}{}", bytes >> 20, if layered { ", its interface beside it" } else { "" });
+    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}{}", bytes >> 20, if layered && (width, height) == INTERFACE { ", its interface beside it" } else { "" });
     Ok(())
 }
 
