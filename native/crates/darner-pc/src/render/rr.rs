@@ -90,6 +90,30 @@ pub(super) fn raw() -> bool {
     RAW.load(Relaxed) && filters::raw()
 }
 
+/// With raw reflections, the material masks stay in their usual form.
+static RAW_NOISE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ask_raw_noise(on: bool) {
+    if RAW_NOISE.swap(on, Relaxed) != on {
+        tracing::info!("Ray Reconstruction: with raw reflections the material masks run {}", if on { "in their usual form" } else { "raw too" });
+    }
+}
+
+/// The material masks: which pixels get a ray and which the probes' light. The engine sets how likely a ray is against a pattern that moves with the
+/// frames; the raw form gives one only where it is certain, which breaks worn surfaces into flakes with a hard edge.
+const MASKS: u64 = 0xf0c9_1b4d_2578_f5bf;
+
+/// Whether the raw form of compute program `hash` runs now ([`raw`]). The masks' does not while their noise is kept: a pixel then takes a ray in one
+/// frame and the probes in the next. That needs the probes' history (34fb51b8a0312e82) to leave rays' colours out, as ours does on every card.
+#[inline]
+pub(super) fn raw_of(hash: Option<u64>) -> bool {
+    raw() && takes_raw(hash, RAW_NOISE.load(Relaxed))
+}
+
+fn takes_raw(hash: Option<u64>, noise: bool) -> bool {
+    !(noise && hash == Some(MASKS))
+}
+
 /// What becomes of the raw reflections now, for the menu.
 pub(crate) fn raw_status() -> String {
     raw_said(RAW.load(Relaxed), RAW_THERE.load(Relaxed), filters::raw()).into()

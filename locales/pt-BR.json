@@ -912,6 +912,8 @@
         "look.start.water_filter.about": "Ligado: o que a água reflete é montado a partir dos raios de luz em volta de cada ponto, seguindo as próprias ondas, em vez da simples mistura de quadros anteriores do jogo. Serve para reduzir o granulado na água em movimento. Só com ray tracing, e não faz nada enquanto o Ray Reconstruction cria as imagens. Desligado por padrão. Vale na hora.",
         "look.start.water_filter.label": "Filtro de reflexos da água",
         "look.start.rr_raw.label": "Reflexos brutos (Beer RR)",
+        "setting.rr_raw_noise.about": "Com os reflexos brutos: madeira, couro e metal gastos não se quebram em flocos cintilantes de borda dura. Sem eles, não faz nada. Desativado por padrão. Vale na hora.",
+        "setting.rr_raw_noise.label": "Reflexos brutos: bordas suaves",
         "look.start.dlc_owned.label": "Encontrar DLC",
         "look.start.soft_views.about": "Ligado: a memória que o jogo mapeia duas vezes é mantida como cópias, não como visões do Windows, que travavam o jogo nos cortes.",
         "look.start.soft_views.label": "Visões suaves (sem travar nos cortes)",

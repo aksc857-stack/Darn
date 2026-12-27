@@ -541,6 +541,14 @@ fn the_picture_is_cleaned_and_a_lone_spark_is_not_kept() {
 }
 
 #[test]
+fn the_masks_alone_keep_their_usual_form_for_the_noise() {
+    assert!(!takes_raw(Some(MASKS), true));
+    // The rays' own program, one without a hash, and everything while the option is off.
+    assert!(takes_raw(Some(0xfd83_93c7_f4e0_e3da), true) && takes_raw(None, true));
+    assert!(takes_raw(Some(MASKS), false));
+}
+
+#[test]
 fn the_menu_says_what_becomes_of_raw_reflections() {
     assert_eq!(raw_said(false, true, true), "Raw reflections are off");
     assert_eq!(raw_said(true, true, true), "Raw reflections: on");

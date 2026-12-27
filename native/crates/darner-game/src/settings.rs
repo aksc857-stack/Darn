@@ -65,6 +65,8 @@ pub enum Target {
     RrPreset,
     /// The raw forms of the programs behind the reflections, for Ray Reconstruction: 0 off, 1 on.
     RrRaw,
+    /// With those, the program that says which pixels get a ray keeps its usual form: 0 off, 1 on.
+    RrRawNoise,
     /// The player's own build of FSR 4's upscaler in the place of AMD's: 0 off, 1 on.
     Fsr4Int8,
     /// DLSS 5 neural rendering on the finished picture
@@ -181,7 +183,7 @@ impl Target {
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("m, k at native"),
             Target::RrPreset => Some("auto"),
-            Target::RrRaw => Some("off"),
+            Target::RrRaw | Target::RrRawNoise => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -232,6 +234,7 @@ impl Target {
             | Target::DlssPreset
             | Target::RrPreset
             | Target::RrRaw
+            | Target::RrRawNoise
             | Target::Fsr4Int8
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -848,6 +851,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("its programs are made before the game begins"),
         env: Some("DARNER_RR_RAW"),
+    },
+    Setting {
+        key: "rr_raw_noise",
+        page: Page::Picture,
+        label: "Raw reflections: soft edges",
+        about: "With raw reflections: worn wood, leather and metal do not break into sparkling flakes with a hard edge.",
+        target: Target::RrRawNoise,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("DARNER_RR_RAW_NOISE"),
     },
     Setting {
         key: "dlss_preset",

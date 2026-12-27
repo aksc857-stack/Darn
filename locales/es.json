@@ -914,6 +914,8 @@
         "look.start.water_filter.about": "Activado: lo que refleja el agua se compone con los rayos de luz alrededor de cada punto, siguiendo sus propias olas, en lugar de la simple mezcla de fotogramas anteriores del juego. Pensado para quitar grano del agua en movimiento. Solo con trazado de rayos, y no hace nada mientras Ray Reconstruction crea las imágenes. Desactivado por defecto. Se aplica al momento.",
         "look.start.water_filter.label": "Filtro de reflejos del agua",
         "look.start.rr_raw.label": "Reflejos sin filtrar (Beer RR)",
+        "setting.rr_raw_noise.about": "Con los reflejos sin filtrar: la madera, el cuero y el metal gastados no se rompen en escamas brillantes de borde duro. Sin ellos no hace nada. Desactivado por defecto. Se aplica al instante.",
+        "setting.rr_raw_noise.label": "Reflejos sin filtrar: bordes suaves",
         "look.start.dlc_owned.label": "Buscar DLC",
         "look.start.soft_views.about": "Activado: la memoria que el juego mapea dos veces se guarda como copias, no como vistas de Windows, que congelaban el juego en los cortes.",
         "look.start.soft_views.label": "Vistas suaves (sin congelones en los cortes)",

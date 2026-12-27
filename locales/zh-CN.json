@@ -916,6 +916,8 @@
         "look.start.water_filter.about": "开启：水面的反射由每个点周围的光线沿其自身波浪合成，而不是像游戏那样只混合之前的帧。用于减少流动水面上的颗粒感。仅在开启光线追踪时有效；由光线重建生成画面时不起作用。默认关闭。立即生效。",
         "look.start.water_filter.label": "水面反射过滤",
         "look.start.rr_raw.label": "原始反射 (Beer RR)",
+        "setting.rr_raw_noise.about": "配合原始反射使用：磨损的木头、皮革和金属不会碎成边缘生硬的闪烁碎片。未开启原始反射时不起作用。默认关闭。立即生效。",
+        "setting.rr_raw_noise.label": "原始反射：柔和边缘",
         "look.start.dlc_owned.label": "查找 DLC",
         "look.start.soft_views.about": "开：游戏映射两次的内存以副本保存，而不是以 Windows 视图保存（后者曾在切镜头时让游戏卡死）。",
         "look.start.soft_views.label": "软视图（切镜头不卡死）",
