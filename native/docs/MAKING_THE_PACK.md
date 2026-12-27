@@ -139,7 +139,9 @@ for AMD's cards (`emit::set_radeon`, all of it Vodka's, see `NOTICE.md`), which 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
-  write is thrown away;
+  write is thrown away. On RX 6000 cards the neighbours of a killed lane so read textures at a wrong level: thin stepped lines above trees (issue 1303).
+  `DARNER_KILLS_GO_ON=1` has all lanes go on there too, in a pack of its own word, `amd-64-rdna2-going-on`; on trial, since a wrong form of these
+  programs costs AMD's driver the card;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
 

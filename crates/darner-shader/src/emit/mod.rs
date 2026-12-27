@@ -368,7 +368,15 @@ pub(crate) fn with_lean<T>(on: bool, f: impl FnOnce() -> T) -> T {
 pub enum Radeon {
     /// The RX 6000 cards.
     Rdna2,
+    /// The same with every lane going on past a kill, as on the later ones: on trial.
+    Rdna2GoingOn,
     Later,
+}
+
+impl Radeon {
+    pub(crate) fn is_rdna2(self) -> bool {
+        self != Self::Later
+    }
 }
 
 static RADEON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -389,6 +397,7 @@ pub fn set_radeon(card: Option<Radeon>) {
         None => 0,
         Some(Radeon::Rdna2) => 1,
         Some(Radeon::Later) => 2,
+        Some(Radeon::Rdna2GoingOn) => 3,
     };
     RADEON.store(word, std::sync::atomic::Ordering::Relaxed);
 }
@@ -407,6 +416,7 @@ pub(crate) fn radeon() -> Option<Radeon> {
     match RADEON.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         1 => Some(Radeon::Rdna2),
+        3 => Some(Radeon::Rdna2GoingOn),
         _ => Some(Radeon::Later),
     }
 }
@@ -989,8 +999,9 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
 ///
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
-/// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
-/// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones.
+/// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards
+/// the killed ones leave at the kill unless the player asks otherwise ([`Radeon::Rdna2GoingOn`]): their neighbours then read textures at a wrong
+/// level, thin stepped lines above trees. So do those of one program ([`TEXTURED_EIGHT`]) on the later ones.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -999,8 +1010,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
     let translated = || match radeon() {
         Some(Radeon::Rdna2) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
+        Some(Radeon::Later | Radeon::Rdna2GoingOn) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
+        Some(Radeon::Later | Radeon::Rdna2GoingOn) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
         None => translate_structured(c, native, p),
     };
     match translated() {

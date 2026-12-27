@@ -127,7 +127,9 @@ fn kind_of(maker: u32, number: u32, device: &ID3D12Device, rays: bool) -> darner
     // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
     let amd = maker == 0x1002;
-    darner_pack::Card { nvidia: maker == 0x10de, amd, rdna2: amd && darner_pack::is_rdna2(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays }
+    let rdna2 = amd && darner_pack::is_rdna2(number);
+    let going_on = rdna2 && std::env::var("DARNER_KILLS_GO_ON").is_ok_and(|on| on.trim() == "1");
+    darner_pack::Card { nvidia: maker == 0x10de, amd, rdna2, going_on, lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays }
 }
 
 fn read(said: &str) -> Option<Result<String>> {
