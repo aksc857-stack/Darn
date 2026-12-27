@@ -374,19 +374,33 @@ pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
     keep(&mut told.surfaces, one);
 }
 
-/// Exposes Native's latest captured water surface (`surface`, `depth`, `rougher`) to RTXPT v2.
-pub(super) fn latest_water_for_v2() -> Option<(Arc<Tex>, Arc<Tex>, f32)> {
+/// Exposes Native's latest captured water surface (`surface`, `depth`, `rougher`) to RTXPT v2,
+/// enforcing frame freshness (`max_age`) so stale ocean water from a previous scene never leaks
+/// into dry interiors (`has_analytic_ocean`).
+pub(super) fn latest_water_for_v2(max_age: u64, now_frame: u64) -> Option<(Arc<Tex>, Arc<Tex>, f32)> {
     let told = held(&TOLD);
     let w = told.water.as_ref()?;
+    if max_age > 0 && now_frame > 0 && now_frame.abs_diff(w.frame) > max_age {
+        return None;
+    }
     let surface = w.textures[0].upgrade()?;
     let deep = w.textures[1].upgrade()?;
     Some((surface, deep, w.rougher))
 }
 
-/// Exposes Native's latest captured glass layer (`R32G32_UINT`) to RTXPT v2.
-pub(super) fn latest_glass_for_v2() -> Option<Arc<Tex>> {
+/// Exposes Native's latest captured glass layer (`R32G32_UINT`) to RTXPT v2, enforcing frame
+/// freshness (`max_age`) and `render` dimensions so stale/mismatched layers are never reused.
+pub(super) fn latest_glass_for_v2(max_age: u64, now_frame: u64, render: [u32; 2]) -> Option<Arc<Tex>> {
     let told = held(&TOLD);
-    told.glass.as_ref()?.layer.upgrade()
+    let g = told.glass.as_ref()?;
+    if max_age > 0 && now_frame > 0 && now_frame.abs_diff(g.frame) > max_age {
+        return None;
+    }
+    let layer = g.layer.upgrade()?;
+    if render[0] > 0 && render[1] > 0 && size(&layer) != render {
+        return None;
+    }
+    Some(layer)
 }
 
 /// The draw that writes how everything moved: its programs.

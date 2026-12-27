@@ -1216,6 +1216,7 @@ pub(crate) fn classify_rage_shader(
             0
         };
         if is_ambient_miss
+            || should_skip_rage_compute_for_level(hash, 1)
             || V2_SKIP_COMPUTE_TEXTS.iter().any(|t| t.is_in(container))
         {
             return DECOMM_COMPUTE_REDUNDANT | capture_bit | stage2_bits | water_sun_bits;
@@ -1503,6 +1504,23 @@ mod tests {
         }
         let dilate_bits = classify_rage_shader("compute", "3811b0734e389cd6", b"CS_ScreenSpaceBentCones_DisocclusionDilate", false);
         assert_ne!(dilate_bits & DECOMM_COMPUTE_REDUNDANT, 0, "DisocclusionDilate must stay skipped");
+        // Water resolve, glass/alpha resolves, hero RT, and sun-CSM mask MUST be marked
+        // `DECOMM_COMPUTE_REDUNDANT` even with an empty container so `intercept_dispatch`
+        // replaces them with `V2WaterReflCS` / `V2GlassReflCS` and skips redundant RAGE RT!
+        for h in [
+            "441c0b3940ddfa2d",
+            "1069ceb574bc92ca",
+            "068786c4b7e04851",
+            "6d7fe7745ab9c6d8",
+            "191ecaed66eea3b1",
+        ] {
+            let bits = classify_rage_shader("compute", h, &[], false);
+            assert_ne!(
+                bits & DECOMM_COMPUTE_REDUNDANT,
+                0,
+                "replaced/redundant shader {h} MUST be marked DECOMM_COMPUTE_REDUNDANT"
+            );
+        }
     }
 
     #[test]

@@ -400,7 +400,8 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             : asfloat(g_MiniConst.params2.w);
         if (!isfinite(roughBias))
             roughBias = 0.0f;
-        float rough = clamp(float(waterMask) * (1.0f / 63.0f) + roughBias, 0.045f, 1.0f);
+        // Match Stock `rr_water.hlsl:63` 1:1 (no 0.045 roughness floor that softens ocean ripples in DLSS-RR!).
+        float rough = saturate(float(waterMask) * (1.0f / 63.0f) + roughBias);
         float nDotV = saturate(dot(waveN, -camRay.dir));
         float3 specGuide = FinalizeEnvBRDF(0.02f.xxx, rough * rough, nDotV);
 

@@ -18,7 +18,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12GraphicsCommandList7,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_TYPELESS,
 };
 
 /// Resolves a `(slot, entry)` descriptor in `pipe` to a live GPU `BufferSlice` via `Space`.
@@ -217,7 +220,12 @@ pub(crate) fn can_fast_skip_compute(rec: &Recorder) -> bool {
     if (bits & super::DECOMM_COMPUTE_REDUNDANT) == 0 {
         return false;
     }
-    if (bits & (super::DECOMM_COMPUTE_CAPTURE | super::DECOMM_COMPUTE_STAGE2_MAT)) != 0 {
+    if (bits
+        & (super::DECOMM_COMPUTE_CAPTURE
+            | super::DECOMM_COMPUTE_STAGE2_MAT
+            | super::DECOMM_COMPUTE_WATER_SUN_SHADOW))
+        != 0
+    {
         return false;
     }
     !matches!(
@@ -357,8 +365,21 @@ pub(crate) unsafe fn intercept_dispatch(
     if super::arch2a_enabled() && execute::is_engine_ready() && hash == 0xcad2_edef_5ece_a3ba {
         // SAFETY: caller's contract (`roots[1]` entry 4 = `+0x80` = `primary_color` `t424`).
         if let Some((pc_tex, pc_srv)) = unsafe { read_tex_srv(rec, pipe, 1, 4) } {
-            let used = [pc_tex.clone()];
-            // SAFETY: caller's contract; `aside` leaves `pc_tex` in `Layout::Home` (`COMMON`).
+            let mut used = vec![pc_tex.clone()];
+            let render_sz = [pc_tex.title.width as u32, pc_tex.title.height];
+            if let Some(od) = bridge::rr_compat::gbuffer::latest_depth_tex_for(render_sz, 4)
+                && !used.iter().any(|u| u.id == od.id)
+            {
+                used.push(od);
+            }
+            if let Some((ws, wd)) = bridge::rr_compat::water::latest_surface_texs(6) {
+                for t in [ws, wd] {
+                    if !used.iter().any(|u| u.id == t.id) {
+                        used.push(t);
+                    }
+                }
+            }
+            // SAFETY: caller's contract; `aside` leaves all `used` textures in `Layout::Home` (`COMMON`).
             unsafe {
                 rec.aside(&used, |aside_list| {
                     let v2 = V2List::new(aside_list, &r.device, &r.views);
@@ -488,23 +509,66 @@ pub(crate) unsafe fn intercept_dispatch(
                 | 0xfd83_93c7_f4e0_e3da
                 | 0x1127_6d0c_8bbe_180a
                 | 0x0494_59e0_c78e_0d50
+                | 0x441c_0b39_40dd_fa2d
                 | 0x1069_ceb5_74bc_92ca
                 | 0x0687_86c4_b7e0_4851
         ) {
             // SAFETY: caller's contract.
             unsafe { rec.tell_of_rays(pipe) };
         }
+        let clear_companion_uav = |v2: &V2List<'_>, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, fmt: DXGI_FORMAT| {
+            match fmt {
+                DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R32_UINT, true);
+                }
+                DXGI_FORMAT_R11G11B10_FLOAT => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R11G11B10_FLOAT, false);
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+                }
+                DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R32G32B32A32_FLOAT, false);
+                }
+                DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_TYPELESS => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R8G8_UNORM, false);
+                }
+                DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R16G16_FLOAT, false);
+                }
+                DXGI_FORMAT_R16G16_UNORM => {
+                    bridge::clear_tex2d_uav_zero(v2, res, DXGI_FORMAT_R16G16_UNORM, false);
+                }
+                _ => {}
+            }
+        };
         if hash == 0x441c_0b39_40dd_fa2d {
-            // Water reflection resolve (`roots[1]` entries 10 & 11 = `80*4 / 32`, `88*4 / 32`)
+            // Water reflection resolve (`roots[1]` entries 10 & 11 = `80*4 / 32`, `88*4 / 32`).
+            // Include read-dependency textures (`water_tex`, `water_depth`, `scene_depth`) in `used`
+            // so Native's layout tracker guarantees `Layout::Home` (`COMMON`) before SRV reads!
             // SAFETY: caller's contract.
             let targets: Vec<Arc<Tex>> = [10u32, 11u32]
                 .into_iter()
                 .filter_map(|e| unsafe { read_tex_uav(rec, pipe, 1, e) }.map(|(t, _)| t))
                 .collect();
             if !targets.is_empty() {
+                let mut used = targets.clone();
+                let render_sz = [targets[0].title.width as u32, targets[0].title.height];
+                if let Some((ws, wd)) = bridge::rr_compat::water::latest_surface_texs(6) {
+                    for t in [ws, wd] {
+                        if !used.iter().any(|u| u.id == t.id) {
+                            used.push(t);
+                        }
+                    }
+                }
+                if let Some(sd) = bridge::rr_compat::gbuffer::latest_depth_tex_for(render_sz, 4)
+                    && !used.iter().any(|u| u.id == sd.id)
+                {
+                    used.push(sd);
+                }
                 // SAFETY: caller's contract.
                 unsafe {
-                    rec.aside(&targets, |aside_list| {
+                    rec.aside(&used, |aside_list| {
                         let v2 = V2List::new(aside_list, &r.device, &r.views);
                         let mut last_id = u32::MAX;
                         for t in &targets {
@@ -513,28 +577,63 @@ pub(crate) unsafe fn intercept_dispatch(
                             }
                             last_id = t.id;
                             let desc = t.resource.GetDesc();
-                            if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                                && matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
-                            {
-                                bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                                let _ = execute::record_water_reflections(&v2, &t.resource);
-                                bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                                continue;
                             }
+                            bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            if matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS) {
+                                if execute::record_water_reflections(&v2, &t.resource) {
+                                    static ONCE_WREFL: std::sync::Once = std::sync::Once::new();
+                                    ONCE_WREFL.call_once(|| {
+                                        tracing::info!(
+                                            width = desc.Width,
+                                            height = desc.Height,
+                                            "RTXPT v2 (Native): replaced 441c0b3940ddfa2d with V2WaterReflCS"
+                                        );
+                                    });
+                                } else {
+                                    clear_companion_uav(&v2, &t.resource, desc.Format);
+                                }
+                            } else {
+                                clear_companion_uav(&v2, &t.resource, desc.Format);
+                            }
+                            bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                         }
                     });
                 }
             }
         } else if matches!(hash, 0x1069_ceb5_74bc_92ca | 0x0687_86c4_b7e0_4851) && super::arch2a_enabled() {
-            // Forward glass reflection resolve (`roots[1]` entries 10 & 11 = `80*4 / 32`, `88*4 / 32`)
+            // Forward glass reflection resolve (`roots[1]` entries 10 & 11 = `80*4 / 32`, `88*4 / 32`).
+            // Include read-dependency textures (`glass_layer`, `water_tex`, `water_depth`, `scene_depth`)
+            // in `used` so Native's layout tracker guarantees `Layout::Home` before SRV reads!
             // SAFETY: caller's contract.
             let targets: Vec<Arc<Tex>> = [10u32, 11u32]
                 .into_iter()
                 .filter_map(|e| unsafe { read_tex_uav(rec, pipe, 1, e) }.map(|(t, _)| t))
                 .collect();
             if !targets.is_empty() {
+                let mut used = targets.clone();
+                let render_sz = [targets[0].title.width as u32, targets[0].title.height];
+                if let Some(gl) = bridge::rr_compat::glass::latest_layer_tex(6, render_sz)
+                    && !used.iter().any(|u| u.id == gl.id)
+                {
+                    used.push(gl);
+                }
+                if let Some((ws, wd)) = bridge::rr_compat::water::latest_surface_texs(6) {
+                    for t in [ws, wd] {
+                        if !used.iter().any(|u| u.id == t.id) {
+                            used.push(t);
+                        }
+                    }
+                }
+                if let Some(sd) = bridge::rr_compat::gbuffer::latest_depth_tex_for(render_sz, 4)
+                    && !used.iter().any(|u| u.id == sd.id)
+                {
+                    used.push(sd);
+                }
                 // SAFETY: caller's contract.
                 unsafe {
-                    rec.aside(&targets, |aside_list| {
+                    rec.aside(&used, |aside_list| {
                         let v2 = V2List::new(aside_list, &r.device, &r.views);
                         let mut last_id = u32::MAX;
                         for t in &targets {
@@ -543,13 +642,47 @@ pub(crate) unsafe fn intercept_dispatch(
                             }
                             last_id = t.id;
                             let desc = t.resource.GetDesc();
-                            if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                                && matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
-                            {
-                                bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                                let _ = execute::record_glass_reflections(&v2, &t.resource);
-                                bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                                continue;
                             }
+                            bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            if matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS) {
+                                if execute::record_glass_reflections(&v2, &t.resource) {
+                                    static ONCE_GREFL: std::sync::Once = std::sync::Once::new();
+                                    ONCE_GREFL.call_once(|| {
+                                        tracing::info!(
+                                            hash = format_args!("{hash:016x}"),
+                                            width = desc.Width,
+                                            height = desc.Height,
+                                            "RTXPT v2 (Native): replaced alpha reflection resolve with V2GlassReflCS"
+                                        );
+                                    });
+                                } else {
+                                    clear_companion_uav(&v2, &t.resource, desc.Format);
+                                }
+                            } else {
+                                clear_companion_uav(&v2, &t.resource, desc.Format);
+                            }
+                            bridge::transition(&v2, &t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                        }
+                    });
+                }
+            }
+        } else if (bits & super::DECOMM_COMPUTE_WATER_SUN_SHADOW) != 0 {
+            // Zero-clear skipped `CS_DownsampleAlphaShadowMap` output UAV (`roots[1]` entry 0)
+            // so uninitialized/stale water direct-sun specular shadows never leak into `t81`.
+            // SAFETY: caller's contract.
+            if let Some((uav_tex, _)) = unsafe { read_tex_uav(rec, pipe, 1, 0) } {
+                let used = [uav_tex.clone()];
+                // SAFETY: caller's contract.
+                unsafe {
+                    rec.aside(&used, |aside_list| {
+                        let v2 = V2List::new(aside_list, &r.device, &r.views);
+                        let desc = uav_tex.resource.GetDesc();
+                        if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                            bridge::transition(&v2, &uav_tex.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            clear_companion_uav(&v2, &uav_tex.resource, desc.Format);
+                            bridge::transition(&v2, &uav_tex.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                         }
                     });
                 }
@@ -624,13 +757,39 @@ pub(crate) unsafe fn intercept_draw(rec: &mut Recorder) -> InterceptAction {
                         != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE
                 {
                     let r = rec.shared();
-                    let used = [t81_tex.clone()];
+                    let mut used = vec![t81_tex.clone()];
+                    if let Some((ws, wd)) = bridge::rr_compat::water::latest_surface_texs(6) {
+                        for t in [ws, wd] {
+                            if !used.iter().any(|u| u.id == t.id) {
+                                used.push(t);
+                            }
+                        }
+                    }
                     // SAFETY: caller's contract; `aside` restores `Layout::Home` (`COMMON`).
                     unsafe {
                         rec.aside(&used, |aside_list| {
                             let v2 = V2List::new(aside_list, &r.device, &r.views);
                             bridge::transition(&v2, &t81_tex.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                            let _ = execute::record_water_sun_shadow(&v2, &t81_tex.resource, &t81_desc);
+                            if execute::record_water_sun_shadow(&v2, &t81_tex.resource, &t81_desc) {
+                                static ONCE_WSUN: std::sync::Once = std::sync::Once::new();
+                                ONCE_WSUN.call_once(|| {
+                                    tracing::info!(
+                                        width = t81_desc.Width,
+                                        height = t81_desc.Height,
+                                        "RTXPT v2 (Native): replaced PS_ResolveDeferred t81 with V2WaterSunShadowCS"
+                                    );
+                                });
+                            } else {
+                                let clear_fmt = match t81_desc.Format {
+                                    DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_TYPELESS => Some(DXGI_FORMAT_R8G8_UNORM),
+                                    DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_FLOAT),
+                                    DXGI_FORMAT_R16G16_UNORM => Some(DXGI_FORMAT_R16G16_UNORM),
+                                    _ => None,
+                                };
+                                if let Some(fmt) = clear_fmt {
+                                    bridge::clear_tex2d_uav_zero(&v2, &t81_tex.resource, fmt, false);
+                                }
+                            }
                             bridge::transition(&v2, &t81_tex.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                         });
                     }
@@ -1023,13 +1182,18 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
         }
     }
 
-    // 3. Hero RT (`6d7fe7745ab9c6d8`): lock Near TLAS (entry 4), Far TLAS (entry 0), 116B routing
-    // (`*scene` slot 0..96 where `size >= 116*1024 && size % 116 == 0`), StudioPed material buffer
-    // (`*scene` entry 22), and live title exposure (`*scene` entry 86 = 688*4).
+    // 3. Hero RT (`6d7fe7745ab9c6d8`): lock Near TLAS (entry 4 = +0x80), Far TLAS (entry 1 = +0x20,
+    // dword 8 per `6d7fe7745ab9c6d8.compute.views`), 116B routing (`*scene` slot 0..96 where
+    // `size >= 116*1024 && size % 116 == 0`), StudioPed material buffer (`*scene` entry 22),
+    // and live title exposure (`*scene` entry 86 = 688*4).
     if hash == 0x6d7f_e774_5ab9_c6d8 {
         // SAFETY: caller's contract.
         unsafe {
-            if let Some(far_va) = rec.structure_said(pipe, 1, 0) {
+            if let Some(far_va) = rec.structure_said(pipe, 1, 1) {
+                static ONCE_FAR: std::sync::Once = std::sync::Once::new();
+                ONCE_FAR.call_once(|| {
+                    tracing::info!(far_va = format_args!("{far_va:#x}"), "RTXPT v2 (Native): locked FarSceneBVH (entry 1, +0x20)");
+                });
                 bridge::tlas::note_far_tlas(far_va);
             }
             if let Some(near_va) = rec.structure_said(pipe, 1, 4) {
@@ -1200,8 +1364,18 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     // 3e. Water transmission volumetrics (`5dc3b25986622949`) & water trans 2D (`cad2edef5ecea3ba`)
     // & aerial transmittance 2D (`577248728544d74b` / `e9f044cc2135ac16`).
     if hash == 0xcad2_edef_5ece_a3ba {
+        // `roots[1] + 24*4` (`+0x60`) = entry 3 = `t_WaterTrans2D` (`t426`, half-res RGBA16F).
         // SAFETY: caller's contract.
-        if let Some(wt) = unsafe { read_tex(rec, pipe, 1, 6) } {
+        if let Some(wt) = unsafe { read_tex(rec, pipe, 1, 3) } {
+            static ONCE_WT2D: std::sync::Once = std::sync::Once::new();
+            ONCE_WT2D.call_once(|| {
+                tracing::info!(
+                    width = wt.title.width,
+                    height = wt.title.height,
+                    fmt = wt.title.format,
+                    "RTXPT v2 (Native): captured t_WaterTrans2D (cad2edef5ecea3ba entry 3)"
+                );
+            });
             frame_inputs::note_water_trans_2d(wt.resource.clone());
         }
     } else if matches!(hash, 0x5772_4872_8544_d74b | 0xe9f0_44cc_2135_ac16) {
@@ -1210,21 +1384,84 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
             frame_inputs::note_aerial_trans_2d(at.resource.clone());
         }
     } else if hash == 0x5dc3_b259_8662_2949 {
+        // Match Classic `draw.rs:6556-6658` 1:1: live GPU `cb14` (+0x0980) with CPU fallback,
+        // 4 Leonida Keys optical biome maps, sane optical defaults, and `valid = has_maps && has_cb16`.
         // SAFETY: caller's contract.
         unsafe {
-            let mut optics = WaterOptics::default();
-            optics.near_s = read_tex(rec, pipe, 0, 51).map(|t| t.resource.clone()); // +0x0660
-            optics.far_s = read_tex(rec, pipe, 0, 34).map(|t| t.resource.clone());  // +0x0440
-            optics.near_t = read_tex(rec, pipe, 0, 72).map(|t| t.resource.clone()); // +0x0900
-            optics.far_t = read_tex(rec, pipe, 0, 31).map(|t| t.resource.clone());  // +0x03E0
-            optics.cb14_gpu = read_buf_slice(rec, pipe, 0, 76);                     // +0x0980
-            let mut cb16 = [0u8; 32];
-            if read_cbv_bytes(rec, pipe, 0, 78, &mut cb16) {
-                for i in 0..4 {
-                    optics.far_bounds[i] = f32::from_le_bytes(cb16[i * 4..i * 4 + 4].try_into().unwrap());
-                    optics.near_bounds[i] = f32::from_le_bytes(cb16[16 + i * 4..20 + i * 4].try_into().unwrap());
+            let near_s = read_tex(rec, pipe, 0, 51).map(|t| t.resource.clone()); // +0x0660
+            let far_s = read_tex(rec, pipe, 0, 34).map(|t| t.resource.clone());  // +0x0440
+            let near_t = read_tex(rec, pipe, 0, 72).map(|t| t.resource.clone()); // +0x0900
+            let far_t = read_tex(rec, pipe, 0, 31).map(|t| t.resource.clone());  // +0x03E0
+            let has_maps = near_s.is_some() && far_s.is_some() && near_t.is_some() && far_t.is_some();
+            let cb14_gpu = read_buf_slice(rec, pipe, 0, 76).filter(|b| b.size >= 0x75C); // +0x0980
+            let mut cb14_raw = [0u8; 0x5C];
+            let mut has_cb14_cpu = false;
+            if cb14_gpu.is_none() {
+                let mut cb14_full = [0u8; 0x75C];
+                if read_cbv_bytes(rec, pipe, 0, 76, &mut cb14_full) {
+                    cb14_raw.copy_from_slice(&cb14_full[0x700..0x75C]);
+                    has_cb14_cpu = true;
                 }
-                optics.valid = true;
+            }
+            let mut cb16 = [0u8; 32];
+            let has_cb16 = read_cbv_bytes(rec, pipe, 0, 78, &mut cb16);
+            if cb14_gpu.is_some() || has_cb14_cpu {
+                let f32_at = |buf: &[u8], off: usize| -> f32 {
+                    f32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+                };
+                let u32_at = |buf: &[u8], off: usize| -> u32 {
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+                };
+                let mut far_bounds = [0.0f32; 4];
+                let mut near_bounds = [0.0f32; 4];
+                if has_cb16 {
+                    for i in 0..4 {
+                        far_bounds[i] = f32_at(&cb16, i * 4);
+                        near_bounds[i] = f32_at(&cb16, 16 + i * 4);
+                    }
+                }
+                let raw_flags = u32_at(&cb14_raw, 0x3C);
+                let raw_sc_s = [f32_at(&cb14_raw, 0x30), f32_at(&cb14_raw, 0x34), f32_at(&cb14_raw, 0x38)];
+                let raw_sc_t = [f32_at(&cb14_raw, 0x40), f32_at(&cb14_raw, 0x44), f32_at(&cb14_raw, 0x48)];
+                let raw_ovr_s = [f32_at(&cb14_raw, 0x00), f32_at(&cb14_raw, 0x04), f32_at(&cb14_raw, 0x08)];
+                let raw_ovr_t = [f32_at(&cb14_raw, 0x10), f32_at(&cb14_raw, 0x14), f32_at(&cb14_raw, 0x18)];
+                let raw_g = [f32_at(&cb14_raw, 0x50), f32_at(&cb14_raw, 0x54), f32_at(&cb14_raw, 0x58)];
+                let cb14_sane = has_cb14_cpu
+                    && raw_flags <= 0xFFFF
+                    && raw_sc_s.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+                    && raw_sc_t.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+                    && raw_g.iter().all(|v| v.is_finite() && v.abs() <= 1.0);
+                let has_cb14_gpu = cb14_gpu.is_some();
+                let optics = WaterOptics {
+                    valid: has_maps && has_cb16,
+                    near_s,
+                    far_s,
+                    near_t,
+                    far_t,
+                    far_bounds,
+                    near_bounds,
+                    cb14_gpu,
+                    scale_s: if cb14_sane { raw_sc_s } else { [1.0, 1.0, 1.0] },
+                    flags: if cb14_sane { raw_flags } else { 8u32 },
+                    scale_t: if cb14_sane { raw_sc_t } else { [1.0, 1.0, 1.0] },
+                    ovr_s: if cb14_sane { raw_ovr_s } else { [0.0; 3] },
+                    ovr_blend: if cb14_sane { f32_at(&cb14_raw, 0x0C) } else { 0.0 },
+                    ovr_t: if cb14_sane { raw_ovr_t } else { [0.0; 3] },
+                    g_rgb: if cb14_sane { raw_g } else { [0.65, 0.65, 0.65] },
+                };
+                if optics.valid {
+                    static ONCE_WATER_OPT: std::sync::Once = std::sync::Once::new();
+                    ONCE_WATER_OPT.call_once(|| {
+                        tracing::info!(
+                            has_cb14_gpu,
+                            cb14_sane,
+                            flags = optics.flags,
+                            near_bounds = ?optics.near_bounds,
+                            far_bounds = ?optics.far_bounds,
+                            "RTXPT v2 (Native): captured live water optical tables (cb14 + 4 biome maps)"
+                        );
+                    });
+                }
                 frame_inputs::note_water_optics(optics);
             }
         }

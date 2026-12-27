@@ -822,6 +822,107 @@ PathTracer::Surface Bridge::loadSurface(
         }
     }
 
+#if !RTXPT_SHARC_TRAIN
+    // Exact retail `7ee4f3096e91f950` + `fd6bee808eca9976` + `05a8a301c0003780` POM 3D cavity
+    // occlusion applied strictly to the SUBMERGED substrate (`mat.diffuse` / `mat.specularF0`) on
+    // primary G-buffer recessed POM cavities (`disp0 > 0.005 m`, e.g. `ch2-sarc0006` storm drain
+    // grate slots). Applying it BEFORE lighting & `PrepareDLSSRRGuides`:
+    //   1. Leaves the top flat puddle water-film specular coat (`F0 = 0.02`, `r_wet`, `N_wet`)
+    //      100% UNOCCLUDED (bright sky reflection sits cleanly on top of deep dark 3D grate slots!).
+    //   2. Feeds razor-sharp 2-px dark cavity holes directly into DLSS-RR `u_RRDiffuseAlbedo` so
+    //      DLSS-RR demodulates lighting cleanly and preserves 4K 3D grate relief instead of blurring!
+    //   3. Uses true 3D parallax-displaced positions `pPom = posW + camDir * disp0` & `nPom` along
+    //      8 horizon directions (cardinal + 4 diagonals, `r = 1..5`) so grazing bar overhangs block
+    //      the exact 3D solid angle inside recessed slots in BOTH `NEE-AT` and `Mode::Reference`!
+    if (usedGBuffer && pathVertexIndex == 1 && !hitAnalyticWater
+        && mat.matId != 6u && mat.matId != 21u && mat.matId != 22u && mat.matId != 29u
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float2 pomP = t_CloudShadowParams[510].xy;
+        if (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f)
+        {
+            int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+            int2 oPx = clamp(int2(pixelPos), int2(0, 0), maxPx);
+            float disp0 = RageEvalPomDepthOffset(oPx, maxPx, pomP.x);
+            if (disp0 > 0.005f)
+            {
+                float pomW = saturate((disp0 - 0.005f) / 0.009f);
+                float bcAo = 1.0f;
+                uint bcW = 0u, bcH = 0u;
+                t_RageBentCones.GetDimensions(bcW, bcH);
+                uint stVal = t_RageStencil[pixelPos].g;
+                if (bcW > 1u && bcH > 1u && (stVal & 7u) != 6u)
+                {
+                    int2 bcMax = max(int2(int(bcW), int(bcH)) - int2(1, 1), int2(0, 0));
+                    int2 bcPx = clamp(int2((float2(pixelPos) + 0.5f.xx) * g_Const.view.viewportSizeInv * float2(bcW, bcH)), int2(0, 0), bcMax);
+                    float3 bcC = t_RageBentCones[bcPx].rgb * 2.0f - 1.0f;
+                    float3 bcL = t_RageBentCones[clamp(bcPx + int2(-1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+                    float3 bcR = t_RageBentCones[clamp(bcPx + int2( 1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+                    float3 bcU = t_RageBentCones[clamp(bcPx + int2(0, -1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+                    float3 bcD = t_RageBentCones[clamp(bcPx + int2(0,  1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+                    float gX = abs(length(bcR) - length(bcL));
+                    float gY = abs(length(bcD) - length(bcU));
+                    float3 B = (gX <= gY) ? (0.25f * (bcL + bcR) + 0.5f * bcC) : (0.25f * (bcU + bcD) + 0.5f * bcC);
+                    float lenSq = dot(B, B);
+                    if (lenSq > 1e-6f && lenSq < 0.999f)
+                        bcAo = saturate(sqrt(lenSq));
+                }
+                float pomSubOcc = lerp(1.0f, bcAo * bcAo, pomW);
+                float3 camPos = g_Const.ptConsts.camera.PosW;
+                float3 camToP = posW - camPos;
+                float pDist = length(camToP);
+                if (pDist > 1e-3f && pDist < 16.0f)
+                {
+                    float3 pPom = posW + (camToP / pDist) * disp0;
+                    float3 surfUpN = (mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : faceN;
+                    float upLen2 = dot(surfUpN, surfUpN);
+                    surfUpN = (upLen2 > 1e-6f) ? (surfUpN * rsqrt(upLen2)) : float3(0.0f, 0.0f, 1.0f);
+                    float visSum = 0.0f;
+                    static const int2 kPomDirs[8] = {
+                        int2( 1,  0), int2(-1,  0), int2( 0,  1), int2( 0, -1),
+                        int2( 1,  1), int2(-1,  1), int2( 1, -1), int2(-1, -1)
+                    };
+                    [loop]
+                    for (uint d = 0u; d < 8u; ++d)
+                    {
+                        float maxSinH2 = 0.0f;
+                        [loop]
+                        for (int r = 1; r <= 5; ++r)
+                        {
+                            int2 nPx = clamp(oPx + kPomDirs[d] * r, int2(0, 0), maxPx);
+                            float nD = abs(t_RageDepth[nPx]);
+                            float3 nPosW;
+                            float nDist;
+                            if (nD > 0.0f && RageReconstructDepthPosW(uint2(nPx), nD, nPosW, nDist))
+                            {
+                                float dispN = RageEvalPomDepthOffset(nPx, maxPx, pomP.x);
+                                float dz = disp0 - dispN;
+                                if (dz > 0.002f)
+                                {
+                                    float3 nPom = nPosW + ((nPosW - camPos) / max(nDist, 1e-3f)) * dispN;
+                                    float3 dv = nPom - pPom;
+                                    float dv2 = dot(dv, dv);
+                                    float up = dot(dv, surfUpN);
+                                    if (up > 0.0f && dv2 > 1e-6f && dv2 < 0.09f)
+                                    {
+                                        float sinH2 = (up * up) / dv2;
+                                        maxSinH2 = max(maxSinH2, sinH2);
+                                    }
+                                }
+                            }
+                        }
+                        visSum += (1.0f - maxSinH2);
+                    }
+                    float pomCavVis = clamp(visSum * 0.125f, 0.08f, 1.0f);
+                    pomSubOcc = min(pomSubOcc, lerp(1.0f, pomCavVis, pomW));
+                }
+                mat.diffuse *= pomSubOcc;
+                mat.specularF0 *= lerp(1.0f, pomSubOcc, 0.75f);
+            }
+        }
+    }
+#endif
+
     ShadingData sd = ShadingData::make();
     sd.posW = posW;
     sd.toPrevPosW = float3(0.0f, 0.0f, 0.0f);
@@ -843,7 +944,10 @@ PathTracer::Surface Bridge::loadSurface(
     float termK = (isThinTrans || hitAnalyticWater || mat.matId == 6u)
         ? 0.0f
         : ((mat.matId == 29u) ? 0.10f : 0.03f);
-    sd.SetGeometryNormalAndShadowTerminatorK(usedGBuffer ? ((mat.matId == 6u) ? mat.hairHeadNormalW : mat.normalW) : faceN, termK);
+    float3 geoN = usedGBuffer
+        ? ((mat.matId == 6u || mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : mat.normalW)
+        : faceN;
+    sd.SetGeometryNormalAndShadowTerminatorK(geoN, termK);
     float3 surfTangent = perp_stark(sd.N);
     if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR)
     {

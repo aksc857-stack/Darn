@@ -87,6 +87,27 @@ function Get-BoxMae($a, $b, [double]$nx, [double]$ny, [double]$nw, [double]$nh) 
     return [Math]::Round($sum / [Math]::Max(1, $cnt), 2)
 }
 
+function Get-BoxDarkDropPct($a, $b, [double]$nx, [double]$ny, [double]$nw, [double]$nh) {
+    if ($null -eq $a -or $null -eq $b) { return $null }
+    $x0 = [Math]::Max([int]0, [Math]::Min([int]($a.Width - 1), [int][Math]::Floor($nx * $a.Width)))
+    $y0 = [Math]::Max([int]0, [Math]::Min([int]($a.Height - 1), [int][Math]::Floor($ny * $a.Height)))
+    $x1 = [Math]::Max([int]($x0 + 1), [Math]::Min([int]$a.Width, [int][Math]::Ceiling(($nx + $nw) * $a.Width)))
+    $y1 = [Math]::Max([int]($y0 + 1), [Math]::Min([int]$a.Height, [int][Math]::Ceiling(($ny + $nh) * $a.Height)))
+    $area = ($x1 - $x0) * ($y1 - $y0)
+    $step = if ($area -gt 80000) { 3 } elseif ($area -gt 20000) { 2 } else { 1 }
+    $drop = 0; $cnt = 0
+    for ($y = $y0; $y -lt $y1; $y += $step) {
+        for ($x = $x0; $x -lt $x1; $x += $step) {
+            $ca = $a.GetPixel($x, $y); $cb = $b.GetPixel($x, $y)
+            $la = 0.2126 * $ca.R + 0.7152 * $ca.G + 0.0722 * $ca.B
+            $lb = 0.2126 * $cb.R + 0.7152 * $cb.G + 0.0722 * $cb.B
+            if ($lb -gt 80.0 -and ($lb - $la) -gt 45.0) { $drop++ }
+            $cnt++
+        }
+    }
+    return [Math]::Round(100.0 * $drop / [Math]::Max(1, $cnt), 2)
+}
+
 function Get-GridMaxHotspot($a, $b) {
     if ($null -eq $a -or $null -eq $b) { return $null }
     $gx = 16; $gy = 9
@@ -275,6 +296,39 @@ try {
         $carMae = Get-BoxMae $bmpRef $bmpStock 0.7659 0.7458 0.0475 0.0401
         Add-Check -Id "carpalms_texture_shadow" -Name "Car-Palms Pin In-Texture Shadow Parity" -Category "material" `
             -Pass ($carMae -le 14.0) -Actual $carMae -Expected "<= 14.0 MAE Ref vs Stock" -Unit "MAE"
+    }
+
+    if (($scene -eq "ch1-sarc0000" -or $scene -eq "ch2-sarc0003") -and $bmpStock -and $bmpNeeat) {
+        # 1. Sliding glass door reflections (horizon/island trees on right pane + shoreline on left pane)
+        $glHzMae  = Get-BoxMae $bmpNeeat $bmpStock 0.085 0.420 0.200 0.220
+        $glLftMae = Get-BoxMae $bmpNeeat $bmpStock 0.000 0.350 0.045 0.300
+        $glRefMae = if ($bmpRef) { Get-BoxMae $bmpRef $bmpStock 0.085 0.420 0.200 0.220 } else { $null }
+        $worstGlMae = [Math]::Max($glHzMae, $glLftMae)
+        $glRefOk = if ($null -ne $glRefMae) { $glRefMae -le 18.0 } else { $true }
+        Add-Check -Id "deck_sliding_door_reflection" -Name "Sliding Glass Door Reflections Parity" -Category "reflection" `
+            -Pass ($worstGlMae -le 16.0 -and $glRefOk) -Actual $worstGlMae -Expected "<= 16.0 MAE vs Stock (Ref <= 18)" -Unit "MAE" `
+            -NeeatVal $glHzMae -RefVal $glRefMae `
+            -Detail ("GlassHoriz MAE={0:F2} (Ref={1}), GlassLeft MAE={2:F2}" -f $glHzMae, $(if ($null -ne $glRefMae) { "{0:F2}" -f $glRefMae } else { "-" }), $glLftMae)
+
+        # 2. Regular ocean water wave detail & anti-smear sharpness (open ocean x=0.80..0.99, y=0.56..0.72)
+        $mWatS = Get-BoxMetrics $bmpStock 0.800 0.560 0.190 0.160
+        $mWatN = Get-BoxMetrics $bmpNeeat 0.800 0.560 0.190 0.160
+        $mWatR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.800 0.560 0.190 0.160 } else { $null }
+        $watGradRatio = $mWatN.VGrad / [Math]::Max(0.5, $mWatS.VGrad)
+        Add-Check -Id "deck_ocean_water_sharpness" -Name "Ocean Water Wave Detail & Anti-Smear" -Category "reflection" `
+            -Pass ($watGradRatio -ge 0.85) -Actual $watGradRatio -Expected ">= 0.85x Stock Wave vGrad" -Unit "x" `
+            -StockVal $mWatS.VGrad -NeeatVal $mWatN.VGrad -RefVal $(if ($mWatR) { $mWatR.VGrad } else { $null }) `
+            -Detail ("OpenWater vGrad NEE-AT={0:F2} vs Stock={1:F2}, Luma={2:F1}/{3:F1}" -f $mWatN.VGrad, $mWatS.VGrad, $mWatN.Luma, $mWatS.Luma)
+
+        # 3. Ocean water stairs/island boundary zero dark-blue halo (pure water + shoreline edge x=0.80..0.99, y=0.54..0.70,
+        # excluding the waving blue flag at x=0.76..0.80; broken native-v12 = 7.42% FAIL, healthy <= 5.0% PASS)
+        $dropN = Get-BoxDarkDropPct $bmpNeeat $bmpStock 0.800 0.540 0.190 0.160
+        $dropR = if ($bmpRef) { Get-BoxDarkDropPct $bmpRef $bmpStock 0.800 0.540 0.190 0.160 } else { $null }
+        $dropRefOk = if ($null -ne $dropR) { $dropR -le 5.0 } else { $true }
+        Add-Check -Id "deck_water_edge_no_halo" -Name "Ocean Water Stairs/Island Zero Dark Halo" -Category "reflection" `
+            -Pass ($dropN -le 5.0 -and $dropRefOk) -Actual $dropN -Expected "<= 5.0% Dark-Drop Pixels vs Stock" -Unit "%" `
+            -NeeatVal $dropN -RefVal $dropR `
+            -Detail ("DarkDrop(>45 luma) NEE-AT={0:F2}%, Ref={1}" -f $dropN, $(if ($null -ne $dropR) { "{0:F2}%" -f $dropR } else { "-" }))
     }
 }
 finally {

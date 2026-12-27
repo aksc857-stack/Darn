@@ -690,7 +690,10 @@ inline void TraceWaterRadianceSample(
     // For vertical glass reflections (`!clampHorizon`), prefer GTA VI's live BVH water-surface hit
     // (`word0 & 0x0200`, accurately covering coastal shelves at Z = +0.14..+0.34 m!) and fall back
     // to the analytic open-ocean plane (`waterZRel = -eye_world.z`) beyond the Near-TLAS water mesh.
-    const bool hasAnalyticOcean = !clampHorizon && ((g_MiniConst.params2.z & 1024u) != 0u);
+    // Never intersect the infinite outdoor analytic ocean plane from inside a sealed MLO interior
+    // room (`!glassInMlo`), preventing motel/house glass props (e.g. floor water pitcher, nightstand
+    // glass) from reflecting a fake sunlit blue ocean right through indoor floors!
+    const bool hasAnalyticOcean = !clampHorizon && !glassInMlo && ((g_MiniConst.params2.z & 1024u) != 0u);
     const float waterZRel = asfloat(g_MiniConst.params3.x);
     bool hitAnalyticOcean = false;
     float tOcean = 65504.0f;
@@ -1900,7 +1903,10 @@ inline void TraceWaterRadianceSample(
     // captures forward-rendered glass props (e.g. glass soap pump bottle, NOT in `SceneBVH`!) and
     // `< 10 cm` clutter / ribbed translucent cups resting directly on glass tabletops (`0.01..0.55 m`)
     // whenever the screen-space contact hit is closer than the BVH RT hit (`ssrHitT < outHitT`)!
-    if (!clampHorizon && rough < 0.25f && ((g_MiniConst.params2.z & 8388608u) != 0u))
+    // Gate short-range tabletop contact SSR strictly on upward-facing flat glass tabletops (`waveN.z > 0.85`,
+    // `R.z > 0.02`) so tabletops reflect soap bottles & cups sitting on them while curved vertical
+    // glass pitchers/bottles (`ch2-sarc0001`) NEVER self-reflect `prev_post_stage9_hdr` in an infinite feedback loop!
+    if (!clampHorizon && rough < 0.25f && waveN.z > 0.85f && R.z > 0.02f && ((g_MiniConst.params2.z & 8388608u) != 0u))
     {
         // Allow marching 8 cm PAST `outHitT` so screen-space contact rays can cross a BVH prop's
         // front surface by `>= 2 mm` (`thick > 0.002`) instead of stopping right at `outHitT`!
@@ -2125,13 +2131,28 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 {
                     float3 prevRad = max(prevHist.rgb * histExpRatio, 0.0f.xxx);
                     float prevHitT = prevHist.a;
-                    float alpha = surfMoving ? ((rough <= 0.15f) ? 0.72f : 0.45f) : 0.25f;
+                    float curL = dot(avgRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float prevL = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
+                    float relDiff = abs(curL - prevL) / max(max(curL, prevL), 0.05f);
+                    float hitTJump = (prevHitT > 0.0f && minHitT > 0.0f && prevHitT < 65000.0f && minHitT < 65000.0f)
+                        ? saturate(abs(minHitT - prevHitT) / max(max(minHitT, prevHitT), 2.0f))
+                        : (((prevHitT < 65000.0f) != (minHitT < 65000.0f)) ? 1.0f : 0.0f);
+                    // Smooth animating ocean waves (`rough <= 0.15`) have narrow GGX lobes (low 1-spp
+                    // noise) but rapidly moving wave crests; react cleanly to crest luminance & hitT
+                    // transitions so daytime ocean waves stay razor-sharp (matching Stock & Reference)
+                    // while rougher/darker harbor reflections (`night-deck`) retain temporal stability!
+                    float smoothWave = 1.0f - smoothstep(0.06f, 0.22f, rough);
+                    float baseAlpha = surfMoving
+                        ? ((rough <= 0.15f) ? 0.85f : 0.48f)
+                        : lerp(0.25f, 0.65f, smoothWave);
+                    float crestReact = saturate(max(smoothstep(0.18f, 0.50f, relDiff), hitTJump));
+                    float alpha = lerp(baseAlpha, 0.92f, crestReact * smoothWave);
                     avgRad = lerp(prevRad, avgRad, alpha);
                     if (prevHitT > 0.0f && prevHitT < 65000.0f)
                     {
                         if (minHitT > 0.0f && minHitT < 65000.0f)
-                            minHitT = lerp(prevHitT, minHitT, surfMoving ? 0.65f : 0.25f);
-                        else if (!surfMoving)
+                            minHitT = lerp(prevHitT, minHitT, max(alpha, surfMoving ? 0.65f : 0.35f));
+                        else if (!surfMoving && hitTJump < 0.5f)
                             minHitT = prevHitT;
                     }
                 }
@@ -2295,42 +2316,58 @@ void V2WaterSunShadowCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 // an exterior roof overhang/eave/porch looking into an MLO (e.g. `ch1-sarc0000` sliding glass door).
 inline bool GlassRayHitsMloShell(float3 originW, float3 dir, float maxT)
 {
-    RayDesc uray;
-    uray.Origin = originW;
-    uray.Direction = dir;
-    uray.TMin = 0.05f;
-    uray.TMax = maxT;
-#if DARNER_DXR12_OMM
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> uq;
-#else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> uq;
-#endif
-    uq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, uray);
-    while (uq.Proceed())
+    // 5-step obstruction stepping (matching `CamProbeRayHitsMloShell`): step past up to 4
+    // `roomId == 0` interior obstructions (ceiling lamps, fans, cabinets, doorframes, pitchers)
+    // so `GlassOriginIsInSealedMloRoom` never falsely flips to 0 inside a sealed MLO room!
+    float tMin = 0.01f;
+    [loop]
+    for (uint step = 0u; step < 5u; ++step)
     {
-        if (uq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (tMin >= maxT)
+            return false;
+        RayDesc uray;
+        uray.Origin = originW;
+        uray.Direction = dir;
+        uray.TMin = tMin;
+        uray.TMax = maxT;
+#if DARNER_DXR12_OMM
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> uq;
+#else
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> uq;
+#endif
+        uq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, uray);
+        while (uq.Proceed())
         {
-            uint candRoute = RageRouteIndex(
-                uq.CandidateInstanceContributionToHitGroupIndex(),
-                uq.CandidateGeometryIndex());
-            if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) == 0u)
+            if (uq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                [branch] if (RageAlphaTest(
-                    uq.CandidateInstanceID(),
+                uint candRoute = RageRouteIndex(
                     uq.CandidateInstanceContributionToHitGroupIndex(),
-                    uq.CandidateGeometryIndex(),
-                    uq.CandidatePrimitiveIndex(),
-                    uq.CandidateTriangleBarycentrics(),
-                    0.25f,
-                    false))
+                    uq.CandidateGeometryIndex());
+                if ((t_RageRouting.Load(candRoute * 116u) & 0x5100u) == 0u)
                 {
-                    uq.CommitNonOpaqueTriangleHit();
+                    if (RageReadSecondaryRoomId(uq.CandidateInstanceIndex()) != 0u)
+                        uq.CommitNonOpaqueTriangleHit();
+                    else if (RageAlphaTest(
+                        uq.CandidateInstanceID(),
+                        uq.CandidateInstanceContributionToHitGroupIndex(),
+                        uq.CandidateGeometryIndex(),
+                        uq.CandidatePrimitiveIndex(),
+                        uq.CandidateTriangleBarycentrics(),
+                        0.25f,
+                        false))
+                    {
+                        uq.CommitNonOpaqueTriangleHit();
+                    }
                 }
             }
         }
+        if (uq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return false;
+        if (RageReadSecondaryRoomId(uq.CommittedInstanceIndex()) != 0u)
+            return true;
+        tMin = uq.CommittedRayT() + 0.02f;
     }
-    return (uq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        && (RageReadSecondaryRoomId(uq.CommittedInstanceIndex()) != 0u);
+    return false;
 }
 
 inline bool GlassOriginIsInSealedMloRoom(float3 originW)
@@ -2353,47 +2390,44 @@ inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 glassN, bool camI
 {
     if (!camInMlo)
         return false;
-    // Also verify the reflective `+glassN` side of the pane sits under an MLO ceiling (skipping
-    // `0x1000` MLO portal quads & `0x4000` glass panes so double-glazed doors don't self-stop).
-    RayDesc fray;
-    fray.Origin = glassPosW + glassN * 0.08f;
-    fray.Direction = glassN;
-    fray.TMin = 0.0f;
-    fray.TMax = 6.0f;
+    // Camera is inside a sealed MLO room: the camera-facing reflective side of `glassPosW` is
+    // inside that same MLO room unless the line-of-sight from `camera.PosW` to `glassPosW` crosses
+    // a `0x1000` MLO portal (e.g. looking out an open doorway at an outdoor car windshield).
+    // Never shoot `6 m` along curved prop normals `glassN`, which punched through indoor floors
+    // on curved floor props (e.g. `ch2-sarc0001` clear water pitcher) and leaked outdoor cyan sky!
+    float3 camPos = g_Const.ptConsts.camera.PosW;
+    float3 toGlass = glassPosW - camPos;
+    float dist = length(toGlass);
+    if (dist <= 0.05f)
+        return true;
+    RayDesc pray;
+    pray.Origin = camPos;
+    pray.Direction = toGlass / dist;
+    pray.TMin = 0.01f;
+    pray.TMax = max(dist - 0.04f, 0.02f);
 #if DARNER_DXR12_OMM
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> fq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
 #else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> fq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
 #endif
-    fq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xC8u, fray);
-    while (fq.Proceed())
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_FORCE_NON_OPAQUE, 0xFFu, pray);
+    bool crossedPortal = false;
+    while (pq.Proceed())
     {
-        if (fq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint candRoute = RageRouteIndex(
-                fq.CandidateInstanceContributionToHitGroupIndex(),
-                fq.CandidateGeometryIndex());
-            uint w0 = t_RageRouting.Load(candRoute * 116u);
-            if ((w0 & 0x5000u) == 0u)
+                pq.CandidateInstanceContributionToHitGroupIndex(),
+                pq.CandidateGeometryIndex());
+            if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
             {
-                [branch] if (RageAlphaTest(
-                    fq.CandidateInstanceID(),
-                    fq.CandidateInstanceContributionToHitGroupIndex(),
-                    fq.CandidateGeometryIndex(),
-                    fq.CandidatePrimitiveIndex(),
-                    fq.CandidateTriangleBarycentrics(),
-                    0.25f,
-                    false))
-                {
-                    fq.CommitNonOpaqueTriangleHit();
-                }
+                crossedPortal = true;
+                pq.Abort();
+                break;
             }
         }
     }
-    float stepD = (fq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        ? max(0.08f, fq.CommittedRayT() - 0.15f)
-        : 6.0f;
-    return GlassRayHitsMloShell(glassPosW + glassN * stepD, float3(0.0f, 0.0f, 1.0f), 16.0f);
+    return !crossedPortal;
 }
 
 // RTXPT v2 Native Path-Traced Forward Glass Reflection Pass (`V2GlassReflCS`).

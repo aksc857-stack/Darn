@@ -443,6 +443,11 @@ impl<'a> V2Heap<'a> {
     }
 
     #[inline]
+    pub(crate) fn plain_cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.views.plain_cpu(slot)
+    }
+
+    #[inline]
     pub(crate) fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.views.seen_gpu(slot)
     }
@@ -1441,6 +1446,42 @@ pub(crate) fn latest_decoded_view() -> Option<DecodedView> {
     })
 }
 
+/// Zero-clears a 2D texture UAV (`R32_UINT` / `R8G8_UNORM` / `R11G11B10_FLOAT` / `RGBA16F` / `RGBA32F`)
+/// using a ring of 16 reserved scratch slots in `Views::seen` + `Views::plain`.
+/// Caller must ensure `res` is in `UNORDERED_ACCESS` state.
+pub(crate) fn clear_tex2d_uav_zero(
+    list: &V2List<'_>,
+    res: &ID3D12Resource,
+    fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    is_uint: bool,
+) {
+    static CLEAR_RING: OnceLock<u32> = OnceLock::new();
+    static CLEAR_CURSOR: AtomicU32 = AtomicU32::new(0);
+    let heap = V2Heap::new(list.views());
+    let base = *CLEAR_RING.get_or_init(|| heap.alloc(16).expect("RTXPT v2 UAV clear ring"));
+    let slot = base + (CLEAR_CURSOR.fetch_add(1, Ordering::Relaxed) & 15);
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+    let dev = list.device();
+    // SAFETY: valid device, resource, and reserved descriptor slots in `seen` and `plain`.
+    unsafe {
+        dev.CreateUnorderedAccessView(res, None, Some(&desc), heap.cpu(slot));
+        dev.CreateUnorderedAccessView(res, None, Some(&desc), heap.plain_cpu(slot));
+        list.raw().SetDescriptorHeaps(&[Some(heap.raw().clone())]);
+        if is_uint {
+            list.raw().ClearUnorderedAccessViewUint(heap.gpu(slot), heap.plain_cpu(slot), res, &[0u32; 4], &[]);
+        } else {
+            list.raw().ClearUnorderedAccessViewFloat(heap.gpu(slot), heap.plain_cpu(slot), res, &[0.0f32; 4], &[]);
+        }
+    }
+    list.keep(res);
+}
+
 /// Compatibility shim mapping Classic `crate::dlss::rr::*` helpers directly onto Native's `render/rr.rs`.
 pub(crate) mod rr_compat {
     use super::*;
@@ -1487,8 +1528,22 @@ pub(crate) mod rr_compat {
             latest_gbuffer_mrt6(depth_title as u64)
         }
 
-        pub(crate) fn latest_depth_for(_render: [u32; 2], _max_age: u64) -> Option<ID3D12Resource> {
-            latest_gbuffer_mrt6(0).map(|g| g.depth.resource.clone())
+        pub(crate) fn latest_depth_for(render: [u32; 2], max_age: u64) -> Option<ID3D12Resource> {
+            let now = presented_frame();
+            let hit = latest_gbuffer_mrt6_for_size(render).or_else(|| latest_gbuffer_mrt6(0))?;
+            if max_age > 0 && now > 0 && now.abs_diff(hit.frame) > max_age {
+                return None;
+            }
+            Some(hit.depth.resource.clone())
+        }
+
+        pub(crate) fn latest_depth_tex_for(render: [u32; 2], max_age: u64) -> Option<Arc<Tex>> {
+            let now = presented_frame();
+            let hit = latest_gbuffer_mrt6_for_size(render).or_else(|| latest_gbuffer_mrt6(0))?;
+            if max_age > 0 && now > 0 && now.abs_diff(hit.frame) > max_age {
+                return None;
+            }
+            Some(hit.depth.clone())
         }
 
         pub(crate) fn slot_resource(bound: &NativeGbufMrt6, slot: usize) -> usize {
@@ -1505,9 +1560,14 @@ pub(crate) mod rr_compat {
             pub(crate) size: u32,
         }
 
-        pub(crate) fn latest_surface(_max_age: u64) -> Option<(ID3D12Resource, ID3D12Resource, f32)> {
-            crate::render::rr::latest_water_for_v2()
+        pub(crate) fn latest_surface(max_age: u64) -> Option<(ID3D12Resource, ID3D12Resource, f32)> {
+            crate::render::rr::latest_water_for_v2(max_age, presented_frame())
                 .map(|(s, d, bias)| (s.resource.clone(), d.resource.clone(), bias))
+        }
+
+        pub(crate) fn latest_surface_texs(max_age: u64) -> Option<(Arc<Tex>, Arc<Tex>)> {
+            crate::render::rr::latest_water_for_v2(max_age, presented_frame())
+                .map(|(s, d, _)| (s, d))
         }
 
         pub(crate) fn latest_frame_gpu(_max_age: u64) -> Option<FrameGpu> {
@@ -1522,8 +1582,13 @@ pub(crate) mod rr_compat {
     pub(crate) mod glass {
         use super::*;
 
-        pub(crate) fn latest_layer(_max_age: u64, _render: [u32; 2]) -> Option<ID3D12Resource> {
-            crate::render::rr::latest_glass_for_v2().map(|t| t.resource.clone())
+        pub(crate) fn latest_layer(max_age: u64, render: [u32; 2]) -> Option<ID3D12Resource> {
+            crate::render::rr::latest_glass_for_v2(max_age, presented_frame(), render)
+                .map(|t| t.resource.clone())
+        }
+
+        pub(crate) fn latest_layer_tex(max_age: u64, render: [u32; 2]) -> Option<Arc<Tex>> {
+            crate::render::rr::latest_glass_for_v2(max_age, presented_frame(), render)
         }
     }
 

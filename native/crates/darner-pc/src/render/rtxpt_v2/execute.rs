@@ -6142,7 +6142,7 @@ pub(crate) fn record_water_reflections(
             write_null_raw_srv(device, slot_cpu(i));
         }
         for i in 0..MAT_TABLES_COUNT {
-            if i == 8 || i == 10 || i == 11 {
+            if i == 8 || i == 10 || i == 11 || i == 18 {
                 write_null_tex2d_srv(device, slot_cpu(mat_off + i));
             } else if i == 12 {
                 write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(mat_off + i));
@@ -6786,7 +6786,7 @@ pub(crate) fn record_glass_reflections(
             write_null_uav_buf(device, slot_cpu(uav_off + u));
         }
         for m in 0..MAT_TABLES_COUNT {
-            if m == 8 || m == 10 || m == 11 {
+            if m == 8 || m == 10 || m == 11 || m == 18 {
                 write_null_tex2d_srv(device, slot_cpu(mat_off + m));
             } else if m == 12 {
                 write_null_tex3d_srv_fmt(device, DXGI_FORMAT_R16_FLOAT, slot_cpu(mat_off + m));

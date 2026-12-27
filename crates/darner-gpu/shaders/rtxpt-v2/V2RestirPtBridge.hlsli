@@ -812,7 +812,7 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
     sd.faceNCorrected = faceN;
     sd.N = mat.normalW;
     float termK = (mat.translucency > 0.0f || mat.matId == 6u) ? 0.0f : ((mat.matId == 29u) ? 0.10f : 0.03f);
-    sd.SetGeometryNormalAndShadowTerminatorK(faceN, termK);
+    sd.SetGeometryNormalAndShadowTerminatorK((mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : faceN, termK);
     sd.SetTangentW(float4(perp_stark(sd.N), 1.0f));
     sd.AdjustShadingNormalAndComputeTangentSpace(true, true);
     sd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, max(max(abs(posW.x), max(abs(posW.y), abs(posW.z))), 4.0f));

@@ -606,7 +606,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    let mut used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    if v2_enabled {
+        // Ensure water surface/depth and forward glass layer are in `Layout::Home` before
+        // `finalize_rr_guides` (`V2FinalizeRrGuidesCS`) samples them inside the aside command list.
+        if let Some((wt, wd, _)) = rr::latest_water_for_v2(6, 0) {
+            used.push(wt);
+            used.push(wd);
+        }
+        if let Some(gl) = rr::latest_glass_for_v2(6, 0, render) {
+            used.push(gl);
+        }
+    }
     let mut done = Err("no list to be had".to_owned());
     let mut neural = None;
     let mut inputs = None;

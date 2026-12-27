@@ -250,6 +250,17 @@ inline float3 RageEvalIridescenceFresnel(
     return lerp(F_schlick, F_irid, iridFactor);
 }
 
+// Branchless Duff et al. orthonormal basis for dual-normal `DARNER_BSDF_CLASS_WETCOAT`
+// (evaluates flat `N_wet` top water-film specular coat independently of 3D `N_base` substrate!).
+inline void DarnerBuildCoatBasis(float3 n, out float3 t, out float3 b)
+{
+    float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n.z);
+    float bb = n.x * n.y * a;
+    t = float3(1.0f + s * n.x * n.x * a, s * bb, -s * n.x);
+    b = float3(bb, s + n.y * n.y * a, -n.y);
+}
+
 struct DarnerFalcorBSDF
 {
     FalcorBSDF base;
@@ -273,7 +284,8 @@ struct DarnerFalcorBSDF
         float3 V,
         const StandardBSDFData data,
         float eta,
-        float3 inNHeadLocal = float3(0.0f, 0.0f, 1.0f))
+        float3 inNHeadLocal = float3(0.0f, 0.0f, 1.0f),
+        float inCoatNdotV = -1.0f)
     {
         base.__init(shadingFlags, N, V, data, eta);
         darnerClass = DarnerGetShadingClass(shadingFlags);
@@ -342,7 +354,7 @@ struct DarnerFalcorBSDF
                 coatSpec.alpha = max(rCoat * rCoat, 0.001f);
                 coatSpec.activeLobes = activeLobes;
 
-                float nDotV = saturate(dot(N, V));
+                float nDotV = (inCoatNdotV >= 0.0f) ? saturate(inCoatNdotV) : saturate(dot(N, V));
                 float om = 1.0f - nDotV;
                 float om2 = om * om;
                 float fCoatV = cF0 + (1.0f - cF0) * (om2 * om2 * om);
@@ -401,13 +413,31 @@ struct DarnerFalcorBSDF
     void __init(const ShadingData shadingData, const StandardBSDFData data)
     {
         float3 nhLocal = float3(0.0f, 0.0f, 1.0f);
-        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_HAIR)
+        float coatNdotV = -1.0f;
+        uint cls = DarnerGetShadingClass(shadingData.shadingFlags);
+        if (cls == DARNER_BSDF_CLASS_HAIR)
         {
             nhLocal = normalize(shadingData.ToLocal(shadingData.faceNCorrected));
             if (!all(isfinite(nhLocal)))
                 nhLocal = float3(0.0f, 0.0f, 1.0f);
         }
-        __init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta(), nhLocal);
+        else if (cls == DARNER_BSDF_CLASS_WETCOAT)
+        {
+            // Exact retail `05a8a301`: `shadingData.GeometryNormal()` carries `N_wet` (`GBuffer5`)
+            // while `shadingData.N` preserves untouched 3D `N_base` (`GBuffer1`) for submerged POM!
+            float3 nWetW = shadingData.GeometryNormal();
+            float nwLen2 = dot(nWetW, nWetW);
+            if (nwLen2 > 1e-6f)
+            {
+                nWetW *= rsqrt(nwLen2);
+                coatNdotV = saturate(dot(nWetW, shadingData.V));
+                float3 nc = shadingData.ToLocal(nWetW);
+                float ncLen2 = dot(nc, nc);
+                if (ncLen2 > 1e-6f && all(isfinite(nc)))
+                    nhLocal = nc * rsqrt(ncLen2);
+            }
+        }
+        __init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta(), nhLocal, coatNdotV);
     }
 
     static DarnerFalcorBSDF make(const ShadingData shadingData, const StandardBSDFData data)
@@ -657,38 +687,51 @@ struct DarnerFalcorBSDF
         }
         if (DarnerIsCoatClass(darnerClass) && pCoatSpec > 0.0f)
         {
-            if (min(wi.z, wo.z) < kMinCosTheta)
-                return float4(0.0f, 0.0f, 0.0f, 0.0f);
-            // Exact `05a8a301`/`ebc77e1c` water-film, `TL_PS_PBR_MATERIAL_EYE` cornea, and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
+            // Exact `05a8a301`/`ebc77e1c` dual-normal water-film (`N_wet` for coat & Fresnel,
+            // untouched 3D `N_base` for submerged substrate!), `TL_PS_PBR_MATERIAL_EYE` cornea,
+            // and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
             float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
-            float3 h = normalize(wi + wo);
-            float cosT1 = saturate(dot(wo, h));
-            float om = saturate(1.0f - cosT1);
-            float om2 = om * om;
-            float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
-            float tCoatSpec = 1.0f - fCoat * darnerAux;
-            float tCoatDiff = tCoatSpec;
+            float3 wiC = wi;
+            float3 woC = wo;
             if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
             {
-                // Exact two-interface air-water diffuse transmission (`ebc77e1cefd43d5f:0x005668..0x005ddc`):
-                // light enters the flat water film at `NoL` and exits toward camera at `NoV` (curing
-                // +33% grazing puddle diffuse washout over submerged drain grates!).
-                float omV = saturate(1.0f - wi.z);
-                float omV2 = omV * omV;
-                float fV = cF0 + (1.0f - cF0) * (omV2 * omV2 * omV);
-                float omL = saturate(1.0f - wo.z);
-                float omL2 = omL * omL;
-                float fL = cF0 + (1.0f - cF0) * (omL2 * omL2 * omL);
-                tCoatDiff = (1.0f - fV * darnerAux) * (1.0f - fL * darnerAux);
+                float3 tC, bC;
+                DarnerBuildCoatBasis(nHeadLocal, tC, bC);
+                wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
+                woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
             }
+            if (min(wiC.z, woC.z) < kMinCosTheta)
+                return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
             float3 diffuse = 0.0f;
-            float3 specular = 0.0f;
-            if (base.pDiffuseReflection > 0.0f)
-                diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
-            if (base.pSpecularReflection > 0.0f)
-                specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoatSpec * iridScaleS);
-            specular += darnerAux * coatSpec.eval(wi, wo);
+            float3 specular = darnerAux * coatSpec.eval(wiC, woC);
+            if (min(wi.z, wo.z) >= kMinCosTheta)
+            {
+                float3 h = normalize(wi + wo);
+                float cosT1 = saturate(dot(wo, h));
+                float om = saturate(1.0f - cosT1);
+                float om2 = om * om;
+                float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
+                float tCoatSpec = 1.0f - fCoat * darnerAux;
+                float tCoatDiff = tCoatSpec;
+                if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+                {
+                    // Exact two-interface air-water diffuse transmission (`ebc77e1cefd43d5f:0x005668..0x005ddc`):
+                    // evaluated against `N_wet` (`wiC.z = dot(V, N_wet)`, `woC.z = dot(L, N_wet)`).
+                    float omV = saturate(1.0f - wiC.z);
+                    float omV2 = omV * omV;
+                    float fV = cF0 + (1.0f - cF0) * (omV2 * omV2 * omV);
+                    float omL = saturate(1.0f - woC.z);
+                    float omL2 = omL * omL;
+                    float fL = cF0 + (1.0f - cF0) * (omL2 * omL2 * omL);
+                    tCoatDiff = (1.0f - fV * darnerAux) * (1.0f - fL * darnerAux);
+                }
+
+                if (base.pDiffuseReflection > 0.0f)
+                    diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
+                if (base.pSpecularReflection > 0.0f)
+                    specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoatSpec * iridScaleS);
+            }
             return float4(diffuse + specular, Average(specular));
         }
         if (darnerClass == DARNER_BSDF_CLASS_SHEEN || darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
@@ -866,6 +909,17 @@ struct DarnerFalcorBSDF
         }
         if ((darnerClass == DARNER_BSDF_CLASS_SKIN || DarnerIsCoatClass(darnerClass) || darnerClass == DARNER_BSDF_CLASS_HAZE) && pCoatSpec > 0.0f)
         {
+            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            {
+                float3 tC, bC;
+                DarnerBuildCoatBasis(nHeadLocal, tC, bC);
+                float3 wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
+                float3 woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
+                if (min(wiC.z, woC.z) < kMinCosTheta)
+                    return 0.0f;
+                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? base.evalPdf(wi, wo) : 0.0f;
+                return pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wiC, woC);
+            }
             return pBaseScale * base.evalPdf(wi, wo) + pCoatSpec * coatSpec.evalPdf(wi, wo);
         }
         return base.evalPdf(wi, wo);
@@ -981,9 +1035,24 @@ struct DarnerFalcorBSDF
             float sPdf = 0.0f;
             float3 sWeight = 0.0f;
             float sLobeP = 0.0f;
-            if (!coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample))
-                return false;
-            pdf = pCoatSpec * sPdf + pBaseScale * base.evalPdf(wi, wo);
+            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            {
+                float3 tC, bC;
+                DarnerBuildCoatBasis(nHeadLocal, tC, bC);
+                float3 wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
+                float3 woC = float3(0.0f, 0.0f, 0.0f);
+                if (wiC.z < kMinCosTheta || !coatSpec.sample(wiC, woC, sPdf, sWeight, lobe, sLobeP, sSample) || woC.z < kMinCosTheta)
+                    return false;
+                wo = tC * woC.x + bC * woC.y + nHeadLocal * woC.z;
+                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? base.evalPdf(wi, wo) : 0.0f;
+                pdf = pCoatSpec * sPdf + pBaseScale * bPdf;
+            }
+            else
+            {
+                if (!coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample))
+                    return false;
+                pdf = pCoatSpec * sPdf + pBaseScale * base.evalPdf(wi, wo);
+            }
             lobeP = pCoatSpec * sLobeP;
         }
         else
@@ -1004,9 +1073,22 @@ struct DarnerFalcorBSDF
             float bLobeP = 0.0f;
             if (!base.sample(wi, wo, bPdf, bWeight, lobe, bLobeP, bSample))
                 return false;
-            pdf = (pCoatSpec > 0.0f)
-                ? (pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wi, wo))
-                : (sheenUniP * inv2Pi + keepP * bPdf);
+            if (pCoatSpec > 0.0f && darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            {
+                float3 tC, bC;
+                DarnerBuildCoatBasis(nHeadLocal, tC, bC);
+                float3 wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
+                float3 woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
+                if (min(wiC.z, woC.z) < kMinCosTheta)
+                    return false;
+                pdf = pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wiC, woC);
+            }
+            else
+            {
+                pdf = (pCoatSpec > 0.0f)
+                    ? (pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wi, wo))
+                    : (sheenUniP * inv2Pi + keepP * bPdf);
+            }
             lobeP = keepP * bLobeP;
         }
         if (!(pdf > 1e-6f))

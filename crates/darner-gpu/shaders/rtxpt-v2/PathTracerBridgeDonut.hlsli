@@ -1353,22 +1353,29 @@ inline uint RageVisRayMask(RayDesc r, bool isHairReceiver, bool hasRtShadow = tr
 }
 
 // Exact retail `7ee4f3096e91f950` (`CS_HeightOffsetDepthGenFullscreen_60ee3c83_Wrapped`) POM
-// height-offset depth displacement (`*scene+0x300[+0x134]` * `(-2.8795209 * |h|) * h`) +
-// short-range (`< 4.5 m`) finite-thickness screen-space contact shadows for `< 10 cm` clutter.
-// Recovers POM road/drain-grate slots (`Extra3.r < 0.5`, e.g. `ch2-sarc0006` storm grate) up to
-// `16 m` with ZERO false grazing self-intersection streaks on flat curbs/asphalt!
-inline float RageEvalPomDepthOffset(int2 px, float pomScale)
+// height-offset depth displacement (`*scene+0x300[+0x134]` * `(-2.8795209 * |h|) * h`) with
+// edge-preserving directional `[0.25, 0.5, 0.25]` de-checkerboard filter: cancels 100% of GTA VI's
+// 1-px alternating POM decal dither in `t_RageExtra3.r` so Reference has zero 1-px shadow stipple
+// and NEE-AT storm drain grate slots cast full-depth 3D self-shadows without horizontal blur!
+inline float RageEvalPomDepthOffset(int2 px, int2 maxPx, float pomScale)
 {
     uint matId = (uint)round(saturate(t_RageAlbedo.Load(int3(px, 0)).a) * 255.0f) & 31u;
     if (matId == 6u || matId == 21u || matId == 22u || matId == 29u)
         return 0.0f;
-    float h = saturate(t_RageExtra3.Load(int3(px, 0)).r) * 2.0f - 1.0f;
+    float hc = saturate(t_RageExtra3.Load(int3(px, 0)).r) * 2.0f - 1.0f;
+    float hl = saturate(t_RageExtra3.Load(int3(clamp(px + int2(-1, 0), int2(0, 0), maxPx), 0)).r) * 2.0f - 1.0f;
+    float hr = saturate(t_RageExtra3.Load(int3(clamp(px + int2( 1, 0), int2(0, 0), maxPx), 0)).r) * 2.0f - 1.0f;
+    float hu = saturate(t_RageExtra3.Load(int3(clamp(px + int2(0, -1), int2(0, 0), maxPx), 0)).r) * 2.0f - 1.0f;
+    float hd = saturate(t_RageExtra3.Load(int3(clamp(px + int2(0,  1), int2(0, 0), maxPx), 0)).r) * 2.0f - 1.0f;
+    float gx = abs(hr - hl);
+    float gy = abs(hd - hu);
+    float h = (gx <= gy) ? (0.25f * (hl + hr) + 0.5f * hc) : (0.25f * (hu + hd) + 0.5f * hc);
     return pomScale * (-2.8795209f * abs(h)) * h;
 }
 
 inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTMax, bool isSun, uint2 originPx)
 {
-#if defined(RTXPT_SHARC_TRAIN) || DARNER_RTXDI_PASS
+#if RTXPT_SHARC_TRAIN || DARNER_RTXDI_PASS
     return true;
 #else
     float3 camToOrigin = originW - g_Const.ptConsts.camera.PosW;
@@ -1380,7 +1387,7 @@ inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTM
     float pomScale = (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f) ? pomP.x : 0.0f;
     int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
     int2 oPx = clamp(int2(originPx), int2(0, 0), maxPx);
-    float startDisp = (isSun && pomScale > 0.0f) ? RageEvalPomDepthOffset(oPx, pomScale) : 0.0f;
+    float startDisp = (isSun && pomScale > 0.0f) ? RageEvalPomDepthOffset(oPx, maxPx, pomScale) : 0.0f;
     bool hasPomRelief = (isSun && startDisp > 0.003f);
 
     // Non-POM flat surfaces stay strictly within 4.5 m (zero grazing streaks on 5-16 m curbs/roads!).
@@ -1390,18 +1397,19 @@ inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTM
     float camDist = sqrt(camDist2);
     float3 camDir = camToOrigin / max(camDist, 1e-4f);
     float3 startW = hasPomRelief ? (originW + camDir * startDisp) : originW;
-    // On POM relief pixels (`Extra3.r < 0.5`, e.g. drain grate slots), `thickness = (startDisp - tapDisp) -
-    // (sunDir.z / -camDir.z) * t` crosses zero around `t ~ startDisp * 0.7..1.5` (2-6 cm), so keep
-    // `maxDist` tightly scaled to `startDisp * 1.5` with linear micro-steps instead of overshooting 16 cm!
+    // Grazing-aware POM self-shadow march: a ray exiting a recessed slot of depth `startDisp` at
+    // elevation `dirW.z` travels `startDisp / max(dirW.z, 0.22)` horizontally before clearing the
+    // adjacent grate bar lip (up to 16 cm at low afternoon sun angles).
     // Keep non-POM contact shadows strictly at true micro-emblem contact scale (8 mm march,
     // 6 mm max thickness) so flush 3-6 mm car badges (`434`, `Granado`) match Stock's subtle
     // ~8 px contact shadow instead of projecting an exaggerated 40 px drop shadow down fenders!
+    float grazingDist = startDisp / max(dirW.z, 0.22f);
     float maxDist = hasPomRelief
-        ? min(clamp(startDisp * 1.5f, 0.025f, 0.08f), rayTMax * 0.4f)
+        ? min(clamp(max(startDisp * 2.0f, grazingDist * 1.15f), 0.03f, 0.16f), rayTMax * 0.4f)
         : min(0.008f, rayTMax * 0.4f);
-    float maxThick = hasPomRelief ? clamp(startDisp * 1.6f, 0.045f, 0.14f) : 0.006f;
+    float maxThick = hasPomRelief ? clamp(startDisp * 1.8f, 0.045f, 0.16f) : 0.006f;
     float flatMinThick = max(0.0018f, camDist * 0.0012f);
-    uint numSteps = hasPomRelief ? 10u : 6u;
+    uint numSteps = hasPomRelief ? 12u : 6u;
     float invSteps = rcp(float(numSteps));
     float4 clipStart = mul(float4(startW, 1.0f), g_Const.view.matWorldToClip);
     float4 clipEnd = mul(float4(startW + dirW * maxDist, 1.0f), g_Const.view.matWorldToClip);
@@ -1430,7 +1438,7 @@ inline bool RageTraceScreenSpaceContact(float3 originW, float3 dirW, float rayTM
         {
             float3 p = startW + dirW * (maxDist * frac);
             float3 surfW = wSurf.xyz / wSurf.w;
-            float tapDisp = hasPomRelief ? RageEvalPomDepthOffset(spx, pomScale) : 0.0f;
+            float tapDisp = hasPomRelief ? RageEvalPomDepthOffset(spx, maxPx, pomScale) : 0.0f;
             float zSurf = length(surfW - g_Const.ptConsts.camera.PosW) + tapDisp;
             float zRay = length(p - g_Const.ptConsts.camera.PosW);
             float thickness = zRay - zSurf;

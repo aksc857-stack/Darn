@@ -301,12 +301,11 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         float nz10 = nz4 * nz4 * nz2;
         puddleFactor = smoothstep(0.99f, 1.00f, nz10 * wetCoat);
     }
-    if (puddleFactor > 0.004f && !isEye && !isSkin && !isHair)
-    {
-        // Only flatten toward `nWet` on actual standing puddles (`puddleFactor`), keeping crisp
-        // `N_base` grate/asphalt bump detail on damp edges (retail `ebc77e1c:0x0003a0..0x0003b4`)!
-        n = normalize(lerp(n, nWet, puddleFactor));
-    }
+    // Exact retail `05a8a301c0003780` dual-normal wetness: NEVER overwrite `N_base` (`n`, GBuffer1)
+    // with `nWet` (`GBuffer5`)! Submerged 3D POM storm drain grates & rough asphalt keep their full
+    // 3D `N_base` for substrate diffuse/specular, while `nWet` is carried separately into
+    // `ShadingData::GeometryNormal()` (`m.hairHeadNormalW`) exclusively for the top `F0 = 0.02`
+    // water-film specular coat & Fresnel transmission inside `DarnerFalcorBSDF`!
 
     float effRough = rawRough;
     float3 effF0 = f0;
@@ -636,6 +635,7 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
         m.darnerAux = wetCoat;
         m.darnerParam6 = clamp(rWet, 0.032f, 1.0f);
+        nHeadOut = nWet;
     }
 
     // Exact retail `017e20bf` (`matId 9/23/25` `RETROREFLECTION`) & `c486b5b0` (`matId 3` `IRIDESCENCE`):

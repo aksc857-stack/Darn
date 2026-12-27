@@ -525,6 +525,13 @@ impl Views {
         self.seen.at(slot)
     }
 
+    /// Non-shader-visible CPU descriptor handle inside `Views::plain` at `slot`
+    /// (required by `ClearUnorderedAccessViewUint` / `ClearUnorderedAccessViewFloat`).
+    #[inline]
+    pub(crate) fn plain_cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.plain.at(slot)
+    }
+
     /// GPU descriptor handle inside `Views::seen` at `slot`.
     #[inline]
     pub(crate) fn seen_gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {

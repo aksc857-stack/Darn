@@ -652,7 +652,13 @@ if (-not $NoUpload -and $ApiToken) {
                     }
                 }
                 if ($null -ne $uploaded) {
-                    $stages += @{ profile = $item.profile; shots = @($uploaded.url) }
+                    $stages += [PSCustomObject]@{
+                        profile = $item.profile
+                        final_key = [string]$uploaded.key
+                        flicker_key = ""
+                        diff_ref_key = ""
+                        diff_stock_key = ""
+                    }
                 }
             }
         }
