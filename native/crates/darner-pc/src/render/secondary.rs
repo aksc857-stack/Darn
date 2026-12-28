@@ -18,6 +18,8 @@ const PROOF: usize = 256 + 25 * 32;
 // Same layout as vipt_frame.hlsli. Fixed space per optional segment,
 // followed by seven counters per material (the last counts lit hit twos).
 const MAX_DEPTH: usize = 8;
+// Matches MAX_COMPARE in vipt_frame.hlsli. The optional list never crosses the fence to the CPU.
+pub(super) const MAX_COMPARE: u32 = 8192;
 const PATH_BYTES: usize = 256;
 const SEGMENT_WORDS: usize = PATH_BYTES / 4;
 const PATH_END: usize = PROOF + (MAX_DEPTH - 1) * PATH_BYTES;
@@ -137,7 +139,14 @@ struct Slot {
 
 impl Slot {
     fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 3]>, witness: Option<Arc<Witness>>, opaque: bool) -> Result<Self, String> {
-        let data = rays::own_buffer(device, MEASURED as u64 + u64::from(MAX_RECORDS) * if opaque { 16 } else { 1 })?;
+        // A bounded list of affected pixels only for same-frame depth controls.
+        let extra = if witness.as_ref().is_some_and(|w| w.steps > 1) {
+            u64::from(MAX_COMPARE) * 16
+        } else {
+            0
+        };
+        let records = u64::from(MAX_RECORDS) * if opaque { 16 } else { 1 };
+        let data = rays::own_buffer(device, MEASURED as u64 + records + extra)?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
@@ -354,6 +363,17 @@ impl Hold {
             return;
         }
         if self.frame % 60 == 0 {
+            if m.witness.steps > 1 {
+                let counts = &path[40..47];
+                if counts[0] > MAX_COMPARE || counts[0] != counts[1] || counts[6] != 0 {
+                    tracing::warn!("VIPT incomplete depth comparison frame={} counts={counts:?}", self.frame);
+                } else {
+                    tracing::info!(
+                        "VIPT resolved frame={} candidates/compared/one_to_two/two_to_full/over_1pct/over_10pct/errors={counts:?}",
+                        self.frame
+                    );
+                }
+            }
             for (step, segment) in path.chunks_exact(SEGMENT_WORDS).enumerate() {
                 tracing::info!(
                     "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/prior_lit/prior_dark/near0/near1/distinct_record/distinct_material/behind/both_ahead_outside={:?} depth={}",

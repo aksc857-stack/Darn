@@ -181,17 +181,28 @@ RWTexture2D<float> hitOut : register(u4);
 
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
-    if (any(id >= size)) return;
 #ifdef CONTROL
-    // A separate 5x5 resolve of the exact same frame, with only the one
-    // selected off-screen diffuse sample removed. Keep the denominator.
-    [branch] if (!orderOK.Load(0) || any(id >= 5)) return;
-    if (!snapshot.Load(76)) return;
-    uint2 selected = snapshot.Load2(80);
-    uint2 dest = id;
-    id = selected + dest - 2;
-    if (any(id >= size)) return;
+    [branch] if (!orderOK.Load(0)) return;
+    uint2 dest = id, selected = 0;
+    uint row = 0;
+    uint3 terms = 0;
+    if (id.x >= 8) {
+        // Extra groups resolve only the affected pixels. No color or
+        // guide from this comparison is ever used as an input to RR.
+        uint index = (id.x - 8) * 8 + id.y;
+        if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
+        row = compareRow(snapshot.Load(8),index);
+        uint4 data = snapshot.Load4(row);
+        id = uint2(data.x & 65535, data.x >> 16);
+        terms = data.yzw;
+    } else {
+        // The first group keeps the selected ray and 24 neighbours.
+        if (any(id >= 5) || !snapshot.Load(76)) return;
+        selected = snapshot.Load2(80);
+        id = selected + dest - 2;
+    }
 #endif
+    if (any(id >= size)) return;
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
     float dist = flags != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
@@ -217,7 +228,7 @@ void main(uint2 id : SV_DispatchThreadID) {
                 float3 term = w * (bounced.w < 0 ? 0 : bounced.rgb);
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                    if (all(id == selected)) {
+                    if (!row && all(id == selected)) {
                         // Depth two compares to one. Longer paths compare to
                         // the identical first two hits. Quantize once, like the
                         // real FP16 ray texture, after applying exposure.
@@ -262,6 +273,16 @@ void main(uint2 id : SV_DispatchThreadID) {
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
 #ifdef CONTROL
+        if (row) {
+            // Include the same screen samples, mirror and energy limiter
+            // as in the actual resolve. Pack in place for the next pass.
+            float3 base = light * preExposure;
+            float3 cap = max(color.rgb,0) * 0.8;
+            float3 one = color.rgb + min(base + a.rgb * firstRGB(terms),cap);
+            float3 two = color.rgb + min(base + a.rgb * secondRGB(terms),cap);
+            snapshot.Store3(row+4,packedRGB(min(one,65000),min(two,65000)));
+            return;
+        }
         // Retain the three terms needed to independently reconstruct the
         // two resolved colors, including the exposure and energy bound.
         if (all(id == selected)) {
@@ -279,6 +300,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
     }
 #ifdef CONTROL
+    if (row) return;
     id = dest;
 #endif
     colorOut[id] = color;

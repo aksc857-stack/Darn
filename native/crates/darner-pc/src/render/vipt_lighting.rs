@@ -345,8 +345,9 @@ impl Slot {
     }
 }
 
-/// Diagnostic only. Two 5×5 passes read back the difference caused by
-/// one off-screen sample and check all four guides before NGX sees them.
+/// Diagnostic only. Check the impact of one ray and the four guides in
+/// a 5×5 region. For longer paths, additional groups compare all affected
+/// pixels up to MAX_COMPARE, keeping just the aggregate counts.
 struct Control {
     trace: passes::Pass,
     resolve: passes::Pass,
@@ -382,13 +383,14 @@ impl Control {
             turn(list, t, Is::Home, Is::Written);
         }
         let buffers = &sample.buffers[..2];
-        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1, 1]);
+        let pixels = if sample.params[3] >> 2 > 1 { secondary::MAX_COMPARE } else { 0 };
+        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
         rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
         for &(t, _) in both.iter().flatten() {
             turn(list, t, Is::Written, Is::Read);
         }
-        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1, 1]);
+        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1 + pixels.div_ceil(25), 1]);
         for &(t, _) in both.iter().flatten() {
             turn(list, t, Is::Read, Is::Home);
         }
@@ -399,6 +401,93 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_resolved_change_counts_towards_diffuse_coverage() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let device = &gpu.device;
+        let mut control = Control::new(device).unwrap();
+        let buffer = |n| rays::own_buffer(device, n).unwrap();
+        let texel = |format, data: &[u8]| {
+            let t = texture(device, [1, 1], format).unwrap();
+            let upload = buffer(256);
+            gpu.write_buffer(&upload, 0, data);
+            gpu.copy_rows(&t, &upload, format, [1, 1], 256, true);
+            t
+        };
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let hdr = texel(rgba, &[255; 4]);
+        let depth = texel(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+        let albedo = texel(rgba, &[255; 4]);
+        let spec = texel(rgba, &[0; 4]);
+        let normal = texel(rgba, &[255, 0, 0, 255]);
+        let surface = texel(rgba, &[0, 255, 15, 128]);
+        let mirror = texel(rgba, &[0; 4]);
+        let gate = buffer(32);
+        gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
+        // One opaque material, followed by one pair of FP16 RGB samples.
+        let first = secondary::MEASURED as u64 + 16;
+        let counts = 256 + 25 * 32 + 160;
+        let data = buffer(first + 16);
+        // SAFETY: both resources remain live through the synchronous runs.
+        let buffers = unsafe { [gate.GetGPUVirtualAddress(), data.GetGPUVirtualAddress()] };
+        let mut camera = [0; 20];
+        camera[..4].copy_from_slice(&[1, 1, 0, 1f32.to_bits()]);
+        camera[16] = 1f32.to_bits();
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let mut resolve = passes::Pass::new(device, shader, 20, 9, 5).unwrap();
+        let targets = |i: usize| if i == 4 { rr::FORMATS[3] } else { FLOAT };
+        let result: [_; 5] = std::array::from_fn(|i| texture(device, [1, 1], targets(i)).unwrap());
+        // RGB 0.125 -> 0.25 -> 0.5 changes the resolved pixel twice.
+        // RGB 1 -> 2 -> 4 is completely absorbed by the 80% energy cap.
+        for (one, two, last, expected) in [(0x3000u16, 0x3400u16, 0x3800u16, 1), (0x3c00, 0x4000, 0x4400, 0)] {
+            let ray = [last, last, last, 0xbc00].map(u16::to_le_bytes).concat();
+            let diffuse = texel(FLOAT, &ray);
+            let reads = [
+                Some((&hdr, rgba)),
+                Some((&depth, DXGI_FORMAT_R32_FLOAT)),
+                Some((&albedo, rgba)),
+                Some((&spec, rgba)),
+                Some((&normal, rgba)),
+                None,
+                Some((&surface, rgba)),
+                Some((&diffuse, FLOAT)),
+                Some((&mirror, rgba)),
+            ];
+            let row = [0, 0, one, one, one, two, two, two].map(u16::to_le_bytes).concat();
+            let mut initial = vec![0u8; first as usize + 16];
+            initial[8] = 1;
+            initial[counts] = 1;
+            initial[first as usize..].copy_from_slice(&row);
+            gpu.write_buffer(&data, 0, &initial);
+            let writes: [_; 5] = std::array::from_fn(|i| (&result[i], targets(i)));
+            let check: [_; 5] = std::array::from_fn(|i| (&control.targets[i], targets(i)));
+            let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { writes[i] } else { check[i - 5] }));
+            gpu.run(|list| {
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                for &(t, _) in both.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Written);
+                }
+                resolve.run(device, list, &camera, &reads, &writes, [1, 1]);
+                control.resolve.run_with(device, list, &camera, &reads, &check, &buffers, [2, 1]);
+                rays::barrier(list);
+                for &(t, _) in both.iter().flatten() {
+                    turn(list, t, Is::Written, Is::Read);
+                }
+                control.compare.run_with(device, list, &[0], &both, &[], &buffers, [2, 1]);
+                rays::barrier(list);
+                for &(t, _) in reads.iter().chain(&both).flatten() {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+            });
+            let read = gpu.read_buffer(&data, counts as u64, 32);
+            let words: Vec<_> = read.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
+            assert_eq!(words[..7], [1, 1, expected, expected, expected, expected, 0]);
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
     #[test]
     fn in_place_rebuild_keeps_the_allocation_but_reuse_does_not() {
         let top = |allocation| rays::Built {

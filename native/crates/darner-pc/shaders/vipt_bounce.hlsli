@@ -25,6 +25,7 @@ float2 continuationSample(uint2 pixel, uint step) {
 struct Continuation {
     float3 radiance;
 #ifdef PROOF_TRACE
+    float3 twoHits;
     bool selectHit;
     uint reached;
 #endif
@@ -106,6 +107,7 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
         float2 ndc = float2(dot(q,right)*scaleX, dot(q,up)*scaleY) / max(z,0.1) - jitter;
         bool outside = z < 0 || (z > 0.1 && any(abs(ndc) > 1));
         result.reached = step + 2;
+        if (!step) result.twoHits = result.radiance + term;
         if (replay) {
             saveSegment(at,step+2,hit,material,p,n,d,q,float3(ndc,z),c,
                 reflected,term,result.radiance,lit);

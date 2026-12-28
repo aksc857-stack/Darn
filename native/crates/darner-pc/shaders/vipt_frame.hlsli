@@ -9,6 +9,16 @@ static const uint PATH_BYTES = 256;
 static const uint METRICS = PATH + (MAX_DEPTH - 1) * PATH_BYTES;
 static const uint MATERIAL_IDS = METRICS + 512 * 28;
 
+// Diagnostic only. One row per pixel gaining off-screen energy after
+// hit one. The list follows the populated records in the private UAV.
+// The first segment's unused eight words hold the aggregate counts.
+static const uint COMPARE = PATH + 160;
+static const uint MAX_COMPARE = 8192;
+uint compareRow(uint records, uint index) { return MATERIAL_IDS + 16 * (records + index); }
+uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }
+float3 firstRGB(uint3 packed) { return f16tof32(packed & 65535); }
+float3 secondRGB(uint3 packed) { return f16tof32(packed >> 16); }
+
 uint metricRow(uint id) { return METRICS + id * 28; }
 
 // Verified layered materials (full_pt/colour.hlsli::layered). For each,

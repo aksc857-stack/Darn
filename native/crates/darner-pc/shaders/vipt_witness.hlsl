@@ -15,9 +15,39 @@ Texture2D<float> controlDistance : register(t9);
 ByteAddressBuffer orderOK : register(t0, space1);
 RWByteAddressBuffer snapshot : register(u0, space1);
 
+// Count material changes in the actual camera-space RR input. Ignore
+// differences of at most two FP16 steps from half conversion/rounding.
+void compareDepths(uint index) {
+    if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
+    uint4 data = snapshot.Load4(compareRow(snapshot.Load(8),index));
+    uint2 pixel = uint2(data.x & 65535, data.x >> 16);
+    float3 one = firstRGB(data.yzw), two = secondRGB(data.yzw);
+    float3 actual = resultColor[pixel].rgb;
+    uint unused;
+    uint3 a = f32tof16(max(one,0)), b = f32tof16(max(two,0)), c = f32tof16(max(actual,0));
+    if (!all(isfinite(one)) || !all(isfinite(two)) || !all(isfinite(actual)) ||
+        any(a > b + 2) || any(b > c + 2)) {
+        snapshot.InterlockedAdd(COMPARE+24,1,unused);
+        return;
+    }
+    snapshot.InterlockedAdd(COMPARE+4,1,unused);
+    if (any(b > a + 2)) snapshot.InterlockedAdd(COMPARE+8,1,unused);
+    if (any(c > b + 2)) {
+        snapshot.InterlockedAdd(COMPARE+12,1,unused);
+        const float3 weights = float3(0.2126,0.7152,0.0722);
+        float relative = dot(actual-two,weights) / max(0.001,dot(two,weights));
+        if (relative > 0.01) snapshot.InterlockedAdd(COMPARE+16,1,unused);
+        if (relative > 0.10) snapshot.InterlockedAdd(COMPARE+20,1,unused);
+    }
+}
+
 [numthreads(5,5,1)]
 void main(uint2 local : SV_DispatchThreadID) {
     [branch] if (!orderOK.Load(0)) return;
+    if (local.x >= 5) {
+        compareDepths((local.x - 5) * 5 + local.y);
+        return;
+    }
     if (!snapshot.Load(76)) return;
     uint2 pixel = snapshot.Load2(80) + local - 2;
     uint2 size = snapshot.Load2(192);

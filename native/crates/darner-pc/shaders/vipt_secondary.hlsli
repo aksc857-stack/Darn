@@ -160,6 +160,16 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
             snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
             snapshot.InterlockedAdd(64,1,previous);
         }
+        // Compare the same camera sample at depth one, two and the
+        // requested depth. A shadow at hit two may still have lit hits later.
+        if (steps > 1 && any(path.radiance > outgoing)) {
+            snapshot.InterlockedAdd(COMPARE,1,previous);
+            if (previous < MAX_COMPARE) {
+                uint xy = pixel.x | (pixel.y << 16);
+                uint3 terms = packedRGB(min(outgoing * pair.y,65000),min(path.twoHits * pair.y,65000));
+                snapshot.Store4(compareRow(records,previous),uint4(xy,terms));
+            }
+        }
         uint pick = (tick / 240) % 3;
         bool selectHit = steps ? path.selectHit : (!(mode & 2u) ||
             (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
