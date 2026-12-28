@@ -13,6 +13,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod event_room;
 mod fast_sim;
 pub mod first_person;
 mod instance_list;
@@ -123,6 +124,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         requests::install(base)?;
         uploads::install(base)?;
         object_room::install(base)?;
+        event_room::install(base)?;
         shared_shader::install(base)?;
         water_order::install(base)?;
     }
