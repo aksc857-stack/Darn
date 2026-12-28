@@ -431,7 +431,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | CONSOLE AND BUILD | menu `stats_game` | nat-f3 draws it; the row is nat-menu's |
 | RESOLUTION, DLSS, RAYS | menu `stats_picture` | nat-f3 draws it; the row is nat-menu's |
 | GPU TIME AND DRAWS | menu `stats_gpu` | nat-f3 draws it; the row is nat-menu's |
-| GPU TEMPERATURE | menu `stats_gpu_temp` | works, NVIDIA cards only (as in Darner). Whether it is shown or not, the log has a line "the card itself" every half minute: clocks, power, temperature, load, PCIe link and what holds the clock down. A card that works with 4 PCIe lanes or fewer gets a warning there, and F3 the line PCIE LANES |
+| GPU TEMPERATURE | menu `stats_gpu_temp` | works, NVIDIA cards only (as in Darner). Whether it is shown or not, the log has a line "the processor itself" with its clock and, for NVIDIA cards, a line "the card itself" every half minute: clocks, power, temperature, load, PCIe link and what holds the clock down. A card that works with 4 PCIe lanes or fewer gets a warning there, and F3 the line PCIE LANES |
 | GAME RAM AND VRAM | menu `stats_memory` | nat-f3 draws it; the row is nat-menu's |
 | CPU USE AND FREE RAM | menu `stats_cpu` | nat-f3 draws it; the row is nat-menu's |
 | PC SPECS (CPU, RAM, GPU) | menu `stats_specs` | nat-f3 draws it; the row is nat-menu's |

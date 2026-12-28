@@ -106,32 +106,76 @@ fn sticks(tables: &[u8]) -> Option<(u32, u32)> {
     (n > 0).then_some((fast, n))
 }
 
+/// One of Windows' counters, with a question of its own: an answer is the average since the question before.
+struct Counter([usize; 2]);
+
+impl Counter {
+    fn of(path: &str) -> Option<Counter> {
+        let (mut query, mut counter) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let path = ends(path);
+        // SAFETY: room for both, and a text with an end.
+        let good = unsafe {
+            PdhOpenQueryW(std::ptr::null(), 0, &mut query) == 0
+                && PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0
+                && PdhCollectQueryData(query) == 0
+        };
+        good.then_some(Counter([query as usize, counter as usize]))
+    }
+
+    fn next(&self) -> Option<f64> {
+        let [query, counter] = self.0;
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: the counter made above, which stays; one thread asks it.
+        unsafe {
+            let good = PdhCollectQueryData(query as _) == 0 && PdhGetFormattedCounterValue(counter as _, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut value) == 0;
+            (good && value.CStatus <= 1).then(|| value.Anonymous.doubleValue)
+        }
+    }
+}
+
+const PERFORMANCE: &str = r"\Processor Information(_Total)\% Processor Performance";
+
+/// Has the log say every half a minute how fast the processor goes: one that is held back by its power or its heat makes everything take longer, and no
+/// other line there tells that from a program with more to do.
+pub(super) fn for_the_log() {
+    let looks_on = || {
+        let usual = f64::from(fixed().megahertz) / 1000.0;
+        let Some(counter) = Counter::of(PERFORMANCE).filter(|_| usual > 0.0) else { return };
+        loop {
+            let looks: Vec<f64> = (0..6)
+                .filter_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    counter.next()
+                })
+                .collect();
+            if let Some(line) = speed(&looks, usual) {
+                tracing::info!("{line}");
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("pc-clock-log".into()).spawn(looks_on);
+}
+
+/// The log's line of some looks, in percent of the `usual` clock (GHz).
+fn speed(looks: &[f64], usual: f64) -> Option<String> {
+    let least = looks.iter().copied().reduce(f64::min)?;
+    let mean = looks.iter().sum::<f64>() / looks.len() as f64;
+    let clock = |percent: f64| usual * percent / 100.0;
+    Some(format!("the processor itself: {:.2} GHz where it worked, {:.2} at the slowest ({usual:.2} stand on it)", clock(mean), clock(least)))
+}
+
 /// How fast the processor goes now, in percent of what stands on it. The first question only begins the counting, on a thread of its own: Windows takes
 /// its time to load its counters.
 fn performance() -> Option<f64> {
-    static COUNTER: OnceLock<Option<[usize; 2]>> = OnceLock::new();
+    static COUNTER: OnceLock<Option<Counter>> = OnceLock::new();
     static BEGUN: OnceLock<()> = OnceLock::new();
     BEGUN.get_or_init(|| {
         let begin = || {
-            let (mut query, mut counter) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let path = ends(r"\Processor Information(_Total)\% Processor Performance");
-            // SAFETY: room for both, and a text with an end.
-            let good = unsafe {
-                PdhOpenQueryW(std::ptr::null(), 0, &mut query) == 0
-                    && PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0
-                    && PdhCollectQueryData(query) == 0
-            };
-            let _ = COUNTER.set(good.then_some([query as usize, counter as usize]));
+            let _ = COUNTER.set(Counter::of(PERFORMANCE));
         };
         let _ = std::thread::Builder::new().name("pc-clock".into()).spawn(begin);
     });
-    let &[query, counter] = COUNTER.get()?.as_ref()?;
-    let mut value = PDH_FMT_COUNTERVALUE::default();
-    // SAFETY: the counter made above, which stays; only the panels' thread asks it.
-    unsafe {
-        let good = PdhCollectQueryData(query as _) == 0 && PdhGetFormattedCounterValue(counter as _, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut value) == 0;
-        (good && value.CStatus <= 1).then(|| value.Anonymous.doubleValue)
-    }
+    COUNTER.get()?.as_ref()?.next()
 }
 
 /// The panel's lines; `memory`: the PC's, in bytes.
@@ -155,6 +199,20 @@ pub(super) fn lines(memory: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_how_fast_the_processor_goes() {
+        assert_eq!(speed(&[200.0, 100.0, 60.0], 2.0).unwrap(), "the processor itself: 2.40 GHz where it worked, 1.20 at the slowest (2.00 stand on it)");
+        assert_eq!(speed(&[], 2.0), None);
+        // This PC's own, after some work.
+        let counter = Counter::of(PERFORMANCE).expect("Windows' counter");
+        let began = std::time::Instant::now();
+        while began.elapsed().as_millis() < 1200 {
+            std::hint::spin_loop();
+        }
+        let percent = counter.next().expect("an answer");
+        assert!((5.0..1000.0).contains(&percent), "{percent}");
+    }
 
     #[test]
     fn names_are_short() {

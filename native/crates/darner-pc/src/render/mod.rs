@@ -142,6 +142,7 @@ mod tick;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
+pub(crate) mod wine;
 pub(crate) mod xess;
 mod work;
 #[cfg(test)]
