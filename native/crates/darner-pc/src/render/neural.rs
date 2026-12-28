@@ -566,6 +566,25 @@ struct Key {
     laid: bool,
 }
 
+impl Key {
+    /// Why it is made anew, after it was made for `before`. (Each time costs a frame of about a tenth of a second, and the log did not say whose doing
+    /// it was: with somebody at its rows it came forty times in a minute.)
+    fn why_anew(&self, before: Option<Key>) -> String {
+        let Some(before) = before else { return "for the first time, or after a pause".into() };
+        let changed = [
+            (self.size != before.size, "the picture's size"),
+            (self.format != before.format || self.hdr != before.hdr, "the picture's format"),
+            (self.work != before.work, "the size it works at"),
+            (self.passes != before.passes, "its passes"),
+            (self.laid != before.laid, "its colours or lights"),
+            // (Passes count there as well.)
+            (self.epoch != before.epoch && self.passes == before.passes, "its preset"),
+        ];
+        let names: Vec<&str> = changed.iter().filter(|c| c.0).map(|c| c.1).collect();
+        if names.is_empty() { "for the same as before".into() } else { format!("{} changed", names.join(", ")) }
+    }
+}
+
 struct Made {
     key: Key,
     /// One a pass, in their order.
@@ -846,8 +865,12 @@ pub(super) unsafe fn over(
         Some(made) => Ok(made),
         None => {
             // (Lists on their way keep the old one.)
-            s.made = None;
-            s.make(device, list, key, seen)
+            let why = key.why_anew(s.made.take().map(|made| made.key));
+            let made = s.make(device, list, key, seen);
+            if made.is_ok() {
+                tracing::info!("neural rendering: made anew: {why}");
+            }
+            made
         }
     };
     let done = made.and_then(|made| {
