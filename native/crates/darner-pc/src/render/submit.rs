@@ -572,6 +572,17 @@ impl Lists for Submission {
     }
 
     #[cfg(feature = "vipt")]
+    fn picture_mark(&self, number: usize, mark: super::recorder::lighting::Mark) -> bool {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        if pair.begun && !pair.sent && pair.kind == 0 {
+            pair.secondary.picture.push(mark);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "vipt")]
     fn secondary_build(&self, number: usize, build: super::recorder::secondary::Build) {
         let mut pairs = lock(&self.pairs);
         let pair = &mut pairs[number];

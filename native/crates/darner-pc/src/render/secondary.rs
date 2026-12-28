@@ -144,6 +144,9 @@ struct Slot {
     gate: ID3D12Resource,
     measurement: Option<Measurement>,
     kernels: Arc<[Kernel; 3]>,
+    // The RR list may be recorded before the producer finishes recording.
+    // Submission is the last safe place to test the complete input set.
+    ready: AtomicBool,
     built: Mutex<Option<[Build; 2]>>,
 }
 
@@ -227,6 +230,7 @@ impl Slot {
             kernels,
             sky,
             lamps,
+            ready: AtomicBool::new(false),
             built: Mutex::default(),
         })
     }
@@ -278,6 +282,7 @@ pub(crate) struct Build {
 
 #[derive(Default)]
 pub(crate) struct History {
+    picture: super::lighting::Window,
     last: Vec<Build>,
 }
 
@@ -319,6 +324,7 @@ impl History {
 #[derive(Default)]
 pub(crate) struct Commands {
     pub(crate) builds: Vec<Build>,
+    pub(crate) picture: Vec<super::lighting::Mark>,
     hold: Option<(usize, Hold)>,
 }
 
@@ -332,11 +338,17 @@ impl Commands {
     }
 
     pub(crate) fn execute(&self, history: &mut History) {
+        let mut fresh = true;
+        for mark in &self.picture {
+            fresh &= mark.queued(&mut history.picture);
+        }
         if let Some((at, hold)) = &self.hold {
             for b in &self.builds[..*at] {
                 history.built(*b);
             }
-            hold.queued(history);
+            if fresh || !hold.reader {
+                hold.queued(history);
+            }
             for b in &self.builds[*at..] {
                 history.built(*b);
             }
@@ -349,6 +361,7 @@ impl Commands {
 
     pub(crate) fn retire(&mut self) -> Option<Hold> {
         self.builds.clear();
+        self.picture.clear();
         self.hold.take().map(|(_, hold)| hold)
     }
 }
@@ -378,7 +391,7 @@ impl Hold {
         let current = history.current(self.frame, self.near);
         let mut captured = self.slot.built.lock().unwrap_or_else(|e| e.into_inner());
         if !self.reader {
-            *captured = current;
+            *captured = if self.slot.ready.load(Acquire) { current } else { None };
         } else if let Some([a, b]) = current
             && *captured == current
             && self
@@ -816,7 +829,7 @@ impl Frame {
     }
 
     fn claim(&mut self, frame: u64, near: [u64; 2]) -> bool {
-        if self.claimed || self.frame != frame || !self.sun || self.near != near {
+        if self.claimed || self.frame != frame || self.near != near {
             return false;
         }
         self.claimed = true;
@@ -892,6 +905,7 @@ impl State {
             m.accepted.store(false, Release);
             m.ordered.store(false, Release);
         }
+        slot.ready.store(false, Relaxed);
         *slot.built.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if !slot.gate([0; 8]) {
             return Err("could not reset secondary gate".into());
@@ -900,8 +914,8 @@ impl State {
     }
 
     pub(super) fn take(&mut self, r: &Renderer, frame: u64, near: [u64; 2], pair: usize, eye: [f32; 3]) -> Option<Sample> {
-        // RR can be recorded before the producer finishes recording Final
-        // Gather. Keep the writer reachable for that same list and frame.
+        // RR and the producer are recorded on different threads. Keep the
+        // writer reachable for sun and Final Gather on the same list.
         // The direct queue and the GPU header decide whether it may be read.
         let a = self.pending.as_mut()?;
         if self.async_top || !a.claim(frame, near) {
@@ -1126,6 +1140,7 @@ impl Recorder {
                 list.SetComputeRootShaderResourceView(2, from);
                 list.Dispatch(1, 1, 1);
                 p.exposure = source;
+                p.slot.ready.store(p.sun, Release);
             } else if hash == MATERIALS {
                 if !state.opaque {
                     return;
@@ -1210,6 +1225,7 @@ impl Recorder {
                 list.SetComputeRootDescriptorTable(6, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
                 list.Dispatch(1, 1, 1);
                 p.sun = true;
+                p.slot.ready.store(p.exposure != 0, Release);
                 if let Some([mask, copy]) = &p.slot.lamps
                     && let Some((from, a, bytes)) = self.secondary_raw(pipe, stage, 0, 25, 512)
                     && let Some((colors, b, len)) = self.secondary_raw(pipe, stage, 0, 27, 16)
@@ -1334,6 +1350,8 @@ mod tests {
             (52, false, true, 0),
             (53, true, false, 0),
             (54, false, false, 1),
+            (55, false, false, 0), // the sun or exposure was never recorded
+            (56, false, false, 1),
         ] {
             let slot = state.acquire(&gpu.device).unwrap();
             let hold = |reader| Hold {
@@ -1344,6 +1362,7 @@ mod tests {
             };
             let mut writer = Commands::default();
             let mut reader = Commands::default();
+            assert!(!slot.ready.load(Acquire));
             // The reader can be *recorded* first.
             assert!(reader.retain(hold(true)));
             writer.builds.push(Build { frame, ..top(256, 7) });
@@ -1356,7 +1375,10 @@ mod tests {
             if reversed {
                 reader.execute(&mut history);
             }
+            // Readiness can arrive after reader recording, but not after producer submission.
+            slot.ready.store(frame != 55, Release);
             writer.execute(&mut history);
+            slot.ready.store(true, Release);
             if !reversed {
                 reader.execute(&mut history);
             }
@@ -1389,11 +1411,11 @@ mod tests {
             wide: false,
             claimed: false,
         };
-        assert!(!p.claim(17, near));
-        p.sun = true;
         assert!(!p.claim(18, near));
         assert!(!p.claim(17, [512, 256]));
         assert!(p.claim(17, near));
+        assert!(!p.slot.ready.load(Acquire));
+        p.sun = true;
         assert!(!p.claim(17, near));
         assert!(p.gather(17, 101));
         assert!(!p.gather(18, 101));

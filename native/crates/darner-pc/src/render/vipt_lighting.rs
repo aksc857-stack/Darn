@@ -45,6 +45,61 @@ fn allocation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
     addresses.map(|a| r.rays.at(a).and_then(|(_, b)| b).map_or(0, |b| if b.instances > 0 { b.allocation } else { 0 }))
 }
 
+// The space counter advances when allocations retire. A draw can
+// precede its increment. Only the direct queue can prove that the exact
+// inputs were produced again between two adjacent RR submissions.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::render) enum Input {
+    Surfaces(u32, [u32; 3]),
+    Camera(u32, [u32; 2], rr::View),
+}
+
+pub(crate) struct Mark {
+    frame: u64,
+    what: Event,
+}
+
+enum Event {
+    Wrote(Input),
+    Resolve { surfaces: Option<Input>, camera: Option<Input> },
+}
+
+#[derive(Default)]
+pub(crate) struct Window {
+    prior: Option<u64>,
+    surfaces: Option<Input>,
+    camera: Option<Input>,
+}
+
+impl Mark {
+    pub(crate) fn queued(&self, window: &mut Window) -> bool {
+        match self.what {
+            Event::Wrote(input) => {
+                let current = window.prior.is_some_and(|last| last == self.frame || last.checked_add(1) == Some(self.frame));
+                // Even an out-of-window write supersedes the earlier contents.
+                match input {
+                    Input::Surfaces(..) => window.surfaces = current.then_some(input),
+                    Input::Camera(..) => window.camera = current.then_some(input),
+                }
+                true
+            }
+            Event::Resolve { surfaces, camera } => {
+                let old = std::mem::replace(
+                    window,
+                    Window {
+                        prior: Some(self.frame),
+                        ..Window::default()
+                    },
+                );
+                (surfaces.is_none() && camera.is_none())
+                    || (old.prior.and_then(|n| n.checked_add(1)) == Some(self.frame)
+                        && (surfaces.is_none() || old.surfaces == surfaces)
+                        && (camera.is_none() || old.camera == camera))
+            }
+        }
+    }
+}
+
 pub(in crate::render) struct Lighting {
     pub(super) secondary: Option<Mutex<secondary::State>>,
     scenes: Mutex<Option<Scenes>>,
@@ -72,6 +127,18 @@ impl Lighting {
                 exercise,
             })
         })
+    }
+
+    pub(super) fn observe(&self, r: &Renderer, pair: usize, input: Input) {
+        if self.secondary.is_some() {
+            r.lists.picture_mark(
+                pair,
+                Mark {
+                    frame: r.space.frames(),
+                    what: Event::Wrote(input),
+                },
+            );
+        }
     }
 
     pub(super) fn capture(&self, r: &Renderer, plan: &Plan, set: &Set) {
@@ -155,6 +222,19 @@ impl Lighting {
         }
         let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
         let missing = found.missing(frame, size);
+        // If a recording stamp differs, the upload gate must stay closed
+        // until submission confirms new draws of those same resources.
+        let ordered = self.secondary.is_some()
+            && r.lists.picture_mark(
+                pair,
+                Mark {
+                    frame,
+                    what: Event::Resolve {
+                        surfaces: (missing & 2 != 0).then(|| Input::Surfaces(depth.id, found.surfaces.each_ref().map(|t| t.id))),
+                        camera: (missing & 1 != 0).then_some(Input::Camera(depth.id, size, found.view)),
+                    },
+                },
+            );
         let valid = scene.is_some_and(|s| s.current(frame, allocation(r, s.addresses)));
         let simulated = self.exercise && frame % 240 < 60;
         {
@@ -184,7 +264,7 @@ impl Lighting {
         // Only camera and opaque MRTs are required for our secondary rays.
         // The guide textures are generated anew on *this* list. A stale
         // mirror/overlay descriptor must never supply a PT hit distance.
-        if missing & 3 != 0 {
+        if missing & 3 != 0 && (!ordered || (missing & 1 != 0 && !found.exact)) {
             return self.stock(2, "incomplete current RR inputs", frame);
         }
         let exposure = if exposure == 0.0 { 1.0 } else { exposure };
@@ -414,6 +494,37 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_new_opaque_draw_queued_between_adjacent_rr_calls_can_bridge_a_tick() {
+        let mut window = Window::default();
+        let draw = |frame| Mark {
+            frame,
+            what: Event::Wrote(Input::Surfaces(8, [1, 2, 3])),
+        };
+        let resolve = |frame, id| Mark {
+            frame,
+            what: Event::Resolve {
+                surfaces: Some(Input::Surfaces(id, [1, 2, 3])),
+                camera: None,
+            },
+        };
+        draw(40).queued(&mut window);
+        assert!(!resolve(41, 8).queued(&mut window)); // no preceding RR
+        draw(41).queued(&mut window);
+        assert!(resolve(42, 8).queued(&mut window));
+        assert!(!resolve(43, 8).queued(&mut window)); // no re-use
+        draw(43).queued(&mut window);
+        assert!(!resolve(44, 7).queued(&mut window)); // wrong depth
+        draw(44).queued(&mut window);
+        assert!(!resolve(46, 8).queued(&mut window)); // gap
+        draw(46).queued(&mut window);
+        draw(45).queued(&mut window);
+        assert!(!resolve(47, 8).queued(&mut window)); // stale write supersedes the valid one
+        draw(47).queued(&mut window);
+        let other = Mark { frame: 48, what: Event::Resolve { surfaces: Some(Input::Surfaces(8, [1, 2, 5])), camera: None } };
+        assert!(!other.queued(&mut window));
+    }
+
     #[test]
     fn only_a_resolved_change_counts_towards_diffuse_coverage() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
