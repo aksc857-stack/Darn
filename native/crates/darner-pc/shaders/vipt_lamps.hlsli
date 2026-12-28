@@ -138,7 +138,7 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
 #endif
     if (best.score == 0) return result;
 #ifdef PROOF_TRACE
-    if (!later) snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
+    if (!later && !replay) snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
 #endif
     RayDesc shadow={p + h.geometric*0.012,0.004,best.direction,max(best.distance-0.35,0.01)};
     if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {

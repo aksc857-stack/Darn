@@ -368,6 +368,13 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let writes = [(&diffuse, full), (&mirror, full)];
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
+    let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_TRACE.dxil"));
+    let mut shiny = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
+    let surface = [0, 48, 85, 125].map(|r| (pixel(rgba, &[255, 0, 0, r]), pixel(rgba, &[255 - r, 255, 15, 128])));
+    let response = pixel(rgba, &[180, 90, 50, 255]);
+    let raw = [pixel(rgba, &[192, 153, 95, 255]), pixel(rgba, &[0; 4])];
+    let receiver = std::cell::Cell::new((0usize, 0usize));
+    let endpoint = std::cell::Cell::new(0x80010400 | 98);
     let start = secondary::MEASURED / 4;
     let lamp = start + 32768 * 4 + 16400 / 4;
     let mut header = vec![0u32; lamp + 16 + 248 * 64 + 512 * 8];
@@ -448,7 +455,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         header[7] = 1;
         header[8..11].copy_from_slice(&[8., 16., 4.].map(|v| (std::f32::consts::PI * v).to_bits()));
         header[50..52].copy_from_slice(&[4., 0.25].map(f32::to_bits));
-        header[start] = 0x80010400 | 98;
+        header[start] = endpoint.get();
         header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
         header[start + 8] = tag;
         header[start + 9..start + 12].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
@@ -469,6 +476,19 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
         let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
+        let shiny_ray = (mode >> 5) == 5;
+        let mut reads = reads;
+        let pass = if shiny_ray {
+            let (index, f0) = receiver.get();
+            let (nr, face) = &surface[index];
+            reads[3] = Some((&response, rgba));
+            reads[4] = Some((nr, rgba));
+            reads[5] = Some((&raw[f0], rgba));
+            reads[6] = Some((face, rgba));
+            &mut shiny
+        } else {
+            &mut pass
+        };
         gpu.run(|list| {
             for &(t, _) in reads.iter().flatten() {
                 turn(list, t, Is::Home, Is::Read)
@@ -485,7 +505,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
             }
         });
         let result = rays::own_buffer(device, 256).unwrap();
-        gpu.copy_rows(&diffuse, &result, full, [1, 1], 256, false);
+        gpu.copy_rows(if shiny_ray { &mirror } else { &diffuse }, &result, full, [1, 1], 256, false);
         let bytes = gpu.read_buffer(&result, 0, 16);
         std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
     };
@@ -623,6 +643,44 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert!(shared[0] > 0.);
     assert_eq!(trace([a, b], 134, tag, 1, 0, down), shared);
 
+    // The mirror sees the x=2 plane behind the camera. It preserves
+    // distance on missing material and on an unlit or too rough hit.
+    source.set(Emitter::Missing);
+    let polished = trace([a, b], 166, tag, 1, 0, other_way);
+    eprintln!("VIPT off-screen reflection {polished:?}");
+    assert!(
+        polished
+            .into_iter()
+            .zip([0.5, 2., 0.125, -2.9834])
+            .all(|(x, y)| (x - y).abs() < 1e-5)
+    );
+    assert_eq!(trace([b, a], 166, tag, 1, 0, other_way), polished);
+    let unlit = [0., 0., 0., -polished[3]];
+    assert_eq!(trace([a, b], 166, tag, 1, 0, sun), unlit);
+    assert_eq!(trace([b, blocked], 166, tag, 1, 0, other_way), [0., 0., 0., 65504.]);
+    assert_eq!(trace([a, b], 166, tag, 0, 0, other_way), [0.; 4]);
+    assert_eq!(trace([a, b], 166, tag, 1, 1, other_way), [0.; 4]);
+    receiver.set((0, 1));
+    assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
+    receiver.set((1, 0));
+    let brushed = trace([a, b], 166, tag, 1, 0, other_way);
+    assert!(brushed.into_iter().zip(polished).all(|(x, y)| (x - y).abs() < 1e-5));
+    receiver.set((2, 0));
+    let wide = trace([a, b], 166, tag, 1, 0, other_way);
+    assert!(wide[0] > 0. && wide[0] < polished[0] && wide[3] == polished[3]);
+    receiver.set((3, 0));
+    assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
+    receiver.set((0, 0));
+    for id in [77, 81, 132, 198, 236, 278, 293, 331] {
+        endpoint.set(0x40000000 | id);
+        assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
+        endpoint.set(0x60000000 | id);
+        assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), polished);
+    }
+    for bad in [0, 0x60000000 | 34, 0x60000000 | 98] {
+        endpoint.set(bad);
+        assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
+    }
     // Exercise the production sky miss with known clear samples and a
     // real blocker in either TLAS. No shader needs any title assets.
     let shader = concat!(

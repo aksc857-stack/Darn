@@ -21,11 +21,14 @@ void compareDepths(uint index) {
     if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
     uint4 data = snapshot.Load4(compareRow(index));
     uint2 pixel = uint2(data.x & 65535, data.x >> 16);
-    float3 one = firstRGB(data.yzw), two = secondRGB(data.yzw);
+    bool mirror = (data.y & 65535) == MIRROR_ROW;
+    float3 two = secondRGB(data.yzw);
+    float3 one = mirror ? two : firstRGB(data.yzw);
     float3 actual = resultColor[pixel].rgb;
     uint unused;
     uint3 a = f32tof16(max(one,0)), b = f32tof16(max(two,0)), c = f32tof16(max(actual,0));
-    if (!all(isfinite(one)) || !all(isfinite(two)) || !all(isfinite(actual)) ||
+    if ((mirror && f32tof16(resultDistance[pixel]) != (data.w & 65535)) ||
+        !all(isfinite(one)) || !all(isfinite(two)) || !all(isfinite(actual)) ||
         any(a > b + 2) || any(b > c + 2)) {
         snapshot.InterlockedAdd(COMPARE+24,1,unused);
         return;
@@ -34,6 +37,10 @@ void compareDepths(uint index) {
     if (any(b > a + 2)) snapshot.InterlockedAdd(COMPARE+8,1,unused);
     if (any(c > b + 2)) {
         snapshot.InterlockedAdd(COMPARE+12,1,unused);
+        if (mirror) {
+            [unroll] for (uint i=0; i<3; ++i)
+                if (data.z & (1u<<i)) snapshot.InterlockedAdd(MIRROR_STATS + 4*(12+i),1,unused);
+        }
         const float3 weights = float3(0.2126,0.7152,0.0722);
         float relative = dot(actual-two,weights) / max(0.001,dot(two,weights));
         if (relative > 0.01) snapshot.InterlockedAdd(COMPARE+16,1,unused);
@@ -53,6 +60,10 @@ void main(uint2 local : SV_DispatchThreadID) {
     uint2 size = snapshot.Load2(192);
     if (any(pixel >= size)) return;
     uint unused;
+    if (all(local == 2) && snapshot.Load(156) == 0x501u &&
+        resultDistance[pixel] != f16tof32(f32tof16(asfloat(snapshot.Load(184))))) {
+        snapshot.InterlockedAdd(72,1,unused);
+    }
     if (any(asuint(resultDiffuse[pixel]) != asuint(controlDiffuse[local]))
      || any(asuint(resultSpecular[pixel]) != asuint(controlSpecular[local]))
      || any(asuint(resultNormal[pixel]) != asuint(controlNormal[local]))

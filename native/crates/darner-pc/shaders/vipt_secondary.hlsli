@@ -40,7 +40,7 @@ bool resolvedAlbedo(float3 p, float3 a, float3 u, float3 v, float3 n, out float3
 
 // Only the nearer of the two intersections can use a material. Check the
 // record first, before accessing the instance and triangle buffers.
-SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 direction, out uint material) {
+SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 direction, out uint material, bool mirror = false) {
     SurfaceHit h = (SurfaceHit)0;
     material = 0;
     h.distance = q.CommittedRayT();
@@ -54,7 +54,17 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     if (mode & 2u) {
         uint4 row = snapshot.Load4(MATERIAL_IDS + h.record*16);
         id = row.x & 1023;
-        resolved = (mode >> 5) && row.x == (0x40000000u | id) && maskedLayer(id);
+        bool baseReady = row.x == (0x60000000u | id) && reflectionBase(id);
+        resolved = (mode >> 5) && (baseReady || row.x == (0x40000000u | id)) && maskedLayer(id);
+        if (mirror && resolved) {
+            // Never project an off-screen endpoint back onto the picture.
+            if (!baseReady) return h;
+            h.reflectance = asfloat(row.yzw);
+            if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
+                any(h.reflectance > 1) || !any(h.reflectance > 0)) return h;
+            h.tag = 0x20000000u | id;
+            resolved = false;
+        }
         if ((row.x & 0x80000000u) && baseLayer(id)) {
             h.reflectance = asfloat(row.yzw);
             if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
@@ -195,7 +205,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     uint stage = mode >> 5;
     LocalLight lamp = (LocalLight)0;
     [branch] if (stage >= 3) lamp = directLamp(p,hit,false,false);
-    bool seekLamp = stage == 4 && !any(lamp.value > 0);
+    bool seekLamp = stage >= 4 && !any(lamp.value > 0);
     Continuation path = (Continuation)0;
     path.radiance = outgoing;
     [branch] if (steps)
@@ -215,7 +225,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         if (any(lamp.value > 0)) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
 #endif
         path.radiance += lamp.value;
-        if (stage == 4) path.radiance += path.secondLight;
+        if (stage >= 4) path.radiance += path.secondLight;
     }
     float3 exposed = path.radiance * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
@@ -231,7 +241,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         bool gi = (mode >> 5) != 0;
         float3 one = gi ? path.baseline : outgoing;
         float3 two = gi ? path.baseline : path.twoHits;
-        if (steps > 1 && any(path.radiance > one)) {
+        if (stage != 5 && steps > 1 && any(path.radiance > one)) {
             snapshot.InterlockedAdd(COMPARE,1,previous);
             if (previous < MAX_COMPARE) {
                 uint xy = pixel.x | (pixel.y << 16);
@@ -243,7 +253,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         bool selectHit = steps ? path.selectHit : (!(mode & 2u) ||
             (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
         bool projected = z > 0.1 || (steps && z < 0);
-        if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
+        if (stage != 5 && selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
                 if ((mode >> 5) == 3) {

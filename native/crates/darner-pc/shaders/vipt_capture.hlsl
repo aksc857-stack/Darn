@@ -61,7 +61,8 @@ void main(uint id : SV_DispatchThreadID) {
     uint at = MATERIAL_IDS + 16 * id;
     uint4 candidate = capture.Load4(at);
     uint number = candidate.y, slot = candidate.z, offset = candidate.w;
-    if (!baseLayer(number)) return;
+    bool coat = candidate.x == (0x40000000u | number) && reflectionBase(number);
+    if (!baseLayer(number) && !coat) return;
     if (!slot || slot >= 606782 || !offset || (offset & 3) || params.z < 4 || offset > params.z - 4) return;
     if ((lists.Load(offset + params.y) & 0x7ffffffu) != slot) return;
     uint index = indices.Load(4 * slot);
@@ -82,7 +83,9 @@ void main(uint id : SV_DispatchThreadID) {
     if (!all(isfinite(base)) || any(base < 0) || any(base > 1) || !any(base > 0)) return;
     // Publish only after every check. Zero in word zero means not shaded.
     uint tag = 0x80000000u | (mip << 24) | (width << 16) | (height << 10) | number;
-    capture.Store4(at, uint4(tag, asuint(base)));
+    // Preserve the raster-only tag for the existing diffuse path. The
+    // extra RGB is consumed exclusively by an off-screen reflection ray.
+    capture.Store4(at, uint4(coat ? (candidate.x | 0x20000000u) : tag, asuint(base)));
 }
 #else
 ByteAddressBuffer source : register(t0);
@@ -97,7 +100,12 @@ uint4 identify(uint id, bool wide) {
     if (family == 3 || (head & (4096 | 2048 | 245760 | 512))) return 0;
     if ((head & 256) && (family == 0 || family == 2) && !(asfloat(source.Load(at + 84)) <= 0)) return 0;
     if (tyre) return uint4(number,0,0,0);
-    if (maskedLayer(number)) return (params.y & 64u) ? uint4(0x40000000u | number,0,0,0) : 0;
+    if (maskedLayer(number)) {
+        if (!(params.y & 64u)) return 0;
+        if ((params.y & 512u) && reflectionBase(number))
+            return uint4(0x40000000u | number,number,source.Load(at+52) & 0x7ffffffu,source.Load(at+64));
+        return uint4(0x40000000u | number,0,0,0);
+    }
     if ((source.Load(at + 60) & 0x7ffffffu) != 0) return 0;
     uint base = source.Load(at + 52) & 0x7ffffffu;
     return uint4(0, number, base, source.Load(at + 64));

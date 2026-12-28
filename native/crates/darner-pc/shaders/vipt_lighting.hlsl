@@ -4,10 +4,20 @@
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // Experimental. A mirror sample and a bounded diffuse path from
 // supported off-screen hits. One diffuse bounce by default.
+#if defined(MIRROR_TRACE) || defined(MIRROR_PROOF) || defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
+#define REFLECTION_TRACE
+#define SECOND_TRACE
+#endif
+#if defined(MIRROR_PROOF) || defined(MIRROR_FOUR_PROOF)
+#define PROOF_TRACE
+#endif
+#if defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
+#define FOUR_TRACE
+#endif
 #ifdef FOUR_PROOF
 #define PROOF_TRACE
 #endif
-#if defined(FOUR_TRACE) || defined(PROOF_TRACE)
+#if (defined(FOUR_TRACE) || defined(PROOF_TRACE)) && !defined(SECOND_TRACE)
 #define SECOND_TRACE
 #endif
 #if defined(SECOND_TRACE) || defined(CONTROL)
@@ -37,7 +47,12 @@ Texture2D<float> depth : register(t1);
 Texture2D<float4> albedo : register(t2);
 Texture2D<float4> specular : register(t3);
 Texture2D<float4> normal : register(t4);
+#ifdef REFLECTION_TRACE
+// Trace does not read the distance guide. Resolve retains its original t5.
+Texture2D<float4> headOn : register(t5);
+#else
 Texture2D<float> distanceIn : register(t5);
+#endif
 Texture2D<float4> surface : register(t6);
 
 float linearDepth(int2 p) { return nearZ / (depth[p] + bias); }
@@ -132,6 +147,9 @@ float4 shown(float3 o, float3 d, float t) {
 
 #ifdef SECOND_TRACE
 #include "vipt_secondary.hlsli"
+#ifdef REFLECTION_TRACE
+#include "vipt_reflection.hlsli"
+#endif
 #endif
 
 [numthreads(8,8,1)]
@@ -172,10 +190,18 @@ void main(uint2 id : SV_DispatchThreadID) {
         diff = shown(o,d,intersect(o,d));
 #endif
         float3 r = reflect(-eye,n);
-        float distance = intersect(o,r);
-        if (nr.w < 0.4) mir = shown(o,r,distance);
+#ifdef REFLECTION_TRACE
+        [branch] if ((mode >> 5) == 5 && nr.w >= 0 && nr.w < 0.4) {
+            mir = reflectOutside(id,o,eye,n,nr.w);
+        } else
+#endif
+        {
+            float t = intersect(o,r);
+            if (nr.w < 0.4) mir = shown(o,r,t);
+            mir.w = t > 0 ? t : 65504;
+        }
 #if defined(FOUR_TRACE) || defined(FOUR_PROOF)
-        else {
+        if (nr.w >= 0.4) {
             // The broad diffuse lobe can otherwise project one bright
             // screen hit across a whole patch. Stratify both dimensions,
             // keeping the same pixel, footprint and normalization.
@@ -198,7 +224,6 @@ void main(uint2 id : SV_DispatchThreadID) {
             }
         }
 #endif
-        mir.w = distance > 0 ? distance : 65504;
     }
     diffuseRay[id] = diff;
     mirrorRay[id] = mir;
@@ -261,7 +286,7 @@ void main(uint2 id : SV_DispatchThreadID) {
                 float3 term = w * (bounced.w == -2 ? mirrorRay[at].rgb : (bounced.w < 0 ? 0 : bounced.rgb));
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                    if (!row && all(id == selected)) {
+                    if (!row && all(id == selected) && mirrorRay[id].w >= 0) {
                         // Depth two compares to one. Longer paths compare to
                         // the identical first two hits. Quantize once, like the
                         // real FP16 ray texture, after applying exposure.
@@ -304,6 +329,10 @@ void main(uint2 id : SV_DispatchThreadID) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
             dist = mirror.w;
         }
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        bool reflected = mirror.w < 0 && mirror.w >= -250;
+        if (reflected) dist = -mirror.w;
+#endif
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
 #ifdef CONTROL
@@ -312,6 +341,14 @@ void main(uint2 id : SV_DispatchThreadID) {
             // as in the actual resolve. Pack in place for the next pass.
             float3 base = light * preExposure;
             float3 cap = max(color.rgb,0) * 0.8;
+            if (reflected) {
+                // Reflections have only one control color. Reuse the low
+                // half words for the material flags and expected RR distance.
+                float3 control = color.rgb + min(base + a.rgb * localSun,cap);
+                uint3 comparison = (f32tof16(min(control,65000)) << 16) | uint3(MIRROR_ROW,terms.xy);
+                snapshot.Store3(row+4,comparison);
+                return;
+            }
             float3 one = color.rgb + min(base + a.rgb * firstRGB(terms),cap);
             float3 two = color.rgb + min(base + a.rgb * secondRGB(terms),cap);
             snapshot.Store3(row+4,packedRGB(min(one,65000),min(two,65000)));
@@ -320,15 +357,22 @@ void main(uint2 id : SV_DispatchThreadID) {
         // Retain the three terms needed to independently reconstruct the
         // two resolved colors, including the exposure and energy bound.
         if (all(id == selected)) {
-            snapshot.Store3(44, asuint(a.rgb));
+            snapshot.Store3(44, asuint(reflected ? s.rgb : a.rgb));
             snapshot.Store3(232, asuint(color.rgb));
-            snapshot.Store3(244, asuint(light * preExposure));
+            snapshot.Store3(244, asuint(light * preExposure + (reflected ? a.rgb * localSun : 0)));
         }
 #endif
         float3 addition = light * preExposure;
 #if defined(LOCAL_SUN) || defined(CONTROL)
         // The off-screen term already includes Final Gather's exposure.
         addition += a.rgb * localSun;
+        // The guide is the integrated directional weight from guides.hlsl.
+        // Control omits only the extra mirror ray and preserves its distance.
+#ifdef CONTROL
+        if (reflected && any(id != selected)) addition += s.rgb * mirror.rgb;
+#else
+        if (reflected) addition += s.rgb * mirror.rgb;
+#endif
 #endif
         addition = min(addition, max(color.rgb, 0) * 0.8);
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);

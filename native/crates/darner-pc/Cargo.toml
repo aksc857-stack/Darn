@@ -24,6 +24,8 @@ vipt-probe = []
 # candidate is blocked. A maximum of one emitter contributes per hit.
 # DARNER_VIPT_GI=indirect uses visible and tries the second diffuse hit
 # only when the first receives no local light. Requires depth >= 2.
+# DARNER_VIPT_GI=reflections adds validated off-screen mirror hits
+# to indirect, including the primary surface's colored specular response.
 # DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
 # receivers in secondary mode. The normal shader uses one.
 vipt = ["vipt-probe"]

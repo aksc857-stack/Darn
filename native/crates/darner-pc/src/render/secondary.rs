@@ -84,7 +84,11 @@ fn continuations(opaque: bool, value: Option<&str>) -> usize {
 
 // The control and the trace agree on what is subtracted at the RR input.
 fn trace_stage(gi: u32) -> u32 {
-    if gi == 6 { 4 } else { gi.min(3) }
+    match gi {
+        7 => 5,
+        6 => 4,
+        _ => gi.min(3),
+    }
 }
 
 struct Witness {
@@ -125,6 +129,11 @@ impl Writer {
 
 impl Witness {
     fn sample(&self, frame: u64) -> bool {
+        // Compare both lamp modes at a fixed cadence, including scenes
+        // without a suitable witness. Never run the proof every frame.
+        if self.gi >= 4 {
+            return frame % 60 == 0;
+        }
         frame % 60 == 0 || self.writer.lock().unwrap_or_else(|e| e.into_inner()).due(frame)
     }
 }
@@ -495,7 +504,14 @@ impl Hold {
                     &metrics[21..28]
                 );
             }
-            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(4) {
+            if m.witness.gi == 5 {
+                tracing::info!(
+                    "VIPT reflection frame={} smooth/hit/outside/material/lit/new_base/sun/lamp/sky/high_f0/rough/spread/base_gain/high_f0_gain/rough_gain={:?}",
+                    self.frame,
+                    &metrics[28..43]
+                );
+            }
+            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(7) {
                 if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
@@ -713,6 +729,54 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     })
 }
 
+// Validate a mirror event independently of the diffuse counters. The
+// selected pixel keeps the centre ray's distance even for a rough cone.
+fn valid_reflection(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
+    if b.len() < SEGMENT_WORDS
+        || b[..4] != [1, w[22], w[35], w[23]]
+        || b[31] != 5
+        || b[35] != w[27]
+        || b[39] != 1
+        || b[4..7] != w[32..35]
+        || b[23] != w[46]
+    {
+        return false;
+    }
+    let g = |i: usize| f32::from_bits(b[i]);
+    let f = |i: usize| f32::from_bits(w[i]);
+    if !(0.0..0.4).contains(&g(7))
+        || !(0.0..=1.0).contains(&g(11))
+        || g(11) == 0.0
+        || !(0.0..=0.5).contains(&g(27))
+        || !(0.0..=1.0).contains(&g(15))
+        || !(8..11).all(|i| (0.0..=1.0).contains(&g(i)))
+        || !(8..11).any(|i| g(i) > 0.0)
+    {
+        return false;
+    }
+    let extra = matches!(w[22], 77 | 81 | 132 | 198 | 236 | 278 | 293 | 331) && w[35] == (0x20000000 | w[22]);
+    if !extra && !material_ok(w[22], w[35], &w[32..35]) {
+        return false;
+    }
+    let dot = |a: usize, b: usize| (0..3).map(|i| g(a + i) * g(b + i)).sum::<f32>();
+    if !((dot(32, 32) - 1.).abs() < 1e-3
+        && (dot(36, 36) - 1.).abs() < 1e-3
+        && (dot(32, 36) - g(11)).abs() < 1e-3
+        && f(31) > 0.
+        && ((0..3).map(|i| -g(32 + i) * f(40 + i)).sum::<f32>() - f(31)).abs() < 1e-3)
+    {
+        return false;
+    }
+    (0..3).all(|i| {
+        let centre = g(12 + i) + g(16 + i) + g(20 + i);
+        let prediction = ((centre + g(27) * g(24 + i)) * g(15) * f(51) / (1. + 2. * g(27))).min(65000.);
+        (0.0..=1.0).contains(&g(4 + i))
+            && [12, 16, 20, 24, 28].into_iter().all(|j| g(j + i).is_finite() && g(j + i) >= 0.)
+            && (centre - f(36 + i)).abs() < 1e-4 * centre.max(1.)
+            && (prediction - g(28 + i)).abs() < 1e-4 * prediction.max(1.)
+    })
+}
+
 // Word layout shared with the private shaders:
 // 0..4 frame, record count, exposure, 4..14 sun and receiver albedo,
 // 14..20 counts and selection, 20..32 pixel, material, hit and projection,
@@ -724,7 +788,8 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     if path.len() % SEGMENT_WORDS != 0 || (path.is_empty() && w[39] != 0) {
         return false;
     }
-    let direct = path.is_empty() || path[27] == 1;
+    let reflected = w[39] == 0x501;
+    let direct = !reflected && (path.is_empty() || path[27] == 1);
     if (w[7] != 1 && w[39] >> 8 < 2)
         || w[14] < w[15]
         || w[15] < w[16]
@@ -777,28 +842,34 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     {
         return false;
     }
-    if !material_ok(w[22], w[35], &w[32..35])
-        || (!path.is_empty()
-            && !(if w[39] >> 8 != 0 {
-                valid_gi(w, path)
-            } else {
-                valid_continuation(w, path)
-            }))
-    {
-        return false;
-    }
-    let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
-    if (cosine - f(31)).abs() > 1e-4
-        || !(0..3).all(|i| {
-            let expected = if direct {
-                f(32 + i) * f(8 + i) * cosine / std::f32::consts::PI
-            } else {
-                0.0
-            };
-            (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
-        })
-    {
-        return false;
+    if reflected {
+        if !valid_reflection(w, path) {
+            return false;
+        }
+    } else {
+        if !material_ok(w[22], w[35], &w[32..35])
+            || (!path.is_empty()
+                && !(if w[39] >> 8 != 0 {
+                    valid_gi(w, path)
+                } else {
+                    valid_continuation(w, path)
+                }))
+        {
+            return false;
+        }
+        let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
+        if (cosine - f(31)).abs() > 1e-4
+            || !(0..3).all(|i| {
+                let expected = if direct {
+                    f(32 + i) * f(8 + i) * cosine / std::f32::consts::PI
+                } else {
+                    0.0
+                };
+                (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
+            })
+        {
+            return false;
+        }
     }
     let mut changed = 0;
     for (i, p) in w[64..].chunks_exact(8).enumerate() {
@@ -861,6 +932,10 @@ pub(in crate::render) struct Sample {
 }
 
 impl State {
+    pub(super) fn reflections(&self) -> bool {
+        self.gi == 7
+    }
+
     pub(super) fn enabled() -> Option<Mutex<Self>> {
         if std::env::var_os("DARNER_VIPT_SECONDARY").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
@@ -874,6 +949,7 @@ impl State {
             (1.., Ok("cells")) => 4,
             (1.., Ok("visible")) => 5,
             (1.., Ok("indirect")) => 6,
+            (1.., Ok("reflections")) => 7,
             _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
@@ -1128,7 +1204,8 @@ impl Recorder {
                     | (u32::from(measure) << 5)
                     | (u32::from(state.gi != 0) << 6)
                     | (u32::from(slot.sky.is_some()) << 7)
-                    | (u32::from(slot.lamps.is_some()) << 8);
+                    | (u32::from(slot.lamps.is_some()) << 8)
+                    | (u32::from(state.reflections()) << 9);
                 slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
                 let lanes = if state.opaque { records } else { records.div_ceil(4) };
@@ -1586,9 +1663,10 @@ mod tests {
         let src = rays::own_buffer(&gpu.device, bytes.len() as u64).unwrap();
         gpu.write_buffer(&src, 0, &bytes);
         let lists = rays::own_buffer(&gpu.device, 16).unwrap();
-        gpu.write_buffer(&lists, 4, &41u32.to_le_bytes());
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        for width in [32, 33] {
+        let mirror = 16 | 64 | 512;
+        for (width, flags, slot_number) in [(32, 16, 41u32), (33, 16, 41), (32, mirror, 41), (33, mirror, 41), (32, mirror, 42)] {
+            gpu.write_buffer(&lists, 4, &slot_number.to_le_bytes());
             let size = [width, 16];
             let t = passes::texture(&gpu.device, size, format).unwrap();
             let upload = rays::own_buffer(&gpu.device, 256 * 16).unwrap();
@@ -1605,7 +1683,7 @@ mod tests {
             gpu.run(|list| {
                 // SAFETY: synthetic records, valid root addresses and private heap through the fence.
                 unsafe {
-                    slot.kernels[0].set(list, &slot, [count, 16, 42, 0]);
+                    slot.kernels[0].set(list, &slot, [count, flags, 42, 0]);
                     list.SetComputeRootShaderResourceView(2, src.GetGPUVirtualAddress());
                     list.Dispatch(1, 1, 1);
                     shader.set(list, &slot, [count, 0, 16, 0]);
@@ -1618,13 +1696,17 @@ mod tests {
             let data = gpu.read_buffer(&slot.data, MEASURED as u64, 16 * u64::from(count));
             for (i, row) in data.chunks_exact(16).enumerate() {
                 let w = |at: usize| u32::from_le_bytes(row[at * 4..at * 4 + 4].try_into().unwrap());
-                if width > 32 || i >= 10 {
-                    assert_eq!(w(0), 0, "record {i}");
-                } else {
-                    assert_eq!(w(0), 0x80000000 | width << 16 | 16 << 10 | ids[i]);
+                let matched = width <= 32 && slot_number == 41;
+                if flags & 64 != 0 && (i == 10 || (i == 11 && !matched)) {
+                    assert_eq!(w(0), 0x40000000 | ids[i]);
+                } else if matched && (i < 10 || (i == 11 && flags & 512 != 0)) {
+                    let tag = if i == 11 { 0x60000000 } else { 0x80000000 | width << 16 | 16 << 10 };
+                    assert_eq!(w(0), tag | ids[i]);
                     for (j, want) in [128., 96., 150.].into_iter().enumerate() {
                         assert!((f32::from_bits(w(j + 1)) - want / 255.).abs() < 1e-5);
                     }
+                } else {
+                    assert_eq!(w(0), 0, "record {i}");
                 }
             }
         }
@@ -1700,6 +1782,30 @@ mod tests {
             }
         }
         assert!(valid_witness(&w, &[]));
+        let mut mirror = w;
+        mirror[39] = 0x501;
+        mirror[22] = 278;
+        mirror[35] = 0x20000000 | 278;
+        mirror[11] = 1f32.to_bits();
+        let mut reflection = [0; SEGMENT_WORDS];
+        reflection[..4].copy_from_slice(&[1, 278, mirror[35], 1]);
+        reflection[4..7].copy_from_slice(&w[32..35]);
+        for i in [8, 11, 15, 23] {
+            reflection[i] = 1f32.to_bits();
+        }
+        reflection[12] = w[36];
+        reflection[28] = w[36];
+        reflection[31] = 5;
+        reflection[34] = (-1f32).to_bits();
+        reflection[38] = reflection[34];
+        reflection[39] = 1;
+        assert!(valid_witness(&mirror, &reflection));
+        for (word, bad) in [(7, 0.4f32.to_bits()), (8, 0), (12, 0), (23, 0), (28, 0), (34, 0), (35, 1)] {
+            let mut other = reflection;
+            other[word] = bad;
+            assert!(!valid_witness(&mirror, &other), "reflection word {word}");
+        }
+
         let mut colored = w;
         colored[22] = 98;
         colored[35] = 0x8804_1000 | 98;

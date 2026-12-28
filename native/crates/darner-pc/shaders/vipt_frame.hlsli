@@ -52,3 +52,14 @@ bool maskedLayer(uint id) {
 static const uint LATER_STATS = METRICS + 12;
 static const uint LAMP_STATS = METRICS + 28;
 uint lampBounds(uint id) { return LAMP_DATA + 64 + LAMP_COUNT*64 + id*192; }
+
+// For off-screen reflection endpoints only. These opaque texture-and-tint
+// families use the first texture of the material list as the diffuse base.
+// No instance palette, worn edge or emissive color is synthesized here.
+bool reflectionBase(uint id) {
+    return id == 77 || id == 81 || id == 132 || id == 198 ||
+           id == 236 || id == 278 || id == 293 || id == 331;
+}
+// Distinct from every finite half-precision component of an ordinary row.
+static const uint MIRROR_ROW = 0x7fffu;
+static const uint MIRROR_STATS = METRICS + 4*28;

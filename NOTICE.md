@@ -18,6 +18,9 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   room bounds and shadow distance from VIPT's `full_pt/lamps.hlsl` and `full_pt/trace.hlsl`.
   Native uses a private frame snapshot. The optional indirect mode uses the second diffuse hit only when
   the first gets no lamp contribution, with the wider distance term from VIPT's `full_pt/path.hlsl`.
+  The optional off-screen reflection draws on the mirror directions and roughness in `full_pt/path.hlsl`.
+  Native uses its opaque specular guide and symmetric samples around the centre ray. For selected
+  texture-and-tint materials it estimates the base texture only, without reconstructing paint or wear.
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.
