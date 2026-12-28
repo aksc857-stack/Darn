@@ -222,6 +222,8 @@ struct Backing {
     leaving: VecDeque<(u64, u64)>,
     /// The last frame each of them was left in: one can be held and left again before its first turn comes.
     left: HashMap<u64, u64>,
+    /// Granules whose bytes are a copy of the title's ([`Space::copy_for_now`]), with no buffer in them.
+    copied: BTreeSet<u64>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -391,6 +393,8 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    /// How many [`Backing::copied`] there are.
+    copied_now: AtomicUsize,
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
@@ -658,6 +662,7 @@ impl Space {
             device: device.clone(),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
+            copied_now: AtomicUsize::new(0),
             backing: Mutex::new(Backing {
                 second,
                 heaps: Vec::new(),
@@ -671,6 +676,7 @@ impl Space {
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
+                copied: BTreeSet::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -1323,6 +1329,12 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
+        if !b.copied.is_empty() {
+            for (g, _) in Self::touched(address, len) {
+                b.copied.remove(&g);
+            }
+            self.copied_now.store(b.copied.len(), Release);
+        }
         if needed && !self.backed(address, len) {
             /// How many are told of.
             const TOLD: u64 = 16;
@@ -1340,16 +1352,52 @@ impl Space {
     ///
     /// Shown in place, the page would be opened by its address for good. Whatever lies there next would be the title's memory too, and a buffer that
     /// begins in the 64 KiB before it, where the card has memory of its own, would have its end nowhere.
+    ///
+    /// The 64 KiB around it are there from then on, with nothing but these bytes in them: see [`Self::is_copy`]. What a buffer holds is not written.
     pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<(), String> {
         let mut there = vec![0; len as usize];
         if !files::copied(address, &mut there) {
             return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
         }
-        self.hold(address, len)?;
+        if Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
+            // (Some of it is the title's own memory shown in place: that is sorted out as for a buffer.)
+            self.hold(address, len)?;
+            // SAFETY: our own bytes.
+            let done = unsafe { self.write(address, there.as_ptr(), len) };
+            self.let_go(address, len);
+            return done;
+        }
+        let mut ours = Vec::new();
+        {
+            let mut b = self.lock();
+            self.back_locked(&mut b, address, len, false)?;
+            for (g, _) in Self::touched(address, len) {
+                let held = b.held.entry(g).or_default();
+                *held += 1;
+                if *held == 1 {
+                    b.copied.insert(g);
+                }
+                if b.copied.contains(&g) {
+                    let from = address.max(g * GRANULE);
+                    ours.push((from, (address + len).min((g + 1) * GRANULE) - from));
+                }
+            }
+            self.copied_now.store(b.copied.len(), Release);
+        }
         // SAFETY: our own bytes.
-        let done = unsafe { self.write(address, there.as_ptr(), len) };
+        let done = ours.iter().try_for_each(|&(from, bytes)| unsafe { self.write(from, there[(from - address) as usize..].as_ptr(), bytes) });
         self.let_go(address, len);
         done
+    }
+
+    /// Memory stands behind some of the bytes only because something in the same 64 KiB was copied: these may never have been, or the title wrote
+    /// others since. (Tequila, 490f6709: only the first of two inputs came.)
+    pub(crate) fn is_copy(&self, address: u64, len: u64) -> bool {
+        if self.copied_now.load(Acquire) == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
     }
 
     /// The buffer that lay there is gone.
@@ -1375,6 +1423,9 @@ impl Space {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
         while let Some(g) = b.over(now) {
+            if b.copied.remove(&g) {
+                self.copied_now.store(b.copied.len(), Release);
+            }
             if let Some(tile) = b.places.remove(&g) {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
@@ -3089,12 +3140,30 @@ mod tests {
         space.copy_for_now(input, 7220).expect("copied");
         assert!(space.backed(input, 7220) && !space.is_shown(input));
         assert!(card_reads(input, 7220) == bytes[(input - at) as usize..][..7220]);
+        // Another input in the same 64 KiB, which are there for the first one: it is copied too, and again when the title wrote something else.
+        let beside = at + 2 * GRANULE + 0x5000;
+        space.copy_for_now(beside, 512).expect("copied");
+        assert!(space.is_copy(beside, 512) && card_reads(beside, 512) == bytes[(beside - at) as usize..][..512]);
+        // SAFETY: inside the allocation.
+        unsafe { std::ptr::write_bytes(beside as *mut u8, 0x5a, 512) };
+        assert!(space.is_copy(beside, 512) && !space.is_copy(at, 512));
+        space.copy_for_now(beside, 512).expect("copied");
+        assert!(card_reads(beside, 512) == [0x5a; 512] && card_reads(input, 7220) == bytes[(input - at) as usize..][..7220]);
+        // What a buffer holds is the card's: a copy that reaches into it leaves it alone.
+        let (held, over) = (at + 128, at + GRANULE - 256);
+        assert_eq!(space.hold(held, GRANULE - 128), Ok(false));
+        // SAFETY: our own bytes.
+        unsafe { space.write(held, [7u8; 65408].as_ptr(), GRANULE - 128) }.expect("written");
+        space.copy_for_now(over, 512).expect("copied");
+        assert!(card_reads(over, 256) == [7; 256] && card_reads(at + GRANULE, 256) == bytes[GRANULE as usize..][..256]);
+        assert!(!space.is_copy(over, 256) && space.is_copy(over, 512));
         // The next buffer begins in the 64 KiB before, beside another of the card's, and ends behind those bytes: the card sees all of it.
         let (first, second, len) = (at + GRANULE + 64, at + GRANULE + 0xdc00, 19376);
         assert_eq!((space.hold(first, 256), space.hold(second, len)), (Ok(false), Ok(false)));
         // SAFETY: inside the allocation.
         unsafe { space.write(second, second as *const u8, len) }.expect("written");
         assert!(space.backed(second, len) && card_reads(second, len) == bytes[(second - at) as usize..][..len as usize]);
+        assert!(!space.is_copy(first, 256) && !space.is_copy(second, len), "a buffer has them now");
         assert_eq!([&space.counts.by_address, &space.counts.with_others, &space.counts.in_two].map(|n| n.load(Relaxed)), [0; 3]);
         // Windows gets the page back, and what is gone cannot be copied.
         // SAFETY: a page of our own allocation that nobody uses any more.
