@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Experimental one-lamp estimate on the first off-screen hit. See
+// VIPT v0.3.4 full_pt/trace.hlsl::lampLight and path.hlsl::onward.
+struct LocalLight {
+    float3 value;
+#ifdef PROOF_TRACE
+    float3 source, direction;
+    float factor, distance;
+    uint number;
+    bool retryMode, recovered;
+#endif
+};
+
+// Native equivalents of full_pt/trace.hlsl::clipped and lampLight.
+float roomWeight(uint slot, uint flags, float3 offset) {
+    float open = 1;
+    [loop] for (uint j=0; j<((flags>>8)&255); ++j) {
+        float4 plane = asfloat(snapshot.Load4(lampBounds(slot)+16+j*16));
+        float w = saturate(dot(offset,plane.xyz)+plane.w);
+        open *= w*w;
+    }
+    return (flags & 65536) ? 1-open : open;
+}
+
+float spotWeight(uint slot, float3 axis, float3 v, float3 l, float r2, inout float distanceTerm) {
+    uint4 words = snapshot.Load4(lampBounds(slot));
+    float3 lo = f16tof32(words.xyz & 65535), hi = f16tof32(words.xyz >> 16);
+    float3 shifted = v + axis * (words.w / 255.0);
+    distanceTerm = dot(shifted,shifted) + r2;
+    float c = saturate(-dot(l,axis)*lo.x + hi.x);
+    float c2 = c*c;
+    float cone = c*(c2*c2*(3-2*c2)+c-c2);
+    float along = -dot(v,axis);
+    float t = saturate(max(0,along-hi.y)*lo.y);
+    float width = lerp(hi.z,lo.z,t*t*(3-2*t));
+    float x = saturate(width*length(v+axis*along));
+    return cone*(1-x*x*(3-2*x));
+}
+
+float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade, float cosine, float travel) {
+    float x = d2*inv;
+    float window = saturate(1 - x*x);
+    float close = min(1.0,0.0064*travel*travel);
+    return window*window * saturate(fade.x+d2*fade.y) * saturate(cosine) * r2 /
+        ((distanceTerm+0.01+close)*3.14159265);
+}
+
+struct Candidate {
+    float3 direction, energy;
+    float distance, score, factor;
+    uint number;
+};
+
+bool preferred(Candidate a, Candidate b) {
+    return a.score > b.score || (a.score == b.score && (a.number&255) < (b.number&255));
+}
+
+LocalLight directLamp(float3 p, SurfaceHit h) {
+    LocalLight result = (LocalLight)0;
+    uint4 header = snapshot.Load4(LAMP_DATA+32);
+    if (!header.x || header.x > LAMP_COUNT || any(header.zw != uint2(tick, highTick))) return result;
+    float3 delta = asfloat(snapshot.Load3(LAMP_DATA+48)) - asfloat(orderOK.Load3(32));
+    if (!viptSkyFinite(delta) || dot(delta,delta) > 1) return result;
+    Candidate best = (Candidate)0, runner = (Candidate)0;
+    bool retry = (header.y & 2) != 0;
+#ifdef PROOF_TRACE
+    result.retryMode = retry;
+#endif
+    // The title's light grid only establishes the frame-wide active set.
+    // These private cells are in the producer's camera space, including
+    // positions behind the trace camera. Outside, visit every lamp.
+    float3 location = (p-delta)/CELL_SIZE + 4;
+    bool useCell = (header.y & 1) != 0 && all(location >= 0) && all(location < 8);
+    uint address = useCell ? cellAddress(uint3(clamp(location,0,7))) : 0;
+    uint word = 0, bits = 0;
+#ifdef PROOF_TRACE
+    uint tested = 0, missing = 0;
+#endif
+    [loop] for (uint i = 0; i < header.x; ++i) {
+#ifdef PROOF_TRACE
+        // Check the conservative bound against *every* light in proof mode.
+        bool listed = true;
+        [branch] if (useCell) listed = (snapshot.Load(address+4*(i>>5)) & (1u<<(i&31))) != 0;
+        tested += uint(listed);
+#else
+        [branch] if (useCell) {
+            [loop] while (!bits && word < 8) {
+                bits = snapshot.Load(address+4*word);
+                ++word;
+            }
+            if (!bits) break;
+            i = (word-1)*32 + firstbitlow(bits);
+            bits &= bits-1;
+            if (i >= header.x) break;
+        }
+#endif
+        uint at = LAMP_DATA + 64 + i*64;
+        float4 lamp = asfloat(snapshot.Load4(at));
+        float3 centre = lamp.xyz + delta - p;
+        float3 v = centre;
+        // Nearest point on the finite emitter, not the centre of a tube.
+        float4 shape = asfloat(snapshot.Load4(at+48));
+        v += shape.xyz * clamp(-dot(v,shape.xyz),-shape.w,shape.w);
+        float d2 = dot(v,v);
+        if (!(d2>0.0001 && d2*lamp.w<1)) continue;
+#ifdef PROOF_TRACE
+        missing += uint(!listed);
+#endif
+        float4 rgb = asfloat(snapshot.Load4(at+16));
+        uint4 params = snapshot.Load4(at+32);
+        float3 l = v * rsqrt(d2);
+        float cosine = dot(h.geometric,l);
+        if (cosine <= 0) continue;
+        float distanceTerm = d2;
+        uint type = params.w & 255;
+        float profile = 1;
+        if (type == 1) profile = spotWeight(params.z,shape.xyz,v,l,rgb.a,distanceTerm);
+        if (profile <= 0) continue;
+        float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance);
+        gain *= profile * roomWeight(params.z,params.w,-centre);
+        float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
+        if (!(score > 0 && isfinite(score))) continue;
+        Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
+        if (preferred(q,best)) {
+            runner = best;
+            best = q;
+        } else if (preferred(q,runner)) runner = q;
+    }
+#ifdef PROOF_TRACE
+    uint ignored;
+    snapshot.InterlockedAdd(CELL_STATS,1,ignored);
+    if (useCell) snapshot.InterlockedAdd(CELL_STATS+4,1,ignored);
+    snapshot.InterlockedAdd(CELL_STATS+8,header.x,ignored);
+    snapshot.InterlockedAdd(CELL_STATS+12,tested,ignored);
+    if (missing) snapshot.InterlockedAdd(CELL_STATS+16,missing,ignored);
+#endif
+    if (best.score == 0) return result;
+#ifdef PROOF_TRACE
+    snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
+#endif
+    RayDesc shadow={p + h.geometric*0.012,0.004,best.direction,max(best.distance-0.35,0.01)};
+    if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {
+        if (runner.score == 0) return result;
+#ifdef PROOF_TRACE
+        snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
+#else
+        if (!retry) return result;
+#endif
+        RayDesc other={shadow.Origin,shadow.TMin,runner.direction,max(runner.distance-0.35,0.01)};
+        if (viptSkyBlocked(scene,other) || viptSkyBlocked(scene1,other)) return result;
+#ifdef PROOF_TRACE
+        snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
+        if (!retry) return result;
+        result.recovered = true;
+#endif
+        best = runner;
+    }
+    float3 contribution = h.reflectance * best.energy * best.factor;
+    if (!viptSkyFinite(contribution)) return result;
+    result.value = contribution;
+#ifdef PROOF_TRACE
+    result.source = best.energy;
+    result.direction = best.direction;
+    result.number = best.number;
+    result.distance = best.distance;
+    result.factor = best.factor;
+#endif
+    return result;
+}

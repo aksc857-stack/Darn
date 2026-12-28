@@ -336,6 +336,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let aligned = scene(9, &shape(-0.12, 0., 0.), 2);
     let behind = scene(10, &shape(-0.2, 0., 0.), 2);
     let third = scene(7, &[first, cap(2., -2.078, 5.735)].concat(), 3);
+    let blocker = scene(11, &shape(-2., 0., 0.), 2);
     let gpu = &s.d.gpu;
     let device = &gpu.device;
     let r = &s.d.r.rays;
@@ -368,12 +369,74 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
     let start = secondary::MEASURED / 4;
-    let mut header = vec![0u32; start + 11 * 4];
+    let lamp = start + 32768 * 4 + 16400 / 4;
+    let mut header = vec![0u32; lamp + 16 + 248 * 64 + 512 * 8];
+    header[lamp + 8] = 1;
+    header[lamp + 16..lamp + 20].copy_from_slice(&[-3., 0., 0., 0.01].map(f32::to_bits));
+    header[lamp + 20..lamp + 24].copy_from_slice(&[8., 16., 4., 1.].map(f32::to_bits));
+    header[lamp + 24] = 1f32.to_bits();
     let snapshot = rays::own_buffer(device, header.len() as u64 * 4).unwrap();
-    let gate = rays::own_buffer(device, 32).unwrap();
+    let gate = rays::own_buffer(device, 48).unwrap();
+    gpu.write_buffer(&gate, 32, &[0; 16]);
+    #[derive(Clone, Copy)]
+    enum Emitter {
+        Point,
+        Cells(bool),
+        Retry(bool),
+        Tube,
+        Spot(f32),
+        Room(bool),
+        Stale,
+        Missing,
+    }
+    let source = std::cell::Cell::new(Emitter::Point);
     let mut trace = |[left, right]: [u64; 2], mode: u32, tag: u32, valid: u32, frame: u32, light: [f32; 3]| {
         let place = |top| r.beside(top).unwrap() as u32;
         gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
+        header[lamp + 8] = 1;
+        header[lamp + 9] = 0;
+        header[lamp + 10] = 0;
+        header[lamp + 17] = 0;
+        header[lamp + 27..lamp + 32].fill(0);
+        let bounds = lamp + 16 + 248 * 16;
+        match source.get() {
+            Emitter::Point => (),
+            Emitter::Cells(included) => {
+                // A compact index in the last mask word. Other lamps have zero range.
+                header[lamp + 8] = 248;
+                header[lamp + 9] = 1;
+                header.copy_within(lamp + 16..lamp + 32, lamp + 16 + 247 * 16);
+                for mask in header[lamp + 16 + 248 * 64..].chunks_exact_mut(8) {
+                    mask[7] = u32::from(included) << 23;
+                }
+            }
+            Emitter::Retry(enabled) => {
+                // Dimmer source between the wall at -2 and the receiver.
+                header[lamp + 8] = 2;
+                header[lamp + 9] = u32::from(enabled) << 1;
+                header.copy_within(lamp + 16..lamp + 32, lamp + 32);
+                header[lamp + 32] = (-1.5f32).to_bits();
+                header[lamp + 36..lamp + 39].copy_from_slice(&[1., 2., 0.5].map(f32::to_bits));
+                header[lamp + 42] = 1;
+            }
+            Emitter::Tube => {
+                // Centre offset by 1.5 along Y. The closest point is the same as the point light.
+                header[lamp + 17] = 1.5f32.to_bits();
+                header[lamp + 27] = 2;
+                header[lamp + 28..lamp + 32].copy_from_slice(&[0., 1., 0., 2.].map(f32::to_bits));
+            }
+            Emitter::Spot(direction) => {
+                header[lamp + 27] = 1;
+                header[lamp + 28] = direction.to_bits();
+                header[bounds] = 0x3c00;
+            }
+            Emitter::Room(inverted) => {
+                header[lamp + 27] = (1 << 8) | (u32::from(inverted) << 16);
+                header[bounds + 4..bounds + 8].copy_from_slice(&[1., 0., 0., -4.5].map(f32::to_bits));
+            }
+            Emitter::Stale => header[lamp + 10] = 1,
+            Emitter::Missing => header[lamp + 8] = 0,
+        }
         header[0] = frame;
         header[2] = 11;
         header[4..7].copy_from_slice(&light.map(f32::to_bits));
@@ -384,7 +447,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
         header[start + 8] = tag;
         header[start + 9..start + 12].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
-        for row in header[start + 12..].chunks_exact_mut(4) {
+        for row in header[start + 12..start + 44].chunks_exact_mut(4) {
             row[0] = 0x80010400 | 325;
             row[1..].fill(0.5f32.to_bits());
         }
@@ -479,12 +542,62 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert_eq!(trace([tiny, behind], 38, masked, 1, 0, sun), [0.; 4]);
     let colored = trace([tiny, aligned], 38, masked, 1, 0, sun);
     eprintln!("VIPT masked albedo {colored:?}");
+    for id in [34, 104, 161, 198, 257] {
+        let tinted = 0x40000000 | id;
+        assert_eq!(trace([tiny, aligned], 38, tinted, 1, 0, sun), colored);
+        assert_eq!(trace([tiny, behind], 38, tinted, 1, 0, sun), [0.; 4]);
+    }
     assert!(
         colored
             .into_iter()
             .zip([32. / 255., 256. / 255., 0.125, -1.])
             .all(|(x, y)| (x - y).abs() < 1e-5)
     );
+    // The light sits on the other side of the camera. A blocker there
+    // intercepts the shadow without intercepting the incident ray.
+    let point = trace([a, b], 102, 0, 1, 0, sun);
+    let window = (1.0f32 - 0.25 * 0.25).powi(2);
+    let factor = window / ((25.01 + (0.08f32 * 2.9834).powi(2)) * std::f32::consts::PI);
+    eprintln!("VIPT local test {point:?}");
+    for (i, power) in [0.5, 2., 0.125].into_iter().enumerate() {
+        assert!((point[i] - factor * power).abs() < 1e-5);
+    }
+    assert_eq!(trace([a, blocker], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Cells(true));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
+    source.set(Emitter::Cells(false));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Retry(false));
+    assert_eq!(trace([a, blocker], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Retry(true));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
+    let alternative = trace([a, blocker], 102, 0, 1, 0, sun);
+    let next = (1.0f32 - 0.1225 * 0.1225).powi(2) / ((12.26 + (0.08f32 * 2.9834).powi(2)) * std::f32::consts::PI);
+    for (i, power) in [0.5, 2., 0.125].into_iter().enumerate() {
+        assert!((alternative[i] - next * power / 8.).abs() < 1e-5);
+    }
+    source.set(Emitter::Tube);
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
+    assert_eq!(trace([blocker, a], 102, 0, 1, 0, sun), [0.; 4]);
+    for mode in [Emitter::Spot(-1.), Emitter::Stale, Emitter::Missing] {
+        source.set(mode);
+        assert_eq!(trace([a, b], 102, 0, 1, 0, sun), [0.; 4]);
+        assert_eq!(trace([a, b], 102, 0, 1, 0, other_way), direct);
+    }
+    for (mode, weight) in [
+        (Emitter::Room(false), 0.25),
+        (Emitter::Room(true), 0.75),
+        (
+            Emitter::Spot(1.),
+            (25.01 + (0.08f32 * 2.9834).powi(2)) / (26.01 + (0.08f32 * 2.9834).powi(2)),
+        ),
+    ] {
+        source.set(mode);
+        let sample = trace([a, b], 102, 0, 1, 0, sun);
+        for i in 0..3 {
+            assert!((sample[i] - weight * point[i]).abs() < 1e-5);
+        }
+    }
     // Exercise the production sky miss with known clear samples and a
     // real blocker in either TLAS. No shader needs any title assets.
     let shader = concat!(

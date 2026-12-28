@@ -152,6 +152,10 @@ pub(crate) trait Lists: Send + Sync {
         false
     }
     #[cfg(feature = "vipt")]
+    fn picture_mark(&self, _pair: usize, _mark: lighting::Mark) -> bool {
+        false
+    }
+    #[cfg(feature = "vipt")]
     fn secondary_build(&self, _pair: usize, _build: secondary::Build) {}
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
@@ -661,6 +665,8 @@ pub(crate) struct Recorder {
     state: usize,
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
+    #[cfg(feature = "vipt")]
+    fresh_mrt: bool,
     targets_of: Option<([usize; 9], u32)>,
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
@@ -751,6 +757,8 @@ impl Recorder {
             fixed: Fixed::default(),
             vertices: Vec::new(),
             state: 0,
+            #[cfg(feature = "vipt")]
+            fresh_mrt: false,
             targets_of: None,
             bound: Vec::new(),
             object: 0,
@@ -981,6 +989,16 @@ impl Recorder {
         true
     }
 
+    #[cfg(feature = "vipt")]
+    pub(super) fn saw_picture(&self, input: lighting::Input) {
+        let r = self.shared();
+        if let Some(light) = &r.lighting
+            && let Some(open) = &self.open
+        {
+            light.observe(r, open.number, input);
+        }
+    }
+
     /// The number of the list begun last ([`Open::name`]).
     pub(crate) fn last(&self) -> u64 {
         self.number
@@ -1181,6 +1199,12 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+            #[cfg(feature = "vipt")]
+            if std::mem::take(&mut self.fresh_mrt) && self.targets_of.is_some() && self.bound.len() > rr::SURFACES.len() {
+                let depth = &self.bound[rr::SURFACES.len()].tex;
+                let ids = [0, 1, 2].map(|i| self.bound[i].tex.id);
+                self.saw_picture(lighting::Input::Surfaces(depth.id, ids));
+            }
             #[cfg(feature = "vipt-probe")]
             if r.probe.is_some() {
                 self.probe_camera(Pipe::Graphics);
@@ -1337,15 +1361,17 @@ impl Recorder {
             #[cfg(feature = "vipt")]
             if let Some(light) = &r.lighting
                 && rr::makes()
-                && self.hashes()[0] == Some(vipt::TRACE)
             {
-                light.capture(r, &made.plan, &self.sets[1]);
-            }
-            #[cfg(feature = "vipt")]
-            if let Some(s) = r.lighting.as_ref().and_then(|light| light.secondary.as_ref())
-                && rr::makes()
-            {
-                self.secondary_views(pipe, &made.plan, &list, s);
+                let trace = (self.hashes()[0] == Some(vipt::TRACE)).then(|| {
+                    let frame = r.space.frames();
+                    (frame, lighting::Lighting::capture(r, frame, &made.plan, &self.sets[1]))
+                });
+                if let Some(s) = &light.secondary {
+                    self.secondary_views(pipe, &made.plan, &list, s);
+                }
+                if let Some((frame, scene)) = trace {
+                    light.publish(frame, scene);
+                }
             }
             #[cfg(feature = "vipt-probe")]
             if let Some(probe) = &r.probe {
@@ -1669,6 +1695,10 @@ impl Recorder {
         views[8] = ctx!(self, at::DEPTH);
         if self.targets_of != Some((views, colours)) {
             self.targets_of = None;
+            #[cfg(feature = "vipt")]
+            {
+                self.fresh_mrt = false;
+            }
             self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
@@ -1698,7 +1728,13 @@ impl Recorder {
             }
             self.targets_of = Some((views, colours));
             if rr::makes() {
-                rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+                let valid = rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+                #[cfg(feature = "vipt")]
+                {
+                    self.fresh_mrt = valid && r.lighting.is_some();
+                }
+                #[cfg(not(feature = "vipt"))]
+                let _ = valid;
             }
             #[cfg(feature = "vipt-probe")]
             if let Some(probe) = &r.probe {

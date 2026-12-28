@@ -29,7 +29,7 @@ pub(super) fn requested() -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Scenes {
+pub(super) struct Scenes {
     frame: u64,
     addresses: [u64; 2],
     allocations: [u64; 2],
@@ -45,9 +45,142 @@ fn allocation(r: &Renderer, addresses: [u64; 2]) -> [u64; 2] {
     addresses.map(|a| r.rays.at(a).and_then(|(_, b)| b).map_or(0, |b| if b.instances > 0 { b.allocation } else { 0 }))
 }
 
+// The space counter advances when allocations retire. A draw can
+// precede its increment. Only the direct queue can prove that the exact
+// inputs were produced again between two adjacent RR submissions.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::render) enum Input {
+    Surfaces(u32, [u32; 3]),
+    Camera(u32, [u32; 2], rr::View),
+}
+
+pub(crate) struct Mark {
+    frame: u64,
+    what: Event,
+}
+
+enum Event {
+    Wrote(Input),
+    Resolve { surfaces: Option<Input>, camera: Option<Input> },
+}
+
+#[derive(Default)]
+pub(crate) struct Window {
+    prior: Option<u64>,
+    surfaces: Option<Input>,
+    camera: Option<Input>,
+}
+
+impl Mark {
+    pub(crate) fn queued(&self, window: &mut Window) -> bool {
+        match self.what {
+            Event::Wrote(input) => {
+                let current = window.prior.is_some_and(|last| last == self.frame || last.checked_add(1) == Some(self.frame));
+                // Even an out-of-window write supersedes the earlier contents.
+                match input {
+                    Input::Surfaces(..) => window.surfaces = current.then_some(input),
+                    Input::Camera(..) => window.camera = current.then_some(input),
+                }
+                true
+            }
+            Event::Resolve { surfaces, camera } => {
+                let old = std::mem::replace(
+                    window,
+                    Window {
+                        prior: Some(self.frame),
+                        ..Window::default()
+                    },
+                );
+                (surfaces.is_none() && camera.is_none())
+                    || (old.prior.and_then(|n| n.checked_add(1)) == Some(self.frame)
+                        && (surfaces.is_none() || old.surfaces == surfaces)
+                        && (camera.is_none() || old.camera == camera))
+            }
+        }
+    }
+}
+
+// RR and the trace dispatch can be recorded by different workers.
+// Publish only once the trace list has also registered its private slot.
+// Waiting here protects camera selection as well as the later scene claim.
+#[derive(Default)]
+struct Arrival {
+    frame: Option<u64>,
+    armed: bool,
+    parallel: bool,
+    scene: Option<Scenes>,
+}
+
+impl Arrival {
+    fn pending(&self, frame: u64) -> bool {
+        self.armed && self.frame.and_then(|n| n.checked_add(1)) == Some(frame)
+    }
+}
+
+#[derive(Default)]
+struct SceneFeed {
+    latest: Mutex<Arrival>,
+    changed: std::sync::Condvar,
+}
+
+impl SceneFeed {
+    fn publish(&self, frame: u64, scene: Option<Scenes>) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if latest.frame.is_some_and(|seen| seen > frame) {
+            return;
+        }
+        let scene = scene.filter(|s| s.frame == frame && !s.allocations.contains(&0));
+        let parallel = latest.parallel && latest.pending(frame) && scene.is_some();
+        *latest = Arrival {
+            frame: Some(frame),
+            parallel,
+            armed: scene.is_some(),
+            scene,
+        };
+
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, frame: u64) -> bool {
+        let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        // Only a valid trace in the immediately preceding frame can arm
+        // this wait. It releases the feed mutex and never waits on the GPU.
+        if !guard.pending(frame) {
+            return false;
+        }
+
+        // Only a producer which previously woke this waiter for an
+        // adjacent frame can use the longer budget. Never wait on a fence.
+        let limit = if guard.parallel { 16 } else { 4 };
+        let (mut ready, timeout) = self
+            .changed
+            .wait_timeout_while(guard, std::time::Duration::from_millis(limit), |s| s.pending(frame))
+            .unwrap_or_else(|e| e.into_inner());
+
+        // If the producer cannot run yet (even on this same thread), let
+        // the normal missing-input path run. Never wait twice on one gap.
+        if timeout.timed_out() && ready.pending(frame) {
+            ready.armed = false;
+            ready.parallel = false;
+        } else if ready.frame == Some(frame) && ready.armed {
+            // The producer published while this worker had released the mutex.
+            ready.parallel = true;
+        }
+        true
+    }
+
+    fn take(&self, frame: u64) -> Option<Scenes> {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if latest.frame != Some(frame) {
+            return None;
+        }
+        latest.scene.take()
+    }
+}
+
 pub(in crate::render) struct Lighting {
     pub(super) secondary: Option<Mutex<secondary::State>>,
-    scenes: Mutex<Option<Scenes>>,
+    scenes: SceneFeed,
     pool: Mutex<Vec<Arc<Mutex<Slot>>>>,
     disabled: AtomicBool,
     reasons: AtomicU64,
@@ -63,7 +196,7 @@ impl Lighting {
             tracing::info!("VIPT lighting: requested, requires current near TLAS and RR, reset test={exercise}");
             Box::new(Self {
                 secondary: secondary::State::enabled(),
-                scenes: Mutex::default(),
+                scenes: SceneFeed::default(),
                 pool: Mutex::default(),
                 disabled: AtomicBool::new(false),
                 reasons: AtomicU64::new(0),
@@ -74,25 +207,41 @@ impl Lighting {
         })
     }
 
-    pub(super) fn capture(&self, r: &Renderer, plan: &Plan, set: &Set) {
-        let frame = r.space.frames();
-        let mut saved = self.scenes.lock().unwrap_or_else(|e| e.into_inner());
-        if saved.is_some_and(|s| s.frame > frame) {
-            return;
+    pub(super) fn observe(&self, r: &Renderer, pair: usize, input: Input) {
+        if self.secondary.is_some() {
+            r.lists.picture_mark(
+                pair,
+                Mark {
+                    frame: r.space.frames(),
+                    what: Event::Wrote(input),
+                },
+            );
         }
-        *saved = None;
-        let [stage] = &plan.stages[..] else { return };
+    }
+
+    pub(super) fn capture(r: &Renderer, frame: u64, plan: &Plan, set: &Set) -> Option<Scenes> {
+        let [stage] = &plan.stages[..] else { return None };
         if stage.stage != Stage::Compute || !r.rays.on() {
-            return;
+            return None;
         }
-        let Some((addresses, _)) = vipt::near(&stage.structures, set, r.rays.nothing, |address| Some(r.rays.at(address)?.1?.instances)) else {
-            return;
-        };
-        *saved = Some(Scenes {
+        let (addresses, _) = vipt::near(&stage.structures, set, r.rays.nothing, |address| {
+            Some(r.rays.at(address)?.1?.instances)
+        })?;
+        Some(Scenes {
             frame,
             addresses,
             allocations: allocation(r, addresses),
-        });
+        })
+    }
+
+    pub(super) fn publish(&self, frame: u64, scene: Option<Scenes>) {
+        self.scenes.publish(frame, scene);
+    }
+
+    pub(in crate::render) fn before_rr(&self, frame: u64) {
+        if self.secondary.is_some() && !self.disabled.load(Relaxed) {
+            self.scenes.wait(frame);
+        }
     }
 
     fn stock(&self, reason: u32, why: &str, frame: u64) -> Option<Output> {
@@ -153,8 +302,21 @@ impl Lighting {
         if self.disabled.load(Relaxed) {
             return None;
         }
-        let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let scene = self.scenes.take(frame);
         let missing = found.missing(frame, size);
+        // If a recording stamp differs, the upload gate must stay closed
+        // until submission confirms new draws of those same resources.
+        let ordered = self.secondary.is_some()
+            && r.lists.picture_mark(
+                pair,
+                Mark {
+                    frame,
+                    what: Event::Resolve {
+                        surfaces: (missing & 2 != 0).then(|| Input::Surfaces(depth.id, found.surfaces.each_ref().map(|t| t.id))),
+                        camera: (missing & 1 != 0).then_some(Input::Camera(depth.id, size, found.view)),
+                    },
+                },
+            );
         let valid = scene.is_some_and(|s| s.current(frame, allocation(r, s.addresses)));
         let simulated = self.exercise && frame % 240 < 60;
         {
@@ -184,7 +346,7 @@ impl Lighting {
         // Only camera and opaque MRTs are required for our secondary rays.
         // The guide textures are generated anew on *this* list. A stale
         // mirror/overlay descriptor must never supply a PT hit distance.
-        if missing & 3 != 0 {
+        if missing & 3 != 0 && (!ordered || (missing & 1 != 0 && !found.exact)) {
             return self.stock(2, "incomplete current RR inputs", frame);
         }
         let exposure = if exposure == 0.0 { 1.0 } else { exposure };
@@ -222,7 +384,7 @@ impl Lighting {
             return self.stock(7, "frame or allocation changed before recording", frame);
         }
         let sample = if let Some(state) = &self.secondary {
-            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair);
+            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair, found.view.eye);
             let Some(s) = capture else {
                 return self.stock(8, "missing or changed secondary inputs", frame);
             };
@@ -414,6 +576,114 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_scene(frame: u64) -> Scenes {
+        Scenes {
+            frame,
+            addresses: [0x1000, 0x2000],
+            allocations: [3, 5],
+        }
+    }
+
+    #[test]
+    fn only_a_valid_adjacent_trace_arms_the_wait() {
+        let feed = SceneFeed::default();
+        assert!(!feed.wait(1));
+        feed.publish(1, None);
+        assert!(!feed.wait(2));
+        feed.publish(
+            2,
+            Some(Scenes {
+                allocations: [3, 0],
+                ..sample_scene(2)
+            }),
+        );
+        assert!(!feed.wait(3));
+        feed.publish(3, Some(sample_scene(3)));
+        assert!(!feed.wait(3));
+        assert!(!feed.wait(5));
+        assert!(feed.take(2).is_none());
+        assert!(feed.take(3).unwrap().current(3, [3, 5]));
+        assert!(feed.take(3).is_none());
+        feed.publish(5, Some(sample_scene(4)));
+        assert!(feed.take(5).is_none());
+        assert!(!feed.wait(6));
+    }
+
+    #[test]
+    fn same_thread_missing_producer_times_out_without_consuming_old_input() {
+        let feed = SceneFeed::default();
+        feed.publish(40, Some(sample_scene(40)));
+        assert!(feed.wait(41));
+        assert!(feed.take(41).is_none());
+        assert!(!feed.wait(41));
+        feed.publish(42, Some(sample_scene(42)));
+        feed.publish(41, Some(sample_scene(41)));
+        assert!(feed.take(41).is_none());
+        assert!(feed.take(42).unwrap().current(42, [3, 5]));
+    }
+
+    #[test]
+    fn longer_budget_requires_a_prior_signal_and_is_disarmed_after_a_gap() {
+        let feed = SceneFeed::default();
+        feed.publish(1, Some(sample_scene(1)));
+        assert!(!feed.latest.lock().unwrap().parallel);
+        // Model the state after a successful wake from another recorder.
+        feed.latest.lock().unwrap().parallel = true;
+        feed.publish(2, Some(sample_scene(2)));
+        assert!(feed.latest.lock().unwrap().parallel);
+        feed.publish(4, Some(sample_scene(4)));
+        assert!(!feed.latest.lock().unwrap().parallel);
+        feed.latest.lock().unwrap().parallel = true;
+        feed.publish(5, None);
+        assert!(!feed.latest.lock().unwrap().parallel);
+        assert!(!feed.wait(6));
+    }
+
+    #[test]
+    fn adjacent_trace_can_be_published_by_another_recorder() {
+        let feed = SceneFeed::default();
+        feed.publish(17, Some(sample_scene(17)));
+        assert!(feed.take(17).is_some());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| feed.publish(18, Some(sample_scene(18))));
+            feed.wait(18);
+            other.join().unwrap();
+        });
+        assert!(feed.take(18).unwrap().current(18, [3, 5]));
+        assert!(feed.take(18).is_none());
+    }
+
+    #[test]
+    fn only_a_new_opaque_draw_queued_between_adjacent_rr_calls_can_bridge_a_tick() {
+        let mut window = Window::default();
+        let draw = |frame| Mark {
+            frame,
+            what: Event::Wrote(Input::Surfaces(8, [1, 2, 3])),
+        };
+        let resolve = |frame, id| Mark {
+            frame,
+            what: Event::Resolve {
+                surfaces: Some(Input::Surfaces(id, [1, 2, 3])),
+                camera: None,
+            },
+        };
+        draw(40).queued(&mut window);
+        assert!(!resolve(41, 8).queued(&mut window)); // no preceding RR
+        draw(41).queued(&mut window);
+        assert!(resolve(42, 8).queued(&mut window));
+        assert!(!resolve(43, 8).queued(&mut window)); // no re-use
+        draw(43).queued(&mut window);
+        assert!(!resolve(44, 7).queued(&mut window)); // wrong depth
+        draw(44).queued(&mut window);
+        assert!(!resolve(46, 8).queued(&mut window)); // gap
+        draw(46).queued(&mut window);
+        draw(45).queued(&mut window);
+        assert!(!resolve(47, 8).queued(&mut window)); // stale write supersedes the valid one
+        draw(47).queued(&mut window);
+        let other = Mark { frame: 48, what: Event::Resolve { surfaces: Some(Input::Surfaces(8, [1, 2, 5])), camera: None } };
+        assert!(!other.queued(&mut window));
+    }
+
     #[test]
     fn only_a_resolved_change_counts_towards_diffuse_coverage() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
@@ -439,8 +709,8 @@ mod tests {
         let mirror = texel(FLOAT, &[0x3000u16,0x3000,0x3000,0].map(u16::to_le_bytes).concat());
         let gate = buffer(32);
         gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
-        // One opaque material, followed by one pair of FP16 RGB samples.
-        let first = secondary::MEASURED as u64 + 16;
+        // The first FP16 comparison pair follows the reserved lighting inputs.
+        let first = secondary::COMPARE_START;
         let counts = 256 + 25 * 32 + 160;
         let data = buffer(first + 16);
         // SAFETY: both resources remain live through the synchronous runs.

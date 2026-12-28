@@ -276,7 +276,7 @@ pub(super) struct View {
     /// From the world's axes to the camera's, and back.
     turned: Matrix,
     back: Matrix,
-    eye: [f32; 3],
+    pub(super) eye: [f32; 3],
     /// By how much the picture is moved.
     jitter: [f32; 2],
     /// From the camera to the picture, which is not moved here.
@@ -377,18 +377,19 @@ fn size(tex: &Tex) -> [u32; 2] {
 }
 
 /// These are bound, seen in these formats, the colours first and depth behind them.
-pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
+pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) -> bool {
     if formats != SURFACES || bound.len() <= SURFACES.len() {
-        return;
+        return false;
     }
     let (all, depth) = (&bound[..SURFACES.len()], &bound[SURFACES.len()].tex);
     if !depth.depth() || all.iter().any(|b| size(&b.tex) != size(depth)) {
-        return;
+        return false;
     }
     let one = Surfaces { frame, depth: depth.id, size: size(depth), textures: [0, 1, 2].map(|i| Arc::downgrade(&all[i].tex)) };
     let mut told = held(&TOLD);
     told.surfaces.retain(|s| s.depth != one.depth);
     keep(&mut told.surfaces, one);
+    true
 }
 
 /// The draw that writes how everything moved: its programs.
@@ -449,6 +450,10 @@ impl Recorder {
             } else {
                 size(&depth)
             };
+            #[cfg(feature = "vipt")]
+            if r.lighting.is_some() {
+                self.saw_picture(super::recorder::lighting::Input::Camera(depth.id, picture, view));
+            }
             let mut told = held(&TOLD);
             keep(&mut told.cameras, Camera { frame, depth: depth.id, size: picture, drawn, view });
             if let Some([Some(far), Some(whose)]) = mirrored {

@@ -141,6 +141,7 @@ bool closest(inout NearQuery a, inout NearQuery b, float3 o, float3 d, out bool 
 
 #include "vipt_sky.hlsli"
 #include "vipt_bounce.hlsli"
+#include "vipt_lamps.hlsli"
 
 float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     NearQuery a, b;
@@ -193,6 +194,21 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     path.radiance = outgoing;
     [branch] if (steps)
         path = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,false);
+    // The local term belongs only to the first validated off-screen
+    // surface. Screen hits already contain the title's illumination.
+    LocalLight lamp = (LocalLight)0;
+    [branch] if ((mode >> 5) == 3) {
+        lamp = directLamp(p,hit);
+#ifdef PROOF_TRACE
+        // In retry mode compare against the original one-shadow result.
+        // A visible winner must be identical in both resolves.
+        path.baseline = path.radiance;
+        if (lamp.retryMode && !lamp.recovered) path.baseline += lamp.value;
+        path.selectHit = (!lamp.retryMode || lamp.recovered) && any(lamp.value > 0);
+        if (any(lamp.value > 0)) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
+#endif
+        path.radiance += lamp.value;
+    }
     float3 exposed = path.radiance * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
 #ifdef PROOF_TRACE
@@ -212,7 +228,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
             if (previous < MAX_COMPARE) {
                 uint xy = pixel.x | (pixel.y << 16);
                 uint3 terms = packedRGB(min(one * pair.y,65000),min(two * pair.y,65000));
-                snapshot.Store4(compareRow(records,previous),uint4(xy,terms));
+                snapshot.Store4(compareRow(previous),uint4(xy,terms));
             }
         }
         uint pick = (tick / 240) % 3;
@@ -222,7 +238,14 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
-                if (steps) {
+                if ((mode >> 5) == 3) {
+                    recordGI(1,material,hit.tag,lamp.number,hit.reflectance,hit.sceneIndex,1,
+                        lamp.factor,lamp.source,p,lamp.distance,hit.geometric,hit.record,lamp.direction);
+                    snapshot.Store(PATH+60,uint(lamp.recovered));
+                    snapshot.Store(156,0x301);
+                    snapshot.Store4(PATH+96,uint4(asuint(path.baseline),direct));
+                    snapshot.Store4(PATH+112,uint4(asuint(path.radiance),3));
+                } else if (steps) {
                     Continuation saved = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,true);
                     // The reported terms must match the path that was actually used.
                     if (saved.reached == path.reached && all(asuint(saved.radiance) == asuint(path.radiance)))
