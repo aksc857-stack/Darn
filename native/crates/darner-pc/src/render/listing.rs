@@ -486,7 +486,7 @@ impl Listing {
             if let Some(n) = l.counted {
                 let s = &says[n as usize];
                 text.push_str(&format!(
-                    " COUNTS vertices {} groups {} triangles {} clipped {} pixels {}",
+                    " COUNTS vertices {} mesh threads {} triangles {} clipped {} pixels {}",
                     s.VSInvocations, s.MSInvocations, s.CInvocations, s.CPrimitives, s.PSInvocations
                 ));
             }

@@ -1031,7 +1031,7 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     let list = listing.text().unwrap();
     println!("{list}");
     let counts: Vec<&str> = list.lines().filter_map(|l| l.split(" COUNTS ").nth(1)).collect();
-    assert_eq!(counts, ["vertices 3 groups 0 triangles 1 clipped 1 pixels 16", "vertices 3 groups 0 triangles 1 clipped 1 pixels 0"], "{list}");
+    assert_eq!(counts, ["vertices 3 mesh threads 0 triangles 1 clipped 1 pixels 16", "vertices 3 mesh threads 0 triangles 1 clipped 1 pixels 0"], "{list}");
     let left = |object: usize| {
         let name = format!(" LEFT tex{}: ", d.r.textures.get(object).unwrap().id);
         list.lines().find_map(|l| l.split(&name).nth(1)).unwrap_or_else(|| panic!("{name}: {list}"))
