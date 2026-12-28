@@ -26,6 +26,7 @@ use super::decode::typeless;
 use super::dlss::{GetParams, Map, Ngx, ONE, held, slot, well};
 use super::generate::{self, Copies, Lie, Said, plain, texture, turn};
 use super::neural_direct::{self, Direct};
+use super::neural_time::Timer;
 use super::nvidia_files::{NEURAL as LIBRARY, folders};
 use super::textures::Tex;
 use crate::d3d::err;
@@ -594,6 +595,8 @@ struct Made {
     /// What the model is shown and what it gives, where that is not the picture itself.
     between: Option<[ID3D12Resource; 2]>,
     out: ID3D12Resource,
+    /// How long the card is at it, for the log.
+    timer: Option<Timer>,
 }
 
 enum Frame {
@@ -779,7 +782,8 @@ impl Session {
             }
         }
         WORKED.store(true, Relaxed);
-        let made = Arc::new(Made { key, features, aside, between, out });
+        let timer = Timer::new(device).inspect_err(|why| tracing::warn!("neural rendering: its time is not measured: {why}")).ok();
+        let made = Arc::new(Made { key, features, aside, between, out, timer });
         self.made = Some(made.clone());
         (self.refused, self.last) = (None, None);
         let passes = made.features.len();
@@ -878,7 +882,18 @@ pub(super) unsafe fn over(
         keeps.push(Box::new(inputs.copies.clone()));
         let reset = inputs.said.reset || s.last.is_none_or(|last| last.elapsed() > GAP);
         // SAFETY: the caller's; what is ours is kept with the list, and lies at home between presents.
-        unsafe { made.work(device, list, picture, seen, white, &inputs, reset) }?;
+        let work = || unsafe { made.work(device, list, picture, seen, white, &inputs, reset) };
+        match &made.timer {
+            // SAFETY: the caller's list; the timer is kept with the model.
+            Some(timer) => {
+                let done = unsafe { timer.around(list, work) };
+                if let Some(line) = timer.says() {
+                    tracing::info!("{line}");
+                }
+                done?;
+            }
+            None => work()?,
+        }
         Ok((made.out.clone(), made.features.len(), reset))
     });
     match done {
