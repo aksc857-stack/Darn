@@ -31,6 +31,7 @@ mod camera;
 mod direct;
 mod more;
 pub(crate) mod rows;
+pub(crate) mod scripted;
 mod tracker;
 pub(crate) mod vehicles;
 mod weapons;
