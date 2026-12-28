@@ -1,4 +1,5 @@
 //! Darner's settings for the optional native NGX neural pass.
+use darner_core::i18n;
 use darner_gpu::dlss::neural::{self as nr, DEFAULTS, Options};
 use std::path::Path;
 use std::sync::Mutex;
@@ -58,7 +59,22 @@ fn idx(k: &str) -> usize {
     ROWS.iter().position(|r| r.0 == k).expect("known NR row")
 }
 pub(super) fn label(k: &str) -> String {
-    ROWS[idx(k)].1.into()
+    let key = format!("neural.{k}.label");
+    i18n::lookup(&key).unwrap_or(ROWS[idx(k)].1).to_owned()
+}
+fn about(k: &str) -> String {
+    let key = format!("neural.{k}.about");
+    i18n::lookup(&key).unwrap_or(ROWS[idx(k)].2).to_owned()
+}
+/// The value as the menu shows it; the file and [`choices`] keep their own spelling.
+pub(super) fn choice_label(text: &str) -> String {
+    let key = match text {
+        "Off" => "menu.choice.off",
+        "On" => "menu.choice.on",
+        "Auto" => "menu.choice.auto",
+        _ => return text.to_owned(),
+    };
+    i18n::text(key).to_owned()
 }
 fn choices(k: &str) -> Vec<String> {
     match k {
@@ -126,7 +142,7 @@ pub(super) fn row(key: &str) -> Row {
     Row {
         values: choices(key),
         at: get(o, key),
-        help: ROWS[idx(key)].2.into(),
+        help: about(key),
     }
 }
 fn encode(o: Options) -> String {
