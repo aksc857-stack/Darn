@@ -8,7 +8,7 @@
 #                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
 #                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
 #   clock H:MM                  the world clock
-#   weather NAME                a weather by the title's name, like am_sunny
+#   weather NAME                a weather by the title's name, like am_sunny, or by its number, like 0x614a1f91
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
 #   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log

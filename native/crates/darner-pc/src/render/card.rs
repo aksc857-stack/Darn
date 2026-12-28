@@ -386,6 +386,10 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
+pub(super) fn version_of(driver: u64) -> String {
+    (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".")
+}
+
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
@@ -407,7 +411,7 @@ pub(super) fn make() -> Result<(), String> {
         };
         // SAFETY: a plain query.
         let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
-        let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
+        let version = version_of(driver);
         crawl::before(&name, &version);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);

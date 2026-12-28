@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{BOOL, Interface};
 
+use super::bundle::{self, Bundle};
 use super::canvas::{self, Canvas};
 use super::laid::Wanted;
 use super::slow::{self, On};
@@ -84,6 +85,7 @@ struct State {
     queue: ID3D12CommandQueue,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
+    bundle: &'static Bundle,
     /// The window for pictures of a size, once there is one.
     window: fn([u32; 2]) -> Option<usize>,
     /// What of ours lies over a picture of a size.
@@ -126,6 +128,7 @@ impl Screen {
             queue,
             textures,
             shots,
+            bundle: &bundle::HERE,
             window,
             over,
             sheets: Vec::new(),
@@ -297,7 +300,8 @@ impl State {
         // (Streamline makes them at the present, or we do, never both.)
         let through = self.chain.as_ref().is_some_and(|c| c.through);
         let panes = (self.over)(size);
-        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
+        let bundled = self.bundle.due();
+        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes, bundle: bundled };
         // (Intel's makes and shows them itself, at the present.)
         let each = if intels { self.each() } else { 0 };
         if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
@@ -331,6 +335,7 @@ impl State {
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
         let (buffer, view) = &chain.targets[turn];
         let mut field = None;
+        let mut for_the_bundle = None;
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
@@ -373,6 +378,9 @@ impl State {
                 white: chain.white,
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, true)?;
+            if bundled {
+                for_the_bundle = Some(copy_for_a_bundle(&self.device, &list, buffer, Use::Target.api(), &mut flight.keeps));
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
@@ -404,6 +412,9 @@ impl State {
         flight.pictures.extend(over.map(|(t, ..)| t));
         air.fly(n, queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
+        if let Some(copy) = for_the_bundle {
+            self.bundle.shown(bundle::Shown { copy, fence: air.fence.clone(), n: air.n, size, format: shown, white: chain.white, interface: true });
+        }
         if let Some((bytes, footprint)) = read {
             air.settle(queue)?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
@@ -543,9 +554,8 @@ impl State {
 /// # Safety
 /// As [`barrier`].
 unsafe fn target(list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource, begins: bool) {
-    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
     // SAFETY: the caller's.
-    unsafe { if begins { turn(list, picture, home, Use::Target.api()) } else { turn(list, picture, Use::Target.api(), home) } };
+    unsafe { if begins { turn(list, picture, AT_HOME, Use::Target.api()) } else { turn(list, picture, Use::Target.api(), AT_HOME) } };
 }
 
 impl Drop for State {
@@ -582,6 +592,27 @@ unsafe fn barrier(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, fr
 
 type How = (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_LAYOUT);
 
+const AT_HOME: How = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+
+unsafe fn copy_for_a_bundle(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList7,
+    texture: &ID3D12Resource,
+    how: How,
+    keeps: &mut Vec<Box<dyn std::any::Any + Send>>,
+) -> Result<(ID3D12Resource, D3D12_SUBRESOURCE_FOOTPRINT), String> {
+    let copy = unsafe {
+        turn(list, texture, how, Use::CopiedFrom.api());
+        let copy = read_back(device, list, texture);
+        turn(list, texture, Use::CopiedFrom.api(), how);
+        copy
+    };
+    if let Ok((memory, _)) = &copy {
+        keeps.push(Box::new(memory.clone()));
+    }
+    copy
+}
+
 /// # Safety
 /// As [`barrier`].
 unsafe fn turn(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, (sync, access, layout): How, (next, wants, then): How) {
@@ -610,7 +641,7 @@ unsafe fn turn(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, (sync
 ///
 /// # Safety
 /// As [`barrier`].
-unsafe fn read_back(
+pub(super) unsafe fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList7,
     buffer: &ID3D12Resource,
@@ -648,7 +679,7 @@ unsafe fn read_back(
 }
 
 /// What is in memory of the processor's that the card wrote.
-fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
+pub(super) fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
     let mut p = std::ptr::null_mut();
     // SAFETY: the card is through with it (the caller waited); read within its size.
     unsafe {
@@ -1361,15 +1392,18 @@ impl Shots for Asked {
     }
 
     fn take(&self, frame: u64, shot: Shot) {
-        let [width, height] = shot.size.map(|n| n as usize);
-        let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
-        let texels = plain(&shot).map(|rows| {
-            let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
-            rows.flat_map(|t| order.map(|c| t[c])).collect()
-        });
         let why = || format!("a picture of format {} is not written down", shot.format.0);
-        pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
+        pictures::give(frame, eight_bits(&shot).map(|texels| (shot.size, texels)).ok_or_else(why));
     }
+}
+
+pub(super) fn eight_bits(shot: &Shot) -> Option<Vec<u8>> {
+    let [width, height] = shot.size.map(|n| n as usize);
+    let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
+    plain(shot).map(|rows| {
+        let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
+        rows.flat_map(|t| order.map(|c| t[c])).collect()
+    })
 }
 
 /// The picture with eight bits a colour, as an ordinary screen would show it.

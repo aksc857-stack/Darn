@@ -185,6 +185,7 @@ pub(super) enum Item {
     ImportSave,
     AutoDetect,
     ZipLogs,
+    BugBundle,
     /// Opens the settings advisor (`super::studio`), where the benchmark is.
     Benchmark,
     /// Player profiles (`crate::panels::f1::base::profiles`): add one, and restart to choose who plays.
@@ -445,7 +446,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // every tab ([`entries`]), not here.
         &[
             ("look.section.menu", &["*benchmark", "*see", "*text", "+menu_layout", "+menu_graphs"]),
-            ("look.section.folders", &["*home_folder", "*cache_folder", "*zip_logs"]),
+            ("look.section.folders", &["*home_folder", "*cache_folder", "*zip_logs", "*bug_bundle"]),
             ("look.section.shaders", &["+preload_workers"]),
         ],
     ),
@@ -1543,6 +1544,7 @@ fn tools_item(key: &str) -> Option<Item> {
         "*cache_folder" => Item::Folder(true),
         // (On the bar too, which the simple view has not and the search does not look at.)
         "*zip_logs" => Item::ZipLogs,
+        "*bug_bundle" => Item::BugBundle,
         // (Else only behind T, Tools, where nobody looks for it and the search does not go.)
         "*benchmark" => Item::Benchmark,
         _ => return None,
@@ -1560,6 +1562,7 @@ fn tools_action(item: Item) -> Option<&'static str> {
         Item::KeybindPresets => "look.keybinds",
         Item::AutoDetect => "look.auto",
         Item::ZipLogs => "look.zip_logs",
+        Item::BugBundle => "look.bug_bundle",
         Item::Benchmark => "look.benchmark",
         Item::AddPlayer => "look.add_player",
         Item::SwitchPlayer => "look.switch_player",
@@ -1874,6 +1877,7 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
         Item::KeybindPresets => super::tools::open_keybinds(),
         Item::AutoDetect => super::tools::run_auto(s),
         Item::ZipLogs => super::tools::zip_logs(s),
+        Item::BugBundle => super::tools::bug_bundle(s),
         Item::Benchmark => {
             // (The page takes the keys: an open search box would have its letters.)
             if s.menu.look.search.take().is_some() {
@@ -2130,6 +2134,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::KeybindPresets
         | Item::AutoDetect
         | Item::ZipLogs
+        | Item::BugBundle
         | Item::Benchmark
         | Item::AddPlayer
         | Item::SwitchPlayer
@@ -2781,7 +2786,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
-            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
                 if act & CONFIRM != 0 {
                     run_action(s, item, armed);
                 }
@@ -3208,7 +3213,7 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
-                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
+                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
                         label: t(&format!("{key}.label")).to_owned(),
@@ -3507,7 +3512,7 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
-        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }

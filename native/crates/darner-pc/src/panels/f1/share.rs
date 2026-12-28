@@ -158,6 +158,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out
 }
 
+pub(crate) fn picture_settings() -> String {
+    let state = super::state();
+    let Some(s) = state.as_ref() else { return String::new() };
+    let shaping = snapshot(s).into_iter().filter(|e| [SETTINGS_SECTION, MENU_SECTION].contains(&e.section));
+    shaping.map(|e| format!("{} = {}\n", e.key, e.value)).collect()
+}
+
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(

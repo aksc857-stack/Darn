@@ -133,6 +133,7 @@ pub(super) struct Engines<'a> {
     pub(super) canvas: Canvas,
     pub(super) format: DXGI_FORMAT,
     pub(super) panes: &'a [Arc<Pane>],
+    pub(super) bundle: bool,
 }
 
 /// Shows what waits, each at its time, for as long as there is a screen.
@@ -292,11 +293,15 @@ impl State {
         // (Neural rendering's has the format of the engine's, or a kin the card copies.)
         let copies: Vec<_> = std::iter::once((worked.as_ref().map_or(&of.picture.resource, |w| &w.0), &pictures.real)).chain(of.over.map(|o| &o.0.resource).zip(pictures.over.as_ref())).collect();
         let into: Vec<_> = copies.iter().map(|&(_, to)| to).collect();
+        let mut for_the_bundle = None;
         // SAFETY: an open list of ours; the engine's pictures are at home, as are ours, and all are kept with the list.
         unsafe {
             generate::turn(&list, &into, Lie::Home, Lie::CopiedInto);
             copies.iter().for_each(|(from, to)| copy(&list, from, to));
             generate::turn(&list, &into, Lie::CopiedInto, Lie::Home);
+            if of.bundle {
+                for_the_bundle = Some(super::copy_for_a_bundle(&self.device, &list, &pictures.real, super::AT_HOME, &mut self.air.all[n].keeps));
+            }
         }
         let mut keeps = warp::Keeps::new();
         let turned = warp::Picture { texture: &pictures.real, size: of.size, format: of.format };
@@ -344,6 +349,10 @@ impl State {
             front.air.before(&self.queue, front.air.n)?;
         }
         self.air.fly(n, &self.queue)?;
+        if let Some(copy) = for_the_bundle {
+            let white = bright_white.unwrap_or(0.0);
+            self.bundle.shown(super::bundle::Shown { copy, fence: self.air.fence.clone(), n: self.air.n, size: of.size, format: of.format, white, interface: false });
+        }
         let g = &mut self.generated;
         g.worked = worked;
         match feature {

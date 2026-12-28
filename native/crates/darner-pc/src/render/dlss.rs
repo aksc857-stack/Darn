@@ -638,7 +638,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
-    let record = |list: &ID3D12GraphicsCommandList7| {
+    let mut record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
@@ -786,8 +786,22 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
+    let mut bundled = super::bundle::HERE.upscaling(&renderer.device, render, output);
+    let recorded_with_the_bundle = |list: &ID3D12GraphicsCommandList7| {
+        if let Some(bundled) = &mut bundled {
+            unsafe { bundled.copy(list, &[("color", &color.resource), ("depth", &depth.resource), ("motion", &vectors.resource)]) };
+        }
+        record(list);
+        if let Some(bundled) = &mut bundled {
+            unsafe { bundled.copy(list, &[("output", &out.resource)]) };
+        }
+    };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside(&used, recorded_with_the_bundle) };
+    if let Some(bundled) = bundled {
+        let (lists, began) = (renderer.lists.clone(), Instant::now());
+        bundled.recorded(r.last(), asked.last == Some(true), Box::new(move || lists.through(began)));
+    }
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }

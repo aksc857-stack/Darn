@@ -681,6 +681,7 @@ Needs `darner-coop`, `darner-mp` in the native program. Settings: `online\menyoo
 | Shaders: preload and restart | `look.preload` | works: looks for what is missing at the next start |
 | Shaders: clear and restart | `look.clear_shaders` | works: compiled pipelines only |
 | Zip logs for a bug report | `darner zip-logs` | works; on the bar, in the simple view's footer ("Zip logs"), and a row under Folders in both views |
+| Bug bundle for a picture defect | Ctrl+F12 | added here; a row under Folders in both views, which was used in the game, the keys not yet (`src/bug_bundle.rs`) |
 | Close |  | nat-menu |
 | Save changes |  | nat-menu |
 | Save and restart, save and close the game |  | works |

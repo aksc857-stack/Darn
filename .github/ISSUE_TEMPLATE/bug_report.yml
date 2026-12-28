@@ -78,6 +78,7 @@ body:
       label: Logs (`bin\darner.exe zip-logs` or `play.log`)
       description: |
         Drag and drop the zip created by `bin\darner.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
+        For a picture defect, press Ctrl+F12 where it shows and attach the `darner-bug-bundle-*.zip` instead.
         For GPU hangs (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `DARNER_D3D12_DRED=1` and attach that log.
       placeholder: "Drag and drop zip-logs archive or play.log here"
     validations:

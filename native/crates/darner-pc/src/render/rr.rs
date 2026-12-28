@@ -138,7 +138,7 @@ pub(super) fn offered(there: Result<(), String>) {
 
 /// Whether it is to make the pictures.
 #[inline]
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
 }
 

@@ -1085,6 +1085,12 @@ was lost, so the log can still name them then.
 
 ## Looking at it
 
+* A bug bundle (Ctrl+F12, `bundle.rs`) takes one frame without waiting for the card. The next call of DLSS or FSR copies colour, depth and motion vectors before
+  it and the output behind it, into memory the processor reads, in the same list. The first present after that list has gone to the card copies the engine's
+  picture before the panels are drawn on it (with generated pictures: the picture the generator is given). After 8 presents it goes without the upscaler. The
+  bundle's thread polls the fences, then maps and converts. A list that never goes to the card, or a lost device, is a note in the bundle. With nothing asked
+  for, a present and a submission each read one flag.
+
 * Every `DARNER_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
   whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
