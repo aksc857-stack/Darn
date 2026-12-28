@@ -48,7 +48,7 @@ pub(super) fn frame() -> Option<u32> {
 /// The frame's number, when it is time to look whether the card is full, and it is.
 pub(super) fn full() -> Option<u32> {
     let now = NOW.load(Relaxed);
-    (now.is_multiple_of(LOOK) && super::card::memory_used().is_some_and(|[used, room]| used + LEFT > room)).then_some(now)
+    (now.is_multiple_of(LOOK) && super::card::memory_to_fill().is_some_and(|[used, room]| used + LEFT > room)).then_some(now)
 }
 
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.

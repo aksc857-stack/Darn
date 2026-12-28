@@ -1770,6 +1770,17 @@ impl Files {
         {
             self.card.fetch_back(super::strayed::bytes(), used, self.card.given());
         }
+        if let Some((room, _)) = budget {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let (short, later) = (super::limit::SHORT + super::limit::more(), reserve(room) + super::limit::more());
+                tracing::info!(
+                    "PC renderer: the card's memory: it is short with less than {} MiB free of what Windows gives; textures nobody shows leave {} MiB",
+                    short >> 20,
+                    later >> 20
+                );
+            });
+        }
         // (What Windows moved out comes back by itself when there is room: so much less counts as ours.)
         let budget = budget.map(|(room, used)| (room.saturating_sub(super::strayed::room_for_it()), used));
         let (_, spare) = self.card.memory();

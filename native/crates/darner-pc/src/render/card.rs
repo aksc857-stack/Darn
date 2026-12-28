@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{crash, crawl, cvv, driver_profile, renewed, sampler_places, streamline};
+use super::{crash, crawl, cvv, driver_profile, limit, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -160,7 +160,7 @@ pub(super) fn get() -> Option<&'static Card> {
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
 /// away elsewhere), or less if the player says so ([`super::limit`]).
 pub(super) fn memory_used() -> Option<[u64; 2]> {
-    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, limit::of(room)])
 }
 
 /// The same without the player's limit: what Windows alone says.
@@ -168,13 +168,16 @@ pub(super) fn given() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
-/// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
+/// The same for whoever keeps some of the card free: of what Windows gives, only what may be filled ([`limit::room`]).
+pub(super) fn memory_to_fill() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, limit::room(room)])
+}
+
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    IS_SHORT.store(memory_to_fill().is_some_and(|[used, room]| used + limit::SHORT > room), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

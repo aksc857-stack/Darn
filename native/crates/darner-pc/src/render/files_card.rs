@@ -49,8 +49,6 @@ const ROOM: u64 = 384 << 20;
 const STEADY: Duration = Duration::from_secs(10);
 /// They do not move again sooner than that after they began to. (Without it a player's session of 47 minutes had eight times.)
 const APART: Duration = Duration::from_secs(300);
-/// The card is short of memory when Windows lets us have less than so much more.
-const SHORT: u64 = 768 << 20;
 /// Textures beside the card come back when there is room for them and so much more.
 const COMFORT: i64 = 512 << 20;
 /// Rows are laid out in buffers of so many bytes, of which there are so many while the card is busy with some.
@@ -1194,8 +1192,8 @@ impl Card {
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
         self.given.store(info.Budget, Relaxed);
-        let (room, used) = (limit::of(info.Budget), info.CurrentUsage);
-        self.short.store(used + SHORT > room, Relaxed);
+        let (room, used) = (limit::room(info.Budget), info.CurrentUsage);
+        self.short.store(used + limit::SHORT > room, Relaxed);
         // (What Windows still looks for room for need not be in its figures yet.)
         let came = self.came();
         let comes: u64 = lock(&self.heaps).iter().flatten().flatten().filter(|h| h.ready > came).map(|h| h.bytes).sum();

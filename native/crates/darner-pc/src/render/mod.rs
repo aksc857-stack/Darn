@@ -249,7 +249,7 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.
 /// And whether the PC has memory to spare besides.
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
-    let [used, room] = card::memory_used()?;
+    let [used, room] = card::memory_to_fill()?;
     let later = handles::files().map_or(0, |files| files.kept_for_later());
     Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
 }
