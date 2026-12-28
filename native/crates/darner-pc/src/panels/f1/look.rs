@@ -2916,12 +2916,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
-                    let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
-                        _ => if back { 2048 } else { 1024 },
-                    };
+                    let to = super::extra::next_heap(now, back);
                     if Some(to) != now && !super::extra::set_heap(to) {
                         s.menu.note = Some(t("look.heap.refused").to_owned());
                     }
@@ -3216,8 +3211,8 @@ pub(super) fn text_names() -> Vec<&'static str> {
 
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
-        Some(mb) => format!("{mb} MiB"),
-        None => format!("512 MiB ({})", t("look.heap.driver_default")),
+        Some(mb) if mb != 512 => format!("{mb} MiB"),
+        _ => format!("512 MiB ({})", t("look.heap.driver_default")),
     }
 }
 

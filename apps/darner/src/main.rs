@@ -202,7 +202,7 @@ enum Command {
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
     NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        /// Set the shader heap to 512, 768, 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Remove the "Darner (shader heap)" profile (requires Administrator).

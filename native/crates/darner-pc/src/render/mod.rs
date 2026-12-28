@@ -267,6 +267,11 @@ pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
 }
 
+/// The menu's row had this size set: later starts leave it so.
+pub(crate) fn heap_chosen(mib: u32) {
+    driver_room::chosen(mib);
+}
+
 /// The log says whether the game's screen follows the pictures (G-Sync), at first and when that changes: with it, frame rates have stood still at one
 /// figure that nothing else in the log explains.
 pub(crate) fn says_refresh() {

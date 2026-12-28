@@ -20,6 +20,9 @@ mod page;
 mod paint;
 pub(crate) mod waiting;
 
+/// The sizes of the driver's shader heap there are to choose from, in MiB (512: what the driver has where nothing is set).
+pub(crate) const HEAP_SIZES: [u32; 4] = [512, 768, 1024, 2048];
+
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};

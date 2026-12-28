@@ -555,3 +555,19 @@ fn a_launcher_from_before_leaves_the_input_mode_to_the_menu() {
     assert_eq!(extra::STARTS[i].first, None);
     assert!(!extra::fixed(i));
 }
+
+#[test]
+fn the_shader_heaps_row_goes_through_its_sizes() {
+    let through = |back: bool, from: Option<u32>| {
+        let mut at = vec![extra::next_heap(from, back)];
+        for _ in 0..4 {
+            at.push(extra::next_heap(at.last().copied(), back));
+        }
+        at
+    };
+    assert_eq!(through(false, None), [768, 1024, 2048, 2048, 2048]);
+    assert_eq!(through(true, Some(2048)), [1024, 768, 512, 512, 512]);
+    // (A size of the player's own, from another program.)
+    assert_eq!((extra::next_heap(Some(1536), false), extra::next_heap(Some(1536), true)), (2048, 1024));
+    assert_eq!((extra::next_heap(Some(4096), false), extra::next_heap(Some(4096), true)), (2048, 2048));
+}

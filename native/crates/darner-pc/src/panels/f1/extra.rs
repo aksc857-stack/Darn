@@ -1619,7 +1619,15 @@ pub(super) fn heap() -> Option<Option<u32>> {
 }
 
 /// The sizes `darner nv-profile` sets.
-pub(super) const HEAPS: [u32; 2] = [1024, 2048];
+pub(super) use crate::panels::HEAP_SIZES as HEAPS;
+
+/// The row's next size, or the one before; the ends stay. (512 is what the driver has where nothing is set; a size of the player's own that is not in
+/// the row gives way to the nearest one in that direction.)
+pub(super) fn next_heap(now: Option<u32>, back: bool) -> u32 {
+    let now = now.unwrap_or(512);
+    let next = if back { HEAPS.iter().rev().find(|&&mb| mb < now) } else { HEAPS.iter().find(|&&mb| mb > now) };
+    *next.unwrap_or(if back { &HEAPS[0] } else { &HEAPS[HEAPS.len() - 1] })
+}
 
 /// The heap's size asked of `darner nv-profile` in this run, if any.
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
@@ -1653,6 +1661,7 @@ pub(super) fn set_heap(mb: u32) -> bool {
     let started = r > 32;
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+        crate::render::heap_chosen(mb);
     }
     tracing::info!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started

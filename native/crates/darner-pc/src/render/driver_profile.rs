@@ -14,6 +14,8 @@ pub(super) const NVIDIA: u32 = 0x10de;
 
 const SETTING: u32 = 0x001a_bc0f;
 const ENOUGH: u32 = 1 << 30;
+/// What the driver keeps where nothing is set.
+const UNSET: u32 = 512 << 20;
 /// Whether the driver keeps on disk what it compiled, and the most MiB of it (NVIDIA's own list has both: PS_SHADERDISKCACHE and its MAX_SIZE).
 const ON_DISK: u32 = 0x0019_8fff;
 const ON_DISK_MIB: u32 = 0x00ac_8497;
@@ -197,7 +199,14 @@ fn plain(path: &str) -> &str {
     path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(path)
 }
 
-/// Sees to it that this program's profile has [`ENOUGH`], or `exactly` that. The value there was, and the one there is now.
+/// The setting's value after a start that found `before` (nought: nothing is set) and is content with `least`.
+fn at_least(before: u32, least: u32) -> u32 {
+    let has = if before == 0 { UNSET } else { before };
+    if has >= least { before } else { least }
+}
+
+/// Sees to it that this program's profile has [`ENOUGH`] (or what the player chose, if that is less), or `exactly` that. The value there was, and the
+/// one there is now.
 fn set(exactly: Option<u32>) -> Result<(u32, u32), Refused> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut whole = path.to_str().map(plain).and_then(text).ok_or("the program's path is too long for the driver")?;
@@ -232,6 +241,12 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
         let mut profile: Handle = std::ptr::null_mut();
         let found = find(all, whole.as_mut_ptr(), &mut profile, &mut *empty::<Program>());
         let new = found == NO_SUCH_PROGRAM;
+        let least = if cfg!(test) { ENOUGH } else { super::driver_room::least(ENOUGH) };
+        // (Nothing is set, and the player wants no more: no profile is made for that.)
+        if new && exactly.is_none() && at_least(0, least) == 0 {
+            crate::session::room_for_programs(0);
+            return Ok((0, 0));
+        }
         if new {
             let mut ours = text(PROFILE).ok_or("a name")?;
             let there = by_name(all, ours.as_mut_ptr(), &mut profile);
@@ -271,7 +286,7 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
         } else {
             tracing::info!("PC renderer: the driver's own hold on the frames: {said}");
         }
-        let now = exactly.unwrap_or_else(|| before.max(ENOUGH));
+        let now = exactly.unwrap_or_else(|| at_least(before, least));
         if now != before {
             let mut setting = empty::<Setting>();
             (setting.id, setting.value[0]) = (SETTING, now);
@@ -381,7 +396,7 @@ pub(super) fn ask_for_room(memory: u64) {
         return;
     }
     match set(None) {
-        Ok((before, now)) if before == now => tracing::info!("PC renderer: the driver keeps {} MiB for this program's programs", now >> 20),
+        Ok((before, now)) if before == now => tracing::info!("PC renderer: the driver keeps {} MiB for this program's programs", if now == 0 { UNSET } else { now } >> 20),
         Ok((before, now)) => {
             tracing::info!("PC renderer: the driver is to keep {} MiB for this program's programs ({} MiB before); from the next start on for certain", now >> 20, before >> 20);
         }
@@ -427,6 +442,16 @@ mod tests {
         let shut = closed(&file);
         std::fs::remove_file(&file).unwrap();
         assert!(taken.status.success() && shut);
+    }
+
+    #[test]
+    fn a_start_raises_the_heap_only_to_what_the_player_wants() {
+        let mib = |n: u32| n << 20;
+        // Nobody chose: 1 GiB at least, and more is left alone.
+        assert_eq!([0, 512, 768, 1024, 2048].map(|n| at_least(mib(n), ENOUGH) >> 20), [1024, 1024, 1024, 1024, 2048]);
+        // Chosen: 512, set or not, stays as it is; and 768 is raised to only from less.
+        assert_eq!([0, 512, 768, 2048].map(|n| at_least(mib(n), mib(512)) >> 20), [0, 512, 768, 2048]);
+        assert_eq!([0, 512, 768, 1024].map(|n| at_least(mib(n), mib(768)) >> 20), [768, 768, 768, 1024]);
     }
 
     #[test]

@@ -138,7 +138,7 @@ fn game(at: &Folders) -> Result<Game, String> {
 /// `nv-profile --mb <MiB>`: the menu's row for the driver's store of programs starts the program so, as administrator.
 fn asks_for_room(mut arguments: impl Iterator<Item = String>) -> Option<u32> {
     let asked = arguments.next()? == "nv-profile" && arguments.next()? == "--mb";
-    arguments.next().filter(|_| asked)?.parse().ok().filter(|mib| [1024, 2048].contains(mib))
+    arguments.next().filter(|_| asked)?.parse().ok().filter(|mib| crate::panels::HEAP_SIZES.contains(mib))
 }
 
 /// Where the game begins; nothing: this process is not for playing.

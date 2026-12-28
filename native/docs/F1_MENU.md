@@ -246,7 +246,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Video memory limit | menu `card_budget` | works (`rows::set`, at once): `DARNER_CARD_BUDGET_MB`, `render/limit.rs`. Without a value: what Windows gives |
 | Streaming budget | menu `stream_budget` | nat-menu (the native program reads `DARNER_STREAM_BUDGET_MB` at its start; the row has to hand it over) |
-| NVIDIA shader heap | NVIDIA driver profile | can be read (`rows::shader_heap`); a start that finds less than 1 GiB has Windows ask for an administrator's yes, once, and begins again (`render/driver_room.rs`) |
+| NVIDIA shader heap | NVIDIA driver profile | can be read (`rows::shader_heap`); a start that finds less than 1 GiB has Windows ask for an administrator's yes, once, and begins again (`render/driver_room.rs`); 512, 768, 1024 or 2048 MiB, and a smaller size chosen here is kept (`nv-heap-chosen` in Darner's folder) |
 | REBAR MEMORY | menu `rebar` | nothing to change: the renderer writes into the card's memory directly where it can, and copies what it writes there where it cannot |
 | REVERSE REBAR | menu `rrb` | works (`rows::set`, at once): `DARNER_RRB`. Textures of the files the card has no room for lie in the PC's memory |
 | RAM→VRAM texture cache | menu `host_cache` | works (`rows::set`, at once): `auto` (default, a quarter of the PC's memory at the most), `0`/off, or a fixed 256 MiB–16 GiB. Textures evicted from VRAM are kept in GPU-visible system memory and restored by the copy queue |
