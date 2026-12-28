@@ -1276,6 +1276,8 @@
         "setting.first_person.label": "Birinci şahıs görünümü",
         "setting.first_person_fov.about": "16:9'da temel yatay görüş alanı, yaya iken karakterin gözünden. Yakınlaştırma çalışmaya devam eder. 84 yaklaşık oyunun kendi değeridir.",
         "setting.first_person_fov.label": "Birinci şahıs FOV (yaya)",
+        "setting.first_person_prompt.about": "Oyunun birinci ve üçüncü şahıs görünümü için kendi düğmesini ekrandaki düğme ipuçlarına ekler. Aynı düğmedeki başka bir ipucunun, örneğin diğer karakteri çağıranın yerini alabilir. Kapalı: F7 veya buna atanmış bir kontrolcü düğmesi görünümü yine değiştirir. Yalnızca b99f876b oyun sürümü.",
+        "setting.first_person_prompt.label": "Oyunda birinci şahıs düğmesi",
         "setting.first_person_vehicle_fov.about": "16:9'da temel yatay görüş alanı, aracın herhangi bir koltuğunda karakterin gözünden. Varsayılan: yayadaki değer. Yakınlaştırma çalışmaya devam eder.",
         "setting.first_person_vehicle_fov.label": "Birinci şahıs FOV (araçta)",
         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: 1 ila 3 (2x–4x; FSR 1 kare üretir). DLSS veya FSR gerekir.",

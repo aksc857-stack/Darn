@@ -1273,6 +1273,8 @@
         "setting.first_person.label": "Pohled z první osoby",
         "setting.first_person_fov.about": "Základní vodorovné zorné pole při 16:9, očima postavy při chůzi. Přiblížení funguje dál. 84 zhruba odpovídá hře.",
         "setting.first_person_fov.label": "FOV z první osoby pěšky",
+        "setting.first_person_prompt.about": "Přidá vlastní tlačítko hry pro pohled z první a třetí osoby mezi její nápovědy na obrazovce. Může zabrat místo jiné nápovědě na stejném tlačítku, například té, která přivolá druhou postavu. Vypnuto: F7 nebo přiřazené tlačítko ovladače pohled dál přepíná. Jen verze hry b99f876b.",
+        "setting.first_person_prompt.label": "Tlačítko pohledu z první osoby ve hře",
         "setting.first_person_vehicle_fov.about": "Základní vodorovné zorné pole při 16:9, očima postavy na libovolném sedadle vozidla. Výchozí: zorné pole pěšky. Přiblížení funguje dál.",
         "setting.first_person_vehicle_fov.label": "FOV z první osoby ve vozidle",
         "setting.frame_generation.about": "Mezi dva vykreslené snímky hry vloží jeden až pět dopočítaných snímků (2× až 6×). FSR a DittoSR vkládají jeden snímek. Vyžaduje škálování přes DLSS, FSR nebo DittoSR.",

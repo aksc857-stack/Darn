@@ -1275,6 +1275,8 @@
         "setting.first_person.label": "Câmera em primeira pessoa",
         "setting.first_person_fov.about": "Campo de visão (FOV) horizontal em 16:9 na primeira pessoa a pé. 84 é próximo ao padrão. O zoom ao mirar continua funcionando.",
         "setting.first_person_fov.label": "FOV em 1ª pessoa (a pé)",
+        "setting.first_person_prompt.about": "Coloca o botão do próprio jogo para primeira e terceira pessoa entre os comandos na tela. Ele pode ocupar o lugar de outro comando no mesmo botão, como o que chama o outro personagem. Desligado: F7 ou um botão do controle atribuído ainda muda a visão. Somente a versão b99f876b do jogo.",
+        "setting.first_person_prompt.label": "Botão de primeira pessoa no jogo",
         "setting.first_person_vehicle_fov.about": "Campo de visão (FOV) horizontal em 16:9 na primeira pessoa dentro de veículos. Padrão: igual a pé.",
         "setting.first_person_vehicle_fov.label": "FOV em 1ª pessoa (veículos)",
         "setting.frame_generation.about": "Cria quadros extras entre os quadros reais para aumentar a fluidez (2x a 6x no DLSS; 2x no FSR e no DittoSR). Requer DLSS, FSR ou DittoSR ligado.",

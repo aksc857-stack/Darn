@@ -1279,6 +1279,8 @@
         "setting.first_person.label": "Ego-Perspektive",
         "setting.first_person_fov.about": "Horizontales Grund-Sichtfeld bei 16:9, aus den Augen der Figur zu Fuß. Zoomen geht weiterhin. 84 entspricht etwa dem Spiel.",
         "setting.first_person_fov.label": "Sichtfeld Ego zu Fuß",
+        "setting.first_person_prompt.about": "Zeigt die spieleigene Taste für Ego- und Verfolgeransicht zwischen den Tastenhinweisen des Spiels. Sie kann den Platz eines anderen Hinweises auf derselben Taste einnehmen, etwa den, der die andere Figur herbeiruft. Aus: F7 oder eine damit belegte Controllertaste wechselt die Ansicht weiterhin. Nur Spielversion b99f876b.",
+        "setting.first_person_prompt.label": "Taste für Ego-Ansicht im Spiel",
         "setting.first_person_vehicle_fov.about": "Horizontales Grund-Sichtfeld bei 16:9, aus den Augen der Figur auf jedem Sitz eines Fahrzeugs. Standard: das Sichtfeld zu Fuß. Zoomen geht weiterhin.",
         "setting.first_person_vehicle_fov.label": "Sichtfeld Ego im Fahrzeug",
         "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",

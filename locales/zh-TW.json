@@ -1278,6 +1278,8 @@
         "setting.first_person.label": "第一人稱視角",
         "setting.first_person_fov.about": "16:9 下的基礎水平視野，步行時以角色視角。縮放仍可使用。84 大約是遊戲內建的視野。",
         "setting.first_person_fov.label": "第一人稱視野（步行）",
+        "setting.first_person_prompt.about": "把遊戲自帶的第一/第三人稱切換按鈕加入畫面上的按鍵提示。它可能會佔用同一按鈕上的其他提示，例如呼叫另一位角色的提示。關閉時：F7 或綁定的手把按鈕仍可切換視角。僅適用於遊戲版本 b99f876b。",
+        "setting.first_person_prompt.label": "遊戲內的第一人稱按鈕",
         "setting.first_person_vehicle_fov.about": "16:9 下的基礎水平視野，在載具任一座位上以角色視角。預設：與步行相同。縮放仍可使用。",
         "setting.first_person_vehicle_fov.label": "第一人稱視野（載具內）",
         "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。",

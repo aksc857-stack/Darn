@@ -1322,6 +1322,8 @@
         "setting.first_person.label": "First-person view",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9, through the character's eyes on foot. Zoom still works. 84 is about the game's own.",
         "setting.first_person_fov.label": "First-person FOV on foot",
+        "setting.first_person_prompt.about": "Puts the game's own button for first and third person among its on-screen prompts. It may take the place of another prompt on the same button, such as the one that calls the other character over. Off: F7 or a controller button bound to it still switches the view. Game build b99f876b only.",
+        "setting.first_person_prompt.label": "First-person button in the game",
         "setting.first_person_vehicle_fov.about": "Base horizontal field of view at 16:9, through the character's eyes in any seat of a vehicle. Default: the angle on foot. Zoom still works.",
         "setting.first_person_vehicle_fov.label": "First-person FOV in vehicles",
         "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",

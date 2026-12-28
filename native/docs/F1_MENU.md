@@ -481,6 +481,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | First-person view | `first_person` | works |
+| First-person button in the game | `first_person_prompt` | to be tested (off: the title registers its prompt for the view as little as it does by itself) |
 | VIEW CHANGE NOTICE | menu `view_notice` | works |
 | SHADER MESSAGE WHILE PLAYING | menu `building_notice` | works (at once; the one before the start stays) |
 | F7 CHANGES THE VIEW | menu `view_key` | works (at once; the controller's buttons and the row above go on) |

@@ -67,6 +67,8 @@ pub enum Target {
     /// The title's first-person view (`darner_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The game's own prompt for it among its prompts.
+    FirstPersonPrompt,
     /// Display language for the layer's menu, overlay and advisor
     /// (`crate::panels::f1::base::core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -115,7 +117,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9°"),
             Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPerson | Target::FirstPersonPrompt => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity | Target::CarDetailDistance | Target::DrawDistance => Some("100%"),
             Target::Other(usual) => Some(usual),
         }
@@ -143,6 +145,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FirstPerson
+            | Target::FirstPersonPrompt
             | Target::Language
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -659,6 +662,16 @@ const DARNERS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("DARNER_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "First-person button in the game",
+        about: "Puts the game's own button for first and third person among its on-screen prompts. It may take the place of another prompt on the same button, such as the one that calls the other character over. Off: F7 or a controller button bound to it still switches the view. Game build b99f876b only.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("DARNER_FIRST_PERSON_PROMPT"),
     },
     Setting {
         key: "crowd_density",

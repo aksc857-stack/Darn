@@ -1275,6 +1275,8 @@
         "setting.first_person.label": "Widok z pierwszej osoby",
         "setting.first_person_fov.about": "Bazowe poziome pole widzenia przy 16:9, oczami postaci pieszo. Przybliżanie nadal działa. 84 to mniej więcej wartość gry.",
         "setting.first_person_fov.label": "FOV z pierwszej osoby pieszo",
+        "setting.first_person_prompt.about": "Dodaje własny przycisk gry do zmiany widoku z pierwszej i trzeciej osoby do jej podpowiedzi na ekranie. Może zająć miejsce innej podpowiedzi na tym samym przycisku, na przykład tej, która przywołuje drugą postać. Wyłączone: F7 lub przypisany przycisk kontrolera nadal zmienia widok. Tylko wersja gry b99f876b.",
+        "setting.first_person_prompt.label": "Przycisk widoku z pierwszej osoby w grze",
         "setting.first_person_vehicle_fov.about": "Bazowe poziome pole widzenia przy 16:9, oczami postaci na dowolnym miejscu w pojeździe. Domyślnie: to samo co pieszo. Przybliżanie nadal działa.",
         "setting.first_person_vehicle_fov.label": "FOV z pierwszej osoby w pojeździe",
         "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",

@@ -87,6 +87,8 @@ pub enum Target {
     TextureDetail,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
+    /// The game's own prompt for it among its prompts.
+    FirstPersonPrompt,
     /// Horizontal field of view in whole degrees at 16:9 for one view ([`Fov`]). Default leaves the camera alone.
     Fov(Fov),
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
@@ -196,7 +198,7 @@ impl Target {
             Target::FrameGenerator => Some("dlss"),
             Target::UnderScreen | Target::SharperTextures => Some("off"),
             Target::TextureDetail => Some("full"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPerson | Target::FirstPersonPrompt => Some("off"),
             // (In a vehicle through the eyes: the angle on foot, as when there was one angle for both.)
             Target::Fov(Fov::FirstInVehicle) => Some("as on foot"),
             Target::Fov(_) => Some("game"),
@@ -243,6 +245,7 @@ impl Target {
             | Target::SharperTextures
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonPrompt
             | Target::Fov(_)
             | Target::ScreenEffect(_)
             | Target::Darkening
@@ -1081,6 +1084,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("DARNER_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "First-person button in the game",
+        about: "Puts the game's own button for first and third person among its on-screen prompts. It may take the place of another prompt on the same button, such as the one that calls the other character over. Off: F7 or a controller button bound to it still switches the view. Game build b99f876b only.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("DARNER_FIRST_PERSON_PROMPT"),
     },
     // (The first keeps its key from when it was the only one, so files that set it still do.)
     Setting {

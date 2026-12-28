@@ -1,5 +1,5 @@
 //! The engine's view through the player's eyes (`darner_game::hooks::FirstPerson`): the setting `first_person`, its F1 row, F7, a bound pad
-//! button, and now the title's own 1P/3P prompt, which a controller reaches.
+//! button, and, with `first_person_prompt`, the title's own 1P/3P prompt.
 //!
 //! [`install`] hooks `view_state::Update` (`title+0x42240E0`) right before the native 1P toggle check to drive one-shot transitions through the
 //! title's own `SetViewMode` and distance-preset helpers, unlocks and registers the title's native 1P/3P prompt (`0x5596a781`), and suppresses
@@ -47,6 +47,8 @@ struct ViewStateRuntime {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
+/// Whether the title's own prompt is among its prompts (`first_person_prompt`). Where another one has the same button, only one of the two can be there.
+static OFFERED: AtomicBool = AtomicBool::new(false);
 /// The native prompt toggled the switch since the settings last looked.
 /// Only that is queued, not the value: the settings read [`on`] when they
 /// take it, so a direct [`set`] racing the prompt cannot leave a stale value.
@@ -61,6 +63,11 @@ thread_local! {
 pub fn set(on: bool) {
     NATIVE_SYNC.store(false, Ordering::Release);
     store(on);
+}
+
+/// Whether the title offers the change of view by its own prompt, from the next frame on.
+pub fn offer(on: bool) {
+    OFFERED.store(on, Ordering::Release);
 }
 
 /// The switch's value (frame warping reads it through [`on`]).
@@ -375,8 +382,8 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
     }
 }
 
-fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
-    ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
+fn should_inject_native_fp_prompt(offered: bool, mgr: u64, existing_hash: u32, ctx: u64) -> bool {
+    offered && ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
 }
 
 /// Injects `NATIVE_FP_PROMPT_HASH` (`0x5596a781`) before `redirect_call` lets the
@@ -387,7 +394,7 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     };
     // SAFETY: `callhook` saved volatile registers; `rcx` is prompt manager, `rdx` is hash, `r8` is context.
     let r = unsafe { &*regs };
-    if !should_inject_native_fp_prompt(r.rcx, r.rdx as u32, r.r8) {
+    if !should_inject_native_fp_prompt(OFFERED.load(Ordering::Acquire), r.rcx, r.rdx as u32, r.r8) {
         return;
     }
     // SAFETY: same `RegisterPrompt(mgr, hash, ctx)` signature as the hooked call site (`title+0x417E80`).
@@ -717,11 +724,13 @@ mod tests {
         const CAM_CYCLE_HASH: u32 = 0xB363_75C2;
 
         // Hooked 3P camera-cycle call injects the native 1P prompt once before proceeding with 0xb36375c2.
-        assert!(should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR));
+        assert!(should_inject_native_fp_prompt(true, VALID_PTR, CAM_CYCLE_HASH, VALID_PTR));
         // Already registering the native 1P prompt hash skips injection to prevent duplication.
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR));
+        assert!(!should_inject_native_fp_prompt(true, VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR));
+        // Nobody asked for it: the title's own prompts stay as they are.
+        assert!(!should_inject_native_fp_prompt(false, VALID_PTR, CAM_CYCLE_HASH, VALID_PTR));
         // Invalid manager or context pointers skip injection.
-        assert!(!should_inject_native_fp_prompt(0, CAM_CYCLE_HASH, VALID_PTR));
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, 0));
+        assert!(!should_inject_native_fp_prompt(true, 0, CAM_CYCLE_HASH, VALID_PTR));
+        assert!(!should_inject_native_fp_prompt(true, VALID_PTR, CAM_CYCLE_HASH, 0));
     }
 }

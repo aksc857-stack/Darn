@@ -402,6 +402,7 @@ fn tell(o: &Opt) {
         Target::SharperTextures => engine::finer::want(value == Some(1.0)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
+        Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::Fov(view) => engine::view_angle::set(view, engine::view_angle::Asked::from_setting(view, value)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),

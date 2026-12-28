@@ -1279,6 +1279,8 @@
         "setting.first_person.label": "Vue à la première personne",
         "setting.first_person_fov.about": "Champ de vision horizontal de base en 16:9, par les yeux du personnage à pied. Le zoom fonctionne toujours. 84 correspond à peu près à celui du jeu.",
         "setting.first_person_fov.label": "FOV à la première personne à pied",
+        "setting.first_person_prompt.about": "Ajoute le bouton du jeu pour la vue à la première et à la troisième personne parmi ses commandes à l'écran. Il peut prendre la place d'une autre commande sur le même bouton, comme celle qui appelle l'autre personnage. Désactivé : F7 ou un bouton de manette associé change toujours la vue. Version b99f876b du jeu uniquement.",
+        "setting.first_person_prompt.label": "Bouton de vue à la première personne dans le jeu",
         "setting.first_person_vehicle_fov.about": "Champ de vision horizontal de base en 16:9, par les yeux du personnage à n'importe quelle place d'un véhicule. Par défaut : celui à pied. Le zoom fonctionne toujours.",
         "setting.first_person_vehicle_fov.label": "FOV à la première personne en véhicule",
         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",

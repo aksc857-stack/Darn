@@ -378,6 +378,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.camera",
                 &[
                     "first_person",
+                    "first_person_prompt",
                     "+view_notice",
                     "+view_key",
                     "first_person_fov",

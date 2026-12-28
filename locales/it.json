@@ -1276,6 +1276,8 @@
         "setting.first_person.label": "Vista in prima persona",
         "setting.first_person_fov.about": "Campo visivo orizzontale di base a 16:9, dagli occhi del personaggio a piedi. Lo zoom funziona ancora. 84 è circa quello del gioco.",
         "setting.first_person_fov.label": "FOV in prima persona a piedi",
+        "setting.first_person_prompt.about": "Aggiunge il pulsante del gioco per prima e terza persona tra i suoi comandi a schermo. Può prendere il posto di un altro comando sullo stesso pulsante, come quello che chiama l'altro personaggio. Disattivato: F7 o un pulsante del controller assegnato cambia comunque la visuale. Solo versione b99f876b del gioco.",
+        "setting.first_person_prompt.label": "Pulsante della prima persona nel gioco",
         "setting.first_person_vehicle_fov.about": "Campo visivo orizzontale di base a 16:9, dagli occhi del personaggio su qualsiasi sedile di un veicolo. Predefinito: quello a piedi. Lo zoom funziona ancora.",
         "setting.first_person_vehicle_fov.label": "FOV in prima persona nei veicoli",
         "setting.frame_generation.about": "Immagini generate tra i frame del gioco: da una a cinque per ognuno (da 2x a 6x; FSR e DittoSR ne fanno una). Richiede upscaling DLSS, FSR o DittoSR.",
