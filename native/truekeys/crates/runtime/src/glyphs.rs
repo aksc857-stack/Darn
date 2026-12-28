@@ -147,6 +147,16 @@ struct State {
     logged_tokens: Vec<String>,
 }
 
+impl State {
+    /// The settings were read again.
+    fn takes(&mut self, cfg: Config) {
+        self.cfg = cfg;
+        // (What was found by the former ones.)
+        self.caps.clear();
+        self.logged_tokens.clear();
+    }
+}
+
 static STATE: Lock<Option<State>> = Lock::new(None);
 static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 static FINDS: AtomicU32 = AtomicU32::new(0);
@@ -220,7 +230,7 @@ fn refresh(st: &mut State) {
             log::line(format_args!("settings: {INI} read ({} problem lines)", notes.len()));
             // truekeys.log only with `log = on` (the run log follows the same setting).
             log::set_enabled(cfg.log || cfg.log_reads);
-            st.cfg = cfg;
+            st.takes(cfg);
             set_walk_stick_icons(st);
             changed = true;
         }
@@ -1134,6 +1144,28 @@ unsafe extern "system" fn hint_pre_update(w: usize, b: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_was_changed_while_the_game_runs_has_its_new_picture() {
+        let read = |key: &str| Config::parse(&alloc::format!("[foot]\n{key} = JUMP\n")).0;
+        let mut st = State {
+            cfg: read("Space"),
+            ini_stamp: 0,
+            state: "foot",
+            keycaps: keycap_codes(),
+            map: Vec::new(),
+            url: None,
+            logged_states: Vec::new(),
+            caps: alloc::collections::BTreeMap::new(),
+            logged_tokens: Vec::new(),
+        };
+        let shown = |st: &mut State| keycap_for(st, "JUMP", "JUMP").expect("a picture");
+        let before = shown(&mut st);
+        st.takes(read("J"));
+        assert_ne!(shown(&mut st), before);
+        st.takes(read("Space"));
+        assert_eq!(shown(&mut st), before);
+    }
 
     #[test]
     fn the_snap_guns_actions_by_hash() {
