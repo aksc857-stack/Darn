@@ -1268,7 +1268,8 @@ What the model gets besides, each found by a program of the engine's and each by
   the frames for that (`Source::Frames`), beside what the usual ones bind. For the same reason a corner is shaded by four cones a quarter of a turn apart where the
   engine traces one, and glossy light comes from the four probes around the pixel by their weights where it draws one of them. Without that file, or until the
   card's driver has made them, the usual
-  ones run. The picture goes to DLSS without values no light has, and with a mask of lone bright points, or the engine's own mask, whose earlier frames count for
+  ones run. Two of the twenty-one take their places in order in `render.pack` too, for the picture without Ray Reconstruction: those that choose the point a probe of
+  the light stands for and the rays it sends (`b538852f58c99307`, `39f0e9aeb156a61c`). They trace no ray more for it and bind nothing more. The picture goes to DLSS without values no light has, and with a mask of lone bright points, or the engine's own mask, whose earlier frames count for
   little (`rr/light.rs`, `rr_light.hlsl`). The log: `knows of a clean picture`. More rays cost time; how much, and how it looks, is not measured here.
 
 Not here, though Classic has it: the smudges of glass, and how many rays a point gets by how far away or rough it is.

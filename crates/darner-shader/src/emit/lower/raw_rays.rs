@@ -46,6 +46,24 @@ const LAYER: usize = 0x38;
 
 thread_local! {
     static RAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ORDERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct Restored(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+
+impl Drop for Restored {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+pub fn with_light_in_order<R>(f: impl FnOnce() -> R) -> R {
+    let _back = Restored(&ORDERED, ORDERED.replace(true));
+    f()
+}
+
+pub fn has_light_in_order(hash: u64) -> bool {
+    !raw_light::walks(hash).is_empty()
 }
 
 /// Runs `f` with the raw forms of the programs [`has_raw_rays`] names.
@@ -77,10 +95,13 @@ pub(super) struct Raw {
 impl Raw {
     pub(super) fn of_now() -> Raw {
         let hash = crate::emit::by_hash::current_hash();
-        if !(RAW.get() && has_raw_rays(hash)) {
-            return Raw::default();
+        if RAW.get() && has_raw_rays(hash) {
+            return Raw { hash, met: 0, edits: raw_light::edits(hash) };
         }
-        Raw { hash, met: 0, edits: raw_light::edits(hash) }
+        if ORDERED.get() && has_light_in_order(hash) {
+            return Raw { hash, met: 0, edits: raw_light::walks(hash) };
+        }
+        Raw::default()
     }
 
     pub(super) fn edit_at(&self, at: usize) -> Option<(usize, raw_light::Edit)> {
@@ -254,5 +275,27 @@ mod tests {
             raw.met |= 1 << which;
         }
         assert!(raw.whole().is_ok());
+    }
+
+    #[test]
+    fn the_light_without_the_raw_rays_walks_in_order_and_nothing_more() {
+        let light = 0xb538_852f_58c9_9307;
+        let _hash = crate::emit::by_hash::enter_hash(light);
+        assert_eq!(Raw::of_now().hash, 0);
+        let mut ordered = with_light_in_order(Raw::of_now);
+        assert_eq!((ordered.hash, ordered.edits.len()), (light, 3));
+        assert!(ordered.whole().is_err());
+        ordered.met = 0b111;
+        assert!(ordered.whole().is_ok());
+        assert_eq!(Raw::of_now().hash, 0);
+    }
+
+    #[test]
+    fn only_the_programs_of_the_light_walk_in_order_without_the_raw_rays() {
+        for hash in PASSES.iter().map(|p| p.hash).chain([CULL, 0x1171_43a2_78e9_a631, 0x2dc3_64df_5d32_78b8, 1]) {
+            assert!(!has_light_in_order(hash), "{hash:016x}");
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            assert_eq!(with_light_in_order(Raw::of_now).hash, 0);
+        }
     }
 }
