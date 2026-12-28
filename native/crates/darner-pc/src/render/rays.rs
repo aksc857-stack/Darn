@@ -35,7 +35,8 @@ const SPAN: u64 = 2 << 30;
 const POOL: u64 = 4 << 30;
 /// "Nowhere", where a program looks for the triangles it hit.
 pub(super) const NOWHERE: u32 = u32::MAX;
-/// What the list of places says of a structure whose triangles are not kept. (Of memory without one it says [`NOWHERE`].)
+/// What the list of places says of a structure whose triangles are not kept. (Of memory without one, and of a structure of instances, it says
+/// [`NOWHERE`].)
 const UNKEPT: u32 = NOWHERE - 1;
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
@@ -716,9 +717,9 @@ impl Rays {
         format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back long ago or never dealt out" })
     }
 
-    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it. `top`: it is one of instances, and next time it
+    /// may be some more. Where they go (the same place as before if it serves), or [`NOWHERE`].
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
@@ -730,12 +731,14 @@ impl Rays {
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if varies { beside + beside / 4 } else { beside };
+            let bytes = if top { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
+        // (No instance can be of a structure of instances. One that is still said to be of what lay here before is left out: with it the card's builder
+        // made a structure no ray hit anything in.)
+        self.places.put((at / ALIGN) as u32, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 
