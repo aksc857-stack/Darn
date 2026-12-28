@@ -610,7 +610,7 @@
         "look.start.ultrawide.label": "Obsługa ekranów ultraszerokich",
         "look.value.uw_enabled": "Włączona",
         "look.value.uw_disabled": "Wyłączona",
-        "look.start.ultrawide.about": "Automatycznie po przekroczeniu 16:9 o ponad 1%. Włączona dla wszystkich szerszych formatów; na ekranach 16:10, 3:2 i 4:3 interfejs nie jest wtedy ściśnięty. Wyłączona zachowuje oryginalny układ. Wymagany restart.",
+        "look.start.ultrawide.about": "Automatycznie nadaje interfejsowi kształt ekranu, jeśli jest on o ponad 1% szerszy lub węższy niż 16:9 (21:9, 16:10, 3:2, 4:3). Włączona obejmuje też mniejsze różnice szerokości. Wyłączona zachowuje oryginalny układ. Wymagany restart.",
         "look.start.ultrawide_scale.label": "Skala interfejsu ultraszerokiego",
         "look.start.ultrawide_scale.about": "Skaluje razem HUD i menu. Mniejsze rozmiary wymagają więcej pamięci graficznej. Wymagany restart.",
         "look.start.async_submit.about": "W Darnerze: praca dla karty jest wysyłana po kolei z wątku Darnera. Wymaga kolejki zgłoszeń Darnera.",

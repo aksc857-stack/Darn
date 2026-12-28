@@ -611,7 +611,7 @@
         "look.start.ultrawide.label": "Ultra geniş ekran desteği",
         "look.value.uw_enabled": "Etkin",
         "look.value.uw_disabled": "Devre dışı",
-        "look.start.ultrawide.about": "Otomatik mod 16:9 oranı %1’den fazla aşıldığında çalışır. Etkin mod tüm daha geniş oranları destekler; 16:10, 3:2 ve 4:3 ekranlarda arayüzün sıkışmasını önler. Devre dışı bırakıldığında özgün düzen korunur. Yeniden başlatın.",
+        "look.start.ultrawide.about": "Otomatik mod, ekran 16:9 oranından %1’den fazla geniş veya dar olduğunda (21:9, 16:10, 3:2, 4:3) arayüze ekranın biçimini verir. Etkin mod daha küçük genişlik farklarını da kapsar. Devre dışı bırakıldığında özgün düzen korunur. Yeniden başlatın.",
         "look.start.ultrawide_scale.label": "Ultra geniş arayüz ölçeği",
         "look.start.ultrawide_scale.about": "HUD ve menüleri birlikte ölçekler. Küçük boyutlar daha fazla video belleği kullanır. Yeniden başlatın.",
         "look.start.async_submit.about": "Darner'da: kart için iş, Darner'ın bir iş parçacığından sırayla gönderilir. Darner'ın gönderim kuyruğu gerekir.",

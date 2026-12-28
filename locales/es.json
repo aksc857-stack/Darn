@@ -612,7 +612,7 @@
         "look.start.ultrawide.label": "Compatibilidad ultrapanorámica",
         "look.value.uw_enabled": "Activada",
         "look.value.uw_disabled": "Desactivada",
-        "look.start.ultrawide.about": "Automática si se supera 16:9 en más del 1 %. Activada para cualquier formato más ancho; en pantallas 16:10, 3:2 y 4:3 evita que la interfaz se vea comprimida. Desactivada conserva el diseño original. Requiere reiniciar.",
+        "look.start.ultrawide.about": "Automática da a la interfaz el formato de la pantalla si es más de un 1 % más ancha o más estrecha que 16:9 (21:9, 16:10, 3:2, 4:3). Activada incluye también diferencias de anchura menores. Desactivada conserva el diseño original. Requiere reiniciar.",
         "look.start.ultrawide_scale.label": "Escala de interfaz ultrapanorámica",
         "look.start.ultrawide_scale.about": "Ajusta el HUD y los menús juntos. Los tamaños menores consumen más memoria de vídeo. Requiere reiniciar.",
         "look.start.async_submit.about": "En Darner: el trabajo para la tarjeta se envía, en orden, desde un hilo de Darner. Necesita la cola de envíos de Darner.",

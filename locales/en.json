@@ -647,7 +647,7 @@
         "look.start.ultrawide.label": "Ultrawide compatibility",
         "look.value.uw_enabled": "Enabled",
         "look.value.uw_disabled": "Disabled",
-        "look.start.ultrawide.about": "Auto activates more than 1% above 16:9. Enabled works on any wider output, and on 16:10, 3:2 and 4:3 screens it stops the interface from being squeezed. Disabled keeps the original layout. Restart required.",
+        "look.start.ultrawide.about": "Auto gives the interface your screen's shape when that is more than 1% wider or narrower than 16:9 (21:9, 16:10, 3:2, 4:3). Enabled also covers smaller differences in width. Disabled keeps the original layout. Restart required.",
         "look.start.ultrawide_scale.label": "Ultrawide UI scale",
         "look.start.ultrawide_scale.about": "Scales the HUD and menus together. Smaller sizes use more video memory. Restart required.",
         "look.start.async_submit.about": "In Darner: the work for the card is sent from a thread of Darner's, in order. Needs Darner's line of submissions.",

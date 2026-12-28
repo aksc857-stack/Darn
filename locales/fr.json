@@ -614,7 +614,7 @@
         "look.start.ultrawide.label": "Compatibilité ultra-large",
         "look.value.uw_enabled": "Activée",
         "look.value.uw_disabled": "Désactivée",
-        "look.start.ultrawide.about": "Automatique si le format dépasse 16:9 de plus de 1 %. Activée pour tout format plus large ; sur les écrans 16:10, 3:2 et 4:3, l’interface n’est alors plus comprimée. Désactivée conserve la disposition initiale. Redémarrage requis.",
+        "look.start.ultrawide.about": "Automatique donne à l’interface le format de l’écran s’il est plus large ou plus étroit que 16:9 de plus de 1 % (21:9, 16:10, 3:2, 4:3). Activée couvre aussi les plus petits écarts en largeur. Désactivée conserve la disposition initiale. Redémarrage requis.",
         "look.start.ultrawide_scale.label": "Échelle de l’interface ultra-large",
         "look.start.ultrawide_scale.about": "Ajuste ensemble le HUD et les menus. Les petites tailles utilisent plus de mémoire vidéo. Redémarrage requis.",
         "look.start.async_submit.about": "Dans Darner : le travail pour la carte est envoyé dans l'ordre depuis un thread de Darner. Nécessite la file d'envois de Darner.",

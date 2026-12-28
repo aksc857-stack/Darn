@@ -610,7 +610,7 @@
         "look.start.ultrawide.label": "Podpora ultraširoké obrazovky",
         "look.value.uw_enabled": "Zapnuto",
         "look.value.uw_disabled": "Vypnuto",
-        "look.start.ultrawide.about": "Automaticky při překročení 16:9 o více než 1 %. Zapnuto pro každý širší formát; na obrazovkách 16:10, 3:2 a 4:3 pak není rozhraní stlačené. Vypnuto zachová původní rozložení. Vyžaduje restart.",
+        "look.start.ultrawide.about": "Automaticky dá rozhraní tvar obrazovky, pokud je o více než 1 % širší nebo užší než 16:9 (21:9, 16:10, 3:2, 4:3). Zapnuto platí i pro menší rozdíly v šířce. Vypnuto zachová původní rozložení. Vyžaduje restart.",
         "look.start.ultrawide_scale.label": "Měřítko ultraširokého rozhraní",
         "look.start.ultrawide_scale.about": "Mění velikost HUD a nabídek společně. Menší velikosti vyžadují více grafické paměti. Vyžaduje restart.",
         "look.start.async_submit.about": "Samostatné vlákno Darneru odesílá úlohy na GPU v pořadí. Vyžaduje frontu odesílání Darneru.",

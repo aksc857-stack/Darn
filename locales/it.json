@@ -611,7 +611,7 @@
         "look.start.ultrawide.label": "Compatibilità ultrawide",
         "look.value.uw_enabled": "Attivata",
         "look.value.uw_disabled": "Disattivata",
-        "look.start.ultrawide.about": "Automatica se il formato supera 16:9 di oltre l’1%. Attivata per tutti i formati più larghi; sugli schermi 16:10, 3:2 e 4:3 l’interfaccia non viene più schiacciata. Disattivata mantiene il layout originale. Richiede il riavvio.",
+        "look.start.ultrawide.about": "Automatica dà all’interfaccia il formato dello schermo se è più largo o più stretto di 16:9 di oltre l’1% (21:9, 16:10, 3:2, 4:3). Attivata copre anche differenze di larghezza minori. Disattivata mantiene il layout originale. Richiede il riavvio.",
         "look.start.ultrawide_scale.label": "Scala interfaccia ultrawide",
         "look.start.ultrawide_scale.about": "Ridimensiona insieme HUD e menu. Dimensioni ridotte richiedono più memoria video. Richiede il riavvio.",
         "look.start.async_submit.about": "In Darner: il lavoro per la scheda parte in ordine da un thread di Darner. Richiede la coda di invii di Darner.",

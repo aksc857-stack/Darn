@@ -614,7 +614,7 @@
         "look.start.ultrawide.label": "超宽屏兼容性",
         "look.value.uw_enabled": "启用",
         "look.value.uw_disabled": "禁用",
-        "look.start.ultrawide.about": "自动模式在宽高比超出 16:9 达 1% 以上时生效。启用后适用于所有比 16:9 更宽的画面，并让 16:10、3:2 和 4:3 屏幕上的界面不再被压缩。禁用后保留原布局。需重启游戏。",
+        "look.start.ultrawide.about": "自动模式在屏幕比 16:9 宽或窄超过 1% 时（21:9、16:10、3:2、4:3），让界面与屏幕形状一致。启用后也适用于更小的宽度差异。禁用后保留原布局。需重启游戏。",
         "look.start.ultrawide_scale.label": "超宽屏界面缩放",
         "look.start.ultrawide_scale.about": "同时缩放 HUD 和菜单。尺寸越小，占用的显存越多。需重启游戏。",
         "look.start.async_submit.about": "在 Darner 中：显卡的工作由 Darner 的一个线程按顺序发送。需要 Darner 的提交队列。",

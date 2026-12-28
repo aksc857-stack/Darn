@@ -614,7 +614,7 @@
         "look.start.ultrawide.label": "Ultrawide-Kompatibilität",
         "look.value.uw_enabled": "Aktiviert",
         "look.value.uw_disabled": "Deaktiviert",
-        "look.start.ultrawide.about": "Automatisch ab mehr als 1 % über 16:9. Aktiviert für alle breiteren Formate; auf Bildschirmen mit 16:10, 3:2 und 4:3 wird die Oberfläche dann nicht mehr gestaucht. Deaktiviert behält das ursprüngliche Layout bei. Neustart erforderlich.",
+        "look.start.ultrawide.about": "Automatisch erhält die Oberfläche das Format des Bildschirms, wenn er mehr als 1 % breiter oder schmaler als 16:9 ist (21:9, 16:10, 3:2, 4:3). Aktiviert gilt auch für geringere Abweichungen in der Breite. Deaktiviert behält das ursprüngliche Layout bei. Neustart erforderlich.",
         "look.start.ultrawide_scale.label": "Ultrawide-UI-Skalierung",
         "look.start.ultrawide_scale.about": "Skaliert HUD und Menüs gemeinsam. Kleinere Anzeigen benötigen mehr Grafikspeicher. Neustart erforderlich.",
         "look.start.async_submit.about": "In Darner: Die Arbeit für die Karte geht der Reihe nach von einem Thread Darners hinaus. Braucht Darners Übergabeschlange.",
