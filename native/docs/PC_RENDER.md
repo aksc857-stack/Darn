@@ -1106,7 +1106,8 @@ was lost, so the log can still name them then.
 * `DARNER_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), and what other list (the window's, Streamline's) it stopped in (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
-  instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
+  instruction. Each start writes what is there of the last three days into the log, "Windows' list of events: ...", so the start after a lost card
+  has it. The times are UTC.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
 * The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
   180 with its number, and `<shot>-targets.txt` with size, format, least, greatest and mean value and texels that are no numbers. The first

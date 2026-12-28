@@ -177,6 +177,7 @@ fn set_up() -> Result<Option<usize>, String> {
     // SAFETY: a plain question.
     let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     tracing::info!("the PC: {}; Windows started {} ago", panels::pc(), days(up));
+    system::faults::begins();
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);

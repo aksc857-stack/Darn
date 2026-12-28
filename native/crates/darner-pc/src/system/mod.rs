@@ -6,6 +6,7 @@ pub mod census;
 pub(crate) mod comfort;
 pub(crate) mod cores;
 pub(crate) mod ending;
+pub(crate) mod faults;
 mod files;
 mod heap_check;
 mod heap_watch;
