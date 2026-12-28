@@ -163,6 +163,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let f = files.clone();
         thread(format!("pc-loads-{i}"), Box::new(move || f.work_loads()))?;
     }
+    {
+        let f = files.clone();
+        thread("pc-keeps".into(), Box::new(move || f.work_keeps()))?;
+    }
     // (The functions in place of its streaming name textures by handles, and write views of them without the device.)
     if !handles::answer(files, Writer::new(views, r.engine.views)) {
         return Err("PC renderer: it is there already".into());

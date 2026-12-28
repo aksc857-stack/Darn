@@ -1943,7 +1943,6 @@ impl Worker {
                 Vec::new()
             }
         };
-        card.snapshot_trim();
         // (Outside the locks: it takes a while.)
         drop((gone, chunks));
     }
