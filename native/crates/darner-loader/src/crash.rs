@@ -64,24 +64,35 @@ pub fn log_crash(text: &str) {
 
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
-    begin_entry(file, text);
-    add_to_file(file, "\n");
+    let _ = begin_entry(file, text).and_then(|()| add_to_file(file, "\n"));
 }
 
 /// An entry's time and process, and `text`. Whoever began it ends it with an
 /// empty line.
-fn begin_entry(file: &std::path::Path, text: &str) {
+fn begin_entry(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    add_to_file(file, &format!("unix time {now}, process {}\n{text}", std::process::id()));
+    add_to_file(file, &format!("unix time {now}, process {}\n{text}", std::process::id()))
 }
 
-fn add_to_file(file: &std::path::Path, text: &str) {
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = f.write_all(text.as_bytes());
-    }
+fn add_to_file(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(text.as_bytes())
+}
+
+/// What was reported last of a crash that ends the program, for its own log.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub text: String,
+    /// Why `crashes.log` does not have all of it.
+    pub unwritten: Option<String>,
+}
+
+static LAST_REPORT: std::sync::Mutex<Option<Report>> = std::sync::Mutex::new(None);
+
+/// (Nothing if another thread is at it: that one may be the one that crashed.)
+pub fn last_report() -> Option<Report> {
+    LAST_REPORT.try_lock().ok()?.clone()
 }
 
 /// The title's last debug messages, kept for crash reports.
@@ -757,7 +768,10 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     // worked on is read: a fault of our own while that is done ends the
     // process, and this much is known by then.
     if let Some(file) = file {
-        begin_entry(file, &text);
+        let unwritten = begin_entry(file, &text).err().map(|why| why.to_string());
+        if let Ok(mut last) = LAST_REPORT.try_lock() {
+            *last = Some(Report { text: text.clone(), unwritten });
+        }
         text.clear();
     }
     let mut line = |l: String| report_line(&mut stderr, &mut text, &l);
@@ -779,7 +793,13 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
         let _ = stderr.write_all(said.as_bytes());
     }
     if let Some(file) = file {
-        add_to_file(file, &format!("{text}\n"));
+        let unwritten = add_to_file(file, &format!("{text}\n")).err().map(|why| why.to_string());
+        if let Ok(mut last) = LAST_REPORT.try_lock()
+            && let Some(last) = &mut *last
+        {
+            last.text.push_str(&text);
+            last.unwritten = last.unwritten.take().or(unwritten);
+        }
     }
 }
 
@@ -1352,6 +1372,9 @@ mod report_tests {
         unsafe {
             report_in("unhandled exception", &info, Some(&file), true, walk);
             report_in("unhandled exception", &info, Some(&file), true, |_| Vec::new());
+            // (The same for the program's own log.)
+            let kept = last_report().unwrap();
+            assert!(kept.text.starts_with("darner: unhandled exception 0xc0000005 at 0x0 ") && kept.text.contains(" r14 0xabcd ") && kept.unwritten.is_none(), "{kept:?}");
             // What another handler may still take is not written there.
             report_in("first-chance exception", &info, None, false, |_| Vec::new());
         }
@@ -1363,6 +1386,12 @@ mod report_tests {
         // (An empty line between two of them, as readers of the file expect.)
         assert_eq!((all.matches("unix time ").count(), all.matches("\n\nunix time ").count(), all.ends_with("\n\n")), (2, 1, true), "{all}");
         std::fs::remove_file(&file).unwrap();
+        // A file that cannot be written is told of, and nothing of the report is lost.
+        let nowhere = file.with_extension("none").join("crashes.log");
+        // SAFETY: as above.
+        unsafe { report_in("unhandled exception", &info, Some(&nowhere), true, |_| vec![0x30]) };
+        let kept = last_report().unwrap();
+        assert!(kept.text.contains(" r14 0xabcd ") && kept.text.contains("\n  #0  0x30\n") && kept.unwritten.is_some(), "{kept:?}");
     }
 
     #[test]

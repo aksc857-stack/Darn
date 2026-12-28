@@ -49,7 +49,7 @@ const KNOWN_ENDS: [(usize, &str); 4] = [
     (0x4DA_6315, "what a file of the game holds could not be unpacked; it may be damaged"),
 ];
 
-/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers is in `crashes.log`.)
+/// What the log says of an end at `at`: why, if that is known, and where.
 fn ends_here(at: usize, base: usize) -> String {
     let place = at.wrapping_sub(base);
     match KNOWN_ENDS.iter().find(|stop| stop.0 == place) {
@@ -72,6 +72,15 @@ fn crashed(at: usize) {
         within(Duration::from_secs(4), stood_still);
     } else {
         within(Duration::from_secs(4), move || tracing::error!("{}", ends_here(at, super::base())));
+        // (Whole, for a player may send this log alone, or an empty `crashes.log` with it.)
+        within(Duration::from_secs(4), || {
+            if let Some(report) = darner_loader::last_report() {
+                if let Some(why) = &report.unwritten {
+                    tracing::error!("crashes.log could not be written: {why}");
+                }
+                tracing::error!("what was reported of it:\n{}", report.text.trim_end());
+            }
+        });
     }
     within(Duration::from_secs(4), darner_core::logging::written);
     within(Duration::from_secs(4), last_things);
