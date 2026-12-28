@@ -155,7 +155,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 v = viewRay(id), p = v*z, eye = -normalize(v);
         float3 n = normalize(nr.xyz + eye * max(0,0.02 - dot(nr.xyz,eye)));
         float3 o = p + n*(0.008 + 0.0014*z) + eye*(0.006 + 0.0012*z);
-        float3 d = cosineSample(n,evenly(id,tick));
+        float2 xi = evenly(id,tick);
+        float3 d = cosineSample(n,xi);
         // cos/pi divided by the sampling PDF is one for the diffuse lobe.
 #ifdef SECOND_TRACE
         diff = secondaryLight(id,o,d);
@@ -165,6 +166,30 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 r = reflect(-eye,n);
         float distance = intersect(o,r);
         if (nr.w < 0.4) mir = shown(o,r,distance);
+#ifdef SECOND_TRACE
+        else {
+            // The broad diffuse lobe can otherwise project one bright
+            // screen hit across a whole patch. Stratify both dimensions,
+            // keeping the same pixel, footprint and normalization.
+            float3 screen = diff.w < 0 ? 0 : diff.rgb;
+            [loop] for (uint k = 1; k < 4; ++k) {
+                float2 offset = float2(k & 1u,k >> 1) * 0.5;
+                float3 dir = cosineSample(n,frac(xi + offset));
+                screen += shown(o,dir,intersect(o,dir)).rgb;
+            }
+            // Only the original ray estimates off-screen transport.
+            // Here the mirror lobe is inactive. Its unused RGB can hold
+            // the screen estimate without changing the RR distance.
+            if (diff.w < 0) {
+                if (any(screen > 0)) {
+                    mir.rgb = screen * 0.25;
+                    diff.w = -2;
+                }
+            } else {
+                diff.rgb = screen * 0.25;
+            }
+        }
+#endif
         mir.w = distance > 0 ? distance : 65504;
     }
     diffuseRay[id] = diff;
@@ -225,7 +250,7 @@ void main(uint2 id : SV_DispatchThreadID) {
                 // Screen samples share the edge-aware filter. A secondary
                 // sun ray estimates irradiance at just its own receiver.
                 // Keep it out of the neighbours' screen-space estimate.
-                float3 term = w * (bounced.w < 0 ? 0 : bounced.rgb);
+                float3 term = w * (bounced.w == -2 ? mirrorRay[at].rgb : (bounced.w < 0 ? 0 : bounced.rgb));
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
                     if (!row && all(id == selected)) {

@@ -421,7 +421,9 @@ mod tests {
         let spec = texel(rgba, &[0; 4]);
         let normal = texel(rgba, &[255, 0, 0, 255]);
         let surface = texel(rgba, &[0, 255, 15, 128]);
-        let mirror = texel(rgba, &[0; 4]);
+        // Rough receivers leave their mirror RGB free for the screen
+        // samples, even if the primary diffuse ray returned local light.
+        let mirror = texel(FLOAT, &[0x3000u16,0x3000,0x3000,0].map(u16::to_le_bytes).concat());
         let gate = buffer(32);
         gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
         // One opaque material, followed by one pair of FP16 RGB samples.
@@ -440,7 +442,7 @@ mod tests {
         // RGB 0.125 -> 0.25 -> 0.5 changes the resolved pixel twice.
         // RGB 1 -> 2 -> 4 is completely absorbed by the 80% energy cap.
         for (one, two, last, expected) in [(0x3000u16, 0x3400u16, 0x3800u16, 1), (0x3c00, 0x4000, 0x4400, 0)] {
-            let ray = [last, last, last, 0xbc00].map(u16::to_le_bytes).concat();
+            let ray = [last, last, last, 0xc000].map(u16::to_le_bytes).concat();
             let diffuse = texel(FLOAT, &ray);
             let reads = [
                 Some((&hdr, rgba)),
@@ -451,7 +453,7 @@ mod tests {
                 None,
                 Some((&surface, rgba)),
                 Some((&diffuse, FLOAT)),
-                Some((&mirror, rgba)),
+                Some((&mirror, FLOAT)),
             ];
             let row = [0, 0, one, one, one, two, two, two].map(u16::to_le_bytes).concat();
             let mut initial = vec![0u8; first as usize + 16];
@@ -481,6 +483,13 @@ mod tests {
                     turn(list, t, Is::Read, Is::Home);
                 }
             });
+            if expected == 1 {
+                let rgb = buffer(256);
+                gpu.copy_rows(&result[0], &rgb, FLOAT, [1, 1], 256, false);
+                // One white pixel + 0.5 local + 0.125 screen. The
+                // receiver still gets the full independent local term.
+                assert_eq!(gpu.read_buffer(&rgb, 0, 6), [0x3e80u16;3].map(u16::to_le_bytes).concat());
+            }
             let read = gpu.read_buffer(&data, counts as u64, 32);
             let words: Vec<_> = read.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
             assert_eq!(words[..7], [1, 1, expected, expected, expected, expected, 0]);
