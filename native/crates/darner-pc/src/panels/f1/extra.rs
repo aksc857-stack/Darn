@@ -617,7 +617,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "pc_controls",
         store: Store::Menu,
-        values: &[("truekeys", "TrueKeys"), ("darner", "Darner")],
+        values: &[("truekeys", "TrueKeys"), ("darner", "Darner"), ("external", "look.start.pc_controls.external")],
         first: Some("DARNER_PC_CONTROLS"),
     },
     Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("DARNER_PRELOAD_JOBS") },

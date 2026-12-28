@@ -417,8 +417,8 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 
 ### External controls
 
-A mod that brings its own keyboard and mouse is found by itself while the mods are loaded. `DARNER_PC_CONTROLS=external`, set before the start, is for
-one that is not: a mod that comes later, or a program beside the game. It wins over `DARNER_MNK` and over the choice in F1, which still shows the kept
+A mod that brings its own keyboard and mouse is found by itself while the mods are loaded. "Another program" in F1 (Controls, Keyboard and mouse controls; from the next start), or `DARNER_PC_CONTROLS=external` before the start, is for
+one that is not: a mod that comes later, or a program beside the game. It wins over `DARNER_MNK` and, as a variable, over the choice in F1, which still shows the kept
 one. TrueKeys, Darner's own controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no
 turning of the camera to go by. The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose
 Auto there first.
