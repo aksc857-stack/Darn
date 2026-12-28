@@ -16,10 +16,11 @@ const MAX_RECORDS: u32 = 32768;
 // by one diffuse ray. Counters and private materials follow on the GPU.
 const PROOF: usize = 256 + 25 * 32;
 // Per material (0..512): selected, geometry matched, facing the sun,
-// visible to it, visible in near scene zero and in near scene one.
+// visible to it, visible in near scene zero and in near scene one,
+// then the number of lit second hits on this material.
 const PATH_BYTES: usize = 256;
 const PATH_PROOF: usize = PROOF + PATH_BYTES;
-pub(super) const MEASURED: usize = PATH_PROOF + 512 * 24;
+pub(super) const MEASURED: usize = PATH_PROOF + 512 * 28;
 const MAX_SLOTS: usize = 4;
 const RECORD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RECORDS.dxil"));
 const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SUN.dxil"));
@@ -344,15 +345,15 @@ impl Hold {
         if self.frame % 60 == 0 {
             if m.witness.two {
                 tracing::info!(
-                    "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/lit_first/dark_first/near0/near1/id16/id147/id36/id98={:?}",
+                    "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/lit_first/dark_first/near0/near1/distinct_record/distinct_material/behind/both_ahead_outside={:?}",
                     self.frame,
                     &path[48..64]
                 );
             }
             use std::fmt::Write;
             let mut rows = String::new();
-            for (id, counts) in metrics.chunks_exact(6).enumerate() {
-                if counts[0] != 0 {
+            for (id, counts) in metrics.chunks_exact(7).enumerate() {
+                if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
             }
@@ -405,11 +406,11 @@ fn material_ok(id: u32, tag: u32, rgb: &[u32]) -> bool {
     if matches!(id, 16 | 147) {
         return tag == 0 && rgb.iter().all(|&v| f32::from_bits(v) == 0.05);
     }
-    matches!(id, 36 | 98)
+    matches!(id, 36 | 51 | 64 | 97 | 98 | 220 | 274 | 321 | 325 | 359)
         && (tag & 0x8000_03ff) == (0x8000_0000 | id)
         && ((tag >> 24) & 127) <= 15
-        && (1..=8).contains(&((tag >> 16) & 255))
-        && (1..=8).contains(&((tag >> 10) & 63))
+        && (1..=32).contains(&((tag >> 16) & 255))
+        && (1..=32).contains(&((tag >> 10) & 63))
         && rgb.iter().all(|&v| (0.0..=1.0).contains(&f32::from_bits(v)))
         && rgb.iter().any(|&v| f32::from_bits(v) > 0.0)
 }
@@ -1229,6 +1230,74 @@ mod tests {
     }
 
     #[test]
+    fn large_resident_mips_are_integrated_only_for_matching_unpaletted_layers() {
+        use crate::render::{passes, testgpu::Gpu};
+        let Some(gpu) = Gpu::get() else { return };
+        let slot = State {
+            opaque: true,
+            ..State::default()
+        }
+        .acquire(&gpu.device)
+        .unwrap();
+        let shader = Kernel::new(&gpu.device, ALBEDO).unwrap();
+        let ids = [36u32, 51, 64, 97, 98, 220, 274, 321, 325, 359, 67, 278, 216, 58, 321];
+        let count = ids.len() as u32;
+        let mut bytes = vec![0u8; 116 * ids.len()];
+        for (i, id) in ids.into_iter().enumerate() {
+            for (off, word) in [(0, id << 22), (52, 41), (60, u32::from(i + 1 == ids.len())), (64, 4)] {
+                let at = i * 116 + off;
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let src = rays::own_buffer(&gpu.device, bytes.len() as u64).unwrap();
+        gpu.write_buffer(&src, 0, &bytes);
+        let lists = rays::own_buffer(&gpu.device, 16).unwrap();
+        gpu.write_buffer(&lists, 4, &41u32.to_le_bytes());
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for width in [32, 33] {
+            let size = [width, 16];
+            let t = passes::texture(&gpu.device, size, format).unwrap();
+            let upload = rays::own_buffer(&gpu.device, 256 * 16).unwrap();
+            let mut rows = vec![0; 256 * 16];
+            for y in 0..16 {
+                for x in 0..width as usize {
+                    let at = y * 256 + x * 4;
+                    rows[at..at + 4].copy_from_slice(if x < 16 { &[64, 64, 200, 255] } else { &[192, 128, 100, 255] });
+                }
+            }
+            gpu.write_buffer(&upload, 0, &rows);
+            gpu.copy_rows(&t, &upload, format, size, 256, true);
+            let images = Images::synthetic(&gpu.device, 41, &t);
+            gpu.run(|list| {
+                // SAFETY: synthetic records, valid root addresses and private heap through the fence.
+                unsafe {
+                    slot.kernels[0].set(list, &slot, [count, 16, 42, 0]);
+                    list.SetComputeRootShaderResourceView(2, src.GetGPUVirtualAddress());
+                    list.Dispatch(1, 1, 1);
+                    shader.set(list, &slot, [count, 0, 16, 0]);
+                    list.SetComputeRootShaderResourceView(2, lists.GetGPUVirtualAddress());
+                    images.bind(list);
+                    list.Dispatch(1, 1, 1);
+                }
+                rays::barrier(list);
+            });
+            let data = gpu.read_buffer(&slot.data, MEASURED as u64, 16 * u64::from(count));
+            for (i, row) in data.chunks_exact(16).enumerate() {
+                let w = |at: usize| u32::from_le_bytes(row[at * 4..at * 4 + 4].try_into().unwrap());
+                if width > 32 || i >= 10 {
+                    assert_eq!(w(0), 0, "record {i}");
+                } else {
+                    assert_eq!(w(0), 0x80000000 | width << 16 | 16 << 10 | ids[i]);
+                    for (j, want) in [128., 96., 150.].into_iter().enumerate() {
+                        assert!((f32::from_bits(w(j + 1)) - want / 255.).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
     #[ignore = "needs a Native tabled pack with hardware rays"]
     fn material_and_sun_views_match_native_pack() {
         use crate::render::{
@@ -1306,7 +1375,7 @@ mod tests {
         for (word, bad) in [
             (35, 0),
             (35, 0x8804_1000 | 36),
-            (35, 0x8809_1000 | 98),
+            (35, 0x8821_1000 | 98),
             (32, f32::NAN.to_bits()),
             (32, 0),
         ] {

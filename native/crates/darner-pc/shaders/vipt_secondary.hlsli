@@ -24,7 +24,7 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     if (mode & 2u) {
         uint4 row = snapshot.Load4(MATERIAL_IDS + h.record*16);
         id = row.x & 1023;
-        if ((row.x & 0x80000000u) && (id == 36 || id == 98)) {
+        if ((row.x & 0x80000000u) && baseLayer(id)) {
             h.reflectance = asfloat(row.yzw);
             if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
                 any(h.reflectance > 1) || !any(h.reflectance > 0)) return h;
@@ -125,7 +125,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     else hit = readSurface(a,false,o,d,material);
     if (!material) return 0;
 #ifdef PROOF_TRACE
-    uint bin = METRICS + material * 24;
+    uint bin = metricRow(material);
     snapshot.InterlockedAdd(bin,1,previous);
     if (any(hit.geometric != 0)) snapshot.InterlockedAdd(bin+4,1,previous);
     snapshot.InterlockedAdd(56,1,previous);
@@ -161,13 +161,22 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         if (any(extra.radiance > 0)) {
             if (extra.outside && !direct) countPath(7);
             countPath(direct ? 8 : 9);
+            if (hit.record != extra.surface2.record) countPath(12);
+            if (material != extra.material) countPath(13);
+            if (extra.projection.z < 0) countPath(14);
+            if (z > 0.1 && extra.projection.z > 0.1 && extra.outside) countPath(15);
         }
         // Select a real off-screen second hit, including a path whose
         // first surface has no direct sun. The alternate mode retains
         // the one-bounce selection and file format.
         uint pick = (tick / 240) % 3;
-        bool selectHit = two ? extra.outside : (!(mode & 2u) ||
-            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
+        bool selectHit = !(mode & 2u) ||
+            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0);
+        if (two) {
+            // Rotate the individual controls, never the population counters.
+            selectHit = extra.outside && (pick == 0 ? !direct && material != extra.material :
+                pick == 1 ? direct : z > 0.1 && extra.projection.z > 0.1);
+        }
         bool projected = z > 0.1 || (two && z < 0);
         if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);

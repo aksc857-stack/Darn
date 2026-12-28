@@ -97,7 +97,8 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit first, float3 lig
     countPath(5);
     if (result.outside) countPath(6);
     countPath(10 + hit.sceneIndex);
-    countPath(material == 16 ? 12 : material == 147 ? 13 : material == 36 ? 14 : 15);
+    uint unused;
+    snapshot.InterlockedAdd(metricRow(material)+24,1,unused);
 #endif
     return result;
 }
